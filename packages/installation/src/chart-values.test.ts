@@ -92,6 +92,29 @@ describe('validateChartValues (FC16A self-host chart values)', () => {
         expect(new Set(CHART_VALUES_ALLOWED_KEYS[levelName] ?? new Set()), levelName).toEqual(expected);
       }
     });
+    it('refuses a root key added to the allow-list at runtime after mutation attempts', () => {
+      // Freeze-the-container is not enough: `Set` contents stay mutable, so a
+      // hostile caller adding a key to `CHART_VALUES_ALLOWED_KEYS.root` would
+      // let it pass the allow-list and then fail with a thrown TypeError on
+      // `fields[key]` instead of a typed refusal. The sets must be frozen.
+      expect(Object.isFrozen(CHART_VALUES_ALLOWED_KEYS.root)).toBe(true);
+      expect(Object.isFrozen(CHART_VALUES_ALLOWED_KEYS)).toBe(true);
+      // A cast to the mutable type is the exact hostile attempt from the
+      // finding: the frozen view exposes no `add`, so it throws instead of
+      // growing the backing set.
+      expect(() =>
+        (CHART_VALUES_ALLOWED_KEYS.root as Set<string>).add('rogue'),
+      ).toThrow(TypeError);
+      // Even if the mutation went through, it must not change membership.
+      expect(CHART_VALUES_ALLOWED_KEYS.root.has('rogue')).toBe(false);
+      expect(new Set(CHART_VALUES_ALLOWED_KEYS.root).has('rogue')).toBe(false);
+      const hostile = { rogue: 'x' };
+      expect(validateChartValues(hostile, types.isProxy)).toEqual({
+        ok: false,
+        reason: 'unknown-key',
+        path: null,
+      });
+    });
     it('schema requires no key and forbids additional properties at every object level', () => {
       const schema = SCHEMA_JSON as SchemaNode;
       expect(schema.required).toEqual([]);

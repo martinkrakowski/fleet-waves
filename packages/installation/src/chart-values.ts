@@ -29,8 +29,32 @@ export const CHART_VALUES_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 4096,
 });
 
+/**
+ * An immutable `ReadonlySet` view over a private `Set`. `Object.freeze` does
+ * not freeze `Set` contents (a hostile caller can still `add` through a cast),
+ * so the backing set lives in a closure and the frozen view exposes no
+ * mutator methods at all. Cost: `O(1)` per `has`.
+ */
+function frozenSet(values: readonly string[]): ReadonlySet<string> {
+  const set = new Set(values);
+  return Object.freeze({
+    has: (key: string): boolean => set.has(key),
+    keys: () => set.keys(),
+    entries: () => set.entries(),
+    forEach: (
+      callback: (value: string, value2: string, collection: ReadonlySet<string>) => void,
+      thisArg?: unknown,
+    ): void => set.forEach(callback as never, thisArg),
+    [Symbol.iterator]: () => set[Symbol.iterator](),
+    values: (): SetIterator<string> => set.values(),
+    get size(): number {
+      return set.size;
+    },
+  });
+}
+
 /** Hosted-only names: never valid in self-host chart values. */
-const HOSTED_ONLY_KEYS: ReadonlySet<string> = new Set([
+const HOSTED_ONLY_KEYS: ReadonlySet<string> = frozenSet([
   'hosted',
   'cloud',
   'saas',
@@ -45,7 +69,7 @@ const HOSTED_ONLY_KEYS: ReadonlySet<string> = new Set([
 
 const HOSTED_ONLY_PREFIXES: readonly string[] = ['@fleet/hosted', 'fleet-hosted'];
 
-const PROTOTYPE_POLLUTING_KEYS: ReadonlySet<string> = new Set([
+const PROTOTYPE_POLLUTING_KEYS: ReadonlySet<string> = frozenSet([
   '__proto__',
   'constructor',
   'prototype',
@@ -122,7 +146,7 @@ export type ChartValuesFieldSpec =
 export const CHART_VALUES_ALLOWED_KEYS: Readonly<
   Record<string, ReadonlySet<string>>
 > = Object.freeze({
-  root: new Set([
+  root: frozenSet([
     'replicaCount',
     'image',
     'service',
@@ -133,15 +157,15 @@ export const CHART_VALUES_ALLOWED_KEYS: Readonly<
     'resources',
     'stateDir',
   ]),
-  image: new Set(['repository', 'tag', 'pullPolicy']),
-  service: new Set(['type', 'port']),
-  api: new Set(['host', 'port', 'allowRemote']),
-  web: new Set(['apiUrl']),
-  persistence: new Set(['enabled', 'size', 'storageClass']),
-  serviceAccount: new Set(['create', 'name']),
-  resources: new Set(['requests', 'limits']),
-  resources_requests: new Set(['cpu', 'memory']),
-  resources_limits: new Set(['cpu', 'memory']),
+  image: frozenSet(['repository', 'tag', 'pullPolicy']),
+  service: frozenSet(['type', 'port']),
+  api: frozenSet(['host', 'port', 'allowRemote']),
+  web: frozenSet(['apiUrl']),
+  persistence: frozenSet(['enabled', 'size', 'storageClass']),
+  serviceAccount: frozenSet(['create', 'name']),
+  resources: frozenSet(['requests', 'limits']),
+  resources_requests: frozenSet(['cpu', 'memory']),
+  resources_limits: frozenSet(['cpu', 'memory']),
 });
 
 type FieldTable = Readonly<Record<string, Readonly<Record<string, ChartValuesFieldSpec>>>>;
