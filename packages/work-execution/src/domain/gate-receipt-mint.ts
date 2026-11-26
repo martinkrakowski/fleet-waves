@@ -19,7 +19,14 @@ export interface MintedVmGateReceipt {
   readonly vmId: string;
   readonly sealedDigest: string;
   readonly exitCode: number;
-  /** `Extract<EvidenceResultValue, 'pass' | 'fail'>`: only ever pass or fail. */
+  /**
+   * Mirrors `Extract<EvidenceResultValue, 'pass' | 'fail'>`
+   * (`@fleet/evidence-and-acceptance`'s domain type). The domain layer may
+   * only import `@fleet/shared` (`.architecture/invariants/layer-rules.yaml`),
+   * so the mirror is pinned by the parity test in
+   * `gate-receipt-mint.test.ts`: if either side drifts, that test stops
+   * compiling.
+   */
   readonly result: 'pass' | 'fail';
   readonly source: 'fresh-vm-exit';
   readonly authoritative: true;

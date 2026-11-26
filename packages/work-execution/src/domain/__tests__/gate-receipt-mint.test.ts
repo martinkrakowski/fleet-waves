@@ -8,14 +8,43 @@
  * infrastructure callers pass in production.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import { types } from 'node:util';
+import type { EvidenceResultValue } from '@fleet/evidence-and-acceptance';
 
 import {
   authorizeAttemptTokenAppend,
   mintGateReceiptFromVmExit,
   type AttemptScopedToken,
+  type MintedVmGateReceipt,
 } from '../gate-receipt-mint.js';
+
+/**
+ * Parity pin: the minted receipt's `result` is the mirror of
+ * `Extract<EvidenceResultValue, 'pass' | 'fail'>` declared in
+ * `gate-receipt-mint.ts` (the domain layer may only import `@fleet/shared`,
+ * so the reuse is enforced here instead). The alias is bidirectional: if
+ * either side drifts, this file stops compiling and every test fails.
+ */
+type MintedReceiptResult = MintedVmGateReceipt['result'];
+type ExpectedReceiptResult = Extract<EvidenceResultValue, 'pass' | 'fail'>;
+// Both directions must hold.
+const _mintedIsExpected: readonly ExpectedReceiptResult[] = ['pass', 'fail'] as const satisfies readonly MintedReceiptResult[];
+const _expectedIsMinted: readonly MintedReceiptResult[] = ['pass', 'fail'] as const satisfies readonly ExpectedReceiptResult[];
+void _mintedIsExpected;
+void _expectedIsMinted;
+
+describe('MintedVmGateReceipt.result parity', () => {
+  it('pins the minted receipt result to Extract<EvidenceResultValue, "pass" | "fail"> from evidence-and-acceptance', () => {
+    expectTypeOf<MintedReceiptResult>().toEqualTypeOf<ExpectedReceiptResult>();
+    expectTypeOf<ExpectedReceiptResult>().toEqualTypeOf<MintedReceiptResult>();
+    // Runtime sanity: the mirrored member is the receipt's result value.
+    expect(mintGateReceiptFromVmExit(mintInput(), isProxy)).toMatchObject({
+      ok: true,
+      receipt: { result: 'pass' satisfies ExpectedReceiptResult },
+    });
+  });
+});
 
 const isProxy = types.isProxy as (value: unknown) => boolean;
 
@@ -161,7 +190,7 @@ describe('mintGateReceiptFromVmExit', () => {
       expect(mintGateReceiptFromVmExit(rest, isProxy)).toEqual({ ok: false, reason });
     }
   });
-  it('refuses extra keys, prototype-polluting keys, arrays, primitives and null roots with invalid-input, mapping nested snapshot refusals by path', () => {
+  it('refuses extra keys, prototype-polluting keys, arrays, sparse array holes, array-likes, enormous lengths, primitives and null roots with invalid-input, mapping nested snapshot refusals by path and never running a Proxy get trap', () => {
     for (const input of [
       null,
       undefined,
@@ -197,6 +226,32 @@ describe('mintGateReceiptFromVmExit', () => {
     });
     expect(mintGateReceiptFromVmExit(withGetter, isProxy)).toEqual({ ok: false, reason: 'invalid-vm-id' });
     expect(getterRuns).toBe(0);
+    // A sparse array at the root is refused with a hole: the snapshot's
+    // sparse-array refusal, mapped by the null path.
+    const sparse: unknown[] = [];
+    sparse[2] = mintInput();
+    expect(mintGateReceiptFromVmExit(sparse, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    // An array-like object (a real `length` and index entries, not an array)
+    // is not a plain receipt input.
+    expect(mintGateReceiptFromVmExit({ length: 1, 0: mintInput() }, isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    // An enormous array-like length is refused without materialising it.
+    expect(mintGateReceiptFromVmExit({ length: 4294967295, 0: 1 }, isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    // A Proxy at the root never runs a get trap: the trap counter stays 0.
+    let getTrapRuns = 0;
+    const trappingProxy = new Proxy(mintInput(), {
+      get(target, key, receiver) {
+        getTrapRuns += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(mintGateReceiptFromVmExit(trappingProxy, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(getTrapRuns).toBe(0);
   });
 
   it('refuses oversized inputs (too many keys, too-deep, enormous strings) with invalid-input and never echoes a value', () => {
@@ -327,6 +382,23 @@ describe('authorizeAttemptTokenAppend', () => {
       ok: false,
       reason: 'invalid-input',
     });
+    // An enormous scopes array exceeds maxArrayLength without reading entries.
+    expect(
+      authorizeAttemptTokenAppend(
+        attemptToken({}, Array.from({ length: 10000 }, () => 's')),
+        'candidate-note',
+        isProxy,
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-input' });
+    // An oversized own-key set (more than maxKeys: 8) is refused.
+    const manyKeys: Record<string, unknown> = { ...valid };
+    for (let i = 0; i < 10; i += 1) {
+      manyKeys[`extra${i}`] = i;
+    }
+    expect(authorizeAttemptTokenAppend(manyKeys, 'candidate-note', isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
     // A getter on a token field is never invoked.
     let getterRuns = 0;
     const withGetter: Record<string, unknown> = { ...valid };
@@ -378,6 +450,12 @@ describe('authorizeAttemptTokenAppend', () => {
       ['candidate\u0000-note'],
       [{}],
       [[]],
+      // Secret-shaped scope entries: an API-key or token-shaped string is
+      // refused by `containsSecretShape`, never accepted as a scope.
+      ['sk-' + 'a'.repeat(32)],
+      ['ghp_' + 'a'.repeat(36)],
+      ['xoxp-' + 'a'.repeat(20)],
+      ['eyJhbGciOiJIUzI1NiJ9.' + 'b'.repeat(30) + '.' + 'c'.repeat(30)],
     ]) {
       expect(authorizeAttemptTokenAppend(attemptToken({}, scopes as readonly string[]), 'candidate-note', isProxy)).toEqual(
         { ok: false, reason: 'invalid-input' },
