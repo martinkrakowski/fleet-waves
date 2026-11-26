@@ -48,6 +48,9 @@ yarn-error.log*
 .mcp.json
 !.mcp.json.example
 
+# Local lint input: the working copy's forbidden-name list is per machine
+apps/web/.forbidden-names
+
 # Fleet installation and disposable lane runtime
 /.fleet/
 /.lane/
