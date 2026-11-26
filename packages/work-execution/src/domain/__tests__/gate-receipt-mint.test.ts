@@ -231,6 +231,12 @@ describe('mintGateReceiptFromVmExit', () => {
     const sparse: unknown[] = [];
     sparse[2] = mintInput();
     expect(mintGateReceiptFromVmExit(sparse, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    // An enormous real array (not an array-like) is refused by the snapshot's
+    // array-length guard (`too-many-items`) before any key or hole is walked.
+    expect(mintGateReceiptFromVmExit(new Array(4294967294), isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
     // An array-like object (a real `length` and index entries, not an array)
     // is not a plain receipt input.
     expect(mintGateReceiptFromVmExit({ length: 1, 0: mintInput() }, isProxy)).toEqual({
@@ -420,9 +426,12 @@ describe('authorizeAttemptTokenAppend', () => {
       ok: false,
       reason: 'invalid-input',
     });
-    // A Proxy lying as the token is refused before any reflection may run.
+    // A Proxy lying as the token is refused before any reflection may run:
+    // the trap counter below proves the `get` trap was never invoked.
+    let lyingTrapRuns = 0;
     const lyingProxy = new Proxy(valid, {
       get() {
+        lyingTrapRuns += 1;
         throw new Error('get trap must never run');
       },
     });
@@ -430,6 +439,7 @@ describe('authorizeAttemptTokenAppend', () => {
       ok: false,
       reason: 'invalid-input',
     });
+    expect(lyingTrapRuns).toBe(0);
     // Over-limit scopes (17 entries) exceed the snapshot bound.
     expect(
       authorizeAttemptTokenAppend(
