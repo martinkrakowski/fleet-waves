@@ -204,6 +204,62 @@ describe('validateChartValues (FC16A self-host chart values)', () => {
       expectRefused([1], 'not-object');
     });
 
+    it('refuses prototype-polluting keys at root and nested levels', () => {
+      // Computed keys create real own properties instead of setting the
+      // prototype; the snapshot copies them as data and the walker refuses.
+      expectRefused({ ['__proto__']: {} }, 'prototype-polluting-key');
+      expectRefused({ ['constructor']: 1 }, 'prototype-polluting-key');
+      expectRefused({ ['prototype']: 1 }, 'prototype-polluting-key');
+      expectRefused({ image: { ['__proto__']: {} } }, 'prototype-polluting-key');
+      expectRefused({ image: { ['constructor']: 1 } }, 'prototype-polluting-key');
+      expectRefused({ resources: { requests: { ['prototype']: 1 } } }, 'prototype-polluting-key');
+      const echoed = JSON.stringify(validateChartValues({ ['__proto__']: {} }, types.isProxy));
+      expect(echoed).not.toContain('__proto__');
+    });
+
+    it('refuses array with an extra non-index property', () => {
+      const padded: unknown[] = [1];
+      (padded as unknown as Record<string, unknown>).extra = 'x';
+      expectRefused({ image: padded }, 'not-plain');
+      // A non-index own key is the only reachable way a real array carries an
+      // extra property: a defineProperty index past `length` would grow the
+      // length instead, so the padded-index shape is unreachable for arrays.
+    });
+
+    it('refuses nested accessor without invoking it', () => {
+      const nested = {};
+      Object.defineProperty(nested, 'repository', {
+        enumerable: true,
+        get() {
+          throw new Error('nested getter must never run');
+        },
+      });
+      expectRefused({ image: nested }, 'accessor');
+    });
+
+    it('refuses hostile array length descriptor without reading it', () => {
+      // A real array's `length` is non-configurable, so the hostile descriptor
+      // is served by a Proxy trap; the lying detector keeps the snapshot on the
+      // descriptor path, and the hostile `length` descriptor is refused before
+      // the getter is ever invoked.
+      let traps = 0;
+      const hostileLength = new Proxy([1], {
+        getOwnPropertyDescriptor(_target, key) {
+          traps += 1;
+          return key === 'length'
+            ? {
+                value: undefined,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              }
+            : Reflect.getOwnPropertyDescriptor(_target, key);
+        },
+      });
+      expectRefused({ image: hostileLength }, 'hostile', () => false);
+      expect(traps).toBe(1);
+    });
+
     it('refuses sparse array with hole', () => {
       const hole: unknown[] = [1];
       hole.length = 2;
