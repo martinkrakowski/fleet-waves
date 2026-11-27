@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { types } from "node:util";
+import { dirname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
@@ -11,6 +13,8 @@ import {
 } from "../hosted-forge-config.js";
 
 const SOURCE = readFileSync(new URL("../hosted-forge-config.ts", import.meta.url), "utf8");
+const DOMAIN_DIR = dirname(fileURLToPath(new URL("../hosted-forge-config.ts", import.meta.url)));
+const SRC_DIR = resolve(DOMAIN_DIR, "../..");
 
 /** The trusted detector every caller must supply (`node:util`'s real one). */
 const DETECTOR: IsProxy = types.isProxy;
@@ -287,6 +291,24 @@ describe("validateHostedForgeConfig", () => {
   it("imports nothing from @fleet/installation or node builtins", () => {
     expect(SOURCE).not.toContain("@fleet/installation");
     expect(SOURCE).not.toContain("packages/installation");
+    // Every import specifier in the module, whatever its form: package-name
+    // imports, absolute repository paths, and relative climbs. Relative
+    // specifiers are resolved against the domain directory, so an escape such
+    // as `../../../installation/...` (which resolves into packages/installation)
+    // is caught even though the literal string `packages/installation` never
+    // appears in the source.
+    const specifiers = [
+      ...SOURCE.matchAll(
+        /\bfrom\s+(?:"([^"]+)"|'([^']+)')|\bimport\s*\(\s*(?:"([^"]+)"|'([^']+)')/g,
+      ),
+    ].map((match) => match[1] ?? match[2] ?? match[3] ?? match[4]);
+    expect(specifiers.length).toBeGreaterThan(0);
+    for (const specifier of specifiers) {
+      if (specifier.startsWith(".")) {
+        const resolved = resolve(DOMAIN_DIR, specifier);
+        expect(resolved.startsWith(`${SRC_DIR}${sep}`)).toBe(true);
+      }
+    }
     // Absence of ANY node: specifier, whatever the import form.
     expect(SOURCE).not.toMatch(/["']node:/);
   });
