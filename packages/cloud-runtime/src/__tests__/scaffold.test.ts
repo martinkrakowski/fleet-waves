@@ -64,4 +64,16 @@ describe("@fleet/cloud-runtime scaffold", () => {
     const mod = await import("../index.js");
     expect(Object.keys(mod)).toEqual([]);
   });
+
+  it("the domain barrel exports the migration planner symbols of FC5B1", async () => {
+    const domain = await import("../domain/index.js");
+    const names = Object.keys(domain);
+    for (const expected of ["decideMigrationRun", "checksumOfMigration", "MIGRATION_ID_PATTERN", "MAX_MIGRATIONS", "MAX_SQL_LENGTH"]) {
+      expect(names).toContain(expected);
+    }
+    expect(domain.MAX_MIGRATIONS).toBe(10_000);
+    expect(domain.MAX_SQL_LENGTH).toBe(200_000);
+    expect(domain.MIGRATION_ID_PATTERN.test("0001_init")).toBe(true);
+    expect(domain.MIGRATION_ID_PATTERN.test("1_init")).toBe(false);
+  });
 });
