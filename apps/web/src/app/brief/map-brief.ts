@@ -38,14 +38,51 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * invoked; a record that carries one is refused rather than read.
  */
 function hasOwnAccessor(record: Record<string, unknown>): boolean {
-  const descriptors = Object.getOwnPropertyDescriptors(record);
-  for (const key of Object.keys(descriptors)) {
+  const descriptors = Object.getOwnPropertyDescriptors(record) as Record<
+    PropertyKey,
+    PropertyDescriptor
+  >;
+  // `Reflect.ownKeys` also walks symbol keys: a record is never iterated, but
+  // a symbol-keyed accessor is still an accessor and is refused all the same.
+  for (const key of Reflect.ownKeys(descriptors)) {
     const descriptor = descriptors[key]!;
     if (descriptor.get !== undefined || descriptor.set !== undefined) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * The result of an own-property read: an absent own property is distinct from
+ * an inherited one (which never resolves here), and an own accessor is
+ * reported instead of ever being invoked.
+ */
+interface OwnRead {
+  /** The own property is an accessor and must not be read further. */
+  readonly accessor: boolean;
+  /** The record carries this property as an own property. */
+  readonly present: boolean;
+  readonly value: unknown;
+}
+
+const ABSENT_OWN: OwnRead = { accessor: false, present: false, value: undefined };
+
+/**
+ * Read an own data property of the record. `record[field]` is never used:
+ * a field missing on the record would otherwise resolve an inherited getter
+ * (e.g. one installed on `Object.prototype`) and invoke it. Only the own
+ * property descriptor is consulted, and accessors are flagged, never called.
+ */
+function readOwn(record: Record<string, unknown>, field: string): OwnRead {
+  const descriptor = Object.getOwnPropertyDescriptor(record, field);
+  if (descriptor === undefined) {
+    return ABSENT_OWN;
+  }
+  if (descriptor.get !== undefined || descriptor.set !== undefined) {
+    return { accessor: true, present: true, value: undefined };
+  }
+  return { accessor: false, present: true, value: descriptor.value };
 }
 
 /** Every entry parse below starts here and refuses accessor-bearing records. */
@@ -86,6 +123,14 @@ function hasAccessorElement(array: readonly unknown[]): boolean {
     if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
       return true;
     }
+  }
+  // `for...of` reads `Symbol.iterator` before it reads any element, so an own
+  // accessor installed there would be invoked by the iteration below. A plain
+  // array inherits its iterator from `Array.prototype`, so only an own
+  // accessor (an hostile property) triggers the refusal.
+  const iterator = Object.getOwnPropertyDescriptor(array, Symbol.iterator);
+  if (iterator !== undefined && (iterator.get !== undefined || iterator.set !== undefined)) {
+    return true;
   }
   return false;
 }
@@ -136,38 +181,49 @@ function parseWorkOrderItem(value: unknown): WorkOrderBriefItem | null {
     "createdAtIso",
     "updatedAtIso",
   ] as const) {
-    if (parseNonEmptyString(value[field]) === null) {
+    const read = readOwn(value, field);
+    if (read.accessor || parseNonEmptyString(read.value) === null) {
       return null;
     }
   }
+  const revision = readOwn(value, "revision");
   if (
-    typeof value.revision !== "number" ||
-    !Number.isInteger(value.revision) ||
-    value.revision < 0
+    revision.accessor ||
+    typeof revision.value !== "number" ||
+    !Number.isInteger(revision.value) ||
+    revision.value < 0
   ) {
     return null;
   }
   let baseBranch: string | undefined;
-  if (value.baseBranch === undefined) {
-    baseBranch = undefined;
-  } else {
-    const parsed = parseNonEmptyString(value.baseBranch);
+  const baseBranchRead = readOwn(value, "baseBranch");
+  if (baseBranchRead.accessor) {
+    return null;
+  }
+  if (baseBranchRead.present) {
+    const parsed = parseNonEmptyString(baseBranchRead.value);
     if (parsed === null) {
       return null;
     }
     baseBranch = parsed;
   }
   let pullRequestTitle: string | undefined;
-  if (value.pullRequestTitle === undefined) {
-    pullRequestTitle = undefined;
-  } else {
-    const parsed = parseNonEmptyString(value.pullRequestTitle);
+  const pullRequestTitleRead = readOwn(value, "pullRequestTitle");
+  if (pullRequestTitleRead.accessor) {
+    return null;
+  }
+  if (pullRequestTitleRead.present) {
+    const parsed = parseNonEmptyString(pullRequestTitleRead.value);
     if (parsed === null) {
       return null;
     }
     pullRequestTitle = parsed;
   }
-  if (value.risk !== undefined && value.risk !== "standard" && value.risk !== "high") {
+  const riskRead = readOwn(value, "risk");
+  if (
+    riskRead.accessor ||
+    (riskRead.present && riskRead.value !== "standard" && riskRead.value !== "high")
+  ) {
     return null;
   }
   const ownedPaths = parseStringList(value.ownedPaths);
@@ -184,11 +240,11 @@ function parseWorkOrderItem(value: unknown): WorkOrderBriefItem | null {
     taskId: value.taskId as string,
     laneId: value.laneId as string,
     state: value.state as string,
-    revision: value.revision,
+    revision: revision.value as number,
     baseCommit: value.baseCommit as string,
     baseBranch,
     policyRevision: value.policyRevision as string,
-    risk: value.risk as WorkOrderBriefItem["risk"] | undefined,
+    risk: riskRead.present ? (riskRead.value as WorkOrderBriefItem["risk"]) : undefined,
     ownedPaths,
     prerequisiteWorkOrderIds,
     pullRequestTitle,
@@ -209,37 +265,50 @@ function parseAttemptSummary(value: unknown): AttemptBriefSummary | null {
     "createdAtIso",
     "updatedAtIso",
   ] as const) {
-    if (parseNonEmptyString(value[field]) === null) {
+    const read = readOwn(value, field);
+    if (read.accessor || parseNonEmptyString(read.value) === null) {
       return null;
     }
   }
-  if (value.kind !== "initial" && value.kind !== "fix") {
+  const kindRead = readOwn(value, "kind");
+  if (kindRead.accessor || (kindRead.value !== "initial" && kindRead.value !== "fix")) {
     return null;
   }
+  const fixNumber = readOwn(value, "fixNumber");
   if (
-    typeof value.fixNumber !== "number" ||
-    !Number.isInteger(value.fixNumber) ||
-    value.fixNumber < 0
+    fixNumber.accessor ||
+    typeof fixNumber.value !== "number" ||
+    !Number.isInteger(fixNumber.value) ||
+    fixNumber.value < 0
   ) {
     return null;
   }
-  const outcome = parseNullableBoundedString(value.outcome);
-  if (value.outcome !== null && outcome === null) {
+  const outcomeRead = readOwn(value, "outcome");
+  if (outcomeRead.accessor) {
     return null;
   }
-  const briefDigest = parseNullableBoundedString(value.briefDigest);
-  if (value.briefDigest !== null && briefDigest === null) {
+  const outcome = parseNullableBoundedString(outcomeRead.value);
+  if (outcomeRead.value !== null && outcome === null) {
+    return null;
+  }
+  const briefDigestRead = readOwn(value, "briefDigest");
+  if (briefDigestRead.accessor) {
+    return null;
+  }
+  const briefDigest = parseNullableBoundedString(briefDigestRead.value);
+  if (briefDigestRead.value !== null && briefDigest === null) {
     return null;
   }
   // ownerDecisionReferences is a required wire field: absent (`undefined`)
   // is a malformed record, `null` reads "unknown", and a present value must
   // be a dense, bounded list of strings — never a default list.
-  if (value.ownerDecisionReferences === undefined) {
+  const ownerReferencesRead = readOwn(value, "ownerDecisionReferences");
+  if (ownerReferencesRead.accessor || !ownerReferencesRead.present) {
     return null;
   }
   let ownerDecisionReferences: readonly string[] | null = null;
-  if (value.ownerDecisionReferences !== null) {
-    const parsed = parseStringList(value.ownerDecisionReferences);
+  if (ownerReferencesRead.value !== null) {
+    const parsed = parseStringList(ownerReferencesRead.value);
     if (parsed === null) {
       return null;
     }
@@ -248,8 +317,8 @@ function parseAttemptSummary(value: unknown): AttemptBriefSummary | null {
   return {
     id: value.id as string,
     workOrderId: value.workOrderId as string,
-    kind: value.kind,
-    fixNumber: value.fixNumber,
+    kind: kindRead.value as "initial" | "fix",
+    fixNumber: fixNumber.value as number,
     state: value.state as string,
     outcome: typeof outcome === "string" ? outcome : null,
     baseCommit: value.baseCommit as string,
@@ -264,25 +333,38 @@ function parseBriefEntry(value: unknown): WorkOrderBriefEntry | null {
   if (!isPlainRecord(value) || checkOwnAccessor(value)) {
     return null;
   }
-  const workOrder = parseWorkOrderItem(value.workOrder);
+  const workOrderRead = readOwn(value, "workOrder");
+  if (workOrderRead.accessor) {
+    return null;
+  }
+  const workOrder = parseWorkOrderItem(workOrderRead.value);
   if (workOrder === null) {
     return null;
   }
   // `latestAttempt` and `briefMarkdown` are required wire fields: absent
   // (`undefined`) is malformed, `null` is a recorded "nothing yet".
-  if (value.latestAttempt === undefined || value.briefMarkdown === undefined) {
+  const latestAttemptRead = readOwn(value, "latestAttempt");
+  const briefMarkdownRead = readOwn(value, "briefMarkdown");
+  if (
+    latestAttemptRead.accessor ||
+    briefMarkdownRead.accessor ||
+    !latestAttemptRead.present ||
+    !briefMarkdownRead.present
+  ) {
     return null;
   }
   let latestAttempt: AttemptBriefSummary | null = null;
-  if (value.latestAttempt !== null) {
-    latestAttempt = parseAttemptSummary(value.latestAttempt);
+  if (latestAttemptRead.value !== null) {
+    latestAttempt = parseAttemptSummary(latestAttemptRead.value);
     if (latestAttempt === null) {
       return null;
     }
   }
   const briefMarkdown =
-    value.briefMarkdown === null ? null : parseNonEmptyString(value.briefMarkdown);
-  if (value.briefMarkdown !== null && briefMarkdown === null) {
+    briefMarkdownRead.value === null
+      ? null
+      : parseNonEmptyString(briefMarkdownRead.value);
+  if (briefMarkdownRead.value !== null && briefMarkdown === null) {
     return null;
   }
   return { workOrder, latestAttempt, briefMarkdown };
@@ -300,14 +382,23 @@ export function parseWorkOrderBriefListEnvelope(
   if (!isPlainRecord(value) || checkOwnAccessor(value)) {
     return null;
   }
-  if (value.code !== "OK") {
+  const codeRead = readOwn(value, "code");
+  if (codeRead.accessor || codeRead.value !== "OK") {
     return null;
   }
-  const result = value.result;
+  const resultRead = readOwn(value, "result");
+  if (resultRead.accessor) {
+    return null;
+  }
+  const result = resultRead.value;
   if (!isPlainRecord(result) || checkOwnAccessor(result)) {
     return null;
   }
-  const entries = result.entries;
+  const entriesRead = readOwn(result, "entries");
+  if (entriesRead.accessor) {
+    return null;
+  }
+  const entries = entriesRead.value;
   if (!Array.isArray(entries) || Object.keys(entries).length !== entries.length) {
     return null;
   }

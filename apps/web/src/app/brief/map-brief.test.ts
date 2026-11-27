@@ -250,6 +250,53 @@ describe("parseWorkOrderBriefListEnvelope", () => {
     expect(parseWorkOrderBriefListEnvelope(inherited)).toBeNull();
   });
 
+  it("refuses inherited getters on missing fields without invoking them", () => {
+    let invoked = false;
+    const trapField = "id";
+    Object.defineProperty(Object.prototype, trapField, {
+      get() {
+        invoked = true;
+        return "wo-inherited";
+      },
+      configurable: true,
+      enumerable: false,
+    });
+    try {
+      const withoutId = baseWorkOrder();
+      delete withoutId[trapField];
+      const record = envelope({ workOrder: withoutId });
+      expect(parseWorkOrderBriefListEnvelope(record)).toBeNull();
+      expect(invoked).toBe(false);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>)[trapField];
+    }
+  });
+
+  it("refuses arrays with an own Symbol.iterator accessor without invoking it", () => {
+    let invoked = false;
+    const installIteratorGetter = (array: unknown[]): void => {
+      Object.defineProperty(array, Symbol.iterator, {
+        get() {
+          invoked = true;
+          return Array.prototype[Symbol.iterator];
+        },
+        configurable: true,
+        enumerable: false,
+      });
+    };
+    const paths = ["apps/web"];
+    installIteratorGetter(paths);
+    const getterIterator = envelope({ workOrder: { ...baseWorkOrder(), ownedPaths: paths } });
+    expect(parseWorkOrderBriefListEnvelope(getterIterator)).toBeNull();
+    expect(invoked).toBe(false);
+    const raw = rawEnvelope();
+    const entries = (raw.result as { entries: unknown[] }).entries;
+    installIteratorGetter(entries);
+    const getterEntries = { code: "OK", result: { entries } };
+    expect(parseWorkOrderBriefListEnvelope(getterEntries)).toBeNull();
+    expect(invoked).toBe(false);
+  });
+
   it("refuses wrong primitives instead of coercing defaults", () => {
     const badRevision = envelope({ workOrder: { ...baseWorkOrder(), revision: "2" } });
     expect(parseWorkOrderBriefListEnvelope(badRevision)).toBeNull();
