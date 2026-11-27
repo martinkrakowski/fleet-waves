@@ -65,6 +65,28 @@ const ISOLATIONS: ReadonlySet<string> = new Set(['microvm', 'user-space-kernel']
 
 type StepOutcome = RunAttemptEnvironmentStepOutcome;
 
+/** Shape-validate one step callback outcome before any read of `.ok`: a
+ * plain object whose `ok` is exactly a boolean (and, on refusal, whose
+ * `reason` is a string). Anything else — null, undefined, a primitive, a
+ * malformed object, or a hostile Proxy read — must become the phase's
+ * failure reason, never a throw and never a silent success.
+ * Cost: O(1) type pre-gate; the plain-record read is O(maxKeys) over the
+ * two allowed keys.
+ */
+function isStepOutcome(value: unknown): value is StepOutcome {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = readPlainRecord(value, ['ok', 'reason']);
+  if (record === null) {
+    return false;
+  }
+  if (record['ok'] === true) {
+    return true;
+  }
+  return record['ok'] === false && typeof record['reason'] === 'string';
+}
+
 /** A non-empty string of 1..123 characters matching the bounded attempt id
  * pattern, so the phase ids `${attemptId}.impl` and `${attemptId}.gate` stay
  * within the 128-character handle id bound.
@@ -206,11 +228,14 @@ export class RunAttemptEnvironmentUseCase {
         disclaimer: DISCLAIMER,
       };
     }
-    const refused = this.validateRequest(request);
-    if (refused !== null) {
-      return refused;
+    const validated = this.validateRequest(request);
+    if (!validated.ok) {
+      return validated.result;
     }
-    const { attemptId, worktreeRef, isolation } = request as RunAttemptEnvironmentRequest;
+    // Every later read uses the validated copy taken from the snapshot, never
+    // the original request: a Proxy accepted when the default detector is
+    // used may return different values on each read.
+    const { attemptId, worktreeRef, isolation } = validated.request;
     const declaration: DeclaredIsolationLabel = { source: 'declared', label: 'fake-driver' };
     const refuse = (reason: RunAttemptEnvironmentFailureReason): RunAttemptEnvironmentResult => ({
       ok: false,
@@ -241,10 +266,14 @@ export class RunAttemptEnvironmentUseCase {
 
   /**
    * Validate the request once through the bounded snapshot, then the plain
-   * record checks. Returns the typed refusal, or null when the request is
-   * valid. No rejected value is ever echoed.
+   * record checks. On success returns the validated field values taken from
+   * the snapshot copy, so later reads never touch the original request. No
+   * rejected value is ever echoed.
    */
-  private validateRequest(request: unknown): RunAttemptEnvironmentResult | null {
+  private validateRequest(request: unknown):
+    | { readonly ok: true; readonly request: RunAttemptEnvironmentRequest }
+    | { readonly ok: false; readonly result: RunAttemptEnvironmentResult }
+  {
     const declaration: DeclaredIsolationLabel = { source: 'declared', label: 'fake-driver' };
     const refuse = (reason: RunAttemptEnvironmentFailureReason): RunAttemptEnvironmentResult => ({
       ok: false,
@@ -260,31 +289,43 @@ export class RunAttemptEnvironmentUseCase {
       maxStringLength: 512,
     });
     if (!snapshot.ok) {
-      return refuse(this.reasonForPath(snapshot.path));
+      return { ok: false, result: refuse(this.reasonForPath(snapshot.path)) };
     }
     const record = readPlainRecord(snapshot.value, REQUEST_KEYS);
     if (record === null) {
-      return refuse('invalid-input');
+      return { ok: false, result: refuse('invalid-input') };
     }
     for (const key of REQUEST_KEYS) {
       if (!Object.hasOwn(record, key)) {
-        return refuse(this.reasonForMissing(key));
+        return { ok: false, result: refuse(this.reasonForMissing(key)) };
       }
     }
     if (!isValidAttemptId(record['attemptId'])) {
-      return refuse('invalid-attempt-id');
+      return { ok: false, result: refuse('invalid-attempt-id') };
     }
     if (!isValidWorktreeRef(record['worktreeRef'])) {
-      return refuse('invalid-worktree-ref');
+      return { ok: false, result: refuse('invalid-worktree-ref') };
     }
     const isolationValue = record['isolation'];
     if (typeof isolationValue !== 'string' || !ISOLATIONS.has(isolationValue)) {
-      return refuse('unsupported-isolation');
+      return { ok: false, result: refuse('unsupported-isolation') };
     }
     if (!isValidNowIso(record['nowIso'])) {
-      return refuse('invalid-now-iso');
+      return { ok: false, result: refuse('invalid-now-iso') };
     }
-    return null;
+    // Values reconstructed from the validated snapshot copy; every read is a
+    // plain data read with no getter behind it.
+    return {
+      ok: true,
+      request: {
+        attemptId: record['attemptId'],
+        worktreeRef: record['worktreeRef'],
+        // Validated against the ISOLATIONS set above; the declared set is
+        // exactly the MicroVmIsolation union.
+        isolation: isolationValue as MicroVmIsolation,
+        nowIso: record['nowIso'],
+      } satisfies RunAttemptEnvironmentRequest,
+    };
   }
 
   /** Map a snapshot refusal path to the field-specific reason; the root
@@ -347,7 +388,15 @@ export class RunAttemptEnvironmentUseCase {
     if (typeof createResult !== 'object' || createResult === null || Array.isArray(createResult)) {
       return { ok: false, reason: 'create-failed' };
     }
-    const prototype = Object.getPrototypeOf(createResult);
+    // A revoked or throwing Proxy must become a typed refusal, not a
+    // rejection: inspect the prototype inside the same guard as every other
+    // hostile read.
+    let prototype: object | null;
+    try {
+      prototype = Object.getPrototypeOf(createResult);
+    } catch {
+      return { ok: false, reason: 'create-failed' };
+    }
     if (prototype !== Object.prototype && prototype !== null) {
       return { ok: false, reason: 'create-failed' };
     }
@@ -473,7 +522,10 @@ export class RunAttemptEnvironmentUseCase {
           } catch {
             outcome = { ok: false, reason: 'gate-failed' };
           }
-          if (!outcome.ok) {
+          // Shape-validate before any read of `.ok`: a null/undefined or
+          // malformed result is a gate failure, never a throw, and a
+          // malformed object with a truthy `ok` is never treated as success.
+          if (!isStepOutcome(outcome) || !outcome.ok) {
             failure = 'gate-failed';
           }
         }

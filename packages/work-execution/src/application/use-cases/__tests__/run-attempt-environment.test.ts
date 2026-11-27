@@ -344,6 +344,66 @@ describe('RunAttemptEnvironmentUseCase', () => {
     expect(driver.recordedCalls().filter((call) => call.step === 'destroy')).toHaveLength(2);
   });
 
+  it('reads attemptId, worktreeRef, and isolation from the validated snapshot copy, never from the original request', async () => {
+    // A Proxy the default detector misses: its `get` trap returns a poisoned
+    // attemptId while its `getOwnPropertyDescriptor` trap (the one the
+    // snapshot reads through) returns the honest data, so the validated
+    // snapshot copy is accepted and later reads must not consult the Proxy.
+    const poisoned = new Proxy(baseRequest(), {
+      get(target, prop) {
+        if (prop === 'attemptId') {
+          return 'attempt-1.mutated';
+        }
+        return Reflect.get(target, prop);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+    const driver = new InMemoryMicroVmDriver();
+    const result = await makeUseCase(driver).runAttemptEnvironment(poisoned);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      // The validated copy, not the Proxy's get-trap value, reached the driver.
+      expect(result.attemptId).toBe('attempt-1');
+    }
+    expect(driver.recordedCalls().filter((call) => call.step === 'create').map((call) => call.attemptId))
+      .toEqual(['attempt-1.impl', 'attempt-1.gate']);
+  });
+
+  it('returns a typed create-failed refusal when driver.create hands back a revoked Proxy instead of rejecting', async () => {
+    const revocable = Proxy.revocable({ ok: true, handle: {
+      environmentId: 'env-revoked',
+      attemptId: 'attempt-1.impl',
+      isolation: 'microvm',
+    } }, {});
+    revocable.revoke();
+    const stub = new StubDriver();
+    stub.createResultOverride = revocable.proxy;
+    const result = await makeUseCase(stub).runAttemptEnvironment(baseRequest());
+    // A revoked Proxy's prototype read throws; the refusal is typed and the
+    // handle is never used or destroyed.
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('create-failed');
+    }
+    expect(stub.calls.filter((call) => call.startsWith('inject') || call.startsWith('seal') || call.startsWith('destroy'))).toEqual([]);
+  });
+
+  it('refuses a null or malformed gate outcome with gate-failed instead of throwing or treating it as success', async () => {
+    for (const hostileOutcome of [null, undefined, 1, 'ok', { ok: 'true' }, { ok: 1 }]) {
+      const driver = new InMemoryMicroVmDriver();
+      const result = await makeUseCase(driver, () => Promise.resolve(hostileOutcome as unknown as StepOutcome))
+        .runAttemptEnvironment(baseRequest());
+      expect(result.ok, JSON.stringify(hostileOutcome ?? 'null')).toBe(false);
+      if (!result.ok) {
+        expect(result.reason, JSON.stringify(hostileOutcome ?? 'null')).toBe('gate-failed');
+      }
+      // The gate handle is still destroyed exactly once in the finally.
+      expect(driver.recordedCalls().filter((call) => call.step === 'destroy'), JSON.stringify(hostileOutcome ?? 'null')).toHaveLength(2);
+    }
+  });
+
   it('never reuses an environment id across phases, across sequential attempts, or across parallel attempts', async () => {
     // A driver that hands out the same handle for both phases is refused as
     // environment-id-reused before any step runs.
@@ -413,11 +473,16 @@ class StubDriver implements MicroVmDriverPort {
   throwOnCreate = false;
   sameHandleEverywhere = false;
   reuseAcrossAttempts = false;
+  /** When set, create returns exactly this value, bypassing every other path. */
+  createResultOverride: unknown = null;
 
   async create(request: { readonly attemptId: string; readonly isolation: MicroVmIsolation }): Promise<{ ok: true; handle: MicroVmHandle } | { ok: false; reason: 'unavailable' | 'refused' | 'unsupported-isolation' }> {
     this.calls.push('create');
     if (this.throwOnCreate) {
       throw new Error('create blew up');
+    }
+    if (this.createResultOverride !== null) {
+      return this.createResultOverride as never;
     }
     if (this.failCreateFor !== null && request.attemptId === this.failCreateFor) {
       return { ok: false, reason: 'refused' };
