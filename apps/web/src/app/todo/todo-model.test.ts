@@ -287,6 +287,20 @@ describe("filterTodoEntries", () => {
     ]);
   });
 
+  it("skips entries whose gating getter throws even when both filters are all", () => {
+    const throwingGating = {
+      id: "bad",
+      kind: "merge",
+      get gating(): boolean {
+        throw new Error("no");
+      },
+    } as unknown as OwnerTodoEntry;
+    const rows = [throwingGating, entry({ id: "a", kind: "merge" })];
+    const visible = filterTodoEntries(rows, { project: "all", kind: "all" });
+    expect(visible.map((item) => item.id)).toEqual(["a"]);
+    expect(() => groupTodoEntries(visible)).not.toThrow();
+  });
+
   it("skips malformed entries even when both filters are all", () => {
     const throwingKind = {
       get kind(): string {

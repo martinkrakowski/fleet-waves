@@ -187,7 +187,8 @@ export function filterTodoEntries(
     if (typeof item !== "object" || item === null) {
       continue;
     }
-    // Probe both accessors even when the corresponding filter is "all": a
+    // Probe all accessors that grouping/sorting later reads (`projectId`,
+    // `kind`, `gating`) even when the corresponding filter is "all": a
     // throwing getter marks the entry as malformed, so it is skipped here
     // instead of breaking grouping/rendering downstream.
     let project: unknown;
@@ -195,6 +196,7 @@ export function filterTodoEntries(
     try {
       project = (item as { projectId?: unknown }).projectId;
       kind = (item as { kind?: unknown }).kind;
+      void (item as { gating?: unknown }).gating;
     } catch {
       continue;
     }
