@@ -159,19 +159,6 @@ function safeProjectId(item: unknown): string | null {
   }
 }
 
-/** Safe read of `kind`; returns null for malformed entries. */
-function safeKind(item: unknown): string | null {
-  if (typeof item !== "object" || item === null) {
-    return null;
-  }
-  try {
-    const value = (item as { kind?: unknown }).kind;
-    return typeof value === "string" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 export function todoProjects(
   entries: readonly OwnerTodoEntry[],
 ): string[] {
@@ -200,17 +187,35 @@ export function filterTodoEntries(
     if (typeof item !== "object" || item === null) {
       continue;
     }
-    if (filter.project !== "all") {
-      const project = safeProjectId(item);
-      if (project !== filter.project) {
-        continue;
-      }
+    // Probe both accessors even when the corresponding filter is "all": a
+    // throwing getter marks the entry as malformed, so it is skipped here
+    // instead of breaking grouping/rendering downstream.
+    let project: unknown;
+    let kind: unknown;
+    try {
+      project = (item as { projectId?: unknown }).projectId;
+      kind = (item as { kind?: unknown }).kind;
+    } catch {
+      continue;
     }
-    if (filter.kind !== "all") {
-      const kind = safeKind(item);
-      if (kind !== filter.kind) {
-        continue;
-      }
+    if (typeof project !== "string" && project !== null) {
+      continue;
+    }
+    if (typeof project === "string" && project.trim() === "") {
+      continue;
+    }
+    if (typeof kind !== "string") {
+      continue;
+    }
+    const entryProject = typeof project === "string" ? project.trim() : null;
+    if (
+      filter.project !== "all" &&
+      entryProject !== filter.project.trim()
+    ) {
+      continue;
+    }
+    if (filter.kind !== "all" && kind !== filter.kind) {
+      continue;
     }
     visible.push(item);
   }

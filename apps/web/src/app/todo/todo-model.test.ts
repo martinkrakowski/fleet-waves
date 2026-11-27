@@ -287,6 +287,29 @@ describe("filterTodoEntries", () => {
     ]);
   });
 
+  it("skips malformed entries even when both filters are all", () => {
+    const throwingKind = {
+      get kind(): string {
+        throw new Error("no");
+      },
+    } as unknown as OwnerTodoEntry;
+    const throwingProject = {
+      get projectId(): string {
+        throw new Error("no");
+      },
+      kind: "merge",
+    } as unknown as OwnerTodoEntry;
+    const rows = [
+      null,
+      throwingKind,
+      throwingProject,
+      entry({ id: "a", kind: "merge" }),
+    ] as readonly OwnerTodoEntry[];
+    expect(filterTodoEntries(rows, { project: "all", kind: "all" })).toEqual([
+      entry({ id: "a", kind: "merge" }),
+    ]);
+  });
+
   it("filters by project and kind and returns a new array", () => {
     const rows = [
       entry({ id: "a", projectId: "alpha", kind: "merge" }),
