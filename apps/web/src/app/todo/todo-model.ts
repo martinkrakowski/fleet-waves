@@ -90,3 +90,129 @@ export function todoUnreadSources(list: OwnerTodoList): string[] {
     .filter((source) => source.status === "not-read")
     .map((source) => source.source);
 }
+
+export const TODO_KIND_FILTERS = [
+  "all",
+  "merge",
+  "secret",
+  "decision",
+  "backup",
+  "other",
+] as const;
+
+export type TodoKindFilter = (typeof TODO_KIND_FILTERS)[number];
+
+export function parseKindFilter(
+  value: string | null | undefined,
+): TodoKindFilter {
+  if (typeof value !== "string") {
+    return "all";
+  }
+  const match = TODO_KIND_FILTERS.find((kind) => kind === value);
+  return match ?? "all";
+}
+
+export function parseProjectFilter(value: string | null | undefined): string {
+  if (typeof value !== "string") {
+    return "all";
+  }
+  const trimmed = value.trim();
+  return trimmed === "" ? "all" : trimmed;
+}
+
+const NOT_CONFIGURED_FALLBACK = "api boundary is not configured";
+
+export function todoRefreshSource(
+  view: "listed" | "empty" | "error" | "not-configured",
+  reason?: string,
+): { readonly source: "api" | "fixture-fallback"; readonly fallbackReason: string | null } {
+  if (view === "not-configured") {
+    return {
+      source: "fixture-fallback",
+      fallbackReason: NOT_CONFIGURED_FALLBACK,
+    };
+  }
+  if (view === "error") {
+    return {
+      source: "fixture-fallback",
+      fallbackReason: reason ?? "api error",
+    };
+  }
+  return { source: "api", fallbackReason: null };
+}
+
+/**
+ * Safe read of `projectId`: malformed entries and throwing getters are treated
+ * as no project instead of breaking the collection.
+ */
+function safeProjectId(item: unknown): string | null {
+  if (typeof item !== "object" || item === null) {
+    return null;
+  }
+  try {
+    const value = (item as { projectId?: unknown }).projectId;
+    return typeof value === "string" && value.trim() !== ""
+      ? value.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Safe read of `kind`; returns null for malformed entries. */
+function safeKind(item: unknown): string | null {
+  if (typeof item !== "object" || item === null) {
+    return null;
+  }
+  try {
+    const value = (item as { kind?: unknown }).kind;
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function todoProjects(
+  entries: readonly OwnerTodoEntry[],
+): string[] {
+  if (!Array.isArray(entries)) {
+    return [];
+  }
+  const projects = new Set<string>();
+  for (const item of entries) {
+    const project = safeProjectId(item);
+    if (project !== null) {
+      projects.add(project);
+    }
+  }
+  return [...projects].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function filterTodoEntries(
+  entries: readonly OwnerTodoEntry[],
+  filter: { readonly project: string; readonly kind: TodoKindFilter },
+): OwnerTodoEntry[] {
+  if (!Array.isArray(entries)) {
+    return [];
+  }
+  const visible: OwnerTodoEntry[] = [];
+  for (const item of entries) {
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
+    if (filter.project !== "all") {
+      const project = safeProjectId(item);
+      if (project !== filter.project) {
+        continue;
+      }
+    }
+    if (filter.kind !== "all") {
+      const kind = safeKind(item);
+      if (kind !== filter.kind) {
+        continue;
+      }
+    }
+    visible.push(item);
+  }
+  return visible;
+}

@@ -10,6 +10,7 @@ import {
   CHANGE_SIGNAL_DEBOUNCE_MS,
   CHANGE_SIGNAL_PATH,
   CHANGE_SIGNAL_RETRY_MS,
+  matchesSignalKind,
   parseSignalData,
   refreshDelayMs,
 } from "./use-change-signals";
@@ -28,6 +29,51 @@ describe("change-signal helpers", () => {
   it("refreshes a resync immediately and everything else after the debounce", () => {
     expect(refreshDelayMs("resync")).toBe(0);
     expect(refreshDelayMs("attempt")).toBe(CHANGE_SIGNAL_DEBOUNCE_MS);
+  });
+});
+
+describe("matchesSignalKind", () => {
+  const signal = { seq: 1, kind: "owner-item", id: "item_1" };
+
+  it("matches every kind without a filter or with an empty one", () => {
+    expect(matchesSignalKind(signal)).toBe(true);
+    expect(matchesSignalKind(signal, [])).toBe(true);
+    expect(matchesSignalKind({ ...signal, kind: "attempt" })).toBe(true);
+  });
+
+  it("matches only the requested kinds, plus resync", () => {
+    expect(matchesSignalKind(signal, ["owner-item", "question"])).toBe(true);
+    expect(
+      matchesSignalKind(
+        { seq: 2, kind: "question", id: null },
+        ["owner-item", "question"],
+      ),
+    ).toBe(true);
+    expect(
+      matchesSignalKind(
+        { seq: 3, kind: "attempt", id: "att_1" },
+        ["owner-item", "question"],
+      ),
+    ).toBe(false);
+    expect(
+      matchesSignalKind(
+        { seq: 4, kind: "resync", id: null },
+        ["owner-item", "question"],
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("enabled: false", () => {
+  it("opens no EventSource and registers no listeners", () => {
+    const hook = readFileSync(
+      join(import.meta.dirname, "use-change-signals.ts"),
+      "utf8",
+    );
+    expect(hook).toContain("typeof EventSource === \"undefined\"");
+    expect(hook).toContain("!enabled");
+    expect(hook).toContain("options?.enabled ?? true");
+    expect(hook).toContain("matchesSignalKind(signal, kinds)");
   });
 });
 

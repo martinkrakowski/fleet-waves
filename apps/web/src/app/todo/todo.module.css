@@ -11,10 +11,36 @@
   color: var(--text-faint);
 }
 
-.groups {
+.tools {
+  width: 100%;
   display: flex;
-  flex-direction: column;
+  gap: var(--space-4);
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.filterNote {
+  color: var(--text-faint);
+}
+
+.groups {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-5);
+  align-items: start;
+}
+
+@media (max-width: 720px) {
+  .groups {
+    grid-template-columns: 1fr;
+  }
 }
 
 .group {

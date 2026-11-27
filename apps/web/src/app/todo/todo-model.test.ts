@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { ownerTodoListFixture } from "./fixture";
 import {
+  TODO_KIND_FILTERS,
+  filterTodoEntries,
   groupForEntry,
   groupTodoEntries,
+  parseKindFilter,
+  parseProjectFilter,
   sortTodoEntries,
   todoAgeText,
   todoBadgeCount,
   todoClosedByText,
+  todoProjects,
+  todoRefreshSource,
   todoRowHref,
   todoRowLabel,
   todoUnreadSources,
@@ -193,5 +199,146 @@ describe("the fixture", () => {
       expect(item.subject).toBeTruthy();
       expect(item.subject).not.toContain("\n");
     }
+  });
+});
+
+describe("parseKindFilter", () => {
+  it("defaults unknown or empty filters to all", () => {
+    expect(parseKindFilter(null)).toBe("all");
+    expect(parseKindFilter(undefined)).toBe("all");
+    expect(parseKindFilter("")).toBe("all");
+    expect(parseKindFilter("bogus")).toBe("all");
+  });
+
+  it("accepts every declared kind", () => {
+    for (const kind of TODO_KIND_FILTERS) {
+      expect(parseKindFilter(kind)).toBe(kind);
+    }
+  });
+});
+
+describe("parseProjectFilter", () => {
+  it("defaults unknown or empty filters to all", () => {
+    expect(parseProjectFilter(null)).toBe("all");
+    expect(parseProjectFilter(undefined)).toBe("all");
+    expect(parseProjectFilter("")).toBe("all");
+    expect(parseProjectFilter("   ")).toBe("all");
+  });
+
+  it("trims a project value", () => {
+    expect(parseProjectFilter(" example-project ")).toBe("example-project");
+  });
+});
+
+describe("todoProjects", () => {
+  it("returns empty array for non-array or nullish entries", () => {
+    for (const bad of [null, undefined, {}, 42, "nope"]) {
+      expect(
+        todoProjects(bad as unknown as readonly OwnerTodoEntry[]),
+      ).toEqual([]);
+    }
+  });
+
+  it("skips malformed entries and throwing getters without throwing", () => {
+    const throwing = {
+      get projectId(): string {
+        throw new Error("no");
+      },
+    } as unknown as OwnerTodoEntry;
+    const mixed = [
+      null,
+      7,
+      throwing,
+      entry({ id: "a", projectId: "alpha" }),
+      entry({ id: "b", projectId: null }),
+      entry({ id: "c", projectId: "alpha" }),
+      entry({ id: "d", projectId: "beta" }),
+    ] as readonly OwnerTodoEntry[];
+    expect(todoProjects(mixed)).toEqual(["alpha", "beta"]);
+  });
+});
+
+describe("filterTodoEntries", () => {
+  it("returns empty array for non-array or nullish entries", () => {
+    for (const bad of [null, undefined, {}, 42, "nope"]) {
+      expect(
+        filterTodoEntries(bad as unknown as readonly OwnerTodoEntry[], {
+          project: "all",
+          kind: "all",
+        }),
+      ).toEqual([]);
+    }
+  });
+
+  it("skips malformed entries and throwing getters without throwing", () => {
+    const throwingKind = {
+      get kind(): string {
+        throw new Error("no");
+      },
+    } as unknown as OwnerTodoEntry;
+    const rows = [
+      null,
+      "bad",
+      throwingKind,
+      entry({ id: "a", projectId: "alpha", kind: "merge" }),
+    ] as readonly OwnerTodoEntry[];
+    expect(filterTodoEntries(rows, { project: "all", kind: "merge" })).toEqual([
+      entry({ id: "a", projectId: "alpha", kind: "merge" }),
+    ]);
+  });
+
+  it("filters by project and kind and returns a new array", () => {
+    const rows = [
+      entry({ id: "a", projectId: "alpha", kind: "merge" }),
+      entry({ id: "b", projectId: "alpha", kind: "secret" }),
+      entry({ id: "c", projectId: "beta", kind: "merge" }),
+    ];
+    expect(
+      filterTodoEntries(rows, { project: "alpha", kind: "all" }).map(
+        (item) => item.id,
+      ),
+    ).toEqual(["a", "b"]);
+    expect(
+      filterTodoEntries(rows, { project: "alpha", kind: "merge" }).map(
+        (item) => item.id,
+      ),
+    ).toEqual(["a"]);
+    const everything = filterTodoEntries(rows, {
+      project: "all",
+      kind: "all",
+    });
+    expect(everything).not.toBe(rows);
+    expect(everything).toEqual(rows);
+  });
+});
+
+describe("todoRefreshSource", () => {
+  it("disables polling for not-configured", () => {
+    expect(todoRefreshSource("not-configured")).toEqual({
+      source: "fixture-fallback",
+      fallbackReason: "api boundary is not configured",
+    });
+  });
+
+  it("enables retry polling on configured API errors", () => {
+    expect(todoRefreshSource("error", "lane read failed")).toEqual({
+      source: "fixture-fallback",
+      fallbackReason: "lane read failed",
+    });
+    expect(todoRefreshSource("error")).toEqual({
+      source: "fixture-fallback",
+      fallbackReason: "api error",
+    });
+  });
+
+  it("polls the api for listed and empty views", () => {
+    expect(todoRefreshSource("listed")).toEqual({
+      source: "api",
+      fallbackReason: null,
+    });
+    expect(todoRefreshSource("empty")).toEqual({
+      source: "api",
+      fallbackReason: null,
+    });
   });
 });

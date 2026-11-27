@@ -25,15 +25,36 @@ export function refreshDelayMs(kind: string): number {
 }
 
 /**
- * Subscribes to the same-origin `/live/changes` SSE relay while the tab is
- * visible; the 30 s poll stays as the fallback. Every parsed signal schedules
- * one debounced `router.refresh()` (a `resync` refreshes immediately); a burst
- * of signals causes one refresh, not one per signal.
+ * True when the hook should act on this signal: with no kind filter (or an
+ * empty one) every signal matches, and a `resync` always matches so the
+ * fallback refresh cannot be lost.
  */
-export function useChangeSignals(): void {
+export function matchesSignalKind(
+  signal: ChangeSignal,
+  kinds?: readonly string[],
+): boolean {
+  if (kinds === undefined || kinds.length === 0) {
+    return true;
+  }
+  return signal.kind === "resync" || kinds.includes(signal.kind);
+}
+
+/**
+ * Subscribes to the same-origin `/live/changes` SSE relay while the tab is
+ * visible; the 30 s poll stays as the fallback. Every parsed signal that
+ * matches `options.kinds` schedules one debounced `router.refresh()` (a
+ * `resync` refreshes immediately); a burst of signals causes one refresh,
+ * not one per signal. With `enabled: false` no `EventSource` is opened and no
+ * listener is registered.
+ */
+export function useChangeSignals(
+  options?: { readonly kinds?: readonly string[]; readonly enabled?: boolean },
+): void {
   const router = useRouter();
+  const kinds = options?.kinds;
+  const enabled = options?.enabled ?? true;
   useEffect(() => {
-    if (typeof EventSource === "undefined") {
+    if (!enabled || typeof EventSource === "undefined") {
       return;
     }
 
@@ -72,7 +93,7 @@ export function useChangeSignals(): void {
           return;
         }
         const signal = parseSignalData(event.data);
-        if (signal !== null) {
+        if (signal !== null && matchesSignalKind(signal, kinds)) {
           scheduleRefresh(refreshDelayMs(signal.kind));
         }
       };
@@ -111,5 +132,5 @@ export function useChangeSignals(): void {
       }
       closeSource();
     };
-  }, [router]);
+  }, [router, enabled, kinds]);
 }

@@ -1,19 +1,42 @@
+"use client";
+
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
-import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { Badge, EmptyState, PageHeader, RouteChip, Select } from "@fleet/ui";
 import type { TodoData } from "./live";
 import {
   TODO_GROUPS,
   TODO_GROUP_TITLES,
+  TODO_KIND_FILTERS,
+  filterTodoEntries,
   groupTodoEntries,
   todoAgeText,
   todoClosedByText,
+  todoProjects,
+  todoRefreshSource,
   todoRowHref,
   todoRowLabel,
   todoUnreadSources,
+  type TodoKindFilter,
 } from "./todo-model";
+import { useAutoRefresh } from "../lanes/use-auto-refresh";
+import { useChangeSignals } from "../lanes/use-change-signals";
 import classes from "./todo.module.css";
 
 export function TodoView({ data }: { data: TodoData }) {
+  const refresh = todoRefreshSource(
+    data.view,
+    data.view === "error" ? data.reason : undefined,
+  );
+  useAutoRefresh(refresh.source, refresh.fallbackReason);
+  useChangeSignals({
+    kinds: ["owner-item", "question"],
+    enabled: data.view !== "not-configured",
+  });
+
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [kindFilter, setKindFilter] = useState<TodoKindFilter>("all");
+
   if (data.view === "empty") {
     return (
       <div className={classes.page}>
@@ -49,31 +72,27 @@ export function TodoView({ data }: { data: TodoData }) {
   }
 
   const list = data.list;
-  const groups = groupTodoEntries(list.entries);
+  const projects = todoProjects(list.entries);
+  const visible = filterTodoEntries(list.entries, {
+    project: projectFilter,
+    kind: kindFilter,
+  });
+  const hiddenCount = list.entries.length - visible.length;
+  const groups = groupTodoEntries(visible);
   const unread = todoUnreadSources(list);
 
-  return (
-    <div className={classes.page}>
-      <PageHeader
-        title="To-do"
-        description="What is waiting on the owner, read from GET /v1/todo. Read-only: nothing here merges, decides, approves or grants anything."
-        actions={
-          <RouteChip>
-            live · GET /v1/todo · {list.entries.length} rows
-          </RouteChip>
-        }
+  let body: ReactNode;
+  if (list.entries.length === 0) {
+    body = <EmptyState title="No owner to-dos are recorded on this station." />;
+  } else if (visible.length === 0) {
+    body = (
+      <EmptyState
+        title={`The filter hides ${hiddenCount}.`}
+        description="Nothing matches the active project or kind filter."
       />
-      {typeof list.parksWithoutItem === "number" &&
-      list.parksWithoutItem > 0 ? (
-        <p className={classes.muted}>
-          {list.parksWithoutItem} parks without an owner item: see the board
-        </p>
-      ) : null}
-      {!list.complete ? (
-        <p className={classes.muted}>
-          Unread sources: {unread.join(", ")}
-        </p>
-      ) : null}
+    );
+  } else {
+    body = (
       <div className={classes.groups}>
         {TODO_GROUPS.map((group) => (
           <section key={group} className={classes.group}>
@@ -114,6 +133,68 @@ export function TodoView({ data }: { data: TodoData }) {
           </section>
         ))}
       </div>
+    );
+  }
+
+  return (
+    <div className={classes.page}>
+      <PageHeader
+        title="To-do"
+        description="What is waiting on the owner, read from GET /v1/todo. Read-only: nothing here merges, decides, approves or grants anything."
+        actions={
+          <RouteChip>
+            live · GET /v1/todo · {list.entries.length} rows
+          </RouteChip>
+        }
+      />
+      {typeof list.parksWithoutItem === "number" &&
+      list.parksWithoutItem > 0 ? (
+        <p className={classes.muted}>
+          {list.parksWithoutItem} parks without an owner item: see the board
+        </p>
+      ) : null}
+      {!list.complete ? (
+        <p className={classes.muted}>
+          Unread sources: {unread.join(", ")}
+        </p>
+      ) : null}
+      <div className={classes.tools}>
+        <Select
+          label="Project"
+          inline
+          value={projectFilter}
+          onChange={(e) => setProjectFilter(e.target.value)}
+          aria-label="project filter"
+        >
+          <option value="all">All projects</option>
+          {projects.map((project) => (
+            <option key={project} value={project}>
+              {project}
+            </option>
+          ))}
+        </Select>
+        <Select
+          label="Kind"
+          inline
+          value={kindFilter}
+          onChange={(e) =>
+            setKindFilter(e.target.value as TodoKindFilter)
+          }
+          aria-label="kind filter"
+        >
+          {TODO_KIND_FILTERS.map((kind) => (
+            <option key={kind} value={kind}>
+              {kind}
+            </option>
+          ))}
+        </Select>
+        {hiddenCount > 0 && list.entries.length > 0 ? (
+          <span className={classes.filterNote} aria-live="polite">
+            The filter hides {hiddenCount}.
+          </span>
+        ) : null}
+      </div>
+      {body}
     </div>
   );
 }
