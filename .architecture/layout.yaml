@@ -1,0 +1,9 @@
+# Explicit layout for the architecture linter.
+# Without this file the linter falls back to defaults and parses every TS file
+# in the tree (including build output under dist/), which exceeds the linter
+# runner's fixed time budget. A dedicated tsconfig scoped to workspace source
+# keeps the scan within budget and excludes generated artifacts.
+tsconfig: tsconfig.lint.json
+layers:
+  - domain
+  - application

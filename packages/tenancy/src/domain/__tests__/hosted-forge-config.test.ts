@@ -143,15 +143,13 @@ describe("validateHostedForgeConfig", () => {
   it("refuses Proxy inputs via required isProxy detector without running traps", () => {
     const proxy = new Proxy({ ...MINIMAL }, {});
     assertRefused(validateHostedForgeConfig(proxy), "invalid-forge-config");
-    let trapRan = false;
     const trapping = new Proxy({ ...MINIMAL }, {
-      get() {
-        trapRan = true;
-        return 1;
+      ownKeys() {
+        throw new Error("trap must never run");
       },
     });
-    expect(() => validateHostedForgeConfig(trapping)).not.toThrow();
-    expect(trapRan).toBe(false);
+    const trappingResult = validateHostedForgeConfig(trapping);
+    assertRefused(trappingResult, "invalid-forge-config");
   });
 
   it("refuses missing or non-function isProxy detector", () => {
@@ -275,6 +273,9 @@ describe("validateHostedForgeConfig", () => {
       "https://api.github.com/path?x=1",
       " https://api.github.com",
       "https://api.github.com ",
+      "https://api.github.com\u0007",
+      "https://api.github.com\f",
+      "https://api.github.com\u007f",
       "",
       123,
     ]) {
@@ -286,6 +287,7 @@ describe("validateHostedForgeConfig", () => {
   it("imports nothing from @fleet/installation or node builtins", () => {
     expect(SOURCE).not.toContain("@fleet/installation");
     expect(SOURCE).not.toContain("packages/installation");
-    expect(SOURCE).not.toMatch(/from ["']node:/);
+    // Absence of ANY node: specifier, whatever the import form.
+    expect(SOURCE).not.toMatch(/["']node:/);
   });
 });

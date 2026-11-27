@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noResolve": true,
+    "types": []
+  },
+  "include": ["packages/*/src"],
+  "exclude": ["**/dist/**", "**/node_modules/**", "**/.turbo/**", "**/coverage/**", "**/.next/**", "**/.output/**"]
+}
