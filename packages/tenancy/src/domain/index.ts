@@ -3,6 +3,7 @@
 export * from "./admission.js";
 export * from "./api-token.js";
 export * from "./entities/index.js";
+export * from "./hosted-forge-config.js";
 export * from "./role-scopes.js";
 export * from "./sign-in-link.js";
 export * from "./value-objects/index.js";
