@@ -153,7 +153,7 @@ monorepo:
             "sync": "hexagen sync",
             "sync:dry": "hexagen sync --dry-run",
             "sync:check": "hexagen sync --check --allow-dirty",
-            "lint:arch": "hexagen arch validate",
+            "lint:arch": "hexagen-lint",
             "format": "prettier --write \"**/*.{ts,tsx,json,yaml,md}\""
           },
           "devDependencies": {
