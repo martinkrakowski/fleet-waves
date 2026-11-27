@@ -112,12 +112,18 @@ describe("opt-in containment roots of the routes", () => {
   });
 
   it("/brief opts in on its root element", () => {
-    const brief = read("brief", "page.tsx");
+    const brief = read("brief", "brief-view.tsx");
     expect(
       brief.match(
-        /<div\s*\n\s*className=\{\[styles\.stack, styles\.view\][\s\S]*?data-contained-scroll\s*\n\s*>/,
+        /<div\s*\n?\s*className=\{\[styles\.stack, styles\.view\][\s\S]*?data-contained-scroll\s*\n?\s*>/,
       ),
     ).toBeTruthy();
+  });
+
+  it("/brief is a dynamic server page, not a client component", () => {
+    const page = read("brief", "page.tsx");
+    expect(page).toContain('export const dynamic = "force-dynamic"');
+    expect(page).not.toContain('"use client"');
   });
 
   it("/projects opts in on its root element", () => {
@@ -173,12 +179,11 @@ describe("keyboard-accessible scroll regions", () => {
   });
 
   it("names the brief work-order list and detail column", () => {
-    const card = read("brief", "components", "work-order-list-card.tsx");
+    const brief = read("brief", "brief-view.tsx");
     expectScrollRegion(
-      openingTag(card, /<CardBody[^>]*styles\.woScroll[^>]*>/, "brief work-order scroll body"),
+      openingTag(brief, /<CardBody[^>]*styles\.woScroll[^>]*>/, "brief work-order scroll body"),
       "Work orders",
     );
-    const brief = read("brief", "page.tsx");
     expectScrollRegion(
       openingTag(brief, /<div[^>]*styles\.detail[^>]*>/, "brief detail column"),
       "Brief detail",

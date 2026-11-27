@@ -258,3 +258,26 @@
 .sectionGap {
   margin-top: var(--space-4);
 }
+
+.detailBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* Read-only CLI commands shown in place of pretend action buttons. */
+.cli {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  overflow: auto;
+  margin: 0 0 var(--space-3);
+}
+
+/* A link styled like the old work-order item: selection is navigation. */
+a.woItem {
+  text-decoration: none;
+}

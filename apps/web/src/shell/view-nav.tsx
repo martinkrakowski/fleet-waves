@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-// "sample" marks views that show sample data only; Lanes, Projects, Attempt and Questions read the API when configured.
+// "sample" marks views that show sample data only; Lanes, Projects, Attempt, Questions and Brief read the API when configured.
 const VIEWS = [
   {
     href: "/lanes",
@@ -74,7 +74,7 @@ const VIEWS = [
   {
     href: "/brief",
     label: "Brief",
-    sample: true,
+    sample: false,
     icon: (
       <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M7 3h7l4 4v14H7z" />

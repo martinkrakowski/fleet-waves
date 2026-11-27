@@ -20,16 +20,11 @@ function entryText(nav: string, href: string): string {
 describe("View nav P12 sample labels", () => {
   const viewNav = read(SHELL_DIR, "view-nav.tsx");
   const sidebar = read(SHELL_DIR, "sidebar.tsx");
-  const briefPage = read(APP_DIR, "brief", "page.tsx");
-  const frozenCard = read(
-    APP_DIR,
-    "brief",
-    "components",
-    "frozen-brief-card.tsx",
-  );
+  const briefView = read(APP_DIR, "brief", "brief-view.tsx");
+  const mapBrief = read(APP_DIR, "brief", "map-brief.ts");
 
-  it("marks Brief and Knowledge as sample", () => {
-    expect(entryText(viewNav, "/brief")).toContain("sample: true");
+  it("keeps Knowledge marked as sample and Brief unmarked", () => {
+    expect(entryText(viewNav, "/brief")).toContain("sample: false");
     expect(entryText(viewNav, "/knowledge")).toContain("sample: true");
   });
 
@@ -50,10 +45,15 @@ describe("View nav P12 sample labels", () => {
     expect(viewNav).toContain('" (sample data)"');
   });
 
-  it("labels the /brief freeze digest as sample", () => {
-    expect(briefPage).not.toContain("`sha256:");
-    expect(briefPage).toContain("sample:");
-    expect(frozenCard).toContain("sample digest <b>{digest}</b>");
+  it("never invents a freeze digest and renders 'not recorded' when absent", () => {
+    // The view renders the recorded digest only, through formatBriefDigest;
+    // neither file ever invents a sha256: or sample: prefix.
+    expect(briefView).toContain("formatBriefDigest(attempt.briefDigest)");
+    expect(mapBrief).toContain('"not recorded"');
+    expect(briefView).not.toContain("sha256:");
+    expect(mapBrief).not.toContain("sha256:");
+    expect(briefView).not.toContain("sample:");
+    expect(mapBrief).not.toContain("sample:");
   });
 
   it("updates the rail footer", () => {
