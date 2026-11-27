@@ -46,7 +46,14 @@ export function briefDataFromEnvelope(
   if (typeof envelope !== "object" || envelope === null || Array.isArray(envelope)) {
     return unexpected;
   }
-  const code = (envelope as { code?: unknown }).code;
+  // Read `code` only through its own data-property descriptor so an accessor
+  // (own or inherited) is never invoked; an accessor or absent `code` is an
+  // unexpected shape, not a value to test.
+  const codeDescriptor = Object.getOwnPropertyDescriptor(envelope as Record<string, unknown>, "code");
+  if (codeDescriptor === undefined || codeDescriptor.get !== undefined || codeDescriptor.set !== undefined) {
+    return unexpected;
+  }
+  const code = codeDescriptor.value;
   if (typeof code !== "string") {
     return unexpected;
   }

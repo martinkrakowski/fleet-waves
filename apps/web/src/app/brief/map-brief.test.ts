@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { WorkOrderBriefEntry } from "./brief-wire";
 import {
   MAX_WORK_ORDER_ENTRIES,
+  MAX_WORK_ORDER_LIST_LENGTH,
+  MAX_WORK_ORDER_STRING_LENGTH as MAX_LENGTH,
   formatBriefDigest,
   parseWorkOrderBriefListEnvelope,
   selectWorkOrderEntry,
 } from "./map-brief";
+
+const MAX_LIST = MAX_WORK_ORDER_LIST_LENGTH;
 import { WORK_ORDER_BRIEF_LIST_FIXTURE } from "./fixture";
 
 function baseWorkOrder(): Record<string, unknown> {
@@ -196,6 +200,54 @@ describe("parseWorkOrderBriefListEnvelope", () => {
       },
     };
     expect(parseWorkOrderBriefListEnvelope(atBound)).not.toBeNull();
+  });
+
+  it("refuses missing required entry and attempt fields", () => {
+    const noAttempt = envelope({ latestAttempt: undefined });
+    expect(parseWorkOrderBriefListEnvelope(noAttempt)).toBeNull();
+    const noMarkdown = envelope({ briefMarkdown: undefined });
+    expect(parseWorkOrderBriefListEnvelope(noMarkdown)).toBeNull();
+    const noRefs = envelope({
+      latestAttempt: { ...baseAttempt(), ownerDecisionReferences: undefined },
+    });
+    expect(parseWorkOrderBriefListEnvelope(noRefs)).toBeNull();
+  });
+
+  it("refuses oversized nullable strings and oversized string lists", () => {
+    const longOutcome = envelope({
+      latestAttempt: { ...baseAttempt(), outcome: "x".repeat(MAX_LENGTH + 1) },
+    });
+    expect(parseWorkOrderBriefListEnvelope(longOutcome)).toBeNull();
+    const longDigest = envelope({
+      latestAttempt: { ...baseAttempt(), briefDigest: "x".repeat(MAX_LENGTH + 1) },
+    });
+    expect(parseWorkOrderBriefListEnvelope(longDigest)).toBeNull();
+    const longList = envelope({
+      workOrder: {
+        ...baseWorkOrder(),
+        ownedPaths: Array.from({ length: MAX_LIST + 1 }, () => "apps/web"),
+      },
+    });
+    expect(parseWorkOrderBriefListEnvelope(longList)).toBeNull();
+  });
+
+  it("refuses accessor array elements and inherited getters without invoking them", () => {
+    let invoked = false;
+    const element: unknown[] = [];
+    Object.defineProperty(element, 0, {
+      get() {
+        invoked = true;
+        return "apps/web";
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const getterElement = envelope({ workOrder: { ...baseWorkOrder(), ownedPaths: element } });
+    expect(parseWorkOrderBriefListEnvelope(getterElement)).toBeNull();
+    expect(invoked).toBe(false);
+    const inherited = Object.create({ code: "OK" }) as Record<string, unknown>;
+    inherited.result = { entries: [] };
+    expect(parseWorkOrderBriefListEnvelope(inherited)).toBeNull();
   });
 
   it("refuses wrong primitives instead of coercing defaults", () => {

@@ -20,9 +20,17 @@ export const MAX_WORK_ORDER_ENTRIES = 500;
 export const MAX_WORK_ORDER_STRING_LENGTH = 2_000;
 export const MAX_WORK_ORDER_LIST_LENGTH = 50;
 
-/** Strict record check: arrays, primitives and `null` are never records. */
+/**
+ * Strict record check: arrays, primitives and `null` are never records, and a
+ * record with an exotic prototype is refused too — an inherited accessor
+ * otherwise resolves on every plain field read below.
+ */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -56,6 +64,33 @@ function parseNonEmptyString(value: unknown, bound?: number): string | null {
 }
 
 /**
+ * A string that may be empty but is still bounded: used for nullable fields
+ * (`outcome`, `briefDigest`) so oversized wire values are refused instead of
+ * carried through the length bound.
+ */
+function parseNullableBoundedString(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_WORK_ORDER_STRING_LENGTH) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * True when any element of the array sits on an accessor: reading such an
+ * element (e.g. through `for...of`) would invoke its getter, so the array is
+ * refused instead of walked.
+ */
+function hasAccessorElement(array: readonly unknown[]): boolean {
+  for (let index = 0; index < array.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(array, index);
+    if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Parse a string-list field: it must be a dense (non-sparse) array of bound
  * strings, never absent and never coerced from a wrong type.
  */
@@ -67,6 +102,12 @@ function parseStringList(
   }
   if (Object.keys(value).length !== value.length) {
     // A sparse array (a hole, an own "length" property or trailing keys).
+    return null;
+  }
+  if (value.length > MAX_WORK_ORDER_LIST_LENGTH) {
+    return null;
+  }
+  if (hasAccessorElement(value)) {
     return null;
   }
   const out: string[] = [];
@@ -182,20 +223,23 @@ function parseAttemptSummary(value: unknown): AttemptBriefSummary | null {
   ) {
     return null;
   }
-  const outcome = value.outcome;
-  if (outcome !== null && typeof outcome !== "string") {
+  const outcome = parseNullableBoundedString(value.outcome);
+  if (value.outcome !== null && outcome === null) {
     return null;
   }
-  const briefDigest = value.briefDigest;
-  if (briefDigest !== null && typeof briefDigest !== "string") {
+  const briefDigest = parseNullableBoundedString(value.briefDigest);
+  if (value.briefDigest !== null && briefDigest === null) {
     return null;
   }
-  // ownerDecisionReferences: absent or null reads "unknown" (null); a present
-  // value must be a dense list of strings — never a default list.
-  const references = value.ownerDecisionReferences;
+  // ownerDecisionReferences is a required wire field: absent (`undefined`)
+  // is a malformed record, `null` reads "unknown", and a present value must
+  // be a dense, bounded list of strings — never a default list.
+  if (value.ownerDecisionReferences === undefined) {
+    return null;
+  }
   let ownerDecisionReferences: readonly string[] | null = null;
-  if (references !== undefined && references !== null) {
-    const parsed = parseStringList(references);
+  if (value.ownerDecisionReferences !== null) {
+    const parsed = parseStringList(value.ownerDecisionReferences);
     if (parsed === null) {
       return null;
     }
@@ -224,18 +268,21 @@ function parseBriefEntry(value: unknown): WorkOrderBriefEntry | null {
   if (workOrder === null) {
     return null;
   }
+  // `latestAttempt` and `briefMarkdown` are required wire fields: absent
+  // (`undefined`) is malformed, `null` is a recorded "nothing yet".
+  if (value.latestAttempt === undefined || value.briefMarkdown === undefined) {
+    return null;
+  }
   let latestAttempt: AttemptBriefSummary | null = null;
-  if (value.latestAttempt !== null && value.latestAttempt !== undefined) {
+  if (value.latestAttempt !== null) {
     latestAttempt = parseAttemptSummary(value.latestAttempt);
     if (latestAttempt === null) {
       return null;
     }
   }
   const briefMarkdown =
-    value.briefMarkdown === undefined || value.briefMarkdown === null
-      ? null
-      : parseNonEmptyString(value.briefMarkdown);
-  if (value.briefMarkdown !== undefined && value.briefMarkdown !== null && briefMarkdown === null) {
+    value.briefMarkdown === null ? null : parseNonEmptyString(value.briefMarkdown);
+  if (value.briefMarkdown !== null && briefMarkdown === null) {
     return null;
   }
   return { workOrder, latestAttempt, briefMarkdown };
@@ -265,6 +312,9 @@ export function parseWorkOrderBriefListEnvelope(
     return null;
   }
   if (entries.length > MAX_WORK_ORDER_ENTRIES) {
+    return null;
+  }
+  if (hasAccessorElement(entries)) {
     return null;
   }
   const parsed: WorkOrderBriefEntry[] = [];
