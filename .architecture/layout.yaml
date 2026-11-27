@@ -1,0 +1,4 @@
+# Scope map for hexagen-lint. `tsconfig` keeps the lint program to workspace
+# sources instead of tsconfig.base.json's implicit "every file under the root",
+# which made `hexagen arch validate` exceed its fixed 30s budget on this host.
+tsconfig: .architecture/tsconfig.lint.json
