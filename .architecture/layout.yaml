@@ -1,0 +1,88 @@
+tsconfig: .architecture/tsconfig.arch.json
+contexts:
+  api:
+    root: apps/api
+  cli:
+    root: apps/cli
+  mcp:
+    root: apps/mcp
+  web:
+    root: apps/web
+  billing:
+    root: packages/billing
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  brief-knowledge:
+    root: packages/brief-knowledge
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  cloud-runtime:
+    root: packages/cloud-runtime
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  evidence-and-acceptance:
+    root: packages/evidence-and-acceptance
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  installation:
+    root: packages/installation
+  merge-coordination:
+    root: packages/merge-coordination
+    layers:
+      domain:
+        - src/domain
+  onboarding:
+    root: packages/onboarding
+  operator-coordination:
+    root: packages/operator-coordination
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  shared:
+    root: packages/shared
+  tenancy:
+    root: packages/tenancy
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure
+  tooling:
+    root: packages/tooling
+  ui:
+    root: packages/ui
+  work-execution:
+    root: packages/work-execution
+    layers:
+      domain:
+        - src/domain
+      application:
+        - src/application
+      infrastructure:
+        - src/infrastructure

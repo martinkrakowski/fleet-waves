@@ -129,6 +129,16 @@ function isValidIsoTimestamp(text: string): boolean {
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
     return false;
   }
+  // The timezone offset must itself be a valid ISO-8601 offset: hours
+  // 00-23 and minutes 00-59. "+99:99" passes the regex alone, so the
+  // components are validated here too. O(1).
+  if (text.length > 19) {
+    const offsetHour = Number(text.slice(text.length - 5, text.length - 3));
+    const offsetMinute = Number(text.slice(text.length - 2));
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return false;
+    }
+  }
   const utc = new Date(Date.UTC(year, month - 1, day));
   return (
     utc.getUTCFullYear() === year
