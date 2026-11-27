@@ -129,10 +129,12 @@ function isValidIsoTimestamp(text: string): boolean {
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
     return false;
   }
-  // The timezone offset must itself be a valid ISO-8601 offset: hours
-  // 00-23 and minutes 00-59. "+99:99" passes the regex alone, so the
-  // components are validated here too. O(1).
-  if (text.length > 19) {
+  // A numeric offset must itself be a valid ISO-8601 offset: hours 00-23
+  // and minutes 00-59. "+99:99" passes the regex alone, so the components
+  // are validated here too. Only apply this when the timestamp actually
+  // ends in a numeric offset — a `Z` suffix (with or without fractional
+  // seconds) has none. O(1).
+  if (text.charCodeAt(text.length - 6) === 0x2b /* + */ || text.charCodeAt(text.length - 6) === 0x2d /* - */) {
     const offsetHour = Number(text.slice(text.length - 5, text.length - 3));
     const offsetMinute = Number(text.slice(text.length - 2));
     if (offsetHour > 23 || offsetMinute > 59) {

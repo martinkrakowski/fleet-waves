@@ -203,13 +203,21 @@ describe("decideMigrationRun", () => {
   });
 
   it("refuses invalid appliedAtIso timestamps such as non-date strings and impossible calendar dates", () => {
-    for (const bad of ["", "not-a-date", "2026-01-02 03:04:05Z", "2026-02-30T00:00:00Z", "2026-01-02T24:00:00Z", "2026-01-02T03:60:00Z", "2026-01-02T03:04:05+99:99", "2026-01-02T03:04:05-25:61"]) {
+    for (const bad of ["", "not-a-date", "2026-01-02 03:04:05Z", "2026-02-30T00:00:00Z", "2026-01-02T24:00:00Z", "2026-01-02T03:60:00Z", "2026-01-02T03:04:05+99:99", "2026-01-02T03:04:05-25:61", "2026-01-02T03:04:05.123456+99:99", "2026-01-02T03:04:05.123456-25:61"]) {
       expect(decideMigrationRun([applied("0001_init", CHECKSUM_A, bad)], [], isProxy)).toEqual({
         ok: false,
         reason: "invalid-input",
         field: "applied",
       });
     }
+    // Fractional seconds with a `Z` suffix have no numeric offset to
+    // validate; they must not be refused for parsing fractional digits
+    // as an offset hour.
+    expect(decideMigrationRun(
+      [applied("0001_init", CHECKSUM_A, "2026-01-02T03:04:05.123456Z")],
+      [available("0001_init", CHECKSUM_A)],
+      isProxy,
+    ).ok).toBe(true);
     expect(
       decideMigrationRun([applied("0001_init", CHECKSUM_A, "2026-01-02T03:04:05Z")], [], isProxy).ok,
     ).toBe(false);
