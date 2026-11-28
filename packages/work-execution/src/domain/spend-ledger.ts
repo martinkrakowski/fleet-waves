@@ -320,7 +320,7 @@ export function buildSpendLedgerRow(input: {
     if (usage === null) {
       return null;
     }
-    const model = isTelemetryModelId(usage.model) ? usage.model : null;
+    const model = typeof usage.model === 'string' && isTelemetryModelId(usage.model) ? usage.model : null;
     if (model === null) {
       return null;
     }

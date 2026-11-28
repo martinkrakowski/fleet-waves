@@ -533,7 +533,8 @@ describe('decideProviderBudget', () => {
     expect(decideProviderBudget({ budget, summary: minimal })).toEqual(unknown);
     const good = summariseSpendMonth([row({ attempt: { id: 'a1' }, costUsd: 0.25 })], '2026-11');
     if (!good.ok) throw new Error('expected a readable summary');
-    const { seats: _seats, ...withoutSeats } = good.summary;
+    const withoutSeats: Record<string, unknown> = { ...good.summary };
+    delete withoutSeats.seats;
     expect(decideProviderBudget({ budget, summary: { ok: true, summary: withoutSeats } as unknown as SpendMonthSummaryResult })).toEqual(unknown);
     expect(decideProviderBudget({ budget, summary: { ok: true, summary: { ...good.summary, extra: 1 } } as unknown as SpendMonthSummaryResult })).toEqual(unknown);
     expect(decideProviderBudget({ budget, summary: { ok: true, summary: { ...good.summary, rowCount: -1 } } as unknown as SpendMonthSummaryResult })).toEqual(unknown);
