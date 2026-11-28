@@ -105,6 +105,10 @@ describe("oauth-callback module purity", () => {
     expect(SOURCE).toMatch(/maxArrayLength: 0/);
     expect(SOURCE).toMatch(/maxNodes: 8/);
     expect(SOURCE).toMatch(/maxNodes: 16/);
+    // The detector must never default to one that detects nothing: an
+    // absent detector must refuse.
+    expect(SOURCE).not.toMatch(/NO_DETECTOR/);
+    expect(SOURCE).not.toMatch(/\(\) => false/);
   });
 
   it("keeps the digest comparison at a fixed 64-iteration constant-time shape", () => {
@@ -132,8 +136,14 @@ describe("parseOAuthPendingState", () => {
     expect(result).toEqual({ ok: true, value: record });
   });
 
-  it("accepts an absent detector as no detection and refuses a non-function detector", () => {
-    expect(parseOAuthPendingState(pendingRecord())).toEqual({ ok: true, value: pendingRecord() });
+  it("refuses an absent detector and a non-function detector — a transparent Proxy must never be accepted for lack of detection", () => {
+    // An absent detector must refuse, never default to a detector that
+    // detects nothing: a Proxy around a valid record would otherwise run
+    // its reflection traps and be accepted.
+    expect(parseOAuthPendingState(pendingRecord(), undefined as never)).toEqual({
+      ok: false,
+      reason: "invalid-pending",
+    });
     for (const detector of [42, "no", null, true]) {
       expect(parseOAuthPendingState(pendingRecord(), detector as never)).toEqual({
         ok: false,
@@ -399,10 +409,10 @@ describe("decideOAuthCallback", () => {
     });
   });
 
-  it("accepts an absent detector and refuses a non-function detector as invalid-input", () => {
-    expect(decideOAuthCallback(callbackInput())).toEqual({
-      outcome: "accepted",
-      organizationId: "org-1",
+  it("refuses an absent detector and a non-function detector as invalid-input", () => {
+    expect(decideOAuthCallback(callbackInput(), undefined as never)).toEqual({
+      outcome: "refused",
+      reason: "invalid-input",
     });
     for (const detector of [42, "no", null, true]) {
       expect(decideOAuthCallback(callbackInput(), detector as never)).toEqual({

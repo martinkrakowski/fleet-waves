@@ -96,18 +96,15 @@ const CALLBACK_LIMITS = {
   maxStringLength: MAX_STRING_LENGTH,
 };
 
-/** A detector that detects nothing, used when the caller supplies none. */
-const NO_DETECTOR: IsProxy = () => false;
-
 /**
- * Resolve the optional positional detector: absent means no detection, a
- * non-function is refused. A detector that throws surfaces through
- * `snapshotPlainData` as `detector-threw` and is refused. Cost bound: O(1).
+ * Resolve the required positional detector: absent or non-function is
+ * refused. There is deliberately no default: a detector that detects
+ * nothing would let a transparent Proxy around a valid pending record run
+ * its reflection traps and be accepted. A detector that throws surfaces
+ * through `snapshotPlainData` as `detector-threw` and is refused. Cost
+ * bound: O(1).
  */
 function resolveDetector(isProxy: unknown): IsProxy | null {
-  if (isProxy === undefined) {
-    return NO_DETECTOR;
-  }
   if (typeof isProxy !== "function") {
     return null;
   }
@@ -185,13 +182,16 @@ function validatePendingFields(snap: Record<string, unknown>): boolean {
 /**
  * Parse one untrusted stored pending-state record. The record is read once
  * through `snapshotPlainData` (getters never run, Proxies are refused via
- * the injected detector — absent means no detection), its exact own keys are
+ * the injected detector — the detector is required and an absent or
+ * non-function one is refused), its exact own keys are
  * screened with `checkSnapshotKeys` in one enumeration, and every field is
  * validated before a record is produced. Returns
  * `{ ok: false, reason: "invalid-pending" }` on every hostile or malformed
  * shape, never a throw.
  */
-export function parseOAuthPendingState(raw: unknown, isProxy?: IsProxy): OAuthPendingStateParseResult {
+export function parseOAuthPendingState(raw: unknown, isProxy: IsProxy): OAuthPendingStateParseResult {
+  // The detector is required: an absent or non-function one must refuse
+  // rather than select a detector that detects nothing.
   const detector = resolveDetector(isProxy);
   if (detector === null) {
     return INVALID_PENDING;
@@ -272,7 +272,7 @@ function validateCallbackFields(snap: Record<string, unknown>): boolean {
  * 6. a missing authorization code is `missing-code`;
  * 7. otherwise the callback is accepted for `pending.organizationId`.
  */
-export function decideOAuthCallback(input: unknown, isProxy?: IsProxy): OAuthCallbackDecision {
+export function decideOAuthCallback(input: unknown, isProxy: IsProxy): OAuthCallbackDecision {
   const detector = resolveDetector(isProxy);
   if (detector === null) {
     return { outcome: "refused", reason: "invalid-input" };
