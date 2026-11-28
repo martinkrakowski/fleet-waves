@@ -382,6 +382,21 @@ describe('LanePlan and PlannedLane featureSet and rollupOf (PV1)', () => {
     expect(record.featureSet?.title).toBe('Login flow');
   });
 
+  it('toRecord returns a fresh featureSet copy; mutating it leaves the stored value unchanged', () => {
+    const sidecar = sidecarWith((root) => { root.featureSet = { id: 'fs.login', title: 'Login flow' }; });
+    const plan = LanePlan.fromSidecar(sidecar, { digest: 'a'.repeat(64), importedAtIso: '2026-10-27T12:00:00.000Z' });
+    if (!plan.success) throw new Error('fixture must store');
+    const firstRecord = plan.value.toRecord();
+    expect(firstRecord.featureSet).toEqual({ id: 'fs.login', title: 'Login flow' });
+    (firstRecord.featureSet as { title: string }).title = 'mutated';
+    (firstRecord.featureSet as { id: string }).id = 'mutated.id';
+    // The stored aggregate keeps the original values.
+    expect(plan.value.getFeatureSet()).toEqual({ id: 'fs.login', title: 'Login flow' });
+    const secondRecord = plan.value.toRecord();
+    expect(secondRecord.featureSet).toEqual({ id: 'fs.login', title: 'Login flow' });
+    expect(secondRecord.featureSet).not.toBe(firstRecord.featureSet);
+  });
+
   it('PlannedLane.isRollup is true exactly when rollupOf is true', () => {
     const record = structuredClone(storedRecord());
     const laneRecord = record.lanes[0];
@@ -407,14 +422,50 @@ describe('LanePlan and PlannedLane featureSet and rollupOf (PV1)', () => {
     [{}, 'LanePlan featureSet: must have exactly id and title'],
     [{ id: '-fs', title: 'T' }, 'LanePlan featureSet.id: must be a feature set id'],
     [{ id: 'x'.repeat(65), title: 'T' }, 'LanePlan featureSet.id: must be a feature set id'],
+    [{ id: 42, title: 'T' }, 'LanePlan featureSet.id: must be a string'],
+    [{ id: null, title: 'T' }, 'LanePlan featureSet.id: must be a string'],
     [{ id: 'fs', title: '' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: '   ' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: 'line\nbreak' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: 'bell\u0007' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
     [{ id: 'fs', title: 'x'.repeat(121) }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
     [{ id: 'fs', title: 'bidi\u202e' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: 42 }, 'LanePlan featureSet.title: must be a string'],
   ])('refuses a stored featureSet %j with its exact message', (featureSet, expected) => {
     const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
     record.featureSet = featureSet;
     expect(createError(record)).toBe(expected);
   });
+
+  it('refuses a stored featureSet with a non-plain prototype, a symbol key, or an own __proto__ key', () => {
+    const nonPlain = Object.create({ id: 'fs', title: 'T' }) as Record<string, unknown>;
+    expect(createError(withFeatureSet(nonPlain))).toBe('LanePlan featureSet: must be an object');
+
+    const symbolKeyed = { id: 'fs', title: 'T' } as Record<string, unknown>;
+    (symbolKeyed as Record<PropertyKey, unknown>)[Symbol('extra')] = 1;
+    expect(createError(withFeatureSet(symbolKeyed))).toBe('LanePlan featureSet: must be an object');
+
+    const protoKeyed = { id: 'fs', title: 'T' } as Record<string, unknown>;
+    Object.defineProperty(protoKeyed, '__proto__', { enumerable: true, value: { polluted: true } });
+    expect(createError(withFeatureSet(protoKeyed))).toBe('LanePlan featureSet: must be an object');
+  });
+
+  it('refuses a revoked Proxy featureSet with the fixed unreadable error and never throws', () => {
+    const revokedProxy = (() => {
+      const { proxy, revoke } = Proxy.revocable({ id: 'fs', title: 'T' }, {});
+      revoke();
+      return proxy;
+    })();
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    record.featureSet = revokedProxy;
+    expect(createError(record)).toBe('LanePlan input could not be read');
+  });
+
+  function withFeatureSet(featureSet: unknown): Record<string, unknown> {
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    record.featureSet = featureSet;
+    return record;
+  }
 
   it('refuses a secret-shaped featureSet id or title without echoing it', () => {
     const secret = fakeSecretShape();

@@ -660,6 +660,24 @@ describe('parseLanePlanSidecar featureSet and rollupOf (PV1)', () => {
     expect(without.ok).toBe(true);
     if (!without.ok) return;
     const canonical = canonicalLanePlanSidecarJson(without.sidecar);
+    expect(canonical).toBe(
+      '{"schemaVersion":1,"projectId":"example-project","planId":"2026-10-27_example","revision":3,'
+      + '"doc":"docs/planning/2026-10-27_example-plan.md","lanes":['
+      + '{"laneId":"A1","renamedFrom":null,"scope":"Records","packages":["work-execution"],'
+      + '"sharedFiles":[".architecture/manifest.yaml"],"tier":2,"after":[],"decisions":["D1"],'
+      + '"status":"planned","brief":null,"mergedPr":null},'
+      + '{"laneId":"A2","renamedFrom":"A-two","scope":"Stores","packages":["work-execution"],'
+      + '"sharedFiles":[],"tier":2,"after":['
+      + '{"projectId":"example-project","planId":"2026-10-27_example","laneId":"A1"},'
+      + '{"projectId":"example-project","planId":"other-plan","laneId":"B1"},'
+      + '{"projectId":"other-project","planId":"third-plan","laneId":"C1"}],'
+      + '"decisions":[],"status":"planned","brief":".lane/brief-a2.md","mergedPr":null},'
+      + '{"laneId":"A3","renamedFrom":null,"scope":"Docs","packages":["docs"],"sharedFiles":[],'
+      + '"tier":0,"after":[],"decisions":[],"status":"dropped","brief":null,'
+      + '"mergedPr":{"repository":"example-org/example-repo","number":251}}],'
+      + '"decisions":[{"id":"D1","question":"Which store?","default":"A file store","state":"open"}],'
+      + '"exclusiveOrder":[{"file":".architecture/manifest.yaml","lanes":["A1","A2"]}]}',
+    );
     expect(canonical).not.toContain('"featureSet"');
     expect(canonical).not.toContain('"rollupOf"');
     // An explicit null / false produces the exact same canonical string.
