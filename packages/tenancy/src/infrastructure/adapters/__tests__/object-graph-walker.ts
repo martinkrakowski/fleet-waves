@@ -1,0 +1,314 @@
+/**
+ * Test-only object-graph walker for FC4B: it walks a composed tenant root
+ * and reports every repository instance reachable from it, so a test can
+ * prove that two organisations' composed roots share no repository instance.
+ *
+ * Hostile-input posture: `options` is read exactly once through a bounded
+ * `snapshotPlainData` pass (never a getter, never a Proxy trap) and screened
+ * for exact keys afterwards; every node is checked with the injected
+ * `isProxy` before any reflection, and every property is read through
+ * `Object.getOwnPropertyDescriptor` — an accessor returns a typed refusal
+ * with its getter never invoked. `visited` is a `Set<object>`, so cycles
+ * terminate and each node is inspected at most once.
+ *
+ * Cost bounds: the options snapshot is O(1) (`maxDepth: 1`, `maxKeys: 4`,
+ * `maxArrayLength: 0`, `maxNodes: 8`, `maxStringLength: 64`); the walk itself
+ * is bounded by `maxDepth` (default 6) and `maxNodes` (default 1024), so the
+ * total work is O(min(nodes, maxNodes)). No input value is ever echoed into
+ * a refusal result. Pure test helper: no Node built-ins, no I/O, no clock,
+ * no randomness, no `console.*`.
+ */
+
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+
+import type { MembershipRepositoryPort } from '../../../application/ports/out/MembershipRepositoryPort.out-port.js';
+import type { OrganizationRepositoryPort } from '../../../application/ports/out/OrganizationRepositoryPort.out-port.js';
+import { MembershipRepositoryAdapter } from '../MembershipRepositoryAdapter.adapter.js';
+import { OrganizationRepositoryAdapter } from '../OrganizationRepositoryAdapter.adapter.js';
+
+/** Any composed-root repository handle the walker can recognise. */
+export type RepositoryInstance = OrganizationRepositoryPort | MembershipRepositoryPort;
+
+/** One node-matching predicate; a node matching any predicate is reported. */
+export type RepositoryPredicate = (node: unknown) => boolean;
+
+/** Optional walk bounds; validated through `snapshotPlainData` before use. */
+export interface WalkGraphOptions {
+  readonly maxDepth?: number;
+  readonly maxNodes?: number;
+}
+
+/**
+ * The walker's typed result. A successful walk reports the distinct
+ * repository instances found, how many nodes were visited, and whether any
+ * object/function child existed beyond `maxDepth`. A refusal never echoes
+ * the offending value.
+ */
+export type WalkGraphResult =
+  | {
+      readonly ok: true;
+      readonly instances: readonly unknown[];
+      readonly visitedCount: number;
+      readonly truncatedAtDepth: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | 'invalid-root'
+        | 'invalid-bounds'
+        | 'proxy-detected'
+        | 'accessor-property'
+        | 'node-budget-exhausted';
+    };
+
+/** Fixed default walk bounds: a 6-level ceiling over at most 1024 nodes. */
+const DEFAULT_MAX_DEPTH = 6;
+const DEFAULT_MAX_NODES = 1024;
+
+/**
+ * The predicates every composed root is screened against by default: both
+ * adapter classes, so a shared membership repository is caught alongside a
+ * shared organisation repository.
+ */
+export const DEFAULT_REPOSITORY_PREDICATES: readonly RepositoryPredicate[] = [
+  (node: unknown): boolean => node instanceof OrganizationRepositoryAdapter,
+  (node: unknown): boolean => node instanceof MembershipRepositoryAdapter,
+];
+
+interface WalkBounds {
+  readonly maxDepth: number;
+  readonly maxNodes: number;
+}
+
+/**
+ * Resolve and bound-check `options` with a single bounded snapshot pass.
+ * Cost bound: O(1). Returns null for any hostile or out-of-range shape:
+ * a non-object, an array, a `__proto__` own key, an unknown key, or a
+ * `maxDepth` outside 0..32 (non-integer, NaN, Infinity, -0) or a `maxNodes`
+ * outside 1..4096.
+ */
+function resolveWalkBounds(options: unknown, isProxy: IsProxy): WalkBounds | null {
+  const snapshot = snapshotPlainData(options, isProxy, {
+    maxDepth: 1,
+    maxKeys: 4,
+    maxArrayLength: 0,
+    maxNodes: 8,
+    maxStringLength: 64,
+  });
+  if (!snapshot.ok) {
+    return null;
+  }
+  const snapped = snapshot.value;
+  if (typeof snapped !== 'object' || snapped === null || Array.isArray(snapped)) {
+    return null;
+  }
+  // `snapshotPlainData` copies an own `__proto__` key as data; screen it here.
+  if (Object.hasOwn(snapped, '__proto__')) {
+    return null;
+  }
+  const record = snapped as Record<string, unknown>;
+  for (const key of Reflect.ownKeys(record)) {
+    if (key !== 'maxDepth' && key !== 'maxNodes') {
+      return null;
+    }
+  }
+  let maxDepth = DEFAULT_MAX_DEPTH;
+  if (Object.hasOwn(record, 'maxDepth')) {
+    const value = record.maxDepth;
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      Object.is(value, -0) ||
+      value < 0 ||
+      value > 32
+    ) {
+      return null;
+    }
+    maxDepth = value;
+  }
+  let maxNodes = DEFAULT_MAX_NODES;
+  if (Object.hasOwn(record, 'maxNodes')) {
+    const value = record.maxNodes;
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      Object.is(value, -0) ||
+      value < 1 ||
+      value > 4096
+    ) {
+      return null;
+    }
+    maxNodes = value;
+  }
+  return { maxDepth, maxNodes };
+}
+
+interface WalkQueueEntry {
+  readonly node: object;
+  readonly depth: number;
+}
+
+/** A walkable node is a non-null object or function. Cost bound: O(1). */
+function isNode(candidate: unknown): candidate is object {
+  return (
+    candidate !== null &&
+    (typeof candidate === 'object' || typeof candidate === 'function')
+  );
+}
+
+type EnqueueOutcome = 'ok' | 'proxy-detected' | 'node-budget-exhausted';
+
+/**
+ * Walk the object graph rooted at `root` and report every node matching a
+ * predicate (by default both repository adapters). Never throws: every
+ * hostile or malformed input is a typed refusal. `isProxy` is a REQUIRED
+ * separate positional parameter — it is itself validated as a function —
+ * so the walk can refuse a Proxy before any reflection on it.
+ */
+export function walkRepositoryInstances(
+  root: unknown,
+  isProxy: IsProxy,
+  options?: WalkGraphOptions,
+  predicates?: readonly RepositoryPredicate[],
+): WalkGraphResult {
+  if (typeof isProxy !== 'function') {
+    return { ok: false, reason: 'invalid-bounds' };
+  }
+  let bounds: WalkBounds = { maxDepth: DEFAULT_MAX_DEPTH, maxNodes: DEFAULT_MAX_NODES };
+  if (options !== undefined) {
+    const resolved = resolveWalkBounds(options, isProxy);
+    if (resolved === null) {
+      return { ok: false, reason: 'invalid-bounds' };
+    }
+    bounds = resolved;
+  }
+  if (root === null || root === undefined || typeof root !== 'object') {
+    return { ok: false, reason: 'invalid-root' };
+  }
+  if (isProxy(root)) {
+    return { ok: false, reason: 'proxy-detected' };
+  }
+
+  const activePredicates = predicates ?? DEFAULT_REPOSITORY_PREDICATES;
+  const visited = new Set<object>();
+  const instances: unknown[] = [];
+  let truncatedAtDepth = false;
+  const queue: WalkQueueEntry[] = [{ node: root, depth: 0 }];
+  visited.add(root);
+
+  /** Check, mark and queue one candidate child. Cost bound: O(1). */
+  const enqueue = (candidate: unknown, depth: number): EnqueueOutcome => {
+    if (!isNode(candidate)) {
+      return 'ok';
+    }
+    if (isProxy(candidate)) {
+      return 'proxy-detected';
+    }
+    if (visited.has(candidate)) {
+      return 'ok';
+    }
+    if (visited.size >= bounds.maxNodes) {
+      return 'node-budget-exhausted';
+    }
+    visited.add(candidate);
+    queue.push({ node: candidate, depth });
+    return 'ok';
+  };
+
+  /** Offer one descriptor value as a child, honouring the depth bound. */
+  const offer = (candidate: unknown, childDepth: number): EnqueueOutcome => {
+    if (!isNode(candidate)) {
+      return 'ok';
+    }
+    if (childDepth > bounds.maxDepth) {
+      truncatedAtDepth = true;
+      return 'ok';
+    }
+    return enqueue(candidate, childDepth);
+  };
+
+  while (queue.length > 0) {
+    const entry = queue.shift() as WalkQueueEntry;
+    const { node, depth } = entry;
+    if (activePredicates.some((predicate) => predicate(node) === true)) {
+      instances.push(node);
+    }
+    const childDepth = depth + 1;
+
+    if (Array.isArray(node)) {
+      // A dense array's elements; holes are skipped, never read.
+      const length = node.length;
+      for (let index = 0; index < length; index++) {
+        if (!Object.hasOwn(node, index)) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(node, index);
+        if (desc === undefined) {
+          continue;
+        }
+        if ('get' in desc || 'set' in desc) {
+          return { ok: false, reason: 'accessor-property' };
+        }
+        const outcome = offer(desc.value, childDepth);
+        if (outcome !== 'ok') {
+          return { ok: false, reason: outcome };
+        }
+      }
+    } else if (node instanceof Map) {
+      // Map entries have no descriptors; keys and values are offered as-is.
+      for (const [key, value] of node as Map<unknown, unknown>) {
+        for (const candidate of [key, value]) {
+          const outcome = offer(candidate, childDepth);
+          if (outcome !== 'ok') {
+            return { ok: false, reason: outcome };
+          }
+        }
+      }
+    } else if (node instanceof Set) {
+      for (const value of node as Set<unknown>) {
+        const outcome = offer(value, childDepth);
+        if (outcome !== 'ok') {
+          return { ok: false, reason: outcome };
+        }
+      }
+    } else {
+      // Own keys only, read through descriptors so a getter never runs.
+      for (const key of Reflect.ownKeys(node)) {
+        const desc = Object.getOwnPropertyDescriptor(node, key);
+        if (desc === undefined) {
+          continue;
+        }
+        if ('get' in desc || 'set' in desc) {
+          return { ok: false, reason: 'accessor-property' };
+        }
+        const outcome = offer(desc.value, childDepth);
+        if (outcome !== 'ok') {
+          return { ok: false, reason: outcome };
+        }
+      }
+    }
+  }
+
+  return { ok: true, instances, visitedCount: visited.size, truncatedAtDepth };
+}
+
+/**
+ * The identity intersection of two instance lists: every element of `b`
+ * that is the same object (SameValueZero) as an element of `a`, each
+ * reported once. Cost bound: O(a + b) Set operations.
+ */
+export function findSharedRepositoryIdentities(
+  a: readonly unknown[],
+  b: readonly unknown[],
+): readonly unknown[] {
+  const inA = new Set(a);
+  const reported = new Set<unknown>();
+  const shared: unknown[] = [];
+  for (const item of b) {
+    if (inA.has(item) && !reported.has(item)) {
+      reported.add(item);
+      shared.push(item);
+    }
+  }
+  return shared;
+}
