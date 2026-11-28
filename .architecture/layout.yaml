@@ -1,0 +1,5 @@
+# Hexagen layout configuration. Pins the TypeScript project the architecture
+# linter loads so it scans workspace sources (never build outputs) and stays
+# inside `hexagen arch validate`'s linter budget. Context roots mirror the
+# manifest's bounded contexts, which all live at the package root.
+tsconfig: tsconfig.lint.json

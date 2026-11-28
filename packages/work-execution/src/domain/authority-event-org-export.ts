@@ -447,7 +447,14 @@ function selectSelected(
   isProxy: IsProxy,
   selectForOrg: AuthorityOrgEventSelector,
 ): { ok: true; events: readonly AuthorityOrgExportEvent[] } | { ok: false } {
-  const selectedRaw = selectForOrg(request.events, request.organizationId);
+  let selectedRaw: unknown;
+  try {
+    selectedRaw = selectForOrg(request.events, request.organizationId);
+  } catch {
+    // A throwing selector must not break the never-throws guarantee; treat
+    // its failure as a potential foreign-event leak and refuse the export.
+    return { ok: false };
+  }
   const snapshot = snapshotPlainData(selectedRaw, isProxy, AUTHORITY_ORG_EXPORT_SELECTOR_SNAPSHOT_LIMITS);
   if (!snapshot.ok || !Array.isArray(snapshot.value)) {
     return { ok: false };

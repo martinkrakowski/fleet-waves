@@ -1,0 +1,17 @@
+{
+  // Scoped project for the Hexagen architecture linter (.architecture/layout.yaml
+  // points at it). hexagen arch validate runs hexagen-lint with a 30s budget; a
+  // whole-tree tsconfig (tsconfig.base.json has no include) pulls build outputs
+  // and app sources into the parse and blows past it.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "baseUrl": ".",
+    // Resolve workspace imports to their sources so dist declaration files are
+    // never loaded into the lint project.
+    "paths": { "@fleet/*": ["packages/*/src/index.ts"] }
+  },
+  "include": ["packages/*/src/**/*"],
+  "exclude": ["node_modules", "dist", ".output", ".nitro", ".next"]
+}

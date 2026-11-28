@@ -225,6 +225,16 @@ describe('exportAuthorityEventsForOrg', () => {
     }
   });
 
+  it('refuses the whole export as foreign-event-leak when the injected selector throws instead of propagating the exception', () => {
+    const result = exportAuthorityEventsForOrg(request(), isProxy, () => {
+      throw new Error('selector exploded');
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe('foreign-event-leak');
+    }
+  });
+
   it('refuses a selector returning a hostile iterator, Proxy, forbidden own array keys, or length exceeding 50_000 as foreign-event-leak in bounded time', () => {
     const leak = () => 'foreign-event-leak' as const;
     // A hostile `[Symbol.iterator]` that would yield forever must never run.
