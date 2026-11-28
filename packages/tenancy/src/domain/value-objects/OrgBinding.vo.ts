@@ -132,9 +132,16 @@ export type OrgRecordResult<T> =
  * catch: non-plain-object roots, symbol own keys, prototype-polluting own
  * keys and array-like plain objects at any depth.
  *
- * Cost bound: O(N) bounded by `DEFAULT_PLAIN_DATA_LIMITS` (at most 4096
- * nodes, depth 16, 128 keys per object, 1024 items per array, 16384
- * characters per string).
+ * Cost bound: O(N) for the snapshot walk and copy, bounded by
+ * `DEFAULT_PLAIN_DATA_LIMITS` (at most 4096 nodes, depth 16, 1024 items per
+ * array, 16384 characters per string). Depth, node count, array length and
+ * string length are enforced before the corresponding work; the 128-keys
+ * limit is NOT: the snapshot materialises each object's full own-key list
+ * before its maxKeys check (the language has no lazy own-key enumeration),
+ * so an object carrying far more own keys than the limit costs one O(k)
+ * enumeration and one O(k) key array before it is refused as
+ * `too-many-keys`. Every per-key step after that enumeration (descriptor
+ * read, child snapshot, copy) is bounded by the limits.
  */
 function snapshotUntrustedRecord(
   record: unknown,
@@ -222,8 +229,9 @@ function resolveOrganizationField(
  * depth) are refused with `invalid-record` without throwing, invoking a
  * getter or running a Proxy trap. No rejected value is ever echoed.
  *
- * Cost bound: one O(N)-bounded snapshot walk (N <= 4096 nodes) plus O(1)
- * field checks.
+ * Cost bound: one snapshot walk bounded as `snapshotUntrustedRecord`
+ * describes (N <= 4096 nodes walked and copied, plus each object's own-key
+ * enumeration) plus O(1) field checks.
  */
 export function stampRecord<T extends Record<string, unknown>>(
   binding: unknown,
@@ -260,8 +268,9 @@ export function stampRecord<T extends Record<string, unknown>>(
  * organization is `org-mismatch`, and success returns a frozen snapshot
  * copy. No rejected value is ever echoed.
  *
- * Cost bound: one O(N)-bounded snapshot walk (N <= 4096 nodes) plus O(1)
- * field checks.
+ * Cost bound: one snapshot walk bounded as `snapshotUntrustedRecord`
+ * describes (N <= 4096 nodes walked and copied, plus each object's own-key
+ * enumeration) plus O(1) field checks.
  */
 export function assertRecordBelongs<T extends Record<string, unknown>>(
   binding: unknown,
