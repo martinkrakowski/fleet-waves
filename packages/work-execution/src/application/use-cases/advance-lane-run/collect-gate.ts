@@ -1,6 +1,7 @@
 /** The `act collect` and `act gate` steps of AdvanceLaneRunUseCase (AL-2). */
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
+import { classifyGateCommandInfrastructureFailure } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
@@ -494,6 +495,21 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-passed' };
   }
   if (verdict.verdict === 'failed') {
+    // AB-CB17B: an exit-127 gate failure is a missing gate toolchain, not a
+    // code failure. When the first acceptance command (the install step)
+    // exited 127, or every command exited 127, the run parks immediately
+    // from `gating` without advancing round or cursors; a later command's
+    // 127 after an earlier command passed stays an ordinary `gate-failed`.
+    // A malformed results array (`!infra.ok`) fails closed to the ordinary
+    // path — unknown is never treated as infrastructure failure.
+    const infra = classifyGateCommandInfrastructureFailure(verdict.results ?? []);
+    if (infra.ok && infra.infrastructureFailure) {
+      const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found');
+      if (infraRefusal !== null) {
+        return refusedResult(infraRefusal);
+      }
+      return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
+    }
     const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);

@@ -86,6 +86,7 @@ export const LANE_RUN_PARK_REASONS = [
   'step-refused',        // a keyed action was refused (prepare, collect, gate, accept, open-pr, push, merge); qualifier = the step
   'owner-merge',         // merging without a policy grant (auto-merge off or not eligible): the owner merges
   'fix-no-progress',     // a fix attempt collected at its prior's head: no change to gate or review
+  'gate-infrastructure', // the gate toolchain itself is missing (exit 127): park immediately, a resume re-gates
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 
@@ -107,6 +108,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'step-refused': 'step',
   'owner-merge': 'none',
   'fix-no-progress': 'none',
+  'gate-infrastructure': 'none',
 } as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
 
 export interface LaneRunParkRecord {

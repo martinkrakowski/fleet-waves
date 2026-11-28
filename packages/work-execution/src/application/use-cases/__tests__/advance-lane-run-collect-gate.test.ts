@@ -2865,3 +2865,93 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 });
+
+describe('gate-infrastructure parks (AB-CB17B)', () => {
+  function gateResults(exitCodes: readonly (number | null)[]): GatePredicateResult[] {
+    return exitCodes.map((exitCode, index) => ({
+      name: `command ${index + 1}: step ${index + 1}`,
+      kind: 'command' as const,
+      verdict: exitCode === 0 ? 'pass' as const : exitCode === 127 ? 'fail' as const : 'skipped' as const,
+      exitCode,
+      durationMs: 1,
+      detail: 'exit ' + String(exitCode),
+    }));
+  }
+
+  async function infraHarness(exitCodes: readonly (number | null)[]) {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    harness.setGateAnswer({ verdict: 'failed', reason: 'gate failed', results: gateResults(exitCodes) });
+    return harness;
+  }
+
+  it('test 21: an install (first command) exiting 127 parks gate-infrastructure without advancing round or the fix cursor', async () => {
+    const harness = await infraHarness([127, null]);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toMatchObject({ reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating' });
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: 'command-not-found',
+    }));
+  });
+
+  it('test 22: every command exiting 127 parks gate-infrastructure with the fix cursor unchanged', async () => {
+    const harness = await infraHarness([127, 127]);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked?.reason).toBe('gate-infrastructure');
+    expect(record?.parked?.parkedFrom).toBe('gating');
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+  });
+
+  it('test 23: a later 127 after an earlier command passed stays the ordinary gate-failed path', async () => {
+    const harness = await infraHarness([0, 127]);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'completed', reasonCode: 'gate-failed',
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: null,
+    }));
+  });
+
+  it('test 24: a refused gate-failed result append on the infrastructure path returns journal-refused and parks nothing', async () => {
+    const harness = await infraHarness([127, null]);
+    const inner = harness.deps.runJournal;
+    const refusingJournal = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      append: async (entry: Parameters<typeof inner.append>[0]) =>
+        entry.kind === 'result' && entry.reasonCode === 'gate-failed'
+          ? ({ outcome: 'refused', reason: 'result-after-final', detail: null } as const)
+          : inner.append(entry),
+    });
+    Object.assign(harness.deps, { runJournal: refusingJournal });
+    expect(await advance(harness)).toEqual({
+      outcome: 'refused', reason: 'journal-refused', journalRefusal: 'result-after-final', detail: null,
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+  });
+
+  it('test 25: a refused park save on the infrastructure path returns save-refused with the result appended', async () => {
+    const harness = await infraHarness([127, null]);
+    const inner = harness.deps.runRepo;
+    const refusingRepo = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      save: async () => ({ outcome: 'refused', reason: 'stale-revision' } as const),
+    });
+    Object.assign(harness.deps, { runRepo: refusingRepo });
+    expect(await advance(harness)).toEqual({ outcome: 'refused', reason: 'save-refused' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: 'command-not-found',
+    }));
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.state === 'parked')).toBe(false);
+  });
+});
