@@ -248,14 +248,14 @@ function isRecordCopy(value: unknown): value is Record<string, unknown> {
  * `O(own keys), one enumeration` per event: every own key must be one of the
  * exact nine, none may be prototype-polluting, and all nine must be present.
  * `snapshotPlainData` copies own `__proto__` keys as data, so the check reads
- * the copied record's own keys with one own-names plus own-symbols enumeration.
+ * the copied record's own keys with one `Object.keys` call: the snapshot admits only string keys and defines every copied property as enumerable.
  */
 function readChainedRecordKeys(
   record: Record<string, unknown>,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: EventChainRefusalReason } {
-  let ownKeys: PropertyKey[];
+  let ownKeys: string[];
   try {
-    ownKeys = [...Object.getOwnPropertyNames(record), ...Object.getOwnPropertySymbols(record)];
+    ownKeys = Object.keys(record);
   } catch {
     return { ok: false, reason: 'invalid-event-record' };
   }
@@ -263,7 +263,7 @@ function readChainedRecordKeys(
   // check: the snapshot may carry it as an extra data key alongside the nine
   // valid ones.
   for (const key of ownKeys) {
-    if ((PROTOTYPE_KEYS as readonly PropertyKey[]).includes(key)) {
+    if (PROTOTYPE_KEYS.includes(key)) {
       return { ok: false, reason: 'prototype-polluting-key' };
     }
   }
@@ -271,7 +271,7 @@ function readChainedRecordKeys(
     return { ok: false, reason: 'invalid-event-record' };
   }
   for (const key of ownKeys) {
-    if (typeof key !== 'string' || !CHAINED_EVENT_KEYS.includes(key)) {
+    if (!CHAINED_EVENT_KEYS.includes(key)) {
       return { ok: false, reason: 'invalid-event-record' };
     }
   }
