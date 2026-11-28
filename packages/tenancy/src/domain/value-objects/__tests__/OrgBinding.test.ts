@@ -181,6 +181,19 @@ describe("stampRecord and assertRecordBelongs binding checks", () => {
       });
     }
   });
+
+  it("report invalid-binding, not invalid-record, when both the binding and the record are invalid", () => {
+    const forged = Object.create(OrgBinding.prototype) as unknown;
+    const invalidRecord = new Map([["organizationId", "org-a"]]);
+    expect(stampRecord(forged, invalidRecord, isProxy)).toEqual({
+      ok: false,
+      reason: "invalid-binding",
+    });
+    expect(assertRecordBelongs(forged, invalidRecord, isProxy)).toEqual({
+      ok: false,
+      reason: "invalid-binding",
+    });
+  });
 });
 
 describe("stampRecord", () => {
@@ -253,6 +266,33 @@ describe("stampRecord", () => {
     }
   });
 
+  it("refuses Map and Date roots, oversized strings and key counts, and symbol-keyed records without echoing", () => {
+    const binding = bind("org-a");
+    const oversizedKeyCount: Record<string, unknown> = {};
+    for (let i = 0; i < 129; i += 1) {
+      oversizedKeyCount[`k${i}`] = i;
+    }
+    const hostiles: unknown[] = [
+      new Map([["organizationId", "org-a"]]),
+      new Date(0),
+      { nested: new Map() },
+      { nested: new Date(0) },
+      { name: "x".repeat(16_385) },
+      { nested: { name: "x".repeat(16_385) } },
+      oversizedKeyCount,
+      new Proxy({}, {}),
+    ];
+    {
+      const symbolKeyed: Record<string, unknown> = { name: "x" };
+      Object.defineProperty(symbolKeyed, Symbol("hidden"), { value: "refused", enumerable: true });
+      hostiles.push(symbolKeyed);
+    }
+    for (const hostile of hostiles) {
+      const result = stampRecord(binding, hostile, isProxy);
+      expect(result).toEqual({ ok: false, reason: "invalid-record" });
+    }
+  });
+
   it("accepts an own __proto__-shaped key only after the snapshot has copied it as data, by refusing it", () => {
     const binding = bind("org-a");
     const crafted = JSON.parse('{"name":"x"}') as Record<string, unknown>;
@@ -316,6 +356,33 @@ describe("assertRecordBelongs", () => {
       { organizationId: "org-a", nested: { ["__proto__"]: "polluted" } },
       { organizationId: "org-a", nested: { prototype: "polluted" } },
     ];
+    for (const hostile of hostiles) {
+      const result = assertRecordBelongs(binding, hostile, isProxy);
+      expect(result).toEqual({ ok: false, reason: "invalid-record" });
+    }
+  });
+
+  it("refuses Map and Date roots, oversized strings and key counts, and symbol-keyed records without echoing", () => {
+    const binding = bind("org-a");
+    const oversizedKeyCount: Record<string, unknown> = { organizationId: "org-a" };
+    for (let i = 0; i < 129; i += 1) {
+      oversizedKeyCount[`k${i}`] = i;
+    }
+    const hostiles: unknown[] = [
+      new Map([["organizationId", "org-a"]]),
+      new Date(0),
+      { nested: new Map() },
+      { nested: new Date(0) },
+      { organizationId: "org-a", name: "x".repeat(16_385) },
+      { nested: { name: "x".repeat(16_385) } },
+      oversizedKeyCount,
+      new Proxy({}, {}),
+    ];
+    {
+      const symbolKeyed: Record<string, unknown> = { organizationId: "org-a" };
+      Object.defineProperty(symbolKeyed, Symbol("hidden"), { value: "refused", enumerable: true });
+      hostiles.push(symbolKeyed);
+    }
     for (const hostile of hostiles) {
       const result = assertRecordBelongs(binding, hostile, isProxy);
       expect(result).toEqual({ ok: false, reason: "invalid-record" });

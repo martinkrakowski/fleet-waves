@@ -183,23 +183,18 @@ function rejectHostileNodes(node: unknown): boolean {
 }
 
 /**
- * Resolve the binding and validate a present `organizationId` field against
- * the bound id. Absent fields are distinguished with `Object.hasOwn`, so an
+ * Validate a present `organizationId` field against the already-resolved
+ * bound id. Absent fields are distinguished with `Object.hasOwn`, so an
  * accepted `undefined` value is never read as absent.
  *
  * Cost bound: O(1) — one bounded string check on the field value.
  */
 function resolveOrganizationField(
-  binding: unknown,
   value: Record<string, unknown>,
-  isProxy: IsProxy | undefined,
-): { readonly ok: true; readonly boundOrgId: string; readonly present: boolean } | { readonly ok: false; readonly reason: OrgRecordRefusalReason } {
-  const boundOrgId = extractBoundOrganizationId(binding, isProxy);
-  if (boundOrgId === null) {
-    return { ok: false, reason: "invalid-binding" };
-  }
+  boundOrgId: string,
+): { readonly ok: true; readonly present: boolean } | { readonly ok: false; readonly reason: OrgRecordRefusalReason } {
   if (!Object.hasOwn(value, "organizationId")) {
-    return { ok: true, boundOrgId, present: false };
+    return { ok: true, present: false };
   }
   const field = value["organizationId"];
   if (
@@ -213,7 +208,7 @@ function resolveOrganizationField(
   if (field !== boundOrgId) {
     return { ok: false, reason: "org-mismatch" };
   }
-  return { ok: true, boundOrgId, present: true };
+  return { ok: true, present: true };
 }
 
 /**
@@ -235,11 +230,17 @@ export function stampRecord<T extends Record<string, unknown>>(
   record: unknown,
   isProxy?: IsProxy,
 ): OrgRecordResult<T & { readonly organizationId: string }> {
+  // Binding-first: the binding is validated before the record is read, so an
+  // invalid binding is never reported as an invalid record.
+  const boundOrgId = extractBoundOrganizationId(binding, isProxy);
+  if (boundOrgId === null) {
+    return { ok: false, reason: "invalid-binding" };
+  }
   const snapshot = snapshotUntrustedRecord(record, isProxy);
   if (!snapshot.ok) {
     return { ok: false, reason: "invalid-record" };
   }
-  const resolved = resolveOrganizationField(binding, snapshot.value, isProxy);
+  const resolved = resolveOrganizationField(snapshot.value, boundOrgId);
   if (!resolved.ok) {
     return { ok: false, reason: resolved.reason };
   }
@@ -247,7 +248,7 @@ export function stampRecord<T extends Record<string, unknown>>(
     ok: true,
     record: Object.freeze({
       ...snapshot.value,
-      organizationId: resolved.boundOrgId,
+      organizationId: boundOrgId,
     }) as T & { readonly organizationId: string },
   };
 }
@@ -267,11 +268,17 @@ export function assertRecordBelongs<T extends Record<string, unknown>>(
   record: unknown,
   isProxy?: IsProxy,
 ): OrgRecordResult<T & { readonly organizationId: string }> {
+  // Binding-first: the binding is validated before the record is read, so an
+  // invalid binding is never reported as an invalid record.
+  const boundOrgId = extractBoundOrganizationId(binding, isProxy);
+  if (boundOrgId === null) {
+    return { ok: false, reason: "invalid-binding" };
+  }
   const snapshot = snapshotUntrustedRecord(record, isProxy);
   if (!snapshot.ok) {
     return { ok: false, reason: "invalid-record" };
   }
-  const resolved = resolveOrganizationField(binding, snapshot.value, isProxy);
+  const resolved = resolveOrganizationField(snapshot.value, boundOrgId);
   if (!resolved.ok) {
     return { ok: false, reason: resolved.reason };
   }
