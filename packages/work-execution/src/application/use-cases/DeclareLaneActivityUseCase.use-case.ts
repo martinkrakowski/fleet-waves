@@ -27,14 +27,12 @@ export interface DeclareLaneActivityDependencies {
   /** Defaults to the board policy's declaration TTL (90 minutes). */
   readonly ttlMinutes?: number;
   /**
-   * The trusted Proxy detector the domain parser requires. Optional here only
-   * because the composition that builds this use case sits outside this unit's
-   * owned paths: when omitted, execute runs a detector that never reports a
-   * Proxy, which is acceptable because that caller constructs the body itself
-   * as a plain object literal. Tests and infrastructure callers pass
-   * `types.isProxy` from `node:util`.
+   * The trusted Proxy detector the domain parser requires. Required: the
+   * detector that never reports a Proxy would silently accept hostile
+   * input, so no default exists. Callers pass `types.isProxy` from
+   * `node:util`.
    */
-  readonly isProxy?: IsProxy;
+  readonly isProxy: IsProxy;
 }
 
 function refusal(code: DeclareLaneActivityRefusalCode, reason: string): DeclareLaneActivityResult {
@@ -46,12 +44,7 @@ function isUsableActor(actor: unknown): actor is string {
 }
 
 export class DeclareLaneActivityUseCase implements DeclareLaneActivityPort {
-  /** The detector execute runs the body through: the injected one, or a never-reports default. */
-  private readonly isProxy: IsProxy;
-
-  constructor(private readonly deps: DeclareLaneActivityDependencies) {
-    this.isProxy = deps.isProxy ?? (() => false);
-  }
+  constructor(private readonly deps: DeclareLaneActivityDependencies) {}
 
   async execute(body: unknown, actor: string): Promise<DeclareLaneActivityResult> {
     if (!isUsableActor(actor)) {
@@ -62,7 +55,7 @@ export class DeclareLaneActivityUseCase implements DeclareLaneActivityPort {
       return refusal('clock', 'the clock returned a non-canonical time');
     }
     const ttlMinutes = this.deps.ttlMinutes ?? DEFAULT_BOARD_POLICY.declarationTtlMinutes;
-    const parsed = parseLaneDeclarationBody(body, nowIso, ttlMinutes, this.isProxy);
+    const parsed = parseLaneDeclarationBody(body, nowIso, ttlMinutes, this.deps.isProxy);
     if (!parsed.ok) {
       return refusal(parsed.code, parsed.error);
     }
