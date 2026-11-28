@@ -379,6 +379,88 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
   });
 }
 
+/**
+ * Whether `policy.notifications` is absent and the model still is a
+ * single-machine profile: at least one own configured host and every own host
+ * entry a plain record whose own `transport` data property is exactly
+ * `'local'`. Pure, and reads through property descriptors only, so a getter
+ * or a Proxy never runs; anything unreadable is not a single-machine profile.
+ * One pass over the host keys bounds the cost.
+ */
+export function isSingleMachineProfile(
+  model: Pick<FleetInstallationModel, 'hosts'> | undefined,
+): boolean {
+  if (!isPlainRecord(model)) {
+    return false;
+  }
+  const hosts = readOwnDataProperty(model, 'hosts');
+  if (!isPlainRecord(hosts)) {
+    return false;
+  }
+  const names = Object.keys(hosts);
+  if (names.length === 0) {
+    return false;
+  }
+  for (const name of names) {
+    const host = readOwnDataProperty(hosts, name);
+    if (!isPlainRecord(host)) {
+      return false;
+    }
+    if (readOwnDataProperty(host, 'transport') !== 'local') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Read one own data property through its descriptor without running any
+ * getter: `absent` when the key is missing, `accessor` when the property is
+ * a getter (refused — never run), `value` otherwise.
+ */
+function ownDataRead(
+  record: Record<string, unknown>,
+  key: string,
+): { kind: 'absent' } | { kind: 'accessor' } | { kind: 'value'; value: unknown } {
+  if (!Object.hasOwn(record, key)) {
+    return { kind: 'absent' };
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined) {
+    return { kind: 'absent' };
+  }
+  if (descriptor.get !== undefined || descriptor.set !== undefined) {
+    return { kind: 'accessor' };
+  }
+  return { kind: 'value', value: descriptor.value };
+}
+
+/**
+ * The effective owner-notification switch: an explicit `policy.notifications`
+ * boolean wins, an absent one defaults on for a single-machine profile (at
+ * least one configured host and every host `transport: 'local'`) and off
+ * otherwise. Pure and fail-closed: a non-boolean `policy.notifications` or a
+ * getter in its place is `false`, never a pass and never a throw.
+ */
+export function resolveNotificationsEnabled(
+  model: Pick<FleetInstallationModel, 'hosts' | 'policy'> | undefined,
+): boolean {
+  if (!isPlainRecord(model)) {
+    return false;
+  }
+  const policy = readOwnDataProperty(model, 'policy');
+  if (isPlainRecord(policy)) {
+    const read = ownDataRead(policy, 'notifications');
+    if (read.kind === 'accessor') {
+      return false;
+    }
+    if (read.kind === 'value') {
+      return typeof read.value === 'boolean' ? read.value : false;
+    }
+  }
+  return isSingleMachineProfile(model);
+}
+
 /** The destructive repair kinds: an opt-in per installation, never a default (D14, D17). */
 export const CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS: readonly ConductorReaperRepairKind[] = Object.freeze([
   'orphan-session', 'merged-worktree',

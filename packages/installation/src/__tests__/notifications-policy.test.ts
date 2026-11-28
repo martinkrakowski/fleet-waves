@@ -1,0 +1,265 @@
+import { describe, expect, it } from 'vitest';
+
+import type { FleetInstallationModel, FleetInstallationV2, HostModel, PolicySection } from '../types.js';
+import { parseInstallation } from '../parse.js';
+import { isSingleMachineProfile, resolveNotificationsEnabled } from '../policy.js';
+import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
+
+/** A minimal valid v2 file: one host with both required roles and a runner. */
+const validV2 = {
+  schemaVersion: 2,
+  hosts: {
+    'lane-host': {
+      transport: 'local',
+      worktreeRoot: '/srv/fleet/worktrees',
+      roles: ['orchestrator', 'lane-runner'],
+      runner: {
+        kind: 'opencode',
+        port: 46000,
+        capabilities: {
+          networkEgressRestricted: true,
+          cpuAndMemoryLimited: true,
+          processTreeTermination: true,
+          filesystemScope: 'scoped-worktree',
+        },
+        maxLanes: 2,
+      },
+    },
+  },
+  tools: ['opencode'],
+  seats: [
+    {
+      id: 'implementer',
+      tool: 'opencode',
+      model: 'example-provider/example-model',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
+  ],
+  chains: { implementer: [{ seatId: 'implementer' }] },
+  shelf: { provider: 'local' },
+  forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+  verification: { procedures: { gate: { command: 'yarn', args: ['test'] } } },
+};
+
+function parseV2(value: unknown): FleetInstallationV2 {
+  const result = parseInstallation(value);
+  if (!result.ok || !isFleetInstallationV2(result.installation)) {
+    throw new Error('the fixture must parse as a v2 file');
+  }
+  return result.installation;
+}
+
+describe('parseInstallation policy.notifications (E4-1)', () => {
+  it('accepts an explicit boolean true and false', () => {
+    for (const notifications of [true, false]) {
+      const input = {
+        ...validV2,
+        policy: { notifications },
+      };
+      expect(parseInstallation(input)).toEqual({ ok: true, installation: input });
+      expect(parseV2(input).policy?.notifications).toBe(notifications);
+    }
+  });
+
+  it('absent policy.notifications stays absent on the parsed model', () => {
+    const parsed = parseV2({ ...validV2, policy: {} });
+    const policy = parsed.policy;
+    expect(policy).toBeDefined();
+    expect(Object.hasOwn(policy as object, 'notifications')).toBe(false);
+  });
+
+  it('refuses a string, a number, null and an object without echoing the value', () => {
+    for (const notifications of ['true', 1, null, {}]) {
+      const result = parseInstallation({
+        ...validV2,
+        policy: { notifications },
+      });
+      expect(result).toEqual({
+        ok: false,
+        errors: ['policy.notifications: must be a boolean'],
+      });
+      const printed = JSON.stringify(result);
+      expect(printed).not.toContain(String(JSON.stringify(notifications)));
+    }
+  });
+
+  it('a throwing getter on policy.notifications is caught as installation: unreadable', () => {
+    const input: Record<string, unknown> = {
+      ...validV2,
+      policy: {},
+    };
+    const policy = input.policy as Record<string, unknown>;
+    Object.defineProperty(policy, 'notifications', {
+      get() {
+        throw new Error('never run a getter');
+      },
+    });
+    expect(parseInstallation(input)).toEqual({
+      ok: false,
+      errors: ['installation: unreadable'],
+    });
+  });
+
+  it('writeInstallationV2 round-trips an explicit boolean through POLICY_KEYS', () => {
+    for (const notifications of [true, false]) {
+      const parsed = parseV2({ ...validV2, policy: { notifications } });
+      const written = JSON.parse(writeInstallationV2(parsed)) as {
+        policy?: { notifications?: unknown };
+      };
+      expect(written.policy?.notifications).toBe(notifications);
+      // And the written file parses back to the same value.
+      const reparsed = parseInstallation(JSON.parse(writeInstallationV2(parsed)));
+      if (!reparsed.ok || !isFleetInstallationV2(reparsed.installation)) {
+        throw new Error('the written file must parse');
+      }
+      expect(reparsed.installation.policy?.notifications).toBe(notifications);
+    }
+  });
+
+  it('writeInstallationV2 omits the key when notifications is absent', () => {
+    const parsed = parseV2({ ...validV2, policy: {} });
+    const written = JSON.parse(writeInstallationV2(parsed)) as {
+      policy?: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(written.policy as object, 'notifications')).toBe(false);
+  });
+});
+
+describe('resolveNotificationsEnabled (E4-1)', () => {
+  const localHost: HostModel = {
+    transport: 'local',
+    worktreeRoot: '/srv/fleet/worktrees',
+    roles: ['orchestrator', 'lane-runner'],
+    runner: {
+      kind: 'opencode',
+      port: 46000,
+      capabilities: {
+        source: 'declared',
+        networkEgressRestricted: true,
+        cpuAndMemoryLimited: true,
+        processTreeTermination: true,
+        filesystemScope: 'scoped-worktree',
+      },
+      maxLanes: 2,
+    },
+  };
+  const sshHost: HostModel = {
+    transport: 'ssh',
+    sshAlias: 'verifier-host',
+    worktreeRoot: '/srv/fleet/verify',
+    roles: ['verifier'],
+  };
+  type Model = Pick<FleetInstallationModel, 'hosts' | 'policy'>;
+  const hosts = (...entries: [string, HostModel][]): Model['hosts'] =>
+    Object.fromEntries(entries);
+
+  it('returns false for undefined, null and non-object models', () => {
+    for (const model of [undefined, null, 5, 'model', []]) {
+      expect(resolveNotificationsEnabled(model as never)).toBe(false);
+    }
+  });
+
+  it('an explicit true wins over a multi-host topology', () => {
+    const model: Model = {
+      hosts: hosts(['one', localHost], ['two', sshHost]),
+      policy: { notifications: true },
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(true);
+  });
+
+  it('an explicit false wins over a single-machine topology', () => {
+    const model: Model = {
+      hosts: hosts(['one', localHost]),
+      policy: { notifications: false },
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('absent defaults on for at least one all-local host', () => {
+    const model: Model = {
+      hosts: hosts(['one', localHost], ['two', { ...localHost }]),
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(true);
+  });
+
+  it('absent defaults off when any host transport is ssh or unknown', () => {
+    for (const transport of ['ssh', 'carrier-pigeon', undefined]) {
+      const model: Model = {
+        hosts: hosts(
+          ['one', localHost],
+          [
+            'two',
+            {
+              ...sshHost,
+              ...(transport !== undefined ? { transport } : {}),
+            } as HostModel,
+          ],
+        ),
+      };
+      expect(resolveNotificationsEnabled(model)).toBe(false);
+    }
+  });
+
+  it('absent defaults off for empty, absent or non-record hosts', () => {
+    expect(resolveNotificationsEnabled({ hosts: {} })).toBe(false);
+    expect(resolveNotificationsEnabled({} as Model)).toBe(false);
+    expect(
+      resolveNotificationsEnabled({ hosts: undefined as never }),
+    ).toBe(false);
+    expect(resolveNotificationsEnabled({ hosts: null as never })).toBe(false);
+  });
+
+  it('absent defaults off when a host entry is not a plain record', () => {
+    const model: Model = {
+      hosts: hosts(
+        ['one', localHost],
+        ['two', 'lane-host' as unknown as HostModel],
+      ),
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('a non-boolean policy.notifications fails closed to false', () => {
+    for (const notifications of ['yes', 1, null, {}]) {
+      const single: Model = {
+        hosts: hosts(['one', localHost]),
+        policy: { notifications } as PolicySection,
+      };
+      expect(resolveNotificationsEnabled(single)).toBe(false);
+      const multi: Model = {
+        hosts: hosts(['one', localHost], ['two', sshHost]),
+        policy: { notifications } as PolicySection,
+      };
+      expect(resolveNotificationsEnabled(multi)).toBe(false);
+    }
+  });
+
+  it('a throwing getter on policy.notifications fails closed to false', () => {
+    const model: Record<string, unknown> = { hosts: hosts(['one', localHost]), policy: {} };
+    Object.defineProperty(model.policy as object, 'notifications', {
+      get() {
+        throw new Error('never run a getter');
+      },
+    });
+    expect(resolveNotificationsEnabled(model as never)).toBe(false);
+  });
+
+  it('a throwing getter on hosts fails closed to false', () => {
+    const model: Record<string, unknown> = {};
+    Object.defineProperty(model, 'hosts', {
+      get() {
+        throw new Error('never run a getter');
+      },
+    });
+    expect(resolveNotificationsEnabled(model as never)).toBe(false);
+  });
+
+  it('isSingleMachineProfile matches resolveNotificationsEnabled topology defaults', () => {
+    expect(isSingleMachineProfile(undefined)).toBe(false);
+    expect(isSingleMachineProfile({ hosts: hosts(['one', localHost]) })).toBe(true);
+    expect(
+      isSingleMachineProfile({ hosts: hosts(['one', localHost], ['two', sshHost]) }),
+    ).toBe(false);
+  });
+});
