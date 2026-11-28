@@ -1,6 +1,11 @@
+import {
+  snapshotPlainArray,
+  snapshotPlainRecord,
+} from "../../lib/plain-snapshot";
 import type {
   OwnerTodoClosedBy,
   OwnerTodoEntry,
+  OwnerTodoKind,
   OwnerTodoList,
 } from "./todo-wire";
 
@@ -70,7 +75,9 @@ export function todoClosedByText(closedBy: OwnerTodoClosedBy): string {
 }
 
 export function todoAgeText(ageDays: number): string {
-  if (ageDays <= 0) return "today";
+  if (typeof ageDays !== "number" || !Number.isFinite(ageDays) || ageDays <= 0) {
+    return "today";
+  }
   if (ageDays === 1) return "1 day";
   return `${ageDays} days`;
 }
@@ -89,4 +96,261 @@ export function todoUnreadSources(list: OwnerTodoList): string[] {
   return list.sources
     .filter((source) => source.status === "not-read")
     .map((source) => source.source);
+}
+
+const ALLOWED_TODO_ENTRY_KEYS = [
+  "origin",
+  "id",
+  "projectId",
+  "kind",
+  "subject",
+  "sinceIso",
+  "ageDays",
+  "gating",
+  "gatesLanes",
+  "namesLanes",
+  "questionIds",
+  "closedBy",
+  "commands",
+] as const;
+
+const TODO_KINDS: readonly OwnerTodoKind[] = [
+  "merge",
+  "secret",
+  "decision",
+  "backup",
+  "other",
+];
+const CLOSED_BY_VALUES: readonly OwnerTodoClosedBy[] = [
+  "owner",
+  "merge-observed",
+  "recorded-choice",
+  "answer",
+];
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isStringOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function readStringList(value: unknown): readonly string[] | null {
+  const items = snapshotPlainArray(value, 1024);
+  if (items === null) return null;
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") return null;
+    out.push(item);
+  }
+  return out;
+}
+
+/** A fresh, validated copy of one wire row, or null when any field is wrong. */
+export function readTodoEntry(raw: unknown): OwnerTodoEntry | null {
+  const r = snapshotPlainRecord(raw, ALLOWED_TODO_ENTRY_KEYS);
+  if (r === null) return null;
+  const { origin, id, projectId, kind, subject, sinceIso, ageDays, gating } = r;
+  const { closedBy } = r;
+  if (origin !== "owner-item" && origin !== "question") return null;
+  if (!isNonEmptyString(id) || !isNonEmptyString(sinceIso)) return null;
+  if (!isStringOrNull(projectId) || !isStringOrNull(subject)) return null;
+  if (typeof kind !== "string" || !TODO_KINDS.includes(kind as OwnerTodoKind)) {
+    return null;
+  }
+  if (typeof ageDays !== "number" || !Number.isFinite(ageDays) || ageDays < 0) {
+    return null;
+  }
+  if (typeof gating !== "boolean") return null;
+  if (
+    typeof closedBy !== "string" ||
+    !CLOSED_BY_VALUES.includes(closedBy as OwnerTodoClosedBy)
+  ) {
+    return null;
+  }
+  const gatesLanes = readStringList(r.gatesLanes);
+  const namesLanes = readStringList(r.namesLanes);
+  const questionIds = readStringList(r.questionIds);
+  const commands = readStringList(r.commands);
+  if (
+    gatesLanes === null ||
+    namesLanes === null ||
+    questionIds === null ||
+    commands === null
+  ) {
+    return null;
+  }
+  return {
+    origin,
+    id,
+    projectId,
+    kind: kind as OwnerTodoKind,
+    subject,
+    sinceIso,
+    ageDays,
+    gating,
+    gatesLanes,
+    namesLanes,
+    questionIds,
+    closedBy: closedBy as OwnerTodoClosedBy,
+    commands,
+  };
+}
+
+export interface TodoFilter {
+  readonly project: string;
+  readonly kind: OwnerTodoKind | "all";
+}
+
+export const DEFAULT_TODO_FILTER: TodoFilter = { project: "all", kind: "all" };
+
+/** A safe filter: anything unreadable falls back to showing everything. */
+export function readTodoFilter(raw: unknown): TodoFilter {
+  const r = snapshotPlainRecord(raw, ["project", "kind"]);
+  if (r === null) return { ...DEFAULT_TODO_FILTER };
+  const project = isNonEmptyString(r.project) ? r.project : "all";
+  const kind =
+    typeof r.kind === "string" && TODO_KINDS.includes(r.kind as OwnerTodoKind)
+      ? (r.kind as OwnerTodoKind)
+      : "all";
+  return { project, kind };
+}
+
+export function filterTodoEntries(
+  entries: readonly OwnerTodoEntry[],
+  filter: unknown,
+): OwnerTodoEntry[] {
+  const f = readTodoFilter(filter);
+  return entries.filter(
+    (entry) =>
+      (f.project === "all" || entry.projectId === f.project) &&
+      (f.kind === "all" || entry.kind === f.kind),
+  );
+}
+
+export type TodoViewState = "station-empty" | "filtered-empty" | "rows";
+
+export interface TodoViewModel {
+  readonly state: TodoViewState;
+  readonly unreadable: boolean;
+  readonly hiddenCount: number;
+  readonly skipped: number;
+  readonly groups: Record<TodoGroup, OwnerTodoEntry[]>;
+}
+
+function emptyGroups(): Record<TodoGroup, OwnerTodoEntry[]> {
+  return { blocking: [], yours: [], clears: [] };
+}
+
+export function todoViewModel(
+  entries: unknown,
+  filter: unknown,
+): TodoViewModel {
+  const items = snapshotPlainArray(entries);
+  if (items === null) {
+    return {
+      state: "station-empty",
+      unreadable: true,
+      hiddenCount: 0,
+      skipped: 0,
+      groups: emptyGroups(),
+    };
+  }
+  const valid: OwnerTodoEntry[] = [];
+  let skipped = 0;
+  for (const item of items) {
+    const entry = readTodoEntry(item);
+    if (entry === null) skipped += 1;
+    else valid.push(entry);
+  }
+  if (valid.length === 0 && skipped === 0) {
+    return {
+      state: "station-empty",
+      unreadable: false,
+      hiddenCount: 0,
+      skipped: 0,
+      groups: emptyGroups(),
+    };
+  }
+  const filtered = filterTodoEntries(valid, filter);
+  const hiddenCount = valid.length - filtered.length;
+  const groups = groupTodoEntries(filtered);
+  return {
+    state: filtered.length === 0 ? "filtered-empty" : "rows",
+    unreadable: false,
+    hiddenCount,
+    skipped,
+    groups,
+  };
+}
+
+/** Distinct, sorted project ids present in the readable rows. */
+export function todoProjectOptions(entries: unknown): string[] {
+  const items = snapshotPlainArray(entries);
+  if (items === null) return [];
+  const ids = new Set<string>();
+  for (const item of items) {
+    const entry = readTodoEntry(item);
+    if (entry !== null && entry.projectId !== null) ids.add(entry.projectId);
+  }
+  return [...ids].sort();
+}
+
+export const TODO_KIND_OPTIONS = TODO_KINDS;
+
+export interface TodoListHeader {
+  readonly entries: unknown;
+  readonly rowCount: number;
+  readonly complete: boolean;
+  readonly parksWithoutItem: number | null;
+  readonly unreadSources: readonly string[];
+}
+
+/** Reads the list envelope through snapshots; `entries` stays raw for todoViewModel. */
+export function readTodoListHeader(list: unknown): TodoListHeader {
+  const r = snapshotPlainRecord(list, [
+    "schemaVersion",
+    "readAtIso",
+    "sources",
+    "complete",
+    "counts",
+    "parksWithoutItem",
+    "entries",
+  ]);
+  const unread: string[] = [];
+  let complete = false;
+  if (r !== null && r.complete === true) complete = true;
+  const sources = r === null ? null : snapshotPlainArray(r.sources);
+  if (sources === null) {
+    complete = false;
+  } else {
+    for (const item of sources) {
+      const src = snapshotPlainRecord(item, [
+        "source",
+        "repository",
+        "readAtIso",
+        "status",
+        "reason",
+      ]);
+      if (
+        src !== null &&
+        src.status === "not-read" &&
+        typeof src.source === "string"
+      ) {
+        unread.push(src.source);
+      }
+    }
+  }
+  const entries: unknown = r === null ? undefined : r.entries;
+  const rows = snapshotPlainArray(entries);
+  const parks = r === null ? null : r.parksWithoutItem;
+  return {
+    entries,
+    rowCount: rows === null ? 0 : rows.length,
+    complete,
+    parksWithoutItem:
+      typeof parks === "number" && Number.isFinite(parks) ? parks : null,
+    unreadSources: unread,
+  };
 }

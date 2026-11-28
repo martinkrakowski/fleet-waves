@@ -1,16 +1,26 @@
+"use client";
+
+import { useState } from "react";
 import Link from "next/link";
 import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
 import type { TodoData } from "./live";
 import {
+  DEFAULT_TODO_FILTER,
   TODO_GROUPS,
   TODO_GROUP_TITLES,
-  groupTodoEntries,
+  TODO_KIND_OPTIONS,
+  readTodoFilter,
   todoAgeText,
   todoClosedByText,
   todoRowHref,
+  todoProjectOptions,
   todoRowLabel,
-  todoUnreadSources,
+  readTodoListHeader,
+  todoViewModel,
+  type TodoFilter,
 } from "./todo-model";
+import type { OwnerTodoList } from "./todo-wire";
 import classes from "./todo.module.css";
 
 export function TodoView({ data }: { data: TodoData }) {
@@ -48,9 +58,21 @@ export function TodoView({ data }: { data: TodoData }) {
     );
   }
 
-  const list = data.list;
-  const groups = groupTodoEntries(list.entries);
-  const unread = todoUnreadSources(list);
+  return <TodoListed list={data.list} />;
+}
+
+const FILTER_ALL = "all";
+
+function TodoListed({ list }: { list: OwnerTodoList }) {
+  useChangeSignals({ kinds: TODO_SIGNAL_KINDS, enabled: true });
+  const [filter, setFilter] = useState<TodoFilter>(DEFAULT_TODO_FILTER);
+  const header = readTodoListHeader(list);
+  const vm = todoViewModel(header.entries, filter);
+  const groups = vm.groups;
+  const unread = header.unreadSources;
+  const projects = todoProjectOptions(header.entries);
+  const filtered =
+    filter.project !== FILTER_ALL || filter.kind !== FILTER_ALL;
 
   return (
     <div className={classes.page}>
@@ -59,23 +81,99 @@ export function TodoView({ data }: { data: TodoData }) {
         description="What is waiting on the owner, read from GET /v1/todo. Read-only: nothing here merges, decides, approves or grants anything."
         actions={
           <RouteChip>
-            live · GET /v1/todo · {list.entries.length} rows
+            live · GET /v1/todo · {header.rowCount} rows
           </RouteChip>
         }
       />
-      {typeof list.parksWithoutItem === "number" &&
-      list.parksWithoutItem > 0 ? (
+      {header.parksWithoutItem !== null && header.parksWithoutItem > 0 ? (
         <p className={classes.muted}>
-          {list.parksWithoutItem} parks without an owner item: see the board
+          {header.parksWithoutItem} parks without an owner item: see the board
         </p>
       ) : null}
-      {!list.complete ? (
+      {!header.complete ? (
         <p className={classes.muted}>
           Unread sources: {unread.join(", ")}
         </p>
       ) : null}
+      <div className={classes.toolbar} role="group" aria-label="To-do filters">
+        <label className={classes.filterField}>
+          <span>Project</span>
+          <select
+            className={classes.select}
+            value={filter.project}
+            onChange={(event) =>
+              setFilter(
+                readTodoFilter({
+                  project: event.target.value,
+                  kind: filter.kind,
+                }),
+              )
+            }
+          >
+            <option value={FILTER_ALL}>All projects</option>
+            {projects.map((project) => (
+              <option key={project} value={project}>
+                {project}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className={classes.filterField}>
+          <span>Kind</span>
+          <select
+            className={classes.select}
+            value={filter.kind}
+            onChange={(event) =>
+              setFilter(
+                readTodoFilter({
+                  project: filter.project,
+                  kind: event.target.value,
+                }),
+              )
+            }
+          >
+            <option value={FILTER_ALL}>All kinds</option>
+            {TODO_KIND_OPTIONS.map((kind) => (
+              <option key={kind} value={kind}>
+                {kind}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className={classes.reset}
+          disabled={!filtered}
+          onClick={() => setFilter(DEFAULT_TODO_FILTER)}
+        >
+          Reset filters
+        </button>
+      </div>
+      {vm.unreadable ? (
+        <p className={classes.muted}>The to-do list could not be read.</p>
+      ) : null}
+      {vm.skipped > 0 ? (
+        <p className={classes.muted}>{vm.skipped} rows could not be read.</p>
+      ) : null}
+      {vm.state === "station-empty" && !vm.unreadable ? (
+        <p className={classes.muted}>
+          No owner to-dos are recorded on this station.
+        </p>
+      ) : null}
+      {vm.state === "filtered-empty" ? (
+        <p className={classes.muted}>
+          No rows match these filters; {vm.hiddenCount} hidden.{" "}
+          <button
+            type="button"
+            className={classes.reset}
+            onClick={() => setFilter(DEFAULT_TODO_FILTER)}
+          >
+            Reset filters
+          </button>
+        </p>
+      ) : null}
       <div className={classes.groups}>
-        {TODO_GROUPS.map((group) => (
+        {vm.state !== "rows" ? null : TODO_GROUPS.map((group) => (
           <section key={group} className={classes.group}>
             <h2 className={classes.groupTitle}>
               {TODO_GROUP_TITLES[group]} ({groups[group].length})
