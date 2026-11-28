@@ -10,6 +10,9 @@
 
 // Hashing is pure computation: it performs no I/O.
 import { createHash } from 'node:crypto';
+// The Proxy detector is a pure runtime classification: it reads the value's
+// Proxy slot and runs no trap, no getter and no I/O.
+import { types } from 'node:util';
 
 import { containsSecretShape } from '@fleet/shared';
 
@@ -380,12 +383,21 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
 }
 
 /**
- * `isPlainRecord` that fails closed: a Proxy whose traps throw (for example a
- * throwing `getPrototypeOf` trap) is not a plain record — the required result
- * is `false`, never an uncaught exception.
+ * `isPlainRecord` that fails closed: a Proxy is never a plain record. A Proxy
+ * whose traps throw (for example a throwing `getPrototypeOf` trap) fails
+ * closed through the catch; a *transparent* Proxy — one whose traps only
+ * forward and never throw — is rejected by the `types.isProxy` detector,
+ * which observes the runtime Proxy slot without running a single trap, so
+ * neither shape can ever pass. The required result for either is `false`,
+ * never an uncaught exception and never a pass.
  */
 function isPlainRecordSafe(value: unknown): value is Record<string, unknown> {
   try {
+    // The detector reads the value's runtime Proxy classification only; it
+    // never invokes a trap, a getter, or any other observable operation.
+    if (types.isProxy(value)) {
+      return false;
+    }
     return isPlainRecord(value);
   } catch {
     return false;

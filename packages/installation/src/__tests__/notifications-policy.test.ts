@@ -346,4 +346,45 @@ describe('resolveNotificationsEnabled fail-closed against hostile containers (fi
     expect(Object.hasOwn(model, 'policy')).toBe(false);
     expect(resolveNotificationsEnabled(model)).toBe(true);
   });
+
+  /**
+   * A transparent Proxy around `target`: every trap forwards normally and
+   * never throws, so the value looks exactly like its target to any read —
+   * and must still fail closed.
+   */
+  function transparentProxy(target: object): object {
+    return new Proxy(target, {});
+  }
+
+  it('a transparent Proxy model (traps never throw) fails closed to false (fix round 2)', () => {
+    const model = transparentProxy({
+      hosts: hosts(['one', localHost]),
+      policy: { notifications: true },
+    });
+    expect(() => resolveNotificationsEnabled(model as never)).not.toThrow();
+    expect(resolveNotificationsEnabled(model as never)).toBe(false);
+    expect(isSingleMachineProfile(transparentProxy({ hosts: {} }) as never)).toBe(false);
+  });
+
+  it('a transparent Proxy hosts record fails closed to false (fix round 2)', () => {
+    const model: Model = {
+      hosts: transparentProxy(hosts(['one', localHost])) as never,
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('a transparent Proxy policy record fails closed to false (fix round 2)', () => {
+    const model: Model = {
+      hosts: hosts(['one', localHost]),
+      policy: transparentProxy({ notifications: true }) as never,
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('a transparent Proxy host entry fails closed to false (fix round 2)', () => {
+    const model: Model = {
+      hosts: hosts(['one', transparentProxy(localHost) as never]),
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
 });
