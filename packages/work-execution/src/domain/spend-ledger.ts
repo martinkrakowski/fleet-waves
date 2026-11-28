@@ -845,7 +845,9 @@ export function decideProviderBudget(input: {
     if (!Number.isFinite(spent)) {
       return unknown;
     }
-    return spent >= budget.budget.monthlyUsd
+    // Compare in whole nano-dollars so binary float rounding (0.1 + 0.7) cannot undercount a sum.
+    // Compare in whole nano-dollars so binary float rounding (0.1 + 0.7) cannot undercount a sum.
+    return Math.round(spent * 1e9) >= Math.round(budget.budget.monthlyUsd * 1e9)
       ? { allowed: false, reason: 'budget-exhausted' }
       : { allowed: true };
   } catch {

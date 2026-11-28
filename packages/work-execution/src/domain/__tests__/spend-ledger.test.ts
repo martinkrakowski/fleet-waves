@@ -482,6 +482,15 @@ describe('decideProviderBudget', () => {
     expect(decision).toEqual({ allowed: false, reason: 'budget-exhausted' });
   });
 
+  it('decideProviderBudget refuses at the cap when float rounding would undercount the sum', () => {
+    const summary = summariseSpendMonth(
+      [row({ attempt: { id: 'a1' }, costUsd: 0.1 }), row({ attempt: { id: 'a2' }, costUsd: 0.7 })],
+      '2026-11',
+    );
+    const decision = decideProviderBudget({ budget: { provider: 'openrouter', monthlyUsd: 0.8 }, summary });
+    expect(decision).toEqual({ allowed: false, reason: 'budget-exhausted' });
+  });
+
   it('decideProviderBudget allows when spent is one cent below the cap', () => {
     const summary = summariseSpendMonth(
       [
