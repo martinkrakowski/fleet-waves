@@ -121,6 +121,20 @@ describe('DeclareLaneActivityUseCase', () => {
     expect(result.declaration.outcome).toBeNull();
   });
 
+  it('a use case built without isProxy still declares a plain body through the default detector', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = new DeclareLaneActivityUseCase({
+      declarations,
+      nowIso: () => '2026-10-27T10:00:00.000Z',
+    });
+    const result = await caseUnderTest.execute(body({ step: 'brief', outcome: 'reviewed' }), 'operator');
+    expect(result.outcome).toBe('declared');
+    if (result.outcome !== 'declared') return;
+    expect(result.declaration.step).toBe('brief');
+    expect(result.declaration.outcome).toBe('reviewed');
+    expect(declarations.appended).toHaveLength(1);
+  });
+
   it('a hostile body (a Proxy) is refused and nothing is stored', async () => {
     const declarations = new RecordingDeclarations();
     const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
