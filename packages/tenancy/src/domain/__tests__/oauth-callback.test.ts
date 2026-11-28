@@ -280,6 +280,125 @@ describe("decideOAuthCallback", () => {
     }
   });
 
+  it("compares full instants: a now below issuedAtIso in the same millisecond is expired, and a now inside the same millisecond after issuedAtIso is accepted", () => {
+    // nowIso parses to the same millisecond as issuedAtIso but is earlier on
+    // the full nine fractional digits: it must be refused, not accepted.
+    expect(
+      decideOAuthCallback(
+        callbackInput({
+          nowIso: "2026-11-26T12:00:00.001001Z",
+          pending: {
+            ...pendingRecord({ issuedAtIso: "2026-11-26T12:00:00.001999Z" }),
+          },
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({ outcome: "refused", reason: "expired" });
+    // The mirror case: now is later than issuedAtIso within the same
+    // millisecond and before expiresAtIso, so it is accepted.
+    expect(
+      decideOAuthCallback(
+        callbackInput({
+          nowIso: "2026-11-26T12:00:00.001999Z",
+          pending: {
+            ...pendingRecord({ issuedAtIso: "2026-11-26T12:00:00.001001Z" }),
+          },
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({ outcome: "accepted", organizationId: "org-1" });
+  });
+
+  it("compares full instants at the expiresAtIso boundary: a now just below expiresAtIso in the same millisecond is accepted, and one just past it is expired", () => {
+    // The pending record sits exactly at the cap (issued and expiring in the
+    // same fractional millisecond). now parses to the same millisecond as
+    // expiresAtIso while being earlier on the fractional digits: Date.parse
+    // alone would refuse it as expired, so this pins the full-instant
+    // ordering at the upper boundary.
+    const beforeExpires = callbackInput({
+      nowIso: "2026-11-26T12:10:00.001001Z",
+      pending: {
+        ...pendingRecord({
+          issuedAtIso: "2026-11-26T12:00:00.001999Z",
+          expiresAtIso: "2026-11-26T12:10:00.001999Z",
+        }),
+      },
+    });
+    expect(decideOAuthCallback(beforeExpires, types.isProxy)).toEqual({
+      outcome: "accepted",
+      organizationId: "org-1",
+    });
+    // The mirror case: now is later than expiresAtIso within the same
+    // millisecond, so it is outside the window and refused as expired.
+    const afterExpires = callbackInput({
+      nowIso: "2026-11-26T12:10:00.001999Z",
+      pending: {
+        ...pendingRecord({
+          issuedAtIso: "2026-11-26T12:00:00.001999Z",
+          expiresAtIso: "2026-11-26T12:10:00.001001Z",
+        }),
+      },
+    });
+    expect(decideOAuthCallback(afterExpires, types.isProxy)).toEqual({
+      outcome: "refused",
+      reason: "expired",
+    });
+  });
+
+  it("compares full instants for the lifetime cap: a lifetime over the TTL only below one millisecond is refused, and one that fits inside the cap is accepted", () => {
+    // Date.parse sees exactly 10 minutes of lifetime, but the full instants
+    // put expiresAtIso 0.998 ms past the cap, so this must be refused.
+    expect(
+      parseOAuthPendingState(
+        pendingRecord({
+          issuedAtIso: "2026-11-26T12:00:00.001001Z",
+          expiresAtIso: "2026-11-26T12:10:00.001999Z",
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({ ok: false, reason: "invalid-pending" });
+    // The truncated delta is exactly 10 minutes and expiresAtIso is after
+    // issuedAtIso on the full instants, so this is inside the cap and valid.
+    expect(
+      parseOAuthPendingState(
+        pendingRecord({
+          issuedAtIso: "2026-11-26T12:00:00.001999Z",
+          expiresAtIso: "2026-11-26T12:10:00.001001Z",
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        stateDigest: DIGEST,
+        organizationId: "org-1",
+        issuedAtIso: "2026-11-26T12:00:00.001999Z",
+        expiresAtIso: "2026-11-26T12:10:00.001001Z",
+        consumed: false,
+      },
+    });
+    // Millisecond truncation understates this lifetime; the full instants
+    // still fit inside the cap, so it is accepted.
+    expect(
+      parseOAuthPendingState(
+        pendingRecord({
+          issuedAtIso: "2026-11-26T12:00:00.001001Z",
+          expiresAtIso: "2026-11-26T12:10:00.000500Z",
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        stateDigest: DIGEST,
+        organizationId: "org-1",
+        issuedAtIso: "2026-11-26T12:00:00.001001Z",
+        expiresAtIso: "2026-11-26T12:10:00.000500Z",
+        consumed: false,
+      },
+    });
+  });
+
   it("accepts an absent detector and refuses a non-function detector as invalid-input", () => {
     expect(decideOAuthCallback(callbackInput())).toEqual({
       outcome: "accepted",

@@ -23,7 +23,7 @@
 
 import { snapshotPlainData, type IsProxy } from "@fleet/shared";
 
-import { checkSnapshotKeys, MAX_STRING_LENGTH, ORGANIZATION_ID_PATTERN, isZonedIsoDateTime } from "./entities/record-guards.js";
+import { checkSnapshotKeys, MAX_STRING_LENGTH, ORGANIZATION_ID_PATTERN, compareZonedIsoInstants, isZonedIsoDateTime } from "./entities/record-guards.js";
 
 /** OAuth pending states live at most 10 minutes. */
 export const OAUTH_PENDING_STATE_MAX_TTL_MS = 10 * 60 * 1000;
@@ -153,8 +153,33 @@ function validatePendingFields(snap: Record<string, unknown>): boolean {
   }
   const issuedMs = Date.parse(snap.issuedAtIso as string);
   const expiresMs = Date.parse(snap.expiresAtIso as string);
+  // Date.parse keeps only millisecond precision, so the millisecond delta
+  // alone can understate the true lifetime (e.g. issued at ...001999 and
+  // expiring at ...001001 of the later second). compareZonedIsoInstants
+  // orders the full instants to all nine fractional digits: the lifetime
+  // must be strictly positive on the full instants and must not exceed the
+  // TTL cap even below one millisecond. Cost: O(1).
+  if (compareZonedIsoInstants(snap.expiresAtIso as string, snap.issuedAtIso as string) <= 0) {
+    return false;
+  }
   const lifetime = expiresMs - issuedMs;
-  return lifetime > 0 && lifetime <= OAUTH_PENDING_STATE_MAX_TTL_MS;
+  if (lifetime > OAUTH_PENDING_STATE_MAX_TTL_MS) {
+    return false;
+  }
+  if (lifetime === OAUTH_PENDING_STATE_MAX_TTL_MS) {
+    // The millisecond delta is exactly the cap, so the full instants differ
+    // by whole milliseconds and compareZonedIsoInstants cannot see a sub-
+    // millisecond excess. Compare the fractional-second digits directly:
+    // the true lifetime exceeds the cap only when expiresAtIso carries more
+    // fractional digits than issuedAtIso. Cost: O(1) — two fixed-width
+    // digit extractions on length-bounded strings.
+    const subNine = (value: string): string => {
+      const match = /\.(\d{1,9})/.exec(value);
+      return (match === null ? "" : match[1]).padEnd(9, "0");
+    };
+    return subNine(snap.expiresAtIso as string) <= subNine(snap.issuedAtIso as string);
+  }
+  return true;
 }
 
 /**
@@ -301,10 +326,16 @@ export function decideOAuthCallback(input: unknown, isProxy?: IsProxy): OAuthCal
   if (pending.consumed === true) {
     return { outcome: "refused", reason: "already-consumed" };
   }
-  const nowMs = Date.parse(outer.nowIso as string);
-  const issuedMs = Date.parse(pending.issuedAtIso as string);
-  const expiresMs = Date.parse(pending.expiresAtIso as string);
-  if (nowMs < issuedMs || nowMs >= expiresMs) {
+  // Date.parse keeps only millisecond precision, so two instants that differ
+  // below one millisecond would compare equal and a callback timestamped
+  // before issuance could be accepted (e.g. now 12:00:00.001001 vs issued
+  // 12:00:00.001999). compareZonedIsoInstants orders the full nine fractional
+  // digits, so the window is enforced on the true instants. Cost: O(1) —
+  // two Date.parse calls inside it and fixed-width digit comparisons.
+  if (
+    compareZonedIsoInstants(outer.nowIso as string, pending.issuedAtIso as string) < 0 ||
+    compareZonedIsoInstants(outer.nowIso as string, pending.expiresAtIso as string) >= 0
+  ) {
     return { outcome: "refused", reason: "expired" };
   }
   // Constant-time comparison: a fixed 64-iteration XOR loop, so the
