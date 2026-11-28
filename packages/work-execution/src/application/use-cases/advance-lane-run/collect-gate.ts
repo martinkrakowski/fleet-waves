@@ -501,8 +501,13 @@ export async function runGateBody(ctx: AdvanceStepContext,
     // from `gating` without advancing round or cursors; a later command's
     // 127 after an earlier command passed stays an ordinary `gate-failed`.
     // A malformed results array (`!infra.ok`) fails closed to the ordinary
-    // path — unknown is never treated as infrastructure failure.
-    const infra = classifyGateCommandInfrastructureFailure(verdict.results ?? []);
+    // path — unknown is never treated as infrastructure failure. `isProxy`
+    // is the trusted Proxy detector the classifier requires; when it is
+    // unwired the read fails closed to the ordinary path too.
+    const isProxy = ctx.deps.isProxy;
+    const infra = isProxy === undefined
+      ? { ok: false as const, error: 'invalid-input' as const }
+      : classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy);
     if (infra.ok && infra.infrastructureFailure) {
       const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found');
       if (infraRefusal !== null) {

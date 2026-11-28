@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import { LaneRun } from '../entities/LaneRun.js';
 import type { LaneRunRecord } from '../lane-run-records.js';
@@ -3511,59 +3512,64 @@ describe('classifyGateCommandInfrastructureFailure (AB-CB17B)', () => {
   const cmd = (exitCode: number | null): Record<string, unknown> => ({
     name: 'command 1: x', kind: 'command', verdict: 'fail', exitCode, durationMs: 1, detail: '?',
   });
+  const classify = (
+    results: unknown,
+    isProxy: unknown = types.isProxy,
+  ): ReturnType<typeof classifyGateCommandInfrastructureFailure> =>
+    classifyGateCommandInfrastructureFailure(results, isProxy as Parameters<typeof classifyGateCommandInfrastructureFailure>[1]);
 
   it('the first command exiting 127 is an infrastructure failure even with later skipped commands', () => {
     expect(
-      classifyGateCommandInfrastructureFailure([cmd(127), cmd(null), cmd(null)]),
+      classify([cmd(127), cmd(null), cmd(null)]),
     ).toEqual({ ok: true, infrastructureFailure: true });
   });
 
   it('every command exiting 127 is an infrastructure failure', () => {
     expect(
-      classifyGateCommandInfrastructureFailure([cmd(127), cmd(127)]),
+      classify([cmd(127), cmd(127)]),
     ).toEqual({ ok: true, infrastructureFailure: true });
   });
 
   it('a later 127 after an earlier command passed is an ordinary gate failure', () => {
     expect(
-      classifyGateCommandInfrastructureFailure([cmd(0), cmd(127)]),
+      classify([cmd(0), cmd(127)]),
     ).toEqual({ ok: true, infrastructureFailure: false });
   });
 
   it('a null exit code is never an infrastructure failure', () => {
-    expect(classifyGateCommandInfrastructureFailure([cmd(null)])).toEqual({ ok: true, infrastructureFailure: false });
+    expect(classify([cmd(null)])).toEqual({ ok: true, infrastructureFailure: false });
   });
 
   it('no command elements is not an infrastructure failure', () => {
-    expect(classifyGateCommandInfrastructureFailure([{ name: 'x', kind: 'file', verdict: 'fail' }])).toEqual({
+    expect(classify([{ name: 'x', kind: 'file', verdict: 'fail' }])).toEqual({
       ok: true, infrastructureFailure: false,
     });
-    expect(classifyGateCommandInfrastructureFailure([])).toEqual({ ok: true, infrastructureFailure: false });
+    expect(classify([])).toEqual({ ok: true, infrastructureFailure: false });
   });
 
   it('hostile inputs return invalid-input, never a throw', () => {
-    expect(classifyGateCommandInfrastructureFailure(null)).toEqual({ ok: false, error: 'invalid-input' });
-    expect(classifyGateCommandInfrastructureFailure(undefined)).toEqual({ ok: false, error: 'invalid-input' });
-    expect(classifyGateCommandInfrastructureFailure(42)).toEqual({ ok: false, error: 'invalid-input' });
-    expect(classifyGateCommandInfrastructureFailure('commands')).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(null)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(undefined)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(42)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify('commands')).toEqual({ ok: false, error: 'invalid-input' });
     // Array-like (not a real Array) is refused.
-    expect(classifyGateCommandInfrastructureFailure({ length: 1, 0: cmd(127) })).toEqual({
+    expect(classify({ length: 1, 0: cmd(127) })).toEqual({
       ok: false, error: 'invalid-input',
     });
     // A hole refuses without invoking any getter.
     const hole: unknown[] = [cmd(127)];
     hole.length = 2;
-    expect(classifyGateCommandInfrastructureFailure(hole)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(hole)).toEqual({ ok: false, error: 'invalid-input' });
     // An enormous length is refused at the O(1) gate.
     const huge = Object.assign([], { length: 65 });
-    expect(classifyGateCommandInfrastructureFailure(huge)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(huge)).toEqual({ ok: false, error: 'invalid-input' });
     // A getter on an array slot is refused (the getter is never invoked).
     const withGetter: unknown[] = [];
     Object.defineProperty(withGetter, 0, { get: () => { throw new Error('must not run'); }, enumerable: true });
     withGetter.length = 1;
-    expect(classifyGateCommandInfrastructureFailure(withGetter)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(withGetter)).toEqual({ ok: false, error: 'invalid-input' });
     // A getter on an object property is refused (the getter is never invoked).
-    expect(classifyGateCommandInfrastructureFailure([{
+    expect(classify([{
       get exitCode(): number { throw new Error('must not run'); },
     }])).toEqual({ ok: false, error: 'invalid-input' });
     // A throwing Proxy is refused without consulting its traps.
@@ -3572,11 +3578,62 @@ describe('classifyGateCommandInfrastructureFailure (AB-CB17B)', () => {
       ownKeys(): never { throw new Error('must not run'); },
       getOwnPropertyDescriptor(): never { throw new Error('must not run'); },
     });
-    expect(classifyGateCommandInfrastructureFailure(throwing)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify(throwing)).toEqual({ ok: false, error: 'invalid-input' });
     // An own __proto__ key on an element is refused.
     const protoElement = JSON.parse('{"kind":"command","__proto__":{}}') as Record<string, unknown>;
-    expect(classifyGateCommandInfrastructureFailure([protoElement])).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify([protoElement])).toEqual({ ok: false, error: 'invalid-input' });
     // A non-plain element (an Array element) is refused.
-    expect(classifyGateCommandInfrastructureFailure([[cmd(127)]])).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify([[cmd(127)]])).toEqual({ ok: false, error: 'invalid-input' });
+  });
+
+  it('a transparent Proxy around the results array is refused without consulting its traps', () => {
+    const trapReads: string[] = [];
+    const target = [cmd(127)];
+    const transparent = new Proxy(target, {
+      get(t, key, receiver) {
+        trapReads.push(String(key));
+        return Reflect.get(t, key, receiver);
+      },
+      getOwnPropertyDescriptor(t, key) {
+        trapReads.push('descriptor:' + String(key));
+        return Reflect.getOwnPropertyDescriptor(t, key);
+      },
+      ownKeys(t) {
+        trapReads.push('ownKeys');
+        return Reflect.ownKeys(t);
+      },
+    });
+    expect(classify(transparent)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(trapReads).toEqual([]);
+  });
+
+  it('a transparent Proxy around a plain 127 command element is refused without consulting its traps', () => {
+    const trapReads: string[] = [];
+    const transparentElement = new Proxy(cmd(127), {
+      get(t, key, receiver) {
+        trapReads.push(String(key));
+        return Reflect.get(t, key, receiver);
+      },
+      getOwnPropertyDescriptor(t, key) {
+        trapReads.push('descriptor:' + String(key));
+        return Reflect.getOwnPropertyDescriptor(t, key);
+      },
+      ownKeys(t) {
+        trapReads.push('ownKeys');
+        return Reflect.ownKeys(t);
+      },
+    });
+    expect(classify([transparentElement, cmd(0)])).toEqual({ ok: false, error: 'invalid-input' });
+    expect(trapReads).toEqual([]);
+  });
+
+  it('a missing or untrusted detector fails closed to invalid-input', () => {
+    // An absent detector can never be read as "no proxies present".
+    expect(classifyGateCommandInfrastructureFailure([cmd(127)], undefined as never)).toEqual({ ok: false, error: 'invalid-input' });
+    expect(classify([cmd(127)], 42)).toEqual({ ok: false, error: 'invalid-input' });
+    // A throwing detector fails closed rather than throwing.
+    expect(classify([cmd(127)], () => { throw new Error('must not propagate'); })).toEqual({
+      ok: false, error: 'invalid-input',
+    });
   });
 });

@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import type {
   AttemptRecord,
@@ -462,6 +463,9 @@ async function makeHarness(
     runJournal,
     attemptRepo,
     executionJournal,
+    // AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
+    // classifier requires (production wires `types.isProxy`).
+    isProxy: types.isProxy,
     artifactPort: {
       readBriefManifest: async () => manifestJson,
       readBriefFile: async () => PROSE,
@@ -2921,6 +2925,52 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     expect(entries).toContainEqual(expect.objectContaining({
       kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: null,
     }));
+  });
+
+  it('test 23a: a transparent Proxy around a 127 command element keeps the ordinary gate-failed path', async () => {
+    const trapReads: string[] = [];
+    const proxied = new Proxy(gateResults([127])[0], {
+      get(target, key, receiver) {
+        trapReads.push(String(key));
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapReads.push('descriptor:' + String(key));
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      ownKeys(target) {
+        trapReads.push('ownKeys');
+        return Reflect.ownKeys(target);
+      },
+    });
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    harness.setGateAnswer({
+      verdict: 'failed',
+      reason: 'gate failed',
+      results: [proxied as unknown as GatePredicateResult, ...gateResults([null])],
+    });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'completed', reasonCode: 'gate-failed',
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: null,
+    }));
+  });
+
+  it('test 23b: an unwired isProxy detector keeps the ordinary gate-failed path', async () => {
+    const harness = await infraHarness([127, null]);
+    Object.assign(harness.deps as { isProxy?: unknown }, { isProxy: undefined });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'completed', reasonCode: 'gate-failed',
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
   });
 
   it('test 24: a refused gate-failed result append on the infrastructure path returns journal-refused and parks nothing', async () => {

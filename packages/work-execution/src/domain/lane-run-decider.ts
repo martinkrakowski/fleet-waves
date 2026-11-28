@@ -18,6 +18,7 @@ import {
 } from './lane-run-keys.js';
 import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import type { IsProxy } from '@fleet/shared';
 import type {
   LaneRunKeyStep,
   LaneRunParkReason,
@@ -267,9 +268,22 @@ export type GateInfrastructureCheckResult =
  * accessor invoked), bounded by `GATE_COMMAND_RESULTS_MAX`, and it never
  * throws — any malformed shape returns `{ ok: false, error: 'invalid-input' }`
  * so the collector keeps the ordinary `gate-failed` path.
+ *
+ * `isProxy` is the mandatory trusted Proxy detector (production:
+ * `types.isProxy` from `node:util`, injected by the application caller —
+ * the domain layer refuses node builtins). A transparent Proxy reports a
+ * plain object's prototype, keys and descriptors, so reflection alone
+ * cannot distinguish it; the results array and every element are therefore
+ * refused through the detector before any reflection runs. A non-function
+ * detector, a throwing detector, a Proxy `results`, or a Proxy element
+ * fails closed to `{ ok: false, error: 'invalid-input' }` — never to an
+ * infrastructure match.
  */
-export function classifyGateCommandInfrastructureFailure(results: unknown): GateInfrastructureCheckResult {
+export function classifyGateCommandInfrastructureFailure(results: unknown, isProxy: IsProxy): GateInfrastructureCheckResult {
   try {
+    if (typeof isProxy !== 'function' || isProxy(results) === true) {
+      return { ok: false, error: 'invalid-input' };
+    }
     const bounded = readBoundedDenseArray(results, GATE_COMMAND_RESULTS_MAX);
     if (bounded === null) {
       return { ok: false, error: 'invalid-input' };
@@ -278,6 +292,9 @@ export function classifyGateCommandInfrastructureFailure(results: unknown): Gate
     let firstExitCode: unknown = undefined;
     let allExited127 = true;
     for (const element of bounded.array) {
+      if (isProxy(element) === true) {
+        return { ok: false, error: 'invalid-input' };
+      }
       const snap = snapshotPlainDataRecord(element);
       if (snap === null) {
         return { ok: false, error: 'invalid-input' };
