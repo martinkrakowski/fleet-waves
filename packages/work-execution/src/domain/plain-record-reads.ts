@@ -260,18 +260,27 @@ export interface InheritedPropertyDescriptor {
  * Finds `name` on `target` or up its prototype chain (at most `maxDepth` objects) through own
  * property descriptors only, so no getter or Proxy `get` trap runs. A non-object target or a
  * property that is absent within the bound reads as undefined. May throw on a hostile Proxy:
- * callers catch.
+ * callers catch. When `isProxy` is given, every object on the chain is shown to it before any
+ * reflection, and a Proxy or a chain longer than `maxDepth` throws instead of reading as absent.
  */
 export function findInheritedPropertyDescriptor(
   target: unknown,
   name: string,
   maxDepth: number,
+  isProxy?: (value: unknown) => boolean,
 ): InheritedPropertyDescriptor | undefined {
   if ((typeof target !== 'object' && typeof target !== 'function') || target === null) {
     return undefined;
   }
   let current: object | null = target;
-  for (let depth = 0; current !== null && depth < maxDepth; depth += 1) {
+  for (let depth = 0; current !== null; depth += 1) {
+    // With a detector, a Proxy on the chain or a chain past the bound is a refusal (thrown, callers catch).
+    if (isProxy !== undefined && (depth >= maxDepth || isProxy(current) !== false)) {
+      throw new RangeError('property lookup refused');
+    }
+    if (depth >= maxDepth) {
+      break;
+    }
     const descriptor = Object.getOwnPropertyDescriptor(current, name);
     if (descriptor !== undefined) {
       return { holder: current, descriptor };
@@ -306,26 +315,20 @@ export function readDataProperty(
   isProxy: (value: unknown) => boolean,
 ): DataPropertyRead {
   try {
-    let current: object | null = target;
-    for (let depth = 0; current !== null; depth += 1) {
-      if (depth >= MAX_PROTOTYPE_WALK || isProxy(current) !== false) {
-        return { ok: false };
-      }
-      const descriptor = Object.getOwnPropertyDescriptor(current, key);
-      if (descriptor !== undefined) {
-        if (descriptor.get !== undefined || descriptor.set !== undefined) {
-          return { ok: false };
-        }
-        // A Proxy-valued method (a callable Proxy runs its `apply` trap when
-        // called) is as untrusted as a Proxy port.
-        if (isProxy(descriptor.value) !== false) {
-          return { ok: false };
-        }
-        return { ok: true, value: descriptor.value, found: true };
-      }
-      current = Object.getPrototypeOf(current) as object | null;
+    const found = findInheritedPropertyDescriptor(target, key, MAX_PROTOTYPE_WALK, isProxy);
+    if (found === undefined) {
+      return { ok: true, value: undefined, found: false };
     }
-    return { ok: true, value: undefined, found: false };
+    const { descriptor } = found;
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return { ok: false };
+    }
+    // A Proxy-valued method (a callable Proxy runs its `apply` trap when
+    // called) is as untrusted as a Proxy port.
+    if (isProxy(descriptor.value) !== false) {
+      return { ok: false };
+    }
+    return { ok: true, value: descriptor.value, found: true };
   } catch {
     return { ok: false };
   }
