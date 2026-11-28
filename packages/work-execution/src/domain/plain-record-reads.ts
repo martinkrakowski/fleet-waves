@@ -275,10 +275,10 @@ export function findInheritedPropertyDescriptor(
   let current: object | null = target;
   for (let depth = 0; current !== null; depth += 1) {
     // With a detector, a Proxy on the chain or a chain past the bound is a refusal (thrown, callers catch).
-    if (isProxy !== undefined && (depth >= maxDepth || isProxy(current) !== false)) {
+    if (isProxy !== undefined && (!(depth < maxDepth) || isProxy(current) !== false)) {
       throw new RangeError('property lookup refused');
     }
-    if (depth >= maxDepth) {
+    if (!(depth < maxDepth)) {
       break;
     }
     const descriptor = Object.getOwnPropertyDescriptor(current, name);
