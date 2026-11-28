@@ -1237,7 +1237,7 @@ bounded_contexts:
     layers:
       domain:
         entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
-        value_objects: [Role]
+        value_objects: [Role, OrgBinding]
       application:
         use_cases: []
         ports:
