@@ -248,14 +248,14 @@ function isRecordCopy(value: unknown): value is Record<string, unknown> {
  * `O(own keys), one enumeration` per event: every own key must be one of the
  * exact nine, none may be prototype-polluting, and all nine must be present.
  * `snapshotPlainData` copies own `__proto__` keys as data, so the check reads
- * the copied record's own keys with one `Reflect.ownKeys` call.
+ * the copied record's own keys with one own-names plus own-symbols enumeration.
  */
 function readChainedRecordKeys(
   record: Record<string, unknown>,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: EventChainRefusalReason } {
   let ownKeys: PropertyKey[];
   try {
-    ownKeys = Reflect.ownKeys(record);
+    ownKeys = [...Object.getOwnPropertyNames(record), ...Object.getOwnPropertySymbols(record)];
   } catch {
     return { ok: false, reason: 'invalid-event-record' };
   }
