@@ -612,6 +612,9 @@ export async function doctorCommand(
     // H3b: the routing check inspects the operator's environment; the engine
     // itself never reads process.env.
     env: process.env,
+    // E4-1: the notifications check reports for this platform; the engine
+    // itself never reads process.platform.
+    platform: process.platform,
   })) {
     lines.push(doctorLine);
     io.stdout(json ? `${JSON.stringify(doctorLine)}\n` : `${formatDoctorLine(doctorLine)}\n`);
