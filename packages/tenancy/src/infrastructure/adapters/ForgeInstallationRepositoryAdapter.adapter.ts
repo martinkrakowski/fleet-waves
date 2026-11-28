@@ -129,9 +129,10 @@ function splitStoredEnvelope(
 
 /**
  * The versioned reader's record parser, shared with the store's inspection:
- * the `schemaVersion` check runs first, then the envelope validation. Pure
- * and never throws. The returned record carries no `schemaVersion` key —
- * it was stripped before validation. An absent `revision` reads as 0.
+ * the Proxy check runs first, then the `schemaVersion` check and the envelope
+ * validation. Pure and never throws. The returned record carries no
+ * `schemaVersion` key — it was stripped before validation. An absent
+ * `revision` reads as 0.
  *
  * Cost bound: O(k) per record over its own keys (a persisted element is a
  * bounded JSON object) plus one bounded validation pass of O(m) over at
@@ -141,6 +142,14 @@ export function parseVersionedForgeInstallationStateRecord(
   raw: unknown,
 ): VersionedRecordParseResult<StoredForgeInstallation> {
   try {
+    // A Proxy is refused before any reflection. Both `readStoreRecordSchemaVersion`
+    // (`Object.getPrototypeOf`, `getOwnPropertyDescriptor`) and
+    // `splitStoredEnvelope` (`getOwnPropertyDescriptors`) inspect `raw`
+    // reflectively, so without this check a Proxy's traps could run first.
+    // must stay first. Cost bound: O(1) — one detector call.
+    if (isProxy(raw)) {
+      return { status: 'invalid' };
+    }
     const versionCheck = readStoreRecordSchemaVersion(raw, FORGE_INSTALLATION_STORE_VERSION_POLICY);
     if (versionCheck.status !== 'ok') {
       return versionCheck;

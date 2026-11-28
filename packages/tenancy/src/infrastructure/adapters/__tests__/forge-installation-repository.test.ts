@@ -2,13 +2,13 @@ import { promises as fs } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 
 import {
   StateFileUnreadableError,
   StateFileUnknownVersionError,
 } from '../file-store.js';
-import { ForgeInstallationRepositoryAdapter } from '../ForgeInstallationRepositoryAdapter.adapter.js';
+import { ForgeInstallationRepositoryAdapter, parseVersionedForgeInstallationStateRecord } from '../ForgeInstallationRepositoryAdapter.adapter.js';
 import type { ForgeInstallationRecord } from '../../../domain/entities/ForgeInstallation.js';
 import {
   describeForgeInstallationRepositoryContract,
@@ -28,7 +28,6 @@ describe('ForgeInstallationRepositoryAdapter (memory mode)', () => {
 
 describe('ForgeInstallationRepositoryAdapter (file mode)', () => {
   let stateDir: string;
-  const contractDirs: string[] = [];
 
   beforeEach(async () => {
     stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-fc7d2-forge-installations-'));
@@ -36,15 +35,14 @@ describe('ForgeInstallationRepositoryAdapter (file mode)', () => {
 
   afterEach(async () => {
     await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
-    await Promise.all(
-      contractDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true }).catch(() => {})),
-    );
   });
 
   describeForgeInstallationRepositoryContract('file-backed', () => {
-    // A fresh directory per port instance so every contract test starts empty.
+    // A fresh directory per port instance, removed as soon as its own test
+    // finishes: no contract case can ever see a store written by an earlier
+    // case, and no directory outlives the test that created it.
     const dir = mkdtempSync(path.join(os.tmpdir(), 'fleet-fc7d2-forge-installations-contract-'));
-    contractDirs.push(dir);
+    onTestFinished(() => fs.rm(dir, { recursive: true, force: true }));
     return new ForgeInstallationRepositoryAdapter({ stateDir: dir });
   });
 
@@ -267,5 +265,34 @@ describe('ForgeInstallationRepositoryAdapter reads hostile create/save inputs on
       reason: 'invalid-record',
     });
     expect(getRan).toBe(0);
+  });
+
+  it('refuses a Proxy-wrapped store element with invalid without reflecting on it: no getPrototypeOf, getOwnPropertyDescriptor or ownKeys trap runs', () => {
+    let trapRan = 0;
+    const hostile = new Proxy(
+      {},
+      {
+        getPrototypeOf: () => {
+          trapRan += 1;
+          return null;
+        },
+        getOwnPropertyDescriptor: () => {
+          trapRan += 1;
+          return undefined;
+        },
+        ownKeys: () => {
+          trapRan += 1;
+          return [];
+        },
+        get: () => {
+          trapRan += 1;
+          return undefined;
+        },
+      },
+    );
+    // The parser must answer before `readStoreRecordSchemaVersion` or
+    // `splitStoredEnvelope` touch the target reflectively.
+    expect(parseVersionedForgeInstallationStateRecord(hostile)).toEqual({ status: 'invalid' });
+    expect(trapRan).toBe(0);
   });
 });
