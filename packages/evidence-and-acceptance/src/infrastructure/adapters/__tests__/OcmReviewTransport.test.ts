@@ -4022,17 +4022,23 @@ describe('RVG2: the reviewer stream must match the grammar', () => {
     expect(over.rawOutput).toBe('stream-grammar');
   });
 
+  // Built once: one block of READ lines shared by both streams, so the tests do not re-allocate
+  // two ~50_000-line strings. Each run scans every line twice, which is slow under CI load, so the
+  // at-cap and over-cap runs are separate tests with an explicit timeout.
+  const readBlock = `${READ}\n`.repeat(MAX_REVIEW_STREAM_EVENTS - 3);
+  const atEventCap = `${START}\n${readBlock}${PASS_TEXT}\n${FINISH}`;
+  const overEventCapInput = `${START}\n${readBlock}${READ}\n${PASS_TEXT}\n${FINISH}`;
+
+  it('a stream at MAX_REVIEW_STREAM_EVENTS passes', async () => {
+    const result = await run(atEventCap);
+    expect(result.result).toBe('pass');
+  }, 30_000);
+
   it('a stream one event over MAX_REVIEW_STREAM_EVENTS refuses as stream-grammar', async () => {
-    // One block of READ lines, shared by both streams. Spreading two
-    // ~50_000-element arrays inside this test exceeds the 5000 ms default under CI.
-    const readBlock = `${READ}\n`.repeat(MAX_REVIEW_STREAM_EVENTS - 3);
-    const atCap = `${START}\n${readBlock}${PASS_TEXT}\n${FINISH}`;
-    expect((await run(atCap)).result).toBe('pass');
-    const overInput = `${START}\n${readBlock}${READ}\n${PASS_TEXT}\n${FINISH}`;
-    const over = await run(overInput);
+    const over = await run(overEventCapInput);
     expect(over.result).toBe('unknown');
     expect(over.rawOutput).toBe('stream-grammar');
-  });
+  }, 30_000);
 
   it('a cut stream stays stream-incomplete even when it also breaks the grammar', async () => {
     const result = await run([PASS_TEXT, START].join('\n'));
