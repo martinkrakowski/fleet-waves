@@ -1102,19 +1102,100 @@ describe('ExecutionRunnerAdapter', () => {
     expect(result.outcome).toBe('unknown');
   });
 
-  it('reports unknown when the runner exits 0 without a sessionId and status finds nothing', async () => {
+  it('reports runner-unavailable when the runner exits 0 without a sessionId and status finds nothing', async () => {
     const { runner, calls } = scriptedRunner([
       { exitCode: 0, stdout: '', stderr: '' },
       { exitCode: 0, stdout: 'nothing running', stderr: '' },
     ]);
     const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
     const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
-    expect(result.outcome).toBe('unknown');
-    if (result.outcome === 'unknown') {
+    expect(result.outcome).toBe('runner-unavailable');
+    if (result.outcome === 'runner-unavailable') {
       expect(result.reason).toContain('exited 0');
-      expect(result.reason).toContain('nothing running');
     }
     expect(calls).toHaveLength(2);
+  });
+
+  it('returns runner-unavailable when exit 1 names no sessionId and status lists none', async () => {
+    const { runner, calls } = scriptedRunner([
+      { exitCode: 1, stdout: '', stderr: 'boom' },
+      { exitCode: 0, stdout: 'nothing running', stderr: '' },
+    ]);
+    const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+    const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'boom' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each(['429 rate limit exceeded', 'auth failed', 'No endpoints found'])(
+    'classifies runner-unavailable from exit status alone, whatever the message says (%s)',
+    async (message) => {
+      const { runner } = scriptedRunner([
+        { exitCode: 1, stdout: '', stderr: message },
+        { exitCode: 0, stdout: 'nothing running', stderr: '' },
+      ]);
+      const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+      const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+      expect(result.outcome).toBe('runner-unavailable');
+    },
+  );
+
+  it.each([129, 130, 143])(
+    'keeps unknown for signal exit %i when status lists none',
+    async (exitCode) => {
+      const { runner } = scriptedRunner([
+        { exitCode, stdout: '', stderr: 'signalled' },
+        { exitCode: 0, stdout: 'nothing running', stderr: '' },
+      ]);
+      const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+      const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+      expect(result.outcome).toBe('unknown');
+    },
+  );
+
+  it('keeps unknown when exit 1 names a session id even though status lists none', async () => {
+    const { runner } = scriptedRunner([
+      { exitCode: 1, stdout: '{"sessionID":"ses_named"}\n', stderr: '' },
+      { exitCode: 0, stdout: 'nothing running', stderr: '' },
+    ]);
+    const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+    const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+    expect(result.outcome).toBe('unknown');
+  });
+
+  it('keeps unknown when exit 1 names a session id only on stderr and status lists none', async () => {
+    const { runner } = scriptedRunner([
+      { exitCode: 1, stdout: '', stderr: 'ocm-run: session started: ses_stderr_only (detached)\n' },
+      { exitCode: 0, stdout: 'nothing running', stderr: '' },
+    ]);
+    const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+    const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+    expect(result.outcome).toBe('unknown');
+  });
+
+  it('keeps unknown when the status lookup itself fails, since nothing was confirmed empty', async () => {
+    const { runner } = scriptedRunner([
+      { exitCode: 1, stdout: '', stderr: 'boom' },
+      { exitCode: 7, stdout: '', stderr: 'status broke' },
+    ]);
+    const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+    const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+    expect(result.outcome).toBe('unknown');
+  });
+
+  it('keeps blocked on exit 75 and refused on exit 2 without a status lookup', async () => {
+    const blocked = scriptedRunner([{ exitCode: 75, stdout: '', stderr: '' }]);
+    const blockedResult = await new ExecutionRunnerAdapter({ runSubprocess: blocked.runner }).startSession(
+      makeStartRequest({ modelAssignment: { model: 'glm-5' } }),
+    );
+    expect(blockedResult.outcome).toBe('blocked');
+    expect(blocked.calls).toHaveLength(1);
+    const refused = scriptedRunner([{ exitCode: 2, stdout: '', stderr: 'usage' }]);
+    const refusedResult = await new ExecutionRunnerAdapter({ runSubprocess: refused.runner }).startSession(
+      makeStartRequest({ modelAssignment: { model: 'glm-5' } }),
+    );
+    expect(refusedResult.outcome).toBe('refused');
+    expect(refused.calls).toHaveLength(1);
   });
 
   it('recovers a started session from status after the start subprocess is killed (exit 143)', async () => {
