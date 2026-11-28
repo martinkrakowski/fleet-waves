@@ -144,7 +144,16 @@ describe('exportAuthorityEventsForOrg', () => {
     expect(refusalOf(request({ limit: Number.NaN }))).toBe('invalid-input');
     expect(refusalOf(request({ limit: Number.POSITIVE_INFINITY }))).toBe('invalid-input');
     expect(refusalOf(request({ limit: '10' }))).toBe('invalid-input');
+    // `-0` snapshots as `negative-zero` and is refused even though `Object.is(-0, 0)`.
+    expect(refusalOf(request({ limit: -0 }))).toBe('invalid-input');
+    expect(refusalOf(request({ afterCursor: 7 }))).toBe('invalid-input');
+    expect(refusalOf(request({ afterCursor: false }))).toBe('invalid-input');
+    expect(refusalOf(request({ afterCursor: ['c'] }))).toBe('invalid-input');
     expect(refusalOf(request({ events: 'events' }))).toBe('invalid-input');
+    // An own `undefined` on the root is refused by the snapshot as unsupported-type.
+    const undefinedRoot = request();
+    undefinedRoot['afterCursor'] = undefined;
+    expect(refusalOf(undefinedRoot)).toBe('invalid-input');
     // An empty events array is a valid (empty) log.
     expect(refusalOf(request({ events: [] }))).toBe(null);
     // Malformed event fields, including on events that belong to another org.
@@ -166,6 +175,28 @@ describe('exportAuthorityEventsForOrg', () => {
     const undefinedEvent = event();
     undefinedEvent['beforeRevision'] = undefined;
     expect(refusalOf(request({ events: [undefinedEvent] }))).toBe('invalid-input');
+    // More invalid event organizationId and revision values, including on
+    // events belonging to another org (every event of the log is validated).
+    expect(refusalOf(request({ events: [event({ organizationId: {} })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ organizationId: [] })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ organizationId: true })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ organizationId: 'or\x01g' })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ beforeRevision: null })] }))).toBe(null);
+    expect(refusalOf(request({ events: [event({ beforeRevision: 7 })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ afterRevision: {} })] }))).toBe('invalid-input');
+    expect(refusalOf(request({ events: [event({ afterRevision: 'r\x7f1' })] }))).toBe('invalid-input');
+    const foreignOrgEvent = event({ eventId: 'f1', organizationId: 'org-b' });
+    foreignOrgEvent['afterRevision'] = 7;
+    expect(refusalOf(request({ events: [foreignOrgEvent] }))).toBe('invalid-input');
+    const foreignKind = event({ eventId: 'f2', organizationId: 'org-b' });
+    foreignKind['kind'] = 'unknown-kind';
+    expect(refusalOf(request({ events: [foreignKind] }))).toBe('invalid-input');
+    const foreignAtIso = event({ eventId: 'f3', organizationId: 'org-b' });
+    foreignAtIso['atIso'] = 'not-a-date';
+    expect(refusalOf(request({ events: [foreignAtIso] }))).toBe('invalid-input');
+    const foreignActor = event({ eventId: 'f4', organizationId: 'org-b' });
+    foreignActor['actor'] = 'agent 1';
+    expect(refusalOf(request({ events: [foreignActor] }))).toBe('invalid-input');
     // No refusal ever echoes the rejected value.
     const secret = 'SECRET-VALUE-12345';
     const refused = exportAuthorityEventsForOrg(request({ organizationId: `${secret}\n${secret}` }), isProxy);
