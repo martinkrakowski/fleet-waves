@@ -663,6 +663,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     declarations: declarationRepository,
     nowIso: () => new Date().toISOString(),
     ttlMinutes: DEFAULT_BOARD_POLICY.declarationTtlMinutes,
+    isProxy: types.isProxy,
   });
   const recordBriefRead = new RecordBriefReadUseCase({
     briefReads: briefReadRepository,

@@ -65,7 +65,7 @@ describe("@fleet/cloud-runtime scaffold", () => {
     expect(Object.keys(mod)).toEqual([]);
   });
 
-  it("the domain barrel exports exactly decideMigrationRun, checksumOfMigration, MIGRATION_ID_PATTERN, MAX_MIGRATIONS and MAX_SQL_LENGTH", async () => {
+  it("the domain barrel exports exactly decideMigrationRun, checksumOfMigration, MIGRATION_ID_PATTERN, MAX_MIGRATIONS, MAX_SQL_LENGTH and EXECUTION_JOURNAL_DDL_STATEMENTS", async () => {
     const mod = await import("../domain/index.js");
     expect(Object.keys(mod).sort()).toEqual(
       [
@@ -74,6 +74,7 @@ describe("@fleet/cloud-runtime scaffold", () => {
         "MIGRATION_ID_PATTERN",
         "MAX_MIGRATIONS",
         "MAX_SQL_LENGTH",
+        "EXECUTION_JOURNAL_DDL_STATEMENTS",
       ].sort(),
     );
   });

@@ -619,6 +619,12 @@ export interface PolicySection {
   readonly perLaneCostCeiling?: number;
   /** Absent means true: free-tier seats are used. */
   readonly useFreeSeats?: boolean;
+  /**
+   * Absent means on for a single-machine profile (at least one configured
+   * host and every host `transport: 'local'`) and off otherwise; read it
+   * through `resolveNotificationsEnabled`.
+   */
+  readonly notifications?: boolean;
   /** Absent means `{ content: 'summaries' }`; read it through `resolveLiveTailContent`. */
   readonly liveTail?: LiveTailPolicy;
   /** Absent means off (`DEFAULT_AUTO_MERGE_POLICY`); read it through `resolveAutoMergePolicy`. */
