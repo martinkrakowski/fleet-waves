@@ -5,6 +5,10 @@ import type {
   HostModel,
   SeatModel,
 } from '@fleet/installation';
+import {
+  DEFAULT_RUNNER_AVAILABILITY,
+  DEFAULT_RUNNER_RANK,
+} from '@fleet/installation';
 
 import type { DoctorProbes, PinnedBuildProbeResult, SeatProbeResult } from '../probes.js';
 import type { DoctorLine } from '../types.js';
@@ -491,6 +495,48 @@ describe('runDoctor', () => {
     }
   });
 
+  it('reports runner-rank and runner-availability lines with explicit values and defaults (AB-TP3A)', async () => {
+    const withRunner = (
+      extra: Record<string, unknown> | undefined,
+    ) =>
+      sampleModel({
+        host: {
+          runner: {
+            kind: 'opencode',
+            port: 4096,
+            capabilities: {
+              source: 'declared',
+              filesystemScope: 'scoped-worktree',
+              networkEgressRestricted: true,
+              cpuAndMemoryLimited: true,
+              processTreeTermination: true,
+            },
+            ...(extra ?? {}),
+          },
+        },
+      });
+    const cases: readonly [Record<string, unknown> | undefined, string, string][] = [
+      [{ rank: 250, availability: 'draining' }, 'rank 250', 'availability draining'],
+      [undefined, `rank ${DEFAULT_RUNNER_RANK}`, `availability ${DEFAULT_RUNNER_AVAILABILITY}`],
+    ];
+    for (const [extra, rankDetail, availabilityDetail] of cases) {
+      const { probes } = fakeProbes();
+      const lines = await collect(loadedResult(withRunner(extra)), probes);
+      expect(lines.filter((line) => line.check === 'runner-rank')).toEqual([
+        { scope: 'host', subject: 'main', check: 'runner-rank', status: 'PASS', detail: rankDetail },
+      ]);
+      expect(lines.filter((line) => line.check === 'runner-availability')).toEqual([
+        {
+          scope: 'host',
+          subject: 'main',
+          check: 'runner-availability',
+          status: 'PASS',
+          detail: availabilityDetail,
+        },
+      ]);
+    }
+  });
+
   it('reports UNKNOWN with the source in detail for a legacy-asserted runner', async () => {
     const legacy: FleetInstallationModel = {
       ...sampleModel(),
@@ -727,7 +773,9 @@ describe('runDoctor', () => {
         line.check !== 'auto-merge' &&
         line.check !== 'notifications' &&
         line.check !== 'gate-slot' &&
-        line.check !== 'runner-optional',
+        line.check !== 'runner-optional' &&
+        line.check !== 'runner-rank' &&
+        line.check !== 'runner-availability',
     );
     const unknownLines = lines.filter((line) => line.status === 'UNKNOWN');
     expect(unknownLines).toHaveLength(expectedUnknown.length);
@@ -2038,6 +2086,8 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'runner-capabilities:PASS',
       'gate-slot:PASS',
       'runner-optional:PASS',
+      'runner-rank:PASS',
+      'runner-availability:PASS',
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
       // The runner host's opencode server answer is not gated by the canary
