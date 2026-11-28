@@ -310,6 +310,79 @@ describe('composed organisation root isolation (FC4B)', () => {
     expect(nestedGetterCalls).toBe(0);
   });
 
+  it('reports a node reachable only through an own property on an array, Map, or Set', () => {
+    const sentinel = { handle: true };
+    const predicate = (node: unknown): boolean => node === sentinel;
+
+    // An own property attached beside an array's elements.
+    const attachedToArray: unknown[] = [1, 2, 3];
+    (attachedToArray as unknown as Record<string, unknown>)['repository'] = sentinel;
+    expect(
+      walkRepositoryInstances(attachedToArray, isProxy, undefined, [predicate]),
+    ).toEqual({
+      ok: true,
+      instances: [sentinel],
+      visitedCount: 2,
+      truncatedAtDepth: false,
+    });
+
+    // An own property attached to a Map instance.
+    const attachedToMap = new Map<unknown, unknown>([['k', 1]]);
+    (attachedToMap as unknown as Record<string, unknown>)['repository'] = sentinel;
+    expect(
+      walkRepositoryInstances(attachedToMap, isProxy, undefined, [predicate]),
+    ).toEqual({
+      ok: true,
+      instances: [sentinel],
+      visitedCount: 2,
+      truncatedAtDepth: false,
+    });
+
+    // An own property attached to a Set instance.
+    const attachedToSet = new Set<unknown>([1]);
+    (attachedToSet as unknown as Record<string, unknown>)['repository'] = sentinel;
+    expect(
+      walkRepositoryInstances(attachedToSet, isProxy, undefined, [predicate]),
+    ).toEqual({
+      ok: true,
+      instances: [sentinel],
+      visitedCount: 2,
+      truncatedAtDepth: false,
+    });
+  });
+
+  it('refuses an accessor property attached to a Map or Set with accessor-property without invoking the getter', () => {
+    let mapGetterCalls = 0;
+    const attachedToMap = new Map<unknown, unknown>([['k', 1]]);
+    Object.defineProperty(attachedToMap, 'dangerous', {
+      enumerable: true,
+      get() {
+        mapGetterCalls++;
+        return null;
+      },
+    });
+    expect(walkRepositoryInstances(attachedToMap, isProxy)).toEqual({
+      ok: false,
+      reason: 'accessor-property',
+    });
+    expect(mapGetterCalls).toBe(0);
+
+    let setGetterCalls = 0;
+    const attachedToSet = new Set<unknown>([1]);
+    Object.defineProperty(attachedToSet, 'dangerous', {
+      enumerable: true,
+      get() {
+        setGetterCalls++;
+        return null;
+      },
+    });
+    expect(walkRepositoryInstances(attachedToSet, isProxy)).toEqual({
+      ok: false,
+      reason: 'accessor-property',
+    });
+    expect(setGetterCalls).toBe(0);
+  });
+
   it('terminates cleanly on cyclic object graphs using the visited set', () => {
     const a: Record<string, unknown> = { name: 'a' };
     const b: Record<string, unknown> = { name: 'b' };
@@ -376,6 +449,40 @@ describe('composed organisation root isolation (FC4B)', () => {
     expect(walkRepositoryInstances(ten, isProxy, { maxNodes: 4 })).toEqual({
       ok: false,
       reason: 'node-budget-exhausted',
+    });
+  });
+
+  it('bounds edge scanning so a sparse huge-length array and a primitive-heavy node stay within cost', () => {
+    // A sparse array with a huge `length` is walked through its present own
+    // indices only; `length` itself is never iterated and holes are skipped.
+    const sparse: unknown[] = new Array(1000000);
+    sparse[0] = 1;
+    sparse[500000] = 2;
+    sparse[999999] = 3;
+    expect(walkRepositoryInstances(sparse, isProxy)).toEqual({
+      ok: true,
+      instances: [],
+      visitedCount: 1,
+      truncatedAtDepth: false,
+    });
+
+    // A single node exposing more edges than the budget (maxNodes * 16)
+    // allows is a typed refusal, never a silent unbounded scan.
+    const wide: Record<string, number> = {};
+    for (let index = 0; index < 200; index++) {
+      wide[`k${index}`] = index;
+    }
+    expect(walkRepositoryInstances(wide, isProxy, { maxNodes: 4 })).toEqual({
+      ok: false,
+      reason: 'node-budget-exhausted',
+    });
+
+    // The same graph fits comfortably under a budget sized for it.
+    expect(walkRepositoryInstances(wide, isProxy, { maxNodes: 16 })).toEqual({
+      ok: true,
+      instances: [],
+      visitedCount: 1,
+      truncatedAtDepth: false,
     });
   });
 

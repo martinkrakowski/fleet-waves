@@ -13,10 +13,14 @@
  *
  * Cost bounds: the options snapshot is O(1) (`maxDepth: 1`, `maxKeys: 4`,
  * `maxArrayLength: 0`, `maxNodes: 8`, `maxStringLength: 64`); the walk itself
- * is bounded by `maxDepth` (default 6) and `maxNodes` (default 1024), so the
- * total work is O(min(nodes, maxNodes)). No input value is ever echoed into
- * a refusal result. Pure test helper: no Node built-ins, no I/O, no clock,
- * no randomness, no `console.*`.
+ * is bounded by `maxDepth` (default 6), `maxNodes` (default 1024) visited
+ * nodes, and an edge budget of `maxNodes * 16` examined edges, so the total
+ * work is O(min(nodes, maxNodes) * 16) regardless of how many keys, array
+ * indices or collection entries a single hostile node exposes. Sparse
+ * arrays are walked through `Reflect.ownKeys` (only present indices), never
+ * by iterating `length`. No input value is ever echoed into a refusal
+ * result. Pure test helper: no Node built-ins, no I/O, no clock, no
+ * randomness, no `console.*`.
  */
 
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
@@ -64,6 +68,15 @@ export type WalkGraphResult =
 /** Fixed default walk bounds: a 6-level ceiling over at most 1024 nodes. */
 const DEFAULT_MAX_DEPTH = 6;
 const DEFAULT_MAX_NODES = 1024;
+
+/**
+ * Edge budget factor: every visited node may contribute at most this many
+ * examined edges (own keys, Map entries, Set values), so a single hostile
+ * node exposing millions of primitive-valued keys or a sparse array with a
+ * huge `length` cannot make the walk unbounded. Exceeding the budget is a
+ * typed refusal, never a silent pass.
+ */
+const MAX_EDGES_PER_VISITED_NODE = 16;
 
 /**
  * The predicates every composed root is screened against by default: both
@@ -227,6 +240,19 @@ export function walkRepositoryInstances(
     return enqueue(candidate, childDepth);
   };
 
+  // Every examined edge (own key, Map entry, Set value) is charged against
+  // a budget derived from `maxNodes`, so the walk's cost stays bounded even
+  // when one node exposes millions of keys, indices or entries.
+  const edgesBudget = bounds.maxNodes * MAX_EDGES_PER_VISITED_NODE;
+  let edgesExamined = 0;
+  const chargeEdge = (): boolean => {
+    if (edgesExamined >= edgesBudget) {
+      return false;
+    }
+    edgesExamined += 1;
+    return true;
+  };
+
   while (queue.length > 0) {
     const entry = queue.shift() as WalkQueueEntry;
     const { node, depth } = entry;
@@ -235,29 +261,38 @@ export function walkRepositoryInstances(
     }
     const childDepth = depth + 1;
 
-    if (Array.isArray(node)) {
-      // A dense array's elements; holes are skipped, never read.
-      const length = node.length;
-      for (let index = 0; index < length; index++) {
-        if (!Object.hasOwn(node, index)) {
-          continue;
-        }
-        const desc = Object.getOwnPropertyDescriptor(node, index);
-        if (desc === undefined) {
-          continue;
-        }
-        if ('get' in desc || 'set' in desc) {
-          return { ok: false, reason: 'accessor-property' };
-        }
-        const outcome = offer(desc.value, childDepth);
-        if (outcome !== 'ok') {
-          return { ok: false, reason: outcome };
-        }
+    // Every node's own properties are examined through descriptors first —
+    // array indices, `length`, and any extra own property attached beside
+    // an array's elements or a Map/Set's entries — so a repository
+    // reference or accessor stored as an own property is never missed.
+    // Sparse arrays appear here as only their present indices: `length` is
+    // never iterated, so holes are skipped, never read.
+    for (const key of Reflect.ownKeys(node)) {
+      if (!chargeEdge()) {
+        return { ok: false, reason: 'node-budget-exhausted' };
       }
-    } else if (node instanceof Map) {
-      // Map entries have no descriptors; keys and values are offered as-is.
+      const desc = Object.getOwnPropertyDescriptor(node, key);
+      if (desc === undefined) {
+        continue;
+      }
+      if ('get' in desc || 'set' in desc) {
+        return { ok: false, reason: 'accessor-property' };
+      }
+      const outcome = offer(desc.value, childDepth);
+      if (outcome !== 'ok') {
+        return { ok: false, reason: outcome };
+      }
+    }
+
+    // Collection entries live in internal slots with no descriptors: Map
+    // keys and values, and Set values, are offered through the same depth,
+    // Proxy and budget guards as descriptor values.
+    if (node instanceof Map) {
       for (const [key, value] of node as Map<unknown, unknown>) {
         for (const candidate of [key, value]) {
+          if (!chargeEdge()) {
+            return { ok: false, reason: 'node-budget-exhausted' };
+          }
           const outcome = offer(candidate, childDepth);
           if (outcome !== 'ok') {
             return { ok: false, reason: outcome };
@@ -266,22 +301,10 @@ export function walkRepositoryInstances(
       }
     } else if (node instanceof Set) {
       for (const value of node as Set<unknown>) {
+        if (!chargeEdge()) {
+          return { ok: false, reason: 'node-budget-exhausted' };
+        }
         const outcome = offer(value, childDepth);
-        if (outcome !== 'ok') {
-          return { ok: false, reason: outcome };
-        }
-      }
-    } else {
-      // Own keys only, read through descriptors so a getter never runs.
-      for (const key of Reflect.ownKeys(node)) {
-        const desc = Object.getOwnPropertyDescriptor(node, key);
-        if (desc === undefined) {
-          continue;
-        }
-        if ('get' in desc || 'set' in desc) {
-          return { ok: false, reason: 'accessor-property' };
-        }
-        const outcome = offer(desc.value, childDepth);
         if (outcome !== 'ok') {
           return { ok: false, reason: outcome };
         }
