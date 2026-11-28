@@ -7,8 +7,14 @@
  * (`isDeclarationLapsed`); a record carries the deadline, nothing more.
  */
 
+import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
+
 import type { LaneRef } from './work-board-facts.js';
-import { BOARD_DECLARATION_STEPS, type BoardDeclarationStep } from './work-board-facts.js';
+import {
+  isAllowedDeclarationOutcome,
+  isDeclarationStep,
+  type BoardDeclarationStep,
+} from './work-board-facts.js';
 import {
   CANONICAL_ISO_PATTERN,
   PLAN_ID_PATTERN,
@@ -34,6 +40,8 @@ export interface LaneDeclarationRecord {
   readonly model: string;
   readonly declaredAtIso: string;
   readonly lapsesAtIso: string;
+  /** LB4: the optional typed outcome token; absent reads as `null`, so a pre-LB4 record stays valid. */
+  readonly outcome?: string | null;
 }
 
 /** One `plan brief-check` record; mirrors `BoardBriefReadFact`. */
@@ -49,14 +57,67 @@ export interface BriefReadRecord {
 
 export type LaneDeclarationParseResult =
   | { readonly ok: true; readonly record: LaneDeclarationRecord }
-  | { readonly ok: false; readonly error: string };
+  | {
+      readonly ok: false;
+      readonly code: 'refused' | 'unknown-step' | 'unknown-outcome';
+      readonly error: string;
+    };
 
 export type BriefReadParseResult =
   | { readonly ok: true; readonly record: BriefReadRecord }
   | { readonly ok: false; readonly error: string };
 
 const DECLARATION_KEYS = ['lane', 'step', 'seatRole', 'model'] as const;
+const DECLARATION_BODY_KEYS = ['lane', 'step', 'seatRole', 'model', 'outcome'] as const;
+const DECLARATION_RECORD_KEYS = [
+  'version', 'lane', 'step', 'seatRole', 'model', 'declaredAtIso', 'lapsesAtIso',
+] as const;
+const DECLARATION_RECORD_ALL_KEYS = [
+  'version', 'lane', 'step', 'seatRole', 'model', 'declaredAtIso', 'lapsesAtIso', 'outcome',
+] as const;
 const BRIEF_READ_KEYS = ['lane', 'path', 'outcome', 'sha256', 'bytes'] as const;
+
+/** The declaration body and record snapshot bounds (LB4): the widest shape is
+ * the record itself, 8 keys deep 2, every string bounded at 512. */
+export const LANE_DECLARATION_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 8,
+  maxArrayLength: 0,
+  maxNodes: 32,
+  maxStringLength: 512,
+});
+
+/** Prototype-polluting keys are refused by name, never matched dynamically. */
+const POLLUTING_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+
+function isPollutingKey(key: string): boolean {
+  return (POLLUTING_KEYS as readonly string[]).includes(key);
+}
+
+/**
+ * A declaration body's key set: every required key present, only the
+ * optional `outcome` beyond it, and no prototype-polluting key. The value
+ * is the frozen plain snapshot, so one `Object.keys` over it is
+ * O(own keys) and reads nothing but the copy.
+ */
+function keysMatch(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  all: readonly string[],
+): boolean {
+  const own = Object.keys(value);
+  for (const key of own) {
+    if (isPollutingKey(key) || !all.includes(key)) {
+      return false;
+    }
+  }
+  for (const key of required) {
+    if (!own.includes(key)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Refuses C0, DEL, C1, U+2028 and U+2029: single-line plain text or refused. */
 // eslint-disable-next-line no-control-regex
@@ -160,10 +221,6 @@ function laneRefOf(record: Record<string, unknown>): LaneRef {
   };
 }
 
-function isDeclarationStep(value: unknown): value is BoardDeclarationStep {
-  return (BOARD_DECLARATION_STEPS as readonly string[]).includes(value as string);
-}
-
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
@@ -191,38 +248,67 @@ function isoAfter(iso: string, milliseconds: number): string | null {
 /**
  * Validate one declaration body against the fresh clock read. The declared
  * and lapse times are always clock values, never body fields; every refusal
- * is a fixed string that names the field only.
+ * is a fixed string that names the field only. The body is untrusted: it is
+ * read exactly once through `snapshotPlainData` bounded by
+ * `LANE_DECLARATION_SNAPSHOT_LIMITS`, so a Proxy, a getter, a non-plain
+ * prototype, a sparse array, an over-limit input or a prototype-polluting
+ * key is refused without running any getter or trap.
  */
 export function parseLaneDeclarationBody(
   body: unknown,
   nowIso: string,
   ttlMinutes: number,
+  isProxy: IsProxy,
 ): LaneDeclarationParseResult {
   if (!isCanonicalIso(nowIso)) {
-    return { ok: false, error: 'invalid nowIso' };
+    return { ok: false, code: 'refused', error: 'invalid nowIso' };
   }
   if (!isTtlMinutes(ttlMinutes)) {
-    return { ok: false, error: 'invalid ttlMinutes' };
+    return { ok: false, code: 'refused', error: 'invalid ttlMinutes' };
   }
-  if (!hasExactlyKeys(body, DECLARATION_KEYS)) {
-    return { ok: false, error: 'body must have exactly the keys lane, step, seatRole and model' };
+  const snap = snapshotPlainData(body, isProxy, LANE_DECLARATION_SNAPSHOT_LIMITS);
+  if (!snap.ok) {
+    return { ok: false, code: 'refused', error: 'the declaration body is not plain data' };
   }
-  const record = body as Record<string, unknown>;
+  const value = snap.value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return {
+      ok: false,
+      code: 'refused',
+      error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
+    };
+  }
+  const record = value as Record<string, unknown>;
+  if (!keysMatch(record, DECLARATION_KEYS, DECLARATION_BODY_KEYS)) {
+    return {
+      ok: false,
+      code: 'refused',
+      error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
+    };
+  }
   if (!isLaneRef(record.lane)) {
-    return { ok: false, error: 'invalid lane' };
+    return { ok: false, code: 'refused', error: 'invalid lane' };
   }
   if (!isDeclarationStep(record.step)) {
-    return { ok: false, error: 'invalid step' };
+    return { ok: false, code: 'unknown-step', error: 'unknown declaration step' };
+  }
+  const outcome = record.outcome === undefined ? null : record.outcome;
+  if (!isAllowedDeclarationOutcome(record.step, outcome)) {
+    return {
+      ok: false,
+      code: 'unknown-outcome',
+      error: 'unknown or disallowed declaration outcome',
+    };
   }
   if (!isBoundedPlain(record.seatRole, LANE_DECLARATION_TEXT_LIMIT)) {
-    return { ok: false, error: 'invalid seatRole' };
+    return { ok: false, code: 'refused', error: 'invalid seatRole' };
   }
   if (!isBoundedPlain(record.model, LANE_DECLARATION_TEXT_LIMIT)) {
-    return { ok: false, error: 'invalid model' };
+    return { ok: false, code: 'refused', error: 'invalid model' };
   }
   const lapsesAtIso = isoAfter(nowIso, ttlMinutes * 60_000);
   if (lapsesAtIso === null) {
-    return { ok: false, error: 'invalid ttlMinutes' };
+    return { ok: false, code: 'refused', error: 'invalid ttlMinutes' };
   }
   return {
     ok: true,
@@ -234,6 +320,7 @@ export function parseLaneDeclarationBody(
       model: record.model,
       declaredAtIso: nowIso,
       lapsesAtIso,
+      outcome,
     },
   };
 }
@@ -294,18 +381,45 @@ export function parseBriefReadBody(body: unknown, nowIso: string): BriefReadPars
   };
 }
 
-/** The structural check the declaration store's reader applies to each record. */
-export function isLaneDeclarationRecord(value: unknown): value is LaneDeclarationRecord {
-  if (!isRecordObject(value) || value.version !== LANE_DECLARATION_RECORD_VERSION) {
+/**
+ * The structural check the declaration store's reader applies to each record.
+ * The record is untrusted: it is read exactly once through
+ * `snapshotPlainData` bounded by `LANE_DECLARATION_SNAPSHOT_LIMITS`, so a
+ * Proxy, a getter, a non-plain prototype, a sparse array, an over-limit
+ * input or a prototype-polluting key is refused without running any getter
+ * or trap. A pre-LB4 record without an `outcome` key is accepted; when the
+ * key is present the outcome must be allowed for the step.
+ */
+export function isLaneDeclarationRecord(value: unknown, isProxy: IsProxy): value is LaneDeclarationRecord {
+  const snap = snapshotPlainData(value, isProxy, LANE_DECLARATION_SNAPSHOT_LIMITS);
+  if (!snap.ok) {
+    return false;
+  }
+  const record = snap.value;
+  if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+    return false;
+  }
+  const fields = record as Record<string, unknown>;
+  if (!keysMatch(fields, DECLARATION_RECORD_KEYS, DECLARATION_RECORD_ALL_KEYS)) {
+    return false;
+  }
+  if (fields.version !== LANE_DECLARATION_RECORD_VERSION) {
+    return false;
+  }
+  if (!isLaneRef(fields.lane)) {
+    return false;
+  }
+  if (!isDeclarationStep(fields.step)) {
+    return false;
+  }
+  if (fields.outcome !== undefined && !isAllowedDeclarationOutcome(fields.step, fields.outcome)) {
     return false;
   }
   return (
-    isLaneRef(value.lane) &&
-    isDeclarationStep(value.step) &&
-    isBoundedPlain(value.seatRole, LANE_DECLARATION_TEXT_LIMIT) &&
-    isBoundedPlain(value.model, LANE_DECLARATION_TEXT_LIMIT) &&
-    isCanonicalIso(value.declaredAtIso) &&
-    isCanonicalIso(value.lapsesAtIso)
+    isBoundedPlain(fields.seatRole, LANE_DECLARATION_TEXT_LIMIT) &&
+    isBoundedPlain(fields.model, LANE_DECLARATION_TEXT_LIMIT) &&
+    isCanonicalIso(fields.declaredAtIso) &&
+    isCanonicalIso(fields.lapsesAtIso)
   );
 }
 
