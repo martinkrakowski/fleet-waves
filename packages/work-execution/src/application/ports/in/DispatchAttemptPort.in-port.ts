@@ -40,6 +40,7 @@ export type DispatchAttemptResult =
   | { readonly outcome: 'started'; readonly attempt: AttemptRecord; readonly sessionId: string }
   | { readonly outcome: 'unknown'; readonly attempt: AttemptRecord; readonly reason: string }
   | { readonly outcome: 'refused'; readonly reason: string }
+  | { readonly outcome: 'runner-unavailable'; readonly reason: string }
   /**
    * The start was blocked because a session may be live in the worktree. The
    * reservation is kept and the attempt stays `blocked` until reconcile or

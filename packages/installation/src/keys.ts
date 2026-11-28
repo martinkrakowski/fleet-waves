@@ -341,6 +341,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'forbiddenRoutes',
   'perLaneCostCeiling',
   'useFreeSeats',
+  'notifications',
   'liveTail',
   'autoMerge',
   'conductor',

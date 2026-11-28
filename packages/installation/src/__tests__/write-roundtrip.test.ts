@@ -180,6 +180,7 @@ const fullV2File = {
     forbiddenRoutes: [{ tool: 'example-tool', modelPattern: 'example-*' }],
     perLaneCostCeiling: 2.5,
     useFreeSeats: true,
+    notifications: true,
     liveTail: { content: 'full' },
     autoMerge: { enabled: true, allowHighRisk: false, onBlocked: 'hold' },
     conductor: {

@@ -22,6 +22,7 @@ export const STOP_REASONS = [
   'step-cap',
   'runner-refused',
   'no-route',
+  'runner-unavailable',
 ] as const;
 
 export type StopReasonValue = (typeof STOP_REASONS)[number];
