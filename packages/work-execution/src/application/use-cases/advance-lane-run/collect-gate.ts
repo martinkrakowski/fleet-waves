@@ -475,7 +475,28 @@ export async function runGateBody(ctx: AdvanceStepContext,
     throw settled.error;
   }
   const verdict = settled.value;
+  // AB-CB17B (fix round 2): the infrastructure classifier runs BEFORE any
+  // receipt is recorded. The receipts inspect `verdict.results` as given,
+  // so a malformed results array (a throwing Proxy above all) used to make
+  // the receipt recording fail first and fail the whole gate to
+  // `ambiguous` / `gate-unknown`; the required path for malformed results
+  // is the ordinary `gate-failed`, and nothing trustworthy can be
+  // receipted from them. A failed verdict with an unwired `isProxy`
+  // detector keeps the receipts-first behaviour: the read cannot be
+  // classified, so the evidence is still recorded before the ordinary
+  // `gate-failed` path below.
+  const isProxy = ctx.deps.isProxy;
+  const infra = verdict.verdict === 'failed' && isProxy !== undefined
+    ? classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy)
+    : null;
   if (verdict.verdict === 'passed' || verdict.verdict === 'failed') {
+    if (infra !== null && !infra.ok) {
+      const malformedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+      if (malformedRefusal !== null) {
+        return refusedResult(malformedRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+    }
     // KF-13a: record one verification receipt per acceptance check before the
     // run-result is appended; any failure fails closed to `gate-unknown`.
     const recorded = await recordGateReceipts(ctx, record, latest, key, request, verdict.results ?? []);
@@ -500,15 +521,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     // exited 127, or every command exited 127, the run parks immediately
     // from `gating` without advancing round or cursors; a later command's
     // 127 after an earlier command passed stays an ordinary `gate-failed`.
-    // A malformed results array (`!infra.ok`) fails closed to the ordinary
-    // path — unknown is never treated as infrastructure failure. `isProxy`
-    // is the trusted Proxy detector the classifier requires; when it is
-    // unwired the read fails closed to the ordinary path too.
-    const isProxy = ctx.deps.isProxy;
-    const infra = isProxy === undefined
-      ? { ok: false as const, error: 'invalid-input' as const }
-      : classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy);
-    if (infra.ok && infra.infrastructureFailure) {
+    // A malformed results array (`!infra.ok`) already took the ordinary
+    // path above — unknown is never treated as infrastructure failure.
+    if (infra !== null && infra.ok && infra.infrastructureFailure) {
       const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found');
       if (infraRefusal !== null) {
         return refusedResult(infraRefusal);
