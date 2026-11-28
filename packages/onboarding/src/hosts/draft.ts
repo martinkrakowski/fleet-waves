@@ -806,6 +806,40 @@ function readGuardedBoolean(value: unknown): boolean | undefined {
 }
 
 /**
+ * Why a drafted runner's own `optional` cannot be merged, or `undefined`
+ * when the field is absent (no own key, or an own `undefined` value like the
+ * loader's own read) or a plain boolean data property. The property is
+ * inspected by descriptor and a getter is never invoked: an accessor is a
+ * refusal, never a read, so an edit cannot treat the malformed draft as
+ * absent and inherit the existing value in its place (fix round 2).
+ */
+function runnerOptionalRefusal(
+  runner: unknown,
+  path: string,
+): string | undefined {
+  if (!isPlainRecord(runner) || !Object.hasOwn(runner, 'optional')) {
+    return undefined;
+  }
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(runner, 'optional');
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return `${path}.optional: must be a plain data property`;
+    }
+    if (descriptor.value === undefined) {
+      return undefined;
+    }
+    return typeof descriptor.value === 'boolean'
+      ? undefined
+      : `${path}.optional: must be a boolean`;
+  } catch {
+    return `${path}.optional: must be a plain data property`;
+  }
+}
+
+/**
  * Apply one draft to a copy of the current installation value and return the
  * candidate file. The current value is never mutated: the candidate is a new
  * object whose `hosts` record is the current one plus the drafted entry. In
@@ -867,6 +901,19 @@ export function applyHostDraft(
         `${hostPath(name)}: not in the installation file; adding is a separate mode`,
       ],
     };
+  }
+  // The drafted runner's own `optional` must be a plain boolean data
+  // property. An accessor is never read and any other value is not a
+  // boolean, so the merge would otherwise treat the field as absent — an
+  // edit would then inherit the existing value instead of refusing the
+  // malformed draft (fix round 2).
+  const draftedRunner = host === undefined ? undefined : host.runner;
+  const optionalRefusal =
+    draftedRunner === undefined
+      ? undefined
+      : runnerOptionalRefusal(draftedRunner, `${hostPath(name)}.runner`);
+  if (optionalRefusal !== undefined) {
+    return { ok: false, reason: 'invalid', errors: [optionalRefusal] };
   }
   const hostsRecord = { ...base.hosts };
   const merged =

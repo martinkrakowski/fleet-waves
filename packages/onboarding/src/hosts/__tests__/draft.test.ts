@@ -685,6 +685,94 @@ describe('mergeDraftedHost precedence (P2-cli)', () => {
     }
   });
 
+  it('refuses a drafted runner optional that is not a plain boolean data property (fix round 2)', () => {
+    const current = hereFile({
+      ...hereExisting,
+      runner: { kind: 'opencode', port: 46000, tunnelOffset: 1, optional: true },
+    });
+    const editDraft = (runner: unknown): HostDraft => ({
+      name: 'here',
+      host: {
+        transport: 'ssh',
+        sshAlias: 'here',
+        worktreeRoot: '/srv/worktrees',
+        roles: ['orchestrator'],
+        runner,
+      } as HostDraft['host'],
+    });
+
+    // An accessor is never invoked, and the edit does not inherit the
+    // existing boolean in its place.
+    let ran = false;
+    const accessorRunner = Object.defineProperty(
+      { kind: 'opencode', port: 46001 },
+      'optional',
+      {
+        enumerable: true,
+        get() {
+          ran = true;
+          return true;
+        },
+      },
+    );
+    const accessor = applyHostDraft(
+      current,
+      editDraft(accessorRunner as HostDraft['host']['runner']),
+      'edit',
+    );
+    expect(accessor.ok).toBe(false);
+    if (!accessor.ok) {
+      expect(accessor.reason).toBe('invalid');
+      expect(accessor.errors).toEqual([
+        'hosts.here.runner.optional: must be a plain data property',
+      ]);
+    }
+    expect(ran).toBe(false);
+
+    for (const bad of ['yes', 1, null, {}]) {
+      const refused = applyHostDraft(
+        current,
+        editDraft({
+          kind: 'opencode',
+          port: 46001,
+          optional: bad as never,
+        }),
+        'edit',
+      );
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) {
+        expect(refused.reason).toBe('invalid');
+        expect(refused.errors).toEqual([
+          'hosts.here.runner.optional: must be a boolean',
+        ]);
+      }
+    }
+
+    // The same refusal in add mode: a malformed optional is never silently
+    // dropped into the new entry.
+    const added = applyHostDraft(
+      hereFile(hereExisting),
+      {
+        name: 'there',
+        host: {
+          transport: 'ssh',
+          sshAlias: 'there',
+          worktreeRoot: '/srv/worktrees',
+          roles: ['lane-runner'],
+          runner: { kind: 'opencode', port: 46002, optional: null as never },
+        } as HostDraft['host'],
+      },
+      'add',
+    );
+    expect(added.ok).toBe(false);
+    if (!added.ok) {
+      expect(added.reason).toBe('invalid');
+      expect(added.errors).toEqual([
+        'hosts.there.runner.optional: must be a boolean',
+      ]);
+    }
+  });
+
   it('guards roleAliases: null (and non-plain roleAliases) in the base file without throwing in mergeDraftedHost', () => {
     for (const malformed of [null, [], 'bad', new (class {})()]) {
       const current = hereFile({
