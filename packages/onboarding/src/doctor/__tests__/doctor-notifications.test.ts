@@ -149,6 +149,22 @@ describe('runDoctor notifications line (E4-1)', () => {
     });
   });
 
+  it('a throwing policy.notifications getter yields an off line and does not throw the doctor', async () => {
+    const policy = {};
+    let getterRuns = 0;
+    Object.defineProperty(policy, 'notifications', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        throw new Error('getter must never run');
+      },
+    });
+    const found = await notificationsLine(modelWith(policy, { main: localHost }), 'darwin');
+    expect(found.status).toBe('PASS');
+    expect(found.detail).toBe('off (policy.notifications absent; off for multi-host profile)');
+    expect(getterRuns).toBe(0);
+  });
+
   it('without a platform, a single machine reports both cases in one detail', async () => {
     const found = await notificationsLine(modelWith(undefined, { main: localHost }));
     expect(found.detail).toBe(

@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import type { FleetInstallationModel, FleetInstallationV2, HostModel, PolicySection } from '../types.js';
 import { parseInstallation } from '../parse.js';
-import { isSingleMachineProfile, resolveNotificationsEnabled } from '../policy.js';
+import {
+  MAX_NOTIFICATION_HOSTS,
+  isNotificationsExplicitlyDisabled,
+  isSingleMachineProfile,
+  resolveNotificationsEnabled,
+} from '../policy.js';
 import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
 
 /** A minimal valid v2 file: one host with both required roles and a runner. */
@@ -322,6 +327,40 @@ describe('resolveNotificationsEnabled fail-closed against hostile containers (fi
       hosts: hostileProxy({ one: localHost }) as never,
     };
     expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('a hosts record with more than the bounded host count fails closed to false', () => {
+    const many: Record<string, HostModel> = {};
+    for (let index = 0; index <= MAX_NOTIFICATION_HOSTS; index += 1) {
+      many[`host${index}`] = localHost;
+    }
+    expect(resolveNotificationsEnabled({ hosts: many })).toBe(false);
+    const atLimit: Record<string, HostModel> = {};
+    for (let index = 0; index < MAX_NOTIFICATION_HOSTS; index += 1) {
+      atLimit[`host${index}`] = localHost;
+    }
+    expect(resolveNotificationsEnabled({ hosts: atLimit })).toBe(true);
+  });
+
+  it('isNotificationsExplicitlyDisabled is true only for an own data false and never runs a getter or trap', () => {
+    expect(isNotificationsExplicitlyDisabled({ policy: { notifications: false } })).toBe(true);
+    expect(isNotificationsExplicitlyDisabled({ policy: { notifications: true } })).toBe(false);
+    expect(isNotificationsExplicitlyDisabled({ policy: {} })).toBe(false);
+    expect(isNotificationsExplicitlyDisabled(undefined)).toBe(false);
+    let getterRuns = 0;
+    const policy = {};
+    Object.defineProperty(policy, 'notifications', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return false;
+      },
+    });
+    expect(isNotificationsExplicitlyDisabled({ policy } as never)).toBe(false);
+    expect(getterRuns).toBe(0);
+    const transparent = new Proxy({ notifications: false }, {});
+    expect(isNotificationsExplicitlyDisabled({ policy: transparent } as never)).toBe(false);
+    expect(isNotificationsExplicitlyDisabled({ policy: hostileProxy({ notifications: false }) } as never)).toBe(false);
   });
 
   it('an accessor in the policy slot fails closed to false on a single-machine profile', () => {

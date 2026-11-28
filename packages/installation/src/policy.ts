@@ -429,6 +429,14 @@ function ownDataReadSafe(
 }
 
 /**
+ * The most own host entries the single-machine check will walk. A record
+ * with more keys is refused outright (not a single-machine profile) rather
+ * than walked: the check costs one key enumeration plus at most this many
+ * descriptor reads.
+ */
+export const MAX_NOTIFICATION_HOSTS = 128;
+
+/**
  * Whether `policy.notifications` is absent and the model still is a
  * single-machine profile: at least one own configured host and every own host
  * entry a plain record whose own `transport` data property is exactly
@@ -455,7 +463,7 @@ export function isSingleMachineProfile(
     // A Proxy `ownKeys` trap that throws is unreadable, not a machine profile.
     return false;
   }
-  if (names.length === 0) {
+  if (names.length === 0 || names.length > MAX_NOTIFICATION_HOSTS) {
     return false;
   }
   for (const name of names) {
@@ -526,6 +534,27 @@ export function resolveNotificationsEnabled(
     }
   }
   return isSingleMachineProfile(model);
+}
+
+/**
+ * Whether `policy.notifications` is an own data property that is exactly
+ * `false`. Reads through descriptors behind the same Proxy and accessor
+ * guards as the resolver, so a throwing getter or Proxy trap is `false`
+ * here, never an exception: the doctor line uses this instead of reading
+ * `model.policy.notifications` a second time.
+ */
+export function isNotificationsExplicitlyDisabled(
+  model: Pick<FleetInstallationModel, 'policy'> | undefined,
+): boolean {
+  if (!isPlainRecordSafe(model)) {
+    return false;
+  }
+  const policyRead = ownDataReadSafe(model, 'policy');
+  if (policyRead.kind !== 'value' || !isPlainRecordSafe(policyRead.value)) {
+    return false;
+  }
+  const read = ownDataReadSafe(policyRead.value, 'notifications');
+  return read.kind === 'value' && read.value === false;
 }
 
 /** The destructive repair kinds: an opt-in per installation, never a default (D14, D17). */

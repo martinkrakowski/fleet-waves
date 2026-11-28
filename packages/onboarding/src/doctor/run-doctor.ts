@@ -15,7 +15,7 @@ import type {
   LoadResult,
   SeatModel,
 } from '@fleet/installation';
-import { isSafeSshHost, resolveNotificationsEnabled } from '@fleet/installation';
+import { isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -226,7 +226,7 @@ function routingEnvLines(
 function renderNotificationsStatus(model: FleetInstallationModel, platform?: string): string {
   const enabled = resolveNotificationsEnabled(model);
   if (!enabled) {
-    return model.policy?.notifications === false
+    return isNotificationsExplicitlyDisabled(model)
       ? 'off (policy.notifications false)'
       : 'off (policy.notifications absent; off for multi-host profile)';
   }

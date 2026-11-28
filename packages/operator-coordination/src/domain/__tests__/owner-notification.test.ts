@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -71,7 +73,7 @@ describe('NotifyOwnerUseCase refusals (E4-1)', () => {
 
   it('a null, primitive or non-object request is refused', async () => {
     const { delivery } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     for (const input of [null, 5, 'request', true, () => 'x']) {
       expect(await useCase.execute(input)).toEqual({
         outcome: 'refused',
@@ -82,10 +84,10 @@ describe('NotifyOwnerUseCase refusals (E4-1)', () => {
 
   it('an unknown trigger is refused', async () => {
     const { delivery, messages } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     for (const trigger of [undefined, null, '', 'attempt-block', 5, []]) {
       expect(
-        await useCase.execute({ trigger, id: ID } as never),
+        await useCase.execute({ ...(trigger === undefined ? {} : { trigger }), id: ID } as never),
       ).toEqual({
         outcome: 'refused',
         reason: 'the notification trigger is not one of the known triggers',
@@ -97,7 +99,7 @@ describe('NotifyOwnerUseCase refusals (E4-1)', () => {
 
   it('an invalid id is refused', async () => {
     const { delivery, messages } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     for (const id of [
       undefined,
       null,
@@ -111,7 +113,9 @@ describe('NotifyOwnerUseCase refusals (E4-1)', () => {
       '.lead-dot',
       '-lead-dash',
     ]) {
-      expect(await useCase.execute({ trigger: 'attempt-ended', id } as never)).toEqual({
+      expect(
+        await useCase.execute({ trigger: 'attempt-ended', ...(id === undefined ? {} : { id }) } as never),
+      ).toEqual({
         outcome: 'refused',
         reason: 'the notification id is not an id slug',
       });
@@ -120,10 +124,105 @@ describe('NotifyOwnerUseCase refusals (E4-1)', () => {
   });
 });
 
+describe('NotifyOwnerUseCase hostile request shapes (E4-1)', () => {
+  function configured(): { useCase: NotifyOwnerUseCase; messages: { title: string; body: string }[] } {
+    const { delivery, messages } = recordingDelivery();
+    return {
+      useCase: new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true }),
+      messages,
+    };
+  }
+  const refusedShape = {
+    outcome: 'refused',
+    reason: 'a notification request must be an object',
+  };
+
+  it('a transparent Proxy request is refused and its traps never run', async () => {
+    const { useCase, messages } = configured();
+    let trapRuns = 0;
+    const handler: ProxyHandler<object> = {
+      get(target, key, receiver) {
+        trapRuns += 1;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapRuns += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      ownKeys(target) {
+        trapRuns += 1;
+        return Reflect.ownKeys(target);
+      },
+    };
+    const proxy = new Proxy({ trigger: 'attempt-ended', id: ID }, handler);
+    expect(await useCase.execute(proxy)).toEqual(refusedShape);
+    expect(trapRuns).toBe(0);
+    expect(messages).toHaveLength(0);
+  });
+
+  it('a throwing Proxy request is refused rather than thrown', async () => {
+    const { useCase, messages } = configured();
+    const proxy = new Proxy({}, {
+      get() {
+        throw new Error('trap');
+      },
+      ownKeys() {
+        throw new Error('trap');
+      },
+    });
+    expect(await useCase.execute(proxy)).toEqual(refusedShape);
+    expect(messages).toHaveLength(0);
+  });
+
+  it('a request whose trigger or id is a getter is refused and the getter never runs', async () => {
+    const { useCase, messages } = configured();
+    let getterRuns = 0;
+    const withTrigger = { id: ID };
+    Object.defineProperty(withTrigger, 'trigger', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return 'attempt-ended';
+      },
+    });
+    const withId = { trigger: 'attempt-ended' };
+    Object.defineProperty(withId, 'id', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return ID;
+      },
+    });
+    expect(await useCase.execute(withTrigger)).toEqual(refusedShape);
+    expect(await useCase.execute(withId)).toEqual(refusedShape);
+    expect(getterRuns).toBe(0);
+    expect(messages).toHaveLength(0);
+  });
+
+  it('an array request and an oversized request are refused', async () => {
+    const { useCase, messages } = configured();
+    expect(await useCase.execute([{ trigger: 'attempt-ended', id: ID }])).toEqual(refusedShape);
+    const wide: Record<string, unknown> = { trigger: 'attempt-ended', id: ID };
+    for (let index = 0; index < 64; index += 1) {
+      wide[`extra${index}`] = index;
+    }
+    expect(await useCase.execute(wide)).toEqual(refusedShape);
+    expect(messages).toHaveLength(0);
+  });
+
+  it('a plain request still delivers once the hostile shapes are refused', async () => {
+    const { useCase, messages } = configured();
+    expect(await useCase.execute({ trigger: 'attempt-ended', id: ID })).toMatchObject({
+      outcome: 'notified',
+    });
+    expect(messages).toHaveLength(1);
+  });
+});
+
 describe('NotifyOwnerUseCase suppression (E4-1)', () => {
   it('notificationsEnabled false suppresses and never calls delivery', async () => {
     const { delivery, messages } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: false });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: false });
     expect(
       await useCase.execute({ trigger: 'attempt-ended', id: ID }),
     ).toEqual({ outcome: 'suppressed', reason: 'notifications-disabled' });
@@ -132,7 +231,7 @@ describe('NotifyOwnerUseCase suppression (E4-1)', () => {
 
   it('the same (trigger, id) twice rate limits the second', async () => {
     const { delivery } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     const first = await useCase.execute({ trigger: 'attempt-blocked', id: ID });
     expect(first).toMatchObject({ outcome: 'notified' });
     expect(
@@ -142,7 +241,7 @@ describe('NotifyOwnerUseCase suppression (E4-1)', () => {
 
   it('the same id with a different trigger delivers both', async () => {
     const { delivery, messages } = recordingDelivery();
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     expect(
       await useCase.execute({ trigger: 'attempt-blocked', id: ID }),
     ).toMatchObject({ outcome: 'notified' });
@@ -160,7 +259,7 @@ describe('NotifyOwnerUseCase delivery unavailability (E4-1)', () => {
         return { outcome: 'unavailable', reason: 'desktop notifications need macOS' };
       },
     };
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     expect(
       await useCase.execute({ trigger: 'attempt-ended', id: ID }),
     ).toEqual({ outcome: 'suppressed', reason: 'delivery-unavailable' });
@@ -177,7 +276,7 @@ describe('NotifyOwnerUseCase delivery unavailability (E4-1)', () => {
         throw new Error('delivery failed');
       },
     };
-    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const useCase = new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled: true });
     expect(
       await useCase.execute({ trigger: 'attempt-ended', id: ID }),
     ).toEqual({ outcome: 'suppressed', reason: 'delivery-unavailable' });

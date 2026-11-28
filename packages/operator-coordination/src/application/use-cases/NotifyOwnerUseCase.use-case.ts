@@ -10,6 +10,9 @@
  * remembers nothing.
  */
 
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
+
 import {
   isOwnerNotificationId,
   isOwnerNotificationTrigger,
@@ -29,7 +32,21 @@ const OWNER_NOTIFICATION_TITLE = 'Fleet';
 /** The rate-limit set never grows past this many keys; the oldest drops first. */
 const RATE_LIMIT_CAPACITY = 500;
 
+/**
+ * Bounds on the one request read: a request is an object of a few short
+ * scalar fields. Anything larger is refused, never walked.
+ */
+export const NOTIFY_OWNER_REQUEST_LIMITS = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 16,
+  maxArrayLength: 16,
+  maxNodes: 64,
+  maxStringLength: 256,
+});
+
 export interface NotifyOwnerDependencies {
+  /** A trusted, side-effect-free Proxy detector, injected by the composition root. */
+  readonly isProxy: IsProxy;
   readonly delivery: OwnerNotificationDeliveryPort;
   readonly notificationsEnabled: boolean;
 }
@@ -51,10 +68,19 @@ export class NotifyOwnerUseCase implements OwnerNotificationPort {
     if (!this.deps) {
       throw new Error('Not implemented: NotifyOwnerUseCase');
     }
-    if (typeof input !== 'object' || input === null) {
+    // The request is untrusted: it is read through a bounded snapshot that
+    // refuses a Proxy, a getter, an array and an oversized shape without
+    // running a trap or a getter.
+    const snapshot = snapshotPlainData(input, this.deps.isProxy, NOTIFY_OWNER_REQUEST_LIMITS);
+    if (
+      !snapshot.ok
+      || typeof snapshot.value !== 'object'
+      || snapshot.value === null
+      || Array.isArray(snapshot.value)
+    ) {
       return { outcome: 'refused', reason: 'a notification request must be an object' };
     }
-    const request = input as OwnerNotificationRequest;
+    const request = snapshot.value as OwnerNotificationRequest;
     // The trigger and the id are validated alone; any other field the caller
     // adds is ignored — the request never carries free text.
     if (!isOwnerNotificationTrigger(request.trigger)) {
