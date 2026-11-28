@@ -380,33 +380,79 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
 }
 
 /**
+ * `isPlainRecord` that fails closed: a Proxy whose traps throw (for example a
+ * throwing `getPrototypeOf` trap) is not a plain record — the required result
+ * is `false`, never an uncaught exception.
+ */
+function isPlainRecordSafe(value: unknown): value is Record<string, unknown> {
+  try {
+    return isPlainRecord(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read one own property through `ownDataRead` semantics, failing closed: a
+ * Proxy trap that throws (a `has` or `getOwnPropertyDescriptor` trap, say)
+ * is an `unreadable` read, never an uncaught exception. An accessor property
+ * is `accessor` — it is never run.
+ */
+function ownDataReadSafe(
+  record: Record<string, unknown>,
+  key: string,
+):
+  | { kind: 'absent' }
+  | { kind: 'accessor' }
+  | { kind: 'unreadable' }
+  | { kind: 'value'; value: unknown } {
+  if (!isPlainRecordSafe(record)) {
+    return { kind: 'unreadable' };
+  }
+  try {
+    return ownDataRead(record, key);
+  } catch {
+    return { kind: 'unreadable' };
+  }
+}
+
+/**
  * Whether `policy.notifications` is absent and the model still is a
  * single-machine profile: at least one own configured host and every own host
  * entry a plain record whose own `transport` data property is exactly
  * `'local'`. Pure, and reads through property descriptors only, so a getter
- * or a Proxy never runs; anything unreadable is not a single-machine profile.
+ * or a Proxy never runs; anything unreadable — including a Proxy whose traps
+ * throw — is not a single-machine profile.
  * One pass over the host keys bounds the cost.
  */
 export function isSingleMachineProfile(
   model: Pick<FleetInstallationModel, 'hosts'> | undefined,
 ): boolean {
-  if (!isPlainRecord(model)) {
+  if (!isPlainRecordSafe(model)) {
     return false;
   }
-  const hosts = readOwnDataProperty(model, 'hosts');
-  if (!isPlainRecord(hosts)) {
+  const hostsRead = ownDataReadSafe(model, 'hosts');
+  if (hostsRead.kind !== 'value' || !isPlainRecordSafe(hostsRead.value)) {
     return false;
   }
-  const names = Object.keys(hosts);
+  const hosts = hostsRead.value;
+  let names: string[];
+  try {
+    names = Object.keys(hosts);
+  } catch {
+    // A Proxy `ownKeys` trap that throws is unreadable, not a machine profile.
+    return false;
+  }
   if (names.length === 0) {
     return false;
   }
   for (const name of names) {
-    const host = readOwnDataProperty(hosts, name);
-    if (!isPlainRecord(host)) {
+    const hostRead = ownDataReadSafe(hosts, name);
+    if (hostRead.kind !== 'value' || !isPlainRecordSafe(hostRead.value)) {
       return false;
     }
-    if (readOwnDataProperty(host, 'transport') !== 'local') {
+    const transport = ownDataReadSafe(hostRead.value, 'transport');
+    if (transport.kind !== 'value' || transport.value !== 'local') {
       return false;
     }
   }
@@ -445,13 +491,22 @@ function ownDataRead(
 export function resolveNotificationsEnabled(
   model: Pick<FleetInstallationModel, 'hosts' | 'policy'> | undefined,
 ): boolean {
-  if (!isPlainRecord(model)) {
+  if (!isPlainRecordSafe(model)) {
     return false;
   }
-  const policy = readOwnDataProperty(model, 'policy');
-  if (isPlainRecord(policy)) {
-    const read = ownDataRead(policy, 'notifications');
-    if (read.kind === 'accessor') {
+  // An absent `policy` data property falls through to the topology default;
+  // an accessor or a malformed value in its place, or a read a Proxy trap
+  // throws on, is unreadable and fails closed instead.
+  const policyRead = ownDataReadSafe(model, 'policy');
+  if (policyRead.kind === 'accessor' || policyRead.kind === 'unreadable') {
+    return false;
+  }
+  if (policyRead.kind === 'value') {
+    if (!isPlainRecordSafe(policyRead.value)) {
+      return false;
+    }
+    const read = ownDataReadSafe(policyRead.value, 'notifications');
+    if (read.kind === 'accessor' || read.kind === 'unreadable') {
       return false;
     }
     if (read.kind === 'value') {

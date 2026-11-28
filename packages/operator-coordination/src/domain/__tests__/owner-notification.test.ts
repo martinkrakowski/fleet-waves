@@ -1,0 +1,246 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  OWNER_NOTIFICATION_TRIGGERS,
+  LocalDesktopNotificationAdapter,
+  NotifyOwnerUseCase,
+  ownerNotificationText,
+} from '@fleet/operator-coordination';
+import type { OwnerNotificationDeliveryPort } from '@fleet/operator-coordination';
+import type { DesktopNotificationRunner } from '@fleet/operator-coordination';
+
+/** A delivery stub that records every message it is handed. */
+function recordingDelivery(): {
+  delivery: OwnerNotificationDeliveryPort;
+  messages: { title: string; body: string }[];
+} {
+  const messages: { title: string; body: string }[] = [];
+  return {
+    messages,
+    delivery: {
+      async deliverOwnerNotification(message) {
+        messages.push(message);
+        return { outcome: 'delivered' };
+      },
+    },
+  };
+}
+
+/** An id slug the pattern accepts; the templates substitute it verbatim. */
+const ID = 'a1.2-x_Y';
+
+describe('owner notification text renders fixed templates only (E4-1)', () => {
+  const EXPECTED: Record<string, string> = {
+    'attempt-ended': `Attempt ${ID} ended: collect is available`,
+    'attempt-blocked': `Attempt ${ID} blocked: owner attention is needed`,
+    'question-asked': `Owner question ${ID} asked: an answer is needed`,
+    'acceptance-blocker': `Acceptance ${ID} blocked: a blocker was recorded`,
+  };
+
+  it('each trigger renders its fixed words and the id slug and nothing else', () => {
+    expect(OWNER_NOTIFICATION_TRIGGERS).toHaveLength(4);
+    for (const trigger of OWNER_NOTIFICATION_TRIGGERS) {
+      const text = ownerNotificationText(trigger, ID);
+      expect(text).toBe(EXPECTED[trigger]);
+      // The text names the trigger's fixed words and the id; it never
+      // carries a path, a brief excerpt or lane output.
+      expect(text).not.toContain('/');
+      expect(text).not.toContain('\\');
+      expect(text).not.toContain('srv');
+      expect(text).not.toContain('lane');
+      expect(text.endsWith(`ended: collect is available`)).toBe(trigger === 'attempt-ended');
+    }
+  });
+
+  it('the id is substituted verbatim and the template carries no other interpolation', () => {
+    for (const id of ['a1.2-x_Y', 'X_9z.-k', `x${'y'.repeat(127)}`]) {
+      const text = ownerNotificationText('attempt-ended', id);
+      expect(text.startsWith(`Attempt ${id} `)).toBe(true);
+      expect(text.endsWith('ended: collect is available')).toBe(true);
+      expect(text).not.toContain('{');
+    }
+  });
+});
+
+describe('NotifyOwnerUseCase refusals (E4-1)', () => {
+  it('unconfigured throws the 501 boundary error', async () => {
+    await expect(new NotifyOwnerUseCase().execute({})).rejects.toThrow(
+      'Not implemented: NotifyOwnerUseCase',
+    );
+  });
+
+  it('a null, primitive or non-object request is refused', async () => {
+    const { delivery } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    for (const input of [null, 5, 'request', true, () => 'x']) {
+      expect(await useCase.execute(input)).toEqual({
+        outcome: 'refused',
+        reason: 'a notification request must be an object',
+      });
+    }
+  });
+
+  it('an unknown trigger is refused', async () => {
+    const { delivery, messages } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    for (const trigger of [undefined, null, '', 'attempt-block', 5, []]) {
+      expect(
+        await useCase.execute({ trigger, id: ID } as never),
+      ).toEqual({
+        outcome: 'refused',
+        reason: 'the notification trigger is not one of the known triggers',
+      });
+    }
+    // Delivery is never asked for a request it cannot validate.
+    expect(messages).toHaveLength(0);
+  });
+
+  it('an invalid id is refused', async () => {
+    const { delivery, messages } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    for (const id of [
+      undefined,
+      null,
+      '',
+      'a/b',
+      'a b',
+      'a\tb',
+      `x${'y'.repeat(128)}`,
+      5,
+      {},
+      '.lead-dot',
+      '-lead-dash',
+    ]) {
+      expect(await useCase.execute({ trigger: 'attempt-ended', id } as never)).toEqual({
+        outcome: 'refused',
+        reason: 'the notification id is not an id slug',
+      });
+    }
+    expect(messages).toHaveLength(0);
+  });
+});
+
+describe('NotifyOwnerUseCase suppression (E4-1)', () => {
+  it('notificationsEnabled false suppresses and never calls delivery', async () => {
+    const { delivery, messages } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: false });
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID }),
+    ).toEqual({ outcome: 'suppressed', reason: 'notifications-disabled' });
+    expect(messages).toHaveLength(0);
+  });
+
+  it('the same (trigger, id) twice rate limits the second', async () => {
+    const { delivery } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    const first = await useCase.execute({ trigger: 'attempt-blocked', id: ID });
+    expect(first).toMatchObject({ outcome: 'notified' });
+    expect(
+      await useCase.execute({ trigger: 'attempt-blocked', id: ID }),
+    ).toEqual({ outcome: 'suppressed', reason: 'rate-limited' });
+  });
+
+  it('the same id with a different trigger delivers both', async () => {
+    const { delivery, messages } = recordingDelivery();
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    expect(
+      await useCase.execute({ trigger: 'attempt-blocked', id: ID }),
+    ).toMatchObject({ outcome: 'notified' });
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID }),
+    ).toMatchObject({ outcome: 'notified' });
+    expect(messages).toHaveLength(2);
+  });
+});
+
+describe('NotifyOwnerUseCase delivery unavailability (E4-1)', () => {
+  it('an unavailable receipt is suppressed and not remembered', async () => {
+    const delivery: OwnerNotificationDeliveryPort = {
+      async deliverOwnerNotification() {
+        return { outcome: 'unavailable', reason: 'desktop notifications need macOS' };
+      },
+    };
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID }),
+    ).toEqual({ outcome: 'suppressed', reason: 'delivery-unavailable' });
+    // A later retry is not rate limited: the unavailable key is remembered
+    // by nothing.
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID }),
+    ).toEqual({ outcome: 'suppressed', reason: 'delivery-unavailable' });
+  });
+
+  it('a throwing delivery is suppressed and not remembered', async () => {
+    const delivery: OwnerNotificationDeliveryPort = {
+      async deliverOwnerNotification() {
+        throw new Error('delivery failed');
+      },
+    };
+    const useCase = new NotifyOwnerUseCase({ delivery, notificationsEnabled: true });
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID }),
+    ).toEqual({ outcome: 'suppressed', reason: 'delivery-unavailable' });
+  });
+});
+
+describe('LocalDesktopNotificationAdapter (E4-1 coverage)', () => {
+  it('a non-macOS platform is unavailable without invoking run', async () => {
+    let runCalls = 0;
+    const run: DesktopNotificationRunner = async () => {
+      runCalls += 1;
+      return { exitCode: 0 };
+    };
+    const adapter = new LocalDesktopNotificationAdapter({ run, platform: 'linux' });
+    expect(await adapter.deliverOwnerNotification({ title: 'Fleet', body: ID })).toEqual({
+      outcome: 'unavailable',
+      reason: 'desktop notifications need macOS',
+    });
+    expect(runCalls).toBe(0);
+  });
+
+  it('a non-zero exit code is unavailable', async () => {
+    const run: DesktopNotificationRunner = async () => ({ exitCode: 1 });
+    const adapter = new LocalDesktopNotificationAdapter({ run, platform: 'darwin' });
+    expect(await adapter.deliverOwnerNotification({ title: 'Fleet', body: ID })).toEqual({
+      outcome: 'unavailable',
+      reason: 'the desktop notification call did not succeed',
+    });
+  });
+
+  it('a spawn error with a null exit code is unavailable', async () => {
+    const run: DesktopNotificationRunner = async () => ({ exitCode: null, error: 'spawn failed' });
+    const adapter = new LocalDesktopNotificationAdapter({ run, platform: 'darwin' });
+    expect(await adapter.deliverOwnerNotification({ title: 'Fleet', body: ID })).toEqual({
+      outcome: 'unavailable',
+      reason: 'the desktop notification call did not succeed',
+    });
+  });
+
+  it('a rejecting runner is unavailable', async () => {
+    const run: DesktopNotificationRunner = async () => {
+      throw new Error('rejected');
+    };
+    const adapter = new LocalDesktopNotificationAdapter({ run, platform: 'darwin' });
+    expect(await adapter.deliverOwnerNotification({ title: 'Fleet', body: ID })).toEqual({
+      outcome: 'unavailable',
+      reason: 'the desktop notification call did not succeed',
+    });
+  });
+
+  it('a zero exit code delivers with the message as separate argv words', async () => {
+    let seen: { file: string; args: readonly string[] } | undefined;
+    const run: DesktopNotificationRunner = async (file, args) => {
+      seen = { file, args };
+      return { exitCode: 0 };
+    };
+    const adapter = new LocalDesktopNotificationAdapter({ run, platform: 'darwin' });
+    expect(
+      await adapter.deliverOwnerNotification({ title: 'Fleet', body: `Attempt ${ID} ended` }),
+    ).toEqual({ outcome: 'delivered' });
+    // The body and title are the last two argv words: nothing is
+    // interpolated into an AppleScript source string.
+    expect(seen?.args.at(-2)).toBe(`Attempt ${ID} ended`);
+    expect(seen?.args.at(-1)).toBe('Fleet');
+  });
+});

@@ -263,3 +263,87 @@ describe('resolveNotificationsEnabled (E4-1)', () => {
     ).toBe(false);
   });
 });
+
+describe('resolveNotificationsEnabled fail-closed against hostile containers (fix round 1)', () => {
+  const localHost: HostModel = {
+    transport: 'local',
+    worktreeRoot: '/srv/fleet/worktrees',
+    roles: ['orchestrator', 'lane-runner'],
+    runner: {
+      kind: 'opencode',
+      port: 46000,
+      capabilities: {
+        source: 'declared',
+        networkEgressRestricted: true,
+        cpuAndMemoryLimited: true,
+        processTreeTermination: true,
+        filesystemScope: 'scoped-worktree',
+      },
+      maxLanes: 2,
+    },
+  };
+  type Model = Pick<FleetInstallationModel, 'hosts' | 'policy'>;
+  const hosts = (...entries: [string, HostModel][]): Model['hosts'] =>
+    Object.fromEntries(entries);
+
+  /** A Proxy around `target` whose traps all throw. */
+  function hostileProxy(target: object): object {
+    return new Proxy(target, {
+      getPrototypeOf() {
+        throw new Error('never reach a Proxy trap');
+      },
+      getOwnPropertyDescriptor() {
+        throw new Error('never reach a Proxy trap');
+      },
+      has() {
+        throw new Error('never reach a Proxy trap');
+      },
+      ownKeys() {
+        throw new Error('never reach a Proxy trap');
+      },
+      get() {
+        throw new Error('never reach a Proxy trap');
+      },
+    });
+  }
+
+  it('a Proxy model whose traps throw fails closed to false, not a thrown error', () => {
+    const model = hostileProxy({
+      hosts: hosts(['one', localHost]),
+      policy: { notifications: true },
+    });
+    expect(() => resolveNotificationsEnabled(model as never)).not.toThrow();
+    expect(resolveNotificationsEnabled(model as never)).toBe(false);
+    expect(isSingleMachineProfile(hostileProxy({ hosts: {} }) as never)).toBe(false);
+  });
+
+  it('a Proxy hosts record whose traps throw fails closed to false', () => {
+    const model: Model = {
+      hosts: hostileProxy({ one: localHost }) as never,
+    };
+    expect(resolveNotificationsEnabled(model)).toBe(false);
+  });
+
+  it('an accessor in the policy slot fails closed to false on a single-machine profile', () => {
+    const model: Record<string, unknown> = { hosts: hosts(['one', localHost]) };
+    Object.defineProperty(model, 'policy', {
+      get() {
+        return { notifications: true };
+      },
+    });
+    expect(resolveNotificationsEnabled(model as never)).toBe(false);
+  });
+
+  it('a malformed non-record policy value fails closed to false on a single-machine profile', () => {
+    for (const policy of ['yes', 5, true, [], null]) {
+      const model = { hosts: hosts(['one', localHost]), policy } as unknown as Model;
+      expect(resolveNotificationsEnabled(model)).toBe(false);
+    }
+  });
+
+  it('an absent policy data property still defaults to the single-machine topology', () => {
+    const model: Model = { hosts: hosts(['one', localHost]) };
+    expect(Object.hasOwn(model, 'policy')).toBe(false);
+    expect(resolveNotificationsEnabled(model)).toBe(true);
+  });
+});
