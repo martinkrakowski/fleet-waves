@@ -437,17 +437,17 @@ describe('LanePlan and PlannedLane featureSet and rollupOf (PV1)', () => {
     expect(createError(record)).toBe(expected);
   });
 
-  it('refuses a stored featureSet with a non-plain prototype, a symbol key, or an own __proto__ key', () => {
+  it('refuses a stored featureSet with a non-plain prototype as a non-object, and a symbol key or an own __proto__ key as a wrong key set', () => {
     const nonPlain = Object.create({ id: 'fs', title: 'T' }) as Record<string, unknown>;
     expect(createError(withFeatureSet(nonPlain))).toBe('LanePlan featureSet: must be an object');
 
     const symbolKeyed = { id: 'fs', title: 'T' } as Record<string, unknown>;
     (symbolKeyed as Record<PropertyKey, unknown>)[Symbol('extra')] = 1;
-    expect(createError(withFeatureSet(symbolKeyed))).toBe('LanePlan featureSet: must be an object');
+    expect(createError(withFeatureSet(symbolKeyed))).toBe('LanePlan featureSet: must have exactly id and title');
 
     const protoKeyed = { id: 'fs', title: 'T' } as Record<string, unknown>;
     Object.defineProperty(protoKeyed, '__proto__', { enumerable: true, value: { polluted: true } });
-    expect(createError(withFeatureSet(protoKeyed))).toBe('LanePlan featureSet: must be an object');
+    expect(createError(withFeatureSet(protoKeyed))).toBe('LanePlan featureSet: must have exactly id and title');
   });
 
   it('refuses a revoked Proxy featureSet with the fixed unreadable error and never throws', () => {
@@ -494,6 +494,20 @@ describe('LanePlan and PlannedLane featureSet and rollupOf (PV1)', () => {
     });
     featureSet.title = 'T';
     record.featureSet = featureSet;
+    expect(createError(record)).toBe('LanePlan featureSet: must be an object');
+    expect(getterCalls).toBe(0);
+  });
+
+  it('refuses a featureSet read through an accessor on the record root featureSet property itself without ever running the getter', () => {
+    let getterCalls = 0;
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    Object.defineProperty(record, 'featureSet', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return { id: 'fs', title: 'T' };
+      },
+    });
     expect(createError(record)).toBe('LanePlan featureSet: must be an object');
     expect(getterCalls).toBe(0);
   });

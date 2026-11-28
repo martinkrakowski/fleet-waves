@@ -576,7 +576,31 @@ describe('parseLanePlanSidecar featureSet and rollupOf (PV1)', () => {
       revoke();
       return proxy;
     })();
-    expect(parseLanePlanSidecar({ ...VALID, featureSet: revokedProxy }).ok).toBe(false);
+    expect(refusedErrors({ ...VALID, featureSet: revokedProxy })).toEqual(['sidecar: input could not be read']);
+  });
+
+  it('refuses a non-string featureSet title with the fixed string error', () => {
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs', title: 42 } })).toEqual([
+      'sidecar.featureSet.title: must be a string',
+    ]);
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs', title: null } })).toEqual([
+      'sidecar.featureSet.title: must be a string',
+    ]);
+  });
+
+  it('refuses a featureSet read through an accessor on the root featureSet property itself without ever running the getter', () => {
+    let getterCalls = 0;
+    const input = cloneValid();
+    Object.defineProperty(input, 'featureSet', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return { id: 'fs', title: 'T' };
+      },
+    });
+    const errors = refusedErrors(input);
+    expect(errors).toEqual(['sidecar.featureSet: must be an object']);
+    expect(getterCalls).toBe(0);
   });
 
   it.each([

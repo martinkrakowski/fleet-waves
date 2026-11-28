@@ -10,7 +10,8 @@
  * secret-shaped input is refused with a fixed message, never echoed.
  */
 
-import { readExactPlainRecord, readPlainRecordWithOptionalKeys, snapshotPlainDataRecord } from '../plain-record-reads.js';
+import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from '../plain-record-reads.js';
+import { isPlainRecordObject } from '../record-schema-version.js';
 import {
   CANONICAL_ISO_PATTERN,
   LANE_PLAN_LIMITS,
@@ -62,7 +63,6 @@ const RECORD_KEYS: readonly string[] = [
 ];
 /** Optional since PV1; absent reads as `featureSet: null` (pre-PV1 stored records). */
 const RECORD_OPTIONAL_KEYS: readonly string[] = ['featureSet'];
-const FEATURE_SET_KEYS: readonly string[] = ['id', 'title'];
 
 const DECISION_KEYS: readonly string[] = ['id', 'question', 'default', 'state'];
 const EXCLUSIVE_KEYS: readonly string[] = ['file', 'lanes'];
@@ -378,35 +378,49 @@ function freshLaneRecord(lane: LaneRecordSource): PlannedLaneRecord {
 
 /**
  * The plan's optional feature set (PV1): absent or explicit `null` reads as
- * null; otherwise it must be a plain data object with exactly `id` and
+ * null. Otherwise it must be a plain data object with exactly `id` and
  * `title`, read through its own property descriptors so no getter ever runs.
+ * A non-object, a foreign prototype, an accessor key or a non-enumerable own
+ * key refuses as "must be an object"; an unknown, symbol or own `__proto__`
+ * key, or a wrong key count, refuses as "must have exactly id and title".
+ * The one `Reflect.ownKeys` enumeration is the per-object cost bound.
  */
 function readFeatureSet(recordInput: Record<string, unknown>): PlanFeatureSet | null | string {
   if (!Object.hasOwn(recordInput, 'featureSet') || recordInput.featureSet === null) {
     return null;
   }
-  const snapshot = snapshotPlainDataRecord(recordInput.featureSet);
-  if (snapshot === null) {
+  const featureSetInput = recordInput.featureSet;
+  if (!isPlainRecordObject(featureSetInput)) {
     return 'LanePlan featureSet: must be an object';
   }
-  const ownKeys = Reflect.ownKeys(snapshot);
-  if (
-    ownKeys.length !== FEATURE_SET_KEYS.length ||
-    !ownKeys.every((key) => typeof key === 'string' && FEATURE_SET_KEYS.includes(key)) ||
-    !Object.hasOwn(snapshot, 'id') ||
-    !Object.hasOwn(snapshot, 'title')
-  ) {
+  const values: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(featureSetInput)) {
+    if (typeof key !== 'string' || (key !== 'id' && key !== 'title')) {
+      return 'LanePlan featureSet: must have exactly id and title';
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(featureSetInput, key);
+    if (
+      descriptor === undefined ||
+      !descriptor.enumerable ||
+      descriptor.get !== undefined ||
+      descriptor.set !== undefined
+    ) {
+      return 'LanePlan featureSet: must be an object';
+    }
+    values[key] = descriptor.value;
+  }
+  if (!Object.hasOwn(values, 'id') || !Object.hasOwn(values, 'title')) {
     return 'LanePlan featureSet: must have exactly id and title';
   }
-  const idError = planIdError('featureSet.id', snapshot.id, PLAN_FEATURE_SET_ID_PATTERN, 'feature set id');
+  const idError = planIdError('featureSet.id', values.id, PLAN_FEATURE_SET_ID_PATTERN, 'feature set id');
   if (idError !== null) {
     return `LanePlan ${idError}`;
   }
-  const titleError = planTextError('featureSet.title', snapshot.title, LANE_PLAN_LIMITS.featureSetTitleBytes);
+  const titleError = planTextError('featureSet.title', values.title, LANE_PLAN_LIMITS.featureSetTitleBytes);
   if (titleError !== null) {
     return `LanePlan ${titleError}`;
   }
-  return { id: snapshot.id as string, title: snapshot.title as string };
+  return { id: values.id as string, title: values.title as string };
 }
 
 /** Deep-freezes a value and returns it, for use inside a record literal. */
