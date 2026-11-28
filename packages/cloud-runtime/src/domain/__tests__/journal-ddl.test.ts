@@ -59,15 +59,17 @@ describe("EXECUTION_JOURNAL_DDL_STATEMENTS", () => {
   });
 
   it("makes the update-or-delete trigger FOR EACH ROW and the truncate trigger FOR EACH STATEMENT, both executing the function", () => {
+    expect(rowTrigger).toMatch(/ON execution_journal\n/);
+    expect(truncateTrigger).toMatch(/ON execution_journal\n/);
     expect(rowTrigger).toMatch(/FOR EACH ROW/);
     expect(rowTrigger).toMatch(/EXECUTE FUNCTION execution_journal_reject_mutation\(\)/);
     expect(truncateTrigger).toMatch(/FOR EACH STATEMENT/);
     expect(truncateTrigger).toMatch(/EXECUTE FUNCTION execution_journal_reject_mutation\(\)/);
   });
 
-  it("contains no GRANT UPDATE or GRANT DELETE statement", () => {
+  it("contains no GRANT of UPDATE, DELETE or ALL, including multi-privilege forms", () => {
     for (const statement of statements) {
-      expect(statement).not.toMatch(/GRANT\s+(UPDATE|DELETE)/i);
+      expect(statement).not.toMatch(/\bGRANT\b[^;]*\b(UPDATE|DELETE|ALL)\b/i);
     }
   });
 
