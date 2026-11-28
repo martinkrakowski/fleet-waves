@@ -5,6 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
 import { newUlid } from '../ulid.js';
@@ -640,6 +641,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     declarations: declarationRepository,
     nowIso: () => new Date().toISOString(),
     ttlMinutes: DEFAULT_BOARD_POLICY.declarationTtlMinutes,
+    isProxy: types.isProxy,
   });
   const recordBriefRead = new RecordBriefReadUseCase({
     briefReads: briefReadRepository,

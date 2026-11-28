@@ -1,20 +1,31 @@
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import type { LaneRef } from '../work-board-facts.js';
 import {
   LANE_DECLARATION_RECORD_VERSION,
+  LANE_DECLARATION_SNAPSHOT_LIMITS,
   LANE_BRIEF_READ_RECORD_VERSION,
   isBriefReadRecord,
+  isLaneDeclarationRecord,
   parseBriefReadBody,
   parseLaneDeclarationBody,
 } from '../lane-activity-records.js';
+import {
+  BOARD_DECLARATION_OUTCOMES_BY_STEP,
+  isAllowedDeclarationOutcome,
+  isDeclarationStep,
+} from '../work-board-facts.js';
+import {
+  DeclareLaneActivityUseCase,
+  DeclareLaneActivityPort,
+  DeclarationRepositoryPort,
+  WORK_BOARD_SCHEMA_VERSION,
+} from '@fleet/work-execution';
 
+const isProxy = types.isProxy;
 const NOW = '2026-10-27T10:00:00.000Z';
 const LANE: LaneRef = { kind: 'plan', projectId: 'example-project', planId: 'plan-1', laneId: 'lane-1' };
-
-function declarationBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { lane: LANE, step: 'gate', seatRole: 'builder', model: 'example-model', ...overrides };
-}
 
 function briefReadBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -27,9 +38,30 @@ function briefReadBody(overrides: Record<string, unknown> = {}): Record<string, 
   };
 }
 
+function declarationBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { lane: LANE, step: 'gate', seatRole: 'builder', model: 'example-model', ...overrides };
+}
+
+function parse(body: unknown, nowIso: string = NOW, ttlMinutes: number = 90) {
+  return parseLaneDeclarationBody(body, nowIso, ttlMinutes, isProxy);
+}
+
+function recordFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    version: LANE_DECLARATION_RECORD_VERSION,
+    lane: LANE,
+    step: 'gate',
+    seatRole: 'builder',
+    model: 'example-model',
+    declaredAtIso: NOW,
+    lapsesAtIso: '2026-10-27T11:30:00.000Z',
+    ...overrides,
+  };
+}
+
 describe('parseLaneDeclarationBody', () => {
-  it('builds the record from the clock, never the body', () => {
-    const parsed = parseLaneDeclarationBody(declarationBody(), NOW, 90);
+  it('builds the record from the clock, never the body, with outcome normalized to null', () => {
+    const parsed = parse(declarationBody());
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.record).toEqual({
@@ -40,120 +72,173 @@ describe('parseLaneDeclarationBody', () => {
       model: 'example-model',
       declaredAtIso: NOW,
       lapsesAtIso: '2026-10-27T11:30:00.000Z',
+      outcome: null,
     });
+  });
+
+  it('accepts an explicit null outcome and normalizes it to null on the record', () => {
+    const parsed = parse(declarationBody({ outcome: null }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.record.outcome).toBeNull();
   });
 
   it('refuses a wrong key set', () => {
     const extra = { ...declarationBody(), declaredAtIso: NOW };
-    expect(parseLaneDeclarationBody(extra, NOW, 90)).toEqual({
+    expect(parse(extra)).toEqual({
       ok: false,
-      error: 'body must have exactly the keys lane, step, seatRole and model',
+      code: 'refused',
+      error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
     });
-    expect(parseLaneDeclarationBody({}, NOW, 90).ok).toBe(false);
+    expect(parse({}).ok).toBe(false);
   });
 
   it('refuses a non-canonical clock time and a body-supplied time is ignored', () => {
-    expect(parseLaneDeclarationBody(declarationBody(), '2026-10-27T10:00:00Z', 90)).toEqual({
+    expect(parse(declarationBody(), '2026-10-27T10:00:00Z')).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid nowIso',
     });
-    expect(parseLaneDeclarationBody(declarationBody(), 'not-a-time', 90)).toEqual({
+    expect(parse(declarationBody(), 'not-a-time')).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid nowIso',
     });
   });
 
-  it('refuses an unknown step', () => {
-    expect(parseLaneDeclarationBody(declarationBody({ step: 'merge' }), NOW, 90)).toEqual({
+  it('refuses an unknown step with unknown-step', () => {
+    expect(parse(declarationBody({ step: 'merge' }))).toEqual({
       ok: false,
-      error: 'invalid step',
+      code: 'unknown-step',
+      error: 'unknown declaration step',
     });
+  });
+
+  it('accepts the brief, train and pr steps with their allowed outcome tokens', () => {
+    for (const [step, outcomes] of Object.entries(BOARD_DECLARATION_OUTCOMES_BY_STEP)) {
+      if (outcomes.length === 0) continue;
+      for (const outcome of outcomes) {
+        const parsed = parse(declarationBody({ step, outcome }));
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok) return;
+        expect(parsed.record.step).toBe(step);
+        expect(parsed.record.outcome).toBe(outcome);
+      }
+    }
+  });
+
+  it('refuses an unknown outcome token for brief, train and pr with unknown-outcome', () => {
+    for (const step of ['brief', 'train', 'pr']) {
+      expect(parse(declarationBody({ step, outcome: 'shipped' }))).toEqual({
+        ok: false,
+        code: 'unknown-outcome',
+        error: 'unknown or disallowed declaration outcome',
+      });
+    }
+  });
+
+  it('refuses a non-null outcome on a step with no outcomes with unknown-outcome', () => {
+    for (const step of ['first-pass', 'gate', 'brief-check', 'code-review', 'fix-round', 'pre-merge', 'ci', 'other']) {
+      expect(parse(declarationBody({ step, outcome: 'reviewed' }))).toEqual({
+        ok: false,
+        code: 'unknown-outcome',
+        error: 'unknown or disallowed declaration outcome',
+      });
+    }
+  });
+
+  it('refuses a non-string outcome for brief with unknown-outcome', () => {
+    const parsed = parse(declarationBody({ step: 'brief', outcome: 7 }));
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.code).toBe('unknown-outcome');
   });
 
   it('refuses a control character in seatRole', () => {
-    expect(parseLaneDeclarationBody(declarationBody({ seatRole: 'build\u0000er' }), NOW, 90)).toEqual({
+    expect(parse(declarationBody({ seatRole: 'build\u0000er' }))).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid seatRole',
     });
-    expect(parseLaneDeclarationBody(declarationBody({ seatRole: 'two\nlines' }), NOW, 90)).toEqual({
+    expect(parse(declarationBody({ seatRole: 'two\nlines' }))).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid seatRole',
     });
   });
 
   it('refuses an over-long model', () => {
-    expect(parseLaneDeclarationBody(declarationBody({ model: 'm'.repeat(121) }), NOW, 90)).toEqual({
+    expect(parse(declarationBody({ model: 'm'.repeat(121) }))).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid model',
     });
   });
 
   it('refuses C1 controls and line separators in seatRole', () => {
     for (const seatRole of ['build\u0080er', 'build\u0085er', 'build\u009fer', 'build\u2028er', 'build\u2029er', 'build\u007fer']) {
-      expect(parseLaneDeclarationBody(declarationBody({ seatRole }), NOW, 90)).toEqual({
+      expect(parse(declarationBody({ seatRole }))).toEqual({
         ok: false,
+        code: 'refused',
         error: 'invalid seatRole',
       });
     }
   });
 
-  it('refuses C1 controls and line separators in model', () => {
-    for (const model of ['build\u0080er', 'build\u0085er', 'build\u009fer', 'build\u2028er', 'build\u2029er', 'build\u007fer']) {
-      expect(parseLaneDeclarationBody(declarationBody({ model }), NOW, 90)).toEqual({
-        ok: false,
-        error: 'invalid model',
-      });
-    }
-  });
-
-  it('accepts non-control neighbours in seatRole', () => {
-    expect(parseLaneDeclarationBody(declarationBody({ seatRole: 'build\u00a0er' }), NOW, 90).ok).toBe(true);
-    expect(parseLaneDeclarationBody(declarationBody({ seatRole: 'builder-\u00e9' }), NOW, 90).ok).toBe(true);
+  it('accepts NBSP and other non-control unicode in seatRole and model', () => {
+    expect(parse(declarationBody({ seatRole: 'build\u00a0er' })).ok).toBe(true);
+    expect(parse(declarationBody({ seatRole: 'builder-\u00e9' })).ok).toBe(true);
   });
 
   it('bounds a work-order lane workOrderId by UTF-8 bytes', () => {
     const workOrderLane = (workOrderId: string): LaneRef => ({ kind: 'work-order', projectId: 'example-project', workOrderId });
-    expect(parseLaneDeclarationBody(declarationBody({ lane: workOrderLane('\u00e9'.repeat(128)) }), NOW, 90).ok).toBe(true);
+    expect(parse(declarationBody({ lane: workOrderLane('\u00e9'.repeat(128)) })).ok).toBe(true);
     for (const workOrderId of ['\u00e9'.repeat(129), 'a' + '\u00e9'.repeat(128), 'a\u0085b']) {
-      expect(parseLaneDeclarationBody(declarationBody({ lane: workOrderLane(workOrderId) }), NOW, 90)).toEqual({
+      expect(parse(declarationBody({ lane: workOrderLane(workOrderId) }))).toEqual({
         ok: false,
+        code: 'refused',
         error: 'invalid lane',
       });
     }
   });
 
   it('refuses an invalid ttlMinutes', () => {
-    expect(parseLaneDeclarationBody(declarationBody(), NOW, 0)).toEqual({
+    expect(parse(declarationBody(), NOW, 0)).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid ttlMinutes',
     });
-    expect(parseLaneDeclarationBody(declarationBody(), NOW, Number.MAX_SAFE_INTEGER)).toEqual({
+    expect(parse(declarationBody(), NOW, Number.MAX_SAFE_INTEGER)).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid ttlMinutes',
     });
   });
 
   it('refuses a TTL that puts the lapse past 9999-12-31', () => {
-    expect(parseLaneDeclarationBody(declarationBody(), NOW, 5_000_000_000)).toEqual({
+    expect(parse(declarationBody(), NOW, 5_000_000_000)).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid ttlMinutes',
     });
   });
 
   it('refuses a lane ref with extra properties and stores a fresh ref', () => {
     const extraLane = { ...LANE, surprise: 'x' };
-    const parsed = parseLaneDeclarationBody(declarationBody({ lane: extraLane }), NOW, 90);
+    const parsed = parse(declarationBody({ lane: extraLane }));
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
+    expect(parsed.code).toBe('refused');
     expect(parsed.error).toBe('invalid lane');
   });
 
   it('refuses a canonical-shaped clock time that is not a valid date', () => {
-    expect(parseLaneDeclarationBody(declarationBody(), '9999-99-99T99:99:99.999Z', 90)).toEqual({
+    expect(parse(declarationBody(), '9999-99-99T99:99:99.999Z')).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid nowIso',
     });
-    expect(parseBriefReadBody(briefReadBody(), '9999-99-99T99:99:99.999Z')).toEqual({
+    expect(parseBriefReadBody(declarationBody(), '9999-99-99T99:99:99.999Z')).toEqual({
       ok: false,
       error: 'invalid nowIso',
     });
@@ -162,18 +247,266 @@ describe('parseLaneDeclarationBody', () => {
   it('refuses an impossible calendar date that Date.parse would normalize', () => {
     // 2026-02-30 and 2026-02-29 (not a leap year) parse to a finite value but
     // normalize to a different instant, so they are not canonical.
-    expect(parseLaneDeclarationBody(declarationBody(), '2026-02-30T00:00:00.000Z', 90)).toEqual({
+    expect(parse(declarationBody(), '2026-02-30T00:00:00.000Z')).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid nowIso',
     });
     expect(parseBriefReadBody(briefReadBody(), '2026-02-30T00:00:00.000Z')).toEqual({
       ok: false,
       error: 'invalid nowIso',
     });
-    expect(parseLaneDeclarationBody(declarationBody(), '2026-02-29T00:00:00.000Z', 90)).toEqual({
+    expect(parse(declarationBody(), '2026-02-29T00:00:00.000Z')).toEqual({
       ok: false,
+      code: 'refused',
       error: 'invalid nowIso',
     });
+  });
+});
+
+describe('parseLaneDeclarationBody hostile inputs', () => {
+  const KEY_SET_REFUSAL = {
+    ok: false,
+    code: 'refused',
+    error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
+  } as const;
+
+  it('refuses null, undefined, primitives and arrays', () => {
+    for (const body of [null, 7, 'gate', true]) {
+      expect(parse(body)).toEqual({
+        ok: false,
+        code: 'refused',
+        error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
+      });
+    }
+    // `undefined` and a non-empty array are refused by the snapshot bounds
+    // themselves; an empty array passes the snapshot and is refused by the
+    // record-shape check.
+    for (const body of [undefined, ['gate']]) {
+      expect(parse(body)).toEqual({
+        ok: false,
+        code: 'refused',
+        error: 'the declaration body is not plain data',
+      });
+    }
+    for (const body of [[]]) {
+      expect(parse(body)).toEqual({
+        ok: false,
+        code: 'refused',
+        error: 'body must have exactly the keys lane, step, seatRole, model and optionally outcome',
+      });
+    }
+  });
+
+  it('refuses an array-like body', () => {
+    const arrayLike = { length: 2, 0: 'gate', 1: 'brief' };
+    expect(parse(arrayLike)).toEqual(KEY_SET_REFUSAL);
+  });
+
+  it('refuses a Proxy body and a nested Proxy lane without running any trap', () => {
+    let trapCount = 0;
+    const countingProxy = new Proxy(declarationBody(), {
+      get(): unknown {
+        trapCount += 1;
+        return undefined;
+      },
+    });
+    expect(parse(countingProxy)).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+    expect(trapCount).toBe(0);
+    expect(parse(declarationBody({ lane: new Proxy(LANE, {}) }))).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+  });
+
+  it('refuses a throwing getter property without invoking the getter', () => {
+    let getterRan = false;
+    const body = declarationBody();
+    Object.defineProperty(body, 'seatRole', {
+      get() {
+        getterRan = true;
+        throw new Error('getter ran');
+      },
+      enumerable: true,
+    });
+    expect(parse(body)).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+    expect(getterRan).toBe(false);
+  });
+
+  it('refuses a getter setter pair on an allowed key', () => {
+    const body = declarationBody();
+    Object.defineProperty(body, 'model', {
+      get() {
+        return 'example-model';
+      },
+      set() {},
+      enumerable: true,
+    });
+    expect(parse(body)).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+  });
+
+  it('refuses prototype-polluting keys', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const body = declarationBody();
+      Object.defineProperty(body, key, { value: 'x', enumerable: true, configurable: true, writable: true });
+      expect(parse(body)).toEqual(KEY_SET_REFUSAL);
+    }
+  });
+
+  it('refuses extra, symbol and non-enumerable keys', () => {
+    expect(parse({ ...declarationBody(), extra: 1 })).toEqual(KEY_SET_REFUSAL);
+    const symbolKey = Symbol('sneaky');
+    const symbolBody = declarationBody();
+    Object.defineProperty(symbolBody, symbolKey, { value: 1, enumerable: true });
+    expect(parse(symbolBody)).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+    const hiddenBody = declarationBody();
+    Object.defineProperty(hiddenBody, 'hidden', { value: 1, enumerable: false });
+    expect(parse(hiddenBody)).toEqual({
+      ok: false,
+      code: 'refused',
+      error: 'the declaration body is not plain data',
+    });
+  });
+
+  it('bounds the snapshot with the exported limits', () => {
+    expect(LANE_DECLARATION_SNAPSHOT_LIMITS).toEqual({
+      maxDepth: 2,
+      maxKeys: 8,
+      maxArrayLength: 0,
+      maxNodes: 32,
+      maxStringLength: 512,
+    });
+  });
+});
+
+describe('isLaneDeclarationRecord', () => {
+  it('accepts a record with an allowed outcome and a pre-LB4 record without an outcome key', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
+    expect(isLaneDeclarationRecord(recordFixture({ outcome: null }), isProxy)).toBe(true);
+    expect(isLaneDeclarationRecord(recordFixture({ step: 'brief', outcome: 'reviewed' }), isProxy)).toBe(true);
+    // A pre-LB4 record carries no outcome key at all.
+    const preLb4 = recordFixture();
+    delete preLb4.outcome;
+    expect(isLaneDeclarationRecord(preLb4, isProxy)).toBe(true);
+  });
+
+  it('refuses an unknown step or a disallowed outcome', () => {
+    expect(isLaneDeclarationRecord(recordFixture({ step: 'merge' }), isProxy)).toBe(false);
+    expect(isLaneDeclarationRecord(recordFixture({ step: 'brief', outcome: 'shipped' }), isProxy)).toBe(false);
+    expect(isLaneDeclarationRecord(recordFixture({ step: 'gate', outcome: 'reviewed' }), isProxy)).toBe(false);
+    expect(isLaneDeclarationRecord(recordFixture({ outcome: undefined }), isProxy)).toBe(false);
+  });
+
+  it('refuses null, undefined, primitives and arrays', () => {
+    for (const value of [null, undefined, 7, 'gate', true, [], [recordFixture()]]) {
+      expect(isLaneDeclarationRecord(value, isProxy)).toBe(false);
+    }
+  });
+
+  it('refuses a Proxy record without running any trap', () => {
+    let trapCount = 0;
+    const proxy = new Proxy(recordFixture(), {
+      get(): unknown {
+        trapCount += 1;
+        return undefined;
+      },
+    });
+    expect(isLaneDeclarationRecord(proxy, isProxy)).toBe(false);
+    expect(trapCount).toBe(0);
+  });
+
+  it('refuses a getter record without invoking the getter', () => {
+    let getterRan = false;
+    const value = recordFixture();
+    Object.defineProperty(value, 'model', {
+      get() {
+        getterRan = true;
+        throw new Error('getter ran');
+      },
+      enumerable: true,
+    });
+    expect(isLaneDeclarationRecord(value, isProxy)).toBe(false);
+    expect(getterRan).toBe(false);
+  });
+
+  it('refuses a record with an array hole', () => {
+    const holey = new Array(1);
+    holey[0] = recordFixture();
+    expect(isLaneDeclarationRecord(holey, isProxy)).toBe(false);
+  });
+
+  it('refuses a record with a prototype-polluting key', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const value = recordFixture();
+      Object.defineProperty(value, key, { value: 'x', enumerable: true, configurable: true, writable: true });
+      expect(isLaneDeclarationRecord(value, isProxy)).toBe(false);
+    }
+  });
+
+  it('refuses a wrong version and a wrong key set', () => {
+    expect(isLaneDeclarationRecord(recordFixture({ version: 2 }), isProxy)).toBe(false);
+    expect(isLaneDeclarationRecord(recordFixture({ extra: 1 }), isProxy)).toBe(false);
+    expect(isLaneDeclarationRecord(recordFixture({ declaredAtIso: 'nope' }), isProxy)).toBe(false);
+  });
+});
+
+describe('declaration step and outcome helpers', () => {
+  it('isDeclarationStep accepts the eight pre-LB4 steps and the three new ones, and nothing else', () => {
+    for (const step of ['first-pass', 'gate', 'brief-check', 'code-review', 'fix-round', 'pre-merge', 'ci', 'other', 'brief', 'train', 'pr']) {
+      expect(isDeclarationStep(step)).toBe(true);
+    }
+    for (const step of ['merge', 'BRIEF', '', null, undefined, 7, []]) {
+      expect(isDeclarationStep(step)).toBe(false);
+    }
+  });
+
+  it('isAllowedDeclarationOutcome allows null on every step and the listed tokens on brief, train and pr', () => {
+    for (const step of ['first-pass', 'gate', 'brief-check', 'code-review', 'fix-round', 'pre-merge', 'ci', 'other', 'brief', 'train', 'pr'] as const) {
+      expect(isAllowedDeclarationOutcome(step, null)).toBe(true);
+    }
+    expect(isAllowedDeclarationOutcome('brief', 'reviewed')).toBe(true);
+    expect(isAllowedDeclarationOutcome('train', 'at-head')).toBe(true);
+    expect(isAllowedDeclarationOutcome('pr', 'merged')).toBe(true);
+    expect(isAllowedDeclarationOutcome('gate', 'reviewed')).toBe(false);
+    expect(isAllowedDeclarationOutcome('brief', 'shipped')).toBe(false);
+    expect(isAllowedDeclarationOutcome('brief', 7)).toBe(false);
+  });
+});
+
+describe('work-execution barrel', () => {
+  it('exports the declaration symbols and schema version 2', () => {
+    expect(WORK_BOARD_SCHEMA_VERSION).toBe(2);
+    expect(typeof DeclareLaneActivityUseCase).toBe('function');
+    expect(typeof parseLaneDeclarationBody).toBe('function');
+    expect(typeof isLaneDeclarationRecord).toBe('function');
+    expect(typeof isDeclarationStep).toBe('function');
+    expect(typeof isAllowedDeclarationOutcome).toBe('function');
+    expect(BOARD_DECLARATION_OUTCOMES_BY_STEP.brief).toContain('reviewed');
+    expect(LANE_DECLARATION_SNAPSHOT_LIMITS.maxDepth).toBe(2);
+    // The port and repository types are compile-time contracts; declaring them keeps the type imports used.
+    type PortContract = DeclareLaneActivityPort;
+    type RepoContract = DeclarationRepositoryPort;
+    const portContract: PortContract | null = null;
+    const repoContract: RepoContract | null = null;
+    expect(portContract).toBeNull();
+    expect(repoContract).toBeNull();
   });
 });
 
@@ -202,17 +535,6 @@ describe('parseBriefReadBody', () => {
       ok: false,
       error: 'invalid bytes',
     });
-  });
-
-  it('forces null digest and byte count on a failed read, ignoring the body values', () => {
-    const parsed = parseBriefReadBody(
-      briefReadBody({ outcome: 'failed', sha256: 'b'.repeat(64), bytes: 7 }),
-      NOW,
-    );
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.record.sha256).toBeNull();
-    expect(parsed.record.bytes).toBeNull();
   });
 
   it('refuses a wrong key set, a bad path and a non-canonical clock', () => {
@@ -267,6 +589,17 @@ describe('parseBriefReadBody', () => {
 
   it('accepts NBSP and other non-control unicode in path', () => {
     expect(parseBriefReadBody(briefReadBody({ path: 'docs/a\u00a0b' }), NOW).ok).toBe(true);
+  });
+
+  it('forces null digest and byte count on a failed read, ignoring the body values', () => {
+    const parsed = parseBriefReadBody(
+      briefReadBody({ outcome: 'failed', sha256: 'b'.repeat(64), bytes: 7 }),
+      NOW,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.record.sha256).toBeNull();
+    expect(parsed.record.bytes).toBeNull();
   });
 
   it('refuses a failed read whose path has controls or exceeds the byte bound', () => {

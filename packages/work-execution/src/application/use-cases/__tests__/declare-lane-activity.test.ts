@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import type { LaneDeclarationRecord } from '../../../domain/lane-activity-records.js';
 import type {
@@ -26,17 +27,23 @@ function body(overrides: Record<string, unknown> = {}): Record<string, unknown> 
   return { lane: LANE, step: 'gate', seatRole: 'builder', model: 'example-model', ...overrides };
 }
 
+function useCase(declarations: RecordingDeclarations, nowIso: () => string, ttlMinutes?: number) {
+  return new DeclareLaneActivityUseCase({
+    declarations,
+    nowIso,
+    ...(ttlMinutes === undefined ? {} : { ttlMinutes }),
+    isProxy: types.isProxy,
+  });
+}
+
 describe('DeclareLaneActivityUseCase', () => {
   it('two calls with an advancing clock store two distinct time pairs', async () => {
     const declarations = new RecordingDeclarations();
     let tick = 0;
-    const useCase = new DeclareLaneActivityUseCase({
-      declarations,
-      nowIso: () => (tick++ === 0 ? '2026-10-27T10:00:00.000Z' : '2026-10-27T10:05:00.000Z'),
-    });
+    const caseUnderTest = useCase(declarations, () => (tick++ === 0 ? '2026-10-27T10:00:00.000Z' : '2026-10-27T10:05:00.000Z'));
 
-    const first = await useCase.execute(body(), 'operator');
-    const second = await useCase.execute(body(), 'operator');
+    const first = await caseUnderTest.execute(body(), 'operator');
+    const second = await caseUnderTest.execute(body(), 'operator');
 
     expect(first.outcome).toBe('declared');
     expect(second.outcome).toBe('declared');
@@ -50,24 +57,17 @@ describe('DeclareLaneActivityUseCase', () => {
 
   it('a non-canonical clock answers refused/clock and the store receives nothing', async () => {
     const declarations = new RecordingDeclarations();
-    const useCase = new DeclareLaneActivityUseCase({ declarations, nowIso: () => 'nope' });
-    const result = await useCase.execute(body(), 'operator');
+    const caseUnderTest = useCase(declarations, () => 'nope');
+    const result = await caseUnderTest.execute(body(), 'operator');
     expect(result).toEqual({ outcome: 'refused', code: 'clock', reason: 'the clock returned a non-canonical time' });
     expect(declarations.appended).toHaveLength(0);
   });
 
   it('absent ttlMinutes lapses at 90 minutes; a passed ttlMinutes is honored', async () => {
     const defaultedDeclarations = new RecordingDeclarations();
-    const defaultedUseCase = new DeclareLaneActivityUseCase({
-      declarations: defaultedDeclarations,
-      nowIso: () => '2026-10-27T10:00:00.000Z',
-    });
+    const defaultedUseCase = useCase(defaultedDeclarations, () => '2026-10-27T10:00:00.000Z');
     const shortenedDeclarations = new RecordingDeclarations();
-    const shortenedUseCase = new DeclareLaneActivityUseCase({
-      declarations: shortenedDeclarations,
-      nowIso: () => '2026-10-27T10:00:00.000Z',
-      ttlMinutes: 45,
-    });
+    const shortenedUseCase = useCase(shortenedDeclarations, () => '2026-10-27T10:00:00.000Z', 45);
     const defaulted = await defaultedUseCase.execute(body(), 'operator');
     const shortened = await shortenedUseCase.execute(body(), 'operator');
     if (defaulted.outcome !== 'declared' || shortened.outcome !== 'declared') {
@@ -79,24 +79,62 @@ describe('DeclareLaneActivityUseCase', () => {
 
   it('an invalid body is refused with the fixed field error and nothing is stored', async () => {
     const declarations = new RecordingDeclarations();
-    const useCase = new DeclareLaneActivityUseCase({
-      declarations,
-      nowIso: () => '2026-10-27T10:00:00.000Z',
-    });
-    const result = await useCase.execute(body({ step: 'merge' }), 'operator');
-    expect(result).toEqual({ outcome: 'refused', code: 'refused', reason: 'invalid step' });
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(body({ step: 'merge' }), 'operator');
+    expect(result).toEqual({ outcome: 'refused', code: 'unknown-step', reason: 'unknown declaration step' });
+    expect(declarations.appended).toHaveLength(0);
+  });
+
+  it('an unknown outcome is refused with unknown-outcome and nothing is stored', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(body({ step: 'brief', outcome: 'shipped' }), 'operator');
+    expect(result).toEqual({ outcome: 'refused', code: 'unknown-outcome', reason: 'unknown or disallowed declaration outcome' });
+    expect(declarations.appended).toHaveLength(0);
+  });
+
+  it('a non-null outcome on a step with no outcomes is refused with unknown-outcome', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(body({ outcome: 'reviewed' }), 'operator');
+    expect(result).toEqual({ outcome: 'refused', code: 'unknown-outcome', reason: 'unknown or disallowed declaration outcome' });
+    expect(declarations.appended).toHaveLength(0);
+  });
+
+  it('a brief declaration with outcome reviewed stores the outcome on the record', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(body({ step: 'brief', outcome: 'reviewed' }), 'operator');
+    expect(result.outcome).toBe('declared');
+    if (result.outcome !== 'declared') return;
+    expect(result.declaration.step).toBe('brief');
+    expect(result.declaration.outcome).toBe('reviewed');
+    expect(declarations.appended).toHaveLength(1);
+  });
+
+  it('an omitted outcome stores null on the record', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(body(), 'operator');
+    expect(result.outcome).toBe('declared');
+    if (result.outcome !== 'declared') return;
+    expect(result.declaration.outcome).toBeNull();
+  });
+
+  it('a hostile body (a Proxy) is refused and nothing is stored', async () => {
+    const declarations = new RecordingDeclarations();
+    const caseUnderTest = useCase(declarations, () => '2026-10-27T10:00:00.000Z');
+    const result = await caseUnderTest.execute(new Proxy(body(), {}), 'operator');
+    expect(result.outcome).toBe('refused');
     expect(declarations.appended).toHaveLength(0);
   });
 
   it('a lapsed declaration stays in the store after a new one is appended', async () => {
     const declarations = new RecordingDeclarations();
     let tick = 0;
-    const useCase = new DeclareLaneActivityUseCase({
-      declarations,
-      nowIso: () => (tick++ === 0 ? '2026-10-27T10:00:00.000Z' : '2026-10-27T12:00:00.000Z'),
-    });
-    await useCase.execute(body(), 'operator');
-    const later = await useCase.execute(body(), 'operator');
+    const caseUnderTest = useCase(declarations, () => (tick++ === 0 ? '2026-10-27T10:00:00.000Z' : '2026-10-27T12:00:00.000Z'));
+    await caseUnderTest.execute(body(), 'operator');
+    const later = await caseUnderTest.execute(body(), 'operator');
     expect(later.outcome).toBe('declared');
     const listed = await declarations.list();
     expect(listed).toHaveLength(2);
