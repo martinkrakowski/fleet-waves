@@ -16,7 +16,11 @@
  * is bounded by `maxDepth` (default 6), `maxNodes` (default 1024) visited
  * nodes, and an edge budget of `maxNodes * 16` examined edges, so the total
  * work is O(min(nodes, maxNodes) * 16) regardless of how many keys, array
- * indices or collection entries a single hostile node exposes. Sparse
+ * indices or collection entries a single hostile node exposes. The edge
+ * budget is gated BEFORE every enumeration: `Reflect.ownKeys` eagerly
+ * materialises a node's whole key list, so once the budget is spent the
+ * walk refuses without enumerating or materialising anything further.
+ * Sparse
  * arrays are walked through `Reflect.ownKeys` (only present indices), never
  * by iterating `length`. No input value is ever echoed into a refusal
  * result. Pure test helper: no Node built-ins, no I/O, no clock, no
@@ -260,6 +264,18 @@ export function walkRepositoryInstances(
       instances.push(node);
     }
     const childDepth = depth + 1;
+
+    // Edge-budget gate, evaluated BEFORE any enumeration of this node:
+    // `Reflect.ownKeys` eagerly enumerates and materialises the node's
+    // entire own-key list before a single edge can be charged, so once the
+    // budget is spent the walk must refuse without enumerating another
+    // node's keys, Map entries or Set values. Nothing is materialised for
+    // a node the budget can no longer pay to scan, and the charge inside
+    // each scan below still stops a scan whose own key list exhausts the
+    // remaining budget midway.
+    if (edgesExamined >= edgesBudget) {
+      return { ok: false, reason: 'node-budget-exhausted' };
+    }
 
     // Every node's own properties are examined through descriptors first —
     // array indices, `length`, and any extra own property attached beside
