@@ -93,7 +93,7 @@ describe('parseLaneDeclarationBody', () => {
     expect(parse({}).ok).toBe(false);
   });
 
-  it('refuses a non-canonical clock time and a body-supplied time is ignored', () => {
+  it('refuses a non-canonical clock time', () => {
     expect(parse(declarationBody(), '2026-10-27T10:00:00Z')).toEqual({
       ok: false,
       code: 'refused',
@@ -272,6 +272,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   } as const;
 
   it('refuses null, undefined, primitives and arrays', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     for (const body of [null, 7, 'gate', true]) {
       expect(parse(body)).toEqual({
         ok: false,
@@ -299,11 +300,13 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   });
 
   it('refuses an array-like body', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     const arrayLike = { length: 2, 0: 'gate', 1: 'brief' };
     expect(parse(arrayLike)).toEqual(KEY_SET_REFUSAL);
   });
 
   it('refuses a Proxy body and a nested Proxy lane without running any trap', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     let trapCount = 0;
     const countingProxy = new Proxy(declarationBody(), {
       get(): unknown {
@@ -325,6 +328,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   });
 
   it('refuses a throwing getter property without invoking the getter', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     let getterRan = false;
     const body = declarationBody();
     Object.defineProperty(body, 'seatRole', {
@@ -343,6 +347,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   });
 
   it('refuses a getter setter pair on an allowed key', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     const body = declarationBody();
     Object.defineProperty(body, 'model', {
       get() {
@@ -359,6 +364,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   });
 
   it('refuses prototype-polluting keys', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const body = declarationBody();
       Object.defineProperty(body, key, { value: 'x', enumerable: true, configurable: true, writable: true });
@@ -367,6 +373,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
   });
 
   it('refuses extra, symbol and non-enumerable keys', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     expect(parse({ ...declarationBody(), extra: 1 })).toEqual(KEY_SET_REFUSAL);
     const symbolKey = Symbol('sneaky');
     const symbolBody = declarationBody();
@@ -385,7 +392,23 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
     });
   });
 
+  it('refuses a non-plain prototype, an over-long string, too many keys and too deep a lane', () => {
+    class Hostile {
+      lane = LANE;
+      step = 'gate';
+      seatRole = 'builder';
+      model = 'example-model';
+    }
+    expect(parse(new Hostile()).ok).toBe(false);
+    expect(parse(declarationBody({ model: 'm'.repeat(600) })).ok).toBe(false);
+    const manyKeys: Record<string, unknown> = { ...declarationBody() };
+    for (let n = 0; n < 12; n += 1) manyKeys[`k${n}`] = n;
+    expect(parse(manyKeys).ok).toBe(false);
+    expect(parse(declarationBody({ lane: { ...LANE, deeper: { a: { b: 1 } } } })).ok).toBe(false);
+  });
+
   it('bounds the snapshot with the exported limits', () => {
+    expect(parse(declarationBody()).ok).toBe(true);
     expect(LANE_DECLARATION_SNAPSHOT_LIMITS).toEqual({
       maxDepth: 2,
       maxKeys: 8,
@@ -399,6 +422,7 @@ describe('parseLaneDeclarationBody hostile inputs', () => {
 describe('isLaneDeclarationRecord', () => {
   it('accepts a record with an allowed outcome and a pre-LB4 record without an outcome key', () => {
     expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     expect(isLaneDeclarationRecord(recordFixture({ outcome: null }), isProxy)).toBe(true);
     expect(isLaneDeclarationRecord(recordFixture({ step: 'brief', outcome: 'reviewed' }), isProxy)).toBe(true);
     // A pre-LB4 record carries no outcome key at all.
@@ -408,6 +432,7 @@ describe('isLaneDeclarationRecord', () => {
   });
 
   it('refuses an unknown step or a disallowed outcome', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     expect(isLaneDeclarationRecord(recordFixture({ step: 'merge' }), isProxy)).toBe(false);
     expect(isLaneDeclarationRecord(recordFixture({ step: 'brief', outcome: 'shipped' }), isProxy)).toBe(false);
     expect(isLaneDeclarationRecord(recordFixture({ step: 'gate', outcome: 'reviewed' }), isProxy)).toBe(false);
@@ -415,12 +440,14 @@ describe('isLaneDeclarationRecord', () => {
   });
 
   it('refuses null, undefined, primitives and arrays', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     for (const value of [null, undefined, 7, 'gate', true, [], [recordFixture()]]) {
       expect(isLaneDeclarationRecord(value, isProxy)).toBe(false);
     }
   });
 
   it('refuses a Proxy record without running any trap', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     let trapCount = 0;
     const proxy = new Proxy(recordFixture(), {
       get(): unknown {
@@ -433,6 +460,7 @@ describe('isLaneDeclarationRecord', () => {
   });
 
   it('refuses a getter record without invoking the getter', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     let getterRan = false;
     const value = recordFixture();
     Object.defineProperty(value, 'model', {
@@ -447,12 +475,14 @@ describe('isLaneDeclarationRecord', () => {
   });
 
   it('refuses a record with an array hole', () => {
-    const holey = new Array(1);
-    holey[0] = recordFixture();
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
+    const holey: unknown[] = new Array(2);
+    holey[1] = recordFixture();
     expect(isLaneDeclarationRecord(holey, isProxy)).toBe(false);
   });
 
   it('refuses a record with a prototype-polluting key', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const value = recordFixture();
       Object.defineProperty(value, key, { value: 'x', enumerable: true, configurable: true, writable: true });
@@ -461,6 +491,7 @@ describe('isLaneDeclarationRecord', () => {
   });
 
   it('refuses a wrong version and a wrong key set', () => {
+    expect(isLaneDeclarationRecord(recordFixture(), isProxy)).toBe(true);
     expect(isLaneDeclarationRecord(recordFixture({ version: 2 }), isProxy)).toBe(false);
     expect(isLaneDeclarationRecord(recordFixture({ extra: 1 }), isProxy)).toBe(false);
     expect(isLaneDeclarationRecord(recordFixture({ declaredAtIso: 'nope' }), isProxy)).toBe(false);

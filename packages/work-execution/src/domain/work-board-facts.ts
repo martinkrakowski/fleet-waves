@@ -135,17 +135,17 @@ export type BoardDeclarationStep = (typeof BOARD_DECLARATION_STEPS)[number];
 export const BOARD_DECLARATION_OUTCOMES_BY_STEP: Readonly<
   Record<BoardDeclarationStep, readonly string[]>
 > = Object.freeze({
-  brief: ['writing', 'written', 'in-review', 'changes-requested', 'reviewed', 'failed'],
-  train: ['queued', 'at-head', 'retrying', 'parked', 'merged'],
+  brief: Object.freeze(['writing', 'written', 'in-review', 'changes-requested', 'reviewed', 'failed']),
+  train: Object.freeze(['queued', 'at-head', 'retrying', 'parked', 'merged']),
   pr: ['opened', 'merged', 'closed'],
-  'first-pass': [],
-  gate: [],
-  'brief-check': [],
-  'code-review': [],
-  'fix-round': [],
-  'pre-merge': [],
-  ci: [],
-  other: [],
+  'first-pass': Object.freeze([]),
+  gate: Object.freeze([]),
+  'brief-check': Object.freeze([]),
+  'code-review': Object.freeze([]),
+  'fix-round': Object.freeze([]),
+  'pre-merge': Object.freeze([]),
+  ci: Object.freeze([]),
+  other: Object.freeze([]),
 });
 
 /** A declaration outcome token, or `null` for a step with no outcomes. */
