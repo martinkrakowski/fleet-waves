@@ -10,13 +10,14 @@
  * secret-shaped input is refused with a fixed message, never echoed.
  */
 
-import { readExactPlainRecord } from '../plain-record-reads.js';
+import { readExactPlainRecord, readPlainRecordWithOptionalKeys, snapshotPlainDataRecord } from '../plain-record-reads.js';
 import {
   CANONICAL_ISO_PATTERN,
   LANE_PLAN_LIMITS,
   LANE_PLAN_RECORD_VERSION,
   PLAN_DECISION_ID_PATTERN,
   PLAN_DECISION_STATES,
+  PLAN_FEATURE_SET_ID_PATTERN,
   PLAN_ID_PATTERN,
   PLAN_PROJECT_ID_PATTERN,
   PLANNED_LANE_ID_PATTERN,
@@ -32,6 +33,7 @@ import type {
   PlannedLaneTier,
   PlanDecisionSidecar,
   PlanDecisionState,
+  PlanFeatureSet,
   PlanPullRequestRef,
 } from '../lane-plan-records.js';
 import {
@@ -58,6 +60,9 @@ const RECORD_KEYS: readonly string[] = [
   'exclusiveOrder',
   'importedAtIso',
 ];
+/** Optional since PV1; absent reads as `featureSet: null` (pre-PV1 stored records). */
+const RECORD_OPTIONAL_KEYS: readonly string[] = ['featureSet'];
+const FEATURE_SET_KEYS: readonly string[] = ['id', 'title'];
 
 const DECISION_KEYS: readonly string[] = ['id', 'question', 'default', 'state'];
 const EXCLUSIVE_KEYS: readonly string[] = ['file', 'lanes'];
@@ -105,8 +110,12 @@ export class LanePlan {
           status: lane.status,
           brief: lane.brief,
           mergedPr: lane.mergedPr,
+          rollupOf: lane.rollupOf,
         })),
         ...planDecisionAndOrderRecords(sidecar.decisions, sidecar.exclusiveOrder),
+        featureSet: sidecar.featureSet === null
+          ? null
+          : { id: sidecar.featureSet.id, title: sidecar.featureSet.title },
         importedAtIso: meta.importedAtIso,
       };
       return LanePlan.create(record);
@@ -159,6 +168,12 @@ export class LanePlan {
       return invalid(exclusiveOrder);
     }
 
+    const featureSetOrError = readFeatureSet(recordInput);
+    if (typeof featureSetOrError === 'string') {
+      return invalid(featureSetOrError);
+    }
+    const featureSet = featureSetOrError;
+
     if (
       typeof recordInput.importedAtIso !== 'string' ||
       !CANONICAL_ISO_PATTERN.test(recordInput.importedAtIso) ||
@@ -186,6 +201,7 @@ export class LanePlan {
       revision,
       digest: recordInput.digest as string,
       doc: recordInput.doc as string,
+      featureSet: deepFrozen(featureSet),
       lanes: Object.freeze(lanes.map((lane) => {
         const laneRecord = lane.toRecord();
         deepFreezeValue(laneRecord);
@@ -209,8 +225,14 @@ export class LanePlan {
       doc: this.record.doc,
       lanes: this.record.lanes.map(freshLaneRecord),
       ...planDecisionAndOrderRecords(this.record.decisions, this.record.exclusiveOrder),
+      featureSet: freshFeatureSet(this.record.featureSet),
       importedAtIso: this.record.importedAtIso,
     };
+  }
+
+  /** The plan's feature set, or null; a fresh copy (PV1). */
+  getFeatureSet(): PlanFeatureSet | null {
+    return freshFeatureSet(this.record.featureSet);
   }
 
   getProjectId(): string {
@@ -262,7 +284,7 @@ function lanePlanRecordSnapshot(input: unknown): Record<string, unknown> | strin
   if (inputPrototype !== Object.prototype && inputPrototype !== null) {
     return 'LanePlan requires a record';
   }
-  const recordInput = readExactPlainRecord(input, RECORD_KEYS);
+  const recordInput = readPlainRecordWithOptionalKeys(input, RECORD_KEYS, RECORD_OPTIONAL_KEYS);
   if (recordInput === null) {
     return 'LanePlan must have exactly its record fields';
   }
@@ -322,6 +344,12 @@ interface LaneRecordSource {
   readonly status: PlannedLaneStatus;
   readonly brief: string | null;
   readonly mergedPr: PlanPullRequestRef | null;
+  readonly rollupOf?: boolean;
+}
+
+/** One fresh copy of a stored feature set, or null; `undefined` (pre-PV1) reads as null. */
+function freshFeatureSet(featureSet: PlanFeatureSet | null | undefined): PlanFeatureSet | null {
+  return featureSet == null ? null : { id: featureSet.id, title: featureSet.title };
 }
 
 /** One fresh lane record; nested lists and references are fresh copies. */
@@ -344,7 +372,41 @@ function freshLaneRecord(lane: LaneRecordSource): PlannedLaneRecord {
     mergedPr: lane.mergedPr === null
       ? null
       : { repository: lane.mergedPr.repository, number: lane.mergedPr.number },
+    rollupOf: lane.rollupOf === true,
   };
+}
+
+/**
+ * The plan's optional feature set (PV1): absent or explicit `null` reads as
+ * null; otherwise it must be a plain data object with exactly `id` and
+ * `title`, read through its own property descriptors so no getter ever runs.
+ */
+function readFeatureSet(recordInput: Record<string, unknown>): PlanFeatureSet | null | string {
+  if (!Object.hasOwn(recordInput, 'featureSet') || recordInput.featureSet === null) {
+    return null;
+  }
+  const snapshot = snapshotPlainDataRecord(recordInput.featureSet);
+  if (snapshot === null) {
+    return 'LanePlan featureSet: must be an object';
+  }
+  const ownKeys = Reflect.ownKeys(snapshot);
+  if (
+    ownKeys.length !== FEATURE_SET_KEYS.length ||
+    !ownKeys.every((key) => typeof key === 'string' && FEATURE_SET_KEYS.includes(key)) ||
+    !Object.hasOwn(snapshot, 'id') ||
+    !Object.hasOwn(snapshot, 'title')
+  ) {
+    return 'LanePlan featureSet: must have exactly id and title';
+  }
+  const idError = planIdError('featureSet.id', snapshot.id, PLAN_FEATURE_SET_ID_PATTERN, 'feature set id');
+  if (idError !== null) {
+    return `LanePlan ${idError}`;
+  }
+  const titleError = planTextError('featureSet.title', snapshot.title, LANE_PLAN_LIMITS.featureSetTitleBytes);
+  if (titleError !== null) {
+    return `LanePlan ${titleError}`;
+  }
+  return { id: snapshot.id as string, title: snapshot.title as string };
 }
 
 /** Deep-freezes a value and returns it, for use inside a record literal. */

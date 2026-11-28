@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
+import { LanePlan, PlannedLane, LANE_PLAN_LIMITS, PLAN_FEATURE_SET_ID_PATTERN, parseLanePlanSidecar } from '../../index.js';
 import {
   canonicalLanePlanSidecarJson,
-  parseLanePlanSidecar,
 } from '../lane-plan-sidecar.js';
 
 /**
@@ -82,6 +82,7 @@ describe('parseLanePlanSidecar', () => {
       planId: '2026-10-27_example',
       revision: 3,
       doc: 'docs/planning/2026-10-27_example-plan.md',
+      featureSet: null,
       lanes: [
         {
           laneId: 'A1',
@@ -95,6 +96,7 @@ describe('parseLanePlanSidecar', () => {
           status: 'planned',
           brief: null,
           mergedPr: null,
+          rollupOf: false,
         },
         {
           laneId: 'A2',
@@ -112,6 +114,7 @@ describe('parseLanePlanSidecar', () => {
           status: 'planned',
           brief: '.lane/brief-a2.md',
           mergedPr: null,
+          rollupOf: false,
         },
         {
           laneId: 'A3',
@@ -125,6 +128,7 @@ describe('parseLanePlanSidecar', () => {
           status: 'dropped',
           brief: null,
           mergedPr: { repository: 'example-org/example-repo', number: 251 },
+          rollupOf: false,
         },
       ],
       decisions: [{ id: 'D1', question: 'Which store?', default: 'A file store', state: 'open' }],
@@ -487,3 +491,219 @@ function reversedSpelledOut(): unknown {
     schemaVersion: 1,
   };
 }
+
+describe('parseLanePlanSidecar featureSet and rollupOf (PV1)', () => {
+  it('accepts a valid featureSet and rollupOf: true and normalises them', () => {
+    const input = cloneValid() as Record<string, unknown>;
+    input.featureSet = { id: 'fs.login', title: 'Login flow' };
+    (input.lanes as Record<string, unknown>[])[0].rollupOf = true;
+    const result = parseLanePlanSidecar(input);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.sidecar.featureSet).toEqual({ id: 'fs.login', title: 'Login flow' });
+    expect(result.sidecar.lanes[0].rollupOf).toBe(true);
+    expect(result.sidecar.lanes[1].rollupOf).toBe(false);
+  });
+
+  it('normalises an explicit featureSet: null and an omitted rollupOf to their defaults', () => {
+    const result = parseLanePlanSidecar({ ...VALID, featureSet: null });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.sidecar.featureSet).toBeNull();
+    for (const lane of result.sidecar.lanes) {
+      expect(lane.rollupOf).toBe(false);
+    }
+  });
+
+  it.each([
+    ['x'],
+    [123],
+    [[]],
+    [undefined],
+    [true],
+  ])('refuses a featureSet that is %j with the fixed object error', (featureSet) => {
+    expect(refusedErrors({ ...VALID, featureSet })).toEqual(['sidecar.featureSet: must be an object']);
+  });
+
+  it('refuses a featureSet with a foreign prototype as a non-object', () => {
+    const foreign = Object.create({ id: 'fs', title: 'T' }) as Record<string, unknown>;
+    expect(refusedErrors({ ...VALID, featureSet: foreign })).toEqual(['sidecar.featureSet: must be an object']);
+  });
+
+  it('refuses a featureSet with an unknown, symbol or own __proto__ key', () => {
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs', title: 'T', extra: 1 } }))
+      .toEqual(['sidecar.featureSet: unknown key']);
+    const withSymbol = { id: 'fs', title: 'T' } as Record<string, unknown>;
+    Object.defineProperty(withSymbol, Symbol('hidden'), { value: 1, enumerable: true });
+    expect(refusedErrors({ ...VALID, featureSet: withSymbol }))
+      .toEqual(['sidecar.featureSet: unknown key']);
+    const withProtoKey = {} as Record<string, unknown>;
+    Object.defineProperty(withProtoKey, '__proto__', { value: 1, enumerable: true });
+    withProtoKey.id = 'fs';
+    withProtoKey.title = 'T';
+    expect(refusedErrors({ ...VALID, featureSet: withProtoKey }))
+      .toEqual(['sidecar.featureSet: unknown key']);
+  });
+
+  it('refuses a featureSet missing id or title', () => {
+    expect(refusedErrors({ ...VALID, featureSet: { title: 'T' } }))
+      .toEqual(['sidecar.featureSet.id: required']);
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs' } }))
+      .toEqual(['sidecar.featureSet.title: required']);
+  });
+
+  it('refuses a featureSet id or title read through an accessor without ever running the getter', () => {
+    let getterCalls = 0;
+    const featureSet = {} as Record<string, unknown>;
+    Object.defineProperty(featureSet, 'id', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return 'fs';
+      },
+    });
+    featureSet.title = 'T';
+    const errors = refusedErrors({ ...VALID, featureSet });
+    expect(errors).toEqual(['sidecar.featureSet: must be an object']);
+    expect(getterCalls).toBe(0);
+  });
+
+  it('refuses a throwing Proxy featureSet with the fixed unreadable error and never throws', () => {
+    const hostile = new Proxy({}, { ownKeys() { throw new Error('boom'); } });
+    expect(refusedErrors({ ...VALID, featureSet: hostile })).toEqual(['sidecar: input could not be read']);
+    const revokedProxy = (() => {
+      const { proxy, revoke } = Proxy.revocable({ id: 'fs', title: 'T' }, {});
+      revoke();
+      return proxy;
+    })();
+    expect(parseLanePlanSidecar({ ...VALID, featureSet: revokedProxy }).ok).toBe(false);
+  });
+
+  it.each([
+    [42, 'sidecar.featureSet.id: must be a string'],
+    [null, 'sidecar.featureSet.id: must be a string'],
+    ['-fs', 'sidecar.featureSet.id: must be a feature set id'],
+    ['', 'sidecar.featureSet.id: must be a feature set id'],
+    ['x'.repeat(65), 'sidecar.featureSet.id: must be a feature set id'],
+  ])('refuses a featureSet id %j', (id, expected) => {
+    expect(refusedErrors({ ...VALID, featureSet: { id, title: 'T' } })).toEqual([expected]);
+  });
+
+  it('refuses a secret-shaped featureSet id without echoing it', () => {
+    const secret = fakeSecretShape();
+    const errors = refusedErrors({ ...VALID, featureSet: { id: secret, title: 'T' } });
+    expect(errors).toEqual(['sidecar.featureSet.id: contains a secret-shaped value and was refused']);
+    expect(errors.join('\n')).not.toContain(secret);
+  });
+
+  it('accepts a 120-byte featureSet title and refuses a 121-byte one', () => {
+    expect(parseLanePlanSidecar({ ...VALID, featureSet: { id: 'fs', title: 'é'.repeat(60) } }).ok).toBe(true);
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs', title: 'é'.repeat(61) } })).toEqual([
+      'sidecar.featureSet.title: must be plain text of at most 120 bytes',
+    ]);
+  });
+
+  it.each([
+    [''],
+    ['   '],
+    ['x'.repeat(121)],
+    ['line\nbreak'],
+    ['bell\u0007'],
+    ['bidi\u202e'],
+  ])('refuses a featureSet title %j', (title) => {
+    expect(refusedErrors({ ...VALID, featureSet: { id: 'fs', title } })).toEqual([
+      'sidecar.featureSet.title: must be plain text of at most 120 bytes',
+    ]);
+  });
+
+  it('refuses a secret-shaped featureSet title without echoing it', () => {
+    const secret = fakeSecretShape();
+    const errors = refusedErrors({ ...VALID, featureSet: { id: 'fs', title: secret } });
+    expect(errors).toEqual(['sidecar.featureSet.title: contains a secret-shaped value and was refused']);
+    expect(errors.join('\n')).not.toContain(secret);
+  });
+
+  it.each([
+    ['true'],
+    [1],
+    [null],
+    [{}],
+  ])('refuses a rollupOf that is %j', (rollupOf) => {
+    expect(refusedErrors(withLane(0, { rollupOf }))).toEqual(['lanes[0].rollupOf: must be a boolean']);
+  });
+
+  it('refuses a lane rollupOf read through an accessor without ever running the getter', () => {
+    let getterCalls = 0;
+    const lane = {
+      laneId: 'A1',
+      scope: 'Records',
+      packages: ['work-execution'],
+      tier: 2,
+      after: [],
+    } as Record<string, unknown>;
+    Object.defineProperty(lane, 'rollupOf', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return true;
+      },
+    });
+    const input = cloneValid();
+    (input.lanes as unknown[])[0] = lane;
+    const errors = refusedErrors(input);
+    expect(errors).toEqual(['lanes[0].rollupOf: must be a boolean']);
+    expect(getterCalls).toBe(0);
+  });
+
+  it('omits featureSet and rollupOf from canonical JSON when they carry their defaults, matching the pre-PV1 digest', () => {
+    const without = parseLanePlanSidecar(VALID);
+    expect(without.ok).toBe(true);
+    if (!without.ok) return;
+    const canonical = canonicalLanePlanSidecarJson(without.sidecar);
+    expect(canonical).not.toContain('"featureSet"');
+    expect(canonical).not.toContain('"rollupOf"');
+    // An explicit null / false produces the exact same canonical string.
+    const explicit = cloneValid() as Record<string, unknown>;
+    explicit.featureSet = null;
+    (explicit.lanes as Record<string, unknown>[])[0].rollupOf = false;
+    const explicitResult = parseLanePlanSidecar(explicit);
+    expect(explicitResult.ok).toBe(true);
+    if (!explicitResult.ok) return;
+    expect(canonicalLanePlanSidecarJson(explicitResult.sidecar)).toBe(canonical);
+  });
+
+  it('emits featureSet after doc and rollupOf: true in fixed order when set, and stays key-order independent', () => {
+    const input = cloneValid() as Record<string, unknown>;
+    input.featureSet = { id: 'fs.login', title: 'Login flow' };
+    (input.lanes as Record<string, unknown>[])[0].rollupOf = true;
+    const result = parseLanePlanSidecar(input);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const canonical = canonicalLanePlanSidecarJson(result.sidecar);
+    expect(canonical).toContain('"featureSet":{"id":"fs.login","title":"Login flow"}');
+    expect(canonical.indexOf('"featureSet"')).toBeGreaterThan(canonical.indexOf('"doc"'));
+    expect(canonical).toContain('"rollupOf":true');
+    expect(canonical.indexOf('"rollupOf"')).toBeGreaterThan(canonical.indexOf('"mergedPr"'));
+
+    const reversed = reversedSpelledOut() as Record<string, unknown>;
+    reversed.featureSet = { title: 'Login flow', id: 'fs.login' };
+    const reversedLanes = reversed.lanes as Record<string, unknown>[];
+    reversedLanes[0] = { rollupOf: true, ...reversedLanes[0] };
+    const reversedResult = parseLanePlanSidecar(reversed);
+    expect(reversedResult.ok).toBe(true);
+    if (!reversedResult.ok) return;
+    expect(canonicalLanePlanSidecarJson(reversedResult.sidecar)).toBe(canonical);
+    const plain = parseLanePlanSidecar(VALID);
+    expect(plain.ok).toBe(true);
+    if (!plain.ok) return;
+    expect(canonical).not.toBe(canonicalLanePlanSidecarJson(plain.sidecar));
+  });
+
+  it('exports the PV1 runtime surface from the package index', () => {
+    expect(PLAN_FEATURE_SET_ID_PATTERN).toBeInstanceOf(RegExp);
+    expect(LANE_PLAN_LIMITS.featureSetTitleBytes).toBe(120);
+    expect(typeof parseLanePlanSidecar).toBe('function');
+    expect(typeof LanePlan).toBe('function');
+    expect(typeof PlannedLane).toBe('function');
+  });
+});

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { LanePlan } from '../entities/LanePlan.js';
+import { PlannedLane } from '../entities/PlannedLane.js';
 import type { LanePlanRecord, LanePlanSidecar } from '../lane-plan-records.js';
 import { parseLanePlanSidecar } from '../lane-plan-sidecar.js';
 
@@ -315,5 +316,169 @@ describe('LanePlan deep freeze', () => {
     expect(Object.isFrozen(lane)).toBe(true);
     expect(Object.isFrozen(lane.after[0])).toBe(true);
     expect(Object.isFrozen(record.lanes[2].mergedPr)).toBe(true);
+  });
+});
+
+describe('LanePlan and PlannedLane featureSet and rollupOf (PV1)', () => {
+  function sidecarWith(patch: (root: Record<string, unknown>) => void): LanePlanSidecar {
+    const input = structuredClone(VALID) as unknown as Record<string, unknown>;
+    patch(input);
+    const parsed = parseLanePlanSidecar(input);
+    if (!parsed.ok) throw new Error(`fixture sidecar must parse: ${parsed.errors.join('; ')}`);
+    return parsed.sidecar;
+  }
+
+  it('fromSidecar carries the featureSet and the lane rollupOf flags into the stored record', () => {
+    const sidecar = sidecarWith((root) => {
+      root.featureSet = { id: 'fs.login', title: 'Login flow' };
+      ((root.lanes as Record<string, unknown>[])[0] as Record<string, unknown>).rollupOf = true;
+    });
+    const plan = LanePlan.fromSidecar(sidecar, { digest: 'a'.repeat(64), importedAtIso: '2026-10-27T12:00:00.000Z' });
+    expect(plan.success).toBe(true);
+    if (!plan.success) return;
+    const record = plan.value.toRecord();
+    expect(record.featureSet).toEqual({ id: 'fs.login', title: 'Login flow' });
+    expect(record.lanes[0].rollupOf).toBe(true);
+    expect(record.lanes[1].rollupOf).toBe(false);
+    const rollupLane = plan.value.findLane('A1');
+    expect(rollupLane?.rollupOf).toBe(true);
+    // Round-trips through create.
+    const roundTrip = LanePlan.create(record);
+    expect(roundTrip.success).toBe(true);
+    if (!roundTrip.success) return;
+    expect(roundTrip.value.toRecord()).toEqual(record);
+  });
+
+  it('toRecord always emits featureSet and rollupOf; a pre-PV1 record without them still stores and reads as null/false', () => {
+    const legacy = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    delete legacy.featureSet;
+    for (const lane of legacy.lanes as Record<string, unknown>[]) {
+      delete lane.rollupOf;
+    }
+    const plan = LanePlan.create(legacy);
+    expect(plan.success).toBe(true);
+    if (!plan.success) return;
+    expect(plan.value.getFeatureSet()).toBeNull();
+    expect(plan.value.findLane('A1')?.rollupOf).toBe(false);
+    const record = plan.value.toRecord();
+    expect(record.featureSet).toBeNull();
+    for (const lane of record.lanes) {
+      expect(lane.rollupOf).toBe(false);
+    }
+    expect(LanePlan.create(record).success).toBe(true);
+  });
+
+  it('getFeatureSet returns a fresh copy; the stored featureSet is deep-frozen', () => {
+    const sidecar = sidecarWith((root) => { root.featureSet = { id: 'fs.login', title: 'Login flow' }; });
+    const plan = LanePlan.fromSidecar(sidecar, { digest: 'a'.repeat(64), importedAtIso: '2026-10-27T12:00:00.000Z' });
+    if (!plan.success) throw new Error('fixture must store');
+    const first = plan.value.getFeatureSet();
+    expect(first).toEqual({ id: 'fs.login', title: 'Login flow' });
+    // Mutating the returned copy must not touch the stored, frozen feature set.
+    (first as { title: string }).title = 'mutated';
+    expect(plan.value.getFeatureSet()).toEqual({ id: 'fs.login', title: 'Login flow' });
+    const record = (plan.value as unknown as { record: LanePlanRecord }).record;
+    expect(Object.isFrozen(record.featureSet)).toBe(true);
+    expect(record.featureSet?.title).toBe('Login flow');
+  });
+
+  it('PlannedLane.isRollup is true exactly when rollupOf is true', () => {
+    const record = structuredClone(storedRecord());
+    const laneRecord = record.lanes[0];
+    const plain = PlannedLane.create(laneRecord);
+    expect(plain.success).toBe(true);
+    const flagged = structuredClone(laneRecord) as typeof laneRecord;
+    const flaggedRecord: typeof laneRecord = { ...flagged, rollupOf: true };
+    const rolled = PlannedLane.create(flaggedRecord);
+    expect(rolled.success).toBe(true);
+    if (!plain.success || !rolled.success) return;
+    expect(plain.value.isRollup()).toBe(false);
+    expect(rolled.value.isRollup()).toBe(true);
+  });
+
+  it.each([
+    ['x', 'LanePlan featureSet: must be an object'],
+    [123, 'LanePlan featureSet: must be an object'],
+    [[], 'LanePlan featureSet: must be an object'],
+    [undefined, 'LanePlan featureSet: must be an object'],
+    [{ id: 'fs', title: 'T', extra: 1 }, 'LanePlan featureSet: must have exactly id and title'],
+    [{ id: 'fs' }, 'LanePlan featureSet: must have exactly id and title'],
+    [{ title: 'T' }, 'LanePlan featureSet: must have exactly id and title'],
+    [{}, 'LanePlan featureSet: must have exactly id and title'],
+    [{ id: '-fs', title: 'T' }, 'LanePlan featureSet.id: must be a feature set id'],
+    [{ id: 'x'.repeat(65), title: 'T' }, 'LanePlan featureSet.id: must be a feature set id'],
+    [{ id: 'fs', title: '' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: 'x'.repeat(121) }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+    [{ id: 'fs', title: 'bidi\u202e' }, 'LanePlan featureSet.title: must be plain text of at most 120 bytes'],
+  ])('refuses a stored featureSet %j with its exact message', (featureSet, expected) => {
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    record.featureSet = featureSet;
+    expect(createError(record)).toBe(expected);
+  });
+
+  it('refuses a secret-shaped featureSet id or title without echoing it', () => {
+    const secret = fakeSecretShape();
+    const idRecord = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    idRecord.featureSet = { id: secret, title: 'T' };
+    const idError = createError(idRecord);
+    expect(idError).toBe('LanePlan featureSet.id: contains a secret-shaped value and was refused');
+    expect(idError).not.toContain(secret);
+    const titleRecord = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    titleRecord.featureSet = { id: 'fs', title: secret };
+    const titleError = createError(titleRecord);
+    expect(titleError).toBe('LanePlan featureSet.title: contains a secret-shaped value and was refused');
+    expect(titleError).not.toContain(secret);
+  });
+
+  it('refuses a featureSet read through an accessor without ever running the getter', () => {
+    let getterCalls = 0;
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    const featureSet = {} as Record<string, unknown>;
+    Object.defineProperty(featureSet, 'id', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return 'fs';
+      },
+    });
+    featureSet.title = 'T';
+    record.featureSet = featureSet;
+    expect(createError(record)).toBe('LanePlan featureSet: must be an object');
+    expect(getterCalls).toBe(0);
+  });
+
+  it('refuses a throwing Proxy featureSet with the fixed unreadable error', () => {
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    record.featureSet = new Proxy({}, { ownKeys() { throw new Error('boom'); } });
+    const result = LanePlan.create(record);
+    expect(result.success).toBe(false);
+    expect(result.success === false ? result.error.message : '').toBe('LanePlan input could not be read');
+  });
+
+  it.each([
+    ['true'],
+    [1],
+    [null],
+    [{}],
+  ])('refuses a lane rollupOf that is %j', (rollupOf) => {
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    ((record.lanes as Record<string, unknown>[])[0] as Record<string, unknown>).rollupOf = rollupOf;
+    expect(createError(record)).toBe('PlannedLane lanes[0].rollupOf: must be a boolean');
+  });
+
+  it('refuses a lane rollupOf read through an accessor without ever running the getter', () => {
+    let getterCalls = 0;
+    const record = structuredClone(storedRecord()) as unknown as Record<string, unknown>;
+    const lane = (record.lanes as Record<string, unknown>[])[0];
+    Object.defineProperty(lane, 'rollupOf', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return true;
+      },
+    });
+    const result = LanePlan.create(record);
+    expect(result.success).toBe(false);
+    expect(getterCalls).toBe(0);
   });
 });

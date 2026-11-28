@@ -32,7 +32,7 @@ import {
   planTextError,
   pullRequestRefError,
 } from '../lane-plan-sidecar.js';
-import { readExactPlainRecord } from '../plain-record-reads.js';
+import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from '../plain-record-reads.js';
 
 export type PlannedLaneResult =
   | { readonly success: true; readonly value: PlannedLane }
@@ -51,6 +51,8 @@ const RECORD_KEYS: readonly string[] = [
   'brief',
   'mergedPr',
 ];
+/** Optional since PV1; absent reads as `rollupOf: false` (pre-PV1 stored records). */
+const RECORD_OPTIONAL_KEYS: readonly string[] = ['rollupOf'];
 
 const AFTER_KEYS: readonly string[] = ['projectId', 'planId', 'laneId'];
 
@@ -134,6 +136,12 @@ export class PlannedLane {
     }
     const mergedPr = mergedPrOrError;
 
+    // PV1: absent reads as false; present, it must be a plain boolean.
+    if (Object.hasOwn(recordInput, 'rollupOf') && typeof recordInput.rollupOf !== 'boolean') {
+      return invalid(`PlannedLane ${path}.rollupOf: must be a boolean`);
+    }
+    const rollupOf = recordInput.rollupOf === true;
+
     const record: PlannedLaneRecord = Object.freeze({
       laneId,
       aliases: Object.freeze([...aliases]),
@@ -146,6 +154,7 @@ export class PlannedLane {
       status,
       brief,
       mergedPr: mergedPr === null ? null : Object.freeze(mergedPr),
+      rollupOf,
     });
     return { success: true, value: new PlannedLane(record) };
   }
@@ -170,6 +179,7 @@ export class PlannedLane {
       mergedPr: this.record.mergedPr === null
         ? null
         : { repository: this.record.mergedPr.repository, number: this.record.mergedPr.number },
+      rollupOf: this.record.rollupOf === true,
     };
   }
 
@@ -184,6 +194,11 @@ export class PlannedLane {
 
   getStatus(): PlannedLaneStatus {
     return this.record.status;
+  }
+
+  /** True when this lane only rolls its progress up into a feature set (PV1). */
+  isRollup(): boolean {
+    return this.record.rollupOf === true;
   }
 
   /** True for the lane's current id or any of its aliases. */
@@ -209,9 +224,25 @@ function laneRecordSnapshot(input: unknown, path: string): Record<string, unknow
   if (inputPrototype !== Object.prototype && inputPrototype !== null) {
     return `PlannedLane ${path}: must be an object`;
   }
-  const recordInput = readExactPlainRecord(input, RECORD_KEYS);
+  const recordInput = readPlainRecordWithOptionalKeys(input, RECORD_KEYS, RECORD_OPTIONAL_KEYS);
   if (recordInput === null) {
     return `PlannedLane ${path}: must have exactly its record fields`;
+  }
+  // An accessor is never read: an enumerable getter would be copied as an
+  // undefined value and silently read as absent, so it is refused here.
+  for (const key of RECORD_OPTIONAL_KEYS) {
+    if (!Object.hasOwn(recordInput, key)) {
+      continue;
+    }
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(input, key);
+    } catch {
+      return `PlannedLane ${path}: must have exactly its record fields`;
+    }
+    if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+      return `PlannedLane ${path}: must have exactly its record fields`;
+    }
   }
   return recordInput;
 }

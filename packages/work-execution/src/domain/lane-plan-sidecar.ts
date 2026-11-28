@@ -10,6 +10,7 @@ import {
   LANE_PLAN_SIDECAR_SCHEMA_VERSION,
   PLAN_DECISION_ID_PATTERN,
   PLAN_DECISION_STATES,
+  PLAN_FEATURE_SET_ID_PATTERN,
   PLAN_ID_PATTERN,
   PLAN_PACKAGE_PATTERN,
   PLAN_PROJECT_ID_PATTERN,
@@ -26,6 +27,7 @@ import type {
   PlannedLaneTier,
   PlanDecisionSidecar,
   PlanDecisionState,
+  PlanFeatureSet,
   PlanPullRequestRef,
 } from './lane-plan-records.js';
 
@@ -50,6 +52,10 @@ export function canonicalLanePlanSidecarJson(sidecar: LanePlanSidecar): string {
     planId: sidecar.planId,
     revision: sidecar.revision,
     doc: sidecar.doc,
+    // PV1: emitted only when set, so every pre-PV1 digest is unchanged.
+    ...(sidecar.featureSet === null ? {} : {
+      featureSet: { id: sidecar.featureSet.id, title: sidecar.featureSet.title },
+    }),
     lanes: sidecar.lanes.map((lane) => ({
       laneId: lane.laneId,
       renamedFrom: lane.renamedFrom,
@@ -68,6 +74,8 @@ export function canonicalLanePlanSidecarJson(sidecar: LanePlanSidecar): string {
       mergedPr: lane.mergedPr === null
         ? null
         : { repository: lane.mergedPr.repository, number: lane.mergedPr.number },
+      // PV1: emitted only when true, so every pre-PV1 digest is unchanged.
+      ...(lane.rollupOf === true ? { rollupOf: true } : {}),
     })),
     ...planDecisionAndOrderRecords(sidecar.decisions, sidecar.exclusiveOrder),
   });
@@ -192,9 +200,9 @@ export function pullRequestRefError(path: string, value: unknown): string | null
 }
 
 const ROOT_REQUIRED_KEYS = ['schemaVersion', 'projectId', 'planId', 'revision', 'doc', 'lanes'];
-const ROOT_OPTIONAL_KEYS = ['decisions', 'exclusiveOrder'];
+const ROOT_OPTIONAL_KEYS = ['decisions', 'exclusiveOrder', 'featureSet'];
 const LANE_REQUIRED_KEYS = ['laneId', 'scope', 'packages', 'tier', 'after'];
-const LANE_OPTIONAL_KEYS = ['renamedFrom', 'sharedFiles', 'decisions', 'status', 'brief', 'mergedPr'];
+const LANE_OPTIONAL_KEYS = ['renamedFrom', 'sharedFiles', 'decisions', 'status', 'brief', 'mergedPr', 'rollupOf'];
 const DECISION_REQUIRED_KEYS = ['id', 'question', 'default', 'state'];
 const EXCLUSIVE_REQUIRED_KEYS = ['file', 'lanes'];
 
@@ -218,6 +226,9 @@ function parseLanePlanSidecarUnchecked(input: unknown): LanePlanSidecarResult {
   }
   if (hasOwn(root, 'doc')) {
     pushPathError(errors, 'sidecar.doc', root.doc);
+  }
+  if (hasOwn(root, 'featureSet') && root.featureSet !== null) {
+    checkFeatureSet(root.featureSet, errors);
   }
   if (hasOwn(root, 'lanes')) {
     checkRootLanes(root, errors);
@@ -397,6 +408,9 @@ function checkLaneShape(
   if (hasOwn(lane, 'mergedPr') && lane.mergedPr !== null) {
     checkMergedPr(base, lane.mergedPr, errors);
   }
+  if (hasOwn(lane, 'rollupOf') && typeof lane.rollupOf !== 'boolean') {
+    errors.push(`${base}.rollupOf: must be a boolean`);
+  }
 }
 
 function checkLanePackages(base: string, value: unknown, errors: string[]): void {
@@ -536,6 +550,32 @@ function checkMergedPr(base: string, value: unknown, errors: string[]): void {
   }
   if (hasOwn(snapshot, 'number') && (!Number.isSafeInteger(snapshot.number) || (snapshot.number as number) < 1)) {
     errors.push(`${prPath}.number: must be a positive integer`);
+  }
+}
+
+/** A feature set on the root: exactly `id` and `title`, read through descriptors only (PV1). */
+const FEATURE_SET_KEYS: readonly string[] = ['id', 'title'];
+
+function checkFeatureSet(value: unknown, errors: string[]): void {
+  const snapshot = readSidecarObject(value, FEATURE_SET_KEYS, [], 'sidecar.featureSet', errors);
+  if (snapshot === null) {
+    return;
+  }
+  for (const key of FEATURE_SET_KEYS) {
+    if (!hasOwn(snapshot, key)) {
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value as object, key);
+    if (descriptor !== undefined && (descriptor.get !== undefined || descriptor.set !== undefined)) {
+      errors.push('sidecar.featureSet: must be an object');
+      return;
+    }
+  }
+  if (hasOwn(snapshot, 'id')) {
+    pushIdError(errors, 'sidecar.featureSet.id', snapshot.id, PLAN_FEATURE_SET_ID_PATTERN, 'feature set id');
+  }
+  if (hasOwn(snapshot, 'title')) {
+    pushTextError(errors, 'sidecar.featureSet.title', snapshot.title, LANE_PLAN_LIMITS.featureSetTitleBytes);
   }
 }
 
@@ -714,12 +754,20 @@ function buildNormalizedSidecar(root: Record<string, unknown>): LanePlanSidecar 
   const exclusiveOrder = hasOwn(root, 'exclusiveOrder')
     ? (plainArrayCopy(root.exclusiveOrder) as unknown[]).map((raw) => buildNormalizedExclusiveOrder(raw))
     : [];
+  const featureSet: PlanFeatureSet | null =
+    hasOwn(root, 'featureSet') && root.featureSet !== null
+      ? {
+          id: (root.featureSet as Record<string, unknown>).id as string,
+          title: (root.featureSet as Record<string, unknown>).title as string,
+        }
+      : null;
   return {
     schemaVersion: LANE_PLAN_SIDECAR_SCHEMA_VERSION,
     projectId,
     planId,
     revision: root.revision as number,
     doc: root.doc as string,
+    featureSet,
     lanes,
     decisions,
     exclusiveOrder,
@@ -752,6 +800,7 @@ function buildNormalizedLane(raw: unknown, projectId: string, planId: string): P
     status: (lane.status === undefined ? 'planned' : lane.status) as PlannedLaneStatus,
     brief: lane.brief === undefined ? null : (lane.brief as string | null),
     mergedPr,
+    rollupOf: lane.rollupOf === true,
   };
 }
 

@@ -256,7 +256,15 @@ describe.each(REMAINING_STORES)('$basename accepts its pre-schemaVersion fixture
         const plans = raw as readonly Record<string, unknown>[];
         expect(plans).toHaveLength(1);
         expectNoSchemaVersionKey(plans[0]);
-        expect(plans[0]).toStrictEqual(fixtureRecords[0]);
+        // PV1: the read normalizes through `LanePlan.toRecord()`, which always
+        // emits `featureSet: null` and per-lane `rollupOf: false` even when a
+        // pre-PV1 fixture carries neither key.
+        const normalized = structuredClone(fixtureRecords[0]);
+        normalized.featureSet = null;
+        for (const lane of normalized.lanes as Record<string, unknown>[]) {
+          lane.rollupOf = false;
+        }
+        expect(plans[0]).toStrictEqual(normalized);
       } else {
         const result = raw as { outcome: unknown; plan?: Record<string, unknown> };
         expect(result.outcome).toBe('found');
