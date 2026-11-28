@@ -499,6 +499,13 @@ describe('isLaneDeclarationRecord', () => {
 });
 
 describe('declaration step and outcome helpers', () => {
+  it('every outcome token list and the map itself are frozen', () => {
+    expect(Object.isFrozen(BOARD_DECLARATION_OUTCOMES_BY_STEP)).toBe(true);
+    for (const tokens of Object.values(BOARD_DECLARATION_OUTCOMES_BY_STEP)) {
+      expect(Object.isFrozen(tokens)).toBe(true);
+    }
+  });
+
   it('isDeclarationStep accepts the eight pre-LB4 steps and the three new ones, and nothing else', () => {
     for (const step of ['first-pass', 'gate', 'brief-check', 'code-review', 'fix-round', 'pre-merge', 'ci', 'other', 'brief', 'train', 'pr']) {
       expect(isDeclarationStep(step)).toBe(true);

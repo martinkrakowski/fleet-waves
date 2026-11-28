@@ -137,7 +137,7 @@ export const BOARD_DECLARATION_OUTCOMES_BY_STEP: Readonly<
 > = Object.freeze({
   brief: Object.freeze(['writing', 'written', 'in-review', 'changes-requested', 'reviewed', 'failed']),
   train: Object.freeze(['queued', 'at-head', 'retrying', 'parked', 'merged']),
-  pr: ['opened', 'merged', 'closed'],
+  pr: Object.freeze(['opened', 'merged', 'closed']),
   'first-pass': Object.freeze([]),
   gate: Object.freeze([]),
   'brief-check': Object.freeze([]),
