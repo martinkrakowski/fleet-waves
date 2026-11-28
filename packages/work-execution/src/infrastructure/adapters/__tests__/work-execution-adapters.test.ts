@@ -1173,6 +1173,16 @@ describe('ExecutionRunnerAdapter', () => {
     expect(result.outcome).toBe('unknown');
   });
 
+  it('keeps unknown when exit 1 prints a camel-case sessionId JSON on stderr and status lists none', async () => {
+    const { runner } = scriptedRunner([
+      { exitCode: 1, stdout: '', stderr: '{"sessionId":"ses_camel"}\n' },
+      { exitCode: 0, stdout: 'nothing running', stderr: '' },
+    ]);
+    const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
+    const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
+    expect(result.outcome).toBe('unknown');
+  });
+
   it('keeps unknown when the status lookup itself fails, since nothing was confirmed empty', async () => {
     const { runner } = scriptedRunner([
       { exitCode: 1, stdout: '', stderr: 'boom' },

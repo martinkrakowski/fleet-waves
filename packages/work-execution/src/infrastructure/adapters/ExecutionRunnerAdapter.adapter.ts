@@ -860,7 +860,8 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       allowRunnerUnavailable &&
       status.confirmedEmpty &&
       startOutputIds(startStdout, startStderr).named.size === 0 &&
-      parseSessionId(startStdout) === null
+      parseSessionId(startStdout) === null &&
+      parseSessionId(startStderr) === null
     ) {
       return { outcome: 'runner-unavailable', reason: startDetail };
     }
