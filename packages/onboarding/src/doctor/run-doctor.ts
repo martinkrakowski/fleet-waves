@@ -525,6 +525,22 @@ function runnerConfigLines(name: string, host: HostModel): DoctorLine[] {
         ),
       );
     }
+    // The optional-runner declaration is informational, not a failure: absent
+    // means required, so every state reports as a PASS line (the same
+    // convention as the gate-slot warning).
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-optional',
+        'PASS',
+        host.runner.optional === true
+          ? 'optional (runner.optional true)'
+          : host.runner.optional === false
+            ? 'required (runner.optional false)'
+            : 'required (runner.optional absent; absent means required)',
+      ),
+    );
   }
   return lines;
 }

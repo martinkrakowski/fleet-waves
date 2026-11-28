@@ -1532,3 +1532,82 @@ describe('parseInstallation v2 secret-shaped host keys', () => {
     }
   });
 });
+
+describe('parseInstallation v2 runner.optional (IH1a)', () => {
+  const runnerWithOptional = (
+    kind: 'opencode' | 'agy',
+    optional: unknown,
+  ) =>
+    kind === 'agy'
+      ? {
+          kind,
+          port: 46000,
+          agyMode: 'edit-only' as const,
+          ...(optional !== undefined ? { optional } : {}),
+        }
+      : { kind, port: 46000, ...(optional !== undefined ? { optional } : {}) };
+
+  const fileWithRunner = (runner: unknown) => ({
+    ...validV2,
+    hosts: {
+      'lane-host': { ...validV2.hosts['lane-host'], runner },
+    },
+  });
+
+  it('accepts runner.optional true and false on both runner kinds and leaves it undefined when absent', () => {
+    for (const kind of ['opencode', 'agy'] as const) {
+      for (const optional of [true, false, undefined]) {
+        const file = fileWithRunner(runnerWithOptional(kind, optional));
+        const parsed = parseInstallation(file);
+        expect(parsed).toEqual({ ok: true, installation: file });
+        if (!parsed.ok) {
+          continue;
+        }
+        const { model } = deriveInstallationModel(parsed.installation);
+        const modelRunner = model.hosts['lane-host']?.runner;
+        expect(modelRunner).toBeDefined();
+        if (modelRunner !== undefined) {
+          expect(Object.hasOwn(modelRunner, 'optional')).toBe(
+            optional !== undefined,
+          );
+          expect(
+            (modelRunner as { optional?: boolean }).optional,
+          ).toBe(optional);
+        }
+      }
+    }
+  });
+
+  it('refuses non-boolean runner.optional values', () => {
+    for (const bad of ['true', 1, null, {}, []]) {
+      expect(
+        parseInstallation(fileWithRunner(runnerWithOptional('opencode', bad))),
+      ).toEqual({
+        ok: false,
+        errors: ['hosts.lane-host.runner.optional: must be a boolean'],
+      });
+      expect(
+        parseInstallation(fileWithRunner(runnerWithOptional('agy', bad))),
+      ).toEqual({
+        ok: false,
+        errors: ['hosts.lane-host.runner.optional: must be a boolean'],
+      });
+    }
+  });
+
+  it('refuses an accessor runner.optional without invoking the getter', () => {
+    const runner = {
+      kind: 'opencode',
+      port: 46000,
+      get optional(): boolean {
+        throw new Error('the getter must never run');
+      },
+    };
+    expect(
+      parseInstallation(fileWithRunner(runner)),
+    ).toEqual({
+      ok: false,
+      errors: ['hosts.lane-host.runner.optional: must be a plain data property'],
+    });
+  });
+});

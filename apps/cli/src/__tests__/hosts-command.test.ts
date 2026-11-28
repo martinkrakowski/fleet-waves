@@ -1388,6 +1388,7 @@ describe("fleet-v2 hosts show and the P2 host-draft fixes", () => {
       "TUNNEL_OFFSET",
       "DIAL_PORT",
       "AUTH",
+      "OPTIONAL",
     ]) {
       expect(all.stdout).toContain(column);
     }
@@ -1412,6 +1413,80 @@ describe("fleet-v2 hosts show and the P2 host-draft fixes", () => {
     expect(unknown.code).toBe(1);
     const both = await runHosts(["show", "mac", "--role", "orchestrator"], file);
     expect(both.code).toBe(2);
+  });
+
+  it("hosts show prints the OPTIONAL column: true, false when absent or false, and - without a runner (IH1a)", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeJsonFile(file, {
+      schemaVersion: 2,
+      forge: { mode: "none" },
+      hosts: {
+        opt: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "opt"),
+          roles: ["orchestrator", "lane-runner"],
+          runner: { kind: "opencode", port: 4100, optional: true },
+        },
+        req: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "req"),
+          roles: ["verifier", "lane-runner"],
+          runner: { kind: "opencode", port: 4101, optional: false },
+        },
+        defaulted: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "def"),
+          roles: ["verifier"],
+          runner: { kind: "opencode", port: 4102 },
+        },
+        plain: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "plain"),
+          roles: ["verifier"],
+        },
+      },
+    });
+    const shown = await runHosts(["show"], file);
+    expect(shown.code).toBe(0);
+    const rowFor = (name: string) =>
+      shown.stdout
+        .split("\n")
+        .find((line) => line.startsWith(name));
+    expect(rowFor("opt")).toContain("true");
+    expect(rowFor("req")).toContain("false");
+    expect(rowFor("defaulted")).toContain("false");
+    expect(rowFor("plain")).toContain("-");
+  });
+
+  it("hosts edit preserves runner.optional through a --port edit (IH1a)", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeJsonFile(file, {
+      schemaVersion: 2,
+      forge: { mode: "none" },
+      hosts: {
+        lanehost: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "wt"),
+          roles: ["orchestrator", "lane-runner"],
+          runner: { kind: "opencode", port: 4166, optional: true },
+        },
+      },
+    });
+    const edited = await runHosts(
+      ["edit", "lanehost", "--port", "4167", "--yes"],
+      file,
+    );
+    expect(edited.code).toBe(0);
+    const reloaded = JSON.parse(readFileSync(file, "utf8")) as {
+      hosts: Record<string, { runner: Record<string, unknown> }>;
+    };
+    expect(reloaded.hosts.lanehost.runner).toEqual({
+      kind: "opencode",
+      port: 4167,
+      optional: true,
+    });
   });
 
   it("hosts edit updates container and role-alias over existing host values; the loader bounds tunnel offset to 1", async () => {

@@ -271,6 +271,42 @@ describe('draftHost', () => {
     }
   });
 
+  it('carries a boolean drafted optional and refuses a non-boolean one (IH1a)', () => {
+    for (const optional of [true, false]) {
+      const opencode = draftHost(
+        sshInput({ runner: { kind: 'opencode', port: 4166, optional } }),
+      );
+      expect(opencode.ok).toBe(true);
+      if (opencode.ok) {
+        expect(opencode.draft.host.runner).toMatchObject({ optional });
+      }
+
+      const agy = draftHost(
+        sshInput({
+          runner: { kind: 'agy', agyMode: 'edit-only', port: 4166, optional },
+        }),
+      );
+      expect(agy.ok).toBe(true);
+      if (agy.ok) {
+        expect(agy.draft.host.runner).toMatchObject({ optional });
+      }
+    }
+
+    for (const bad of ['true', 1, null, {}]) {
+      const refused = draftHost(
+        sshInput({
+          runner: { kind: 'opencode', port: 4166, optional: bad as never },
+        }),
+      );
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) {
+        expect(refused.errors).toEqual([
+          'hosts.lanehost.runner.optional: must be a boolean',
+        ]);
+      }
+    }
+  });
+
   it('carries the agy fields on an agy runner and never on an opencode one', () => {
     const agy = draftHost(
       sshInput({
@@ -597,6 +633,54 @@ describe('mergeDraftedHost precedence (P2-cli)', () => {
         worktreeRoot: '/srv/worktrees',
         roles: ['lane-runner'],
         runner: { kind: 'opencode', port: 46000, tunnelOffset: 1 },
+      });
+    }
+  });
+
+  it('preserves the existing runner optional when the edit draft omits it (IH1a)', () => {
+    const kept = applyHostDraft(
+      hereFile({
+        ...hereExisting,
+        runner: { kind: 'opencode', port: 46000, tunnelOffset: 1, optional: true },
+      }),
+      hereDraft,
+      'edit',
+    );
+    expect(kept.ok).toBe(true);
+    if (kept.ok) {
+      expect(kept.candidate.hosts.here.runner).toEqual({
+        kind: 'opencode',
+        port: 46000,
+        tunnelOffset: 1,
+        optional: true,
+      });
+    }
+
+    // The draft's own optional wins when it carries one.
+    const overridden = applyHostDraft(
+      hereFile({
+        ...hereExisting,
+        runner: { kind: 'opencode', port: 46000, tunnelOffset: 1, optional: true },
+      }),
+      {
+        name: 'here',
+        host: {
+          transport: 'ssh',
+          sshAlias: 'here',
+          worktreeRoot: '/srv/worktrees',
+          roles: ['orchestrator'],
+          runner: { kind: 'opencode', port: 46000, optional: false },
+        },
+      },
+      'edit',
+    );
+    expect(overridden.ok).toBe(true);
+    if (overridden.ok) {
+      expect(overridden.candidate.hosts.here.runner).toEqual({
+        kind: 'opencode',
+        port: 46000,
+        tunnelOffset: 1,
+        optional: false,
       });
     }
   });

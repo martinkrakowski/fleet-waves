@@ -458,6 +458,76 @@ describe('runDoctor', () => {
     expect(lines.filter((line) => line.check === 'gate-slot')).toEqual([]);
   });
 
+  it('reports the runner-optional declaration as PASS for true, false and absent (IH1a)', async () => {
+    const { probes } = fakeProbes();
+    const optionalLines = (model: FleetInstallationModel) =>
+      collect(loadedResult(model), probes).then((lines) =>
+        lines.filter((line) => line.check === 'runner-optional'),
+      );
+
+    const optionalTrue = sampleModel({
+      host: {
+        runner: {
+          kind: 'opencode',
+          port: 4096,
+          capabilities: {
+            source: 'declared',
+            filesystemScope: 'scoped-worktree',
+            networkEgressRestricted: true,
+            cpuAndMemoryLimited: true,
+            processTreeTermination: true,
+          },
+          optional: true,
+        },
+      },
+    });
+    await expect(optionalLines(optionalTrue)).resolves.toEqual([
+      {
+        scope: 'host',
+        subject: 'main',
+        check: 'runner-optional',
+        status: 'PASS',
+        detail: 'optional (runner.optional true)',
+      },
+    ]);
+
+    const optionalFalse = sampleModel({
+      host: {
+        runner: {
+          kind: 'opencode',
+          port: 4096,
+          capabilities: {
+            source: 'declared',
+            filesystemScope: 'scoped-worktree',
+            networkEgressRestricted: true,
+            cpuAndMemoryLimited: true,
+            processTreeTermination: true,
+          },
+          optional: false,
+        },
+      },
+    });
+    await expect(optionalLines(optionalFalse)).resolves.toEqual([
+      {
+        scope: 'host',
+        subject: 'main',
+        check: 'runner-optional',
+        status: 'PASS',
+        detail: 'required (runner.optional false)',
+      },
+    ]);
+
+    await expect(optionalLines(sampleModel())).resolves.toEqual([
+      {
+        scope: 'host',
+        subject: 'main',
+        check: 'runner-optional',
+        status: 'PASS',
+        detail: 'required (runner.optional absent; absent means required)',
+      },
+    ]);
+  });
+
   it('reports UNKNOWN with the source in detail for a legacy-asserted runner', async () => {
     const legacy: FleetInstallationModel = {
       ...sampleModel(),
@@ -692,7 +762,8 @@ describe('runDoctor', () => {
         line.check !== 'runner-capabilities' &&
         line.check !== 'free-tier' &&
         line.check !== 'auto-merge' &&
-        line.check !== 'gate-slot',
+        line.check !== 'gate-slot' &&
+        line.check !== 'runner-optional',
     );
     const unknownLines = lines.filter((line) => line.status === 'UNKNOWN');
     expect(unknownLines).toHaveLength(expectedUnknown.length);
@@ -2002,6 +2073,7 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'worktree-root-writable:UNKNOWN',
       'runner-capabilities:PASS',
       'gate-slot:PASS',
+      'runner-optional:PASS',
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
       // The runner host's opencode server answer is not gated by the canary

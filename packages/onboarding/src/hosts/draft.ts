@@ -165,6 +165,8 @@ export interface OpencodeHostRunnerDraft {
   readonly capabilities?: RunnerCapabilityDeclaration;
   /** The host-wide gate-slot throttle the host already declares (KF-30b). */
   readonly gateSlot?: GateSlotSection;
+  /** Whether the runner seat is optional; absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** An agy runner as the operator described it; `full` needs its mode typed. */
@@ -181,6 +183,8 @@ export interface AgyHostRunnerDraft {
   readonly capabilities?: RunnerCapabilityDeclaration;
   /** The host-wide gate-slot throttle the host already declares (KF-30b). */
   readonly gateSlot?: GateSlotSection;
+  /** Whether the runner seat is optional; absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** One drafted runner, discriminated by the kind that selects its fields. */
@@ -308,6 +312,10 @@ function buildHostRunner(
   if (rawAuthFile !== undefined && authFile === undefined) {
     errors.push(`${path}.authFile: must be an absolute path`);
   }
+  const optional = fields.optional;
+  if (optional !== undefined && typeof optional !== 'boolean') {
+    errors.push(`${path}.optional: must be a boolean`);
+  }
   const capabilities =
     fields.capabilities === undefined
       ? undefined
@@ -326,6 +334,9 @@ function buildHostRunner(
       : {}),
     ...(fields.gateSlot !== undefined
       ? { gateSlot: fields.gateSlot as GateSlotSection }
+      : {}),
+    ...(fields.optional !== undefined && typeof fields.optional === 'boolean'
+      ? { optional: fields.optional }
       : {}),
   };
   if (fields.kind === 'agy') {
@@ -717,9 +728,21 @@ function mergeDraftedHost(
     guardedDraftedRunner === undefined
       ? undefined
       : ownDataValue(guardedDraftedRunner, 'tunnelOffset');
+  const guardedOptional =
+    guardedRunner === undefined ? undefined : ownDataValue(guardedRunner, 'optional');
+  const draftedOptional =
+    guardedDraftedRunner === undefined
+      ? undefined
+      : ownDataValue(guardedDraftedRunner, 'optional');
 
   const container = drafted.container ?? readGuardedString(guardedContainer);
   const tunnelOffset = draftedTunnelOffset ?? readGuardedNumber(guardedTunnelOffset);
+  // An edit draft that omits `optional` keeps the existing boolean: absent
+  // means "leave it as it is", not "required".
+  const optional =
+    draftedOptional !== undefined
+      ? readGuardedBoolean(draftedOptional)
+      : readGuardedBoolean(guardedOptional);
 
   let roleAliases: Partial<Record<HostRole, string>> | undefined;
   if (drafted.roleAliases !== undefined) {
@@ -753,11 +776,13 @@ function mergeDraftedHost(
     ...drafted,
     ...(container !== undefined ? { container } : {}),
     ...(roleAliases !== undefined ? { roleAliases } : {}),
-    ...(drafted.runner !== undefined && tunnelOffset !== undefined
+    ...(drafted.runner !== undefined &&
+    (tunnelOffset !== undefined || optional !== undefined)
       ? {
           runner: {
             ...(guardedDraftedRunner ?? {}),
-            tunnelOffset,
+            ...(tunnelOffset !== undefined ? { tunnelOffset } : {}),
+            ...(optional !== undefined ? { optional } : {}),
           } as HostSection['runner'],
         }
       : {}),
@@ -774,6 +799,10 @@ function readGuardedString(value: unknown): string | undefined {
 
 function readGuardedNumber(value: unknown): number | undefined {
   return typeof value === 'number' ? value : undefined;
+}
+
+function readGuardedBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 /**
