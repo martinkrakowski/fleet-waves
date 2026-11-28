@@ -1,7 +1,7 @@
 /** The `act collect` and `act gate` steps of AdvanceLaneRunUseCase (AL-2). */
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { classifyGateCommandInfrastructureFailure } from '../../../domain/lane-run-decider.js';
+import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckResult } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
@@ -482,13 +482,14 @@ export async function runGateBody(ctx: AdvanceStepContext,
   // `ambiguous` / `gate-unknown`; the required path for malformed results
   // is the ordinary `gate-failed`, and nothing trustworthy can be
   // receipted from them. A failed verdict with an unwired `isProxy`
-  // detector keeps the receipts-first behaviour: the read cannot be
-  // classified, so the evidence is still recorded before the ordinary
-  // `gate-failed` path below.
+  // detector cannot be told apart from a malformed one, so it takes the
+  // same ordinary `gate-failed` path and no receipts are read from it.
   const isProxy = ctx.deps.isProxy;
-  const infra = verdict.verdict === 'failed' && isProxy !== undefined
-    ? classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy)
-    : null;
+  const infra: GateInfrastructureCheckResult | null = verdict.verdict !== 'failed'
+    ? null
+    : isProxy === undefined
+      ? { ok: false, error: 'invalid-input' }
+      : classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy);
   if (verdict.verdict === 'passed' || verdict.verdict === 'failed') {
     if (infra !== null && !infra.ok) {
       const malformedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
