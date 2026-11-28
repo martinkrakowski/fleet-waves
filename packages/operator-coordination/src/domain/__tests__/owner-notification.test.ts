@@ -210,6 +210,14 @@ describe('NotifyOwnerUseCase hostile request shapes (E4-1)', () => {
     expect(messages).toHaveLength(0);
   });
 
+  it('an array-like request with an own length is refused', async () => {
+    const { useCase, messages } = configured();
+    expect(
+      await useCase.execute({ trigger: 'attempt-ended', id: ID, length: 1 }),
+    ).toEqual(refusedShape);
+    expect(messages).toHaveLength(0);
+  });
+
   it('a plain request still delivers once the hostile shapes are refused', async () => {
     const { useCase, messages } = configured();
     expect(await useCase.execute({ trigger: 'attempt-ended', id: ID })).toMatchObject({

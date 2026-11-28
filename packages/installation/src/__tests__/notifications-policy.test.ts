@@ -342,6 +342,16 @@ describe('resolveNotificationsEnabled fail-closed against hostile containers (fi
     expect(resolveNotificationsEnabled({ hosts: atLimit })).toBe(true);
   });
 
+  it('a hidden non-enumerable ssh host entry makes the absent-policy default off', () => {
+    const record: Record<string, HostModel> = { one: localHost };
+    Object.defineProperty(record, 'hidden', {
+      enumerable: false,
+      value: { transport: 'ssh', sshAlias: 'x', worktreeRoot: '/w', roles: ['verifier'] },
+    });
+    expect(resolveNotificationsEnabled({ hosts: record })).toBe(false);
+    expect(resolveNotificationsEnabled({ hosts: { one: localHost } })).toBe(true);
+  });
+
   it('isNotificationsExplicitlyDisabled is true only for an own data false and never runs a getter or trap', () => {
     expect(isNotificationsExplicitlyDisabled({ policy: { notifications: false } })).toBe(true);
     expect(isNotificationsExplicitlyDisabled({ policy: { notifications: true } })).toBe(false);

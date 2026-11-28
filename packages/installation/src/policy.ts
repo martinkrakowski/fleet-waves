@@ -456,9 +456,13 @@ export function isSingleMachineProfile(
     return false;
   }
   const hosts = hostsRead.value;
-  let names: string[];
+  let names: (string | symbol)[];
   try {
-    names = Object.keys(hosts);
+    // ECMAScript has no count-only key primitive, so this is one engine-level
+    // enumeration, `O(own keys)`, taken before the count bound applies. It
+    // includes non-enumerable and symbol keys: a hidden own host entry is a
+    // non-local candidate, never ignored.
+    names = Reflect.ownKeys(hosts);
   } catch {
     // A Proxy `ownKeys` trap that throws is unreadable, not a machine profile.
     return false;
@@ -467,6 +471,9 @@ export function isSingleMachineProfile(
     return false;
   }
   for (const name of names) {
+    if (typeof name !== 'string') {
+      return false;
+    }
     const hostRead = ownDataReadSafe(hosts, name);
     if (hostRead.kind !== 'value' || !isPlainRecordSafe(hostRead.value)) {
       return false;

@@ -77,6 +77,8 @@ export class NotifyOwnerUseCase implements OwnerNotificationPort {
       || typeof snapshot.value !== 'object'
       || snapshot.value === null
       || Array.isArray(snapshot.value)
+      // An own `length` makes the object array-like: refused like an array.
+      || Object.hasOwn(snapshot.value, 'length')
     ) {
       return { outcome: 'refused', reason: 'a notification request must be an object' };
     }
