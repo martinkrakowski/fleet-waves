@@ -1,6 +1,6 @@
 // Outbound contract: the monthly spend ledger (CL1). Refined from the spend
 // ledger row format in the domain; the store is a versioned JSONL file under
-// `<stateDir>/spend/` or an in-memory hold. No result carries a path, file
+// `<stateDir>/telemetry/` or an in-memory hold. No result carries a path, file
 // content or an error message.
 /**
  * SpendLedgerPort: append one spend row and read one month's rows back. An
