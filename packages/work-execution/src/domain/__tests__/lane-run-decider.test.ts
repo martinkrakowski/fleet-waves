@@ -3440,7 +3440,9 @@ describe('labelled unparseable-verdict journal details', () => {
       },
       enumerable: true,
     });
-    expect(decideConductorReviewOutcome(throwingReason).detail).toBeNull();
+    // An own accessor reads as present-but-hostile (never as absent), so the
+    // detail is the unparseable-verdict fallback, and it never throws.
+    expect(decideConductorReviewOutcome(throwingReason).detail).toBe('unparseable-verdict');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
@@ -3783,7 +3785,9 @@ describe('AB-TP4B: review-transport busy backoff and retry window', () => {
     expect(() => {
       decision = nextLaneRunAction(rec as unknown as LaneRunRecord, briefCheckFacts(), NOW);
     }).not.toThrow();
-    // ownProp swallows the accessor, so the retry reads as absent: the step acts.
-    expect(decision!).toMatchObject({ kind: 'act', step: 'brief-check' });
+    // ownProp marks an own accessor as ACCESSOR, never as absent, so the
+    // malformed retry state fails closed to facts-inconsistent instead of
+    // letting the step act.
+    expect(decision!).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 });

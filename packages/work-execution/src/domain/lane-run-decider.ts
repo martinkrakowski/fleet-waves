@@ -114,13 +114,28 @@ function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * What `ownProp` returns for an own accessor property. Distinct from
+ * `undefined` so a getter-shaped field is never mistaken for an absent one:
+ * validated records never carry accessors, so every consumer that sees this
+ * value fails closed.
+ */
+const OWN_PROP_ACCESSOR = Symbol('own-prop-accessor');
+
 /** The receiver's own data property `key`, read without running any accessor. */
 function ownProp(source: unknown, key: string): unknown {
   try {
     if (typeof source !== 'object' || source === null) {
       return undefined;
     }
-    return Object.getOwnPropertyDescriptor(source, key)?.value;
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return OWN_PROP_ACCESSOR;
+    }
+    return descriptor.value;
   } catch {
     return undefined;
   }
