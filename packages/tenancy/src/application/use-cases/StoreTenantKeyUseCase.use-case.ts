@@ -119,6 +119,15 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     if (saved.status === 'refused') {
       return refused(saved.reason === 'already-exists' ? 'already-exists' : 'invalid-input');
     }
-    return Object.freeze({ status: 'stored', record: saved.record });
+    // The repository's response is untrusted too: the stored record is
+    // re-validated before it can appear in the use-case result, so a
+    // malformed response — one carrying plaintext in `wrappedKeyRef` or
+    // another violation — can never be echoed out as a success. Failing
+    // closed maps it to `kms-unavailable` without echoing any value.
+    const savedParse = parseTenantDataKeyRecord(saved.record, isProxy);
+    if (!savedParse.ok || savedParse.record.organizationId !== organizationId) {
+      return refused('kms-unavailable');
+    }
+    return Object.freeze({ status: 'stored', record: savedParse.record });
   }
 }

@@ -189,6 +189,12 @@ function mapUnwrapRefusal(reason: string): AttemptKeyLeaseRefusalReason {
 
 export class AttemptKeyLease {
   private readonly leases: Map<string, StoredLease> = new Map();
+  /**
+   * Lease ids reserved by in-flight issuances. A reservation is created and
+   * checked synchronously around the awaited calls, holds the lease id and
+   * one unit of capacity, and never appears in `resolveKey` or `revokeLease`.
+   */
+  private readonly reservations: Set<string> = new Set();
   private readonly maxLeases: number;
 
   constructor(
@@ -234,20 +240,30 @@ export class AttemptKeyLease {
     if (compareZonedIsoInstants(expiresAtIso, nowIso) <= 0) {
       return issueRefused('invalid-input');
     }
-    if (this.leases.has(leaseId)) {
+    // Reservation point: the duplicate and capacity checks run here and the
+    // lease id is reserved synchronously, before any awaited call, so two
+    // concurrent issuances cannot both pass the checks and both store under
+    // the same lease id, and neither can squeeze past `maxLeases`. The
+    // reservation counts toward the cap and blocks duplicates while the
+    // awaited repository/KMS calls run; it is neither visible to `resolveKey`
+    // nor returned to anyone, and every failure path below rolls it back.
+    if (this.leases.has(leaseId) || this.reservations.has(leaseId)) {
       return issueRefused('duplicate-lease');
     }
-    if (this.leases.size >= this.maxLeases) {
+    if (this.leases.size + this.reservations.size >= this.maxLeases) {
       return issueRefused('lease-limit-reached');
     }
+    this.reservations.add(leaseId);
 
     let found: TenantDataKeyRecord | null;
     try {
       found = await this.keyRepository.findTenantDataKey(organizationId, keyId);
     } catch {
+      this.reservations.delete(leaseId);
       return issueRefused('kms-unavailable');
     }
     if (found === null) {
+      this.reservations.delete(leaseId);
       return issueRefused('key-not-accessible');
     }
     // Permits `active` and `rotated` keys to unwrap; a destroyed or foreign
@@ -255,6 +271,7 @@ export class AttemptKeyLease {
     // typed reason.
     const decision = decideKeyUse(found, 'healthy', organizationId, 'unwrap', isProxy);
     if (!decision.allowed) {
+      this.reservations.delete(leaseId);
       return issueRefused(mapKeyUseRefusal(decision.reason));
     }
 
@@ -262,12 +279,15 @@ export class AttemptKeyLease {
     try {
       unwrapped = await this.kmsPort.unwrap({ keyId, organizationId });
     } catch {
+      this.reservations.delete(leaseId);
       return issueRefused('kms-unavailable');
     }
     if (unwrapped.outcome !== 'ok') {
+      this.reservations.delete(leaseId);
       return issueRefused(mapUnwrapRefusal(unwrapped.reason));
     }
 
+    this.reservations.delete(leaseId);
     this.leases.set(leaseId, {
       leaseId,
       attemptId,
@@ -331,6 +351,7 @@ export class AttemptKeyLease {
       return Object.freeze({ status: 'refused', reason: 'invalid-input' });
     }
     this.leases.delete(leaseId);
+    this.reservations.delete(leaseId);
     return Object.freeze({ status: 'revoked' });
   }
 }
