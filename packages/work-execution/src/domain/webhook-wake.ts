@@ -87,8 +87,18 @@ const WAKE_RECORD_KEYS = ['organizationId', 'eventType', 'deliveryId', 'received
  * enumeration over at most 5 own keys; each field check is one O(1) regex
  * test over a string of at most 256 characters (plus the O(1) calendar and
  * offset checks on `receivedAtIso`).
+ *
+ * `isProxy` is a required, separate positional parameter with no default and
+ * no fallback detector (the same posture as `decideWebhookDelivery`): with a
+ * missing, `undefined` or otherwise non-function detector a Proxy over
+ * otherwise-valid input would be snapshotted as plain data and its reflection
+ * traps could run during snapshotting, so a non-function detector is refused
+ * as `invalid-wake-record` before any snapshot is attempted.
  */
-export function parseWebhookWakeRecord(input: unknown, isProxy: IsProxy = () => false): ParseWebhookWakeResult {
+export function parseWebhookWakeRecord(input: unknown, isProxy: IsProxy): ParseWebhookWakeResult {
+  if (typeof isProxy !== 'function') {
+    return { ok: false, reason: 'invalid-wake-record' };
+  }
   const snap = snapshotPlainData(input, isProxy, WEBHOOK_WAKE_LIMITS);
   if (!snap.ok) {
     // `too-many-nodes` is checked before any path-based mapping: the node

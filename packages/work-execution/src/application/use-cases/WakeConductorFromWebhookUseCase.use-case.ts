@@ -29,7 +29,10 @@ export class WakeConductorFromWebhookUseCase implements WakeConductorFromWebhook
   constructor(private readonly deps: WakeConductorFromWebhookDependencies) {}
 
   async wakeFromWebhook(record: unknown): Promise<WakeConductorFromWebhookResult> {
-    const isProxy: IsProxy = this.deps.isProxy ?? (() => false);
+    // The Proxy detector is required, never defaulted: an absent or
+    // non-function detector must refuse, never silently pass a Proxy into
+    // the snapshot's reflection.
+    const isProxy: IsProxy = this.deps.isProxy;
     const parsed = parseWebhookWakeRecord(record, isProxy);
     if (!parsed.ok) {
       return { outcome: 'refused', reason: 'invalid-wake-record' };

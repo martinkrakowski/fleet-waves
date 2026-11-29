@@ -35,10 +35,12 @@ export interface WakeConductorFromWebhookDependencies {
   readonly organizationLookup: WakeOrganizationPort;
   readonly deliveryLedger: WakeDeliveryLedgerPort;
   /**
-   * The trusted Proxy detector the domain parser requires. Callers in
-   * infrastructure pass `types.isProxy` from `node:util`.
+   * The trusted Proxy detector the domain parser requires. Required, never
+   * defaulted: without an accurate detector a Proxy over otherwise-valid
+   * input would be snapshotted as plain data and its reflection traps could
+   * run. Callers in infrastructure pass `types.isProxy` from `node:util`.
    */
-  readonly isProxy?: (value: unknown) => boolean;
+  readonly isProxy: (value: unknown) => boolean;
 }
 
 export interface WakeConductorFromWebhookPort {

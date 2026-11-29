@@ -279,6 +279,20 @@ describe('WakeConductorFromWebhookUseCase', () => {
     expect(ledger.claims).toHaveLength(0);
   });
 
+  it('refuses when the Proxy detector is missing instead of passing a Proxy unguarded', async () => {
+    // The detector is required, never defaulted: without it a Proxy over
+    // otherwise-valid input could reach the snapshot's reflection traps.
+    const unguarded = useCase({
+      isProxy: undefined as unknown as (value: unknown) => boolean,
+    });
+    expect(await unguarded.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-wake-record',
+    });
+    expect(unguarded.signal.emitted).toHaveLength(0);
+    expect(unguarded.ledger.claims).toHaveLength(0);
+  });
+
   it('surfaces organization-check-failed when organisation lookup throws or is missing', async () => {
     const throwing = useCase({ throwLookupFor: 'org-1' });
     expect(await throwing.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({

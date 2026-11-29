@@ -143,6 +143,18 @@ describe('parseWebhookWakeRecord', () => {
     expect(parseWebhookWakeRecord(throwing, IS_PROXY)).toEqual({ ok: false, reason: 'invalid-wake-record' });
   });
 
+  it('refuses a missing or non-function isProxy detector before any snapshot runs', () => {
+    // The detector is required: an absent or non-function detector must be
+    // refused, never defaulted to an always-false detector that would let a
+    // Proxy reach the snapshot's reflection.
+    expect(
+      parseWebhookWakeRecord(validRecord(), undefined as unknown as typeof IS_PROXY),
+    ).toEqual({ ok: false, reason: 'invalid-wake-record' });
+    expect(
+      parseWebhookWakeRecord(validRecord(), 'not-a-function' as unknown as typeof IS_PROXY),
+    ).toEqual({ ok: false, reason: 'invalid-wake-record' });
+  });
+
   it('refuses prototype-polluting keys (__proto__, constructor, prototype)', () => {
     const protoKey: Record<string, unknown> = {};
     Object.defineProperty(protoKey, '__proto__', {
