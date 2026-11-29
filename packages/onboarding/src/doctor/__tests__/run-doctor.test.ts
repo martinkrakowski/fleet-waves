@@ -725,6 +725,7 @@ describe('runDoctor', () => {
         line.check !== 'runner-capabilities' &&
         line.check !== 'free-tier' &&
         line.check !== 'auto-merge' &&
+        line.check !== 'notifications' &&
         line.check !== 'gate-slot' &&
         line.check !== 'runner-optional',
     );

@@ -108,6 +108,7 @@ import { performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
 import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import type { IsProxy } from '@fleet/shared';
 
 export interface AdvanceLaneRunDependencies {
   readonly runRepo: LaneRunRepositoryPort;
@@ -215,6 +216,14 @@ export interface AdvanceLaneRunDependencies {
   readonly gateReceipts?: GateReceiptPort;
   /** PT1a: read the file the failing gate check named, to class a gate park; absent → a gate park classes `other`. */
   readonly gateFailingFile?: GateFailingFilePort;
+  /**
+   * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
+   * classifier requires (production: `types.isProxy` from `node:util`,
+   * injected from the composition root — the domain layer refuses node
+   * builtins). Absent → every gate-failure read fails closed to the
+   * ordinary `gate-failed` path, never to a `gate-infrastructure` park.
+   */
+  readonly isProxy?: IsProxy;
   /**
    * GD1: read a fix attempt's worktree clean/dirty state (read-only) so a
    * clean gate-driven fix round may be re-gated once; absent → the fix round

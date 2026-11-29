@@ -2045,6 +2045,31 @@ describe('DispatchAttemptUseCase', () => {
     expect(setup.journal.entries[1]).toMatchObject({ action: 'dispatch', status: 'refused' });
   });
 
+  it('cancels with stopReason runner-unavailable, journals it and releases capacity on a runner-unavailable start', async () => {
+    const setup = makeDispatchSetup({
+      runnerOptions: { startResult: { outcome: 'runner-unavailable', reason: 'HTTP 429 from the runner' } },
+    });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'HTTP 429 from the runner' });
+    expect(setup.attemptRepo.attempts.get('attempt-1')).toMatchObject({
+      state: 'cancelled',
+      stopReason: 'runner-unavailable',
+    });
+    expect(setup.journal.heldFor('attempt-1')).toBe(false);
+    expect(setup.journal.releaseCount).toBe(1);
+    expect(setup.journal.entries[1]).toMatchObject({
+      action: 'dispatch',
+      status: 'refused',
+      sessionId: null,
+      detail: 'HTTP 429 from the runner',
+      stopReason: 'runner-unavailable',
+    });
+  });
+
   it('reuses an existing attempt identity when dispatching a prepared fix attempt', async () => {
     const setup = makeDispatchSetup();
     setup.attemptRepo.attempts.set(
@@ -5187,6 +5212,50 @@ describe('attempt revision compare-and-swap retry', () => {
     journal.reservations.set('res-1', storedReservation({ id: 'res-1', attemptId: 'attempt-1' }));
     const runner = makeRunner({
       startResult: { outcome: 'refused', reason: 'no seat available' },
+    });
+    const workspace = makeWorkspace();
+    const observation = makeObservation();
+    const useCase = new DispatchAttemptUseCase({
+      workOrderRepo,
+      attemptRepo,
+      journal,
+      workspace: workspace.port,
+      runner: runner.port,
+      observation: observation.port,
+    });
+
+    const result = await useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(runner.startCalls).toHaveLength(1);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Attempt attempt-1 changed to running while refusing dispatch; capacity not released',
+    });
+    expect(attemptRepo.saveCalls).toBe(2);
+    expect(attemptRepo.attempts.get('attempt-1')).toEqual(freshRunning);
+    expect(journal.releaseCount).toBe(0);
+    expect(journal.heldFor('attempt-1')).toBe(true);
+    const refusedEntries = journal.entries.filter((entry) => entry.status === 'refused');
+    expect(refusedEntries).toHaveLength(1);
+    expect(refusedEntries[0]?.detail).toContain('state running');
+  });
+
+  it('dispatch runner-unavailable start conflicts with a fresh running record holding a session: no save, no release, refused naming the fresh state', async () => {
+    const freshRunning = storedAttempt({
+      state: 'running',
+      sessionId: 'session-9',
+      revision: 5,
+      updatedAtIso: '2026-10-15T08:06:00.000Z',
+    });
+    const attemptRepo = makeFailingSaveAttemptRepo({ conflictOnSave: 2, freshAfterConflict: freshRunning });
+    const workOrderRepo = makeWorkOrderRepo();
+    workOrderRepo.orders.set('wo-1', storedWorkOrder({ id: 'wo-1', state: 'implementing' }));
+    const journal = makeJournal();
+    journal.reservations.set('res-1', storedReservation({ id: 'res-1', attemptId: 'attempt-1' }));
+    const runner = makeRunner({
+      startResult: { outcome: 'runner-unavailable', reason: 'no seat available' },
     });
     const workspace = makeWorkspace();
     const observation = makeObservation();
