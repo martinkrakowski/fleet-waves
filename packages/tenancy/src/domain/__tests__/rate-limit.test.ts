@@ -280,6 +280,14 @@ describe("decideRateLimit", () => {
       reason: "clock-before-window",
     });
     expect(decideRateLimit(input({ nowIso: START }))).toMatchObject({ outcome: "allowed" });
+    expect(
+      decideRateLimit(
+        input({
+          window: { startIso: "2026-11-28T10:00:00.0000005Z", lengthMs: LEN },
+          nowIso: "2026-11-28T10:00:00.0000004Z",
+        }),
+      ),
+    ).toEqual({ outcome: "refused", reason: "clock-before-window" });
   });
 
   it("refuses in-window count above limit with rate-limited and retryAfterMs, and resets on rollover", () => {

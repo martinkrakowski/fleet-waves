@@ -17,7 +17,7 @@
 
 import { snapshotPlainData, type IsProxy } from "@fleet/shared";
 
-import { MAX_STRING_LENGTH, ORGANIZATION_ID_PATTERN, checkSnapshotKeys, isZonedIsoDateTime } from "./entities/record-guards.js";
+import { MAX_STRING_LENGTH, ORGANIZATION_ID_PATTERN, checkSnapshotKeys, compareZonedIsoInstants, isZonedIsoDateTime } from "./entities/record-guards.js";
 import { FORBIDDEN_KEY_SET } from "./value-objects/Role.vo.js";
 
 export const RATE_LIMIT_BUCKETS = ["api", "webhook"] as const;
@@ -171,7 +171,7 @@ export function decideRateLimit(input: unknown, isProxy?: IsProxy): RateLimitDec
   }
   const nowMs = Date.parse(fields.nowIso);
   const startMs = Date.parse(window.startIso);
-  if (nowMs < startMs) {
+  if (nowMs < startMs || compareZonedIsoInstants(fields.nowIso, window.startIso) < 0) {
     return CLOCK_BEFORE;
   }
   const elapsedWindows = Math.floor((nowMs - startMs) / window.lengthMs);
