@@ -6,8 +6,8 @@
  * serialisation.
  *
  * Hostile-input posture: every `wrap` and `unwrap` request is read ONCE
- * through `snapshotPlainData` (cost: the snapshot's single own-key
- * enumeration, O(own keys) for extra-key refusal, plus a fixed number of
+ * through `snapshotPlainData` (cost: the snapshot's bounded own-key
+ * walk, O(own keys), capped by `maxKeys` for extra-key refusal, plus a fixed number of
  * pattern checks over length-capped strings) BEFORE health or key state is
  * touched, and every failure path is a typed refusal, never a throw.
  *
@@ -73,7 +73,7 @@ const UNWRAP_KEYS: ReadonlySet<string> = new Set(['keyId', 'organizationId']);
 
 /**
  * Read the untrusted request ONCE through `snapshotPlainData`, then check
- * the frozen snapshot: plain-object root, exact keys only (one enumeration,
+ * the frozen snapshot: plain-object root, exact keys only (bounded walk,
  * O(own keys)), required fields present and well-formed. Any deviation is a
  * refusal that never echoes an offending value.
  */

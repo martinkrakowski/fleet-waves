@@ -13,7 +13,7 @@
  * Reason precedence is strict and identical for both operations:
  *
  * 1. `invalid-request` — request validation: the untrusted request is read
- *    ONCE through `snapshotPlainData` (O(own keys), one enumeration, bounded
+ *    ONCE through `snapshotPlainData` (O(own keys) under a key cap, bounded
  *    strings) before health or key state is touched; an absent or invalid
  *    `organizationId` is never defaulted to a default organisation.
  * 2. `unavailable` — fail-closed: health is anything other than
