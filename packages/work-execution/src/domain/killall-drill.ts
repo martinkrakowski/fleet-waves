@@ -8,6 +8,7 @@
  */
 
 import { isZonedIsoDateTime } from './conductor-halt.js';
+import { readExactPlainRecord } from './plain-record-reads.js';
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import {
   readRecordSchemaVersion,
@@ -94,7 +95,7 @@ function isKillallDrillScenario(value: unknown): value is KillallDrillScenario {
  * through `snapshotPlainData` bounded by `KILLALL_DRILL_LIMITS`, so a Proxy,
  * a getter, an array hole, a sparse array and a prototype-polluting key are
  * refused before any property access and no trap or getter ever runs. Cost:
- * one `Reflect.ownKeys` enumeration inside the snapshot plus a linear walk
+ * the snapshot's key enumeration plus a linear walk
  * capped by `KILLALL_DRILL_LIMITS`. Never throws, never echoes a value.
  */
 export function readKillallDrillRecord(
@@ -121,16 +122,10 @@ function readRecordFields(value: unknown): KillallDrillRecord | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;
   }
-  const keys = Reflect.ownKeys(value);
-  if (keys.length !== RECORD_KEYS.length) {
+  const record = readExactPlainRecord(value, RECORD_KEYS);
+  if (record === null) {
     return null;
   }
-  for (const key of keys) {
-    if (typeof key !== 'string' || !RECORD_KEYS.includes(key)) {
-      return null;
-    }
-  }
-  const record = value as Record<string, unknown>;
   if (typeof record['passed'] !== 'boolean') {
     return null;
   }
