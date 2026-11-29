@@ -257,6 +257,33 @@ describe('applyCiGateParity (GATE1)', () => {
     );
   });
 
+  it('keeps each declared check name on its own command index after augmentation', () => {
+    const spec = specOf([['yarn', 'test'], ['node', '--eval', 'process.exit(0)']]);
+    const result = applyCiGateParity({
+      acceptanceSpec: spec,
+      acceptanceChecks: ['full test', 'smoke'],
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const checks = result.acceptanceChecks as readonly string[];
+    const commands = result.spec.commands;
+    // Receipt recording pairs check names with results by index, so every
+    // declared name must sit exactly where its own command sits — including
+    // a command shifted behind the inserted parity commands.
+    expect(commands[8]?.argv).toEqual(['yarn', 'test']);
+    expect(checks[8]).toBe('full test');
+    expect(commands[11]?.argv).toEqual(['node', '--eval', 'process.exit(0)']);
+    expect(checks[11]).toBe('smoke');
+    for (let index = 0; index < commands.length; index += 1) {
+      if (checks[index] === 'full test' || checks[index] === 'smoke') {
+        continue;
+      }
+      expect(checks[index]).toBe('ci-gate ' + ((commands[index] as { argv: readonly string[] }).argv).join(' '));
+    }
+  });
+
   it('refuses acceptance checks that do not name one check per command', () => {
     const result = applyCiGateParity({ acceptanceSpec: specOf(MINIMAL), acceptanceChecks: ['one', 'two'] });
     expect(result.ok).toBe(false);

@@ -236,15 +236,15 @@ export function applyCiGateParity(input: CiGateParityInput): CiGateParityResult 
   if (declaredChecks !== undefined && declaredChecks.length > 0) {
     const taken = new Set<string>();
     const rebuilt: string[] = [];
+    // KF-13a fix: names must follow merged-command order — a declared name
+    // sits on its own command's index, a generated name on an inserted
+    // command's index — so receipt recording pairs each name with its own
+    // check's result.
     for (const entry of merged) {
       if (entry.source !== null) {
         const name = declaredChecks[entry.source];
         rebuilt.push(name);
         taken.add(name);
-      }
-    }
-    for (const entry of merged) {
-      if (entry.source !== null) {
         continue;
       }
       const base = CHECK_NAME_PREFIX + entry.command.argv.join(' ');
