@@ -12,6 +12,7 @@
 import * as types from 'node:util/types';
 
 import {
+  MAX_CLAIM_QUEUE_RUNS,
   readQueuedRun,
   readQueuedRuns,
   readReleaseClaimRequest,
@@ -35,7 +36,7 @@ export type EnqueueRunsResult =
 /** The result of enqueuing one run: enqueued, or a typed refusal. */
 export type EnqueueRunResult =
   | { readonly outcome: 'enqueued' }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-run' };
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-run' | 'too-many-runs' };
 
 /** One active claim held in memory, with its expiry in epoch milliseconds. */
 interface HeldClaim {
@@ -67,8 +68,16 @@ export class InMemoryRunClaimAdapter implements RunClaimPort {
     return { outcome: 'enqueued', count: read.runs.length };
   }
 
-  /** Append one validated run to the queue; a refusal appends nothing. */
+  /**
+   * Append one validated run to the queue; a refusal appends nothing. The
+   * hard `MAX_CLAIM_QUEUE_RUNS` cap also applies here: repeated single-run
+   * enqueues can never push the queue past the cap, so arbitration stays
+   * bounded.
+   */
   enqueueRun(run: unknown): EnqueueRunResult {
+    if (this.runs.length >= MAX_CLAIM_QUEUE_RUNS) {
+      return { outcome: 'refused', reason: 'too-many-runs' };
+    }
     const read: QueuedRunRead = readQueuedRun(run, types.isProxy);
     if (!read.ok) {
       return { outcome: 'refused', reason: 'invalid-run' };

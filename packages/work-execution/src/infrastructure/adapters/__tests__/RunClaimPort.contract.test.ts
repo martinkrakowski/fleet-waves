@@ -331,6 +331,27 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
       });
     });
 
+    it('refuses single-run enqueues once the queue reaches MAX_CLAIM_QUEUE_RUNS with too-many-runs', () => {
+      const port = makePort();
+      const filler = { runId: 'filler-run', queuePosition: 0 };
+      const runs: unknown[] = [];
+      for (let index = 0; index < 10_000; index += 1) {
+        runs.push({ runId: `run-${index}`, queuePosition: index });
+      }
+      expect(port.enqueueRuns(runs)).toEqual({ outcome: 'enqueued', count: 10_000 });
+      // The queue is at the hard cap: repeated single-run enqueues must be
+      // refused so arbitration can never exceed MAX_CLAIM_QUEUE_RUNS.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        expect(port.enqueueRun(filler)).toEqual({ outcome: 'refused', reason: 'too-many-runs' });
+      }
+      // A refused append mutates nothing: the queue still holds exactly the
+      // cap-sized batch and the first claimable run is queue position 0.
+      expect(port.enqueueRun({ runId: 'r', queuePosition: 0 })).toEqual({
+        outcome: 'refused',
+        reason: 'too-many-runs',
+      });
+    });
+
     it('refuses run lists exceeding MAX_CLAIM_QUEUE_RUNS in O(1) before ownKeys with too-many-runs', async () => {
       const port = makePort();
       // A real over-long list: the length gate refuses before any per-element
