@@ -78,6 +78,15 @@ type ValidatedRequest =
 
 /** Validate the untrusted input into the typed request; every violation is a reason, never a throw. */
 export function validateSeatPreviewRequest(input: unknown): ValidatedRequest {
+  try {
+    return validateSeatPreviewRequestUnguarded(input);
+  } catch {
+    // A throwing getter or a hostile proxy is a malformed request, not a crash.
+    return { ok: false, reason: 'invalid-request' };
+  }
+}
+
+function validateSeatPreviewRequestUnguarded(input: unknown): ValidatedRequest {
   if (!isPlainObject(input)) {
     return { ok: false, reason: 'invalid-request' };
   }

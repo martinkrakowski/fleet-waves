@@ -552,6 +552,11 @@ export async function gatherSeatSelectionFacts(
   // orders name its attempts.
   let ticketRecord: SeatTicketRecord | null = null;
   let projectWorkOrderIds: ReadonlySet<string> = new Set();
+  if (deps.seatTicketRepo === undefined && policy.rotate.includes(ticketRole)) {
+    // Rotation is on but its ticket cannot be read: the preview would answer
+    // from a different start than the committed selection.
+    return { outcome: 'refused', reason: 'store-unreadable' };
+  }
   if (deps.seatTicketRepo !== undefined) {
     const ticketRead = await readStore(() => deps.seatTicketRepo!.findSeatTicket(request.projectId, ticketRole));
     if (!ticketRead.ok) {
@@ -607,7 +612,11 @@ export async function gatherSeatSelectionFacts(
   let entries: readonly LaneRunJournalEntryRecord[] = [];
   const journalWired = deps.laneRunJournal !== undefined && typeof deps.runId === 'string';
   if (journalWired) {
-    entries = (await readOrNull(() => deps.laneRunJournal!.listForRun(deps.runId!))) ?? [];
+    const journalRead = await readStore(() => deps.laneRunJournal!.listForRun(deps.runId!));
+    if (!journalRead.ok) {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    entries = journalRead.value;
   }
   const history =
     journalWired && request.workOrderId !== undefined
@@ -661,17 +670,15 @@ export async function gatherSeatSelectionFacts(
       // answers nothing; a fail the request port could not attribute still
       // confirms the head's review state, but only a pin that names a seat
       // pins — the preview never guesses a seat from a receipt alone.
-      if (deps.acceptanceReceiptRead !== undefined) {
-        const headReceipts = await readOrNull(() =>
-          deps.acceptanceReceiptRead!.readReceiptsForHead(latestAttempt.id, headCommit),
-        );
-        if (headReceipts !== null && headReceipts.outcome === 'found') {
-          const failOfKind = headReceipts.review.find(
-            (receipt) => receipt.kind === kind && receipt.result === 'fail',
-          );
-          if (failOfKind !== undefined) {
-            headReviewFail = true;
-          }
+    }
+    if (deps.acceptanceReceiptRead !== undefined && headCommit !== null && latestAttempt !== null) {
+      const headReceipts = await readOrNull(() =>
+        deps.acceptanceReceiptRead!.readReceiptsForHead(latestAttempt.id, headCommit),
+      );
+      if (headReceipts !== null && headReceipts.outcome === 'found') {
+        const failOfKind = headReceipts.review.find((receipt) => receipt.kind === kind && receipt.result === 'fail');
+        if (failOfKind !== undefined) {
+          headReviewFail = true;
         }
       }
     }

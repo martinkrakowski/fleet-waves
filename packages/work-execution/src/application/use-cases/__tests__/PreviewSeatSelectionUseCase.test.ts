@@ -412,6 +412,46 @@ describe('PreviewSeatSelectionUseCase', () => {
     });
   });
 
+  describe('unreadable inputs and wiring gaps', () => {
+    it('a request whose field getter throws is refused invalid-request, never a throw', async () => {
+      const input = {
+        get projectId(): string {
+          throw new Error('hostile');
+        },
+        role: 'first-pass',
+      };
+      await expect(new PreviewSeatSelectionUseCase(depsOf(makeStore())).execute(input)).resolves.toMatchObject({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    });
+
+    it('an unreadable lane-run journal is refused store-unreadable, not answered from an empty journal', async () => {
+      const store = makeStore();
+      store.attempts.push(collectedAttempt());
+      const deps = depsOf(store, {
+        laneRunJournal: {
+          listForRun: async () => {
+            throw new Error('unreadable');
+          },
+        },
+        runId: RUN_ID,
+      });
+      await expect(
+        new PreviewSeatSelectionUseCase(deps).execute(previewRequest({ workOrderId: WORK_ORDER_ID })),
+      ).resolves.toMatchObject({ outcome: 'refused', reason: 'store-unreadable' });
+    });
+
+    it('rotation enabled for the role with no ticket repository is refused store-unreadable', async () => {
+      const deps = depsOf(makeStore(), { seatsPolicy: { rotate: ['first-pass'], cooldownMinutes: 0 } });
+      delete (deps as { seatTicketRepo?: unknown }).seatTicketRepo;
+      await expect(new PreviewSeatSelectionUseCase(deps).execute(previewRequest())).resolves.toMatchObject({
+        outcome: 'refused',
+        reason: 'store-unreadable',
+      });
+    });
+  });
+
   describe('implementer selection, rotation and cooling', () => {
     it('selects the first in-rotation seat over the catalogue plan and names the starting seat line', async () => {
       const store = makeStore();
