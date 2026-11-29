@@ -1,0 +1,282 @@
+// Unit GATE1: the pure CI-parity conducted gate command set.
+/**
+ * CI's required `gate` job passes only when `build-test`, `sync`, `shell` and
+ * `e2e` all succeed. A conducted lane gate must run the same checks, so this
+ * module owns the canonical ordered command set and the pure augmentation
+ * that brings a brief's frozen `acceptanceSpec` (and its 1:1
+ * `acceptanceChecks`) up to it. Everything here is pure data and pure
+ * functions: no I/O, no process access, no environment reads.
+ *
+ * Every command is a fixed argv whose `argv[0]` is a program the
+ * `AcceptanceSpec` shell-basename guard accepts (`yarn`, `node`); the CI
+ * shell-invoked checks are exposed as root `package.json` scripts
+ * (`check:model-family-fixtures`, `check:turbo-env`, `test:e2e`) so they can
+ * be frozen as `['yarn', '<script>']` without ever naming a shell.
+ */
+
+import { AcceptanceSpec, MAX_GATE_COMMANDS } from './value-objects/AcceptanceSpec.vo.js';
+import type { GateCommand } from './value-objects/AcceptanceSpec.vo.js';
+
+/**
+ * The canonical ordered CI-parity gate commands, in CI's own order: the
+ * build-test job's pre-build checks, then build, typecheck, lint, lint:arch,
+ * the sync job's sync:check, the build-test job's full test, the shell job's
+ * test:bin, and the e2e job's test:e2e. `yarn test` is the full `turbo test`
+ * — a filtered `--filter=...` variant is upgraded to it, never kept.
+ */
+export const CI_PARITY_GATE_ARGV: readonly (readonly string[])[] = [
+  ['yarn', 'check:model-family-fixtures'],
+  ['node', 'scripts/check-turbo-env.mjs'],
+  ['node', 'scripts/check-hostile-input-ratchet.mjs'],
+  ['yarn', 'build'],
+  ['yarn', 'typecheck'],
+  ['yarn', 'lint'],
+  ['yarn', 'lint:arch'],
+  ['yarn', 'sync:check'],
+  ['yarn', 'test'],
+  ['yarn', 'test:bin'],
+  ['yarn', 'test:e2e'],
+];
+
+/** The fixed refusal when the parity set cannot fit under the command cap. */
+export const CI_PARITY_LIMIT_REASON =
+  'acceptanceSpec commands would exceed the ' +
+  String(MAX_GATE_COMMANDS) +
+  '-command limit once the CI-parity gate commands are included';
+
+/**
+ * Whether a project's repository is this platform's own: the CI-parity set
+ * names scripts that exist only in this repository, so any other project's
+ * conducted gate keeps its declared commands.
+ */
+const PLATFORM_REPOSITORY_PATTERN =
+  /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)martinkrakowski\/(?:fleet-v2|fleet-waves)(?:\.git)?\/?$/;
+
+export function isPlatformRepository(repository: string): boolean {
+  return PLATFORM_REPOSITORY_PATTERN.test(repository);
+}
+
+/** Byte-identical argv comparison, order-sensitive. */
+export function gateArgvEquals(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+/** Package-runner tokens that may be followed by a package script name. */
+const PACKAGE_RUNNER_TOKENS: readonly string[] = ['yarn', 'npm', 'pnpm', 'bun', 'npx', 'turbo', 'corepack'];
+
+/**
+ * The index of the package-script position in one argv, or -1 when argv[0]
+ * (or argv[1] behind a `corepack` front) is not a package runner. The script
+ * follows the runner directly, optionally through `run`; a script name
+ * anywhere else in the argv is an argument of another command, never the
+ * script.
+ */
+function packageScriptIndex(argv: readonly string[]): number {
+  let runnerIndex = 0;
+  if (argv[0] === 'corepack' && PACKAGE_RUNNER_TOKENS.includes(argv[1] ?? '')) {
+    runnerIndex = 1;
+  }
+  if (!PACKAGE_RUNNER_TOKENS.includes(argv[runnerIndex] ?? '')) {
+    return -1;
+  }
+  return argv[runnerIndex + 1] === 'run' ? runnerIndex + 2 : runnerIndex + 1;
+}
+
+/**
+ * Whether one argv invokes the named package script at the script position.
+ * The script may sit behind a chain of package runners — e.g.
+ * `yarn turbo run test` runs the `turbo` package script, which itself is a
+ * runner taking `run test` — so the position is walked through nested runner
+ * tokens (each with an optional `run`) until a terminal script token.
+ */
+export function invokesPackageScript(argv: readonly string[], script: string): boolean {
+  let index = packageScriptIndex(argv);
+  if (index < 0) {
+    return false;
+  }
+  while (index < argv.length) {
+    const token = argv[index] ?? '';
+    if (token === script) {
+      return true;
+    }
+    if (!PACKAGE_RUNNER_TOKENS.includes(token)) {
+      return false;
+    }
+    // The token is a nested package runner (e.g. `yarn turbo …`): the script
+    // follows it, optionally through `run`.
+    index += 1;
+    if (argv[index] === 'run') {
+      index += 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * A test command narrowed by a `--filter` argument (`yarn test --filter=…`,
+ * `turbo test --filter=…`, `yarn turbo run test --filter=…`): CI's
+ * build-test job always runs the full `turbo test`, so a conducted gate
+ * never accepts the narrow variant.
+ */
+export function isFilteredTestCommand(argv: readonly string[]): boolean {
+  return invokesPackageScript(argv, 'test') && argv.some((entry) => typeof entry === 'string' && entry.startsWith('--filter'));
+}
+
+/**
+ * Whether a command list opens with the whole CI-parity set in its canonical
+ * order (the required commands first, any additional commands after). Such a
+ * list is CI-ordered: `yarn build` completes before typecheck, lint,
+ * lint:arch, sync:check, test, test:bin and test:e2e run, so the gate must
+ * run it sequentially even when the host declares more than one slot.
+ */
+export function isCiOrderedGateCommandList(commands: readonly GateCommand[]): boolean {
+  if (commands.length < CI_PARITY_GATE_ARGV.length) {
+    return false;
+  }
+  return CI_PARITY_GATE_ARGV.every((argv, index) => gateArgvEquals(commands[index].argv, argv));
+}
+
+export interface CiGateParityInput {
+  /** The untyped `acceptanceSpec` a brief request carries. */
+  readonly acceptanceSpec: unknown;
+  /** The optional `acceptanceChecks` the brief request carries. */
+  readonly acceptanceChecks?: readonly string[];
+}
+
+export type CiGateParityResult =
+  | {
+      readonly ok: true;
+      /** The validated, augmented spec as plain props (fresh arrays). */
+      readonly spec: ReturnType<AcceptanceSpec['toJSON']>;
+      /** The checks rebuilt 1:1 with the augmented commands, when declared. */
+      readonly acceptanceChecks?: readonly string[];
+      /** Whether the augmentation changed anything. */
+      readonly changed: boolean;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+const CHECK_NAME_PREFIX = 'ci-gate ';
+
+/**
+ * Validate and augment a brief's acceptance spec so every CI-parity gate
+ * command is present, in the canonical order, deduplicating identical argv
+ * entries, upgrading a filtered `test` command to the full `yarn test`, and
+ * refusing when the merged list would exceed `MAX_GATE_COMMANDS`. When
+ * `acceptanceChecks` is declared it is rebuilt to name one check per
+ * augmented command, in order, keeping each declared name on its own command
+ * and generating distinct `ci-gate <argv>` names for the inserted ones.
+ *
+ * Pure: `AcceptanceSpec.create` does the validation and never throws.
+ */
+export function applyCiGateParity(input: CiGateParityInput): CiGateParityResult {
+  const created = AcceptanceSpec.create(input.acceptanceSpec);
+  if (!created.success || created.value === undefined) {
+    return { ok: false, reason: created.error?.message ?? 'acceptanceSpec is invalid' };
+  }
+  const original = created.value.getCommands();
+
+  // KF-13a: declared acceptance checks must be non-empty distinct strings
+  // naming one check per command, in order. The same rules as the prepare's
+  // own validation, applied to the input before any augmentation.
+  const declaredChecks = input.acceptanceChecks;
+  if (
+    declaredChecks !== undefined &&
+    (!Array.isArray(declaredChecks) ||
+      declaredChecks.some((entry) => typeof entry !== 'string' || entry.trim().length === 0))
+  ) {
+    return { ok: false, reason: 'acceptanceChecks must name one check per acceptanceSpec command, in order' };
+  }
+  if (
+    declaredChecks !== undefined &&
+    new Set(declaredChecks.map((entry) => entry.trim())).size !== declaredChecks.length
+  ) {
+    return { ok: false, reason: 'acceptanceChecks must be distinct names' };
+  }
+  if (declaredChecks !== undefined && declaredChecks.length > 0 && declaredChecks.length !== original.length) {
+    return { ok: false, reason: 'acceptanceChecks must name one check per acceptanceSpec command, in order' };
+  }
+
+  const byArgv = new Map<string, number>();
+  original.forEach((command, index) => {
+    const key = command.argv.join('\u0000');
+    if (!byArgv.has(key)) {
+      byArgv.set(key, index);
+    }
+  });
+
+  const merged: { readonly command: GateCommand; readonly source: number | null }[] = [];
+  const mergedKeys = new Set<string>();
+  const usedSources = new Set<number>();
+  for (const argv of CI_PARITY_GATE_ARGV) {
+    const key = argv.join('\u0000');
+    const source = byArgv.get(key);
+    if (source !== undefined) {
+      merged.push({ command: original[source], source });
+      usedSources.add(source);
+    } else {
+      merged.push({ command: { argv }, source: null });
+    }
+    mergedKeys.add(key);
+  }
+  for (let index = 0; index < original.length; index += 1) {
+    if (usedSources.has(index)) {
+      continue;
+    }
+    const command = original[index];
+    // A filtered test command is upgraded away: the required full `yarn test`
+    // above covers it, and the narrow variant never runs on a conducted gate.
+    if (isFilteredTestCommand(command.argv)) {
+      continue;
+    }
+    const key = command.argv.join('\u0000');
+    if (mergedKeys.has(key)) {
+      continue;
+    }
+    if (merged.length >= MAX_GATE_COMMANDS) {
+      return { ok: false, reason: CI_PARITY_LIMIT_REASON };
+    }
+    merged.push({ command, source: index });
+    mergedKeys.add(key);
+  }
+
+  const commands: GateCommand[] = merged.map((entry) => entry.command);
+  const changed =
+    commands.length !== original.length ||
+    commands.some((command, index) => !gateArgvEquals(command.argv, original[index].argv));
+
+  let acceptanceChecks: readonly string[] | undefined;
+  if (declaredChecks !== undefined && declaredChecks.length > 0) {
+    const taken = new Set<string>();
+    const rebuilt: string[] = [];
+    // KF-13a fix: names must follow merged-command order — a declared name
+    // sits on its own command's index, a generated name on an inserted
+    // command's index — so receipt recording pairs each name with its own
+    // check's result.
+    for (const entry of merged) {
+      if (entry.source !== null) {
+        const name = declaredChecks[entry.source];
+        rebuilt.push(name);
+        taken.add(name);
+        continue;
+      }
+      const base = CHECK_NAME_PREFIX + entry.command.argv.join(' ');
+      let candidate = base;
+      let suffix = 2;
+      while (taken.has(candidate)) {
+        candidate = base + ' (' + String(suffix) + ')';
+        suffix += 1;
+      }
+      rebuilt.push(candidate);
+      taken.add(candidate);
+    }
+    acceptanceChecks = rebuilt;
+  }
+
+  const rebuilt = AcceptanceSpec.create({ commitRequired: true, diffCheck: true, commands });
+  if (!rebuilt.success || rebuilt.value === undefined) {
+    // Unreachable for commands that came from a validated spec plus the fixed
+    // parity argv; refuse closed rather than freeze anything unvalidated.
+    return { ok: false, reason: rebuilt.error?.message ?? 'acceptanceSpec is invalid' };
+  }
+  return { ok: true, spec: rebuilt.value.toJSON(), acceptanceChecks, changed };
+}
