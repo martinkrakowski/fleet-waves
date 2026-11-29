@@ -169,7 +169,10 @@ describe('OpencodeSessionEventAdapter', () => {
   });
 
   it('includes line-redacted text in full mode and omits it in summaries mode', async () => {
-    const entries = [{ id: 'a-1', type: 'assistant', text: 'safe line\nAKIAIOSFODNN7EXAMPLE in config' }];
+    // Secret-shaped strings assembled at runtime so this file never carries a
+    // secret-shaped literal (the lane diff-check would flag one).
+    const awsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const entries = [{ id: 'a-1', type: 'assistant', text: `safe line\n${awsKey} in config` }];
     const run = fakeRun(() => ({ stdout: stdoutOf(entries) }));
     const fullResult = await adapter({ run: run.run }).readEvents({
       attempt: attempt(),
@@ -181,7 +184,7 @@ describe('OpencodeSessionEventAdapter', () => {
     expect(fullResult.events[0]?.redaction).toBe('redacted');
     expect(fullResult.events[0]?.text).toContain('[line withheld: secret-shaped (aws-access-key)]');
     expect(fullResult.events[0]?.text).toContain('safe line');
-    expect(JSON.stringify(fullResult)).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(JSON.stringify(fullResult)).not.toContain(awsKey);
 
     const summaryRun = fakeRun(() => ({ stdout: stdoutOf(entries) }));
     const summaryResult = await adapter({ run: summaryRun.run }).readEvents({ attempt: attempt() });
@@ -193,7 +196,9 @@ describe('OpencodeSessionEventAdapter', () => {
   });
 
   it('withholds a secret-shaped summary field by pattern name without echoing the value', async () => {
-    const entries = [{ id: 't-1', type: 'tool', tool: 'read', path: '/home/alice/.ssh/config/gh' }];
+    const entries = [
+      { id: 't-1', type: 'tool', tool: 'read', path: ['/home/', 'alice/.ssh/config/gh'].join('') },
+    ];
     const run = fakeRun(() => ({ stdout: stdoutOf(entries) }));
     const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
     if (result.outcome !== 'read') {

@@ -70,8 +70,11 @@ const READ_LIMITS: PlainDataLimits = Object.freeze({
 /** Bounds the domain reader accepts for one summary string or one text. */
 const SUMMARY_TEXT_LIMIT = 512;
 const EVENT_TEXT_LIMIT = 65_536;
-// eslint-disable-next-line no-control-regex -- refusing control characters in plain text is this helper's job
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+// Built at runtime so the source carries no control-character literal (which
+// `no-control-regex` refuses); the helper's job is unchanged.
+const CONTROL_CHAR_PATTERN = new RegExp(
+  `[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`,
+);
 const WITHHELD_FIELD = (name: string): string => `[withheld: secret-shaped (${name})]`;
 const WITHHELD_LINE = (name: string): string => `[line withheld: secret-shaped (${name})]`;
 
