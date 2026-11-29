@@ -148,8 +148,21 @@ function ownKeysSafely(target: object): readonly string[] | null {
  * The record is read only through property descriptors and the enumeration
  * is trap-guarded, so a throwing getter or Proxy never makes this throw —
  * a malformed record is refused with null (one enumeration, O(own keys)).
+ * The whole body is wrapped: even `Array.isArray` throws on a revoked
+ * Proxy, so any unexpected throw from a hostile shape fails closed as null.
  */
 export function buildRequestStalledAttentionBody(
+  record: OrchestratorRequestRecord,
+): RecordAttentionItemBody | null {
+  try {
+    return buildRequestStalledAttentionBodyInner(record);
+  } catch {
+    // A revoked Proxy makes even `Array.isArray` throw; fail closed.
+    return null;
+  }
+}
+
+function buildRequestStalledAttentionBodyInner(
   record: OrchestratorRequestRecord,
 ): RecordAttentionItemBody | null {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) {
@@ -209,42 +222,29 @@ function hasNoPollutingKeys(value: Record<string, unknown>): boolean {
 }
 
 /**
- * Whether a target is a plain object naming exactly one of the three subject
- * keys with an id-slug ref; one enumeration, O(own keys), trap-guarded.
- */
-function isWellFormedTarget(target: unknown): boolean {
-  if (target === null || typeof target !== 'object' || Array.isArray(target)) {
-    return false;
-  }
-  if (!hasNoPollutingKeys(target as Record<string, unknown>)) {
-    return false;
-  }
-  const keys = ownKeysSafely(target);
-  if (keys === null || keys.length !== 1) {
-    return false;
-  }
-  const key = keys[0];
-  if (key !== 'attemptId' && key !== 'workOrderId' && key !== 'runId') {
-    return false;
-  }
-  return isIdSlug(readDataField(target, key));
-}
-
-/**
  * Validate the fields the notices read off a plain snapshot of a request
  * record and return it narrowed, or null. Every field is read through its
  * own property descriptor (never a getter) and every enumeration is
  * trap-guarded, so a hostile record is refused with null instead of a
  * throw; each check is O(own keys) or a bounded byte/length check before a
- * regex. The target is validated in full here — a plain object naming
- * exactly one subject key with an id-slug ref — so a claimed record with a
- * malformed target or target id is refused as `invalid-request-record`
- * rather than passing validation and emitting a notification; which
- * subject kind the key names is decided by
- * `buildRequestStalledAttentionBody`, which keeps the `invalid-target`
- * refusal as defence in depth.
+ * regex. The target is validated only for its presence as a plain object
+ * here — the full shape (exactly one subject key with an id-slug ref) is
+ * decided by `buildRequestStalledAttentionBody`, which keeps the
+ * `invalid-target` refusal reachable on `stalled` instead of collapsing
+ * every malformed-target case into `invalid-request-record`. The whole
+ * validation is wrapped: even `Array.isArray` throws on a revoked Proxy,
+ * so any unexpected throw from a hostile shape fails closed as null.
  */
 function validateRequestRecordSnapshot(value: unknown): OrchestratorRequestRecord | null {
+  try {
+    return validateRequestRecordSnapshotInner(value);
+  } catch {
+    // A revoked Proxy makes even `Array.isArray` throw; fail closed.
+    return null;
+  }
+}
+
+function validateRequestRecordSnapshotInner(value: unknown): OrchestratorRequestRecord | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return null;
   }
@@ -269,7 +269,11 @@ function validateRequestRecordSnapshot(value: unknown): OrchestratorRequestRecor
   ) {
     return null;
   }
-  if (!isWellFormedTarget(readDataField(record, 'target'))) {
+  // The target is validated only for its presence as a plain object; the
+  // full shape is decided by `buildRequestStalledAttentionBody`, so the
+  // `invalid-target` refusal stays reachable on `stalled`.
+  const target = readDataField(record, 'target');
+  if (target === null || typeof target !== 'object' || Array.isArray(target)) {
     return null;
   }
   return record as unknown as OrchestratorRequestRecord;

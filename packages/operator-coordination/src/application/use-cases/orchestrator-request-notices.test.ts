@@ -365,12 +365,10 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
       record('claimed', { state: 'nonsense' as never }),
       record('claimed', { kind: 'unknown-kind' as never }),
       record('claimed', { projectId: '' }),
-      // Item 2: a target with no subject key, more than one, or an invalid
-      // ref id is refused at validation, even on a notifying state.
-      record('claimed', { target: {} as never }),
-      record('claimed', { target: { attemptId: 'a', runId: 'r' } as never }),
-      record('claimed', { target: { attemptId: 'not a slug' } as never }),
-      record('claimed', { target: { unknownKey: 'attempt-example-1' } as never }),
+      // Item 2: a malformed target is no longer refused at validation (only
+      // its presence as a plain object is checked there); the full shape is
+      // decided by buildRequestStalledAttentionBody, so the stalled case is
+      // covered by the invalid-target test below.
     ];
     for (const value of cases) {
       const result = await emitOrchestratorRequestTransitionNotices(value, types.isProxy, bothPorts().deps);
@@ -428,21 +426,38 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
     expect(result.attention).toEqual({ status: 'port-missing' });
   });
 
-  it('refuses a stalled request with a malformed target as invalid-request-record', async () => {
-    const attention = realAttentionRecorder();
+  it('refuses a stalled request with a malformed target as invalid-target', async () => {
+    // Item 2: validation checks only the target's presence as a plain
+    // object, so a stalled record with a malformed target reaches the
+    // attention-item step and is refused there with the specified
+    // `{ status: 'refused', reason: 'invalid-target' }`; no item is stored.
+    const malformedTargets: unknown[] = [
+      {},
+      { attemptId: 'a', runId: 'r' },
+      { attemptId: 'not a slug' },
+      { unknownKey: 'attempt-example-1' },
+    ];
+    for (const target of malformedTargets) {
+      const attention = realAttentionRecorder();
+      const result = await emitOrchestratorRequestTransitionNotices(
+        record('stalled', { target: target as never }),
+        types.isProxy,
+        { recordAttentionItem: attention.port },
+      );
+      expect(result.attention).toEqual({ status: 'refused', code: null, reason: 'invalid-target' });
+      expect(await storedItems(attention.repo)).toHaveLength(0);
+    }
+  });
+
+  it('still notifies a non-stalled state whose target is malformed, since validation only checks presence', async () => {
+    const { port, messages } = realNotifier();
     const result = await emitOrchestratorRequestTransitionNotices(
-      record('stalled', { target: {} as never }),
+      record('claimed', { target: {} as never }),
       types.isProxy,
-      { recordAttentionItem: attention.port },
+      { ownerNotification: port },
     );
-    // The full target shape is validated up front (item 2), so a stalled
-    // record whose target is malformed is refused at validation, not at the
-    // attention-item step; no item is stored either way.
-    expect(result).toEqual({
-      notification: { status: 'refused', reason: 'invalid-request-record' },
-      attention: { status: 'skipped' },
-    });
-    expect(await storedItems(attention.repo)).toHaveLength(0);
+    expect(result.notification).toEqual({ status: 'notified', trigger: 'request-claimed' });
+    expect(messages).toHaveLength(1);
   });
 
   it('preserves refused attention item code on store failure', async () => {
