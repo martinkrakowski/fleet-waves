@@ -78,11 +78,11 @@ const WORKTREE_SEGMENT = /(?:^|[^A-Za-z0-9._-])\.worktrees\/|(?:^|[^A-Za-z0-9._-
 /** A typed refusal (the `ok: false` half of the outcome). */
 type SpanSourceScanRefusal = { readonly ok: false; readonly reason: SpanSourceScanRefusalReason };
 
-const INVALID_MARKERS: SpanSourceScanRefusal = { ok: false, reason: 'invalid-markers' };
+const INVALID_MARKERS: SpanSourceScanRefusal = Object.freeze({ ok: false, reason: 'invalid-markers' });
 
-const invalidSpan: SpanSourceScanRefusal = { ok: false, reason: 'invalid-span' };
-const invalidAttribute: SpanSourceScanRefusal = { ok: false, reason: 'invalid-attribute' };
-const valueTooLong: SpanSourceScanRefusal = { ok: false, reason: 'value-too-long' };
+const invalidSpan: SpanSourceScanRefusal = Object.freeze({ ok: false, reason: 'invalid-span' });
+const invalidAttribute: SpanSourceScanRefusal = Object.freeze({ ok: false, reason: 'invalid-attribute' });
+const valueTooLong: SpanSourceScanRefusal = Object.freeze({ ok: false, reason: 'value-too-long' });
 
 /**
  * A non-empty trimmed string of at most `MAX_SPAN_ATTRIBUTE_VALUE_LENGTH`

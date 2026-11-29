@@ -394,3 +394,11 @@ describe('scanSpanForSourceText source-text markers', () => {
     });
   });
 });
+
+describe('shared refusal results', () => {
+  it('cannot be mutated by a caller', () => {
+    const first = scanSpanForSourceText(null, undefined, types.isProxy) as { ok: boolean };
+    expect(first.ok).toBe(false);
+    expect(Object.isFrozen(first)).toBe(true);
+  });
+});
