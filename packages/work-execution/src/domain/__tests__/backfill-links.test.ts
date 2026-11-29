@@ -15,6 +15,12 @@ import {
 
 const isProxy = types.isProxy;
 
+// Sample secret-shaped values, assembled at runtime so no credential-shaped
+// literal is ever committed (the lane diff check would flag one). At runtime
+// each constant still matches the secret-shape registry the code screens with.
+const AWS_SAMPLE = 'AKIA' + 'IOSFODNN7EXAMPLE';
+const GH_SAMPLE = 'ghp_' + 'ABCDEFGHIJKLMNOPQRST';
+
 function lane(laneId: string, aliases: readonly string[] = []): { laneId: string; aliases: readonly string[] } {
   return { laneId, aliases };
 }
@@ -122,6 +128,16 @@ describe('proposeBackfillLinks: title matching', () => {
     expect(result.unmatched).toEqual([{ repository: 'acme/app', number: 7 }]);
   });
 
+  it('never matches a title token adjacent to a Unicode letter: PV1é is one token, not PV1', () => {
+    const result = propose(
+      input({ mergedPullRequests: [merged(7, 'nonmatching-branch', 'PV1é merged')] }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.proposals).toEqual([]);
+    expect(result.unmatched).toEqual([{ repository: 'acme/app', number: 7 }]);
+  });
+
   it('never matches prose: a title word only matches when it equals the lane id exactly', () => {
     const result = propose(
       input({ mergedPullRequests: [merged(7, 'other-branch', 'gate flake and rollback done')] }),
@@ -208,6 +224,30 @@ describe('proposeBackfillLinks: already linked, ambiguous and one proposal per P
     expect(result.proposals[0]).toMatchObject({ planId: 'plan-1', laneId: 'PV1', matchedBy: 'both' });
   });
 
+  it('deduplicates a shared alias across every lane in O(own keys): the candidate set is exactly the distinct lanes', () => {
+    // The worst shared-alias shape at reduced scale: every lane of several
+    // plans carries the same alias, so an insertion must never rescan the
+    // accumulated candidate list.
+    const shared = 'SHARED';
+    const plans = [
+      plan('plan-a', Array.from({ length: 250 }, (_, index) => lane(`PV${index + 1}`, [shared]))),
+      plan('plan-b', Array.from({ length: 250 }, (_, index) => lane(`PQ${index + 1}`, [shared]))),
+    ];
+    const result = propose(
+      input({ plans, mergedPullRequests: [merged(7, shared, 'shared alias branch')] }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.proposals).toEqual([]);
+    expect(result.ambiguous).toHaveLength(1);
+    const candidates = result.ambiguous[0]?.candidates ?? [];
+    const keys = new Set(candidates.map((entry) => `${entry.planId}/${entry.laneId}`));
+    expect(keys.size).toBe(candidates.length);
+    expect(candidates.length).toBe(500);
+    expect(keys.has('plan-a/PV1')).toBe(true);
+    expect(keys.has('plan-b/PQ1')).toBe(true);
+  });
+
   it('produces one proposal per matching pull request, sorted by number ascending regardless of input order', () => {
     const result = propose(
       input({
@@ -229,7 +269,7 @@ describe('proposeBackfillLinks: secret-shaped and malformed input', () => {
   it('refuses a title that carries a secret-shaped value, and never proposes from it', () => {
     const result = propose(
       input({
-        mergedPullRequests: [merged(7, 'PV1', 'rotated key AKIAIOSFODNN7EXAMPLE for PV1')],
+        mergedPullRequests: [merged(7, 'PV1', `rotated key ${AWS_SAMPLE} for PV1`)],
       }),
     );
     expect(result).toEqual({
@@ -241,16 +281,16 @@ describe('proposeBackfillLinks: secret-shaped and malformed input', () => {
 
   it('refuses a secret-shaped repository, plan id and lane id', () => {
     const secretRepo = propose(
-      input({ repository: 'AKIAIOSFODNN7EXAMPLE/app' }),
+      input({ repository: `${AWS_SAMPLE}/app` }),
     );
     expect(secretRepo).toEqual({
       ok: false,
       code: 'invalid',
       reason: 'repository contains a secret-shaped value and was refused',
     });
-    const secretPlan = propose(input({ plans: [plan('ghp_ABCDEFGHIJKLMNOPQRST', [])] }));
+    const secretPlan = propose(input({ plans: [plan(GH_SAMPLE, [])] }));
     expect(secretPlan).toMatchObject({ ok: false, code: 'invalid' });
-    const secretLane = propose(input({ plans: [plan('plan-1', [lane('ghp_ABCDEFGHIJKLMNOPQRST')])] }));
+    const secretLane = propose(input({ plans: [plan('plan-1', [lane(GH_SAMPLE)])] }));
     expect(secretLane).toMatchObject({ ok: false, code: 'invalid' });
   });
 

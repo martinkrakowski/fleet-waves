@@ -478,6 +478,16 @@ describe('BackfillPlanLinksUseCase: refusals', () => {
       expect(links.calls).toEqual([]);
     }
   });
+
+  it('refuses forge-unavailable instead of throwing when the forge read itself rejects', async () => {
+    const throwing = makeHarness();
+    (throwing.forgeRead as FakeForgeRead).listMergedPullRequests = async () => {
+      throw new Error('transport blew up');
+    };
+    const result = await throwing.useCase.backfillPlanLinks(request({ apply: true }));
+    expect(result).toMatchObject({ outcome: 'refused', code: 'forge-unavailable' });
+    expect(throwing.links.calls).toEqual([]);
+  });
 });
 
 describe('BackfillPlanLinksUseCase: package reachability', () => {

@@ -21,7 +21,7 @@ import type {
   BackfillPlanLinksResult,
 } from '../ports/in/BackfillPlanLinksPort.in-port.js';
 import type { LinkPullRequestPort, LinkPullRequestResult } from '../ports/in/ImportLanePlanPort.in-port.js';
-import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, ListMergedPullRequestsResult } from '../ports/out/ForgeReadPort.out-port.js';
 import { MAX_MERGED_PULL_REQUESTS } from '../ports/out/ForgeReadPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/ProjectProfileReadPort.out-port.js';
@@ -127,10 +127,18 @@ export class BackfillPlanLinksUseCase implements BackfillPlanLinksPort {
       return refusal('store', 'the plan store refused the read');
     }
 
-    const merged = await listMergedPullRequests.call(this.deps.forgeRead, {
-      repository: forgeRepository,
-      limit,
-    });
+    // The forge read is a port boundary: even a port implementation that
+    // throws must not escape the use case — every failure is the typed
+    // `forge-unavailable` refusal, never a throw.
+    let merged: ListMergedPullRequestsResult;
+    try {
+      merged = await listMergedPullRequests.call(this.deps.forgeRead, {
+        repository: forgeRepository,
+        limit,
+      });
+    } catch {
+      return refusal('forge-unavailable', 'the merged pull request read refused to complete');
+    }
     if (merged.outcome !== 'listed') {
       return refusal('forge-unavailable', `the merged pull request read is unavailable (${merged.reason})`);
     }

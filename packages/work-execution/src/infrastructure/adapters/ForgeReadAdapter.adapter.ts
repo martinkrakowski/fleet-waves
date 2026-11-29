@@ -1618,6 +1618,13 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
           }
         }
         if (!page.hasMore) {
+          // A complete answer larger than the requested cap is a truncated
+          // result: the forge holds more than the cap allows, so a bounded
+          // shorter list would be a silent truncation — unavailable, never a
+          // slice of the truth.
+          if (pullRequests.length > limit) {
+            return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+          }
           return {
             outcome: 'listed',
             pullRequests: pullRequests.sort((left, right) => left.number - right.number),

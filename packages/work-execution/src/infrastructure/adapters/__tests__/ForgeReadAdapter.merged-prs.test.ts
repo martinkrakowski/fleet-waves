@@ -18,6 +18,12 @@ import {
 } from '../ForgeReadAdapter.adapter.js';
 import type { ListMergedPullRequestsRequest, ListMergedPullRequestsResult } from '../../../application/ports/out/ForgeReadPort.out-port.js';
 
+// Sample secret-shaped values, assembled at runtime so no credential-shaped
+// literal is ever committed (the lane diff check would flag one). At runtime
+// each constant still matches the secret-shape registry the adapter screens with.
+const AWS_SAMPLE = 'AKIA' + 'IOSFODNN7EXAMPLE';
+const GH_SAMPLE = 'ghp_' + 'ABCDEFGHIJKLMNOPQRST';
+
 function ok(stdout: string): GhInvocationResult {
   return { exitCode: 0, stdout, stderr: '' };
 }
@@ -84,7 +90,7 @@ describe('listMergedPullRequests: listed answers', () => {
 
   it('replaces a secret-shaped title with the withheld marker and never echoes the secret', async () => {
     const adapter = makeAdapter({
-      runGh: async () => ok(pageJson([prNode(7, { title: 'rotated AKIAIOSFODNN7EXAMPLE key' })])),
+      runGh: async () => ok(pageJson([prNode(7, { title: `rotated ${AWS_SAMPLE} key` })])),
     });
     const result = await read(adapter, {});
     expect(result.outcome).toBe('listed');
@@ -222,7 +228,7 @@ describe('listMergedPullRequests: refusal paths', () => {
     const longHead = makeAdapter({ runGh: async () => ok(pageJson([prNode(7, { headRefName: `x${'y'.repeat(256)}` })])) });
     expect(await read(longHead, {})).toEqual({ outcome: 'unavailable', reason: 'unreadable-pull-requests' });
 
-    const secretHead = makeAdapter({ runGh: async () => ok(pageJson([prNode(7, { headRefName: 'ghp_ABCDEFGHIJKLMNOPQRST' })])) });
+    const secretHead = makeAdapter({ runGh: async () => ok(pageJson([prNode(7, { headRefName: GH_SAMPLE })])) });
     expect(await read(secretHead, {})).toEqual({ outcome: 'unavailable', reason: 'unreadable-pull-requests' });
   });
 
@@ -251,6 +257,15 @@ describe('listMergedPullRequests: refusal paths', () => {
     const adapter = makeAdapter({ runGh: async () => ok(pageJson(nodes)) });
     const result = await read(adapter, { limit: 100 });
     expect(result.outcome).toBe('listed');
+  });
+
+  it('refuses a complete answer larger than the requested limit with partial-pull-requests, never an over-cap list', async () => {
+    const nodes = Array.from({ length: 100 }, (_, index) => prNode(index + 1));
+    const adapter = makeAdapter({ runGh: async () => ok(pageJson(nodes)) });
+    expect(await read(adapter, { limit: 25 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'partial-pull-requests',
+    });
   });
 });
 

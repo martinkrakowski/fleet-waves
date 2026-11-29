@@ -133,8 +133,14 @@ export type ProposeBackfillLinksResult =
 /** Prototype-polluting keys are refused by name, never matched dynamically. */
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
-/** The unit-id token alphabet: the id patterns' characters; everything else separates tokens. */
-const TOKEN_SEPARATOR = /[^A-Za-z0-9._-]+/;
+/**
+ * The unit-id token alphabet: the id patterns' characters, plus every Unicode
+ * letter or digit — a token is bounded on both sides by the string ends or a
+ * separator that is neither alphanumeric (Unicode-aware) nor one of `._-`, so
+ * `PV1é` is the single token `PV1é` (never `PV1`) and `PV1` never matches
+ * `PV10` or prose.
+ */
+const TOKEN_SEPARATOR = /[^\p{L}\p{N}._-]+/u;
 
 /** The link key separator: refused by every text check in this module, so it cannot collide. */
 const KEY_SEPARATOR = '\u0000';
@@ -539,20 +545,22 @@ export function proposeBackfillLinks(input: unknown, isProxy: IsProxy): ProposeB
   const { projectId, repository, plans, existingLinks, mergedPullRequests } = validated.input;
 
   // One id → candidates index built once, so a PR's match work is O(its own
-  // tokens) and never rescans every lane.
-  const candidatesById = new Map<string, BackfillCandidate[]>();
+  // tokens) and never rescans every lane. Deduplication per id is a Set of
+  // candidate keys, so building the index stays O(own keys) per insertion —
+  // never a scan of the accumulated list.
+  const candidatesById = new Map<string, Map<string, BackfillCandidate>>();
   for (const plan of plans) {
     for (const lane of plan.lanes) {
-      const ids = [lane.laneId, ...lane.aliases];
-      for (const id of ids) {
-        const known = candidatesById.get(id);
-        const candidate: BackfillCandidate = { planId: plan.planId, laneId: lane.laneId };
-        if (known === undefined) {
-          candidatesById.set(id, [candidate]);
-          continue;
+      const candidate: BackfillCandidate = { planId: plan.planId, laneId: lane.laneId };
+      const candidateKey = `${plan.planId}${KEY_SEPARATOR}${lane.laneId}`;
+      for (const id of [lane.laneId, ...lane.aliases]) {
+        let byKey = candidatesById.get(id);
+        if (byKey === undefined) {
+          byKey = new Map();
+          candidatesById.set(id, byKey);
         }
-        if (!known.some((entry) => entry.planId === candidate.planId && entry.laneId === candidate.laneId)) {
-          known.push(candidate);
+        if (!byKey.has(candidateKey)) {
+          byKey.set(candidateKey, candidate);
         }
       }
     }
@@ -595,7 +603,7 @@ export function proposeBackfillLinks(input: unknown, isProxy: IsProxy): ProposeB
       if (candidates === undefined) {
         return;
       }
-      for (const candidate of candidates) {
+      for (const candidate of candidates.values()) {
         const mapKey = `${candidate.planId}${KEY_SEPARATOR}${candidate.laneId}`;
         const known = matched.get(mapKey);
         if (known === undefined) {
