@@ -395,7 +395,10 @@ function validateBriefFields(
   // The runner agent (KF-7) is optional and frozen into the manifest with the
   // rest of the assignment; when present it must be a non-empty string of at
   // most 64 characters matching the allowed pattern.
-  const agent = request.modelAssignment.agent;
+  // SR5a: with `firstPassSeat: 'auto'` the whole assignment may be omitted —
+  // the committed seat supplies it — so the agent check only runs when an
+  // assignment is present. The optional read never throws on an omitted one.
+  const agent = request.modelAssignment?.agent;
   if (
     agent !== undefined &&
     (typeof agent !== 'string' ||
@@ -957,6 +960,10 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
         role: 'first-pass',
         ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
         ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
+        // The manifest freezes the request's seat plan, so the commit must
+        // select from that same plan; with a custom --seatPlan the catalogue's
+        // plan could name a different first-pass seat.
+        ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
       });
       if (committed.outcome === 'refused') {
         return {

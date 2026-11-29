@@ -25,7 +25,7 @@ import {
   selectSeat,
   type SameModelFamily,
 } from '../../domain/seat-selection.js';
-import type { SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
+import { SeatPlan, type SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
   CommitSeatSelectionPort,
@@ -242,6 +242,13 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
     if (isCorruptTicketStore(attemptsRead, projectWorkOrderIds, ticketRole, storedTicket)) {
       return raiseCorruption('a stored attempt already holds a ticket at or above the stored counter');
     }
+    // The pre-merge selection must see every implementer attempt of the
+    // project, not just the requested work order's: gatherSeatSelectionFacts
+    // scopes `facts.attempts` to the lane, which could miss an implementer
+    // model from another work order and select a same-family reviewer seat.
+    const projectAttempts = attemptsRead
+      .filter((attempt) => projectWorkOrderIds.has(attempt.workOrderId))
+      .sort((left, right) => left.createdAtIso.localeCompare(right.createdAtIso));
 
     // The gathered facts: the plan, the unhealthy seats and the unavailability
     // map (cooling, cooling-observed, busy). The corruption attention is this
@@ -284,7 +291,18 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
       }
       return refused('no-seat-plan', gathered.reason);
     }
-    const facts = gathered.facts;
+    let facts = gathered.facts;
+    // The request's seat plan (a custom `--seatPlan`) overrides the gathered
+    // catalogue plan: the frozen manifest carries the request plan, so the
+    // commit must select from that same plan or the committed seat could be
+    // absent from it. An invalid override is a refusal, never a fallback.
+    if (request.seatPlan !== undefined) {
+      const planCreated = SeatPlan.create(request.seatPlan);
+      if (!planCreated.success || planCreated.value === undefined) {
+        return refused('no-seat-plan', 'request seat plan is invalid');
+      }
+      facts = { ...facts, plan: planCreated.value };
+    }
 
     // One CAS per commit: the owned ticket is the counter the CAS read, and
     // the saved record carries ticket + 1 with the next revision. A conflict
@@ -360,7 +378,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         ? gatherKind === 'pre-merge'
           ? selectPreMergeSeat({
               seats,
-              attempts: facts.attempts,
+              attempts: projectAttempts,
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,

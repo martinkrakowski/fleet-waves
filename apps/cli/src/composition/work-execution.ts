@@ -106,6 +106,8 @@ import {
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
+  isSameModelFamily,
+  underlyingModelFamily,
   type AttemptOwnerDecisionAdapter,
   type OwnerDecisionAdapter,
 } from '@fleet/evidence-and-acceptance';
@@ -703,6 +705,11 @@ export function composeExecution(input: ComposeExecutionInput) {
     seatCatalog: new SeatCatalogAdapter(installationModel),
     workOrderRepo: workOrderRepository,
     attemptRepo: attemptRepository,
+    // The review and pre-merge selection needs the installation's model-family
+    // comparator; without it those paths would always answer exhausted with
+    // same-model-family-required even when eligible seats exist.
+    sameModelFamily: (left, right) =>
+      isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     seatsPolicy: resolveSeatsPolicy(installationModel?.policy),
     nowIso: () => new Date().toISOString(),
     // The corrupt-ticket-store attention item goes through the coordination

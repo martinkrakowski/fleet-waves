@@ -22,6 +22,12 @@ export interface CommitSeatSelectionRequest {
   readonly attemptId?: string;
   readonly kind?: CommitSeatReviewKind;
   readonly round?: number;
+  /**
+   * The request's own seat plan (e.g. a custom `--seatPlan`). When present
+   * the commit selects from this plan instead of the catalogue's, so the
+   * committed seat is always a seat of the plan the frozen manifest carries.
+   */
+  readonly seatPlan?: unknown;
 }
 
 export type CommitSeatSelectionResult =
