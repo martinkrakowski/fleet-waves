@@ -329,12 +329,12 @@ function isPlainNonArrayObject(value: unknown): value is Record<string, unknown>
  * and every key is in the required set). O(own keys): one enumeration.
  */
 function hasExactKeys(record: Record<string, unknown>, required: ReadonlySet<string>): boolean {
-  const keys = Reflect.ownKeys(record);
+  const keys = Object.keys(record);
   if (keys.length !== required.size) {
     return false;
   }
   for (const key of keys) {
-    if (typeof key !== 'string' || POLLUTING_KEYS.has(key) || !required.has(key)) {
+    if (POLLUTING_KEYS.has(key) || !required.has(key)) {
       return false;
     }
   }
@@ -414,8 +414,8 @@ export function mintGateReceiptFromVmExit(
     // One enumeration: a polluting key, an unexpected key (including `fresh`
     // or any attempt-reported field) is 'invalid-input'; a missing required
     // key carries its field-specific reason.
-    for (const key of Reflect.ownKeys(observation)) {
-      if (typeof key !== 'string' || POLLUTING_KEYS.has(key) || !OBSERVATION_REQUIRED_KEY_SET.has(key)) {
+    for (const key of Object.keys(observation)) {
+      if (POLLUTING_KEYS.has(key) || !OBSERVATION_REQUIRED_KEY_SET.has(key)) {
         return refusedMint('invalid-input');
       }
     }
