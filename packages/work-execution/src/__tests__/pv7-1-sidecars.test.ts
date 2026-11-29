@@ -113,10 +113,9 @@ describe('pv7-1 on-disk plan sidecars', () => {
     expect(findDuplicateMergedPr(sidecarPaths)).toEqual([]);
   });
 
-  it('refuses a duplicate mergedPr across sidecars instead of overwriting or dropping an entry', () => {
+  it('the duplicate check reports a pull request claimed by two sidecars, naming both paths', () => {
     // Two synthetic carriers claiming the same pull request: the check must
-    // name the duplicate and keep both claiming paths, so one PR can never
-    // silently link to two lanes.
+    // report the duplicate and keep both claiming paths.
     const duplicateCarriers = [
       {
         path: 'docs/planning/2026-10-27_work-board.workbook.json',

@@ -204,7 +204,7 @@
     {
       "id": "TD-D1",
       "question": "What counts as a to-do?",
-      "default": "Open owner items of every kind, plus owner questions in state open that no item references. An owner-waiting park appears only through its recorded owner item; a park without one stays the board's badge, with a count and link on the list. rejected, expired and answered-without-a-choice questions are",
+      "default": "Open owner items of every kind, plus open owner questions that no item references. A park appears only through its recorded owner item. Rejected, expired and answered-without-a-choice questions are left off; derived rows are never stored.",
       "state": "decided"
     },
     {

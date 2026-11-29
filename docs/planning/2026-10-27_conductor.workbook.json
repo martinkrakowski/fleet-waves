@@ -236,7 +236,8 @@
       "packages": ["work-execution", "cli"],
       "sharedFiles": ["apps/cli/src/composition.ts"],
       "tier": 2,
-      "after": ["K11b"]
+      "after": ["K11b"],
+      "decisions": ["D14"]
     },
     {
       "laneId": "KW1",
@@ -258,7 +259,8 @@
       "scope": "removeWorktree: containment, re-check of HEAD, branch, status, lock file and in-progress operations and git worktree remove in one executor call; ships only with the hold refusal KW2 verified; never --force, no branch change, no prune",
       "packages": ["work-execution"],
       "tier": 2,
-      "after": ["KW2"]
+      "after": ["KW2"],
+      "decisions": ["D17"]
     },
     {
       "laneId": "KW4a",
@@ -272,7 +274,8 @@
       "scope": "The repair: worktree hold, re-read of every fact, removeWorktree, keyed intent and result, caps and pass budget, worktree-remove-failed; verifies the busy-worktree check covers a hold with no attempt; fault-injection tests",
       "packages": ["work-execution"],
       "tier": 2,
-      "after": ["KW4a", "KW3"]
+      "after": ["KW4a", "KW3"],
+      "decisions": ["D17"]
     },
     {
       "laneId": "KWp",
@@ -295,7 +298,8 @@
       "packages": ["cli"],
       "sharedFiles": ["apps/cli/src/composition.ts"],
       "tier": 2,
-      "after": ["KW5a", "KW4b", "KWp"]
+      "after": ["KW5a", "KW4b", "KWp"],
+      "decisions": ["D17"]
     },
     {
       "laneId": "KW6",

@@ -70,37 +70,37 @@
       "id": "D-VZ2",
       "question": "Cap on the gauge",
       "default": "Store maxActiveRuns, passConcurrency, and dispatchStaggerMs on the trace only. Do not read profile maxConcurrentLanes",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ3",
       "question": "Wire DTO",
       "default": "Drop holder, ssh alias, port, transport, and worktree path. Keep host-name aliases. Lease holder stays off this wire even though a later A-R card may show it",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ4",
       "question": "Feed",
       "default": "30s poll. A lane-run feed kind waits until the stores emit signals",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ5",
       "question": "Where SVG lives",
       "default": "Page-local until a second consumer exists",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ6",
       "question": "Trace-write failure",
       "default": "The pass still completes. The adapter returns not-recorded; the CLI prints one line",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ7",
       "question": "Re-home",
       "default": "Slices 1–3 are A-R-1 (GET /v1/runs + admission block). Slice 4 is W7a-1 (/conductor as W7a's nav entry). Passes stay GET /v1/runs/passes",
-      "state": "open"
+      "state": "decided"
     },
     {
       "id": "D-VZ8",
@@ -112,7 +112,7 @@
       "id": "D-VZ9",
       "question": "Where the trace is written",
       "default": "CLI eachPass of conductor run --live only. The use case is untouched. Dry-run writes nothing",
-      "state": "open"
+      "state": "decided"
     }
   ]
 }
