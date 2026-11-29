@@ -386,6 +386,11 @@ function refuseUnlessBoundedId(
  * `types.isProxy` from `node:util`); it is never a field of an options
  * object, and the snapshot refuses function values.
  *
+ * Trust precondition: `hostObservation` must be produced by the host-side
+ * driver from the fresh VM's own exit status, never forwarded from anything
+ * the attempt reported; this pure function converts the exit code and binds
+ * the receipt to the seal, and cannot itself prove where the value came from.
+ *
  * Cost bound: O(own keys) over the `VM_OBSERVATION_LIMITS`-bounded
  * observation (6 nodes, 5 keys) and the `FRESHNESS_SOURCE_LIMITS`-bounded
  * freshness source (76 nodes, at most 64 consumed ids), one snapshot pass
