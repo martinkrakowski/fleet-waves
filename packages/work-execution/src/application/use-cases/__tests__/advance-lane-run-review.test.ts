@@ -53,6 +53,7 @@ import type {
 import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '../../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentRequest } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
 import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
+import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import { appendRunIntent, appendRunResult } from '../advance-lane-run/step-context.js';
 import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
@@ -2779,5 +2780,178 @@ describe('fix prepare reads the archived failed gate tails (GD2)', () => {
       expect(harness.briefProse[0]).not.toContain('Failed gate output tail');
       expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[gate] command 1: corepack yarn build — fail, exit 1']);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SR4a2: the review seat fact over the shared seat gathering
+// (gather-seat-selection-facts.ts) keeps D10, RM2 and PMR1, and the preview
+// derives the same seat from the same records.
+// ---------------------------------------------------------------------------
+
+describe('SR4a2 — reviewFactsOf over the shared seat gathering', () => {
+  it('an agy fix round counts by its bound seat model, blocking a same-family review seat (§3.5.6)', () => {
+    const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+    const agyFix: AttemptRecord = {
+      ...collectedAttempt(COMMIT_B),
+      id: 'attempt-fix-agy',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      runner: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'review-model-1',
+        tool: 'agy',
+        variant: null,
+        agent: null,
+      },
+    };
+    // review-model-1 shares a family with the agy fix round's bound model, so
+    // the review seat moves past rev-1 to rev-2.
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', [], HEAD12_B, [
+      collectedAttempt(COMMIT_B),
+      agyFix,
+    ]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    // Without the agy round, rev-1 is eligible at round 0.
+    const without = reviewFactsOf(ctx, runRecord(), 'code-review', [], HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(without.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('keeps RM2 and the D10 pin yield: a pin on an exhausted seat yields to normal selection', () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const failedKey = reviewKey('code-review', 1, HEAD12_A);
+    const unknown1 = reviewKey('code-review', 1, HEAD12_B, 1);
+    const unknown2 = reviewKey('code-review', 1, HEAD12_B, 2);
+    const entries = [
+      laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown1, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown1, 'completed', 'review-unknown', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown2, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown2, 'completed', 'review-unknown', NOW),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    expect(facts.codeReview.exhaustedSeatIndexes).toEqual([1]);
+  });
+
+  it('keeps the PMR1 pre-merge re-check: a stale pin conflicts with a new same-family implementer', () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const preMergeKey = reviewKey('pre-merge', 0, HEAD12_A);
+    const entries = [
+      laneRunIntentEntry(mint(), RUN_ID, preMergeKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, preMergeKey, 'completed', 'review-failed', NOW),
+    ];
+    // The fix round added an implementer whose model is rev-1's family.
+    const agyFix: AttemptRecord = {
+      ...collectedAttempt(COMMIT_B),
+      id: 'attempt-fix-agy',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      runner: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'review-model-1',
+        tool: 'agy',
+        variant: null,
+        agent: null,
+      },
+    };
+    expect(
+      reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [
+        collectedAttempt(COMMIT_B),
+        agyFix,
+      ]).reviewSeat,
+    ).toEqual({ ok: false });
+    // The pin is fresh when no implementer shares rev-1's family.
+    expect(
+      reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [collectedAttempt(COMMIT_B)])
+        .reviewSeat,
+    ).toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('the preview and the review seat fact name the same seat at the same instant', async () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const attempt = collectedAttempt(COMMIT_B);
+    // Bounded lane state: D10 pins seat 1 (a review-failed on an earlier
+    // head), RM2 exhausts seat 1 at the current head, and a stop-timeout is
+    // journalled for the round. Rotation is off (policy.seats.rotate: []),
+    // nothing cools, nothing is unhealthy or busy.
+    const failedKey = reviewKey('code-review', 1, HEAD12_A);
+    const unknown1 = reviewKey('code-review', 1, HEAD12_B, 1);
+    const unknown2 = reviewKey('code-review', 1, HEAD12_B, 2);
+    const dispatchKey = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null, retry: null,
+    });
+    const stopKey = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'stop', seatIndex: 0, attemptOrdinal: null, head12: null, retry: null,
+    });
+    expect(dispatchKey.ok && stopKey.ok).toBe(true);
+    if (!dispatchKey.ok || !stopKey.ok) {
+      throw new Error('fixture must build step keys');
+    }
+    const entries = [
+      laneRunIntentEntry(mint(), RUN_ID, dispatchKey.key, attempt.id, NOW),
+      laneRunResultEntry(mint(), RUN_ID, dispatchKey.key, 'completed', 'dispatch-started', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, stopKey.key, attempt.id, NOW),
+      laneRunResultEntry(mint(), RUN_ID, stopKey.key, 'completed', 'stop-timeout', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown1, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown1, 'completed', 'review-unknown', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown2, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown2, 'completed', 'review-unknown', NOW),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [attempt]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+
+    const preview = new PreviewSeatSelectionUseCase({
+      seatCatalog: {
+        readSeatCatalog: () => ({ outcome: 'ok', catalog: {} }),
+        readSeatPlan: () => ({ plan: REVIEW_SEAT_PLAN }),
+      },
+      workOrderRepo: {
+        findWorkOrderById: async (id) => (id === 'wo-example-1' ? WORK_ORDER : null),
+        listWorkOrdersByProject: async () => [WORK_ORDER],
+      },
+      attemptRepo: {
+        listAttemptsByWorkOrder: async () => [attempt],
+        listAllAttempts: async () => [attempt],
+      },
+      hosts: [],
+      nowIso: () => NOW,
+      laneRunJournal: { listForRun: async () => entries },
+      runId: RUN_ID,
+      sameModelFamily: sameFamily,
+    });
+    const result = await preview.execute({
+      projectId: 'project-example-1',
+      role: 'review',
+      kind: 'code-review',
+      workOrderId: 'wo-example-1',
+      round: 0,
+      nowIso: NOW,
+    });
+    // The D10 pin (seat 1) is RM2-exhausted at this head, so both readers
+    // yield to normal selection and name rev-1.
+    expect(result).toMatchObject({ outcome: 'selected', seatIndex: 0 });
+    expect(result.outcome === 'selected' && result.seat.id).toBe('rev-1');
+    expect(facts.reviewSeat.ok ? facts.reviewSeat.seatIndex : -1).toBe(
+      result.outcome === 'selected' ? result.seatIndex : -2,
+    );
   });
 });
