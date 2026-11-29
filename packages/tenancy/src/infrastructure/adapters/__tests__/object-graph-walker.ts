@@ -350,7 +350,8 @@ export function walkRepositoryInstances(
     // keys and values, and Set values, are offered through the same depth,
     // Proxy and budget guards as descriptor values.
     if (isRealMap(node)) {
-      for (const [key, value] of node) {
+      // Built-in iterator, so an own `Symbol.iterator` on the node never runs.
+      for (const [key, value] of Map.prototype.entries.call(node)) {
         for (const candidate of [key, value]) {
           if (!chargeEdge()) {
             return { ok: false, reason: 'node-budget-exhausted' };
@@ -362,7 +363,7 @@ export function walkRepositoryInstances(
         }
       }
     } else if (isRealSet(node)) {
-      for (const value of node) {
+      for (const value of Set.prototype.values.call(node)) {
         if (!chargeEdge()) {
           return { ok: false, reason: 'node-budget-exhausted' };
         }

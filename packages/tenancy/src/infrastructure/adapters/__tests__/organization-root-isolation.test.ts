@@ -416,6 +416,21 @@ describe('composed organisation root isolation (FC4B)', () => {
     });
   });
 
+  it('walks a Map and a Set with throwing own Symbol.iterator properties without invoking them', () => {
+    let iteratorCalls = 0;
+    const hostile = (): never => {
+      iteratorCalls += 1;
+      throw new Error('hostile iterator');
+    };
+    const map = new Map([['k', { v: 1 }]]);
+    Object.defineProperty(map, Symbol.iterator, { value: hostile });
+    const set = new Set([{ v: 2 }]);
+    Object.defineProperty(set, Symbol.iterator, { value: hostile });
+    const result = walkRepositoryInstances({ map, set }, isProxy);
+    expect(result.ok).toBe(true);
+    expect(iteratorCalls).toBe(0);
+  });
+
   it('terminates cleanly on cyclic object graphs using the visited set', () => {
     const a: Record<string, unknown> = { name: 'a' };
     const b: Record<string, unknown> = { name: 'b' };
