@@ -199,6 +199,35 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
     ).toBeNull();
   });
 
+  it('never invokes a getter on the record or on the target', () => {
+    let getterRuns = 0;
+    const getterRecord: Record<string, unknown> = { ...record('stalled') };
+    Object.defineProperty(getterRecord, 'requestId', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return REQUEST_ID;
+      },
+    });
+    const getterTarget: Record<string, unknown> = {};
+    Object.defineProperty(getterTarget, 'attemptId', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return 'attempt-example-1';
+      },
+    });
+    expect(build(getterRecord)).toBeNull();
+    expect(build(record('stalled', { target: getterTarget as never }))).toBeNull();
+    expect(getterRuns).toBe(0);
+  });
+
+  it('returns null for a target key that is not the one the request kind names', () => {
+    expect(build(record('stalled', { kind: 'prepare-fix', target: { runId: 'run-example-1' } as never }))).toBeNull();
+    expect(build(record('stalled', { kind: 'resume-run', target: { attemptId: 'attempt-example-1' } as never }))).toBeNull();
+    expect(build(record('stalled', { kind: 'start-lane-run', target: { attemptId: 'attempt-example-1' } as never }))).toBeNull();
+  });
+
   it('returns null without throwing for a throwing getter or a throwing Proxy trap (item 1)', () => {
     // A record whose requestId is a throwing accessor: the getter is never
     // run; the field read fails closed and the body is refused with null.
@@ -309,15 +338,15 @@ describe('emitOrchestratorRequestTransitionNotices through the real ports (O10)'
   });
 
   it('raises the stalled item for each target shape with the matching subject and work-order id', async () => {
-    const cases: Array<[OrchestratorRequestRecord['target'], string, string | null]> = [
-      [{ attemptId: 'attempt-example-1' }, 'attempt', null],
-      [{ workOrderId: 'wo-example-1' }, 'work-order', 'wo-example-1'],
-      [{ runId: 'run-example-1' }, 'run', null],
+    const cases: Array<[OrchestratorRequestRecord['target'], OrchestratorRequestKind, string, string | null]> = [
+      [{ attemptId: 'attempt-example-1' }, 'prepare-fix', 'attempt', null],
+      [{ workOrderId: 'wo-example-1' }, 'start-lane-run', 'work-order', 'wo-example-1'],
+      [{ runId: 'run-example-1' }, 'resume-run', 'run', null],
     ];
-    for (const [target, subjectKind, workOrderId] of cases) {
+    for (const [target, kind, subjectKind, workOrderId] of cases) {
       const attention = realAttentionRecorder();
       const result = await emitOrchestratorRequestTransitionNotices(
-        record('stalled', { target }),
+        record('stalled', { kind, target }),
         types.isProxy,
         { recordAttentionItem: attention.port },
       );
@@ -504,6 +533,7 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
       { 0: 'attempt-example-1', length: 1 },
       ['attempt-example-1'],
       polluted,
+      { runId: 'run-example-1' },
     ];
     for (const target of badTargets) {
       const { port, messages } = realNotifier();
@@ -574,7 +604,7 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
 
   it('emitSavedRequestTransitionNotices is reachable from the use-cases subpath and notifies a valid record', async () => {
     const { port, messages } = realNotifier();
-    const result = await emitSavedRequestTransitionNotices(record('claimed'), { ownerNotification: port });
+    const result = await emitSavedRequestTransitionNotices(record('claimed'), types.isProxy, { ownerNotification: port });
     expect(result.notification).toEqual({ status: 'notified', trigger: 'request-claimed' });
     expect(messages).toHaveLength(1);
   });
@@ -582,7 +612,7 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
   it('emitSavedRequestTransitionNotices refuses a malformed record and sends nothing', async () => {
     const { port, messages } = realNotifier();
     for (const bad of [null, 'record', record('claimed', { requestId: 'a/b' })]) {
-      const result = await emitSavedRequestTransitionNotices(bad as never, { ownerNotification: port });
+      const result = await emitSavedRequestTransitionNotices(bad as never, types.isProxy, { ownerNotification: port });
       expect(result).toEqual({
         notification: { status: 'refused', reason: 'invalid-request-record' },
         attention: { status: 'skipped' },
@@ -735,7 +765,10 @@ function reconcileRequest(): OrchestratorRequestRecord {
   return created.value.toRecord();
 }
 
-function reconcileUseCase(notifier: OwnerNotificationPort): {
+function reconcileUseCase(
+  notifier: OwnerNotificationPort,
+  withProxyDetector = true,
+): {
   useCase: ReconcileOrchestratorRequestUseCase;
   repo: InMemoryRequestRepo;
 } {
@@ -771,6 +804,7 @@ function reconcileUseCase(notifier: OwnerNotificationPort): {
       return () => `01JC${String(counter++).padStart(22, '0')}`;
     })(),
     ownerNotification: notifier,
+    ...(withProxyDetector ? { isProxy: types.isProxy } : {}),
   });
   return { useCase, repo };
 }
@@ -788,6 +822,19 @@ describe('ReconcileOrchestratorRequestUseCase notice wiring (O10)', () => {
     expect(claimed).toEqual({ outcome: 'claimed', requestId: REQUEST_ID, revision: 2, fence: 1 });
     expect(messages).toHaveLength(1);
     expect(messages[0].body).toBe(`Request ${REQUEST_ID} claimed: an orchestrator is handling it`);
+  });
+
+  it('sends no notice, and still saves, when no proxy detector is wired', async () => {
+    const { port, messages } = realNotifier();
+    const { useCase, repo } = reconcileUseCase(port, false);
+    await repo.save(reconcileRequest(), 0);
+    const claimed = await useCase.execute('claim', {
+      requestId: REQUEST_ID,
+      orchestratorId: ORCH,
+      expectedRevision: 1,
+    });
+    expect(claimed).toEqual({ outcome: 'claimed', requestId: REQUEST_ID, revision: 2, fence: 1 });
+    expect(messages).toHaveLength(0);
   });
 
   it('ignores a throwing ownerNotification and still returns the saved reconcile outcome', async () => {

@@ -13,7 +13,7 @@
  * paths, hosts, journal detail or error messages.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, type IsProxy } from '@fleet/shared';
 
 import {
   OrchestratorRequest,
@@ -61,6 +61,8 @@ export interface ReconcileOrchestratorRequestDependencies {
   readonly mintEntryId: () => string;
   /** Optional owner notification on a saved transition; its failure is never reconciliation's. */
   readonly ownerNotification?: Pick<OwnerNotificationPort, 'notifyOwner'>;
+  /** The proxy detector the notice emitter reads saved records through; without it no notice is sent. */
+  readonly isProxy?: IsProxy;
   /** Optional AM3b attention-item recording on a saved `stalled` transition; likewise best-effort. */
   readonly recordAttentionItem?: Pick<RecordAttentionItemPort, 'recordAttentionItem'>;
 }
@@ -785,7 +787,11 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
    */
   private async emitTransitionNotices(request: OrchestratorRequestRecord): Promise<void> {
     try {
-      await emitSavedRequestTransitionNotices(request, {
+      const isProxy = this.deps?.isProxy;
+      if (isProxy === undefined) {
+        return;
+      }
+      await emitSavedRequestTransitionNotices(request, isProxy, {
         ownerNotification: this.deps?.ownerNotification,
         recordAttentionItem: this.deps?.recordAttentionItem,
       });

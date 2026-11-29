@@ -19,6 +19,7 @@ import {
 } from '../../domain/orchestrator-session-records.js';
 import {
   ORCHESTRATOR_REQUEST_STATES,
+  ORCHESTRATOR_REQUEST_TARGET_KEY,
   type OrchestratorRequestRecord,
   type OrchestratorRequestState,
 } from '../../domain/orchestrator-request-records.js';
@@ -132,13 +133,25 @@ function ownKeysSafely(target: object): readonly string[] | null {
  */
 function targetSubject(
   target: object,
+  kind: string,
 ): { readonly subjectKey: 'attemptId' | 'workOrderId' | 'runId'; readonly ref: string } | null {
   const keys = ownKeysSafely(target);
   if (keys === null || keys.length !== 1) {
     return null;
   }
   const subjectKey = keys[0];
-  if (subjectKey !== 'attemptId' && subjectKey !== 'workOrderId' && subjectKey !== 'runId') {
+  if (
+    subjectKey !== 'attemptId' &&
+    subjectKey !== 'workOrderId' &&
+    subjectKey !== 'runId'
+  ) {
+    return null;
+  }
+  // The key must be the one this request kind names, never another subject kind.
+  if (
+    !Object.hasOwn(ORCHESTRATOR_REQUEST_TARGET_KEY, kind) ||
+    ORCHESTRATOR_REQUEST_TARGET_KEY[kind as keyof typeof ORCHESTRATOR_REQUEST_TARGET_KEY] !== subjectKey
+  ) {
     return null;
   }
   const ref = readDataField(target, subjectKey);
@@ -198,7 +211,7 @@ function buildRequestStalledAttentionBodyInner(
   if (target === null || typeof target !== 'object' || Array.isArray(target)) {
     return null;
   }
-  const subject = targetSubject(target);
+  const subject = targetSubject(target, kind);
   if (subject === null) {
     return null;
   }
@@ -289,7 +302,7 @@ function validateRequestRecordSnapshotInner(value: unknown): OrchestratorRequest
   // A stalled record with a wrong-shaped target stays reachable so the
   // attention step can refuse it as `invalid-target`; every other state
   // carries a well-formed target or is an invalid record.
-  if (state !== 'stalled' && targetSubject(target) === null) {
+  if (state !== 'stalled' && targetSubject(target, kind) === null) {
     return null;
   }
   return record as unknown as OrchestratorRequestRecord;
@@ -303,14 +316,18 @@ function validateRequestRecordSnapshotInner(value: unknown): OrchestratorRequest
  */
 export async function emitSavedRequestTransitionNotices(
   record: OrchestratorRequestRecord,
+  isProxy: IsProxy,
   deps?: OrchestratorRequestNoticeDependencies,
 ): Promise<OrchestratorRequestNoticeResult> {
-  // The record comes from the caller, but the emitter stays total: the same
-  // bounded validation decides, so no caller shape can make it throw.
-  const validated = validateRequestRecordSnapshot(record);
-  if (validated === null) {
-    return INVALID_RECORD_RESULT;
-  }
+  // Even a saved domain record is read only through the snapshot, so no Proxy
+  // trap or getter runs and no caller shape can make this throw.
+  return emitOrchestratorRequestTransitionNotices(record, isProxy, deps);
+}
+
+async function emitForValidatedRecord(
+  validated: OrchestratorRequestRecord,
+  deps?: OrchestratorRequestNoticeDependencies,
+): Promise<OrchestratorRequestNoticeResult> {
   let notification: OrchestratorRequestNoticeResult['notification'] = { status: 'skipped' };
   let attention: OrchestratorRequestNoticeResult['attention'] = { status: 'skipped' };
 
@@ -391,5 +408,5 @@ export async function emitOrchestratorRequestTransitionNotices(
   if (validated === null) {
     return INVALID_RECORD_RESULT;
   }
-  return emitSavedRequestTransitionNotices(validated, deps);
+  return emitForValidatedRecord(validated, deps);
 }
