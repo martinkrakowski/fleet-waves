@@ -73,6 +73,9 @@ const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-
 /** Longest worktree root accepted; longer values are refused unread. */
 const MAX_WORKTREE_ROOT_LENGTH = 4096;
 
+/** Longest probe-result reason accepted for display; longer or unprintable reasons are unreadable. */
+const MAX_REASON_LENGTH = 300;
+
 /** Longest version string accepted; longer answers are treated as unusable. */
 const MAX_VERSION_LENGTH = 100;
 
@@ -406,7 +409,12 @@ export function readGateToolchainResult(raw: unknown): GateToolchainProbeResult 
     if (outcome !== 'pass' && outcome !== 'fail' && outcome !== 'unknown') {
       return undefined;
     }
-    if (typeof reason !== 'string' || reason === '') {
+    if (
+      typeof reason !== 'string' ||
+      reason === '' ||
+      reason.length > MAX_REASON_LENGTH ||
+      UNPRINTABLE.test(reason)
+    ) {
       return undefined;
     }
     let node: string | undefined;

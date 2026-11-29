@@ -740,3 +740,11 @@ describe('gateToolchainVerdict and readGateToolchainResult', () => {
     expect(failDetail).toContain('via lane-host');
   });
 });
+
+describe('readGateToolchainResult reason hygiene', () => {
+  it('rejects a reason that carries a control character or exceeds the display bound', () => {
+    expect(readGateToolchainResult({ outcome: 'fail', reason: 'line one\nline two' })).toBeUndefined();
+    expect(readGateToolchainResult({ outcome: 'fail', reason: 'x'.repeat(301) })).toBeUndefined();
+    expect(readGateToolchainResult({ outcome: 'fail', reason: 'node is missing' })).toMatchObject({ outcome: 'fail' });
+  });
+});
