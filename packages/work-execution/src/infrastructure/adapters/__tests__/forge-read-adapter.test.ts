@@ -1018,6 +1018,24 @@ describe('readBaseBranchCiState', () => {
     expect(expectedStatus).toMatchObject({ state: 'pending' });
   });
 
+  it('returns unreadable-ci for an in-flight check carrying a conclusion or an unknown status, never pending', async () => {
+    for (const [status, conclusion] of [
+      ['IN_PROGRESS', 'FAILURE'],
+      ['QUEUED', 'SUCCESS'],
+      ['MYSTERY', null],
+    ] as const) {
+      const result = await readBaseCi({
+        runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', status, conclusion)] }), stderr: '' }).runGh,
+      });
+      expect(result).toEqual({ outcome: 'unavailable', reason: 'unreadable-ci' });
+    }
+    // A queued check with no conclusion is still pending.
+    const queued = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'QUEUED', null)] }), stderr: '' }).runGh,
+    });
+    expect(queued).toMatchObject({ state: 'pending' });
+  });
+
   it('returns not-found when the ref is missing on page 0', async () => {
     const result = await readBaseCi({
       runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ ref: null }), stderr: '' }).runGh,

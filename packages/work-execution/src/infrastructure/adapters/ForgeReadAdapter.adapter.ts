@@ -983,6 +983,8 @@ function baseCiPageCursor(
   return null;
 }
 
+const IN_FLIGHT_CHECK_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']);
+
 /** Fold one required CheckRun node into the state; `false` when unreadable. */
 function foldCheckRunNode(record: Record<string, unknown>, state: BaseBranchCiFoldState, requiredSet: ReadonlySet<string>): boolean {
   const name = record.name;
@@ -995,6 +997,12 @@ function foldCheckRunNode(record: Record<string, unknown>, state: BaseBranchCiFo
     return true;
   }
   if (status !== 'COMPLETED') {
+    // A known in-flight status with no conclusion is pending; an unknown
+    // status, or an in-flight status that already carries a conclusion, is an
+    // inconsistent read and is unreadable rather than a downgrade of a result.
+    if (conclusion !== null || !IN_FLIGHT_CHECK_STATUSES.has(status)) {
+      return false;
+    }
     state.hasPending = true;
     return true;
   }
