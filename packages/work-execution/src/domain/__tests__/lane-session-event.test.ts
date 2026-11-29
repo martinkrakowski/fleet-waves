@@ -2,6 +2,8 @@ import { types } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
+import type { IsProxy } from '@fleet/shared';
+
 import {
   createLaneSessionGapEvent,
   formatLaneSessionCursor,
@@ -541,7 +543,7 @@ describe('lane session cursors', () => {
   it('round-trips format then parse for both source kinds', () => {
     for (const kind of LANE_SESSION_SOURCE_KINDS) {
       for (const seq of [0, 1, 4095, Number.MAX_SAFE_INTEGER]) {
-        const formatted = formatLaneSessionCursor({ kind }, seq);
+        const formatted = formatLaneSessionCursor({ kind }, seq, isProxy);
         expect(formatted.ok).toBe(true);
         if (formatted.ok) {
           const parsed = parseLaneSessionCursor(formatted.cursor);
@@ -552,13 +554,13 @@ describe('lane session cursors', () => {
   });
 
   it('formats cursor text as kind:seq', () => {
-    expect(formatLaneSessionCursor({ kind: 'runner' }, 12)).toEqual({ ok: true, cursor: 'runner:12' });
+    expect(formatLaneSessionCursor({ kind: 'runner' }, 12, isProxy)).toEqual({ ok: true, cursor: 'runner:12' });
   });
 
   it('refuses formatting an unknown source kind as invalid-source', () => {
-    expect(formatLaneSessionCursor({ kind: 'other' }, 1)).toEqual({ ok: false, reason: 'invalid-source' });
-    expect(formatLaneSessionCursor(null, 1)).toEqual({ ok: false, reason: 'invalid-source' });
-    expect(formatLaneSessionCursor('runner', 1)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(formatLaneSessionCursor({ kind: 'other' }, 1, isProxy)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(formatLaneSessionCursor(null, 1, isProxy)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(formatLaneSessionCursor('runner', 1, isProxy)).toEqual({ ok: false, reason: 'invalid-source' });
   });
 
   it('reads the format source kind through its descriptor and never runs a getter', () => {
@@ -569,20 +571,48 @@ describe('lane session cursors', () => {
         return 'runner';
       },
     };
-    expect(formatLaneSessionCursor(source, 1)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(formatLaneSessionCursor(source, 1, isProxy)).toEqual({ ok: false, reason: 'invalid-source' });
     expect(getterRuns).toBe(0);
   });
 
   it('returns a typed refusal when the format source is a revoked Proxy', () => {
     const { proxy, revoke } = Proxy.revocable({ kind: 'runner' }, {});
     revoke();
-    expect(() => formatLaneSessionCursor(proxy, 1)).not.toThrow();
-    expect(formatLaneSessionCursor(proxy, 1)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(() => formatLaneSessionCursor(proxy, 1, isProxy)).not.toThrow();
+    expect(formatLaneSessionCursor(proxy, 1, isProxy)).toEqual({ ok: false, reason: 'invalid-source' });
+  });
+
+  it('refuses a Proxy whose descriptor trap forges a valid enumerable kind, and never runs the trap', () => {
+    let trapRuns = 0;
+    const forgingProxy = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor(target, key) {
+          trapRuns += 1;
+          if (key === 'kind') {
+            return { value: 'runner', writable: true, enumerable: true, configurable: true };
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      },
+    );
+    expect(formatLaneSessionCursor(forgingProxy, 1, isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-source',
+    });
+    expect(trapRuns).toBe(0);
+  });
+
+  it('refuses a non-function format detector as invalid-source', () => {
+    expect(formatLaneSessionCursor({ kind: 'runner' }, 1, undefined as unknown as IsProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-source',
+    });
   });
 
   it('refuses formatting a non-safe or negative seq as invalid-seq', () => {
     for (const seq of [-1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(formatLaneSessionCursor({ kind: 'runner' }, seq)).toEqual({ ok: false, reason: 'invalid-seq' });
+      expect(formatLaneSessionCursor({ kind: 'runner' }, seq, isProxy)).toEqual({ ok: false, reason: 'invalid-seq' });
     }
   });
 

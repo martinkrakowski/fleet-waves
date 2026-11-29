@@ -367,8 +367,10 @@ export function createLaneSessionGapEvent(input: unknown, isProxy: IsProxy): Lan
 
 /**
  * Reads `kind` off `source` through its own property descriptor, so no getter
- * ever runs and a revoked Proxy that throws during reflection becomes a typed
- * refusal instead of a propagated error. Cost: O(1) — one descriptor read.
+ * ever runs. The caller must already have refused Proxies with the trusted
+ * `isProxy` detector: reflection alone cannot detect a Proxy, because a
+ * Proxy's `getOwnPropertyDescriptor` trap runs during the read and can forge
+ * any descriptor. Cost: O(1) — one descriptor read.
  */
 function readSourceKind(source: object): { ok: true; kind: unknown } | { ok: false } {
   let descriptor: PropertyDescriptor | undefined;
@@ -384,21 +386,33 @@ function readSourceKind(source: object): { ok: true; kind: unknown } | { ok: fal
 }
 
 /**
- * Formats a cursor as `${kind}:${seq}`. Cost: O(1) — the source kind is
- * checked against the 2-element tuple and `seq` with `Number.isSafeInteger`;
- * `kind` is read through its property descriptor, so a getter never runs and
- * a revoked Proxy is a typed refusal.
+ * Formats a cursor as `${kind}:${seq}`. Cost: O(1) — the trusted `isProxy`
+ * detector (production: `types.isProxy`; required, never defaulted, per the
+ * shared hostile-input rule) refuses any Proxy before reflection; then the
+ * source kind is checked against the 2-element `LANE_SESSION_SOURCE_KINDS`
+ * tuple and `seq` with `Number.isSafeInteger`. `kind` is read through its
+ * property descriptor, so a getter never runs. A Proxy — including one whose
+ * `getOwnPropertyDescriptor` trap would forge a valid enumerable `kind` — a
+ * revoked Proxy (which can make even the detector throw), and a non-function
+ * or throwing detector are all typed `'invalid-source'` refusals.
  */
-export function formatLaneSessionCursor(source: unknown, seq: unknown): LaneSessionCursorFormat {
+export function formatLaneSessionCursor(source: unknown, seq: unknown, isProxy: IsProxy): LaneSessionCursorFormat {
+  if (typeof isProxy !== 'function') {
+    return { ok: false, reason: 'invalid-source' };
+  }
   if (typeof source !== 'object' || source === null) {
     return { ok: false, reason: 'invalid-source' };
   }
-  const kindRead = readSourceKind(source as object);
-  // A revoked Proxy throws on any reflection, including `Array.isArray`, so
-  // the array check rides on the same guarded descriptor read.
-  if (kindRead.ok && Array.isArray(source)) {
+  let detectedProxy: boolean;
+  try {
+    detectedProxy = isProxy(source);
+  } catch {
     return { ok: false, reason: 'invalid-source' };
   }
+  if (detectedProxy || Array.isArray(source)) {
+    return { ok: false, reason: 'invalid-source' };
+  }
+  const kindRead = readSourceKind(source as object);
   if (!kindRead.ok || !isValidSourceKind(kindRead.kind)) {
     return { ok: false, reason: 'invalid-source' };
   }
