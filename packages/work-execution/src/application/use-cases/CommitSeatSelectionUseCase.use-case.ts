@@ -95,6 +95,8 @@ export interface CommitSeatSelectionDependencies {
 
 const MAX_CAS_RETRIES = 16;
 const SEAT_TICKET_ROLE_SET: ReadonlySet<string> = new Set(SEAT_TICKET_ROLES);
+/** The review kinds a review request may name (plan §3.5.7); anything else is refused. */
+const REVIEW_KIND_SET: ReadonlySet<string> = new Set(['brief-check', 'code-review', 'pre-merge']);
 
 /** An identifier: non-empty after trim, never `.` or `..`, bounded length. */
 function isUsableId(value: unknown): value is string {
@@ -178,8 +180,15 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
     if (typeof request.role !== 'string' || !SEAT_TICKET_ROLE_SET.has(request.role)) {
       return refused('invalid-request', 'role must be one of first-pass, fix, review, pre-merge');
     }
-    if (request.kind !== undefined && request.role !== 'review') {
-      return refused('invalid-request', 'kind is only valid for the review role');
+    if (request.kind !== undefined) {
+      if (request.role !== 'review') {
+        return refused('invalid-request', 'kind is only valid for the review role');
+      }
+      // A review request's kind must be one of the declared review kinds; an
+      // unknown kind is refused here, before any store is read or ticket taken.
+      if (typeof request.kind !== 'string' || !REVIEW_KIND_SET.has(request.kind)) {
+        return refused('invalid-request', 'kind must be one of brief-check, code-review, pre-merge');
+      }
     }
     if (
       request.round !== undefined &&
@@ -396,7 +405,10 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         : selectSeat({
             plan: facts.plan,
             role: gatherRole as 'first-pass' | 'fix',
-            history: [],
+            // The gathered lane history advances the cursor past the seat this
+            // role used last, rotation on or off; an empty history would
+            // re-select the first seat every commit.
+            history: facts.history,
             unhealthySeatIds: facts.unhealthySeatIds,
             unavailable: facts.unavailable,
             ...(rotationStart !== undefined ? { rotationStart } : {}),

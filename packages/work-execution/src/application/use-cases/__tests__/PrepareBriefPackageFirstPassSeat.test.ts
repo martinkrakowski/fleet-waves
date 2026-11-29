@@ -212,12 +212,43 @@ describe('PrepareBriefPackageUseCase firstPassSeat auto', () => {
     expect(placeFrozenBrief).not.toHaveBeenCalled();
   });
 
+  it('rejects and writes nothing when firstPassSeat is auto without a seat plan, before any commit', async () => {
+    const placeFrozenBrief = vi.fn(async () => {
+      throw new Error('must not place');
+    });
+    const commitSeatSelection: CommitSeatSelectionPort = {
+      commitSeatSelection: vi.fn(async () => {
+        throw new Error('must not commit without a seat plan');
+      }),
+    };
+    const useCase = new PrepareBriefPackageUseCase({
+      briefAuthoring: makeBriefAuthoring(),
+      artifactPort: makeArtifactPort(placeFrozenBrief),
+      commitSeatSelection,
+    });
+    const { seatPlan: _omitted, ...withoutPlan } = autoRequest();
+    void _omitted;
+    const result = await useCase.prepareBriefPackage(withoutPlan as PrepareBriefPackageUseCaseRequest);
+    expect(result, JSON.stringify(result)).toMatchObject({
+      outcome: 'rejected',
+      reason: expect.stringContaining("firstPassSeat 'auto' requires a seat plan"),
+    });
+    expect(commitSeatSelection.commitSeatSelection).not.toHaveBeenCalled();
+    expect(placeFrozenBrief).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a null reply', null, 'malformed answer'],
     ['an undefined reply', undefined, 'malformed answer'],
     ['an array reply', [], 'malformed answer'],
-    ['a selected reply with no seat', { outcome: 'selected' }, 'without a whole seat'],
-    ['a selected reply whose seat has no model', { outcome: 'selected', seat: {}, seatIndex: 0, ticket: 1, availableCount: 1 }, 'without a whole seat'],
+    ['a selected reply with no seat', { outcome: 'selected' }, 'malformed selected answer'],
+    ['a selected reply whose seat has no model', { outcome: 'selected', seat: {}, seatIndex: 0, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply with a negative seat index', { outcome: 'selected', seat: SEAT, seatIndex: -1, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply with a fractional seat index', { outcome: 'selected', seat: SEAT, seatIndex: 1.5, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply with a NaN seat index', { outcome: 'selected', seat: SEAT, seatIndex: Number.NaN, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply whose seat index is beyond the frozen plan', { outcome: 'selected', seat: SEAT, seatIndex: 1, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply with a fractional ticket', { outcome: 'selected', seat: SEAT, seatIndex: 0, ticket: 1.5, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply with a negative availableCount', { outcome: 'selected', seat: SEAT, seatIndex: 0, ticket: 1, availableCount: -1 }, 'malformed selected answer'],
   ])('rejects and writes nothing for %s', async (_title, reply, expected) => {
     const placeFrozenBrief = vi.fn(async () => {
       throw new Error('must not place');

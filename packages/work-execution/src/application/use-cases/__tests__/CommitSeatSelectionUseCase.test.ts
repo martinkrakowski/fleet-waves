@@ -119,6 +119,25 @@ function numberedAttempt(seatId: string, seatIndex: number, ticket: number): Att
   return { ...attempt, seatSelection: { ...selection, ticket } };
 }
 
+/**
+ * An attempt that used a seat without refusing it (`none` is neither a
+ * refusal class nor a trigger): it cools nothing but holds the lane's seat
+ * history entry the selector's cursor advances past.
+ */
+function usedSeatAttempt(seatId: string, seatIndex: number): AttemptRecord {
+  const attempt = refusalAttempt(seatId, seatIndex);
+  const selection = attempt.seatSelection;
+  if (selection === null || selection === undefined) {
+    throw new Error('fixture: the used-seat attempt carries a seat selection');
+  }
+  return {
+    ...attempt,
+    id: 'used-' + seatId,
+    stopReason: 'none',
+    seatSelection: { ...selection, model: 'model-a' },
+  };
+}
+
 function ticketKey(projectId: string, role: string): string {
   return projectId + '/' + role;
 }
@@ -251,7 +270,7 @@ describe('CommitSeatSelectionUseCase', () => {
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(2);
     });
 
-    it('[A, B, C] with A cooling: two parallel commits land on B and C, one each', async () => {
+    it('[A, B, C] with A cooling: two parallel commits both land on B and take distinct tickets', async () => {
       const store = makeStore({ attempts: [refusalAttempt('fp-1', 0)] });
       const useCase = new CommitSeatSelectionUseCase(depsOf(store));
       const results = await Promise.all([
@@ -259,8 +278,13 @@ describe('CommitSeatSelectionUseCase', () => {
         useCase.commitSeatSelection(request() as never),
       ]);
       const picked = pickedOf(results);
-      expect(picked.map((result) => result.seatIndex).sort()).toEqual([1, 2]);
-      expect(new Set(picked.map((result) => result.seatIndex)).size).toBe(2);
+      // The lane's history holds seat 0 (A's refusal attempt), so the cursor
+      // sits at seat 1 for both commits — the same facts the preview reads.
+      // The rotation ticket still guarantees distinct tickets, not distinct
+      // seats, once the role has history.
+      for (const result of picked) {
+        expect(result).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+      }
       expect(picked.map((result) => result.ticket).sort()).toEqual([0, 1]);
     });
 
@@ -297,8 +321,8 @@ describe('CommitSeatSelectionUseCase', () => {
       expect(second).toMatchObject({ outcome: 'exhausted', ticket: 1, availableCount: 0 });
     });
 
-    it('rotation off for the role: commits still record ticket and selection starts at available[0]', async () => {
-      const store = makeStore();
+    it('rotation off for the role: commits still record the ticket and the lane history advances past the seat the lane used', async () => {
+      const store = makeStore({ attempts: [usedSeatAttempt('fp-1', 0)] });
       const useCase = new CommitSeatSelectionUseCase(
         depsOf(store, {
           seatsPolicy: { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 0 },
@@ -308,11 +332,11 @@ describe('CommitSeatSelectionUseCase', () => {
       expect(first).toMatchObject({
         outcome: 'selected',
         ticket: 0,
-        seatIndex: 0,
-        seat: { id: 'fp-1' },
+        seatIndex: 1,
+        seat: { id: 'fp-2' },
       });
       const second = await useCase.commitSeatSelection(request() as never);
-      expect(second).toMatchObject({ outcome: 'selected', ticket: 1, seatIndex: 0 });
+      expect(second).toMatchObject({ outcome: 'selected', ticket: 1, seatIndex: 1 });
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(2);
     });
   });
@@ -343,19 +367,37 @@ describe('CommitSeatSelectionUseCase', () => {
     });
 
   describe('crash ordering', () => {
-    it('crash simulation (ticket first, then failing placement): the counter persists and the next commit takes the following ticket', async () => {
+    it('crash simulation (ticket first, then failing placement): the ticket stays consumed and the next commit takes the following ticket', async () => {
       const store = makeStore();
       const useCase = new CommitSeatSelectionUseCase(depsOf(store));
       const first = await useCase.commitSeatSelection(request() as never);
       expect(first).toMatchObject({ outcome: 'selected', ticket: 0 });
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(1);
+      // The placement fails after the ticket is taken: every seat becomes
+      // unavailable, so the next commit is exhausted — on the following
+      // ticket, never a rewind of the consumed one.
+      store.attempts.push(
+        refusalAttempt('fp-1', 0),
+        refusalAttempt('fp-2', 1),
+        refusalAttempt('fp-3', 2),
+      );
       const second = await useCase.commitSeatSelection(request() as never);
-      expect(second).toMatchObject({ outcome: 'selected', ticket: 1 });
+      expect(second).toMatchObject({ outcome: 'exhausted', ticket: 1, availableCount: 0 });
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(2);
     });
   });
 
   describe('typed refusals', () => {
+    it('a review request with an unknown kind is refused invalid-request and consumes no ticket', async () => {
+      const store = makeStore();
+      const useCase = new CommitSeatSelectionUseCase(depsOf(store));
+      const result = await useCase.commitSeatSelection(
+        request({ role: 'review', kind: 'bogus' }) as never,
+      );
+      expect(result).toMatchObject({ outcome: 'refused', code: 'invalid-request' });
+      expect(store.tickets.size).toBe(0);
+    });
+
     it('an absent catalog is refused with no-seat-plan', async () => {
       const store = makeStore();
       const deps = depsOf(store);

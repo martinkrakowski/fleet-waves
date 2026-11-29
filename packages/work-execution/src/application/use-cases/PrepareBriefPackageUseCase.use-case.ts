@@ -316,6 +316,13 @@ function checkSeatPlan(
   request: PrepareBriefPackageRequest,
 ): { readonly plan: SeatPlan | undefined } | { readonly reason: string } {
   if (request.seatPlan === undefined) {
+    // SR5a: with `firstPassSeat: 'auto'` the commit runs against the request's
+    // frozen plan; without one it would run against the installation
+    // catalogue and the manifest would omit `seatPlan`. The boundary refuses
+    // that combination here, before anything is committed.
+    if (request.firstPassSeat === 'auto') {
+      return { reason: "firstPassSeat 'auto' requires a seat plan on the request" };
+    }
     return { plan: undefined };
   }
   const created = SeatPlan.create(request.seatPlan);
@@ -994,17 +1001,25 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       }
       // A `selected` answer must carry a whole seat: an object with a string
       // model, plus the index, ticket and count the record is built from.
+      // SR5a: the numbers must be non-negative integers and the seat index
+      // must sit inside the frozen plan's first-pass seats; anything else is
+      // a malformed port answer and rejects the prepare.
       const answeredSeat: unknown = (committed as { seat?: unknown }).seat;
+      const seatIndex: unknown = (committed as { seatIndex?: unknown }).seatIndex;
+      const seatCount = built.plan?.getSeats('first-pass').length ?? 0;
+      const isNonNegativeInteger = (value: unknown): value is number =>
+        typeof value === 'number' && Number.isInteger(value) && value >= 0;
       if (
         typeof answeredSeat !== 'object' ||
         answeredSeat === null ||
         Array.isArray(answeredSeat) ||
         typeof (answeredSeat as { model?: unknown }).model !== 'string' ||
-        typeof (committed as { seatIndex?: unknown }).seatIndex !== 'number' ||
-        typeof (committed as { ticket?: unknown }).ticket !== 'number' ||
-        typeof (committed as { availableCount?: unknown }).availableCount !== 'number'
+        !isNonNegativeInteger(seatIndex) ||
+        seatIndex >= seatCount ||
+        !isNonNegativeInteger((committed as { ticket?: unknown }).ticket) ||
+        !isNonNegativeInteger((committed as { availableCount?: unknown }).availableCount)
       ) {
-        return { outcome: 'rejected', reason: 'seat commit returned a selected answer without a whole seat' };
+        return { outcome: 'rejected', reason: 'seat commit returned a malformed selected answer: the seat must carry a model with a non-negative integer index inside the frozen plan, ticket and availableCount' };
       }
       const seatTool = parseSeatTool(committed.seat.tool);
       if (seatTool === undefined) {
