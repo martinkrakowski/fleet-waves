@@ -3,6 +3,7 @@ import { Footer } from "../shell/footer";
 import { Sidebar } from "../shell/sidebar";
 import { Topbar } from "../shell/topbar";
 import { loadProjectNav } from "../shell/project-nav-data";
+import { loadOrchestratorPresence } from "./orchestrators/live";
 import { loadQuestionSummary, openQuestionCount } from "./questions/summary";
 import "./globals.css";
 
@@ -17,9 +18,10 @@ const THEME_INIT_SCRIPT = `(function(){try{var stored=localStorage.getItem("them
 export const dynamic = "force-dynamic";
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
-  const [nav, questions] = await Promise.all([
+  const [nav, questions, orchestratorPresence] = await Promise.all([
     loadProjectNav(),
     loadQuestionSummary(),
+    loadOrchestratorPresence(),
   ]);
   const openQuestions = openQuestionCount(questions);
   // TD5a-w reads GET /v1/todo and passes counts.total
@@ -36,7 +38,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
             openTodos={openTodos}
           />
           <div className="main">
-            <Topbar />
+            <Topbar orchestratorPresence={orchestratorPresence} />
             <div className="page-wrapper">
               <Suspense fallback={null}>{children}</Suspense>
             </div>
