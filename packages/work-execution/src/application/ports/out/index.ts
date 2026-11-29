@@ -25,6 +25,7 @@ export * from "./ConductorDriverLeasePort.out-port.js";
 export * from "./ConductorForgeGrantPort.out-port.js";
 export * from "./ConductorHaltPort.out-port.js";
 export * from "./ConductorPassTracePort.out-port.js";
+export * from "./ContainerDiskQuotaPort.out-port.js";
 export * from "./CutoverJournalPort.out-port.js";
 export * from "./CutoverRecordRepositoryPort.out-port.js";
 export * from "./DaemonEventProjectionPort.out-port.js";

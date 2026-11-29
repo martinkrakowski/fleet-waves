@@ -431,6 +431,47 @@ export function readDiskQuotaUsage(raw: unknown): DiskQuotaUsage | undefined {
   }
 }
 
+/**
+ * The shared disk-quota evaluation (OPQ1): one parser and one threshold for
+ * the `disk-quota` host check and the `doctor --host` container-quota line.
+ * The raw reading enters through `readDiskQuotaUsage` (own data descriptors
+ * only, arrays and getters refused); an unreadable, malformed, zero-total
+ * reading or a threshold that is not a finite number above 0 (exclusive)
+ * is `UNKNOWN`, never a guess. Otherwise the headroom fraction decides
+ * PASS (at or above the minimum) or FAIL below it, and the numbers come
+ * back numbers-only so no caller ever echoes raw command output.
+ */
+export function evaluateDiskQuotaHeadroom(
+  raw: unknown,
+  minHeadroom: number = DISK_QUOTA_MIN_HEADROOM,
+): { readonly status: 'PASS' | 'FAIL'; readonly usedBytes: number; readonly totalBytes: number; readonly freeBytes: number; readonly headroomPct: number } | { readonly status: 'UNKNOWN' } {
+  if (typeof minHeadroom !== 'number' || !Number.isFinite(minHeadroom) || minHeadroom <= 0) {
+    return { status: 'UNKNOWN' };
+  }
+  const usage = readDiskQuotaUsage(raw);
+  if (usage === undefined) {
+    return { status: 'UNKNOWN' };
+  }
+  const freeBytes = usage.totalBytes - usage.usedBytes;
+  const headroom = freeBytes / usage.totalBytes;
+  if (headroom < minHeadroom) {
+    return {
+      status: 'FAIL',
+      usedBytes: usage.usedBytes,
+      totalBytes: usage.totalBytes,
+      freeBytes,
+      headroomPct: Math.floor(headroom * 1000) / 10,
+    };
+  }
+  return {
+    status: 'PASS',
+    usedBytes: usage.usedBytes,
+    totalBytes: usage.totalBytes,
+    freeBytes,
+    headroomPct: Math.floor(headroom * 1000) / 10,
+  };
+}
+
 /** Status and detail of the host's disk-quota line; anything hostile is UNKNOWN. */
 function diskQuotaVerdict(
   raw: unknown,
@@ -439,13 +480,12 @@ function diskQuotaVerdict(
   if (raw === NO_DISK_QUOTA_PROBE) {
     return ['UNKNOWN', 'disk quota probe not available'];
   }
-  const usage = readDiskQuotaUsage(raw);
-  if (usage === undefined) {
+  const evaluated = evaluateDiskQuotaHeadroom(raw);
+  if (evaluated.status === 'UNKNOWN') {
     return ['UNKNOWN', `disk quota could not be read via ${shownHost(probeHost)}`];
   }
-  const headroom = (usage.totalBytes - usage.usedBytes) / usage.totalBytes;
-  const pct = (Math.floor(headroom * 1000) / 10).toFixed(1);
-  if (headroom >= DISK_QUOTA_MIN_HEADROOM) {
+  const pct = evaluated.headroomPct.toFixed(1);
+  if (evaluated.status === 'PASS') {
     return ['PASS', `disk quota headroom ${pct}% via ${shownHost(probeHost)}`];
   }
   return [
