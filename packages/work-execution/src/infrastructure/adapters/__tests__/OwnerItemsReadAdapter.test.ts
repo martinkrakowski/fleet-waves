@@ -9,10 +9,13 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { OWNER_ITEM_LIMITS } from '@fleet/operator-coordination';
+
 import type {
   OwnerItemsReadOutcome,
   OwnerQuestionsReadOutcome,
 } from '../../../application/ports/out/OwnerItemsReadPort.out-port.js';
+import { QUESTION_TITLE_MAX_CODE_POINTS } from '../OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsReadAdapter, type OwnerItemsReadDelegate } from '../OwnerItemsReadAdapter.adapter.js';
 
 const READ_AT = '2026-11-28T11:59:00.000Z';
@@ -353,6 +356,41 @@ describe('OwnerItemsReadAdapter refusals', () => {
       const { delegate } = recorder(() => listedResponse([]), () => response);
       expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
     }
+  });
+
+  it('returns unavailable on a secret-shaped, over-long, control-bearing or blank subject or title', async () => {
+    // Credential-shaped fakes are assembled at runtime so this file carries no
+    // literal secret (the lane-diff check scans it).
+    const secret = ['gh', 'p_', 'x'.repeat(36)].join('');
+    const overLongSubject = 'a'.repeat(OWNER_ITEM_LIMITS.subjectChars + 1);
+    const overLongTitle = 'b'.repeat(QUESTION_TITLE_MAX_CODE_POINTS + 1);
+    const subjectResponses: unknown[][] = [
+      [entry(ownerItemRecord({ subject: secret }))], // a secret-shaped subject
+      [entry(ownerItemRecord({ subject: overLongSubject }))], // an over-long subject
+      [entry(ownerItemRecord({ subject: 'check\u0007 the thing' }))], // a control-bearing subject
+      [entry(ownerItemRecord({ subject: '   ' }))], // a blank subject
+    ];
+    for (const response of subjectResponses) {
+      const { delegate } = recorder(() => listedResponse(response), () => questionsResponse([]));
+      expect(await adapter(delegate).readOwnerItems()).toEqual(UNAVAILABLE);
+    }
+    const titleResponses: Record<string, unknown>[] = [
+      questionsResponse([questionRecord({ title: secret })]), // a secret-shaped title
+      questionsResponse([questionRecord({ title: overLongTitle })]), // an over-long title
+      questionsResponse([questionRecord({ title: 'which\u2028base?' })]), // a control-bearing title
+    ];
+    for (const response of titleResponses) {
+      const { delegate } = recorder(() => listedResponse([]), () => response);
+      expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+    }
+    // The refusal is typed: the refused value is never echoed anywhere.
+    const { delegate } = recorder(
+      () => listedResponse([entry(ownerItemRecord({ subject: secret }))]),
+      () => questionsResponse([questionRecord({ title: secret })]),
+    );
+    const adapterUnderTest = adapter(delegate);
+    const serialised = JSON.stringify([await adapterUnderTest.readOwnerItems(), await adapterUnderTest.readQuestions()]);
+    expect(serialised).not.toContain(secret);
   });
 
   it('returns unavailable on Proxy and revoked Proxy responses', async () => {
