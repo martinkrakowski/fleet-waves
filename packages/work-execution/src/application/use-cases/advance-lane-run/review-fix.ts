@@ -17,14 +17,15 @@ import { originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-h
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
   isLaneRunReviewUnreachableDetail,
+  LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
-import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
+import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
@@ -399,14 +400,36 @@ export async function performReview(
   gathered: GatheredLaneRunFacts,
   decision: ActDecision,
   request: AdvanceLaneRunRequest,
+  inFlight = false,
 ): Promise<AdvanceLaneRunResult> {
+  // AB-TP4B: a final (non-busy) review result ends any outstanding
+  // review-transport retry before its journal result is appended — a pass, a
+  // fail, a non-busy no-receipt or a refusal all clear the retry state (an
+  // in-flight start never writes the record at all).
+  const finishReviewCleared = async (
+    act: ActDecision,
+    result: 'completed' | 'refused',
+    reasonCode: LaneRunResultReasonCode,
+    detail: string | null = null,
+  ): Promise<AdvanceLaneRunResult> => {
+    if (!inFlight && record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+      const saved = await saveOrRefuse(ctx,
+        { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+        request,
+      );
+      if (!saved.ok) {
+        return { outcome: 'refused', reason: saved.reason };
+      }
+    }
+    return finishReview(ctx, request, act, result, reasonCode, detail);
+  };
   const read = await reviewInputsOf(ctx, record, gathered, decision);
   if (!read.ok) {
     if ('result' in read) {
       return read.result;
     }
     const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
-    return intentRefusal === null ? finishReview(ctx, request, decision, 'refused', read.refuse) : refusedResult(intentRefusal);
+    return intentRefusal === null ? finishReviewCleared(decision, 'refused', read.refuse) : refusedResult(intentRefusal);
   }
   const { latest, head, workOrder, reviewerModel, implementerModel } = read.inputs;
   if (request.startGate !== undefined) {
@@ -516,11 +539,11 @@ export async function performReview(
   // read) keeps today's unavailable refusal.
   const frozen = await readFrozenBriefVerified(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
   if (frozen.kind === 'unverified') {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   const requiredChecks = manifestAcceptanceChecks(frozen.kind === 'verified' ? frozen.manifest : null);
   if (requiredChecks === null) {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   const opened = await ctx.deps.reviewAssessment!.openReviewAssessment({
     attemptId: latest.id,
@@ -531,7 +554,7 @@ export async function performReview(
     requiredChecks,
   });
   if (opened.outcome !== 'open') {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   // BL04: a brief-check binds the digest-verified frozen brief — the prose,
   // the raw manifest bytes and the attempt's recorded digest — so the adapter
@@ -543,7 +566,7 @@ export async function performReview(
   let briefPackageDigest: string | undefined;
   if (decision.step === 'brief-check' && frozen.kind === 'verified') {
     if (typeof latest.briefDigest !== 'string' || latest.briefDigest.trim().length === 0) {
-      return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+      return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
     }
     briefText = frozen.prose;
     briefManifestRaw = frozen.manifestRaw;
@@ -565,6 +588,55 @@ export async function performReview(
     });
   } catch {
     return pendingReview(reviewDecision);
+  }
+  // AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
+  // reached. The result is journalled `completed` / `seat-busy` (never
+  // `review-no-receipt`), then the retry state is recorded with the capped
+  // backoff — or the run parks directly on the cap. An in-flight start never
+  // saves the retry state and never parks: the state rules decide next pass.
+  if (outcome.outcome === 'no-receipt' && isLaneRunReviewUnreachableDetail(outcome.detail)) {
+    const busyHead12 = head12Of(head);
+    if (busyHead12 === null) {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
+    const busyRefusal = await appendRunResult(ctx, request, reviewDecision.key, 'completed', 'seat-busy', outcome.detail);
+    if (busyRefusal !== null) {
+      return refusedResult(busyRefusal);
+    }
+    if (inFlight) {
+      return { outcome: 'waiting', reason: 'review-seat-unavailable' };
+    }
+    const priorRetry = record.reviewTransportRetry;
+    const priorCount =
+      priorRetry !== undefined && priorRetry !== null &&
+      priorRetry.step === decision.step && priorRetry.head12 === busyHead12
+        ? priorRetry.count
+        : 0;
+    const nextCount = priorCount + 1;
+    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+    }
+    const delayMs = reviewTransportBusyBackoffMs(nextCount);
+    const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
+    const saved = await saveOrRefuse(ctx,
+      {
+        ...record,
+        // A review act's step is always one of the three review kinds; the
+        // retry record's narrower step type is satisfied at runtime.
+        reviewTransportRetry: {
+          step: decision.step as LaneRunReviewRetryStep,
+          head12: busyHead12,
+          count: nextCount,
+          nextRetryAtIso,
+        },
+        revision: record.revision + 1,
+      },
+      request,
+    );
+    if (!saved.ok) {
+      return { outcome: 'refused', reason: saved.reason };
+    }
+    return { outcome: 'waiting', reason: 'review-seat-unavailable' };
   }
   // RV3: the receipt's severity outcome decides the journal result, whatever
   // the raw verdict word. A severity-`failed` receipt (an unresolved
@@ -594,7 +666,7 @@ export async function performReview(
     outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
       ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
       : mapped;
-  return finishReview(ctx, request, reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
+  return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
 }
 
 /**
@@ -658,7 +730,7 @@ async function startReviewInFlight(
       head12,
       retry: null,
     };
-    await performReview(ctx, record, gathered, decision, request);
+    await performReview(ctx, record, gathered, decision, request, true);
   } catch {
     // A review that cannot start — a journal read, a seat, a key or the
     // request itself — never blocks the gate.

@@ -91,10 +91,11 @@ export async function performEnter(ctx: AdvanceStepContext,
   if (!appended.ok) {
     return refusedResult(appended);
   }
-  if (record.parked !== null) {
+  if (record.parked !== null || (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null)) {
     const saved = await saveOrRefuse(ctx,
-      // AB-TP4A: leaving a park clears any outstanding review-transport retry.
-      { ...record, parked: null, revision: record.revision + 1, ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}) },
+      // AB-TP4A/AB-TP4B: leaving a park — or any state exit with an
+      // outstanding review-transport retry — clears it.
+      { ...record, parked: null, reviewTransportRetry: null, revision: record.revision + 1 },
       request,
     );
     if (!saved.ok) {
