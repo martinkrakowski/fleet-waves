@@ -107,8 +107,11 @@ const NO_DETECTOR: IsProxy = () => false;
  * `prototype`, none of which is expected). `maxDepth` is the nesting the
  * caller expects (1 for a flat record, 2 for a record of records).
  *
- * Cost bound: O(own keys) for the snapshot's single enumeration — the
- * minimum any correct extra-key refusal needs — then O(expectedKeys.length).
+ * Cost bound: O(maxKeys + 1) for the snapshot's bounded enumeration (the
+ * kernel counts enumerable own keys with an early exit at `maxKeys + 1`, so an
+ * over-wide object is refused without materialising its key list; only an
+ * object already within the bound reaches the full own-key read that refuses
+ * hidden keys), then O(expectedKeys.length).
  * Never throws; every refusal is a bare `{ ok: false }`.
  */
 function readExactRecord(

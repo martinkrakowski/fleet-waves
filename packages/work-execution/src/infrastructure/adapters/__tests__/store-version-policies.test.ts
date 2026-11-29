@@ -332,6 +332,7 @@ type Coverage = FixtureCoverage | ExemptCoverage;
 
 const EXPECTED_INVENTORY: readonly DiscoveredPolicy[] = [
   { file: 'packages/operator-coordination/src/infrastructure/adapters/OrchestratorRequestRepositoryAdapter.adapter.ts', exportName: 'ORCHESTRATOR_REQUEST_STORE_VERSION_POLICY' },
+  { file: 'packages/tenancy/src/infrastructure/adapters/ForgeInstallationRepositoryAdapter.adapter.ts', exportName: 'FORGE_INSTALLATION_STORE_VERSION_POLICY' },
   { file: 'packages/tenancy/src/infrastructure/adapters/MembershipRepositoryAdapter.adapter.ts', exportName: 'MEMBERSHIP_STORE_VERSION_POLICY' },
   { file: 'packages/tenancy/src/infrastructure/adapters/OrganizationRepositoryAdapter.adapter.ts', exportName: 'ORGANIZATION_STORE_VERSION_POLICY' },
   { file: 'packages/tenancy/src/infrastructure/adapters/OrganizationRepositoryAdapter.adapter.ts', exportName: 'PROJECT_STORE_VERSION_POLICY' },
@@ -379,6 +380,7 @@ const COVERAGE: ReadonlyMap<string, Coverage> = new Map<string, Coverage>([
   ['packages/work-execution/src/infrastructure/adapters/LanePlanRepositoryAdapter.adapter.ts::PULL_REQUEST_LINK_CONFLICT_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; no pre-version records ever existed' }],
   ['packages/work-execution/src/infrastructure/adapters/RelaunchPlanRepositoryAdapter.adapter.ts::RELAUNCH_PLAN_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; no pre-version records ever existed' }],
   ['packages/work-execution/src/infrastructure/adapters/SeatObservationRepositoryAdapter.adapter.ts::SEAT_OBSERVATION_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; no pre-version records ever existed' }],
+  ['packages/tenancy/src/infrastructure/adapters/ForgeInstallationRepositoryAdapter.adapter.ts::FORGE_INSTALLATION_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; every writer stamped schemaVersion, so no pre-version records ever existed' }],
   ['packages/tenancy/src/infrastructure/adapters/MembershipRepositoryAdapter.adapter.ts::MEMBERSHIP_STORE_VERSION_POLICY', { exempt: 'store introduced after the shared schema-version scheme; every writer stamped schemaVersion, so no pre-version records ever existed' }],
   ['packages/tenancy/src/infrastructure/adapters/OrganizationRepositoryAdapter.adapter.ts::ORGANIZATION_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; no pre-version records ever existed' }],
   ['packages/operator-coordination/src/infrastructure/adapters/OrchestratorRequestRepositoryAdapter.adapter.ts::ORCHESTRATOR_REQUEST_STORE_VERSION_POLICY', { exempt: 'adapter introduced after the shared schema-version scheme; no pre-version records ever existed' }],

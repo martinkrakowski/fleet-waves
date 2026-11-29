@@ -111,6 +111,7 @@ export interface ConductorCliOptions {
 
 export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor status --stalled
+       fleet-v2 conductor status --live
        fleet-v2 conductor schedule [--json] [--passes]
        fleet-v2 conductor halt [--lift]
        fleet-v2 conductor stop <runId> [--force] [--revision <n>]
@@ -127,6 +128,11 @@ run id, park class, age in minutes and work order, and a non-park row is run
 id, state, age in minutes, work order and last advanced time, with no park
 class; it is the view of the same stall rule that raises the conductor's
 stall:<runId> attention items.
+
+conductor status --live lists only the runs whose journal-projected state is
+not terminal: it omits the terminal states stopped and merged and keeps every
+other state. It takes no run id and does not combine with --stalled; the
+default status (with or without a run id) is unchanged.
 
 Read-only status of one lane run (or every run) with its projected state,
 the halt marker and the driver lease; a kill-switch halt the driver checks
@@ -211,20 +217,22 @@ interface ControlOptions {
   readonly force: boolean;
   readonly lift: boolean;
   readonly stalled: boolean;
+  readonly live: boolean;
   readonly revision: number | undefined;
   readonly positionals: readonly string[];
 }
 
 /**
  * The group's private flag reader: one optional positional run id, `--force`,
- * `--lift` and `--revision <n>`. An unknown flag, a repeated flag, a bad
- * revision or a second positional is a usage error.
+ * `--lift`, `--live` and `--revision <n>`. An unknown flag, a repeated flag, a
+ * bad revision or a second positional is a usage error.
  */
 function readControlOptions(argv: readonly string[], io: CliIo): ControlOptions | null {
   const positionals: string[] = [];
   let force = false;
   let lift = false;
   let stalled = false;
+  let live = false;
   let revision: number | undefined;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
@@ -250,6 +258,14 @@ function readControlOptions(argv: readonly string[], io: CliIo): ControlOptions 
         return null;
       }
       stalled = true;
+      continue;
+    }
+    if (token === '--live') {
+      if (live) {
+        io.stderr(`Repeated flag: ${token}\n${CONDUCTOR_HELP}\n`);
+        return null;
+      }
+      live = true;
       continue;
     }
     if (token === '--revision' || token.startsWith('--revision=')) {
@@ -279,17 +295,17 @@ function readControlOptions(argv: readonly string[], io: CliIo): ControlOptions 
     io.stderr(`conductor takes at most one run id\n${CONDUCTOR_HELP}\n`);
     return null;
   }
-  return { force, lift, stalled, revision, positionals };
+  return { force, lift, stalled, live, revision, positionals };
 }
 
 /** What each subcommand accepts; anything else is a usage error, never silently ignored. */
 const SUBCOMMAND_SHAPE: Readonly<
-  Record<string, { readonly force: boolean; readonly lift: boolean; readonly stalled: boolean; readonly revision: boolean; readonly runId: 'none' | 'optional' | 'required'; readonly writes: boolean }>
+  Record<string, { readonly force: boolean; readonly lift: boolean; readonly stalled: boolean; readonly live: boolean; readonly revision: boolean; readonly runId: 'none' | 'optional' | 'required'; readonly writes: boolean }>
 > = {
-  status: { force: false, lift: false, stalled: true, revision: false, runId: 'optional', writes: false },
-  halt: { force: false, lift: true, stalled: false, revision: false, runId: 'none', writes: true },
-  stop: { force: true, lift: false, stalled: false, revision: true, runId: 'required', writes: true },
-  resume: { force: false, lift: false, stalled: false, revision: true, runId: 'required', writes: true },
+  status: { force: false, lift: false, stalled: true, live: true, revision: false, runId: 'optional', writes: false },
+  halt: { force: false, lift: true, stalled: false, live: false, revision: false, runId: 'none', writes: true },
+  stop: { force: true, lift: false, stalled: false, live: false, revision: true, runId: 'required', writes: true },
+  resume: { force: false, lift: false, stalled: false, live: false, revision: true, runId: 'required', writes: true },
 };
 
 /** The exit code of a control result, read from its outcome; text is never parsed. */
@@ -2631,9 +2647,20 @@ function controlUsageExit(
     (parsed.force && !shape.force ? '--force' : null) ??
     (parsed.lift && !shape.lift ? '--lift' : null) ??
     (parsed.stalled && !shape.stalled ? '--stalled' : null) ??
+    (parsed.live && !shape.live ? '--live' : null) ??
     (parsed.revision !== undefined && !shape.revision ? '--revision' : null);
   if (misplaced !== null) {
     io.stderr(`conductor ${subcommand} does not take ${misplaced}\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  // `--live` is the whole-run live-only listing: it names no run and reads
+  // with no stall filter.
+  if (parsed.live && parsed.stalled) {
+    io.stderr(`conductor ${subcommand} --live does not combine with --stalled\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  if (parsed.live && parsed.positionals.length > 0) {
+    io.stderr(`conductor ${subcommand} --live takes no run id\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
   if (parsed.stalled && parsed.positionals.length > 0) {
@@ -2664,16 +2691,18 @@ async function conductorStalledExit(
   return exitFor(result);
 }
 
-/** `conductor status`: one JSON document describing lane runs. */
+/** `conductor status`: one JSON document describing lane runs (`--live` omits terminal runs). */
 async function conductorStatusExit(
   conductor: FleetCliRuntime['conductor'],
   io: CliIo,
   nowIso: string,
   runId: string | undefined,
+  live: boolean,
 ): Promise<number> {
   const result = await conductor.inspectLaneRuns.inspectLaneRuns({
     nowIso,
     ...(runId !== undefined ? { runId } : {}),
+    ...(live ? { live: true } : {}),
   });
   // The status document carries `crashedStarts` only; an incomplete scan is told on stderr, not as an extra field.
   if (result.outcome === 'listed' && result.crashedStartsIncomplete === true) {
@@ -2836,7 +2865,7 @@ export async function conductorCommand(
       if (parsed.stalled) {
         return await conductorStalledExit(conductor, io, nowIso);
       }
-      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0]);
+      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0], parsed.live);
     case 'halt':
       return await conductorHaltExit(conductor, io, nowIso, parsed.lift);
     case 'stop':
