@@ -15,8 +15,7 @@
  * non-plain prototypes and, with a detector, Proxies; each row is then
  * required to carry exactly its six expected keys, which also refuses
  * `__proto__`, `constructor` and `prototype`. A hostile Proxy trap surfaces
- * as a typed refusal, never a throw; a Proxy that lies consistently in every
- * trap is an accepted residual. Snapshot refusals map onto the module's typed
+ * as a typed refusal, never a throw. Snapshot refusals map onto the module's typed
  * reasons by the failing path (root failures are `invalid-input`, row-level
  * failures `invalid-row` or a field-specific reason). No input value is ever
  * echoed back.
