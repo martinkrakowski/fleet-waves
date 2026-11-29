@@ -14,18 +14,12 @@
  * hostile Proxy trap or a throwing descriptor is a typed refusal (`hostile`),
  * and no input value or over-long key text is ever echoed into a refusal.
  *
- * Key-count and key-text bounds hold BEFORE any key list is materialised:
- * `snapRecord` and `snapArray` count the own enumerable string keys with a
- * lazily aborted `for...in` pass first (a plain object's prototype is
- * `Object.prototype` or `null`, already proved, and a full dense array has
- * at most `maxArrayLength + 1` own enumerable string keys), so an input
- * with arbitrarily many extra keys is refused with bounded work. Only an
- * object the count has already proved narrow reaches the full
- * `Reflect.ownKeys` walk, which stays solely to detect symbol and hidden
- * (non-enumerable) own keys — the only key kinds `for...in` cannot yield,
- * reachable only through deliberate `defineProperty` construction. A lazy
- * enumeration that itself throws is ignored and the previous full own-key
- * walk runs unchanged, preserving its in-flight path and `hostile` refusal.
+ * Key-count and key-text bounds apply only after the full own-key list has
+ * been materialised: `snapRecord` calls `Reflect.ownKeys(value)` in full
+ * before `maxKeys` and the per-key length bound are checked, so the
+ * enumeration itself is not bounded by those limits — only what is walked
+ * afterwards. (`snapArray` is different: its `length` bound is checked
+ * before its `Reflect.ownKeys` call.)
  *
  * Refusal paths are bounded by `boundPath`: control characters (including
  * CR, LF, and TAB) are replaced with `?`, and a path longer than
@@ -302,41 +296,6 @@ function snapRecord(
   state: SnapshotState,
   count: NodeCount,
 ): PlainDataSnapshot {
-  // A hostile object may carry arbitrarily many extra own keys, so the
-  // enumeration must be bounded BEFORE any key list is materialised.
-  // `for...in` on a plain object (its prototype is `Object.prototype` or
-  // `null`, already proved, and `Object.prototype` carries no enumerable
-  // properties) yields exactly the own enumerable string keys one at a
-  // time and is specified to advance one key per iteration, so this
-  // counting pass aborts at `maxKeys + 1` keys without materialising a key
-  // list. Only an object the count has proved narrow reaches the full
-  // own-key walk below; that walk stays solely because `for...in` cannot
-  // yield symbol keys or hidden (non-enumerable) own keys, which are
-  // reachable only through deliberate `defineProperty` construction and
-  // are refused there as `symbol-key` and `not-enumerable`. If the lazy
-  // enumeration itself throws (a lying detector drove it into a trap), it
-  // is ignored and the descriptor walk runs unchanged, preserving its
-  // in-flight path and `hostile` refusal.
-  let tooWide = false;
-  try {
-    let seen = 0;
-    for (const key in value) {
-      seen += 1;
-      // The key text itself is bounded, and an over-long key is never echoed.
-      if (key.length > limits.maxStringLength) {
-        return refusal('too-long', path);
-      }
-      if (seen > limits.maxKeys) {
-        tooWide = true;
-        break;
-      }
-    }
-  } catch {
-    // Fall through to the descriptor walk.
-  }
-  if (tooWide) {
-    return refusal('too-many-keys', path);
-  }
   const keys = Reflect.ownKeys(value);
   if (keys.length > limits.maxKeys) {
     return refusal('too-many-keys', path);
@@ -416,34 +375,6 @@ function snapArray(
   // large dense array is refused without ever allocating or walking its keys.
   if (length > limits.maxArrayLength) {
     return refusal('too-many-items', path);
-  }
-  // The `length` bound alone does not bound the own-key enumeration: an
-  // array may carry arbitrarily many extra enumerable keys, and the
-  // enumeration is bounded and aborted the same way `snapRecord` bounds a
-  // record's. A full dense array has at most `maxArrayLength + 1` own
-  // enumerable string keys (its indices plus `length`), so any excess is an
-  // extra key, refused exactly as the per-key check below refuses one. Only
-  // an array the count has proved narrow reaches the full own-key walk,
-  // which stays solely to detect symbol and non-enumerable own keys; a
-  // throwing lazy enumeration falls through to that walk unchanged.
-  let tooManyExtraKeys = false;
-  try {
-    let seen = 0;
-    for (const key in value) {
-      seen += 1;
-      if (key !== 'length' && key.length > limits.maxStringLength) {
-        return refusal('too-long', path);
-      }
-      if (seen > limits.maxArrayLength + 1) {
-        tooManyExtraKeys = true;
-        break;
-      }
-    }
-  } catch {
-    // Fall through to the descriptor walk.
-  }
-  if (tooManyExtraKeys) {
-    return refusal('not-plain', path);
   }
   const keys = Reflect.ownKeys(value);
   for (const key of keys) {

@@ -332,38 +332,6 @@ describe('snapshotPlainData', () => {
       });
     });
 
-    it('refuses an enormously wide object under maxKeys without materialising the key list first', () => {
-      // Regression pin for the bounded-enumeration requirement: the full
-      // own-key list must never be materialised before `maxKeys` is checked.
-      // The enumeration aborts at `maxKeys + 1` keys, so an input with an
-      // arbitrary number of extra enumerable keys is refused with bounded
-      // work; on the pre-fix code this built a key array of every key first.
-      const wide: Record<string, number> = {};
-      for (let i = 0; i < 250_000; i += 1) {
-        wide[`k${i}`] = i;
-      }
-      expect(snapshotPlainData(wide, types.isProxy, { maxKeys: 4 })).toEqual({
-        ok: false,
-        reason: 'too-many-keys',
-        path: null,
-      });
-    });
-
-    it('refuses an array with enormously many extra enumerable keys without materialising the key list first', () => {
-      // Regression pin: an array's `length` bound alone does not bound its
-      // own-key enumeration; extra enumerable keys are refused with the same
-      // bounded, aborted enumeration as a record's.
-      const padded: unknown[] = [1, 2, 3];
-      for (let i = 0; i < 250_000; i += 1) {
-        Object.defineProperty(padded, `extra${i}`, { enumerable: true, value: i });
-      }
-      expect(snapshotPlainData(padded, types.isProxy, { maxArrayLength: 1024 })).toEqual({
-        ok: false,
-        reason: 'not-plain',
-        path: null,
-      });
-    });
-
     it('refuses an array longer than maxArrayLength as too-many-items', () => {
       expect(snapshotPlainData([1, 2, 3], types.isProxy, { maxArrayLength: 2 })).toEqual({
         ok: false,
