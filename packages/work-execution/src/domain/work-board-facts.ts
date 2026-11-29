@@ -17,7 +17,7 @@ import type { LaneRunParkReason } from './lane-run-records.js';
 import type { PlanFeatureSet } from './lane-plan-records.js';
 import { planTextError } from './lane-plan-sidecar.js';
 
-export const WORK_BOARD_SCHEMA_VERSION = 1 as const;
+export const WORK_BOARD_SCHEMA_VERSION = 2 as const;
 
 /** Every store or read the board depends on (plan §3.7), in the one order used everywhere. */
 export const BOARD_SOURCES = [
@@ -128,8 +128,56 @@ export interface BoardRunFact {
 
 export const BOARD_DECLARATION_STEPS = [
   'first-pass', 'gate', 'brief-check', 'code-review', 'fix-round', 'pre-merge', 'ci', 'other',
+  'brief', 'train', 'pr',
 ] as const;
 export type BoardDeclarationStep = (typeof BOARD_DECLARATION_STEPS)[number];
+
+/**
+ * The typed outcome tokens a declaration may carry, by step (LB4): a
+ * declaration is "declared, not observed", so an outcome is a token only,
+ * never a verification. Every other step takes `null` only.
+ */
+export const BOARD_DECLARATION_OUTCOMES_BY_STEP: Readonly<
+  Record<BoardDeclarationStep, readonly string[]>
+> = Object.freeze({
+  brief: Object.freeze(['writing', 'written', 'in-review', 'changes-requested', 'reviewed', 'failed']),
+  train: Object.freeze(['queued', 'at-head', 'retrying', 'parked', 'merged']),
+  pr: Object.freeze(['opened', 'merged', 'closed']),
+  'first-pass': Object.freeze([]),
+  gate: Object.freeze([]),
+  'brief-check': Object.freeze([]),
+  'code-review': Object.freeze([]),
+  'fix-round': Object.freeze([]),
+  'pre-merge': Object.freeze([]),
+  ci: Object.freeze([]),
+  other: Object.freeze([]),
+});
+
+/** A declaration outcome token, or `null` for a step with no outcomes. */
+export type BoardDeclarationOutcome =
+  | (typeof BOARD_DECLARATION_OUTCOMES_BY_STEP)['brief'][number]
+  | (typeof BOARD_DECLARATION_OUTCOMES_BY_STEP)['train'][number]
+  | (typeof BOARD_DECLARATION_OUTCOMES_BY_STEP)['pr'][number];
+
+/** Structural check: `true` for a known declaration step token, `false` otherwise. */
+export function isDeclarationStep(value: unknown): value is BoardDeclarationStep {
+  return (BOARD_DECLARATION_STEPS as readonly string[]).includes(value as string);
+}
+
+/**
+ * Structural check: `true` for `null` on any step, or for a string in the
+ * step's allowed outcome list; `false` for non-null on steps with `[]` or
+ * an unknown token. Cost bound: one array membership scan per call, so
+ * O(1) against the fixed step list.
+ */
+export function isAllowedDeclarationOutcome(
+  step: BoardDeclarationStep,
+  outcome: unknown,
+): outcome is BoardDeclarationOutcome | null {
+  if (outcome === null) return true;
+  if (typeof outcome !== 'string') return false;
+  return (BOARD_DECLARATION_OUTCOMES_BY_STEP[step] as readonly string[]).includes(outcome);
+}
 
 /** `plan declare` (D3): declared, not observed. */
 export interface BoardDeclarationFact {
@@ -138,6 +186,7 @@ export interface BoardDeclarationFact {
   readonly seatRole: string;
   readonly model: string;
   readonly declaredAtIso: string;
+  readonly outcome: string | null;
 }
 
 export interface BoardPullRequestLinkFact {

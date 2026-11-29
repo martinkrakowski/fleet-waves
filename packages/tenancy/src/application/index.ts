@@ -2,3 +2,4 @@
 
 export * from "./ports/index.js";
 export * from "./tenant-composition-cache.js";
+export * from "./use-cases/index.js";

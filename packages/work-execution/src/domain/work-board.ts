@@ -10,6 +10,8 @@ import {
   BOARD_SOURCES,
   DEFAULT_BOARD_POLICY,
   formatLaneRef,
+  isAllowedDeclarationOutcome,
+  isDeclarationStep,
   isPlainText,
   parseTimeMs,
   WORK_BOARD_SCHEMA_VERSION,
@@ -542,7 +544,7 @@ function placementOf(card: Card, reasons: readonly BoardOwnerReason[]): BoardPla
 const CARD_NOT_READ: Record<BoardPlacement, readonly BoardSource[]> = {
   done: [],
   waiting: ['work-orders', 'pr-links', 'merge-records'],
-  'in-flight': ['work-orders', 'pr-links', 'merge-records', 'owner-items', 'questions'],
+  'in-flight': ['work-orders', 'attempts', 'runs', 'declarations', 'pr-links', 'merge-records', 'owner-items', 'questions'],
   queued: ['plans', 'work-orders', 'attempts', 'runs', 'declarations', 'pr-links', 'merge-records', 'owner-items', 'questions'],
   dropped: ['plans', 'work-orders', 'attempts', 'runs', 'declarations', 'pr-links', 'merge-records', 'owner-items', 'questions'],
   deferred: ['plans', 'work-orders', 'attempts', 'runs', 'declarations', 'pr-links', 'merge-records', 'owner-items', 'questions'],
@@ -600,6 +602,26 @@ function gatherReadings(facts: BoardFacts, forgeRepos: readonly string[] = []): 
       const reading = facts.sources.find((r) => r.source === source);
       if (reading) readings.push(reading);
       else readings.push({ source, repository: null, readAtIso: null, status: 'not-read' });
+    }
+  }
+  // LB4: a declaration with an unknown step or a disallowed outcome (a newer
+  // writer) is never guessed: the declarations source reads "not read".
+  if (
+    facts.declarations.some(
+      (declaration) =>
+        !isDeclarationStep(declaration.step) ||
+        !isAllowedDeclarationOutcome(declaration.step, declaration.outcome),
+    )
+  ) {
+    const index = readings.findIndex((r) => r.source === 'declarations');
+    if (index >= 0) {
+      readings[index] = {
+        source: 'declarations',
+        repository: null,
+        readAtIso: null,
+        status: 'not-read',
+        reason: 'unavailable',
+      };
     }
   }
   return readings;

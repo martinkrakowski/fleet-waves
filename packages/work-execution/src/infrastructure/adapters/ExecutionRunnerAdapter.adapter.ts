@@ -783,6 +783,8 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       variant,
       result.stdout,
       result.stderr,
+      // A signal exit names no id while the launched session may still run on.
+      result.exitCode !== 129 && result.exitCode !== 130 && result.exitCode !== 143,
     );
   }
 
@@ -836,6 +838,7 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
     variant: string | null | undefined,
     startStdout = '',
     startStderr = '',
+    allowRunnerUnavailable = false,
   ): Promise<StartRunnerSessionResult> {
     const status = await this.lookUpRunningSession(worktreePath, env);
     if (status.ids.length === 1) {
@@ -853,13 +856,22 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
           : `${startDetail}; status lists ${id}, which this start did not create`,
       };
     }
+    if (
+      allowRunnerUnavailable &&
+      status.confirmedEmpty &&
+      startOutputIds(startStdout, startStderr).named.size === 0 &&
+      parseSessionId(startStdout) === null &&
+      parseSessionId(startStderr) === null
+    ) {
+      return { outcome: 'runner-unavailable', reason: startDetail };
+    }
     return { outcome: 'unknown', reason: `${startDetail}; status: ${status.reason}` };
   }
 
   private async lookUpRunningSession(
     worktreePath: string,
     env: Readonly<Record<string, string>> | undefined,
-  ): Promise<{ ids: string[]; reason: string }> {
+  ): Promise<{ ids: string[]; reason: string; confirmedEmpty: boolean }> {
     let result: SubprocessResult;
     try {
       // Bounded like the start itself: a stuck status call must not hang startSession.
@@ -867,28 +879,30 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
         timeoutMs: RUNNER_STATUS_LOOKUP_TIMEOUT_MS,
       });
     } catch (error) {
-      return { ids: [], reason: `status command failed: ${String(error)}` };
+      return { ids: [], reason: `status command failed: ${String(error)}`, confirmedEmpty: false };
     }
     if (result.exitCode === 3) {
       const scan = scanStatusText(result.stdout);
       if (scan.truncated) {
-        return { ids: [], reason: 'status exit 3 output exceeds the scan bound' };
+        return { ids: [], reason: 'status exit 3 output exceeds the scan bound', confirmedEmpty: false };
       }
       const ids = scan.ids;
       if (ids.length === 1) {
-        return { ids, reason: 'status listed one session' };
+        return { ids, reason: 'status listed one session', confirmedEmpty: false };
       }
       return {
         ids,
         reason: `status exit 3 listed ${ids.length} sessions (${ids.join(', ') || 'none'})`,
+        confirmedEmpty: false,
       };
     }
     if (result.exitCode === 0) {
-      return { ids: [], reason: 'status reports nothing running' };
+      return { ids: [], reason: 'status reports nothing running', confirmedEmpty: true };
     }
     return {
       ids: [],
       reason: `status command exited ${result.exitCode}: ${result.stderr || result.stdout || 'no output'}`,
+      confirmedEmpty: false,
     };
   }
 
