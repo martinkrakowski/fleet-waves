@@ -475,6 +475,7 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       { items: () => itemsOutcome([itemFact({ subject: huge })]), questions: () => questionsOutcome(), source: 'owner-items' },
       { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ questionId: huge })]), source: 'questions' },
       { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ title: huge })]), source: 'questions' },
+      { items: () => itemsOutcome([itemFact({ refs: [{ kind: 'pr', repository: huge, number: 1 }] })]), questions: () => questionsOutcome(), source: 'owner-items' },
     ];
     for (const c of cases) {
       const { useCase } = harness({ items: c.items, questions: c.questions });

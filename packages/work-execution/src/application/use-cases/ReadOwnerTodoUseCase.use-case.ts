@@ -196,7 +196,7 @@ function validatedRef(value: unknown, isProxy: ProxyDetector): BoardOwnerItemRef
   }
   if (snapped.kind === 'pr') {
     if (!hasExactKeys(snapped, ['kind', 'repository', 'number'])) return null;
-    if (typeof snapped.repository !== 'string' || snapped.repository.length === 0) return null;
+    if (!isNonEmptyString(snapped.repository)) return null;
     if (!isNonNegativeSafeInteger(snapped.number)) return null;
     return { kind: 'pr', repository: snapped.repository, number: snapped.number };
   }
