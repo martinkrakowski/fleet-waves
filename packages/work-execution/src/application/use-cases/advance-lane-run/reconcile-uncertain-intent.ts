@@ -321,7 +321,14 @@ async function queueEntryAtHead(
       return { kind: 'unavailable' };
     }
     const entryHead: unknown = entry['headOid'];
-    if (typeof entryHead !== 'string' || entryHead !== headSha) {
+    if (typeof entryHead !== 'string') {
+      // An entry without a readable head is malformed, not absent: the queue's
+      // state at this head cannot be established cleanly, so the read is
+      // unobservable rather than a silent skip that could classify a hostile
+      // listing as a clean not-done.
+      return { kind: 'unavailable' };
+    }
+    if (entryHead !== headSha) {
       continue;
     }
     const state: unknown = entry['state'];

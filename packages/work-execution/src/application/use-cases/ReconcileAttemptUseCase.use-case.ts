@@ -52,39 +52,57 @@ type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
  */
 const JOURNAL_HISTORY_MAX = 256;
 
-async function journalHasUncertainSessionlessDispatch(
+/**
+ * The attempt's journal history as plain snapshots, or `null` when the history
+ * cannot be read safely: a failed listing, a non-array, an oversized list, a
+ * hole, a Proxy, a getter-backed entry or a throwing reflection leaves the
+ * caller unable to establish what the history holds, and the caller refuses
+ * rather than guessing. Cost bound: one `listJournalEntriesForAttempt` read,
+ * an O(1) dense-array gate, and one linear walk whose entries are each
+ * snapshotted in O(K) over their own keys.
+ */
+async function snapshotAttemptHistory(
   journal: ExecutionJournalPort,
   attemptId: string,
-): Promise<boolean> {
+): Promise<Record<string, unknown>[] | null> {
   let rawHistory: unknown;
   try {
     rawHistory = await journal.listJournalEntriesForAttempt(attemptId);
   } catch {
-    return false;
+    return null;
   }
   const history = readBoundedDenseArray(rawHistory, JOURNAL_HISTORY_MAX);
   if (history === null) {
-    return false;
+    return null;
   }
+  const snapshots: Record<string, unknown>[] = [];
   for (const rawEntry of history.array) {
     let entry: Record<string, unknown> | null;
     try {
       entry = snapshotPlainDataRecord(rawEntry);
     } catch {
-      return false;
+      return null;
     }
     if (entry === null) {
-      return false;
+      return null;
     }
-    if (
-      entry['action'] === 'dispatch' &&
-      entry['status'] === 'uncertain' &&
-      entry['sessionId'] === null
-    ) {
-      return true;
-    }
+    snapshots.push(entry);
   }
-  return false;
+  return snapshots;
+}
+
+async function journalHasUncertainSessionlessDispatch(
+  journal: ExecutionJournalPort,
+  attemptId: string,
+): Promise<boolean> {
+  const snapshots = await snapshotAttemptHistory(journal, attemptId);
+  if (snapshots === null) {
+    return false;
+  }
+  return snapshots.some(
+    (entry) =>
+      entry['action'] === 'dispatch' && entry['status'] === 'uncertain' && entry['sessionId'] === null,
+  );
 }
 
 /** Append one journal entry with an identity derived from the attempt's history. */
@@ -110,10 +128,28 @@ async function appendJournalEntry(
   journal: ExecutionJournalPort,
   draft: JournalEntryDraft,
 ): Promise<ActionJournalEntryRecord> {
-  const priorEntries = await journal.listJournalEntriesForAttempt(draft.attemptId);
+  // The prior listing is untrusted: a throwing, non-array or hostile listing
+  // cannot establish the next index, so the entry id falls back to a
+  // timestamp-suffixed form instead of letting the hostile read abort the
+  // refusal entry itself. The bound matches `JOURNAL_HISTORY_MAX`.
+  let nextIndex = 1;
+  let listingFailed = false;
+  try {
+    const priorEntries = await journal.listJournalEntriesForAttempt(draft.attemptId);
+    const bounded = readBoundedDenseArray(priorEntries, JOURNAL_HISTORY_MAX);
+    if (bounded === null) {
+      listingFailed = true;
+    } else {
+      nextIndex = bounded.array.length + 1;
+    }
+  } catch {
+    listingFailed = true;
+  }
   const entry: ActionJournalEntryRecord = {
     ...draft,
-    id: `${draft.attemptId}:${draft.action}:${priorEntries.length + 1}`,
+    id: listingFailed
+      ? `${draft.attemptId}:${draft.action}:${draft.recordedAtIso}:${nextIndex}`
+      : `${draft.attemptId}:${draft.action}:${nextIndex}`,
   };
   await journal.appendJournalEntry(entry);
   return entry;
@@ -316,27 +352,36 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         } else if (observedId === syntheticAgyId) {
           refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
         } else {
-          const history = await deps.journal.listJournalEntriesForAttempt(attempt.id);
-          const namedByHistory =
-            history.some((entry) => entry.sessionId === observedId) ||
-            history.some(
-              (entry) =>
-                entry.action === 'dispatch' &&
-                // UN2: `uncertain` marks an unfinished dispatch start exactly
-                // like `ambiguous`, so a detail that names the id adopts too.
-                (entry.status === 'ambiguous' || entry.status === 'uncertain') &&
-                entry.detail !== null &&
-                detailNamesSession(entry.detail, observedId),
-            ) ||
-            // UN2: an uncertain start (timeout/crash before any session id was
-            // returned) names no id, yet the attempt did start a session: the
-            // one observed running in its own worktree is that session, and it
-            // is adoptable.
-            history.some(
-              (entry) => entry.action === 'dispatch' && entry.status === 'uncertain' && entry.sessionId === null,
-            );
-          if (!namedByHistory) {
-            refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
+          // The history is untrusted: every entry is read through a plain
+          // snapshot (never a getter or Proxy), and a history that cannot be
+          // read safely refuses the adoption — it can neither prove nor
+          // disprove ownership, so the id is never adopted on a hostile read.
+          const history = await snapshotAttemptHistory(deps.journal, attempt.id);
+          if (history === null) {
+            refusalReason = `The attempt's journal history could not be read safely, so attempt ${attempt.id} cannot establish whether it started session ${observedId}; run 'attempt stop' to abort it`;
+          } else {
+            const namedByHistory =
+              history.some((entry) => entry['sessionId'] === observedId) ||
+              history.some(
+                (entry) =>
+                  entry['action'] === 'dispatch' &&
+                  // UN2: `uncertain` marks an unfinished dispatch start exactly
+                  // like `ambiguous`, so a detail that names the id adopts too.
+                  (entry['status'] === 'ambiguous' || entry['status'] === 'uncertain') &&
+                  typeof entry['detail'] === 'string' &&
+                  detailNamesSession(entry['detail'], observedId),
+              ) ||
+              // UN2: an uncertain start (timeout/crash before any session id
+              // was returned) names no id, yet the attempt did start a
+              // session: the one observed running in its own worktree is that
+              // session, and it is adoptable.
+              history.some(
+                (entry) =>
+                  entry['action'] === 'dispatch' && entry['status'] === 'uncertain' && entry['sessionId'] === null,
+              );
+            if (!namedByHistory) {
+              refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
+            }
           }
         }
         if (refusalReason !== undefined) {

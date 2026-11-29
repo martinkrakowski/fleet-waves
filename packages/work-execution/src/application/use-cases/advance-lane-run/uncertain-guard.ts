@@ -30,34 +30,42 @@ function snapshotEntry(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Whether `key`'s latest journal result is `uncertain`. Cost bound: one
- * `listForKey` read, one O(1) dense-array gate, and one linear walk over that
- * key's entries (each snapshotted in O(K) over its own keys). A failed,
- * non-array, oversized, hole-y, Proxy or getter-backed listing, or a hostile
- * entry, cannot establish the key's state and answers false — the guard is a
- * second line of defence behind the reconcile, and a journal outage must not
- * widen it into a refusal of steps the journal cannot even describe.
+ * The guard's verdict for `key`. `'uncertain'` forbids the step; `'clear'`
+ * permits it; `'unavailable'` means the journal could not be read safely and
+ * the step is neither permitted nor forbidden on guesswork.
  */
-export async function latestKeyResultIsUncertain(ctx: AdvanceStepContext, key: string): Promise<boolean> {
+export type UncertainGuardVerdict = 'uncertain' | 'clear' | 'unavailable';
+
+/**
+ * What `key`'s latest journal result is. Cost bound: one `listForKey` read,
+ * one O(1) dense-array gate, and one linear walk over that key's entries (each
+ * snapshotted in O(K) over its own keys). A failed, non-array, oversized,
+ * hole-y, Proxy or getter-backed listing, or a hostile entry, cannot establish
+ * the key's state and answers `'unavailable'` — the caller must treat that as
+ * a refusal to act (the step is parked), never as permission: invalid journal
+ * input must not let the executor proceed as if no uncertain result existed.
+ */
+export async function latestKeyResultIsUncertain(ctx: AdvanceStepContext, key: string): Promise<UncertainGuardVerdict> {
   let rawEntries: unknown;
   try {
     rawEntries = await ctx.deps.runJournal.listForKey(key);
   } catch {
-    return false;
+    return 'unavailable';
   }
   const entries = readBoundedDenseArray(rawEntries, JOURNAL_KEY_MAX);
   if (entries === null) {
-    return false;
+    return 'unavailable';
   }
   let latest: LaneRunJournalOutcome | null = null;
   for (const rawEntry of entries.array) {
     const entry = snapshotEntry(rawEntry);
     if (entry === null) {
-      return false;
+      return 'unavailable';
     }
     if (entry['kind'] === 'result') {
-      latest = entry['outcome'] as LaneRunJournalOutcome;
+      const outcome: unknown = entry['outcome'];
+      latest = typeof outcome === 'string' ? (outcome as LaneRunJournalOutcome) : null;
     }
   }
-  return latest === 'uncertain';
+  return latest === 'uncertain' ? 'uncertain' : 'clear';
 }

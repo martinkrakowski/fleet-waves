@@ -437,7 +437,7 @@ interface ForgeDeps {
   readonly enqueueCalls?: unknown[];
 }
 
-function ctxWith(journal: FakeRunJournal, forge: ForgeDeps = {}): AdvanceStepContext {
+function ctxWith(journal: FakeRunJournal | LaneRunJournalPort, forge: ForgeDeps = {}): AdvanceStepContext {
   const enqueueCalls: unknown[] = [];
   const deps = {
     runJournal: journal,
@@ -589,6 +589,40 @@ describe('UN2 attempt reconcile', () => {
     expect(uncertainRepo.attempts.get('attempt-1')?.state).toBe('reconciling');
     expect(uncertainJournal.releaseCount).toBe(0);
   });
+
+  it('a hostile journal history refuses the running-worktree adoption instead of adopting on a raw read', async () => {
+    // The history listing carries a getter-backed entry: the raw read would
+    // throw or bypass refusal, so the snapshots must refuse the whole history
+    // and the observed session is never adopted.
+    const repo = makeAttemptRepo();
+    repo.attempts.set('attempt-1', storedAttempt({ state: 'reconciling', sessionId: null }));
+    const entries: ActionJournalEntryRecord[] = [uncertainDispatchEntry()];
+    Object.defineProperty(entries, '0', {
+      enumerable: true,
+      get() {
+        throw new Error('getter must not run');
+      },
+    });
+    const journal = makeExecutionJournal();
+    journal.saveCapacityReservation(storedReservation());
+    journal.listJournalEntriesForAttempt = (async () =>
+      entries.filter(() => true)) as typeof journal.listJournalEntriesForAttempt;
+    const useCase = new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: makeRunner({ worktreeState: { state: 'running', sessionId: 'session-observed' } }),
+    });
+    const result = await useCase.reconcileAttempt({ attemptId: 'attempt-1' });
+    // Not adoptable on a history that cannot be read safely: no save, the
+    // reservation stays held, and the operator is pointed at 'attempt stop'.
+    expect(result.outcome).toBe('unknown');
+    expect(repo.attempts.get('attempt-1')?.state).toBe('reconciling');
+    expect(repo.attempts.get('attempt-1')?.sessionId).toBeNull();
+    expect(journal.releaseCount).toBe(0);
+    const refusalEntry = journal.entries.at(-1);
+    expect(refusalEntry?.status).toBe('ambiguous');
+    expect(refusalEntry?.detail).toContain('could not be read safely');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -727,6 +761,25 @@ describe('UN2 interrupted-intent reconcile', () => {
     });
   });
 
+  it('a merge-queue listing of malformed entries without a head oid records uncertain unobservable', async () => {
+    const journal = new FakeRunJournal();
+    journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, mergeEnqueueKey(), 'entry-1', NOW));
+    // Every entry is a plain object with no string headOid: the listing was
+    // never read cleanly, so the observation is unobservable — never a clean
+    // absent answer classified as observed-not-done.
+    const ctx = ctxWith(journal, {
+      mergeQueue: { listMergeEntries: async () => [{}, {}, {}] },
+      forgeRepository: { owner: 'acme', repo: 'app' },
+    });
+    const outcome = await reconcileInterruptedForgeIntent(
+      ctx, runRecord(), gathered('merge-enqueue', mergeEnqueueKey()), reconcileDecision('merge-enqueue', mergeEnqueueKey()), advanceRequest(),
+    );
+    expect(outcome).toEqual({
+      outcome: 'acted', step: 'merge-enqueue', key: mergeEnqueueKey(), result: 'uncertain', reasonCode: 'unobservable',
+    });
+    expect(journal.entries.at(-1)?.reasonCode).toBe('unobservable');
+  });
+
   it('a failed journal append during uncertain reconciliation refuses and issues nothing', async () => {
     const journal = new FakeRunJournal();
     journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, pushKey(), null, NOW));
@@ -776,14 +829,44 @@ describe('UN2 executor guard', () => {
     uncertain.entries.push(laneRunResultEntry(nextUlid(), RUN_ID, pushKey(), 'uncertain', 'observed-not-done', NOW));
     const ctx = ctxWith(uncertain);
     // The key family's latest result is uncertain: the step must be refused.
-    expect(await latestKeyResultIsUncertain(ctx, pushKey())).toBe(true);
+    expect(await latestKeyResultIsUncertain(ctx, pushKey())).toBe('uncertain');
 
     // The same key with only an ambiguous result is not uncertain: the guard
     // does not widen beyond the uncertain outcome.
     const ambiguous = new FakeRunJournal();
     ambiguous.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, pushKey(), null, NOW));
     ambiguous.entries.push(laneRunResultEntry(nextUlid(), RUN_ID, pushKey(), 'ambiguous', 'forge-ambiguous', NOW));
-    expect(await latestKeyResultIsUncertain(ctxWith(ambiguous), pushKey())).toBe(false);
-    expect(await latestKeyResultIsUncertain(ctxWith(new FakeRunJournal()), pushKey())).toBe(false);
+    expect(await latestKeyResultIsUncertain(ctxWith(ambiguous), pushKey())).toBe('clear');
+    expect(await latestKeyResultIsUncertain(ctxWith(new FakeRunJournal()), pushKey())).toBe('clear');
+  });
+
+  it('a hostile journal listing is unavailable to the guard, not permission to act', async () => {
+    // A non-array listing cannot establish the key's state: the guard must
+    // answer 'unavailable' (the executor parks) rather than 'clear'.
+    const nonArray = {
+      listForKey: async () => ({ length: 0 }),
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(nonArray), pushKey())).toBe('unavailable');
+
+    // A getter-backed entry cannot be read safely either: unavailable, never
+    // a pass that would let the executor run the step.
+    const getterEntry = {
+      listForKey: async () =>
+        Object.defineProperty([], '0', {
+          enumerable: true,
+          get() {
+            throw new Error('getter must not run');
+          },
+        }),
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(getterEntry), pushKey())).toBe('unavailable');
+
+    // A listing that throws is unavailable for the same reason.
+    const throwing = {
+      listForKey: async () => {
+        throw new Error('journal outage');
+      },
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(throwing), pushKey())).toBe('unavailable');
   });
 });

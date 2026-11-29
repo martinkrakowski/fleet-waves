@@ -454,9 +454,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       // UN2: a one-way forge step whose key family's latest result is
       // `uncertain` is never executed again, even when the decider asks for
       // it: the uncertainty forbids the retry, and the run parks for the
-      // owner. No acting port is called and no new intent is appended.
+      // owner. A journal listing that cannot be read safely leaves the step's
+      // state unestablishable — the step is parked there too, never executed
+      // on a guess that no uncertain result exists. No acting port is called
+      // and no new intent is appended in either case.
       if (decision.step === 'push' || decision.step === 'merge-enqueue' || decision.step === 'premerge') {
-        if (await latestKeyResultIsUncertain(this.ctx, decision.key)) {
+        if ((await latestKeyResultIsUncertain(this.ctx, decision.key)) !== 'clear') {
           return performPark(this.ctx, record, 'step-refused', decision.step, facts.state, request);
         }
       }
