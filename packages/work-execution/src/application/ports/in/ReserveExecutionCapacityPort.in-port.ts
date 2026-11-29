@@ -38,6 +38,16 @@ export interface ReserveExecutionCapacityCandidateHost {
   readonly maxLanes?: number;
   readonly worktreeRoot: string;
   readonly reviewRoute?: 'available' | 'no-auth-file';
+  /**
+   * Scheduling rank among comparable runners (AB-TP3B), integer `0..1000`,
+   * lower preferred; absent means `100`.
+   */
+  readonly rank?: number;
+  /**
+   * Declared availability (AB-TP3B): `draining` and `absent` hosts are never
+   * selected for a new reservation; absent means `'available'`.
+   */
+  readonly availability?: 'available' | 'draining' | 'absent';
 }
 
 export interface ReserveExecutionCapacityRequest {
