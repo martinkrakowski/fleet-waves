@@ -186,4 +186,29 @@ describe('PrepareBriefPackageUseCase firstPassSeat auto', () => {
     expect(result, JSON.stringify(result)).toMatchObject({ outcome: 'previewed' });
     expect(commitSeatSelection.commitSeatSelection).not.toHaveBeenCalled();
   });
+
+  it('rejects and writes nothing when the commit returns an unknown or malformed outcome', async () => {
+    const placeFrozenBrief = vi.fn(async () => {
+      throw new Error('must not place');
+    });
+    const malformed: CommitSeatSelectionPort = {
+      // A port adapter must never be trusted at runtime: an outcome that is
+      // neither `selected`, `exhausted` nor `refused` is malformed and the
+      // prepare rejects rather than dereferencing a seat that is not there.
+      async commitSeatSelection() {
+        return { outcome: 'replaced' } as unknown as CommitSeatSelectionResult;
+      },
+    };
+    const useCase = new PrepareBriefPackageUseCase({
+      briefAuthoring: makeBriefAuthoring(),
+      artifactPort: makeArtifactPort(placeFrozenBrief),
+      commitSeatSelection: malformed,
+    });
+    const result = await useCase.prepareBriefPackage(autoRequest());
+    expect(result, JSON.stringify(result)).toMatchObject({
+      outcome: 'rejected',
+      reason: expect.stringContaining('unrecognised outcome'),
+    });
+    expect(placeFrozenBrief).not.toHaveBeenCalled();
+  });
 });

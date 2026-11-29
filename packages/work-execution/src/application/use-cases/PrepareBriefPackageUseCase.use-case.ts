@@ -974,6 +974,19 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       if (committed.outcome === 'exhausted') {
         return { outcome: 'rejected', reason: 'seat commit exhausted: ' + committed.reason };
       }
+      // The port's runtime answer is untrusted: anything that is neither
+      // `selected` (after `refused`/`exhausted` above) nor a recognisable
+      // failure is malformed and rejects the prepare instead of being
+      // dereferenced as a selected seat.
+      if (committed.outcome !== 'selected') {
+        return {
+          outcome: 'rejected',
+          reason:
+            'seat commit returned an unrecognised outcome (' +
+            String((committed as { outcome?: unknown }).outcome) +
+            ')',
+        };
+      }
       const seatTool = parseSeatTool(committed.seat.tool);
       if (seatTool === undefined) {
         return { outcome: 'rejected', reason: 'committed first-pass seat declares no runner tool' };
