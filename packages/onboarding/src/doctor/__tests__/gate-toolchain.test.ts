@@ -303,6 +303,11 @@ describe('probeGateToolchain', () => {
       { exitCode: 0, signal: null, stdout: 'node=v22.14.0\t\nyarn=4.9.1\n', stderr: '' },
       { exitCode: 0, signal: null, stdout: 'node=\tv22.14.0\nyarn=4.9.1\n', stderr: '' },
       { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nyarn=4.9.1 \n', stderr: '' },
+      // A trailing blank line is never a success either: the answer must
+      // end after the yarn line and its single newline, not one newline
+      // later.
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nyarn=4.9.1\n\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\r\nyarn=4.9.1\r\n\r\n', stderr: '' },
     ]) {
       const { executor } = fakeExecutor(run);
       const result = await probeGateToolchain(SSH_ALIAS, WORKTREE_ROOT, executor);

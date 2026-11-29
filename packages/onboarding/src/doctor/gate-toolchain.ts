@@ -235,8 +235,13 @@ function cleanVersion(value: string): string | undefined {
   return value;
 }
 
-/** The exact shape of a successful remote answer: `node=<v>` then `yarn=<v>`. */
-const SUCCESS_OUTPUT = /^node=([^\r\n]*)\r?\nyarn=([^\r\n]*)\r?\n?$/;
+/**
+ * The shape of the two answer lines, without a `$` end anchor: how much
+ * stdout the match covers is checked separately in `readVersionPair`, so a
+ * trailing blank line (`...yarn=<v>\n\n`), or any other extra content, is
+ * never a success regardless of the dialect's `$` semantics.
+ */
+const SUCCESS_OUTPUT = /^node=([^\r\n]*)\r?\nyarn=([^\r\n]*)(?:\r?\n)?/;
 
 /**
  * The two versions a successful remote answer must carry. The whole stdout
@@ -252,7 +257,7 @@ function readVersionPair(
   stdout: string,
 ): readonly [string | undefined, string | undefined] | undefined {
   const match = SUCCESS_OUTPUT.exec(stdout);
-  if (match === null) {
+  if (match === null || match[0] !== stdout) {
     return undefined;
   }
   return [cleanVersion(match[1]), cleanVersion(match[2])];
