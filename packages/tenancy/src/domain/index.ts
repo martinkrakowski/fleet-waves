@@ -8,6 +8,7 @@ export * from "./hosted-row-quarantine.js";
 export * from "./oauth-callback.js";
 export * from "./operator-access.js";
 export * from "./provider-terms.js";
+export * from "./rate-limit.js";
 export * from "./role-scopes.js";
 export * from "./sign-in-link.js";
 export * from "./value-objects/index.js";
