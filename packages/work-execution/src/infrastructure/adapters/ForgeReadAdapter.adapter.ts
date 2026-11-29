@@ -1383,9 +1383,26 @@ function parseMergedPullRequestNode(node: unknown): MergedPullRequestSummary | n
   return {
     number,
     headRef: headRefName,
-    title: isSecretShapedText(rawTitle) ? WITHHELD_TITLE : capUtf8Bytes(rawTitle, MERGED_PULL_REQUEST_TITLE_BYTES),
+    title: isSecretShapedText(rawTitle) ? WITHHELD_TITLE : capTitleAtTokenBoundary(rawTitle),
     mergedAtIso,
   };
+}
+
+/**
+ * Caps a title to the byte bound without leaving a half token at the cut: when
+ * the cut falls inside a token (the next character continues it), the partial
+ * trailing token is dropped, so end-of-string never looks like a token end.
+ */
+function capTitleAtTokenBoundary(rawTitle: string): string {
+  const capped = capUtf8Bytes(rawTitle, MERGED_PULL_REQUEST_TITLE_BYTES);
+  if (capped.length === rawTitle.length) {
+    return capped;
+  }
+  const next = rawTitle.slice(capped.length);
+  if (!/^[\p{L}\p{N}._-]/u.test(next)) {
+    return capped;
+  }
+  return capped.replace(/[\p{L}\p{N}._-]+$/u, '');
 }
 
 function utf8ByteLength(text: string): number {

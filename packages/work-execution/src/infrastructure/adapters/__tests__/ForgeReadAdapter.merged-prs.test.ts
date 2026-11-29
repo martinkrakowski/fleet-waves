@@ -114,6 +114,17 @@ describe('listMergedPullRequests: listed answers', () => {
     expect(title).not.toContain('\uFFFD');
   });
 
+  it('drops a token cut in half by the title cap so a truncated PV10 never reads as PV1', async () => {
+    const longTitle = `${'x'.repeat(197)} PV10 tail`;
+    const adapter = makeAdapter({
+      runGh: async () => ok(pageJson([prNode(7, { title: longTitle })])),
+    });
+    const result = await read(adapter, {});
+    expect(result.outcome).toBe('listed');
+    if (result.outcome !== 'listed') return;
+    expect(result.pullRequests[0]?.title).toBe('x'.repeat(197) + ' ');
+  });
+
   it('lists an empty answer when the forge reports no merged pull request', async () => {
     const adapter = makeAdapter({ runGh: async () => ok(pageJson([])) });
     const result = await read(adapter, {});
