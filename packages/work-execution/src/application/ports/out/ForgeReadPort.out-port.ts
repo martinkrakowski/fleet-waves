@@ -245,6 +245,48 @@ export type ReadBaseBranchCiStateResult =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'unavailable'; readonly reason: BaseBranchCiUnavailableReason };
 
+// --- PV6-1: read-only merged-PR listing -------------------------------------
+
+/** One merged pull request: number, head branch, screened title and merge time. */
+export interface MergedPullRequestSummary {
+  readonly number: number;
+  readonly headRef: string;
+  readonly title: string;
+  readonly mergedAtIso: string;
+}
+
+export interface ListMergedPullRequestsRequest {
+  /** Overrides the adapter's configured repository for one read. */
+  readonly repository?: ForgeRepositoryRef;
+  /**
+   * The read stops early (and refuses as partial) when the forge's merged
+   * list reaches this count before it is exhausted; absent reads up to
+   * `MAX_MERGED_PULL_REQUESTS`. A safe integer in `1..MAX_MERGED_PULL_REQUESTS`.
+   */
+  readonly limit?: number;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** Fixed reason codes only: never a path, a stderr line or an error message. */
+export type MergedPullRequestUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'timed-out'
+  | 'forge-failed'
+  | 'too-large'
+  | 'partial-pull-requests'
+  | 'unreadable-pull-requests';
+
+/** A partial or unreadable answer is `unavailable`, never an empty or truncated list. */
+export type ListMergedPullRequestsResult =
+  | { readonly outcome: 'listed'; readonly pullRequests: readonly MergedPullRequestSummary[] }
+  | { readonly outcome: 'unavailable'; readonly reason: MergedPullRequestUnavailableReason };
+
+/** The port's declared bound on one merged-PR listing, shared with the adapter. */
+export const MAX_MERGED_PULL_REQUESTS = 500;
+
 export interface ForgeReadPort {
   /**
    * Read one pull request's changed file paths (at most
@@ -274,6 +316,15 @@ export interface ForgeReadPort {
   readBaseBranchCiState?(request: ReadBaseBranchCiStateRequest): Promise<ReadBaseBranchCiStateResult>;
   /** Read one pull request's state; mutates nothing. */
   readPullRequest(request: ReadPullRequestRequest): Promise<ReadPullRequestResult>;
+  /**
+   * List the repository's merged pull requests (number, head branch, screened
+   * title and merge time) for the backfill matcher, fully paginated up to
+   * `MAX_MERGED_PULL_REQUESTS`; mutates nothing. An unreadable, partial or
+   * oversized answer is unavailable, never a truncated list. Optional so
+   * installations without the read refuse (`forge-unavailable`) instead of
+   * breaking the port's other consumers.
+   */
+  listMergedPullRequests?(request: ListMergedPullRequestsRequest): Promise<ListMergedPullRequestsResult>;
   /**
    * List every open pull request against one base branch (fully paginated);
    * mutates nothing.

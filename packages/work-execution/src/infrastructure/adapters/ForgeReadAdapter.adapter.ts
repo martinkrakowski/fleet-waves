@@ -10,8 +10,12 @@
 
 import type {
   ForgeReadPort,
+  ListMergedPullRequestsRequest,
+  ListMergedPullRequestsResult,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
+  MergedPullRequestSummary,
+  MergedPullRequestUnavailableReason,
   OpenPullRequestSummary,
   BaseBranchCiUnavailableReason,
   ReadBaseBranchCiStateRequest,
@@ -37,6 +41,7 @@ import {
   MAX_PULL_REQUEST_NUMBER,
   screenRepoRelativePath,
 } from '../../domain/held-work-order.js';
+import { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type { ContainsCommitRequest, ContainsCommitResult } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
@@ -1275,6 +1280,175 @@ export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestCha
   return { outcome: 'found', files: [...paths].sort(compareCodeUnits) };
 }
 
+// The port's declared bound on one merged-PR listing, re-exported here so callers
+// importing the adapter see the same value the port validates against.
+export { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
+
+/** Pagination pages above this are never read again: the answer stays partial (PV6-1). */
+export const MAX_MERGED_PULL_REQUESTS_PAGES = 5;
+
+/** The GraphQL query: one page of a repository's merged pull requests. */
+export const MERGED_PULL_REQUESTS_QUERY = `query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: MERGED, first: 100, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number headRefName title mergedAt }
+    }
+  }
+}`;
+
+/** A screened title: secret-shaped titles are replaced wholesale, never echoed. */
+export const WITHHELD_TITLE = 'title withheld';
+
+/** Titles above this UTF-8 byte count are truncated on a code-point boundary (PV6-1). */
+export const MERGED_PULL_REQUEST_TITLE_BYTES = 200;
+
+/** A head branch name above this UTF-8 byte count is unreadable, never truncated. */
+export const MERGED_PULL_REQUEST_HEAD_REF_BYTES = 256;
+
+const MERGED_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: MergedPullRequestUnavailableReason } = {
+  'timed-out': 'timed-out',
+  failed: 'forge-failed',
+  'too-large': 'too-large',
+};
+
+/** The pure parse of one page of the merged-PR listing (PV6-1). */
+export type MergedPullRequestsPageParse =
+  | {
+      readonly kind: 'page';
+      readonly pullRequests: readonly MergedPullRequestSummary[];
+      readonly hasMore: boolean;
+      readonly endCursor: string | null;
+    }
+  | { readonly kind: 'fail'; readonly reason: MergedPullRequestUnavailableReason };
+
+const UNREADABLE_PULL_REQUESTS_PAGE: MergedPullRequestsPageParse = {
+  kind: 'fail',
+  reason: 'unreadable-pull-requests',
+};
+
+/** Truncate a string to at most `maxBytes` UTF-8 bytes, never splitting a code point. */
+export function capUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return text;
+  }
+  const encoded = Buffer.from(text, 'utf8');
+  let end = maxBytes;
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return encoded.subarray(0, end).toString('utf8');
+}
+
+/** True when a string matches containsSecretShape or any LANE_DIFF_SECRET_PATTERNS regex. */
+function isSecretShapedText(value: string): boolean {
+  return (
+    containsSecretShape(value) || LANE_DIFF_SECRET_PATTERNS.some((entry) => entry.regex.test(value))
+  );
+}
+
+/** One merged pull request node's screened summary; null when the node is malformed. */
+function parseMergedPullRequestNode(node: unknown): MergedPullRequestSummary | null {
+  const record = plainRecordWithoutReservedKeys(node);
+  if (record === null) {
+    return null;
+  }
+  for (const required of ['number', 'headRefName', 'title', 'mergedAt']) {
+    if (!Object.hasOwn(record, required)) {
+      return null;
+    }
+  }
+  const number = parseSafeInteger(record['number']);
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER) {
+    return null;
+  }
+  const headRefName = record['headRefName'];
+  if (
+    typeof headRefName !== 'string' ||
+    headRefName.length === 0 ||
+    utf8ByteLength(headRefName) > MERGED_PULL_REQUEST_HEAD_REF_BYTES ||
+    !isPlainUtf8Text(headRefName) ||
+    isSecretShapedText(headRefName)
+  ) {
+    return null;
+  }
+  const rawTitle = record['title'];
+  if (typeof rawTitle !== 'string' || !isPlainUtf8Text(rawTitle)) {
+    return null;
+  }
+  const mergedAtIso = parseTimestamp(record['mergedAt']);
+  if (typeof mergedAtIso !== 'string') {
+    return null;
+  }
+  return {
+    number,
+    headRef: headRefName,
+    title: isSecretShapedText(rawTitle) ? WITHHELD_TITLE : capUtf8Bytes(rawTitle, MERGED_PULL_REQUEST_TITLE_BYTES),
+    mergedAtIso,
+  };
+}
+
+function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/** Plain bounded text: no control character, no C1, no line/paragraph separator or bidi isolate. */
+function isPlainUtf8Text(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codePoint = value.codePointAt(index);
+    if (codePoint !== undefined && (codePoint < 0x20 || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The pure parse of one GraphQL page of the merged-PR listing: every node is
+ * a plain record with a positive integer `number`, a bounded non-secret
+ * `headRefName`, a control-character-free `title` (secret-shaped titles are
+ * withheld and every title is capped) and a parseable `mergedAt`; one bad
+ * node makes the whole page unreadable, never a shorter list. The strict
+ * `pageInfo` read decides `hasMore`/`endCursor`.
+ */
+export function parseMergedPullRequestsPage(stdout: unknown): MergedPullRequestsPageParse {
+  const root = jsonRecord(stdout);
+  if (root === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const data = plainRecordWithoutReservedKeys(root.data);
+  if (data === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const repository = plainRecordWithoutReservedKeys(data.repository);
+  if (repository === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const connection = plainRecordWithoutReservedKeys(repository.pullRequests);
+  if (connection === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  if (!isPlainArray(connection.nodes)) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const pullRequests: MergedPullRequestSummary[] = [];
+  for (const node of connection.nodes as readonly unknown[]) {
+    const summary = parseMergedPullRequestNode(node);
+    if (summary === null) {
+      return UNREADABLE_PULL_REQUESTS_PAGE;
+    }
+    pullRequests.push(summary);
+  }
+  const cursor = pageCursor(connection.pageInfo);
+  if (cursor === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  return { kind: 'page', pullRequests, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
 export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   private readonly owner?: string;
   private readonly repo?: string;
@@ -1382,6 +1556,84 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return parseOpenPullRequests(gh.stdout, base);
     } catch {
       return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+    }
+  }
+
+  /**
+   * The read-only merged-PR listing (PV6-1): one fully paginated read-only
+   * GraphQL query per call, `-f` for every variable, never a mutating flag.
+   * The whole answer is bounded (`MAX_MERGED_PULL_REQUESTS` pull requests
+   * across at most `MAX_MERGED_PULL_REQUESTS_PAGES` pages); a truncated,
+   * oversized, malformed or failed answer is unavailable, never a shorter
+   * list, and every title is screened before it leaves the adapter.
+   */
+  async listMergedPullRequests(request: ListMergedPullRequestsRequest): Promise<ListMergedPullRequestsResult> {
+    try {
+      if (!isPlainDataRequest(request)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const limit = request.limit ?? MAX_MERGED_PULL_REQUESTS;
+      if (
+        typeof limit !== 'number' ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_MERGED_PULL_REQUESTS
+      ) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const timeoutMs = request.timeoutMs;
+      if (timeoutMs !== undefined) {
+        if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+          return { outcome: 'unavailable', reason: 'invalid-request' };
+        }
+        if (timeoutMs <= 0) {
+          return { outcome: 'unavailable', reason: 'timed-out' };
+        }
+      }
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const repository = request.repository ?? { owner: this.owner, repo: this.repo };
+      if (!isValidRepository(repository)) {
+        return { outcome: 'unavailable', reason: 'invalid-repository' };
+      }
+      const deadlineMs = this.readDeadlineMs(timeoutMs);
+      const pullRequests: MergedPullRequestSummary[] = [];
+      const seen = new Set<number>();
+      let cursor: string | null = null;
+      for (let pageIndex = 0; pageIndex < MAX_MERGED_PULL_REQUESTS_PAGES; pageIndex += 1) {
+        const args = graphqlPageArgs(MERGED_PULL_REQUESTS_QUERY, repository.owner, repository.repo, [], cursor);
+        const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+        if (fetched.kind !== 'stdout') {
+          return { outcome: 'unavailable', reason: MERGED_TRANSPORT[fetched.kind] };
+        }
+        const page = parseMergedPullRequestsPage(fetched.stdout);
+        if (page.kind === 'fail') {
+          return { outcome: 'unavailable', reason: page.reason };
+        }
+        for (const summary of page.pullRequests) {
+          if (!seen.has(summary.number)) {
+            seen.add(summary.number);
+            pullRequests.push(summary);
+          }
+        }
+        if (!page.hasMore) {
+          return {
+            outcome: 'listed',
+            pullRequests: pullRequests.sort((left, right) => left.number - right.number),
+          };
+        }
+        if (pullRequests.length >= limit) {
+          return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        if (pageIndex + 1 >= MAX_MERGED_PULL_REQUESTS_PAGES || page.endCursor === null) {
+          return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        cursor = page.endCursor;
+      }
+      return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
     }
   }
 
