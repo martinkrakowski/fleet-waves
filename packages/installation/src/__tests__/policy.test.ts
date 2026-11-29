@@ -753,6 +753,7 @@ describe('policy.providerBudgets (CL2)', () => {
       [{ provider: 'openai', monthlyUsd: '10' }],
       [{ provider: 'openai', monthlyUsd: 10, extra: 1 }],
       [{ provider: '', monthlyUsd: 10 }],
+      [{ provider: 'openai/extra', monthlyUsd: 10 }],
       'not-an-array',
     ] as unknown[]) {
       const file = writeV2({ providerBudgets });

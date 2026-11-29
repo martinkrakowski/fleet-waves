@@ -2371,7 +2371,7 @@ function parseV2Policy(
 /** The largest number of provider budgets one policy may declare (CL2). */
 const MAX_PROVIDER_BUDGETS = 16;
 
-const PROVIDER_BUDGET_ID_PATTERN = /^[\x21-\x7e]{1,128}$/;
+const PROVIDER_BUDGET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
  * `policy.providerBudgets` (CL2): absent means no cap anywhere. Every entry

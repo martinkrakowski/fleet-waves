@@ -178,4 +178,17 @@ describe('SpendBudgetAdapter', () => {
       });
     }
   });
+
+  it('an invalid instant is refused budget-unknown even for an uncapped provider', async () => {
+    const ledger = new LedgerFake(() => ({ outcome: 'read', rows: [] }));
+    const adapter = new SpendBudgetAdapter({
+      ledger: ledger as SpendLedgerPort,
+      budgets: [{ provider: 'other-provider', monthlyUsd: 5 }],
+    });
+    await expect(adapter.checkProvider({ provider: 'openai', nowIso: 'invalid' })).resolves.toEqual({
+      allowed: false,
+      reason: 'budget-unknown',
+    });
+    expect(ledger.readCalls).toBe(0);
+  });
 });

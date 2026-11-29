@@ -110,14 +110,15 @@ export class SpendBudgetAdapter implements SpendBudgetPort {
       if (typeof provider !== 'string' || !PROVIDER_PATTERN.test(provider)) {
         return unknown;
       }
+      // An invalid instant is refused whether or not a cap exists.
+      const month = monthKeyOf(nowIso);
+      if (month === null) {
+        return unknown;
+      }
       const monthlyUsd = this.budgets.get(provider);
       // No configured cap: allowed without touching the ledger at all.
       if (monthlyUsd === undefined) {
         return { allowed: true };
-      }
-      const month = monthKeyOf(nowIso);
-      if (month === null) {
-        return unknown;
       }
       let read: Awaited<ReturnType<SpendLedgerPort['readMonth']>>;
       try {
