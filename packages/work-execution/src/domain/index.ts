@@ -9,6 +9,7 @@ export * from "./authority-event-mapping.js";
 export * from "./authority-event-org-export.js";
 export * from "./auto-merge.js";
 export * from "./base-branch.js";
+export * from "./base-branch-ci.js";
 export * from "./brief-answer.js";
 export * from "./chain-records.js";
 export * from "./ci-gate-parity.js";

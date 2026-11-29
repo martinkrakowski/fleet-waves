@@ -67,6 +67,7 @@ import {
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
+  SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
   forgeActionScope,
@@ -564,6 +565,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     policy: installationModel?.policy,
   });
 
+  // CL2: one spend ledger instance records a row per collected attempt.
+  const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
+
   // GP-wire: the frozen gate for auto-merge and the conductor. It runs the predicates on the attempt's recorded
   // host through the same recorded-host executor as artifact reads, journals each predicate, and checks the
   // frozen brief's digest with the same SHA-256 prepare uses. `attempt accept` keeps its own instance.
@@ -850,6 +854,8 @@ export function composeExecution(input: ComposeExecutionInput) {
       runnerForAttempt,
       usage: opencodeUsage,
       processTreeTermination,
+      spendLedger,
+      isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({

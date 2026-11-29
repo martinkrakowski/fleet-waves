@@ -88,7 +88,7 @@ import {
   isValidGithubLogin,
   parseMergeRepositoryKey,
 } from './policy.js';
-import { readOwnDataProperty } from './policy-read.js';
+import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_HOST_RUNNER_KEYS,
@@ -128,6 +128,7 @@ import {
   NO_FORGE_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
+  PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   REVIEWER_KEYS,
@@ -2311,6 +2312,7 @@ function parseV2Policy(
     }
   }
   let perLaneCostCeiling: number | undefined;
+  const providerBudgets = parseProviderBudgets(section, errors);
   if (Object.hasOwn(section, 'perLaneCostCeiling')) {
     const ceiling = section.perLaneCostCeiling;
     if (
@@ -2351,6 +2353,7 @@ function parseV2Policy(
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
+    ...(providerBudgets !== undefined ? { providerBudgets } : {}),
     ...(perLaneCostCeiling !== undefined ? { perLaneCostCeiling } : {}),
     ...(useFreeSeats !== undefined ? { useFreeSeats } : {}),
     ...(notifications !== undefined ? { notifications } : {}),
@@ -2363,6 +2366,83 @@ function parseV2Policy(
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
   };
+}
+
+/** The largest number of provider budgets one policy may declare (CL2). */
+const MAX_PROVIDER_BUDGETS = 16;
+
+const PROVIDER_BUDGET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * `policy.providerBudgets` (CL2): absent means no cap anywhere. Every entry
+ * is read through its own data properties, so a getter never runs; a
+ * non-array, an array hole, more than 16 entries, an unknown key, an
+ * accessor, a non-positive or non-finite `monthlyUsd`, an invalid or
+ * secret-shaped `provider`, or a duplicate `provider` is refused with an
+ * error that names the field and never echoes the value.
+ */
+function parseProviderBudgets(
+  section: JsonObject,
+  errors: string[],
+): PolicySection['providerBudgets'] {
+  if (!Object.hasOwn(section, 'providerBudgets')) {
+    return undefined;
+  }
+  const raw = readOwnDataProperty(section, 'providerBudgets');
+  if (!Array.isArray(raw)) {
+    errors.push('policy.providerBudgets: must be an array');
+    return undefined;
+  }
+  if (raw.length > MAX_PROVIDER_BUDGETS) {
+    errors.push(`policy.providerBudgets: at most ${MAX_PROVIDER_BUDGETS} entries`);
+    return undefined;
+  }
+  const budgets: { provider: string; monthlyUsd: number }[] = [];
+  const seenProviders = new Set<string>();
+  let hadError = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const entryPath = `policy.providerBudgets[${index}]`;
+    if (!Object.hasOwn(raw, String(index))) {
+      errors.push(`${entryPath}: must be present (no array hole)`);
+      hadError = true;
+      continue;
+    }
+    const entry = readOwnDataProperty(raw as unknown as Record<string, unknown>, String(index));
+    if (!isPlainRecord(entry)) {
+      errors.push(`${entryPath}: must be an object`);
+      hadError = true;
+      continue;
+    }
+    if (hasUnknownKeys(entry, PROVIDER_BUDGET_KEYS)) {
+      errors.push(`${entryPath}: has an unknown key`);
+      hadError = true;
+      continue;
+    }
+    const provider = readOwnDataProperty(entry, 'provider');
+    if (
+      typeof provider !== 'string' ||
+      !PROVIDER_BUDGET_ID_PATTERN.test(provider) ||
+      containsSecretShape(provider)
+    ) {
+      errors.push(`${entryPath}.provider: must be a provider identifier`);
+      hadError = true;
+      continue;
+    }
+    const monthlyUsd = readOwnDataProperty(entry, 'monthlyUsd');
+    if (typeof monthlyUsd !== 'number' || !Number.isFinite(monthlyUsd) || monthlyUsd <= 0) {
+      errors.push(`${entryPath}.monthlyUsd: must be a positive number`);
+      hadError = true;
+      continue;
+    }
+    if (seenProviders.has(provider)) {
+      errors.push(`${entryPath}.provider: duplicate provider`);
+      hadError = true;
+      continue;
+    }
+    seenProviders.add(provider);
+    budgets.push({ provider, monthlyUsd });
+  }
+  return hadError ? undefined : budgets;
 }
 
 function parseLiveTailPolicy(
