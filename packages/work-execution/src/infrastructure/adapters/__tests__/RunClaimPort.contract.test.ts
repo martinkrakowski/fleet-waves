@@ -122,7 +122,7 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
       expect(await port.release(releaseRequest('claim-1', T1))).toEqual({ outcome: 'not-found' });
     });
 
-    it('returns expired when the owner releases at or past expiresAtIso, then reclaims the run under a fresh claimId and refuses the retired one', async () => {
+    it('returns expired when the owner releases at expiresAtIso, then reclaims the run under a fresh claimId and refuses the retired one', async () => {
       const port = makePort();
       port.enqueueRuns([{ runId: 'run-1', queuePosition: 0 }]);
       const first = await port.claim(claimRequest('claim-1', T0));
@@ -397,7 +397,7 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
       expect(await port.claim(claimRequest('claim-2', T0, CLAIMER_B))).toEqual({ outcome: 'empty' });
     });
 
-    it('returns not-found when releasing an unknown, already-released, or owner-mismatched claim', async () => {
+    it('returns not-found when releasing an unknown or already-released claim', async () => {
       const port = makePort();
       expect(await port.release(releaseRequest('claim-unknown', T0))).toEqual({
         outcome: 'not-found',
