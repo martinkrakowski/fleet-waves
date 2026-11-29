@@ -90,6 +90,7 @@ export * from "./run-telemetry-spans.js";
 export * from "./runner-image-window.js";
 export * from "./scoped-halt.js";
 export * from "./seat-key-mode.js";
+export * from "./seat-probes.js";
 export * from "./seat-selection.js";
 export * from "./shadow-attestations.js";
 export * from "./shadow-comparators.js";
