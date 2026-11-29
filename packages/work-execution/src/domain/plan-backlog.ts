@@ -543,7 +543,7 @@ function readPlanFact(value: unknown):
 // --- Declaration and brief-read validation ---------------------------------
 
 function readDeclaration(value: unknown):
-  | { readonly ok: true; readonly lane: LaneRef; readonly step: BoardDeclarationStep; readonly outcome: string | null }
+  | { readonly ok: true; readonly lane: LaneRef; readonly step: BoardDeclarationStep; readonly outcome: string | null; readonly declaredAtIso: string }
   | { readonly ok: false; readonly reason: PlanBacklogRefusalReason } {
   if (!isPlainRef(value)) return { ok: false, reason: 'invalid-record' };
   const lane = readLaneRef(value['lane']);
@@ -563,7 +563,7 @@ function readDeclaration(value: unknown):
   if (outcome !== null && !(BOARD_DECLARATION_OUTCOMES_BY_STEP[step] as readonly string[]).includes(outcome)) {
     return { ok: false, reason: 'unknown-state' };
   }
-  return { ok: true, lane, step: step as BoardDeclarationStep, outcome };
+  return { ok: true, lane, step: step as BoardDeclarationStep, outcome, declaredAtIso };
 }
 
 function readBriefRead(value: unknown):
@@ -650,18 +650,19 @@ export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanB
   if (declarationsRaw !== undefined && declarationsRaw.length > MAX_BACKLOG_DECLARATIONS) {
     return { ok: false, reason: 'limit-exceeded' };
   }
-  const briefDeclarations = new Map<string, { readonly outcome: string }>();
+  const briefDeclarations = new Map<string, { readonly outcome: string; readonly declaredAtIso: string }>();
   if (declarationsRaw !== undefined) {
     for (const raw of declarationsRaw) {
       const declaration = readDeclaration(raw);
       if (!declaration.ok) return declaration;
       if (declaration.step !== 'brief' || declaration.lane.kind !== 'plan') continue;
       if (declaration.outcome === null) continue;
-      // The latest `brief` declaration in array order wins.
-      briefDeclarations.set(
-        laneKey(declaration.lane.projectId, declaration.lane.planId, declaration.lane.laneId),
-        { outcome: declaration.outcome },
-      );
+      // The latest `brief` declaration by `declaredAtIso` wins; a tie keeps the later array entry.
+      const key = laneKey(declaration.lane.projectId, declaration.lane.planId, declaration.lane.laneId);
+      const current = briefDeclarations.get(key);
+      if (current === undefined || declaration.declaredAtIso >= current.declaredAtIso) {
+        briefDeclarations.set(key, { outcome: declaration.outcome, declaredAtIso: declaration.declaredAtIso });
+      }
     }
   }
 

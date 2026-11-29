@@ -250,6 +250,17 @@ describe('derivePlanBacklog', () => {
     expect(expectOk(derive(input())).backlog.plans[0]!.lanes[0]!.stage).toBe('no-brief-recorded');
   });
 
+  it('selects the latest brief declaration by declaredAtIso, not array order', () => {
+    const newer = { ...briefDeclaration('l1', 'changes-requested'), declaredAtIso: '2026-11-02T00:00:00.000Z' };
+    const older = { ...briefDeclaration('l1', 'reviewed'), declaredAtIso: '2026-11-01T00:00:00.000Z' };
+    const stage = (declarations: unknown[]) => expectOk(derive(input({
+      plans: [planFact([planLane()])],
+      declarations,
+    }))).backlog.plans[0]!.lanes[0]!.stage;
+    expect(stage([newer, older])).toBe('edited');
+    expect(stage([older, newer])).toBe('edited');
+  });
+
   it('keeps a failed brief declaration at drafted (or no-brief-recorded) with briefFailed, never reviewed or dispatched', () => {
     const withPath = expectOk(derive(input({
       plans: [planFact([planLane({ brief: 'b.md' })])],
