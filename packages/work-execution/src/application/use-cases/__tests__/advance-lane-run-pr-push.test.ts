@@ -1028,6 +1028,18 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
   });
 
+  it('test 13b: a push key whose latest result is uncertain parks ambiguous with no new intent, grant or forge call', async () => {
+    const harness = await pushingHarness();
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'uncertain', 'unobservable', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'push' });
+    expect(harness.grantRequests).toEqual([]);
+    expect(harness.forgeRequests).toEqual([]);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.key === pushKey())).toHaveLength(1);
+  });
+
   it('test 14: a crash between the intent and the grant reconciles by the forge read, never a second grant', async () => {
     const harness = await openingPrHarness();
     await appendIntent(harness, openPrKey(), 'forge-01JB00000000000000000000', NOW);
