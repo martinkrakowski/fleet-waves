@@ -507,5 +507,8 @@ describe('OpencodeSessionEventAdapter', () => {
     const run = fakeRun(() => ({ exitCode: 2, stdout: '', stderr: 'boom \u001b[31mred' }));
     const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
     expect(isUnavailable(result).reason).toBe('exit 2');
+    const c1 = fakeRun(() => ({ exitCode: 2, stdout: '', stderr: 'boom \u0085 next' }));
+    const second = await adapter({ run: c1.run }).readEvents({ attempt: attempt() });
+    expect(isUnavailable(second).reason).toBe('exit 2');
   });
 });

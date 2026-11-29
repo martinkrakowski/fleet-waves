@@ -73,7 +73,7 @@ const EVENT_TEXT_LIMIT = 65_536;
 // Built at runtime so the source carries no control-character literal (which
 // `no-control-regex` refuses); the helper's job is unchanged.
 const CONTROL_CHAR_PATTERN = new RegExp(
-  `[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`,
+  `[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}-${String.fromCharCode(159)}]`,
 );
 const WITHHELD_FIELD = (name: string): string => `[withheld: secret-shaped (${name})]`;
 const WITHHELD_LINE = (name: string): string => `[line withheld: secret-shaped (${name})]`;
