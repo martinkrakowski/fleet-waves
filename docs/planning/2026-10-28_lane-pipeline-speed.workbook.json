@@ -1,0 +1,347 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-28_lane-pipeline-speed",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-28_lane-pipeline-speed-plan.md",
+  "featureSet": {
+    "id": "speed",
+    "title": "Speed"
+  },
+  "lanes": [
+    {
+      "laneId": "A-0",
+      "scope": "Verify whether a merge queue is offered for this repository, and whether merge-group commits can carry a commit status posted by the orchestrator's identity; record both answers here",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "A-R2",
+      "scope": "turbo.json: globalDependencies (.nvmrc, root tsconfig*.json, yarn.lock, the manifest for tasks that read it); envMode: \"strict\" with every variable of section 2.3 in env or passThroughEnv (credential-named ones pass-through only); the undeclared-variable check script and its CI step",
+      "packages": [
+        "docs"
+      ],
+      "tier": 1,
+      "after": [],
+      "decisions": [
+        "D27",
+        "D32"
+      ]
+    },
+    {
+      "laneId": "A-R1",
+      "scope": "CI sharding (section 3.2.3): jobs build-test, sync, a shell matrix of 3-4 shards and the aggregate gate that needs them all; corepack enable before setup-node with cache: yarn; actions/cache for turbo; scripts/test-bin.sh --shard; merge_group trigger (inert until a queue exists); the concurrency",
+      "packages": [
+        "docs"
+      ],
+      "tier": 1,
+      "after": [
+        "A-R2"
+      ],
+      "decisions": [
+        "D32"
+      ]
+    },
+    {
+      "laneId": "A-R3",
+      "scope": ".yarnrc.yml nmMode",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [],
+      "decisions": [
+        "D28"
+      ]
+    },
+    {
+      "laneId": "A-R4",
+      "scope": "Affected-only PR tests: turbo run test --filter=...[origin/main], checkout fetch-depth: 0; the merge_group run stays full",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "A-R1",
+        "A-S1"
+      ],
+      "decisions": [
+        "D23"
+      ]
+    },
+    {
+      "laneId": "A-S1",
+      "scope": "Owner settings: the ruleset requires gate and premerge (with its expected source pinned where the forge allows); allow_auto_merge: true; then either the merge queue on main (D21, if A-0 found it) or strict_required_status_checks_policy: true (D22)",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "A-0"
+      ],
+      "decisions": [
+        "D21",
+        "D22",
+        "D33"
+      ]
+    },
+    {
+      "laneId": "KS0",
+      "scope": "This plan's amendment markers in the conductor plan (sections 3.2 and 3.6, D3, D6, the K4 to K7 and K9 rows)",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "KM",
+      "scope": "Orchestrator's manifest commit for KS2's receipt-key port change (if any) and KS4a's WorktreePoolPort, with barrels synced",
+      "packages": [
+        "manifest"
+      ],
+      "tier": 0,
+      "after": [],
+      "decisions": [
+        "D29",
+        "D35"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "KS1",
+      "scope": "Transition table: reviews in flight during gating; Tier 2 accepting to opening-pr; the premerge merge hold in merging; branch-behind exit conditional on the queue; one test per changed row",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KS0"
+      ]
+    },
+    {
+      "laneId": "KS2",
+      "scope": "Gate receipts keyed by predicate, tree, definition digest, toolchain versions and declared environment digest; reuse only on an equal key; tests for reuse, a changed tree, a changed script, a changed toolchain version, a changed declared variable, and an unreadable component (a miss)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KM"
+      ],
+      "decisions": [
+        "D29"
+      ]
+    },
+    {
+      "laneId": "KS3",
+      "scope": "Concurrent predicates under the slot budget; first non-pass reported in declared order; K4-2's typed verdict unchanged",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KS2"
+      ]
+    },
+    {
+      "laneId": "KS4a",
+      "scope": "WorktreePoolPort and its domain record: take, reset to base, refill after merge; memory fake",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-27_conductor-plan/K3",
+        "KM"
+      ],
+      "decisions": [
+        "D35"
+      ]
+    },
+    {
+      "laneId": "KS4b",
+      "scope": "Pool adapter through the recorded host's executor (create, install, build, reset); refill trigger on a merge record",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KS4a"
+      ]
+    },
+    {
+      "laneId": "KS5",
+      "scope": "File-level admission: declared touch list in the work order, disjointness against unmerged runs, per-file locks on shared files from admission to merge, re-check at merge time",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KS1"
+      ],
+      "decisions": [
+        "D30"
+      ]
+    },
+    {
+      "laneId": "KS6",
+      "scope": "K5 amendment: reviews in flight from gating; fix brief from review findings plus gate deltas; re-review on the delta",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "KS1"
+      ],
+      "decisions": [
+        "D19"
+      ]
+    },
+    {
+      "laneId": "KS7",
+      "scope": "K6 amendment: premerge post action and its key (a new forge action kind, so AM4b's kinds and AM3a's grants cover it), merge-group answers; CiStatePort queued/merge-group; merge action = enable auto-merge at the expected head",
+      "packages": [
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "KS1",
+        "2026-10-27_conductor-plan/K6"
+      ],
+      "decisions": [
+        "D20",
+        "D21",
+        "D22",
+        "D33"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/composition.ts"
+      ]
+    },
+    {
+      "laneId": "KS8",
+      "scope": "K7 amendment: 10 s poll floor in watching-ci and merging",
+      "packages": [
+        "cli"
+      ],
+      "tier": 1,
+      "after": [
+        "2026-10-27_conductor-plan/K7"
+      ],
+      "decisions": [
+        "D31"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D19",
+      "question": "May the review start beside gate #1, on the sealed diff, before the gate passes? Rewording of the pipeline's step-5 rule: \"once the gate passes, the reviewer reviews\" becomes \"the reviewer reviews the sealed diff while the gate runs; its result is acted on only after the gate passes; on a gate failure its findings join the fix brief\"",
+      "default": "Yes",
+      "state": "decided"
+    },
+    {
+      "id": "D20",
+      "question": "Tier 2: the pre-merge review after the PR is opened, concurrent with CI, with the required premerge status as the merge hold. Amends conductor D3",
+      "default": "Yes, except lanes whose brief fixes an open security finding, which keep the pre-merge review before the push",
+      "state": "decided"
+    },
+    {
+      "id": "D21",
+      "question": "Merge queue with merge_group CI, premerge answered on group commits, and auto-merge after premerge (repository setting and ruleset; Tier 2 auto-merge needs the auto-merge plan's allowHighRisk)",
+      "default": "Yes, if A-0 finds the queue offered and group commits can carry premerge; else D22",
+      "state": "decided"
+    },
+    {
+      "id": "D22",
+      "question": "Without a queue: strict_required_status_checks_policy: true; a behind branch is updated through the forge and CI re-runs on the merged result; disjointness re-checked at merge time; no local rebase or gate #2",
+      "default": "Yes (only if D21 is not possible). Changed in rev 1: nothing merges on CI that has not run on the merged result",
+      "state": "decided"
+    },
+    {
+      "id": "D23",
+      "question": "Affected-only PR tests, with the full suite on merge_group",
+      "default": "Yes, only with a queue; under D22 the up-to-date PR run stays full",
+      "state": "decided"
+    },
+    {
+      "id": "D24",
+      "question": "Drop the local rebase before the PR; conductor D6 becomes moot with a queue",
+      "default": "Yes, under D21 or D22 (both test the merged result in CI)",
+      "state": "decided"
+    },
+    {
+      "id": "D25",
+      "question": "Lane size: 2-3 units per lane in Horizon A; 1-2 units, one package, at most 6 files, at most 8 work-order steps in Horizon B; switch when a measured week shows conducted Tier 1 overhead under 10 min",
+      "default": "Yes; the owner is told that lanes get smaller and PRs more numerous",
+      "state": "decided"
+    },
+    {
+      "id": "D26",
+      "question": "Tier 1 local gate and sync:check",
+      "default": "Changed in rev 1: keep sync:check in the Tier 1 local gate, concurrent with the other steps, until HS1 ships; then use --since of the base. CI always runs the full check",
+      "state": "decided"
+    },
+    {
+      "id": "D27",
+      "question": "Shared turbo cache per project on the lane host, written only by the gate; no remote cache, no token in CI",
+      "default": "Yes",
+      "state": "decided"
+    },
+    {
+      "id": "D28",
+      "question": "Yarn nmMode: hardlinks-global on the lane host",
+      "default": "Not now (divergence from the review: a shared writable store across worktrees; revisit after the warm pool is measured)",
+      "state": "decided"
+    },
+    {
+      "id": "D29",
+      "question": "Gate receipts keyed by predicate, tree, predicate definition digest, toolchain versions and declared environment digest; reused only on an equal key",
+      "default": "Yes (changed in rev 1: the key is wider than the tree hash)",
+      "state": "decided"
+    },
+    {
+      "id": "D30",
+      "question": "Admission by file-level disjointness with per-file locks on shared files, re-checked at merge time, replacing one active run per package",
+      "default": "Yes",
+      "state": "decided"
+    },
+    {
+      "id": "D31",
+      "question": "Poll floor 10 s in watching-ci and merging",
+      "default": "Yes",
+      "state": "decided"
+    },
+    {
+      "id": "D32",
+      "question": "CI sharded into build-test, sync and 3-4 shell shards behind an aggregate gate job (required check name unchanged), with the Yarn and turbo caches",
+      "default": "Yes (measured: about 7.5 to 2.5-3 min)",
+      "state": "decided"
+    },
+    {
+      "id": "D33",
+      "question": "Who may post the premerge status: which identity, which token scope, held where",
+      "default": "The orchestrator's existing forge identity, on the orchestrator's machine, with statuses write on this repository only; never a workflow, lane or runner; the ruleset pins premerge's expected source where it can",
+      "state": "decided"
+    },
+    {
+      "id": "D34",
+      "question": "Who gives the receipt for premerge on a head produced by fixing the pre-merge review's own findings",
+      "default": "A re-check of the fix delta against the numbered list on the reduced-schedule re-check seat, recorded as the pre-merge receipt for the new head; the pre-merge review again only if the owner asks or the fix is itself high-risk",
+      "state": "decided"
+    },
+    {
+      "id": "D35",
+      "question": "A warm worktree pool per project (WorktreePoolPort): worktrees installed and built ahead of admission, refilled after merges",
+      "default": "Yes, with the pool size from configuration (default 2 per project) and the pool's worktrees subject to the reaper's merged-worktree rules",
+      "state": "decided"
+    }
+  ]
+}
