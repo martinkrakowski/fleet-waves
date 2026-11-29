@@ -308,10 +308,9 @@ function parseArrayField(
   value: unknown,
   parseEntry: (entry: unknown) => unknown,
 ): { ok: true; entries: readonly unknown[] } | { ok: false } {
-  if (value === undefined) {
-    return { ok: true, entries: [] };
-  }
-  if (!Array.isArray(value)) {
+  // A missing array field is a refusal, not an empty array: the caller must
+  // state every collection explicitly, so `undefined` is a non-iterable here.
+  if (value === undefined || !Array.isArray(value)) {
     return { ok: false };
   }
   for (const item of value) {
