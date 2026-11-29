@@ -164,6 +164,12 @@ function mintingFetch(options: MintingFetchOptions = {}): {
 }
 
 describe("verifySameOriginRequest", () => {
+  it("requires an Origin on every method other than GET", () => {
+    const headers = { host: "localhost:3000", "sec-fetch-site": "same-origin" };
+    expect(verifySameOriginRequest(new Request(`${WEB_ORIGIN}/x`, { method: "HEAD", headers })).ok).toBe(false);
+    expect(verifySameOriginRequest(new Request(`${WEB_ORIGIN}/x`, { method: "GET", headers })).ok).toBe(true);
+  });
+
   it("accepts a loopback same-origin POST", () => {
     expect(verifySameOriginRequest(sameOriginRequest({}))).toEqual({ ok: true });
   });
@@ -359,6 +365,7 @@ describe("readBoundedJsonBody", () => {
     const chunk = new Uint8Array(10);
     const total = 10;
     let served = 0;
+    let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         if (served < total) {
@@ -367,6 +374,9 @@ describe("readBoundedJsonBody", () => {
         } else {
           controller.close();
         }
+      },
+      cancel() {
+        cancelled = true;
       },
     });
     const request = new Request(`${WEB_ORIGIN}/x`, {
@@ -381,6 +391,7 @@ describe("readBoundedJsonBody", () => {
       error: "Payload Too Large: the request body exceeds the allowed size",
     });
     expect(served).toBeLessThan(total);
+    expect(cancelled).toBe(true);
   });
 
   it("refuses an empty body, malformed JSON, and non-object bodies", async () => {

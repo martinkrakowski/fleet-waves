@@ -170,7 +170,7 @@ export function verifySameOriginRequest(request: Request): SameOriginCheck {
     };
   }
   const method = request.method.toUpperCase();
-  if (method !== "GET" && method !== "HEAD") {
+  if (method !== "GET") {
     const origin = request.headers.get("origin");
     if (origin === null || origin.trim().length === 0) {
       return { ok: false, error: "Forbidden: the Origin header is missing" };
