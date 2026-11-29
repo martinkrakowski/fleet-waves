@@ -1899,7 +1899,7 @@ describe('StartLaneRunUseCase', () => {
   });
 });
 
-const PLATFORM_REPOSITORY = 'https://github.com/martinkrakowski/fleet-waves.git';
+const PLATFORM_REPOSITORY = 'https://github.com/martinkrakowski/fleet-v2.git';
 
 describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
   it('freezes the full CI-parity command set into the brief it hands the prepare, keeping the request command', async () => {

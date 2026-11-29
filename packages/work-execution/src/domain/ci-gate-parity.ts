@@ -49,8 +49,11 @@ export const CI_PARITY_LIMIT_REASON =
  * names scripts that exist only in this repository, so any other project's
  * conducted gate keeps its declared commands.
  */
+const PLATFORM_REPOSITORY_PATTERN =
+  /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)martinkrakowski\/(?:fleet-v2|fleet-waves)(?:\.git)?\/?$/;
+
 export function isPlatformRepository(repository: string): boolean {
-  return /(?:^|[/:])(?:fleet-v2|fleet-waves)(?:\.git)?\/?$/.test(repository);
+  return PLATFORM_REPOSITORY_PATTERN.test(repository);
 }
 
 /** Byte-identical argv comparison, order-sensitive. */

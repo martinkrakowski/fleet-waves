@@ -10,6 +10,7 @@ import {
   invokesPackageScript,
   isCiOrderedGateCommandList,
   isFilteredTestCommand,
+  isPlatformRepository,
 } from '../ci-gate-parity.js';
 import { AcceptanceSpec, MAX_GATE_COMMANDS } from '../value-objects/AcceptanceSpec.vo.js';
 
@@ -313,5 +314,31 @@ describe('applyCiGateParity (GATE1)', () => {
     if (absent.ok) {
       expect(absent.acceptanceChecks).toBeUndefined();
     }
+  });
+});
+
+describe('isPlatformRepository (GATE1)', () => {
+  it.each([
+    'https://github.com/martinkrakowski/fleet-v2.git',
+    'https://github.com/martinkrakowski/fleet-v2',
+    'https://github.com/martinkrakowski/fleet-waves.git/',
+    'ssh://git@github.com/martinkrakowski/fleet-waves.git',
+    'git@github.com:martinkrakowski/fleet-v2.git',
+  ])('accepts %s', (url) => {
+    expect(isPlatformRepository(url)).toBe(true);
+  });
+
+  it.each([
+    'https://github.com/someone-else/fleet-v2.git',
+    'https://gitlab.com/martinkrakowski/fleet-v2.git',
+    'https://github.com.evil.example/martinkrakowski/fleet-v2.git',
+    'https://github.com/martinkrakowski/fleet-v2-extra.git',
+    'https://github.com/martinkrakowski/not-fleet-v2.git',
+    'https://evil.example/https://github.com/martinkrakowski/fleet-v2.git',
+    'git@gitlab.com:martinkrakowski/fleet-v2.git',
+    'repo-example-1',
+    '',
+  ])('rejects %s', (url) => {
+    expect(isPlatformRepository(url)).toBe(false);
   });
 });
