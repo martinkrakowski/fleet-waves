@@ -20,11 +20,46 @@ export interface WriteOperationSpec {
 }
 
 /**
- * The production registry. Deliberately empty: no write operation is enabled
- * by this unit. Consumer units (W5a, W5b, W7b, W8b, Q5-2, TD7, WB13b, KA5)
- * add their own entries later.
+ * Build the path builder for one attempt-scoped W5a operation. The only path
+ * parameter is the attempt id; an absent or unsafe id yields null so the proxy
+ * refuses the write.
  */
-export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({});
+function attemptOperationPath(suffix: string) {
+  return (params: Readonly<Record<string, string>>): string | null => {
+    const attemptId = params["attemptId"];
+    if (!isSafePathParam(attemptId)) {
+      return null;
+    }
+    return `/v1/attempts/${attemptId}/${suffix}`;
+  };
+}
+
+/**
+ * The production registry. `W5a` owns the three attempt actions below; the
+ * remaining consumer units (W5b, W7b, W8b, Q5-2, TD7, WB13b, KA5) add their
+ * own entries later. There is no path passthrough: only these ids are
+ * forwardable.
+ */
+export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
+  reconcile: {
+    id: "reconcile",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("reconcile"),
+  },
+  stop: {
+    id: "stop",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("stop"),
+  },
+  collect: {
+    id: "collect",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("artifacts"),
+  },
+});
 
 /** Keys that must never be looked up on a registry or params record. */
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
