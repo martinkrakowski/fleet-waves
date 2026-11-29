@@ -171,7 +171,14 @@ function planLaneOf(ref: Extract<LaneRef, { kind: 'plan' }>, plan: BoardPlanFact
   return plan.lanes.find((lane) => lane.laneId === ref.laneId || lane.aliases.includes(ref.laneId)) ?? null;
 }
 
-/** The board's own column rules (plan §3), per card. */
+/**
+ * The board's own column rules (plan §3), per card. A dropped or deferred
+ * lane is excluded by its plan status first: such a lane can already have
+ * been started or merged, so its placement may be `in-flight` or `done`
+ * (the board shows the lane where reality put it), but the requirement is
+ * that dropped/deferred lanes leave the denominator whatever their
+ * placement.
+ */
 function classify(card: BoardLaneCard, counts: {
   merged: number;
   inFlight: number;
@@ -179,7 +186,9 @@ function classify(card: BoardLaneCard, counts: {
   queued: number;
   excluded: number;
 }): void {
-  if (card.placement === 'done') {
+  if (card.planStatus === 'dropped' || card.planStatus === 'deferred') {
+    counts.excluded += 1;
+  } else if (card.placement === 'done') {
     counts.merged += 1;
   } else if (card.placement === 'waiting') {
     counts.parked += 1;
@@ -240,10 +249,12 @@ export function deriveFeatureProgress(
   const board: WorkBoard = boardResult.board;
 
   // A required source that was not read (or is absent from the readings)
-  // means no number is computed at all (plan §3, honesty fields).
+  // means no number is computed at all (plan §3, honesty fields). Any status
+  // other than `read` is unread: an unexpected runtime status such as
+  // `unknown` never yields a percentage from a possibly partial read.
   const notReadRequired: SourceReading[] = board.sources.filter(
     (reading) =>
-      reading.status === 'not-read' &&
+      reading.status !== 'read' &&
       (FEATURE_PROGRESS_REQUIRED_SOURCES as readonly string[]).includes(reading.source),
   );
 

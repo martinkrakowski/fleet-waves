@@ -306,6 +306,26 @@ describe('deriveFeatureProgress', () => {
     expect(absent.progress.complete).toBe(false);
   });
 
+  it('marks feature sets not-read when a required source has an unexpected status other than read', () => {
+    // An unexpected runtime status such as `unknown` is not `read`, so no
+    // percentage may be computed from the possibly partial facts.
+    const unknownStatus = derive(facts({
+      sources: allReadSources().map((r) =>
+        r.source === 'plans' ? { ...r, status: 'unknown' as unknown as 'read' } : r,
+      ),
+    }));
+    expect(unknownStatus.ok).toBe(true);
+    if (!unknownStatus.ok) return;
+    expect(unknownStatus.progress.complete).toBe(false);
+    for (const row of unknownStatus.progress.featureSets) {
+      expect(row.status).toBe('not-read');
+      expect(row.percentDone).toBeNull();
+      expect(row.counts).toBeNull();
+      expect(row.unlinkedMergedCount).toBeNull();
+      expect(row.notRead.map((r) => r.source)).toEqual(['plans']);
+    }
+  });
+
   it('returns no-units and null percentDone when a feature set has no counted lanes', () => {
     const rollupOnly: BoardPlanFact = { ...plan(), lanes: [lane('R', { rollupOf: true })] };
     const result = derive(facts({ plans: [rollupOnly] }));
@@ -380,6 +400,33 @@ describe('deriveFeatureProgress', () => {
       merged: 1, inFlight: 0, parked: 0, queued: 1, excluded: 2, rollup: 1, totalCounted: 2,
     });
     expect(web.percentDone).toBe(50);
+  });
+
+  it('excludes a dropped or deferred lane that was already started or merged even when its placement is in-flight or done', () => {
+    // A3 is dropped but started (its work order is implementing), A4 is
+    // dropped and merged: both carry an in-flight or done board placement,
+    // yet the plan status still excludes them from the denominator.
+    const startedDropped: BoardWorkOrderFact = {
+      id: 'wo-dropped',
+      projectId: PROJECT_ID,
+      laneId: 'A3',
+      state: 'implementing',
+      ownedPaths: [],
+      planRef: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A3' },
+      updatedAtIso: READ_AT,
+    };
+    const p: BoardPlanFact = {
+      ...plan(),
+      lanes: [lane('A1'), lane('A2'), lane('A3', { status: 'dropped' as const }), lane('A4', { status: 'dropped' as const })],
+    };
+    const result = derive(facts({ plans: [p], workOrders: [startedDropped], ...mergedLaneFacts(['A4']) }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const web = rowOf(result.progress.featureSets, 'web');
+    expect(web.counts).toEqual({
+      merged: 0, inFlight: 0, parked: 0, queued: 2, excluded: 2, rollup: 0, totalCounted: 2,
+    });
+    expect(web.percentDone).toBe(0);
   });
 
   it('rounds percentDone down: two of three merged is 66', () => {
