@@ -438,20 +438,19 @@ describe("ReserveExecutionCapacityUseCase candidate hosts (H9a2)", () => {
 // ---------------------------------------------------------------------------
 
 describe("ReserveExecutionCapacityUseCase runner rank and availability (AB-TP3B)", () => {
-  it("prefers the lowest rank over more free slots", async () => {
-    const useCase = makeUseCase();
-    const result = await useCase.reserveExecutionCapacity(
-      reserveRequest({
-        candidates: [
-          candidate({ name: "low", rank: 1, maxLanes: 1 }),
-          candidate({ name: "high", rank: 2, maxLanes: 4 }),
-        ],
-      }),
-    );
-    expect(result.outcome).toBe("reserved");
-    if (result.outcome !== "reserved")
-      throw new Error("expected a reservation");
-    expect(result.reservation.hostName).toBe("low");
+  it("prefers the lowest rank over more free slots, whatever the candidate order", async () => {
+    const low = candidate({ name: "low", rank: 1, maxLanes: 1 });
+    const high = candidate({ name: "high", rank: 2, maxLanes: 4 });
+    for (const candidates of [[low, high], [high, low]]) {
+      const useCase = makeUseCase();
+      const result = await useCase.reserveExecutionCapacity(
+        reserveRequest({ candidates }),
+      );
+      expect(result.outcome).toBe("reserved");
+      if (result.outcome !== "reserved")
+        throw new Error("expected a reservation");
+      expect(result.reservation.hostName).toBe("low");
+    }
   });
 
   it("breaks a defaulted-rank tie by most free slots, then by name", async () => {
