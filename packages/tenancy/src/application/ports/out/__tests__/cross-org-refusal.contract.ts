@@ -30,6 +30,7 @@ export const REGISTERED_CROSS_ORG_REFUSAL_TESTS: readonly string[] = [
   "ForgeInstallationRepositoryPort",
   "MembershipRepositoryPort",
   "OrganizationRepositoryPort",
+  "TenantDataKeyRepositoryPort",
 ];
 
 /** Why `findPortsWithoutRefusalTest` refused. */

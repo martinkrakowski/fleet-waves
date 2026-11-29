@@ -360,7 +360,7 @@ bounded_contexts:
     layers:
       domain:
         entities: [WorkOrder, Attempt, ActionJournalEntry, CapacityReservation, LaneRun, LanePlan, PlannedLane, PullRequestLink, MergeRecord]
-        value_objects: [WorkOrderState, AttemptState, AttemptOutcome, ModelAssignment, BriefPackage, AcceptanceSpec, RunnerObservation, ExecutionLimits, StopReason, SeatPlan, LaneRunState, SpendCap]
+        value_objects: [WorkOrderState, AttemptState, AttemptOutcome, ModelAssignment, BriefPackage, AcceptanceSpec, RunnerObservation, ExecutionLimits, StopReason, SeatPlan, LaneRunState, SpendCap, LaneSessionEvent]
       application:
         use_cases:
           - RegisterWorkOrderUseCase
@@ -984,6 +984,7 @@ bounded_contexts:
         - "A planned lane grants nothing and owns no path until registered: a lane plan is keyed (projectId, planId) and records each lane's status (planned, deferred or dropped; a dropped lane is kept, never deleted) and its former ids as aliases. A lane becomes a work order only through registration, which keeps the owned-path check; the work order's optional planRef names the plan lane, and its project is the work order's own."
         - "The To-do list writes nothing; a derived row is never stored as an owner item."
         - "A PR links to at most one lane: a pull request link is keyed (repository, number); the same link again is a no-op and a link to a different lane is refused (pr-already-linked)."
+        - "A lane session event stream (LaneSessionEvent, schemaVersion 1) is tailed in seq order: a gap event carries the LAST missing seq and a required summary.missing >= 1 covering seq - missing + 1 .. seq, is valid only when the previous event's seq equals gap.seq - gap.missing, carries redaction 'none' and no text, and a non-gap event with a skipped seq or a non-increasing seq is refused (unreported-gap, non-monotonic-seq)."
       lifecycle_requirements:
         - "Dispatch intent is durable before start; ambiguous results enter reconciliation rather than blind retries."
         - "Only a matching ended observation permits artifact collection and capacity release."
@@ -1281,10 +1282,10 @@ bounded_contexts:
         entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
         value_objects: [Role]
       application:
-        use_cases: [GrantOperatorAccessUseCase]
+        use_cases: [GrantOperatorAccessUseCase, StoreTenantKeyUseCase]
         ports:
-          in: []
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort]
+          in: [StoreTenantKeyPort]
+          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, TenantDataKeyRepositoryPort]
       infrastructure:
         adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter, ForgeInstallationRepositoryAdapter]
     contracts:
