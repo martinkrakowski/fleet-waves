@@ -2,7 +2,7 @@
 
 import { resolve as resolvePath } from 'node:path';
 
-import { parseSeatTool, unhealthySeatIdsFromCatalog } from '@fleet/work-execution';
+import { parseSeatTool, unhealthySeatIdsFromCatalog, type RunnerKind } from '@fleet/work-execution';
 import type { AuthorBriefRequest, BuildFactPackFact, AcceptanceSpecProps, BriefContextDecision, BriefModelAssignment } from '@fleet/work-execution';
 import { FACT_PACK_MAX_FACTS } from '@fleet/work-execution';
 import { str, optStr, strOrNull, num, strArr, nested, nestedArr, jsonStrArr, jsonObj, derivedV2Model, briefSeatPlan, safeJsonParse, CliUsageError } from './payload.js';
@@ -24,13 +24,21 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
           );
         }
       }
+      // SR5a: `--firstPassSeat auto` commits the first-pass seat and its
+      // ticket from the seat plan before the brief is placed; the model and
+      // seat tool then come from the committed seat, not the command line.
+      const firstPassSeat = optStr(p, 'firstPassSeat');
+      if (firstPassSeat !== undefined && firstPassSeat !== 'auto') {
+        throw new CliUsageError("brief prepare --firstPassSeat accepts only 'auto'");
+      }
       // H8: the seat tool is required and frozen into the manifest, so it is
       // covered by the digest. Missing or undeclared is a usage error (exit
-      // 2), never a default to opencode.
+      // 2), never a default to opencode. With `--firstPassSeat auto` the
+      // committed seat supplies it, so the command-line seat tool is optional.
       const nestedAssignment = nested<BriefModelAssignment>(p, 'modelAssignment');
       const rawSeatTool = p['seatTool'] ?? nestedAssignment?.seatTool;
       const seatTool = parseSeatTool(rawSeatTool);
-      if (seatTool === undefined) {
+      if (seatTool === undefined && firstPassSeat !== 'auto') {
         throw new CliUsageError(
           'brief prepare requires --seatTool naming a declared runner kind (opencode or agy)',
         );
@@ -38,6 +46,7 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
       if (
         nestedAssignment !== undefined &&
         nestedAssignment.seatTool !== undefined &&
+        seatTool !== undefined &&
         nestedAssignment.seatTool !== seatTool
       ) {
         throw new CliUsageError(
@@ -45,12 +54,21 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
         );
       }
       const seatPlan = briefSeatPlan(p, rt);
+      if (firstPassSeat === 'auto' && seatPlan === undefined) {
+        throw new CliUsageError(
+          "brief prepare --firstPassSeat auto requires a seat plan ('--seatPlan' or '--seatPlanFromInstallation')",
+        );
+      }
       const unhealthy = new Set(unhealthySeatIdsFromCatalog(derivedV2Model(rt)));
       const planSeatForAssignment =
-        seatPlan !== undefined && nestedAssignment === undefined && optStr(p, 'model') === undefined
+        firstPassSeat !== 'auto' &&
+        seatPlan !== undefined &&
+        nestedAssignment === undefined &&
+        optStr(p, 'model') === undefined
           ? seatPlan['first-pass'].find((seat) => !unhealthy.has(seat.id))
           : undefined;
       if (
+        firstPassSeat !== 'auto' &&
         seatPlan !== undefined &&
         nestedAssignment === undefined &&
         optStr(p, 'model') === undefined &&
@@ -61,8 +79,20 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
         );
       }
       let modelAssignment: BriefModelAssignment;
-      if (nestedAssignment !== undefined) {
-        modelAssignment = { ...nestedAssignment, seatTool };
+      if (firstPassSeat === 'auto') {
+        // The committed seat fills the manifest; the request carries only a
+        // placeholder the auto path overwrites.
+        modelAssignment =
+          nestedAssignment !== undefined
+            ? { ...nestedAssignment, ...(seatTool !== undefined ? { seatTool } : {}) }
+            : {
+                model: '',
+                variant: 'default',
+                fallbackModel: '',
+                seatTool: seatTool ?? 'opencode',
+              };
+      } else if (nestedAssignment !== undefined) {
+        modelAssignment = { ...nestedAssignment, seatTool: seatTool as RunnerKind };
       } else if (planSeatForAssignment !== undefined) {
         modelAssignment = {
           model: planSeatForAssignment.model,
@@ -76,7 +106,7 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
           model: str(p, 'model'),
           variant: str(p, 'variant') || 'default',
           fallbackModel: str(p, 'fallbackModel'),
-          seatTool,
+          seatTool: seatTool as RunnerKind,
         };
       }
       return rt.execution.prepareBriefPackage.prepareBriefPackage({
@@ -106,6 +136,7 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
         attemptId: optStr(p, 'attemptId'),
         worktreePath: optStr(p, 'worktreePath'),
         handWrittenBriefPath: strOrNull(p, 'handWrittenBriefPath'),
+        ...(firstPassSeat === 'auto' ? { firstPassSeat: 'auto' as const } : {}),
         ...(seatPlan !== undefined ? { seatPlan } : {}),
       });
     },

@@ -429,6 +429,7 @@ bounded_contexts:
           - RecordSeatObservationUseCase
           - DeclareLaneActivityUseCase
           - PreviewSeatSelectionUseCase
+          - CommitSeatSelectionUseCase
           - ReadSeatCatalogUseCase
           - ReadOwnerTodoUseCase
           - WakeConductorFromWebhookUseCase
@@ -503,6 +504,7 @@ bounded_contexts:
             - RecordSeatObservationPort
             - DeclareLaneActivityPort
             - PreviewSeatSelectionPort
+            - CommitSeatSelectionPort
             - ReadSeatCatalogPort
             - ReadOwnerTodoPort
             - WakeConductorFromWebhookPort
@@ -795,6 +797,7 @@ bounded_contexts:
       SeatCatalogPort: "Read the installation's seat catalogue and the seat plan it builds, as a structural subset of the installation: the seats with their tool, model, variant, agent and health, and the implementer, fix and reviewer chains; an absent catalogue is absent and an unreadable one is unknown, never an empty catalogue; it writes nothing and returns ids, models and codes only."
       ReadSeatCatalogPort: "Read the installation's seat catalogue, the seat plan it builds and the seats rotation policy in one read-only answer: an absent catalogue is absent and an unreadable or unbuildable one is unknown, never an empty catalogue or a default plan; absent or invalid policy fields default to rotate [], cooldownMinutes 60 and observationCooldownMinutes 0; it writes nothing and returns ids, models, tools and codes only."
       PreviewSeatSelectionPort: "Preview one seat selection read-only (plan §3.5.7): gather the lane's seat plan, history, rotation ticket, cooling, busy capacity and per-(reviewer, kind) receipt facts through the shared gather, then answer the seat the next commit would take as selected, pinned (recorded-fail or retry-once), exhausted or refused, each a typed result never a throw; the ticket answer is advisory, it writes no store and commits nothing."
+      CommitSeatSelectionPort: "Commit one seat selection for a (project, role): validate the request, gather the shared seat facts, refuse a corrupt ticket store (an attempt record whose ticket is at or above the stored counter) with one attention item and a never-rewound counter, take the next rotation ticket through one compare-and-swap with bounded retries, then select through the domain's pure selectors; a selection or an exhausted refusal is typed and the ticket stays consumed, and a request that is not plain, an absent catalogue, an unreadable store or a persistent CAS conflict is a typed refusal, never a throw."
       WatchTrainHealthPort: "One bounded pass reads the train state, evaluates the pure CO-WD1 rules and raises one attention item per finding; an unreadable or unevaluable state is reported as blind and never as healthy, nothing is cleared on unknown, and a cut finding list or a queue over 500 entries raises its own item."
       TrainHealthStateReadPort: "Read-only; live entries only, oldest first, never unavailable only because the queue is long."
       TrainHealthAttentionPort: "Raise, clear or list the seven train-health item codes keyed by project, repository, rule and pull request; every request carries the pass deadline and the caller bounds each await with the remaining call budget."
