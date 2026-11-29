@@ -313,6 +313,100 @@ export function mintDispositionId(random?: () => string): string {
   return `disposition-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * The persisted unknown-outcome lock (fix round 2): when a submission ends
+ * with an ambiguous outcome, the lock and its attempt id must outlive the
+ * component instance — a reload or a remount must not reset them and allow a
+ * second submission with a freshly minted id. The record lives in
+ * `sessionStorage` under a per-finding key and is scoped to the assessment it
+ * was minted for, so a new assessment never inherits a stale lock.
+ */
+export interface DispositionLockRecord {
+  readonly attemptId: string;
+  readonly assessmentId: string;
+}
+
+/** The minimal storage surface the lock helpers need; `null` means "absent". */
+export type DispositionLockStorage = Pick<
+  Storage,
+  "getItem" | "setItem" | "removeItem"
+> | null;
+
+export function dispositionLockKey(findingId: string): string {
+  return `fleet:disposition-lock:${findingId}`;
+}
+
+function isLockRecord(value: unknown): value is DispositionLockRecord {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const attemptId = (value as Record<string, unknown>).attemptId;
+  const assessmentId = (value as Record<string, unknown>).assessmentId;
+  return (
+    typeof attemptId === "string" &&
+    attemptId.length > 0 &&
+    typeof assessmentId === "string" &&
+    assessmentId.length > 0
+  );
+}
+
+/**
+ * Read the persisted lock for a finding. Never throws: a missing store, an
+ * unreadable value, or a malformed record all read as "no lock".
+ */
+export function readDispositionLock(
+  findingId: string,
+  storage: DispositionLockStorage,
+): DispositionLockRecord | null {
+  if (storage === null) {
+    return null;
+  }
+  try {
+    const raw = storage.getItem(dispositionLockKey(findingId));
+    if (raw === null) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    return isLockRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist the lock for a finding. Never throws: storage that refuses writes
+ * (a private tab, a quota error) leaves the in-memory lock as the only one.
+ */
+export function writeDispositionLock(
+  findingId: string,
+  record: DispositionLockRecord,
+  storage: DispositionLockStorage,
+): void {
+  if (storage === null) {
+    return;
+  }
+  try {
+    storage.setItem(dispositionLockKey(findingId), JSON.stringify(record));
+  } catch {
+    // The in-memory lock still guards this instance.
+  }
+}
+
+/** Remove the persisted lock once a definite outcome closes the attempt. */
+export function clearDispositionLock(
+  findingId: string,
+  storage: DispositionLockStorage,
+): void {
+  if (storage === null) {
+    return;
+  }
+  try {
+    storage.removeItem(dispositionLockKey(findingId));
+  } catch {
+    // Nothing to clear is not a failure.
+  }
+}
+
 export type DispositionResponseParse =
   | {
       readonly kind: "recorded";

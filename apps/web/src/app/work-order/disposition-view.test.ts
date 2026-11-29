@@ -11,9 +11,14 @@ import {
   buildDispositionRequest,
   canDisposeOnAssessment,
   confirmCopy,
+  clearDispositionLock,
+  dispositionLockKey,
   mintDispositionId,
   parseDispositionResponse,
+  readDispositionLock,
+  writeDispositionLock,
   type DispositionFormInput,
+  type DispositionLockStorage,
 } from "./disposition-view";
 
 function input(overrides: Partial<DispositionFormInput> = {}): DispositionFormInput {
@@ -236,6 +241,64 @@ describe("mintDispositionId", () => {
     const id = mintDispositionId();
     expect(id.length).toBeGreaterThan(0);
     expect(mintDispositionId()).not.toBe(mintDispositionId());
+  });
+});
+
+describe("disposition unknown-outcome lock persistence", () => {
+  function memoryStorage(): DispositionLockStorage & {
+    readonly map: Map<string, string>;
+  } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+    };
+  }
+
+  it("round-trips a lock record under the per-finding key", () => {
+    const storage = memoryStorage();
+    writeDispositionLock(
+      "finding-1",
+      { attemptId: "disposition-1", assessmentId: "as-1" },
+      storage,
+    );
+    expect(readDispositionLock("finding-1", storage)).toEqual({
+      attemptId: "disposition-1",
+      assessmentId: "as-1",
+    });
+    expect(storage.map.has(dispositionLockKey("finding-1"))).toBe(true);
+  });
+
+  it("reads as no lock when the store is null, empty, or malformed", () => {
+    expect(readDispositionLock("finding-1", null)).toBeNull();
+    expect(readDispositionLock("finding-1", memoryStorage())).toBeNull();
+    const broken = memoryStorage();
+    broken.setItem(dispositionLockKey("finding-1"), "{not json");
+    expect(readDispositionLock("finding-1", broken)).toBeNull();
+    const wrongShape = memoryStorage();
+    wrongShape.setItem(dispositionLockKey("finding-1"), "[1,2,3]");
+    expect(readDispositionLock("finding-1", wrongShape)).toBeNull();
+    const missingFields = memoryStorage();
+    missingFields.setItem(dispositionLockKey("finding-1"), '{"attemptId":""}');
+    expect(readDispositionLock("finding-1", missingFields)).toBeNull();
+  });
+
+  it("clears the persisted lock once a definite outcome closes the attempt", () => {
+    const storage = memoryStorage();
+    writeDispositionLock(
+      "finding-1",
+      { attemptId: "disposition-1", assessmentId: "as-1" },
+      storage,
+    );
+    clearDispositionLock("finding-1", storage);
+    expect(readDispositionLock("finding-1", storage)).toBeNull();
+    expect(() => clearDispositionLock("finding-1", null)).not.toThrow();
   });
 });
 

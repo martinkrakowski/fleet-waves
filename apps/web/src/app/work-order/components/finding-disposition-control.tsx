@@ -8,10 +8,12 @@
  * decides what the banner reports. An ambiguous outcome (a timeout or a lost
  * response after the request was sent) is reported as unknown, never as
  * "not recorded", and locks the control: a fresh attempt could mint a new id
- * and append a duplicate disposition to the recorded history.
+ * and append a duplicate disposition to the recorded history. The lock and
+ * its attempt id are persisted per finding in `sessionStorage` and restored
+ * on mount, so a reload or a remount cannot reset them.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertBox, Banner, Button, Select } from "@fleet/ui";
 import { postWriteOperation } from "../../../lib/web-session";
@@ -20,9 +22,12 @@ import {
   DISPOSITION_STATES,
   buildDispositionRequest,
   canDisposeOnAssessment,
+  clearDispositionLock,
   confirmCopy,
   mintDispositionId,
   parseDispositionResponse,
+  readDispositionLock,
+  writeDispositionLock,
   type DispositionResponseParse,
   type DispositionStateChoice,
 } from "../disposition-view";
@@ -66,6 +71,25 @@ export function FindingDispositionControl({
    * append a second disposition to the history. The control locks itself.
    */
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  /**
+   * The unknown-outcome lock survives the component instance (fix round 2):
+   * it is persisted per finding in `sessionStorage`, and restored on mount, so
+   * a reload or a remount cannot reset it and mint a fresh attempt id for an
+   * intent that may already be recorded. It is scoped to the assessment, so a
+   * new assessment never inherits a stale lock.
+   */
+  useEffect(() => {
+    const persisted = readDispositionLock(findingId, window.sessionStorage);
+    if (
+      persisted !== null &&
+      persisted.assessmentId === assessmentId
+    ) {
+      setAttemptId(persisted.attemptId);
+      setOutcomeUnknown(true);
+    }
+    // The lock is per finding/assessment pair, both fixed for an instance of
+    // this control, so restoring on mount only is intended.
+  }, []);
 
   const disposal = canDisposeOnAssessment(assessmentState);
 
@@ -146,9 +170,15 @@ export function FindingDispositionControl({
       });
     } else if (parsed.kind === "unknown") {
       // An ambiguous result is never labelled "not recorded": the write may
-      // already be in the history. Lock the control so no fresh attempt can
-      // mint a new id and append a duplicate disposition.
+      // already be in the history. Lock the control and persist the lock with
+      // its attempt id, so a reload or a remount cannot mint a new id and
+      // append a duplicate disposition.
       setOutcomeUnknown(true);
+      writeDispositionLock(
+        findingId,
+        { attemptId: id, assessmentId },
+        window.sessionStorage,
+      );
       setOutcome({
         tone: "danger",
         title: "The disposition outcome is unknown",
@@ -169,8 +199,10 @@ export function FindingDispositionControl({
       void router.refresh();
     }
     if (parsed.kind !== "unknown") {
-      // A definite outcome closes this attempt: the next one mints a fresh id.
+      // A definite outcome closes this attempt: the next one mints a fresh
+      // id, and any persisted unknown-outcome lock is no longer needed.
       setAttemptId(null);
+      clearDispositionLock(findingId, window.sessionStorage);
     }
   }
 
