@@ -14,6 +14,7 @@ import {
   isMergeHex40,
   isMergeQueueEntryLive,
   isMergeSafeId,
+  isPlainObject,
   readMergeQueueEntryRecord,
   sameMergeQueueIdentity,
   compareMergeQueueEntries,
@@ -333,6 +334,60 @@ export function buildMergedEntry(entry: unknown, input: MergedInput): MergeEntry
       mergeCommitOid: input.mergeCommitOid,
       mergedAtIso: input.mergedAtIso,
     });
+  } catch {
+    return { ok: false, reason: 'invalid-entry' };
+  }
+}
+
+/**
+ * Record a merge the FORGE performed (the external-merge reconciliation):
+ * the entry had no verification audit of its own, so it moves to `merged`
+ * with the forge-reported merge-commit oid and time and keeps every other
+ * field as stored (the audit fields, the premerge receipt head and the veto
+ * stay null when they were null). Unlike `buildMergedEntry` it does not
+ * require the audit — the forge merge is its own receipt — but it refuses the
+ * same hostile input with the same typed reasons. Cost bound: one validated
+ * read of the fixed-shape entry record and one rebuilt record, O(1).
+ */
+export function buildExternallyMergedEntry(entry: unknown, input: unknown): MergeEntryBuild {
+  try {
+    const current = validated(entry);
+    if (current === null) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    // Probe second: after the descriptor walk proved the entry plain and
+    // bounded, the structured-clone probe refuses a Proxy stand-in (see
+    // `buildReleasedParkEntry`). No new clone or reflection call site: the
+    // same shared helper.
+    if (!isCloneableEntry(entry)) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    if (terminal(current)) {
+      return { ok: false, reason: 'terminal-entry' };
+    }
+    // The input is hostile in its own right: any throw while reading it
+    // (a throwing getter, a Proxy trap) is a typed input refusal, never the
+    // entry refusal.
+    try {
+      if (!isPlainObject(input)) {
+        return { ok: false, reason: 'invalid-input' };
+      }
+      // Prototype-polluting keys are refused, never trusted as data.
+      if (Object.keys(input).some((key) => key === '__proto__' || key === 'constructor' || key === 'prototype')) {
+        return { ok: false, reason: 'invalid-input' };
+      }
+      if (!isMergeHex40(input.mergeCommitOid) || !isZonedIsoDateTime(input.mergedAtIso)) {
+        return { ok: false, reason: 'invalid-input' };
+      }
+      return next(current, {
+        state: 'merged',
+        reason: null,
+        mergeCommitOid: input.mergeCommitOid,
+        mergedAtIso: input.mergedAtIso,
+      });
+    } catch {
+      return { ok: false, reason: 'invalid-input' };
+    }
   } catch {
     return { ok: false, reason: 'invalid-entry' };
   }

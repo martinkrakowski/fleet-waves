@@ -31,6 +31,7 @@ interface PageOverrides {
   mergeStateStatus?: string | null;
   baseRefName?: unknown;
   mergedAt?: unknown;
+  mergeCommit?: unknown;
   contextsNodes?: unknown[];
   contextsHasNextPage?: boolean;
   contextsEndCursor?: string | null;
@@ -49,6 +50,7 @@ function page(overrides: PageOverrides = {}): string {
           mergeStateStatus: 'mergeStateStatus' in overrides ? overrides.mergeStateStatus : 'CLEAN',
           baseRefName: 'baseRefName' in overrides ? overrides.baseRefName : 'main',
           mergedAt: 'mergedAt' in overrides ? overrides.mergedAt : null,
+          mergeCommit: 'mergeCommit' in overrides ? overrides.mergeCommit : null,
           statusCheckRollup: {
             contexts: {
               pageInfo: {
@@ -193,6 +195,7 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
       mergeState: 'clean',
       baseRef: 'main',
       mergedAtIso: null,
+      mergeCommitOid: null,
       contexts: [
         { name: 'gate', state: 'SUCCESS', isGreen: true, creatorLogin: null, createdAtIso: null },
         { name: 'premerge', state: 'missing', isGreen: false, creatorLogin: null, createdAtIso: null },
@@ -1068,6 +1071,7 @@ describe('pure GraphQL parsers', () => {
       mergeState: 'blocked',
       baseRef: 'main',
       mergedAtIso: null,
+      mergeCommitOid: null,
     });
   });
 
@@ -1084,6 +1088,7 @@ describe('pure GraphQL parsers', () => {
       mergeState: 'clean',
       baseRef: 'chain/example',
       mergedAtIso: null,
+      mergeCommitOid: null,
     });
   });
 
@@ -1095,6 +1100,28 @@ describe('pure GraphQL parsers', () => {
     expect(parsed).toMatchObject({ kind: 'ok', mergedAtIso: '2026-11-01T11:00:00.000Z' });
     const unparsable = parseMergePrMeta(page({ mergedAt: 'not-a-timestamp' }));
     expect(unparsable.kind === 'ok' ? unparsable.mergedAtIso : null).toBeNull();
+  });
+
+  // The external-merge reconciliation reads the merge-commit oid; a missing,
+  // null or non-40-hex oid is null and never fails the whole read (the
+  // caller leaves the entry untouched for the pass, fail closed).
+  it('parseMergePrMeta reads a 40-hex mergeCommit oid', () => {
+    const parsed = parseMergePrMeta(page({ state: 'MERGED', mergeCommit: { oid: VALID_SHA } }));
+    expect(parsed).toMatchObject({ kind: 'ok', mergeCommitOid: VALID_SHA });
+  });
+
+  it('parseMergePrMeta returns a null mergeCommit oid when mergeCommit is absent or null', () => {
+    const absent = parseMergePrMeta(page({ mergeCommit: undefined }));
+    expect(absent.kind === 'ok' ? absent.mergeCommitOid : 'unreadable').toBeNull();
+    const nullCommit = parseMergePrMeta(page({ mergeCommit: null }));
+    expect(nullCommit.kind === 'ok' ? nullCommit.mergeCommitOid : 'unreadable').toBeNull();
+  });
+
+  it('parseMergePrMeta returns a null mergeCommit oid when the oid is not 40 hex', () => {
+    for (const oid of ['short', 42, null, { toString: () => VALID_SHA }, [VALID_SHA]]) {
+      const parsed = parseMergePrMeta(page({ mergeCommit: { oid } }));
+      expect(parsed.kind === 'ok' ? parsed.mergeCommitOid : 'unreadable').toBeNull();
+    }
   });
 
   it('parseMergeContextsPage reads each node createdAt as a zoned instant and null when unparsable', () => {

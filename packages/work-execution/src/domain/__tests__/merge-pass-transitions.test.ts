@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MERGE_NOTIFICATION_EVENTS,
   buildDroppedEntry,
+  buildExternallyMergedEntry,
   buildMergedEntry,
   buildParkedEntry,
   buildReadyEntry,
@@ -111,6 +112,54 @@ describe('merge-pass builders', () => {
     expect(buildMergedEntry(entry(), { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({ ok: false, reason: 'audit-incomplete' });
     expect(buildMergedEntry(withVeto.record, { mergeCommitOid: 'short', mergedAtIso: '2026-11-01T11:00:00.000Z' }).ok).toBe(false);
     expect(buildVetoEntry(entry(), { outcome: 'merge-safe', confidence: 9, mode: 'shadow', decisionReceiptId: null }).ok).toBe(false);
+  });
+
+  it('records an externally merged entry without a verification audit', () => {
+    // The forge merged the PR: no verifiedHeadOid/verifiedBy/policyRevision
+    // audit of its own is required; the forge read is the receipt.
+    const current = entry({ state: 'parked', reason: 'checks', notBeforeIso: '2026-11-01T10:05:00.000Z' });
+    const built = buildExternallyMergedEntry(current, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' });
+    expect(built).toMatchObject({
+      ok: true,
+      record: {
+        state: 'merged', reason: null, mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z',
+        verifiedHeadOid: null, verifiedBy: null, policyRevision: null, premergeReceiptHeadOid: null,
+        veto: null, revision: 2,
+      },
+    });
+  });
+
+  it('still refuses buildMergedEntry without the audit', () => {
+    // The live-path builder is unchanged: without the verification audit it
+    // refuses, so only buildExternallyMergedEntry records a forge merge.
+    expect(buildMergedEntry(entry(), { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({
+      ok: false, reason: 'audit-incomplete',
+    });
+  });
+
+  it('buildExternallyMergedEntry refuses a terminal or hostile entry', () => {
+    const throwing = new Proxy({}, { get() { throw new Error('boom'); }, ownKeys() { throw new Error('boom'); } });
+    const terminal = entry({ state: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T10:00:00.000Z' });
+    expect(buildExternallyMergedEntry(terminal, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({ ok: false, reason: 'terminal-entry' });
+    for (const bad of [null, undefined, 7, 'x', [], throwing, { length: 0 }]) {
+      const built = buildExternallyMergedEntry(bad, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' });
+      expect(built).toEqual({ ok: false, reason: 'invalid-entry' });
+    }
+    // Prototype-polluting entry keys are refused by the record read.
+    const polluting: Record<string, unknown> = { ...entry() };
+    polluting['__proto__'] = { state: 'merged' };
+    expect(buildExternallyMergedEntry(polluting, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({ ok: false, reason: 'invalid-entry' });
+    // An entry with a throwing own getter never has the getter read.
+    const withGetter = entry();
+    Object.defineProperty(withGetter, 'state', { get() { throw new Error('boom'); } });
+    expect(buildExternallyMergedEntry(withGetter, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({ ok: false, reason: 'invalid-entry' });
+  });
+
+  it('buildExternallyMergedEntry refuses a hostile input object', () => {
+    const throwingProxyInput = new Proxy({}, { get() { throw new Error('boom'); }, ownKeys() { throw new Error('boom'); } });
+    for (const badInput of [null, undefined, 7, 'x', [], throwingProxyInput, { mergeCommitOid: MERGE_OID }, { mergedAtIso: '2026-11-01T11:00:00.000Z' }, { mergeCommitOid: 'short', mergedAtIso: '2026-11-01T11:00:00.000Z' }, { mergeCommitOid: MERGE_OID, mergedAtIso: 'not-a-timestamp' }, { length: 2, 0: 'a', 1: 'b' }, JSON.parse('{"__proto__":{},"mergeCommitOid":"' + MERGE_OID + '","mergedAtIso":"2026-11-01T11:00:00.000Z"}')]) {
+      expect(buildExternallyMergedEntry(entry(), badInput)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
   });
 
   it('sameMergeEntryContent ignores only the revision', () => {
