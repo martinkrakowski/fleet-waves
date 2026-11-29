@@ -97,7 +97,7 @@ export const MAX_VERSIONS = 256;
 
 /** Strict ISO-8601 timestamp with captured calendar and clock fields. */
 const ISO_TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
 /** Keys a `PlanRecord` carries, no more and no fewer. */
 const PLAN_KEYS = ["planId", "name", "limits"] as const;

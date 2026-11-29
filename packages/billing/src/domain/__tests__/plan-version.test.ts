@@ -365,6 +365,22 @@ describe("calendar and limits boundaries", () => {
     }
   });
 
+  it("refuses fractional seconds finer than a millisecond and accepts up to three digits", () => {
+    for (const bad of ["2026-01-01T00:00:00.0009Z", "2026-01-01T00:00:00.0001+00:00", "2026-01-01T00:00:00.Z"]) {
+      expect(parsePriceVersionRecord(version({ effectiveFromIso: bad }))).toEqual({
+        ok: false,
+        reason: "invalid-input",
+      });
+    }
+    for (const ok of ["2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.123Z"]) {
+      expect(parsePriceVersionRecord(version({ effectiveFromIso: ok })).ok).toBe(true);
+    }
+    expect(decidePriceVersionForInstant([version()], "2026-01-01T00:00:00.0009Z")).toEqual({
+      outcome: "refuse",
+      reason: "invalid-input",
+    });
+  });
+
   it("refuses a limits value that is null, an array or a primitive with invalid-input", () => {
     for (const limits of [null, [], ["a", "b"], "limits", 7]) {
       expect(parsePlanRecord(plan({ limits }))).toEqual({ ok: false, reason: "invalid-input" });
