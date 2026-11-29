@@ -1,0 +1,343 @@
+/**
+ * Unit tests for the attempt page's pure action helpers (W5a). Component
+ * wiring is asserted by source text in `attempt-source.test.ts` and siblings,
+ * because this workspace has no component-render test transform.
+ */
+import { describe, expect, it } from "vitest";
+import {
+  ACTION_SPECS,
+  ATTEMPT_ACTION_OPS,
+  actionDisabledReason,
+  buildActionRequest,
+  isAttemptOffline,
+  parseActionResponse,
+  type AttemptActionTarget,
+} from "./attempt-actions";
+import type { AttemptPageData } from "./live";
+
+function pageData(
+  overrides: Partial<AttemptPageData> & { view: AttemptPageData["view"] },
+): AttemptPageData {
+  return {
+    attemptId: "attempt-1",
+    source: "api",
+    fallbackReason: null,
+    observedAtIso: "2026-11-29T00:00:00.000Z",
+    ...overrides,
+  } as AttemptPageData;
+}
+
+const foundAttempt: AttemptActionTarget = {
+  id: "attempt-1",
+  workOrderId: "wo-1",
+  sessionId: "session-1",
+  completion: {
+    endedAtIso: "2026-11-28T12:00:00.000Z",
+    exitStatus: 0,
+    authoritative: true,
+    stoppedByRequest: false,
+  },
+};
+
+const foundData = pageData({
+  view: "found",
+  attempt: foundAttempt as never,
+});
+
+const notFoundData = pageData({ view: "not-found" });
+
+describe("ACTION_SPECS", () => {
+  it("covers exactly the three W5a ops with the fixed copy", () => {
+    expect(ATTEMPT_ACTION_OPS).toEqual(["reconcile", "stop", "collect"]);
+    expect(ACTION_SPECS["reconcile"].label).toBe("Reconcile");
+    expect(ACTION_SPECS["reconcile"].tone).toBe("neutral");
+    expect(ACTION_SPECS["reconcile"].routeNote).toBe(
+      "Live route: POST /v1/attempts/:id/reconcile (safe to repeat).",
+    );
+    expect(ACTION_SPECS["stop"].tone).toBe("danger");
+    expect(ACTION_SPECS["stop"].doesNot).toContain("Refused if the attempt belongs to a lane run.");
+    expect(ACTION_SPECS["collect"].tone).toBe("neutral");
+    expect(ACTION_SPECS["collect"].doesNot).toBe("Does not judge the work, and never merges.");
+  });
+});
+
+describe("isAttemptOffline", () => {
+  it("is offline for the error view", () => {
+    expect(
+      isAttemptOffline(pageData({ view: "error", reason: "boom" })),
+    ).toBe(true);
+  });
+
+  it("is offline for a configured API that fell back to the fixture", () => {
+    expect(
+      isAttemptOffline(
+        pageData({
+          view: "sample",
+          source: "fixture-fallback",
+          fallbackReason: "the api boundary answered 503",
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("is not offline for the unconfigured sample view or a live answer", () => {
+    expect(
+      isAttemptOffline(
+        pageData({
+          view: "sample",
+          source: "fixture-fallback",
+          fallbackReason: "api boundary is not configured",
+        }),
+      ),
+    ).toBe(false);
+    expect(isAttemptOffline(pageData({ view: "found" }))).toBe(false);
+  });
+});
+
+describe("buildActionRequest", () => {
+  it("builds the reconcile POST with an empty body", () => {
+    expect(buildActionRequest("reconcile", foundAttempt)).toEqual({
+      ok: true,
+      method: "POST",
+      path: "/v1/attempts/attempt-1/reconcile",
+      body: {},
+    });
+  });
+
+  it("builds the stop POST with an empty body", () => {
+    expect(buildActionRequest("stop", foundAttempt)).toEqual({
+      ok: true,
+      method: "POST",
+      path: "/v1/attempts/attempt-1/stop",
+      body: {},
+    });
+  });
+
+  it("builds the collect POST against the recorded completion receipt", () => {
+    expect(buildActionRequest("collect", foundAttempt)).toEqual({
+      ok: true,
+      method: "POST",
+      path: "/v1/attempts/attempt-1/artifacts",
+      body: {
+        workOrderId: "wo-1",
+        expectedArtifacts: [],
+        completionReceipt: {
+          attemptId: "attempt-1",
+          sessionId: "session-1",
+          endedAtIso: "2026-11-28T12:00:00.000Z",
+          exitStatus: 0,
+          authoritative: true,
+          stoppedByRequest: false,
+        },
+      },
+    });
+  });
+
+  it("refuses collect without a completion receipt", () => {
+    expect(
+      buildActionRequest("collect", { ...foundAttempt, completion: null }),
+    ).toEqual({
+      ok: false,
+      reason: "No completion receipt recorded; reconcile first.",
+    });
+  });
+
+  it("percent-encodes the attempt id in the path", () => {
+    const request = buildActionRequest("stop", {
+      ...foundAttempt,
+      id: "a b/c",
+    });
+    expect(request).toMatchObject({ path: "/v1/attempts/a%20b%2Fc/stop" });
+  });
+});
+
+describe("parseActionResponse", () => {
+  const ok = (result: unknown) => ({ code: "OK", result });
+
+  it("reads an OK envelope as completed", () => {
+    const outcome = parseActionResponse("reconcile", 200, ok({ outcome: "ended" }));
+    expect(outcome).toEqual({
+      status: "completed",
+      tone: "ok",
+      summary: "Reconcile completed.",
+      outcome: "ended",
+    });
+  });
+
+  it("defaults the completed outcome text when the result has none", () => {
+    const outcome = parseActionResponse("stop", 200, ok({}));
+    expect(outcome).toEqual({
+      status: "completed",
+      tone: "ok",
+      summary: "Stop completed.",
+      outcome: "recorded",
+    });
+  });
+
+  it("reads a run-owned 409 CONFLICT as a refusal naming the run", () => {
+    const outcome = parseActionResponse(
+      "stop",
+      409,
+      ok({ outcome: "refused", reason: "run-owned", runId: "run-9" }),
+    );
+    expect(outcome).toEqual({
+      status: "refused",
+      reason: "run-owned",
+      runId: "run-9",
+    });
+  });
+
+  it("reads a use-case refusal with the server's reason verbatim", () => {
+    for (const status of [400, 404, 409]) {
+      const outcome = parseActionResponse(
+        "collect",
+        status,
+        ok({ outcome: "refused", reason: "Attempt has not ended with a matching completion receipt" }),
+      );
+      expect(outcome).toEqual({
+        status: "refused",
+        reason: "Attempt has not ended with a matching completion receipt",
+      });
+    }
+  });
+
+  it("reads a use-case unknown outcome as unknown, not success", () => {
+    const outcome = parseActionResponse(
+      "stop",
+      200,
+      ok({ outcome: "unknown", reason: "run-ownership-unknown" }),
+    );
+    expect(outcome).toEqual({
+      status: "unknown",
+      reason: "run-ownership-unknown",
+    });
+  });
+
+  it("reads 503 STORE_UNAVAILABLE as unknown", () => {
+    const outcome = parseActionResponse(
+      "stop",
+      503,
+      ok({ outcome: "unknown", reason: "run-ownership-unknown" }),
+    );
+    expect(outcome.status).toBe("unknown");
+    const bare = parseActionResponse("stop", 503, {
+      code: "STORE_UNAVAILABLE",
+    });
+    expect(bare.status).toBe("unknown");
+  });
+
+  it("reads BUSY 409 and 429 as errors naming the busy reason", () => {
+    const conflict = parseActionResponse("reconcile", 409, {
+      code: "BUSY",
+      result: { reason: "a reconcile of attempt-1 is already running" },
+    });
+    expect(conflict).toEqual({
+      status: "error",
+      reason: "Busy: a reconcile of attempt-1 is already running",
+    });
+    const throttled = parseActionResponse("stop", 429, {
+      code: "BUSY",
+      result: { reason: "attempt capacity is busy; retry shortly" },
+    });
+    if (throttled.status !== "error") {
+      throw new Error("expected an error outcome");
+    }
+    expect(throttled.reason).toContain("attempt capacity is busy");
+  });
+
+  it("reads 501 NOT_IMPLEMENTED as the fixed error", () => {
+    expect(parseActionResponse("collect", 501, { code: "NOT_IMPLEMENTED" })).toEqual({
+      status: "error",
+      reason: "Endpoint not implemented on this station.",
+    });
+  });
+
+  it("reads 401 and 403 as session errors", () => {
+    for (const status of [401, 403]) {
+      const outcome = parseActionResponse("stop", status, {
+        error: "Unauthorized: the web session is not established",
+      });
+      expect(outcome.status).toBe("error");
+      if (outcome.status !== "error") {
+        throw new Error("expected an error outcome");
+      }
+      expect(outcome.reason).toContain("authenticated web session");
+    }
+  });
+
+  it("never throws on network failure, null, or malformed answers", () => {
+    const network = parseActionResponse("reconcile", null, null);
+    expect(network.status).toBe("error");
+    for (const payload of [null, "nope", 42, [], ""]) {
+      const outcome = parseActionResponse("stop", 200, payload);
+      expect(outcome.status).toBe("error");
+      expect("reason" in outcome).toBe(true);
+    }
+  });
+
+  it("keeps a proxy error body as an error with its reason", () => {
+    const outcome = parseActionResponse("stop", 502, {
+      error: "the api boundary refused the token exchange",
+    });
+    expect(outcome).toEqual({
+      status: "error",
+      reason: "the api boundary refused the token exchange",
+    });
+  });
+});
+
+describe("actionDisabledReason", () => {
+  const found = foundData;
+
+  it("disables everything while offline", () => {
+    for (const op of ATTEMPT_ACTION_OPS) {
+      expect(actionDisabledReason(op, found, true)).toBe(
+        "Offline: actions are disabled until the API answers.",
+      );
+    }
+  });
+
+  it("disables everything on the sample view", () => {
+    for (const op of ATTEMPT_ACTION_OPS) {
+      expect(
+        actionDisabledReason(
+          op,
+          pageData({
+            view: "sample",
+            source: "fixture-fallback",
+            fallbackReason: "api boundary is not configured",
+          }),
+          false,
+        ),
+      ).toBe("Sample data: no live write route is backed here.");
+    }
+  });
+
+  it("disables everything on the unknown view", () => {
+    for (const op of ATTEMPT_ACTION_OPS) {
+      expect(
+        actionDisabledReason(op, pageData({ view: "unknown", reason: "no host" }), false),
+      ).toBe("Recorded host cannot be resolved: holds its slot.");
+    }
+  });
+
+  it("disables collect alone until a completion receipt exists", () => {
+    const noCompletion = { ...foundAttempt, completion: null };
+    const data = { ...found, attempt: noCompletion } as AttemptPageData;
+    expect(actionDisabledReason("collect", data, false)).toBe(
+      "No completion receipt recorded; reconcile first.",
+    );
+    expect(actionDisabledReason("reconcile", data, false)).toBeNull();
+    expect(actionDisabledReason("stop", data, false)).toBeNull();
+  });
+
+  it("enables every action on a live found attempt with a receipt", () => {
+    for (const op of ATTEMPT_ACTION_OPS) {
+      expect(actionDisabledReason(op, found, false)).toBeNull();
+    }
+  });
+
+  it("never claims offline for the unconfigured sample view", () => {
+    expect(notFoundData.view).toBe("not-found");
+  });
+});

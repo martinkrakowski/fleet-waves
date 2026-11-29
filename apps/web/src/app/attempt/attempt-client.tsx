@@ -26,6 +26,7 @@ import {
 } from "../lanes/use-auto-refresh";
 import { attemptIdHref } from "../lanes/derive";
 import { announcementFor, cliHints } from "./live-view";
+import { isAttemptOffline } from "./attempt-actions";
 import { LiveAttemptRecord } from "./components/live-attempt-record";
 import { LiveOperationsCard } from "./components/live-operations-card";
 import { AttemptHeader } from "./components/attempt-header";
@@ -78,7 +79,19 @@ function renderSidebar(
   data: AttemptPageData,
   context: AttemptContext,
   onCopied: (message: string) => void,
+  onActionComplete: (announcement: string) => void,
 ): ReactNode {
+  const offline = isAttemptOffline(data);
+  const operationsCard = (key: "found" | "unknown") => (
+    <LiveOperationsCard
+      key={key}
+      data={data}
+      hints={cliHints(data)}
+      isOffline={offline}
+      onCopied={onCopied}
+      onActionComplete={onActionComplete}
+    />
+  );
   switch (data.view) {
     case "sample": {
       const { attempt, workOrder, siblings, word } = sampleTree(data.attemptId);
@@ -106,7 +119,13 @@ function renderSidebar(
             observedAtIso={data.observedAtIso}
             reasonWhenNotRead="Work order not read on this page."
           />
-          <LiveOperationsCard hints={cliHints(data)} onCopied={onCopied} />
+          <LiveOperationsCard
+            data={data}
+            hints={cliHints(data)}
+            isOffline={offline}
+            onCopied={onCopied}
+            onActionComplete={onActionComplete}
+          />
         </>
       );
     case "unknown":
@@ -118,7 +137,7 @@ function renderSidebar(
             observedAtIso={data.observedAtIso}
             reasonWhenNotRead="Not read: the attempt record is unknown, so its work order is not known here. Not idle, not a pass."
           />
-          <LiveOperationsCard hints={cliHints(data)} onCopied={onCopied} />
+          {operationsCard("unknown")}
         </>
       );
     case "not-found":
@@ -252,9 +271,11 @@ export default function AttemptPage({
 }) {
   useAutoRefresh(data.source, data.fallbackReason, ATTEMPT_REFRESH_MS);
   const [copied, setCopied] = useState<string | null>(null);
+  const [actionNote, setActionNote] = useState<string | null>(null);
   // A copy confirmation lasts until the next data update, so later state changes are announced.
   useEffect(() => {
     setCopied(null);
+    setActionNote(null);
   }, [data]);
 
   return (
@@ -265,7 +286,7 @@ export default function AttemptPage({
         role="region"
         aria-label="Work order and operations"
       >
-        {renderSidebar(data, context, setCopied)}
+        {renderSidebar(data, context, setCopied, setActionNote)}
       </div>
 
       <section
@@ -275,7 +296,7 @@ export default function AttemptPage({
         aria-label="Attempt record"
       >
         <p className={styles.liveStatus} aria-live="polite">
-          {copied ?? announcementFor(data)}
+          {copied ?? actionNote ?? announcementFor(data)}
         </p>
         {routeLine(data)}
         {renderRecord(data, context)}
