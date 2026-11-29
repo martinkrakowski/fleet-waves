@@ -87,11 +87,15 @@ describe('KillallDrillRecordAdapter', () => {
       'merge-queue.json',
       'killall-halt.json',
       'killall-train-pause.json',
+      'start-incomplete.json',
+      'seat-tickets.json',
+      'killall-drill',
     ]) {
       expect(
         () => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: colliding }),
       ).toThrow(/collides with another store/);
     }
+    expect(() => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: 'killall-drill-alt.json' })).not.toThrow();
     expect(() => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: '../x' })).toThrow(
       /unsafe state file name/,
     );

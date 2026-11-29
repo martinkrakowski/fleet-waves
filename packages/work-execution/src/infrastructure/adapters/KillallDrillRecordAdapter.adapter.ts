@@ -36,29 +36,22 @@ export interface KillallDrillRecordAdapterOptions {
 }
 
 const DEFAULT_FILE_NAME = 'killall-drill.json';
-/** The other work-execution stores own their own files; never those. */
-const OTHER_STORE_FILE_NAMES = [
-  'cutover.json',
-  'cutover-journal.json',
-  'relaunch-plans.json',
-  'cutover-shadow-attestations.json',
-  'work-orders.json',
-  'attempts.json',
-  'journal.json',
-  'reservations.json',
-  'run-journal.json',
-  'lane-runs.json',
-  'conductor-driver-lease.json',
-  'conductor-halt.json',
-  'lane-plans.json',
-  'telemetry-dispositions.json',
-  'conductor-passes.json',
-  'merge-queue.json',
-  'killall-halt.json',
-  'killall-train-pause.json',
-];
+/**
+ * A configured file name must sit in this store's own namespace, so it can never
+ * be the file of any other store, whichever stores exist now or are added later.
+ */
+const OWNED_FILE_NAME = /^killall-drill[A-Za-z0-9._-]*\.json$/;
 /** A configured file name may not escape the state directory it belongs to. */
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
+
+function assertOwnedFileName(name: string): void {
+  if (!SAFE_FILE_NAME.test(name) || name === '.' || name === '..') {
+    throw new Error('KillallDrillRecordAdapter refuses unsafe state file name');
+  }
+  if (!OWNED_FILE_NAME.test(name)) {
+    throw new Error('KillallDrillRecordAdapter refuses a fileName that collides with another store');
+  }
+}
 
 /**
  * The reader's record parser, shared with `fleet-v2 state check`. Never throws:
@@ -93,12 +86,7 @@ export class KillallDrillRecordAdapter implements KillallDrillRecordPort {
   constructor(private readonly options: KillallDrillRecordAdapterOptions = {}) {
     const { fileName } = options;
     if (fileName !== undefined) {
-      if (OTHER_STORE_FILE_NAMES.includes(fileName)) {
-        throw new Error('KillallDrillRecordAdapter refuses a fileName that collides with another store');
-      }
-      if (!SAFE_FILE_NAME.test(fileName) || fileName === '.' || fileName === '..') {
-        throw new Error('KillallDrillRecordAdapter refuses unsafe state file name');
-      }
+      assertOwnedFileName(fileName);
     }
   }
 
@@ -161,12 +149,7 @@ export class KillallDrillRecordAdapter implements KillallDrillRecordPort {
       return null;
     }
     const name = fileName ?? DEFAULT_FILE_NAME;
-    if (OTHER_STORE_FILE_NAMES.includes(name)) {
-      throw new Error('KillallDrillRecordAdapter refuses a fileName that collides with another store');
-    }
-    if (!SAFE_FILE_NAME.test(name) || name === '.' || name === '..') {
-      throw new Error('KillallDrillRecordAdapter refuses unsafe state file name');
-    }
+    assertOwnedFileName(name);
     return join(stateDir, name);
   }
 }
