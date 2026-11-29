@@ -349,6 +349,14 @@ const EXTERNAL_MERGE_INPUT_LIMITS = {
 } as const;
 
 /** The only keys the external-merge input may carry, sorted for the exact-set check. */
+/** UTF-16 code-unit order, identical to the default sort for these string keys. */
+function compareCodeUnits(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
 const EXTERNAL_MERGE_INPUT_KEYS = ['mergeCommitOid', 'mergedAtIso'] as const;
 
 /**
@@ -403,7 +411,7 @@ export function buildExternallyMergedEntry(entry: unknown, input: unknown, isPro
     // index, a polluted or arbitrary extra key) is a refusal, so the snapshot
     // is never trusted beyond its two declared fields. The snapshot's key
     // list is bounded by maxKeys, so this walk is O(1).
-    const keys = Object.keys(read).sort();
+    const keys = Object.keys(read).sort(compareCodeUnits);
     if (
       keys.length !== EXTERNAL_MERGE_INPUT_KEYS.length ||
       keys.some((key, index) => key !== EXTERNAL_MERGE_INPUT_KEYS[index])

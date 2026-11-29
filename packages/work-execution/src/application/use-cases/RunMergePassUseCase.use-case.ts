@@ -879,6 +879,47 @@ export class RunMergePassUseCase implements RunMergePassPort {
     return this.report(entry, 'no-action', 'retro-incomplete', null);
   }
 
+  /** The `act` decision: two-way actions this lane never performs, live deferral, or a shadow journal row. */
+  private async actOnActDecision(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    decision: Extract<MergeStepDecision, { kind: 'act' }>,
+  ): Promise<MergePassEntryReport> {
+    if (decision.action === 'macos-verify') {
+      // Two-way actions this lane never performs (DT9b).
+      return this.report(entry, 'no-action', decision.action, null);
+    }
+    if (decision.action === 'veto') {
+      // Live, off or an unbound port pair: the veto row stays a no-action.
+      // (The bound shadow veto is performed by `actOnEntry`.)
+      return this.report(entry, 'no-action', 'veto', null);
+    }
+    if (decision.execution === 'live') {
+      // Do not call the forge: DT9b performs the action with a grant.
+      return this.report(entry, 'live-deferred', decision.action, null);
+    }
+    return this.journalShadowAct(request, entry, decision);
+  }
+
+  /** The `wait` decision: only `already-merged` does work, shadow or live. */
+  private async actOnWaitDecision(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    decision: Extract<MergeStepDecision, { kind: 'wait' }>,
+    facts: MergeStepFacts,
+  ): Promise<MergePassEntryReport> {
+    if (decision.reason !== 'already-merged') {
+      return this.report(entry, 'no-action', decision.reason, null);
+    }
+    if (request.policy.shadow === true) {
+      return this.actOnShadowAlreadyMerged(request, entry, facts);
+    }
+    // Live mode: the forge says the pull request is merged. Persist the
+    // externally merged record once; a hostile read leaves the entry
+    // untouched for this pass (fail closed).
+    return this.recordExternalMerge(request, entry, facts);
+  }
+
   /** One action per entry per tick (plan §3.3); shadow mode journals, live defers. */
   private async actOnDecision(
     request: RunMergePassRequest,
@@ -887,32 +928,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
     facts: MergeStepFacts,
   ): Promise<MergePassEntryReport> {
     if (decision.kind === 'act') {
-      if (decision.action === 'macos-verify') {
-        // Two-way actions this lane never performs (DT9b).
-        return this.report(entry, 'no-action', decision.action, null);
-      }
-      if (decision.action === 'veto') {
-        // Live, off or an unbound port pair: the veto row stays a no-action.
-        // (The bound shadow veto is performed by `actOnEntry`.)
-        return this.report(entry, 'no-action', 'veto', null);
-      }
-      if (decision.execution === 'live') {
-        // Do not call the forge: DT9b performs the action with a grant.
-        return this.report(entry, 'live-deferred', decision.action, null);
-      }
-      return this.journalShadowAct(request, entry, decision);
+      return this.actOnActDecision(request, entry, decision);
     }
     if (decision.kind === 'wait') {
-      if (request.policy.shadow === true && decision.reason === 'already-merged') {
-        return this.actOnShadowAlreadyMerged(request, entry, facts);
-      }
-      if (request.policy.shadow !== true && decision.reason === 'already-merged') {
-        // Live mode: the forge says the pull request is merged. Persist the
-        // externally merged record once; a hostile read leaves the entry
-        // untouched for this pass (fail closed).
-        return this.recordExternalMerge(request, entry, facts);
-      }
-      return this.report(entry, 'no-action', decision.reason, null);
+      return this.actOnWaitDecision(request, entry, decision, facts);
     }
     if (decision.kind === 'park') {
       return this.recordPark(request, entry, decision);
