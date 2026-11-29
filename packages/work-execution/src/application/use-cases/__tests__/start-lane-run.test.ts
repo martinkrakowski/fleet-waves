@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
+import { CI_PARITY_GATE_ARGV } from '../../../domain/ci-gate-parity.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type {
@@ -143,6 +144,7 @@ interface HarnessOptions {
   readonly workOrder?: WorkOrderRecord | null;
   readonly profileStatus?: 'active' | 'retired';
   readonly withProfile?: boolean;
+  readonly profileRepository?: string;
   /** The conductor's halt port; defaults to a fresh in-memory ConductorHaltAdapter. */
   readonly halt?: ConductorHaltPort;
 }
@@ -159,7 +161,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const profile = {
     projectId: 'project-example-1',
     status: options.profileStatus ?? ('active' as const),
-    repository: 'repo-example-1',
+    repository: options.profileRepository ?? 'repo-example-1',
     clones: { [HOST_NAME]: { path: '/tmp/fleet-example/clone', worktreeRoot: WORKTREE_ROOT } },
     gateProcedures: [],
     revision: 1,
@@ -1894,5 +1896,119 @@ describe('StartLaneRunUseCase', () => {
       reason: 'brief-rejected: worktreePath is required',
     });
     journal.appendStartIncomplete = append;
+  });
+});
+
+const PLATFORM_REPOSITORY = 'https://github.com/martinkrakowski/fleet-v2.git';
+
+describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
+  it('freezes the full CI-parity command set into the brief it hands the prepare, keeping the request command', async () => {
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result.outcome).toBe('started');
+    const frozen = harness.briefCalls[0]?.acceptanceSpec as {
+      commands: readonly { argv: readonly string[] }[];
+    };
+    const argvList = frozen.commands.map((command) => command.argv);
+    // The full CI-parity set, in the canonical order, with the request's own
+    // command kept after it.
+    expect(argvList.slice(0, CI_PARITY_GATE_ARGV.length)).toEqual(
+      CI_PARITY_GATE_ARGV.map((argv) => [...argv]),
+    );
+    expect(argvList[CI_PARITY_GATE_ARGV.length]).toEqual(['node', '--eval', 'process.exit(0)']);
+    // The CI-only checks are all present: the fixture checks, the full test
+    // suite (never a filtered variant), the shell suite, sync:check,
+    // lint:arch and the mandatory e2e command.
+    const joined = argvList.map((argv) => argv.join(' '));
+    for (const required of [
+      'yarn check:model-family-fixtures',
+      'node scripts/check-turbo-env.mjs',
+      'node scripts/check-hostile-input-ratchet.mjs',
+      'yarn build',
+      'yarn typecheck',
+      'yarn lint',
+      'yarn lint:arch',
+      'yarn sync:check',
+      'yarn test',
+      'yarn test:bin',
+      'yarn test:e2e',
+    ]) {
+      expect(joined).toContain(required);
+    }
+  });
+
+  it('leaves a non-platform project\'s declared commands untouched', async () => {
+    const harness = makeHarness();
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result.outcome).toBe('started');
+    const frozen = harness.briefCalls[0] as PrepareBriefPackageUseCaseRequest;
+    const argvList = (frozen.acceptanceSpec as { commands: readonly { argv: readonly string[] }[] }).commands.map(
+      (command) => command.argv.join(' '),
+    );
+    expect(argvList).toEqual(['node --eval process.exit(0)']);
+    expect(frozen.ciGateParity).toBe(false);
+  });
+
+  it('upgrades a filtered turbo test command to the full yarn test', async () => {
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({
+        brief: briefFixture({
+          acceptanceSpec: {
+            commitRequired: true,
+            diffCheck: true,
+            commands: [{ argv: ['turbo', 'test', '--filter=...[origin/main]'] }],
+          },
+        }),
+      }),
+    );
+    expect(result.outcome).toBe('started');
+    const frozen = harness.briefCalls[0]?.acceptanceSpec as {
+      commands: readonly { argv: readonly string[] }[];
+    };
+    const joined = frozen.commands.map((command) => command.argv.join(' '));
+    expect(joined).toContain('yarn test');
+    expect(joined.some((line) => line.includes('--filter'))).toBe(false);
+  });
+
+  it('rebuilds declared acceptance checks 1:1 with the augmented commands', async () => {
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({
+        brief: briefFixture({
+          acceptanceChecks: ['smoke'],
+        }),
+      }),
+    );
+    expect(result.outcome).toBe('started');
+    const frozen = harness.briefCalls[0] as PrepareBriefPackageUseCaseRequest;
+    const checks = frozen.acceptanceChecks as readonly string[];
+    const spec = frozen.acceptanceSpec as { commands: readonly unknown[] };
+    expect(checks).toHaveLength(spec.commands.length);
+    expect(new Set(checks).size).toBe(checks.length);
+    expect(checks).toContain('smoke');
+  });
+
+  it('refuses a spec that cannot carry the parity set before any reserve', async () => {
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
+    const extras = Array.from({ length: 19 }, (_, index) => ({
+      argv: ['node', '--eval', 'process.exit(' + String(index) + ')'],
+    }));
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({
+        brief: briefFixture({
+          acceptanceSpec: {
+            commitRequired: true,
+            diffCheck: true,
+            commands: [...extras, { argv: ['node', '--eval', 'process.exit(more)'] }],
+          },
+        }),
+      }),
+    );
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(String((result as { reason: string }).reason)).toContain('20-command limit');
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(harness.worktreeCalls).toHaveLength(0);
+    expect(harness.briefCalls).toHaveLength(0);
   });
 });
