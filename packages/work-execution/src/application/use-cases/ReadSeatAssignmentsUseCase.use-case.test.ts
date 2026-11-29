@@ -136,8 +136,8 @@ function makeDeps(overrides: {
       listAttemptsByWorkOrder: () => Promise.resolve(overrides.attempts ?? []),
       listAllAttempts: () => Promise.resolve(overrides.attempts ?? []),
     };
-  const fakeReviewRequest: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'> =
-    overrides.reviewRequest ?? {
+  const fakeReviewRequest: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'> | undefined =
+    'reviewRequest' in overrides && overrides.reviewRequest === undefined ? undefined : overrides.reviewRequest ?? {
       findLatestReceiptOfKind: (request: FindLatestReceiptOfKindRequest): Promise<FindLatestReceiptOfKindResult> => {
         fakeReceipts.calls.push(request);
         const receipt = fakeReceipts.receipts.get(request.attemptId + '|' + request.candidateHeadSha + '|' + request.kind);
@@ -467,7 +467,7 @@ describe('ReadSeatAssignmentsUseCase', () => {
     // gatherer's own read-only path; no seat ticket is taken or advanced.
   });
 
-  it('emits a request-only review row from the journalled request when no receipt exists', async () => {
+  it('emits a request-only review row from the gathered facts when no receipt exists', async () => {
     const intent: LaneRunJournalEntryRecord = {
       version: 1,
       entryId: '01JXXXXXXXXXXXXXXXXXXXXXX',
@@ -503,6 +503,88 @@ describe('ReadSeatAssignmentsUseCase', () => {
       },
     ]);
     expect(result.familyRuleHolds).toBe('unknown');
+  });
+
+  it('emits a request-only review row even when the request port is unwired', async () => {
+    const intent: LaneRunJournalEntryRecord = {
+      version: 1,
+      entryId: '01JYYYYYYYYYYYYYYYYYYYYY',
+      kind: 'intent',
+      key: RUN_ID + '/r0/brief-check/0@' + HEAD_A.slice(0, 12),
+      runId: RUN_ID,
+      recordedAtIso: NOW_ISO,
+      mode: null,
+      expectedRevision: null,
+      mintedId: 'req-journal-2',
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    };
+    const { deps } = makeDeps({ attempts: HAPPY_ATTEMPTS, receipts: new Map(), reviewRequest: undefined, journalEntries: [intent] });
+    const result = await new ReadSeatAssignmentsUseCase(deps).readSeatAssignments({ workOrderId: 'wo-1' });
+    if (result.outcome !== 'found') {
+      throw new Error('expected found');
+    }
+    expect(result.reviews).toEqual([
+      {
+        attemptId: 'att-initial',
+        candidateHeadSha: HEAD_A,
+        kind: 'brief-check',
+        seatId: 'seat-review',
+        model: null,
+        receiptId: null,
+        requestId: 'req-journal-2',
+        verdict: null,
+        familyCheck: 'unknown',
+      },
+    ]);
+    expect(result.familyRuleHolds).toBe('unknown');
+  });
+
+  it('ignores a superseded review intent: no request-only row for an ignored generation', async () => {
+    const intent: LaneRunJournalEntryRecord = {
+      version: 1,
+      entryId: '01JZZZZZZZZZZZZZZZZZZZZZZ',
+      kind: 'intent',
+      key: RUN_ID + '/r0/code-review/0@' + HEAD_A.slice(0, 12),
+      runId: RUN_ID,
+      recordedAtIso: NOW_ISO,
+      mode: null,
+      expectedRevision: null,
+      mintedId: 'req-superseded-1',
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    };
+    const superseded: LaneRunJournalEntryRecord = {
+      ...intent,
+      entryId: '01JZZZZZZZZZZZZZZZZZZZZZ0',
+      kind: 'result',
+      mintedId: null,
+      outcome: 'completed',
+      reasonCode: 'review-superseded',
+    };
+    const { deps } = makeDeps({ attempts: HAPPY_ATTEMPTS, receipts: new Map(), journalEntries: [intent, superseded] });
+    const result = await new ReadSeatAssignmentsUseCase(deps).readSeatAssignments({ workOrderId: 'wo-1' });
+    if (result.outcome !== 'found') {
+      throw new Error('expected found');
+    }
+    expect(result.reviews).toEqual([]);
+  });
+
+  it('answers unavailable when the gathered receipt read could not be read', async () => {
+    const { deps } = makeDeps({
+      attempts: HAPPY_ATTEMPTS,
+      reviewRequest: {
+        findLatestReceiptOfKind: () => Promise.resolve({ outcome: 'unavailable', reason: 'unreadable' }),
+      },
+    });
+    const result = await new ReadSeatAssignmentsUseCase(deps).readSeatAssignments({ workOrderId: 'wo-1' });
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'review-receipt-store-unreadable' });
   });
 
   it('answers unavailable when the run journal or the clock cannot be read', async () => {

@@ -1,5 +1,8 @@
 // Implemented for lane SR8 — the read-only seat-assignment read (plan §3.3,
-// §3.5.5–§3.5.8); fix round 1.
+// §3.5.5–§3.5.8); fix round 2: the review rows read the gathered review facts
+// (`facts.reviewFacts`), so a request-only review surfaces with the request
+// port unwired, and a superseded or busy-intent journal generation (RV4)
+// never mints a row.
 /**
  * ReadSeatAssignmentsUseCase answers one work order's implementer seat
  * assignments and its review seats. The lane's attempts are read through the
@@ -11,12 +14,15 @@
  * attention sink, and the whole gather call (clock included) is guarded, so a
  * throwing helper or clock is the typed `unavailable`, never a throw.
  *
- * Review rows exist where a receipt or a request exists at the attempt's
- * candidate head. A receipt comes from `findLatestReceiptOfKind`; when the
- * port answers `not-found` and the run journal is wired, the latest journal
- * review intent of that kind at that head carries the minted request id
- * (the same RV3 fallback the conductor reads), so a journalled request with
+ * Review rows exist where a gathered review fact names a receipt or a
+ * request at the attempt's candidate head: `facts.reviewFacts` carries the
+ * receipts `gatherSeatSelectionFacts` read through `findLatestReceiptOfKind`
+ * and, when the run journal is wired, the latest counted review intent per
+ * kind (RV3/RV4) with its minted request id — so a journalled request with
  * no receipt yet is a request-only row: `receiptId: null`, `verdict: null`.
+ * A fact whose receipt read was unreadable is the typed `unavailable`, never
+ * absence; the request port may be unwired entirely, in which case the
+ * gathered request-only facts still surface.
  *
  * Billing is labelled per §3.5.8: `billingOf(tool)` and a known cost class
  * that disagrees with it on a runner seat read as `mismatch`; any spend
@@ -31,8 +37,6 @@
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { billingOf, snapshotPlainData, type IsProxy, type SeatBilling } from '@fleet/shared';
 import { historyEntryOf, implementerModelsOf, type SeatUnavailability } from '../../domain/seat-selection.js';
-import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
-import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { WorkOrderRecord } from '../../domain/execution-records.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type {
@@ -87,11 +91,6 @@ function assignmentBilling(tool: string | null, costClass: ReadSeatAssignmentsCo
   return { status: 'known', billing, costClass };
 }
 
-/** A stored 40-hex commit SHA. */
-function isHeadSha(value: unknown): value is string {
-  return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
-}
-
 /** Attempts oldest first: `createdAtIso`, then `fixNumber`, then `id`. */
 function sortAttempts(attempts: readonly AttemptRecord[]): AttemptRecord[] {
   return [...attempts].sort(
@@ -114,15 +113,6 @@ function coolingMapOf(facts: { readonly unavailable: ReadonlyMap<string, SeatUna
     }
   }
   return cooling;
-}
-
-/** One promise read; a throw or rejection reads as not-read (null). */
-async function readOrNull<T>(read: () => Promise<T>): Promise<T | null> {
-  try {
-    return await read();
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -180,31 +170,6 @@ function familyRuleHoldsOf(rows: readonly { readonly familyCheck: SeatFamilyChec
     }
   }
   return unknown ? 'unknown' : true;
-}
-
-/**
- * The minted request id of the run journal's latest review intent of `kind`
- * at `head12` (the RV3 fallback), or null when the journal names none.
- * Pure over the entries; never throws.
- */
-function latestReviewRequestIdOf(
-  entries: readonly LaneRunJournalEntryRecord[],
-  runId: string,
-  kind: ReviewSeatKind,
-  head12: string,
-): string | null {
-  let minted: string | null = null;
-  for (const entry of entries) {
-    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed === null || parsed.kind !== 'step' || parsed.step !== kind || parsed.head12 !== head12) {
-      continue;
-    }
-    minted = typeof entry.mintedId === 'string' && entry.mintedId.length > 0 ? entry.mintedId : null;
-  }
-  return minted;
 }
 
 export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
@@ -275,81 +240,57 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
     const cooling = coolingMapOf(facts);
     const implementerModels = implementerModelsOf(sorted);
 
-    // The journalled review requests, read once when the run journal is
-    // wired: the request ids the conductor minted per (run, kind, head).
-    let journalEntries: readonly LaneRunJournalEntryRecord[] | null = null;
-    const journalPort = deps.laneRunJournal;
-    const runId = deps.runId;
-    if (journalPort !== undefined && typeof runId === 'string') {
-      const journalRead = await readOrNull(() => journalPort.listForRun(runId));
-      if (journalRead === null) {
-        return { outcome: 'unavailable', reason: 'run-journal-unreadable' };
-      }
-      journalEntries = journalRead;
-    }
-
-    // Review rows only where a receipt (or a journalled request) exists at an
-    // attempt's candidate head — never a synthetic row for an absent review.
+    // Review rows only where a gathered review fact names a receipt or a
+    // request at an attempt's candidate head — never a synthetic row for an
+    // absent review. The facts come from `gatherSeatSelectionFacts` itself:
+    // the receipts it read through the request port and the latest counted
+    // journalled request id per kind (RV3/RV4). When the request port is
+    // unwired the gathered facts still carry the request-only rows.
+    const gatheredReviewFacts = new Map(
+      facts.reviewFacts.map((fact) => [fact.attemptId + '|' + fact.kind, fact]),
+    );
     const reviews: ReviewSeatAssignment[] = [];
-    const reviewPort = deps.reviewRequest;
-    if (reviewPort !== undefined) {
-      for (const attempt of sorted) {
-        const rawHead = attempt.artifacts?.headCommit;
-        const head = isHeadSha(rawHead) ? rawHead : null;
-        if (head === null) {
+    for (const attempt of sorted) {
+      const seatId = attempt.reviewerSeat ?? null;
+      for (const kind of REVIEW_SEAT_KINDS) {
+        const fact = gatheredReviewFacts.get(attempt.id + '|' + kind);
+        if (fact === undefined) {
           continue;
         }
-        const seatId = attempt.reviewerSeat ?? null;
-        for (const kind of REVIEW_SEAT_KINDS) {
-          let receiptRead: Awaited<ReturnType<typeof reviewPort.findLatestReceiptOfKind>>;
-          try {
-            receiptRead = await reviewPort.findLatestReceiptOfKind({
-              attemptId: attempt.id,
-              candidateHeadSha: head,
-              kind,
-            });
-          } catch {
-            return { outcome: 'unavailable', reason: 'review-receipt-store-unreadable' };
-          }
-          if (receiptRead.outcome === 'unavailable') {
-            return { outcome: 'unavailable', reason: 'review-receipt-store-unreadable' };
-          }
-          if (receiptRead.outcome === 'found' && receiptRead.receipt.kind === kind) {
-            const receipt = receiptRead.receipt;
-            const reviewModel = receipt.reviewerModel.trim();
-            reviews.push({
-              attemptId: attempt.id,
-              candidateHeadSha: head,
-              kind,
-              seatId,
-              model: reviewModel.length > 0 ? receipt.reviewerModel : null,
-              receiptId: receipt.receiptId,
-              requestId: receipt.requestId,
-              verdict: receipt.verdict,
-              familyCheck: reviewFamilyCheckOf(reviewModel, seatId, implementerModels),
-            });
-            continue;
-          }
-          // No receipt: the journalled request, when one exists, is a
-          // request-only row — the receipt has not landed yet, so the model
-          // and the verdict are unknown, never a pass.
-          const requestId =
-            journalEntries !== null && runId !== undefined
-              ? latestReviewRequestIdOf(journalEntries, runId, kind, head.slice(0, 12))
-              : null;
-          if (requestId !== null) {
-            reviews.push({
-              attemptId: attempt.id,
-              candidateHeadSha: head,
-              kind,
-              seatId,
-              model: null,
-              receiptId: null,
-              requestId,
-              verdict: null,
-              familyCheck: reviewFamilyCheckOf(null, seatId, implementerModels),
-            });
-          }
+        if (fact.receiptStoreUnreadable) {
+          return { outcome: 'unavailable', reason: 'review-receipt-store-unreadable' };
+        }
+        if (fact.receipt !== null) {
+          const receipt = fact.receipt;
+          const reviewModel = receipt.reviewerModel.trim();
+          reviews.push({
+            attemptId: attempt.id,
+            candidateHeadSha: fact.candidateHeadSha,
+            kind,
+            seatId,
+            model: reviewModel.length > 0 ? receipt.reviewerModel : null,
+            receiptId: receipt.receiptId,
+            requestId: receipt.requestId,
+            verdict: receipt.verdict,
+            familyCheck: reviewFamilyCheckOf(reviewModel, seatId, implementerModels),
+          });
+          continue;
+        }
+        // No receipt: the gathered journalled request is a request-only row —
+        // the receipt has not landed yet, so the model and the verdict are
+        // unknown, never a pass.
+        if (fact.requestId !== null) {
+          reviews.push({
+            attemptId: attempt.id,
+            candidateHeadSha: fact.candidateHeadSha,
+            kind,
+            seatId,
+            model: null,
+            receiptId: null,
+            requestId: fact.requestId,
+            verdict: null,
+            familyCheck: reviewFamilyCheckOf(null, seatId, implementerModels),
+          });
         }
       }
     }
