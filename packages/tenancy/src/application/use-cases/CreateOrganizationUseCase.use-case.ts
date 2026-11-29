@@ -54,8 +54,8 @@ const decide: AdmissionDecider = decideOutsideTenantAdmission;
  * `gate-unreadable` instead of the value leaking into the decider.
  *
  * The check never invokes a getter and never runs a Proxy trap:
- * - the injected `isProxy` detector is consulted first, so a Proxy is never
- *   probed at all and falls through to the decider, whose own snapshot
+ * - the caller consults the injected `isProxy` detector first, so a Proxy is
+ *   never probed at all and falls through to the decider, whose own snapshot
  *   refuses it;
  * - `then` is inspected by property descriptor, never by reading the
  *   property, so an accessor `then` is seen as an accessor, the value is
@@ -69,11 +69,8 @@ const decide: AdmissionDecider = decideOutsideTenantAdmission;
  * Cost bound: O(1) — at most one descriptor probe per prototype link of a
  * bounded plain object chain.
  */
-function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
+function isAwaitablePromise(value: unknown): boolean {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-    return false;
-  }
-  if (isProxy(value)) {
     return false;
   }
   // Promise-like: `then` must be a function held in a data slot (own or
@@ -135,13 +132,12 @@ export class CreateOrganizationUseCase {
         // not): resolving a non-promise would do a `then` lookup on the
         // returned value and could run a Proxy trap, so the awaitable check
         // consults the injected `isProxy` detector first and never reads a
-        // `then` value. The detector is consulted before `instanceof
-        // Promise` too, because `instanceof` walks the prototype chain and
-        // would invoke a Proxy's `getPrototypeOf` trap.
+        // `then` value. No `instanceof` is used: it walks the prototype chain
+        // and would invoke a Proxy's `getPrototypeOf` trap.
         const detector = this.deps.isProxy;
         rawGate = detector(called)
           ? called
-          : called instanceof Promise || isAwaitablePromise(called, detector)
+          : isAwaitablePromise(called)
             ? await Promise.resolve(called)
             : called;
       } catch {
