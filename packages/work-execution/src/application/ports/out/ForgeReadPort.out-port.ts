@@ -201,6 +201,50 @@ export type ReadPullRequestChangedFilesResult =
       readonly reason: PullRequestChangedFilesUnknownReason;
     };
 
+// --- Base-branch CI state -----------------------------------------------------
+
+/** The folded CI state of one base branch's head commit. */
+export type BaseBranchCiState = 'green' | 'red' | 'pending';
+
+/** Fixed reason codes only: never a path, a stderr line, a cursor or a check name. */
+export type BaseBranchCiUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'ci-timed-out'
+  | 'ci-failed'
+  | 'ci-too-large'
+  | 'partial-ci'
+  | 'unreadable-ci';
+
+export interface ReadBaseBranchCiStateRequest {
+  readonly baseBranch: string;
+  /**
+   * The check names whose conclusion decides the state; bounded to
+   * `1..MAX_REQUIRED_BASE_CHECKS` entries. Absent, empty or oversized is
+   * refused without calling the forge.
+   */
+  readonly requiredChecks?: readonly string[];
+  readonly repository?: ForgeRepositoryRef;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/**
+ * `pending` is never held: a required check in progress, missing from the
+ * rollup or a `null` `statusCheckRollup` all read as pending. An unreadable,
+ * partial or mismatched answer is `unavailable`, never a guess.
+ */
+export type ReadBaseBranchCiStateResult =
+  | {
+      readonly outcome: 'found';
+      readonly baseBranch: string;
+      readonly headSha: string;
+      readonly state: BaseBranchCiState;
+    }
+  | { readonly outcome: 'not-found' }
+  | { readonly outcome: 'unavailable'; readonly reason: BaseBranchCiUnavailableReason };
+
 export interface ForgeReadPort {
   /**
    * Read one pull request's changed file paths (at most
@@ -222,6 +266,12 @@ export interface ForgeReadPort {
    * unavailable, never `missing`.
    */
   readCommitContext?(request: ReadCommitContextRequest): Promise<ReadCommitContextResult>;
+  /**
+   * The folded CI state of one base branch's head commit, every required
+   * check across every page read; mutates nothing. An unreadable or partial
+   * answer is unavailable, never a guessed state.
+   */
+  readBaseBranchCiState?(request: ReadBaseBranchCiStateRequest): Promise<ReadBaseBranchCiStateResult>;
   /** Read one pull request's state; mutates nothing. */
   readPullRequest(request: ReadPullRequestRequest): Promise<ReadPullRequestResult>;
   /**
