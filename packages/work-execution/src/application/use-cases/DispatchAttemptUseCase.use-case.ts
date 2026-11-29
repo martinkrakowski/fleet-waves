@@ -26,6 +26,7 @@ import {
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
+import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { checkFixPriorSettled } from './PrepareFixAttemptUseCase.use-case.js';
@@ -1114,7 +1115,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { outcome: 'blocked', attempt: blockedAttempt, reason: startResult.reason };
     }
 
-    const stopReason = startResult.reasonClass ?? classifyRunnerRefusal(startResult.reason);
+    const stopReason: StopReasonValue =
+      startResult.outcome === 'runner-unavailable'
+        ? 'runner-unavailable'
+        : (startResult.reasonClass ?? classifyRunnerRefusal(startResult.reason));
     const cancelledAttempt: AttemptRecord = {
       ...dispatchingAttempt,
       revision: nextAttemptRevision(dispatchingAttempt),
@@ -1140,7 +1144,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       stopReason,
     });
     await this.deps.journal.releaseCapacityReservation(request.attemptId, nowIso);
-    return { outcome: 'refused', reason: startResult.reason };
+    return startResult.outcome === 'runner-unavailable'
+      ? { outcome: 'runner-unavailable', reason: startResult.reason }
+      : { outcome: 'refused', reason: startResult.reason };
   }
 
   /**

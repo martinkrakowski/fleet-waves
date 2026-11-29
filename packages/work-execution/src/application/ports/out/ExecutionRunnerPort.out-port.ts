@@ -96,6 +96,11 @@ export type StartRunnerSessionResult =
     }
   | { readonly outcome: 'unknown'; readonly reason: string }
   /**
+   * The start failed before any session id existed: exit status, no named
+   * session id and an empty `--status` lookup say so; message text never does.
+   */
+  | { readonly outcome: 'runner-unavailable'; readonly reason: string }
+  /**
    * The start created nothing, a session may be live in the worktree, so the
    * reservation is kept and the attempt is resolved by reconcile or stop.
    */

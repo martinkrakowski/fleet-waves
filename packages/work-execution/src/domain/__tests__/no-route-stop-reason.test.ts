@@ -75,8 +75,9 @@ function attemptRecord(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
 }
 
 describe("no-route stop class (SR1a, D9)", () => {
-  it("is declared as the last stop reason and a model refusal", () => {
-    expect(STOP_REASONS[STOP_REASONS.length - 1]).toBe("no-route");
+  it("is declared before runner-unavailable and is a model refusal", () => {
+    expect(STOP_REASONS[STOP_REASONS.length - 1]).toBe("runner-unavailable");
+    expect(STOP_REASONS).toContain("no-route");
     expect(STOP_REASONS.indexOf("runner-refused")).toBe(10);
     expect(MODEL_REFUSAL_CLASSES).toEqual([
       "rate-limited",
