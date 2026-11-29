@@ -1282,10 +1282,10 @@ bounded_contexts:
         entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
         value_objects: [Role]
       application:
-        use_cases: [GrantOperatorAccessUseCase]
+        use_cases: [GrantOperatorAccessUseCase, StoreTenantKeyUseCase]
         ports:
-          in: []
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort]
+          in: [StoreTenantKeyPort]
+          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, TenantDataKeyRepositoryPort]
       infrastructure:
         adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter, ForgeInstallationRepositoryAdapter]
     contracts:
