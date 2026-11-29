@@ -299,12 +299,14 @@ describe('derivePlanBacklog', () => {
       plans: [planFact([
         planLane({ laneId: 'done-lane' }),
         planLane({ laneId: 'drop-lane', status: 'dropped' }),
+        planLane({ laneId: 'status-drop-lane', status: 'dropped' }),
         planLane({
           laneId: 'target',
           after: [
             { projectId: P, planId: PLAN, laneId: 'done-lane' },
             { projectId: P, planId: PLAN, laneId: 'queued-lane' },
             { projectId: P, planId: PLAN, laneId: 'drop-lane' },
+            { projectId: P, planId: PLAN, laneId: 'status-drop-lane' },
             { projectId: P, planId: PLAN, laneId: 'missing-lane' },
           ],
         }),
@@ -317,6 +319,7 @@ describe('derivePlanBacklog', () => {
     expect(target.blockedBy).toEqual([
       { ref: { projectId: P, planId: PLAN, laneId: 'queued-lane' }, reason: 'after-not-done' },
       { ref: { projectId: P, planId: PLAN, laneId: 'drop-lane' }, reason: 'after-dropped' },
+      { ref: { projectId: P, planId: PLAN, laneId: 'status-drop-lane' }, reason: 'after-dropped' },
       { ref: { projectId: P, planId: PLAN, laneId: 'missing-lane' }, reason: 'after-unresolved' },
     ]);
     // A done predecessor resolves: no blocker on its own row.
@@ -361,6 +364,13 @@ describe('derivePlanBacklog', () => {
     }))).backlog.plans;
     expect(plans.map((plan) => plan.planId)).toEqual(['a-plan', 'b-plan']);
     expect(plans[1]!.lanes.map((lane) => lane.laneId)).toEqual(['second', 'first']);
+    const byProject = expectOk(derive(input({
+      plans: [
+        planFact([planLane()], { projectId: 'z-proj', planId: 'a-plan' }),
+        planFact([planLane()], { projectId: 'a-proj', planId: 'z-plan' }),
+      ],
+    }))).backlog.plans;
+    expect(byProject.map((plan) => `${plan.projectId}/${plan.planId}`)).toEqual(['a-proj/z-plan', 'z-proj/a-plan']);
   });
 
   it('refuses null, undefined, primitive, and array inputs', () => {
@@ -587,7 +597,8 @@ describe('derivePlanBacklog', () => {
   it('accepts omitted optional declarations and briefReads while refusing null', () => {
     // input() itself omits both optionals; an explicit undefined is refused by the snapshot.
     expect(expectOk(derive(input())).backlog.plans).toHaveLength(1);
-    expect(derive(input({ declarations: undefined })).ok).toBe(false);
+    expect(derive(input({ declarations: undefined }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(derive(input({ briefReads: undefined }))).toEqual({ ok: false, reason: 'invalid-input' });
     expect(derive(input({ briefReads: null }))).toEqual({ ok: false, reason: 'invalid-input' });
   });
 });
