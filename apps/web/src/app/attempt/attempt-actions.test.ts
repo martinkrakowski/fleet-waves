@@ -164,14 +164,27 @@ describe("parseActionResponse", () => {
     });
   });
 
-  it("defaults the completed outcome text when the result has none", () => {
+  it("reads an OK envelope with an outcome-less result as an error, never a success", () => {
     const outcome = parseActionResponse("stop", 200, ok({}));
-    expect(outcome).toEqual({
-      status: "completed",
-      tone: "ok",
-      summary: "Stop completed.",
-      outcome: "recorded",
-    });
+    expect(outcome.status).toBe("error");
+    if (outcome.status !== "error") {
+      throw new Error("expected an error outcome");
+    }
+    expect(outcome.reason).toContain("unreadable");
+  });
+
+  it("keeps a 2xx OK-envelope refusal a refusal, never a completion", () => {
+    for (const status of [200, 202]) {
+      const outcome = parseActionResponse(
+        "reconcile",
+        status,
+        ok({ outcome: "refused", reason: "the session has not ended" }),
+      );
+      expect(outcome).toEqual({
+        status: "refused",
+        reason: "the session has not ended",
+      });
+    }
   });
 
   it("treats an OK envelope with no valid result as an error, never a success", () => {
@@ -254,6 +267,27 @@ describe("parseActionResponse", () => {
       throw new Error("expected an error outcome");
     }
     expect(throttled.reason).toContain("attempt capacity is busy");
+  });
+
+  it("reads 400/404/409 without a result object as refusals", () => {
+    const withCode = parseActionResponse("collect", 409, {
+      code: "CONFLICT",
+    });
+    expect(withCode.status).toBe("refused");
+    if (withCode.status !== "refused") {
+      throw new Error("expected a refusal");
+    }
+    expect(withCode.reason).toContain("409");
+    const bare = parseActionResponse("stop", 404, {});
+    expect(bare.status).toBe("refused");
+    const withError = parseActionResponse("reconcile", 400, {
+      code: "INVALID_REQUEST",
+      error: "the completion receipt does not match",
+    });
+    expect(withError).toEqual({
+      status: "refused",
+      reason: "the completion receipt does not match",
+    });
   });
 
   it("reads 501 NOT_IMPLEMENTED as the fixed error", () => {

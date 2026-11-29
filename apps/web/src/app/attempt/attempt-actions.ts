@@ -198,7 +198,12 @@ export function parseActionResponse(
       ? payload.error
       : null;
   const reason = resultReason(result) ?? fallbackError;
-  if (code === null && result === null && reason === null) {
+  if (
+    code === null &&
+    result === null &&
+    reason === null &&
+    !(status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429)
+  ) {
     return {
       status: "error",
       reason: `The ${action} answer was unreadable.`,
@@ -214,27 +219,8 @@ export function parseActionResponse(
     };
   }
 
-  if (code === "OK" && status >= 200 && status < 300) {
-    // A 2xx "OK" envelope without a valid result object is a malformed
-    // answer, never a success: the outcome is only trustworthy when the
-    // envelope carries a result record.
-    if (result === null) {
-      return {
-        status: "error",
-        reason: `The ${action} answer was unreadable.`,
-      };
-    }
-    const outcome =
-      typeof result.outcome === "string" && result.outcome.length > 0
-        ? result.outcome
-        : "recorded";
-    return {
-      status: "completed",
-      tone: "ok",
-      summary: `${spec.label} completed.`,
-      outcome,
-    };
-  }
+  // A refusal may arrive inside a 2xx "OK" envelope or on an error status;
+  // either way it stays a refusal, never a completed action.
   if (result !== null && result.outcome === "refused") {
     if (reason === "run-owned") {
       return {
@@ -249,6 +235,35 @@ export function parseActionResponse(
     return {
       status: "refused",
       reason: reason ?? "the API refused the action without a reason",
+    };
+  }
+  if (code === "OK" && status >= 200 && status < 300) {
+    // A 2xx "OK" envelope without a valid result object is a malformed
+    // answer, never a success: the outcome is only trustworthy when the
+    // envelope carries a result record.
+    if (result === null) {
+      return {
+        status: "error",
+        reason: `The ${action} answer was unreadable.`,
+      };
+    }
+    // Any result without a usable outcome string is invalid, not a success
+    // to report.
+    if (
+      typeof result.outcome !== "string" ||
+      result.outcome.length === 0
+    ) {
+      return {
+        status: "error",
+        reason: `The ${action} answer was unreadable.`,
+      };
+    }
+    const outcome = result.outcome;
+    return {
+      status: "completed",
+      tone: "ok",
+      summary: `${spec.label} completed.`,
+      outcome,
     };
   }
   if (code === "STORE_UNAVAILABLE" || status === 503) {
@@ -273,12 +288,13 @@ export function parseActionResponse(
     };
   }
   if (
-    result !== null &&
-    (code === "CONFLICT" ||
-      code === "INVALID_REQUEST" ||
-      code === "NOT_FOUND" ||
-      (status >= 400 && status < 500))
+    code === "CONFLICT" ||
+    code === "INVALID_REQUEST" ||
+    code === "NOT_FOUND" ||
+    (status >= 400 && status < 500)
   ) {
+    // 400/404/409 answers are refusals even when the envelope carries no
+    // result object; the server's reason is kept when it is available.
     return {
       status: "refused",
       reason:
