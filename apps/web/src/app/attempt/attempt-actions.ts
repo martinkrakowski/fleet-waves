@@ -149,6 +149,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The result outcomes each operation's API route can report as success. */
+const COMPLETED_OUTCOMES: Readonly<Record<AttemptWriteOp, readonly string[]>> = {
+  reconcile: ["ended", "active", "stopped", "cancelled"],
+  stop: ["stopped", "cancelled", "terminated"],
+  collect: ["collected"],
+};
+
 interface EnvelopeParts {
   readonly code: string | null;
   readonly result: Record<string, unknown> | null;
@@ -259,6 +266,18 @@ export function parseActionResponse(
       };
     }
     const outcome = result.outcome;
+    if (outcome === "still-running") {
+      return {
+        status: "unknown",
+        reason: reason ?? "the session is still running",
+      };
+    }
+    if (!COMPLETED_OUTCOMES[op].includes(outcome)) {
+      return {
+        status: "error",
+        reason: `The ${action} answer was unreadable.`,
+      };
+    }
     return {
       status: "completed",
       tone: "ok",

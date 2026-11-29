@@ -173,6 +173,28 @@ describe("parseActionResponse", () => {
     expect(outcome.reason).toContain("unreadable");
   });
 
+  it("reads an unrecognised or cross-operation outcome as an error, never a success", () => {
+    for (const [op, name] of [
+      ["reconcile", "bogus"],
+      ["stop", "collected"],
+      ["collect", "ended"],
+      ["stop", "not-found"],
+    ] as const) {
+      const outcome = parseActionResponse(op, 200, ok({ outcome: name }));
+      expect(outcome.status).toBe("error");
+    }
+  });
+
+  it("reads each operation's own success outcomes as completed", () => {
+    expect(parseActionResponse("stop", 200, ok({ outcome: "stopped" })).status).toBe("completed");
+    expect(parseActionResponse("collect", 200, ok({ outcome: "collected" })).status).toBe("completed");
+    expect(parseActionResponse("reconcile", 200, ok({ outcome: "active" })).status).toBe("completed");
+  });
+
+  it("reads a still-running stop as unknown", () => {
+    expect(parseActionResponse("stop", 200, ok({ outcome: "still-running" })).status).toBe("unknown");
+  });
+
   it("keeps a 2xx OK-envelope refusal a refusal, never a completion", () => {
     for (const status of [200, 202]) {
       const outcome = parseActionResponse(
