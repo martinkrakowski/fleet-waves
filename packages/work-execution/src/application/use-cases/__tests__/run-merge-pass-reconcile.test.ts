@@ -462,9 +462,9 @@ describe('external-merge reconciliation (live pass)', () => {
 
     expect(result.outcome).toBe('completed');
     const stored = fixture.queue.records().find((record) => record.entryId === entry.entryId);
-    expect(stored?.state).not.toBe('merged');
-    expect(stored?.state).not.toBe('dropped');
-    expect(stored && stored.state !== 'parked' ? stored.notBeforeIso : NOT_BEFORE).toBe(NOT_BEFORE);
+    expect(stored).toBeDefined();
+    expect(stored?.state).toBe('parked');
+    expect(stored?.notBeforeIso).toBe(NOT_BEFORE);
     expect(fixture.notifier.keys).toEqual([]);
   });
 
