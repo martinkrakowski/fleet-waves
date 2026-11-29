@@ -410,6 +410,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     'step-refused': { qualifier: 'prepare', parkedFrom: 'fixing' },
     'owner-merge': { qualifier: null, parkedFrom: 'merging' },
     'fix-no-progress': { qualifier: null, parkedFrom: 'fixing' },
+    'gate-infrastructure': { qualifier: null, parkedFrom: 'gating' },
   };
 
   it('REASON_CASES covers exactly LANE_RUN_PARK_REASONS', () => {
