@@ -41,13 +41,10 @@ export type OrgSeatChainFilterResult =
 
 /**
  * The Proxy detector infrastructure injects (`node:util` `types.isProxy`).
- * Pure domain calls omit it; the default never reports a Proxy.
+ * It is required, never defaulted: omitting it would accept Proxies and run
+ * their reflection traps, so the filter fails closed without one.
  */
 export type ProxyDetector = (value: unknown) => boolean;
-
-function defaultIsProxy(): boolean {
-  return false;
-}
 
 /** A non-empty string; no trimming, no case folding. */
 function isNonEmptyString(value: unknown): value is string {
@@ -75,11 +72,13 @@ function detectProxy(value: unknown, isProxy: ProxyDetector): boolean | null {
  * descriptor-based readers (`O(own keys), one enumeration` per object, an
  * `O(1)` array `length` pre-gate before any key enumeration, `O(cap)` for
  * the bounded element copies), so no getter and no Proxy `get` trap ever
- * runs. A revoked or lying Proxy that throws anywhere along the path is
+ * runs. A trusted Proxy detector is required — omitting it is a refusal, so
+ * a Proxy can never reach the readers. A revoked or lying Proxy that throws
+ * anywhere along the path is
  * mapped to the typed refusal; a Proxy that lies consistently in every trap
  * is the accepted residual. No rejected value is ever echoed.
  */
-export function filterSeatChainForOrg(input: unknown, isProxy: ProxyDetector = defaultIsProxy): OrgSeatChainFilterResult {
+export function filterSeatChainForOrg(input: unknown, isProxy: ProxyDetector): OrgSeatChainFilterResult {
   try {
     // Every object is shown to the detector before any reflection touches it.
     if (detectProxy(input, isProxy) === null) {
