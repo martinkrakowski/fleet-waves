@@ -2255,6 +2255,15 @@ function parseV2Policy(
       useFreeSeats = value;
     }
   }
+  let notifications: boolean | undefined;
+  if (Object.hasOwn(section, 'notifications')) {
+    const value = section.notifications;
+    if (typeof value !== 'boolean') {
+      errors.push('policy.notifications: must be a boolean');
+    } else {
+      notifications = value;
+    }
+  }
   const liveTail = parseLiveTailPolicy(section, errors);
   const autoMerge = parseAutoMergePolicy(section, errors);
   const conductor = parseConductorPolicy(section, errors);
@@ -2267,6 +2276,7 @@ function parseV2Policy(
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(perLaneCostCeiling !== undefined ? { perLaneCostCeiling } : {}),
     ...(useFreeSeats !== undefined ? { useFreeSeats } : {}),
+    ...(notifications !== undefined ? { notifications } : {}),
     ...(liveTail !== undefined ? { liveTail } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
     ...(conductor !== undefined ? { conductor } : {}),

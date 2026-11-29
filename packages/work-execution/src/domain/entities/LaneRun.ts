@@ -30,6 +30,7 @@ import {
   LANE_RUN_RECORD_VERSION,
   LANE_RUN_SCHEMA_VERSION,
   LANE_RUN_TIERS,
+  LANE_RUN_REVIEW_RETRY_STEPS,
   RUN_STOP_REFUSAL_KINDS,
   parseLaneRunProvenance,
 } from '../lane-run-records.js';
@@ -40,6 +41,8 @@ import type {
   LaneRunParkRecord,
   LaneRunProvenance,
   LaneRunRecord,
+  LaneRunReviewRetryRecord,
+  LaneRunReviewRetryStep,
   LaneRunTier,
   RunStopRefusalKind,
 } from '../lane-run-records.js';
@@ -83,11 +86,13 @@ const REQUIRED_RECORD_KEYS: readonly string[] = [
  * (CO28, D-R8) and `schemaVersion` (Q5a, D6). One optional-key read keeps every stored record
  * readable without a version bump; anything else is an unknown key.
  */
-const OPTIONAL_RECORD_KEYS: readonly string[] = ['branchName', 'baseBranch', 'provenance', 'schemaVersion'];
+const OPTIONAL_RECORD_KEYS: readonly string[] = ['branchName', 'baseBranch', 'provenance', 'schemaVersion', 'reviewTransportRetry'];
 
 const PARKED_REQUIRED_KEYS: readonly string[] = ['reason', 'qualifier', 'parkedFrom', 'questionId'];
 const PARKED_OPTIONAL_KEYS: readonly string[] = ['findings', 'class'];
 const LEASE_KEYS: readonly string[] = ['holderId', 'fence', 'leaseUntilIso'];
+const REVIEW_RETRY_KEYS: readonly string[] = ['step', 'head12', 'count', 'nextRetryAtIso'];
+const REVIEW_RETRY_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
 
 export class LaneRun {
   private constructor(private readonly record: LaneRunRecord) {
@@ -169,6 +174,9 @@ export class LaneRun {
       ...(branchFields.branchName === undefined ? {} : { branchName: branchFields.branchName }),
       ...(branchFields.baseBranch === undefined ? {} : { baseBranch: branchFields.baseBranch }),
       ...(branchFields.provenance === undefined ? {} : { provenance: branchFields.provenance }),
+      ...(branchFields.reviewTransportRetry === undefined
+        ? {}
+        : { reviewTransportRetry: branchFields.reviewTransportRetry }),
       ...(versionRead.explicit ? { schemaVersion: versionRead.schemaVersion } : {}),
     };
     return { success: true, value: new LaneRun(Object.freeze(record)) };
@@ -220,6 +228,14 @@ export class LaneRun {
       ...(this.record.branchName === undefined ? {} : { branchName: this.record.branchName }),
       ...(this.record.baseBranch === undefined ? {} : { baseBranch: this.record.baseBranch }),
       ...(this.record.provenance === undefined ? {} : { provenance: this.record.provenance }),
+      ...(this.record.reviewTransportRetry === undefined
+        ? {}
+        : {
+          reviewTransportRetry:
+            this.record.reviewTransportRetry === null
+              ? null
+              : { ...this.record.reviewTransportRetry },
+        }),
       ...(this.record.schemaVersion === undefined ? {} : { schemaVersion: this.record.schemaVersion }),
     };
   }
@@ -470,16 +486,17 @@ function readOptionalProvenance(recordInput: Record<string, unknown>): {
 }
 
 /**
- * runPolicyRevision, branchName (KF-5a), baseBranch (CB1) and provenance (CO28): the last field
- * checks of the body, moved here (fix round 1) so createUnchecked stays under
- * the file's complexity cap of 12. Returns the first refusal, with the same
- * messages as the inline checks it replaced.
+ * runPolicyRevision, branchName (KF-5a), baseBranch (CB1), provenance (CO28) and
+ * reviewTransportRetry (AB-TP4A): the last field checks of the body, moved here
+ * (fix round 1) so createUnchecked stays under the file's complexity cap of 12.
+ * Returns the first refusal, with the same messages as the inline checks it replaced.
  */
 function readOptionalBranchFields(recordInput: Record<string, unknown>): {
   ok: true;
   branchName: string | undefined;
   baseBranch: BaseBranchValue | undefined;
   provenance: LaneRunProvenance | undefined;
+  reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
 } | { ok: false; error: string } {
   const runPolicyRevisionError = idError('runPolicyRevision', recordInput.runPolicyRevision);
   if (runPolicyRevisionError !== null) {
@@ -497,11 +514,71 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>): {
   if (!provenance.ok) {
     return { ok: false, error: provenance.error };
   }
+  const reviewTransportRetry = readOptionalReviewTransportRetry(recordInput);
+  if (!reviewTransportRetry.ok) {
+    return { ok: false, error: reviewTransportRetry.error };
+  }
   return {
     ok: true,
     branchName: branchName.branchName,
     baseBranch: baseBranch.baseBranch,
     provenance: provenance.provenance,
+    reviewTransportRetry: reviewTransportRetry.reviewTransportRetry,
+  };
+}
+
+/**
+ * `reviewTransportRetry` is optional (AB-TP4A): an absent key stays absent, an
+ * explicit `null` is valid (no retry outstanding), and otherwise the value must
+ * be exactly one retry record. Extra keys, missing keys, a throwing getter and
+ * every bad field are refused with the same fixed message.
+ */
+function readOptionalReviewTransportRetry(recordInput: Record<string, unknown>): {
+  ok: true;
+  reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
+} | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'reviewTransportRetry')) {
+    return { ok: true, reviewTransportRetry: undefined };
+  }
+  if (recordInput.reviewTransportRetry === null) {
+    return { ok: true, reviewTransportRetry: null };
+  }
+  const snapshot = readExactPlainRecord(recordInput.reviewTransportRetry, REVIEW_RETRY_KEYS);
+  if (snapshot === null) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
+  const step: unknown = snapshot.step;
+  if (
+    typeof step !== 'string' ||
+    !LANE_RUN_REVIEW_RETRY_STEPS.includes(step as LaneRunReviewRetryStep)
+  ) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
+  const head12: unknown = snapshot.head12;
+  if (typeof head12 !== 'string' || !REVIEW_RETRY_HEAD12_PATTERN.test(head12)) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
+  const count: unknown = snapshot.count;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > 100) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
+  const nextRetryAtIso: unknown = snapshot.nextRetryAtIso;
+  if (
+    typeof nextRetryAtIso !== 'string' ||
+    !LEASE_ISO_PATTERN.test(nextRetryAtIso) ||
+    !isCalendarDateTime(nextRetryAtIso) ||
+    Number.isNaN(Date.parse(nextRetryAtIso))
+  ) {
+    return { ok: false, error: 'LaneRun reviewTransportRetry is invalid' };
+  }
+  return {
+    ok: true,
+    reviewTransportRetry: Object.freeze({
+      step: step as LaneRunReviewRetryStep,
+      head12,
+      count,
+      nextRetryAtIso: new Date(nextRetryAtIso).toISOString(),
+    }),
   };
 }
 

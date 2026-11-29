@@ -17,6 +17,8 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import type { IsProxy } from '@fleet/shared';
 import type {
   LaneRunKeyStep,
   LaneRunParkReason,
@@ -240,6 +242,80 @@ export function decideConductorReviewOutcome(input: unknown): ConductorReviewOut
     };
   } catch {
     return UNKNOWN_PASSED;
+  }
+}
+
+/** The strict cap on the gate command-results array the infrastructure classifier reads. */
+export const GATE_COMMAND_RESULTS_MAX = 64;
+
+/** The result of `classifyGateCommandInfrastructureFailure`: a typed answer, never a throw. */
+export type GateInfrastructureCheckResult =
+  | { readonly ok: true; readonly infrastructureFailure: boolean }
+  | { readonly ok: false; readonly error: 'invalid-input' };
+
+/**
+ * AB-CB17B: whether an accepted-command gate failure is an infrastructure
+ * failure — the gate toolchain itself is missing (exit 127 "command not
+ * found"). It is an infrastructure failure when the first acceptance command
+ * (the install step) exited `127`, or when every command exited `127`. A
+ * `127` from a later command after an earlier command passed is an ordinary
+ * gate failure.
+ *
+ * The only input is the numeric exit codes the gate collector already
+ * recorded from its own subprocess, but the classifier still treats the
+ * input as hostile: it is read only through `readBoundedDenseArray` and
+ * `snapshotPlainDataRecord` (descriptor-only reads, no `[[Get]]`, no
+ * accessor invoked), bounded by `GATE_COMMAND_RESULTS_MAX`, and it never
+ * throws — any malformed shape returns `{ ok: false, error: 'invalid-input' }`
+ * so the collector keeps the ordinary `gate-failed` path.
+ *
+ * `isProxy` is the mandatory trusted Proxy detector (production:
+ * `types.isProxy` from `node:util`, injected by the application caller —
+ * the domain layer refuses node builtins). A transparent Proxy reports a
+ * plain object's prototype, keys and descriptors, so reflection alone
+ * cannot distinguish it; the results array and every element are therefore
+ * refused through the detector before any reflection runs. A non-function
+ * detector, a throwing detector, a Proxy `results`, or a Proxy element
+ * fails closed to `{ ok: false, error: 'invalid-input' }` — never to an
+ * infrastructure match.
+ */
+export function classifyGateCommandInfrastructureFailure(results: unknown, isProxy: IsProxy): GateInfrastructureCheckResult {
+  try {
+    if (typeof isProxy !== 'function' || isProxy(results) === true) {
+      return { ok: false, error: 'invalid-input' };
+    }
+    const bounded = readBoundedDenseArray(results, GATE_COMMAND_RESULTS_MAX);
+    if (bounded === null) {
+      return { ok: false, error: 'invalid-input' };
+    }
+    let commandCount = 0;
+    let firstExitCode: unknown = undefined;
+    let allExited127 = true;
+    for (const element of bounded.array) {
+      if (isProxy(element) === true) {
+        return { ok: false, error: 'invalid-input' };
+      }
+      const snap = snapshotPlainDataRecord(element);
+      if (snap === null) {
+        return { ok: false, error: 'invalid-input' };
+      }
+      if (snap.kind !== 'command') {
+        continue;
+      }
+      commandCount += 1;
+      if (commandCount === 1) {
+        firstExitCode = snap.exitCode;
+      }
+      if (snap.exitCode !== 127) {
+        allExited127 = false;
+      }
+    }
+    if (commandCount === 0) {
+      return { ok: true, infrastructureFailure: false };
+    }
+    return { ok: true, infrastructureFailure: firstExitCode === 127 || allExited127 };
+  } catch {
+    return { ok: false, error: 'invalid-input' };
   }
 }
 

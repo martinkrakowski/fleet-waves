@@ -10,19 +10,24 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { LaneRun, readLaneRunRecord } from '../../../domain/entities/LaneRun.js';
 import { laneRunConductEntry, laneRunGateFact, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
-import { LANE_RUN_ONE_WAY_STEPS } from '../../../domain/lane-run-records.js';
-import type { LaneRunParkRecord, LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { LANE_RUN_ONE_WAY_STEPS, reviewTransportRetryCountOf } from '../../../domain/lane-run-records.js';
+import type { LaneRunParkRecord, LaneRunRecord, LaneRunReviewRetryRecord } from '../../../domain/lane-run-records.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
+import { performPark } from '../advance-lane-run/step-context.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -1150,5 +1155,258 @@ describe('ResumeLaneRunUseCase GU2 bounded gate retry', () => {
       await fx.resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: NOW }),
     ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
     expect(gateRetryIntents(await fx.journal.listForRun(RUN_ID))).toHaveLength(0);
+  });
+
+  it('GU2: resuming a gate-infrastructure park from gating mints the retry1 gate intent at the same head and round', async () => {
+    const fx = await seededGateFailedPark([], { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null });
+    expect(
+      await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_1, nowIso: NOW }),
+    ).toMatchObject({ outcome: 'resume-recorded', to: 'gating' });
+    expect(
+      await fx.resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: NOW }),
+    ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
+    const entries = await fx.journal.listForRun(RUN_ID);
+    expect(gateRetryIntents(entries)).toHaveLength(1);
+    expect(gateRetryIntents(entries)[0]).toMatchObject({ key: RETRY_KEY(1) });
+    expect(laneRunJournalPendingIntent(entries, RUN_ID)).toEqual({ key: RETRY_KEY(1), step: 'gate', reconciliation: 'unread' });
+    expect(laneRunGateFact(entries, RUN_ID, '0123456789ab')).toBe('pending');
+    const record = await fx.repo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    // The retry never consumes a fix round: the run's round is unchanged.
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+  });
+
+  it('GU2: resuming past the gate retry cap refuses with gate-retry-cap-reached for a gate-infrastructure park', async () => {
+    const fx = await seededGateFailedPark(
+      [1, 2, 3],
+      { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null },
+    );
+    expect(
+      await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_2, nowIso: NOW }),
+    ).toEqual({ outcome: 'refused', reason: 'gate-retry-cap-reached' });
+    expect((await fx.repo.get(RUN_ID))?.parked).toMatchObject({ reason: 'gate-infrastructure', parkedFrom: 'gating' });
+    expect(gateRetryIntents(await fx.journal.listForRun(RUN_ID))).toHaveLength(3);
+  });
+});
+
+describe('reviewTransportRetry record round-trip (AB-TP4A)', () => {
+  const RETRY: LaneRunReviewRetryRecord = {
+    step: 'code-review',
+    head12: '0123456789ab',
+    count: 1,
+    nextRetryAtIso: '2026-10-27T11:00:00.000Z',
+  };
+
+  /** A run parked `halted` (parkCount 1) carrying an outstanding review-transport retry. */
+  async function seededParkedWithRetry(retry: LaneRunReviewRetryRecord): Promise<Fixture> {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter();
+    expect(await repo.create(runRecord())).toEqual({ outcome: 'saved', record: runRecord() });
+    expect(
+      await repo.acquireLease(RUN_ID, {
+        holderId: HOLDER,
+        observedFence: 0,
+        leaseUntilIso: LEASE_UNTIL,
+        nowIso: NOW,
+      }),
+    ).toMatchObject({ outcome: 'saved' });
+    expect(
+      await repo.save(
+        runRecord({
+          parked: PARKED,
+          parkCount: 1,
+          revision: 2,
+          lease: { holderId: HOLDER, fence: 1, leaseUntilIso: LEASE_UNTIL },
+          reviewTransportRetry: retry,
+        }),
+        { holderId: HOLDER, fence: 1, nowIso: NOW },
+      ),
+    ).toMatchObject({ outcome: 'saved' });
+    expect(await journal.append(laneRunConductEntry(ENTRY_5, RUN_ID, 'parked', NOW))).toMatchObject({
+      outcome: 'appended',
+    });
+    return {
+      repo,
+      journal,
+      resume: new ResumeLaneRunUseCase({ runRepo: repo, runJournal: journal, newUlid: ulidMinter() }),
+    };
+  }
+  const RETRY_NULL = { ...BASE_RECORD, reviewTransportRetry: null };
+
+  it('survives LaneRun.create, toRecord, readLaneRunRecord, a JSON round-trip and the repository adapter', async () => {
+    const created = LaneRun.create({ ...BASE_RECORD, reviewTransportRetry: RETRY });
+    expect(created.success).toBe(true);
+    if (!created.success) {
+      throw new Error('fixture must be valid');
+    }
+    const record = created.value.toRecord();
+    expect(record.reviewTransportRetry).toEqual(RETRY);
+
+    const reread = readLaneRunRecord(JSON.parse(JSON.stringify(record)));
+    expect(reread.ok && reread.record.reviewTransportRetry).toEqual(RETRY);
+
+    for (const stateDir of [undefined, await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-review-retry-'))]) {
+      const repo = new LaneRunRepositoryAdapter(stateDir === undefined ? {} : { stateDir });
+      expect(await repo.create(record)).toEqual({ outcome: 'saved', record });
+      expect(await repo.get(RUN_ID)).toEqual(record);
+      expect((await repo.list()).map((entry) => entry.reviewTransportRetry)).toEqual([RETRY]);
+      expect(
+        await repo.acquireLease(RUN_ID, {
+          holderId: HOLDER,
+          observedFence: 0,
+          leaseUntilIso: LEASE_UNTIL,
+          nowIso: NOW,
+        }),
+      ).toMatchObject({ outcome: 'saved' });
+      const current = await repo.get(RUN_ID);
+      expect(current).not.toBeNull();
+      const saved = await repo.save(
+        runRecord({ ...current!, revision: current!.revision + 1, reviewTransportRetry: RETRY }),
+        { holderId: HOLDER, fence: 1, nowIso: NOW },
+      );
+      expect(saved).toMatchObject({ outcome: 'saved' });
+      expect((await repo.get(RUN_ID))?.reviewTransportRetry).toEqual(RETRY);
+    }
+  });
+
+  it('keeps an explicit reviewTransportRetry null through the same round-trip', () => {
+    const created = LaneRun.create(RETRY_NULL);
+    expect(created.success).toBe(true);
+    if (!created.success) {
+      throw new Error('fixture must be valid');
+    }
+    const record = created.value.toRecord();
+    expect(record.reviewTransportRetry).toBeNull();
+    expect(readLaneRunRecord(JSON.parse(JSON.stringify(record)))).toMatchObject({ ok: true });
+  });
+
+  it('reviewTransportRetryCountOf reads 0 when the field is absent or null and the count when present', () => {
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD })).toBe(0);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: null })).toBe(0);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: RETRY })).toBe(1);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: RETRY }, 'code-review')).toBe(1);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: RETRY }, 'brief-check')).toBe(0);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: RETRY }, 'code-review', '0123456789ab')).toBe(1);
+    expect(reviewTransportRetryCountOf({ ...BASE_RECORD, reviewTransportRetry: RETRY }, 'code-review', 'ffffffffff01')).toBe(0);
+    expect(reviewTransportRetryCountOf(null)).toBe(0);
+    expect(reviewTransportRetryCountOf('nope')).toBe(0);
+  });
+
+  it('reviewTransportRetryCountOf returns 0 on a throwing getter without running the accessor', () => {
+    const record = {
+      ...BASE_RECORD,
+      get reviewTransportRetry(): never {
+        throw new Error('hostile');
+      },
+    };
+    expect(reviewTransportRetryCountOf(record)).toBe(0);
+  });
+
+  it('refuses malformed reviewTransportRetry in LaneRun.create and LaneRunRepositoryAdapter.create', async () => {
+    const badRecords: Array<Record<string, unknown>> = [
+      { ...RETRY, extra: true },
+      { step: 'code-review', head12: '0123456789ab', count: 1 },
+      { step: 'not-a-step', head12: '0123456789ab', count: 1, nextRetryAtIso: RETRY.nextRetryAtIso },
+      { step: 'code-review', head12: 'NOThex12', count: 1, nextRetryAtIso: RETRY.nextRetryAtIso },
+      { step: 'code-review', head12: '0123456789ab', count: -1, nextRetryAtIso: RETRY.nextRetryAtIso },
+      { step: 'code-review', head12: '0123456789ab', count: 1.5, nextRetryAtIso: RETRY.nextRetryAtIso },
+      { step: 'code-review', head12: '0123456789ab', count: 101, nextRetryAtIso: RETRY.nextRetryAtIso },
+      { step: 'code-review', head12: '0123456789ab', count: 1, nextRetryAtIso: '2026-10-27 11:00:00Z' },
+      {
+        get step(): never {
+          throw new Error('hostile');
+        },
+        head12: '0123456789ab',
+        count: 1,
+        nextRetryAtIso: RETRY.nextRetryAtIso,
+      },
+    ];
+    for (const bad of badRecords) {
+      const created = LaneRun.create({ ...BASE_RECORD, reviewTransportRetry: bad });
+      expect(created.success).toBe(false);
+      expect(created.success === false && created.code).toBe('invalid');
+      expect(created.success === false && created.error.message).toBe('LaneRun reviewTransportRetry is invalid');
+      expect(readLaneRunRecord({ ...BASE_RECORD, reviewTransportRetry: bad })).toMatchObject({ ok: false, reason: 'malformed' });
+      const repo = new LaneRunRepositoryAdapter();
+      const invalid = { ...BASE_RECORD, reviewTransportRetry: bad } as unknown as LaneRunRecord;
+      expect(await repo.create(invalid)).toEqual({ outcome: 'refused', reason: 'invalid-record' });
+    }
+  });
+
+  it('performPark clears reviewTransportRetry to null when the run parks', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter();
+    expect(await repo.create(runRecord())).toEqual({ outcome: 'saved', record: runRecord() });
+    expect(
+      await repo.acquireLease(RUN_ID, {
+        holderId: HOLDER,
+        observedFence: 0,
+        leaseUntilIso: LEASE_UNTIL,
+        nowIso: NOW,
+      }),
+    ).toMatchObject({ outcome: 'saved' });
+    const startRecord = runRecord({
+      revision: 2,
+      lease: { holderId: HOLDER, fence: 1, leaseUntilIso: LEASE_UNTIL },
+      reviewTransportRetry: RETRY,
+    });
+    expect(await repo.save(startRecord, { holderId: HOLDER, fence: 1, nowIso: NOW })).toMatchObject({ outcome: 'saved' });
+    const parked = await performPark(
+      { deps: advanceDeps(repo, journal) },
+      startRecord,
+      'halted',
+      null,
+      'gating',
+      { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: NOW },
+    );
+    expect(parked).toEqual({ outcome: 'parked', reason: 'halted', qualifier: null });
+    const after = await repo.get(RUN_ID);
+    expect(after?.parked).not.toBeNull();
+    expect(after?.reviewTransportRetry).toBeNull();
+    expect(reviewTransportRetryCountOf(after)).toBe(0);
+  });
+
+  it('applyPendingResume clears reviewTransportRetry to null on the normal resume path', async () => {
+    const fx = await seededParkedWithRetry(RETRY);
+    await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_1, nowIso: NOW });
+    expect(
+      await fx.resume.applyPendingResume({
+        runId: RUN_ID,
+        lease: { holderId: HOLDER, fence: 1 },
+        nowIso: NOW,
+      }),
+    ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
+    const record = await fx.repo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    expect(record?.reviewTransportRetry).toBeNull();
+    expect(reviewTransportRetryCountOf(record)).toBe(0);
+  });
+
+  it('applyPendingResume clears reviewTransportRetry to null on the crash-repair resume exit', async () => {
+    const fx = await seededParkedWithRetry(RETRY);
+    await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_1, nowIso: NOW });
+    expect(
+      await fx.resume.applyPendingResume({
+        runId: RUN_ID,
+        lease: { holderId: 'driver-example-2', fence: 99 },
+        nowIso: NOW,
+      }),
+    ).toEqual({ outcome: 'refused', key: RESUME_CLI_KEY, reason: 'save-refused' });
+    expect((await fx.repo.get(RUN_ID))?.reviewTransportRetry).toEqual(RETRY);
+
+    // The crash-repair exit: the conduct landed, the save did not. The next
+    // applyPendingResume takes `finishConductedResumeExit` and clears the retry.
+    expect(
+      await fx.resume.applyPendingResume({
+        runId: RUN_ID,
+        lease: { holderId: HOLDER, fence: 1 },
+        nowIso: LATER,
+      }),
+    ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
+    const record = await fx.repo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    expect(record?.reviewTransportRetry).toBeNull();
+    expect(reviewTransportRetryCountOf(record)).toBe(0);
   });
 });

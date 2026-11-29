@@ -7,6 +7,8 @@
  * delivers nothing. The rate-limit memory is per use case instance.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -45,7 +47,7 @@ function useCaseWith(
   delivery: FakeDelivery,
   notificationsEnabled = true,
 ): NotifyOwnerUseCase {
-  return new NotifyOwnerUseCase({ delivery, notificationsEnabled });
+  return new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled });
 }
 
 describe('NotifyOwnerUseCase', () => {
