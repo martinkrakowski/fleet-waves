@@ -70,21 +70,44 @@ function packageScriptIndex(argv: readonly string[]): number {
   return argv[runnerIndex + 1] === 'run' ? runnerIndex + 2 : runnerIndex + 1;
 }
 
-/** Whether one argv invokes the named package script at the script position. */
+/**
+ * Whether one argv invokes the named package script at the script position.
+ * The script may sit behind a chain of package runners — e.g.
+ * `yarn turbo run test` runs the `turbo` package script, which itself is a
+ * runner taking `run test` — so the position is walked through nested runner
+ * tokens (each with an optional `run`) until a terminal script token.
+ */
 export function invokesPackageScript(argv: readonly string[], script: string): boolean {
-  const index = packageScriptIndex(argv);
-  return index >= 0 && argv[index] === script;
+  let index = packageScriptIndex(argv);
+  if (index < 0) {
+    return false;
+  }
+  while (index < argv.length) {
+    const token = argv[index] ?? '';
+    if (token === script) {
+      return true;
+    }
+    if (!PACKAGE_RUNNER_TOKENS.includes(token)) {
+      return false;
+    }
+    // The token is a nested package runner (e.g. `yarn turbo …`): the script
+    // follows it, optionally through `run`.
+    index += 1;
+    if (argv[index] === 'run') {
+      index += 1;
+    }
+  }
+  return false;
 }
 
 /**
  * A test command narrowed by a `--filter` argument (`yarn test --filter=…`,
- * `turbo test --filter=…`): CI's build-test job always runs the full
- * `turbo test`, so a conducted gate never accepts the narrow variant.
+ * `turbo test --filter=…`, `yarn turbo run test --filter=…`): CI's
+ * build-test job always runs the full `turbo test`, so a conducted gate
+ * never accepts the narrow variant.
  */
 export function isFilteredTestCommand(argv: readonly string[]): boolean {
-  const isTest =
-    invokesPackageScript(argv, 'test') || (argv[0] === 'turbo' && argv[1] === 'test');
-  return isTest && argv.some((entry) => typeof entry === 'string' && entry.startsWith('--filter'));
+  return invokesPackageScript(argv, 'test') && argv.some((entry) => typeof entry === 'string' && entry.startsWith('--filter'));
 }
 
 /**
