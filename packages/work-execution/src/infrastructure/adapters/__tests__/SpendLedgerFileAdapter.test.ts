@@ -266,6 +266,52 @@ describe('SpendLedgerFileAdapter', () => {
     await expect(adapter.readMonth('2026-11')).resolves.toEqual({ outcome: 'read', rows: [] });
   });
 
+  it('a non-string month is refused before any coercion, never as a different file name', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    // A boxed String object: `typeof` refuses it before a regex test could
+    // coerce it, so no stateful coercion can pass one check and name
+    // another file in the path build.
+    expect(await adapter.readMonth(new String('2026-11') as never)).toEqual({
+      outcome: 'unreadable', reason: 'invalid-month',
+    });
+    let coercions = 0;
+    const stateful = {
+      toString() {
+        coercions += 1;
+        return coercions % 2 === 1 ? '2026-11' : '../evil';
+      },
+    } as unknown as string;
+    expect(await adapter.readMonth(stateful)).toEqual({
+      outcome: 'unreadable', reason: 'invalid-month',
+    });
+    // The primitive check refused it: no coercion ever ran at all.
+    expect(coercions).toBe(0);
+    // Only the one valid month file could ever exist under telemetry.
+    expect(await adapter.readMonth('2026-11')).toEqual({ outcome: 'read', rows: [] });
+  });
+
+  it('mutating a row read back from memory leaves the stored rows intact', async () => {
+    const adapter = new SpendLedgerFileAdapter({ stateDir: '' });
+    expect(await adapter.append(row('attempt-1'))).toEqual({ outcome: 'appended' });
+    const read = await adapter.readMonth('2026-11');
+    if (read.outcome !== 'read') {
+      throw new Error('the month must read back');
+    }
+    const mutated = read.rows[0] as { attemptId: string; month: string; costUsd: number | null };
+    mutated.attemptId = 'attempt-9';
+    mutated.month = '2020-01';
+    mutated.costUsd = 999;
+    // The stored deduplication still answers on the original attempt id: a
+    // corrupted store would answer duplicate for attempt-9 instead.
+    expect(await adapter.append(row('attempt-1'))).toEqual({ outcome: 'duplicate' });
+    expect(await adapter.append(row('attempt-9'))).toEqual({ outcome: 'appended' });
+    expect(await adapter.readMonth('2026-11')).toEqual({
+      outcome: 'read',
+      rows: [row('attempt-1'), row('attempt-9')],
+    });
+  });
+
   it('returns store-unreadable when the telemetry directory cannot be created', async () => {
     const stateDir = await tempStateDir();
     // A regular file sits where the telemetry directory must be created.

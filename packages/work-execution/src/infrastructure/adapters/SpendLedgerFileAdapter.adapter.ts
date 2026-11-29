@@ -133,21 +133,32 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
 
   /** The month file's path; `null` for a month key the store refuses to name a file after. */
   private monthFilePath(month: string): string | null {
-    if (this.stateDir === null || !MONTH_PATTERN.test(month)) {
+    // A primitive string only: a boxed String object or a stateful coercion
+    // must never reach the interpolation, so the path is built from exactly
+    // the value this check validated.
+    if (this.stateDir === null || typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
       return null;
     }
     return join(this.stateDir, DIRECTORY_NAME, `spend-ledger-${month}.jsonl`);
   }
 
   async readMonth(month: string): Promise<SpendLedgerReadMonthResult> {
-    if (!MONTH_PATTERN.test(month)) {
+    if (typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
       return { outcome: 'unreadable', reason: 'invalid-month' };
     }
     if (this.stateDir === null) {
       const held = this.memoryMonths.get(month);
-      return { outcome: 'read', rows: held === undefined ? [] : [...held.rows] };
+      // Every returned row is a copy: a caller that mutates a row it read
+      // back must never corrupt the stored deduplication or budgets.
+      return {
+        outcome: 'read',
+        rows: held === undefined ? [] : held.rows.map((stored) => ({ ...stored })),
+      };
     }
-    const target = this.monthFilePath(month) as string;
+    const target = this.monthFilePath(month);
+    if (target === null) {
+      return { outcome: 'unreadable', reason: 'invalid-month' };
+    }
     try {
       const file = await this.readBounded(target);
       if (file.kind === 'absent') {

@@ -800,4 +800,39 @@ describe('policy.providerBudgets (CL2)', () => {
       cleanup();
     }
   });
+
+  it('policy.providerBudgets re-validation refuses a getter and a transparent proxy instead of reading no cap', () => {
+    // A getter in the block's place: the descriptor is read, the getter is
+    // never run, and the field is refused rather than treated as absent.
+    let getterRan = false;
+    const getterPolicy = {
+      get providerBudgets() {
+        getterRan = true;
+        return [];
+      },
+    };
+    const getterErrors = validateSeatPolicy(
+      installation({ seats: [], policy: getterPolicy } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(getterRan).toBe(false);
+    expect(getterErrors).toContain('policy.providerBudgets: must be an array');
+
+    // A transparent Proxy over a valid array and a valid entry: neither passes.
+    const proxyArray = new Proxy([{ provider: 'openai', monthlyUsd: 10 }], {});
+    const proxyEntry = new Proxy({ provider: 'openai', monthlyUsd: 10 }, {});
+    const proxyArrayErrors = validateSeatPolicy(
+      installation({
+        seats: [],
+        policy: { providerBudgets: proxyArray },
+      } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(proxyArrayErrors).toContain('policy.providerBudgets: must be an array');
+    const proxyEntryErrors = validateSeatPolicy(
+      installation({
+        seats: [],
+        policy: { providerBudgets: [proxyEntry] },
+      } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(proxyEntryErrors).toContain('policy.providerBudgets[0]: must be an object');
+  });
 });
