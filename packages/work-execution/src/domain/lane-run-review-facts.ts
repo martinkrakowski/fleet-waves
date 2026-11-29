@@ -211,6 +211,47 @@ export function laneRunReviewFact(
   return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries });
 }
 
+/**
+ * The latest counted review intent of `kind` at `head12` — exactly the intents
+ * `laneRunReviewFact` counts (after the latest `review-retry` boundary,
+ * ignoring `review-superseded` and `seat-busy` finals), journal order — or
+ * null when none remains, so an ignored intent never carries a request (RV4).
+ * Pure over the journal; never throws.
+ */
+export function laneRunReviewLatestIntent(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  kind: LaneRunReviewKind,
+  head12: string | null,
+): LaneRunJournalEntryRecord | null {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || head12 === null) {
+    return null;
+  }
+  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(entries, runId);
+  let latest: LaneRunJournalEntryRecord | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+      continue;
+    }
+    if (parsed.step !== kind || parsed.head12 !== head12) {
+      continue;
+    }
+    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+      continue;
+    }
+    const finalReason = finalReasonCodeOf(entries, entry.key);
+    if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+      continue;
+    }
+    latest = entry;
+  }
+  return latest;
+}
+
 /** The longest journal the seat-usage reader accepts; a longer one reads as no usage (O(1) refusal). */
 export const LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES = 100_000;
 
