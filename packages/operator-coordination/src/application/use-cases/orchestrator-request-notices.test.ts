@@ -387,6 +387,13 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
     protoKey['kind'] = 'prepare-fix';
     protoKey['state'] = 'claimed';
     protoKey['target'] = { attemptId: 'attempt-example-1' };
+    const stalledPollutedTarget: Record<string, unknown> = { attemptId: 'attempt-example-1' };
+    Object.defineProperty(stalledPollutedTarget, '__proto__', {
+      enumerable: true,
+      value: 'polluted',
+      writable: true,
+      configurable: true,
+    });
     const cases: unknown[] = [
       null,
       undefined,
@@ -402,6 +409,7 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
       record('claimed', { state: 'nonsense' as never }),
       record('claimed', { kind: 'unknown-kind' as never }),
       record('claimed', { projectId: '' }),
+      record('stalled', { target: stalledPollutedTarget as never }),
       // Item 2: a malformed target is no longer refused at validation (only
       // its presence as a plain object is checked there); the full shape is
       // decided by buildRequestStalledAttentionBody, so the stalled case is
@@ -569,6 +577,18 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
     const result = await emitSavedRequestTransitionNotices(record('claimed'), { ownerNotification: port });
     expect(result.notification).toEqual({ status: 'notified', trigger: 'request-claimed' });
     expect(messages).toHaveLength(1);
+  });
+
+  it('emitSavedRequestTransitionNotices refuses a malformed record and sends nothing', async () => {
+    const { port, messages } = realNotifier();
+    for (const bad of [null, 'record', record('claimed', { requestId: 'a/b' })]) {
+      const result = await emitSavedRequestTransitionNotices(bad as never, { ownerNotification: port });
+      expect(result).toEqual({
+        notification: { status: 'refused', reason: 'invalid-request-record' },
+        attention: { status: 'skipped' },
+      });
+    }
+    expect(messages).toHaveLength(0);
   });
 });
 
