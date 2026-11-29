@@ -16,6 +16,9 @@
  * list is then incomplete, never wrong. Only an unconfigured use case throws.
  */
 
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { OWNER_ITEM_LIMITS } from '@fleet/operator-coordination';
+
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { deriveOwnerEntries } from '../../domain/owner-entries.js';
 import { deriveOwnerTodo } from '../../domain/owner-todo.js';
@@ -46,6 +49,66 @@ import type {
   OwnerItemsReadPort,
   OwnerQuestionsReadOutcome,
 } from '../ports/out/OwnerItemsReadPort.out-port.js';
+
+/**
+ * The question title's bound, matching `OwnerQuestion`'s `TITLE_MAX_CHARS`
+ * (200) on the writer side. The adapter bounds code points — never tighter
+ * than the writer's UTF-8 byte cap, so nothing the supplier may legitimately
+ * hold is refused for size.
+ */
+export const QUESTION_TITLE_MAX_CODE_POINTS = 200 as const;
+
+/** Code points refused everywhere as format controls: C0, DEL/C1 and bidi/line-separator controls. */
+function isForbiddenControlCodePoint(codePoint: number): boolean {
+  return (
+    codePoint < 0x20 ||
+    (codePoint >= 0x7f && codePoint <= 0x9f) ||
+    codePoint === 0x2028 ||
+    codePoint === 0x2029 ||
+    (codePoint >= 0x202a && codePoint <= 0x202e) ||
+    (codePoint >= 0x2066 && codePoint <= 0x2069)
+  );
+}
+
+/** True when text matches `containsSecretShape` or any lane-diff secret pattern. */
+function isSecretShaped(text: string): boolean {
+  return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+}
+
+/**
+ * True when already-typed text is bounded single-line plain text: at most
+ * `maxCodePoints` code points, no control code point and no secret shape.
+ */
+function isPlainBoundedText(text: string, maxCodePoints: number): boolean {
+  if ([...text].length > maxCodePoints) {
+    return false;
+  }
+  for (const char of text) {
+    if (isForbiddenControlCodePoint(char.codePointAt(0) as number)) {
+      return false;
+    }
+  }
+  return !isSecretShaped(text);
+}
+
+/**
+ * The owner-item subject as the writer's `OwnerItem.subjectErrorValue` screens
+ * it: non-blank single-line plain text of at most `OWNER_ITEM_LIMITS.subjectChars`
+ * code points, control-free and never secret-shaped. Every board surface
+ * renders it verbatim, so anything else is a malformed record, never a fact.
+ */
+export function isOwnerItemSubject(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && isPlainBoundedText(value, OWNER_ITEM_LIMITS.subjectChars);
+}
+
+/**
+ * The question title as the writer's `OwnerQuestion.readText` screens it:
+ * bounded single-line plain text, control-free and never secret-shaped (the
+ * writer's byte bound is mirrored as its code-point superset above).
+ */
+export function isQuestionTitle(value: unknown): value is string {
+  return typeof value === 'string' && isPlainBoundedText(value, QUESTION_TITLE_MAX_CODE_POINTS);
+}
 
 /** Detects a Proxy before any property read; tests inject `util.types.isProxy`. */
 export type ProxyDetector = (value: unknown) => boolean;
@@ -204,7 +267,7 @@ function validatedItemFact(value: unknown, isProxy: ProxyDetector): BoardOwnerIt
   if (!isOwnerItemKind(snapped.kind)) {
     return null;
   }
-  if (snapped.subject !== null && typeof snapped.subject !== 'string') {
+  if (snapped.subject !== null && !isOwnerItemSubject(snapped.subject)) {
     return null;
   }
   if (!isCanonicalIso(snapped.createdAtIso)) {
@@ -255,7 +318,7 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   if (snapped === null || !hasExactKeys(snapped, QUESTION_FACT_KEYS)) {
     return null;
   }
-  if (!isNonEmptyString(snapped.questionId) || typeof snapped.title !== 'string') {
+  if (!isNonEmptyString(snapped.questionId) || !isQuestionTitle(snapped.title)) {
     return null;
   }
   if (!(QUESTION_STATES as readonly string[]).includes(snapped.state as string)) {

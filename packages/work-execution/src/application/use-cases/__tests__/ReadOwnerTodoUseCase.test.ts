@@ -437,4 +437,34 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       reason: 'not-configured',
     });
   });
+
+  it('reads a secret-shaped, over-long, control-bearing or blank subject or title as unavailable and never echoes it', async () => {
+    // The credential-shaped fake is assembled at runtime so this file carries no literal secret.
+    const secret = ['gh', 'p_', 'x'.repeat(36)].join('');
+    const badSubjects = [secret, 'a'.repeat(5000), 'check\u0007 it', '   '];
+    const badTitles = [secret, 'b'.repeat(201), 'which\u2028base?'];
+    for (const subject of badSubjects) {
+      const { useCase } = harness({
+        items: () => itemsOutcome([itemFact({ subject })]),
+        questions: () => questionsOutcome(),
+      });
+      const result = await useCase.readOwnerTodo();
+      expect(result.outcome).toBe('read');
+      const todo = (result as unknown as { todo: { sources: { source: string; status: string; reason?: string }[]; complete: boolean } }).todo;
+      expect(todo.complete).toBe(false);
+      expect(todo.sources.find((s) => s.source === 'owner-items')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+      expect(JSON.stringify(result)).not.toContain(secret);
+    }
+    for (const title of badTitles) {
+      const { useCase } = harness({
+        items: () => itemsOutcome(),
+        questions: () => questionsOutcome([questionFact({ title })]),
+      });
+      const result = await useCase.readOwnerTodo();
+      const todo = (result as unknown as { todo: { sources: { source: string; status: string; reason?: string }[]; complete: boolean } }).todo;
+      expect(todo.complete).toBe(false);
+      expect(todo.sources.find((s) => s.source === 'questions')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+      expect(JSON.stringify(result)).not.toContain(secret);
+    }
+  });
 });
