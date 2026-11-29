@@ -185,6 +185,29 @@ describe("parseSeatCatalogEnvelope", () => {
     };
     expect(parseSeatCatalogEnvelope(unknownHealth)).toBeNull();
 
+    const unknownCostClass = {
+      code: "OK",
+      result: {
+        ...OK_CATALOG.result,
+        catalog: {
+          ...OK_CATALOG.result.catalog,
+          seats: [{ ...SEAT, costClass: "barter" }],
+        },
+      },
+    };
+    expect(parseSeatCatalogEnvelope(unknownCostClass)).toBeNull();
+
+    const unknownFallbackCostClass = {
+      ...SELECTED,
+      result: {
+        ...SELECTED.result,
+        fallbackChain: [
+          { id: "fp-b", on: null, costClass: "barter", billing: "metered" },
+        ],
+      },
+    };
+    expect(parseSeatNextEnvelope(unknownFallbackCostClass)).toBeNull();
+
     const pinnedWithoutReason = {
       code: "OK",
       result: { ...SELECTED.result, outcome: "pinned" },
@@ -307,6 +330,25 @@ describe("parseSeatCatalogEnvelope", () => {
     expect(parseSeatCatalogEnvelope(null)).toBeNull();
     expect(parseSeatCatalogEnvelope("OK")).toBeNull();
   });
+  it("refuses an oversized rotate list and a malformed input field", () => {
+    const oversizedRotate = {
+      code: "OK",
+      result: {
+        ...OK_CATALOG.result,
+        policy: {
+          ...OK_CATALOG.result.policy,
+          seats: {
+            ...OK_CATALOG.result.policy.seats,
+            rotate: Array.from(
+              { length: 257 },
+              (_unused, index) => `role-${index}`,
+            ),
+          },
+        },
+      },
+    };
+    expect(parseSeatCatalogEnvelope(oversizedRotate)).toBeNull();
+  });
 });
 
 describe("parseSeatNextEnvelope", () => {
@@ -407,6 +449,43 @@ describe("parseSeatNextEnvelope", () => {
     });
     expect(view?.seat).toBeNull();
     expect(view?.ticket).toBeNull();
+  });
+
+  it("refuses a missing or malformed input field", () => {
+    const noInput = {
+      code: "OK",
+      result: { ...SELECTED.result, input: undefined },
+    };
+    delete (noInput.result as Record<string, unknown>).input;
+    expect(parseSeatNextEnvelope(noInput)).toBeNull();
+
+    expect(
+      parseSeatNextEnvelope({
+        ...SELECTED,
+        result: { ...SELECTED.result, input: "p" },
+      }),
+    ).toBeNull();
+    expect(
+      parseSeatNextEnvelope({
+        ...SELECTED,
+        result: { ...SELECTED.result, input: { projectId: "p" } },
+      }),
+    ).toBeNull();
+    expect(
+      parseSeatNextEnvelope({
+        ...SELECTED,
+        result: { ...SELECTED.result, input: { projectId: "p", role: "nope" } },
+      }),
+    ).toBeNull();
+    expect(
+      parseSeatNextEnvelope({
+        ...SELECTED,
+        result: {
+          ...SELECTED.result,
+          input: { projectId: "p", role: "fix", workOrderId: 7 },
+        },
+      }),
+    ).toBeNull();
   });
 
   it("refuses a non-OK code and malformed fields", () => {

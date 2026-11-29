@@ -10,6 +10,7 @@
  */
 
 export type SeatBilling = "metered" | "plan" | "unknown" | "mismatch";
+export type SeatCostClass = "free" | "plan-quota" | "paid";
 export type SeatChainRole =
   | "first-pass"
   | "fix"
@@ -36,7 +37,7 @@ export interface SeatRecordView {
   readonly model: string;
   readonly variant: string | null;
   readonly agent: string | null;
-  readonly costClass: string;
+  readonly costClass: SeatCostClass;
   readonly billing: SeatBilling;
   readonly health: "healthy" | "unhealthy";
 }
@@ -66,7 +67,7 @@ export type SeatCatalogView =
 export interface SeatFallbackView {
   readonly id: string;
   readonly on: string | null;
-  readonly costClass: string;
+  readonly costClass: SeatCostClass;
   readonly billing: SeatBilling;
 }
 
@@ -109,6 +110,7 @@ const BILLINGS = new Set<SeatBilling>([
   "unknown",
   "mismatch",
 ]);
+const COST_CLASSES = new Set<SeatCostClass>(["free", "plan-quota", "paid"]);
 const ABSENT = Symbol("field absent");
 const REFUSED = Symbol("field refused");
 
@@ -319,6 +321,12 @@ function parseBilling(value: unknown): SeatBilling | null {
     : null;
 }
 
+function parseCostClass(value: unknown): SeatCostClass | null {
+  return typeof value === "string" && COST_CLASSES.has(value as SeatCostClass)
+    ? (value as SeatCostClass)
+    : null;
+}
+
 function parseSeatRecord(value: unknown): SeatRecordView | null {
   const record = plainRecord(value);
   if (record === null) {
@@ -329,7 +337,6 @@ function parseSeatRecord(value: unknown): SeatRecordView | null {
   const model = readString(record, "model");
   const variant = readNullableString(record, "variant");
   const agent = readNullableString(record, "agent");
-  const costClass = readString(record, "costClass");
   const health = readString(record, "health");
   if (
     isRefused(id) ||
@@ -342,8 +349,6 @@ function parseSeatRecord(value: unknown): SeatRecordView | null {
     isAbsent(variant) ||
     isRefused(agent) ||
     isAbsent(agent) ||
-    isRefused(costClass) ||
-    isAbsent(costClass) ||
     isRefused(health) ||
     isAbsent(health)
   ) {
@@ -351,6 +356,14 @@ function parseSeatRecord(value: unknown): SeatRecordView | null {
   }
   const healthValue = parseHealth(health);
   if (healthValue === null) {
+    return null;
+  }
+  const costClassProperty = ownProperty(record, "costClass");
+  if (costClassProperty === null || !costClassProperty.found) {
+    return null;
+  }
+  const costClass = parseCostClass(costClassProperty.value);
+  if (costClass === null) {
     return null;
   }
   const billingProperty = ownProperty(record, "billing");
@@ -422,7 +435,7 @@ function parseChains(value: unknown): readonly SeatChainView[] | null {
 }
 
 function parseRotate(value: unknown): readonly string[] | null {
-  if (!Array.isArray(value)) {
+  if (!Array.isArray(value) || value.length > MAX_SEAT_LIST) {
     return null;
   }
   const roles: string[] = [];
@@ -587,15 +600,20 @@ function parseFallbackEntry(value: unknown): SeatFallbackView | null {
   }
   const id = readString(record, "id");
   const on = readNullableString(record, "on");
-  const costClass = readString(record, "costClass");
   if (
     isRefused(id) ||
     isAbsent(id) ||
     isRefused(on) ||
-    isAbsent(on) ||
-    isRefused(costClass) ||
-    isAbsent(costClass)
+    isAbsent(on)
   ) {
+    return null;
+  }
+  const costClassProperty = ownProperty(record, "costClass");
+  if (costClassProperty === null || !costClassProperty.found) {
+    return null;
+  }
+  const costClass = parseCostClass(costClassProperty.value);
+  if (costClass === null) {
     return null;
   }
   const billingProperty = ownProperty(record, "billing");
@@ -680,6 +698,35 @@ export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
   }
   const asOfIso = readString(result, "asOfIso");
   if (isRefused(asOfIso) || isAbsent(asOfIso)) {
+    return null;
+  }
+  // The contract requires the echoed query `input`; a missing or malformed
+  // one refuses the envelope.
+  const input = readRecord(result, "input");
+  if (isRefused(input) || isAbsent(input)) {
+    return null;
+  }
+  const inputProjectId = readString(input, "projectId");
+  const inputRole = readString(input, "role");
+  if (
+    isRefused(inputProjectId) ||
+    isAbsent(inputProjectId) ||
+    isRefused(inputRole) ||
+    isAbsent(inputRole) ||
+    !SEAT_CHAIN_ROLES.includes(inputRole as SeatChainRole)
+  ) {
+    return null;
+  }
+  const inputKind = readOptionalNullableString(input, "kind");
+  const inputWorkOrderId = readOptionalNullableString(input, "workOrderId");
+  const inputAttemptId = readOptionalNullableString(input, "attemptId");
+  const inputRound = readOptionalNullableString(input, "round");
+  if (
+    isRefused(inputKind) ||
+    isRefused(inputWorkOrderId) ||
+    isRefused(inputAttemptId) ||
+    isRefused(inputRound)
+  ) {
     return null;
   }
   let pinReason: string | null = null;

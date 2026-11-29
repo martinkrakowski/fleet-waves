@@ -252,17 +252,16 @@ export function SeatsClient({ data }: { data: SeatsData }) {
               </ul>
             </CardBody>
           </Card>
-          <PreviewBody data={data} />
         </>
       );
-      metaText = `${catalog.seats.length} ${
-        catalog.seats.length === 1 ? "seat" : "seats"
-      } · ${catalog.unhealthySeatIds.length} unhealthy · rotate: ${
-        catalog.policy.rotate.length === 0
-          ? "fixed order"
-          : catalog.policy.rotate.join(", ")
-      } · cooldown ${catalog.policy.cooldownMinutes} min · read ${data.observedAtIso}`;
     }
+    metaText = `${catalog.seats.length} ${
+      catalog.seats.length === 1 ? "seat" : "seats"
+    } · ${catalog.unhealthySeatIds.length} unhealthy · rotate: ${
+      catalog.policy.rotate.length === 0
+        ? "fixed order"
+        : catalog.policy.rotate.join(", ")
+    } · cooldown ${catalog.policy.cooldownMinutes} min · read ${data.observedAtIso}`;
   } else if (data.view === "absent") {
     body = (
       <EmptyState
@@ -329,6 +328,7 @@ export function SeatsClient({ data }: { data: SeatsData }) {
         </div>
       ) : null}
       {body}
+      {data.view === "listed" ? <PreviewBody data={data} /> : null}
       <p className={styles.note}>
         Read-only view. To change seats or record an observation, use the CLI:{" "}
         <code>fleet-v2 seats free-tier status</code>
