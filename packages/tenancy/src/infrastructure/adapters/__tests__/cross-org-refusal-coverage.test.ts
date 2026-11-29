@@ -15,11 +15,47 @@ import { OrganizationRepositoryAdapter } from '../OrganizationRepositoryAdapter.
 import { MembershipRepositoryAdapter } from '../MembershipRepositoryAdapter.adapter.js';
 import { ForgeInstallationRepositoryAdapter } from '../ForgeInstallationRepositoryAdapter.adapter.js';
 import type { ProjectRecord } from '../../../domain/entities/Project.js';
+import type { TenantDataKeyRecord } from '../../../domain/entities/TenantDataKey.js';
+import type { TenantDataKeyRepositoryPort } from '../../../application/ports/out/TenantDataKeyRepositoryPort.out-port.js';
 import { makeInstallation } from '../../../application/ports/out/__tests__/forge-installation-repository.contract.js';
 
 const NOW = '2026-11-26T00:00:00.000Z';
 const SEED_ID = 'rec-b-only';
 const PORTS_DIR = fileURLToPath(new URL('../../../application/ports/out', import.meta.url));
+
+/** A valid tenant data-key record for one (organizationId, keyId) pair. */
+function makeDataKey(keyId: string, organizationId: string): TenantDataKeyRecord {
+  return Object.freeze({
+    schemaVersion: 1,
+    keyId,
+    organizationId,
+    wrappedKeyRef: `wrapped:v1:${keyId}`,
+    status: 'active',
+    createdAtIso: NOW,
+    retiredAtIso: null,
+  });
+}
+
+/** An in-memory TenantDataKeyRepositoryPort: one map keyed by (org, keyId). */
+class InMemoryTenantDataKeyStore implements TenantDataKeyRepositoryPort {
+  private readonly keys = new Map<string, TenantDataKeyRecord>();
+
+  async findTenantDataKey(
+    organizationId: string,
+    keyId: string,
+  ): Promise<TenantDataKeyRecord | null> {
+    return this.keys.get(`${organizationId}/${keyId}`) ?? null;
+  }
+
+  async saveNewTenantDataKey(record: TenantDataKeyRecord) {
+    const pair = `${record.organizationId}/${record.keyId}`;
+    if (this.keys.has(pair)) {
+      return { status: 'refused' as const, reason: 'already-exists' as const };
+    }
+    this.keys.set(pair, record);
+    return { status: 'saved' as const, record };
+  }
+}
 
 /**
  * The one infrastructure step of the coverage check: read the real ports
@@ -542,6 +578,23 @@ describe('cross-org refusal coverage enumeration', () => {
       },
     };
     expect(await runCrossOrgRefusalContract(forgeInstallationFactory, types.isProxy)).toEqual({
+      ok: true,
+    });
+
+    // TenantDataKeyRepositoryPort is keyed by (organizationId, keyId) with no
+    // listing method, so the org-bound view reads only its own pair and the
+    // seeded other-organisation key is absent from it.
+    const tenantDataKeyStore = new InMemoryTenantDataKeyStore();
+    const tenantDataKeyFactory = {
+      createForOrg: (orgId: string) => ({
+        get: (id: string) => tenantDataKeyStore.findTenantDataKey(orgId, id),
+        list: () => [] as TenantDataKeyRecord[],
+      }),
+      seedRecord: async (orgId: string, id: string) => {
+        await tenantDataKeyStore.saveNewTenantDataKey(makeDataKey(id, orgId));
+      },
+    };
+    expect(await runCrossOrgRefusalContract(tenantDataKeyFactory, types.isProxy)).toEqual({
       ok: true,
     });
 

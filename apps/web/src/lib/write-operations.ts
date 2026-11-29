@@ -20,11 +20,67 @@ export interface WriteOperationSpec {
 }
 
 /**
- * The production registry. Deliberately empty: no write operation is enabled
- * by this unit. Consumer units (W5a, W5b, W7b, W8b, Q5-2, TD7, WB13b, KA5)
- * add their own entries later.
+ * Build the path builder for one attempt-scoped W5a operation. The only path
+ * parameter is the attempt id; an absent or unsafe id yields null so the proxy
+ * refuses the write.
  */
-export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({});
+function attemptOperationPath(suffix: string) {
+  return (params: Readonly<Record<string, string>>): string | null => {
+    const attemptId = params["attemptId"];
+    if (!isSafePathParam(attemptId)) {
+      return null;
+    }
+    return `/v1/attempts/${attemptId}/${suffix}`;
+  };
+}
+
+/**
+ * Build the path builder for the finding-scoped W8b operation. The only path
+ * parameter is the finding id; an absent or unsafe id yields null so the
+ * proxy refuses the write.
+ */
+function findingOperationPath(suffix: string) {
+  return (params: Readonly<Record<string, string>>): string | null => {
+    const findingId = params["id"];
+    if (!isSafePathParam(findingId)) {
+      return null;
+    }
+    return `/v1/findings/${findingId}/${suffix}`;
+  };
+}
+
+/**
+ * The production registry. `W5a` owns the three attempt actions and `W8b`
+ * owns the finding-disposition action; the remaining consumer units (W5b,
+ * W7b, Q5-2, TD7, WB13b, KA5) add their own entries later. There is no path
+ * passthrough: only these ids are forwardable.
+ */
+export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
+  reconcile: {
+    id: "reconcile",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("reconcile"),
+  },
+  stop: {
+    id: "stop",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("stop"),
+  },
+  collect: {
+    id: "collect",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("artifacts"),
+  },
+  recordFindingDisposition: {
+    id: "recordFindingDisposition",
+    method: "POST",
+    scope: "operate",
+    buildPath: findingOperationPath("disposition"),
+  },
+});
 
 /** Keys that must never be looked up on a registry or params record. */
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([

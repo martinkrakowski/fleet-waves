@@ -1,3 +1,40 @@
-// @generated outbound contract scaffold — refine before implementation.
-/** See this context's contracts registry in manifest.yaml. */
-export interface OwnerItemsReadPort {}
+// Implemented for lane TD2 (the owner to-do reads, owner-todo plan TD-D1/TD-D2).
+/**
+ * OwnerItemsReadPort is the consumer-side read port over the owner-item and
+ * owner-question stores (work-board plan §3.9): it answers the board's typed
+ * facts, never the supplier's records, and reads without writing. Each read
+ * is `read` with the instant it read at, or `not-read` with a
+ * `SourceReadingReason` — `not-configured` when no supplier is bound,
+ * `unavailable` when the supplier's answer cannot be trusted. Every value
+ * crossing this port is untrusted and is validated by its reader.
+ */
+
+import type {
+  BoardOwnerItemFact,
+  BoardQuestionFact,
+  SourceReadingReason,
+} from '../../../domain/work-board-facts.js';
+
+/** The most owner items one read returns; the supplier truncates past this (ListOwnerItemsPort). */
+export const OWNER_ITEMS_READ_LIMIT = 200 as const;
+/** The most owner questions one read returns; the read never pages. */
+export const OWNER_QUESTIONS_READ_LIMIT = 200 as const;
+/** The most refs one owner item may name (the supplier's own item limit). */
+export const OWNER_ITEM_REFS_READ_LIMIT = 16 as const;
+/** The most blocks one owner item or question may carry (the supplier's own limit). */
+export const OWNER_ITEM_BLOCKS_READ_LIMIT = 16 as const;
+
+export type OwnerItemsReadOutcome =
+  | { readonly outcome: 'read'; readonly readAtIso: string; readonly items: readonly BoardOwnerItemFact[] }
+  | { readonly outcome: 'not-read'; readonly reason: SourceReadingReason };
+
+export type OwnerQuestionsReadOutcome =
+  | { readonly outcome: 'read'; readonly readAtIso: string; readonly questions: readonly BoardQuestionFact[] }
+  | { readonly outcome: 'not-read'; readonly reason: SourceReadingReason };
+
+export interface OwnerItemsReadPort {
+  /** Read every open owner item as the board's facts. */
+  readOwnerItems(): Promise<OwnerItemsReadOutcome>;
+  /** Read every owner question as the board's facts. */
+  readQuestions(): Promise<OwnerQuestionsReadOutcome>;
+}

@@ -1,8 +1,9 @@
 /**
  * Unit tests for the write-operation map skeleton (UI-T6b).
  *
- * The production map is empty, so every lookup is refused; the safe-path
- * helpers are tested against the exact refusal table of the brief.
+ * The production map holds the W5a attempt actions and the W8b finding
+ * disposition action; every other lookup is refused. The safe-path helpers
+ * are tested against the exact refusal table of the brief.
  */
 
 import { describe, expect, it } from "vitest";
@@ -15,9 +16,35 @@ import {
 } from "./write-operations";
 
 describe("WRITE_OPERATIONS", () => {
-  it("is an empty frozen skeleton with zero enabled operations", () => {
-    expect(Object.keys(WRITE_OPERATIONS)).toEqual([]);
+  it("is a frozen map whose entries are the W5a attempt actions and the W8b disposition action", () => {
+    expect(Object.keys(WRITE_OPERATIONS)).toEqual([
+      "reconcile",
+      "stop",
+      "collect",
+      "recordFindingDisposition",
+    ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
+    for (const spec of Object.values(WRITE_OPERATIONS)) {
+      expect(spec.method).toBe("POST");
+      expect(spec.scope).toBe("operate");
+    }
+  });
+
+  it("maps the W5a entries to their fixed /v1/attempts/:id paths", () => {
+    const params = { attemptId: "attempt-1" };
+    expect(WRITE_OPERATIONS["reconcile"].buildPath(params)).toBe("/v1/attempts/attempt-1/reconcile");
+    expect(WRITE_OPERATIONS["stop"].buildPath(params)).toBe("/v1/attempts/attempt-1/stop");
+    expect(WRITE_OPERATIONS["collect"].buildPath(params)).toBe("/v1/attempts/attempt-1/artifacts");
+    expect(WRITE_OPERATIONS["reconcile"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["stop"].buildPath({ attemptId: "../escape" })).toBe(null);
+  });
+
+  it("maps the W8b entry to its fixed /v1/findings/:id/disposition path", () => {
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({ id: "finding-1" })).toBe(
+      "/v1/findings/finding-1/disposition",
+    );
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({ id: "../escape" })).toBe(null);
   });
 });
 
@@ -99,7 +126,7 @@ describe("isSafeTargetPath", () => {
 });
 
 describe("lookupWriteOperation", () => {
-  it("returns null for every id while the production map is empty", () => {
+  it("returns null for ids the production map does not own", () => {
     expect(lookupWriteOperation("attempt-append")).toBeNull();
     expect(lookupWriteOperation("")).toBeNull();
     expect(lookupWriteOperation(undefined)).toBeNull();

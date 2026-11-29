@@ -1,0 +1,469 @@
+/**
+ * UN2: the reconcile of an interrupted one-way forge side effect (`push`,
+ * `merge-enqueue`, `premerge`) whose pending intent has no final result — the
+ * intent is `unread` or its only result is `uncertain`. The reconcile never
+ * re-runs the side effect: it makes one read-only observation through a forge
+ * reader, classifies it with UN1's `classifyInterruptedIntent`, and appends
+ * one result under the pending key. Uncertainty closes only by proving the
+ * effect happened; `proves-not-done` and an unobservable read stay `uncertain`
+ * so the owner resolves them. Application-level: it depends on ports only.
+ */
+
+import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
+import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
+import type { InterruptedIntentObservation } from '../../../domain/lane-run-uncertain.js';
+import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import { appendRunResult, refusedResult } from './step-context.js';
+
+type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
+
+const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
+
+/** Wall-clock bound of one forge observation read, in milliseconds. */
+const OBSERVATION_READ_TIMEOUT_MS = 30_000;
+
+/**
+ * Awaits one observation read for at most `OBSERVATION_READ_TIMEOUT_MS`; a read
+ * that never settles rejects, which the callers map to `unavailable`.
+ */
+export async function boundedRead(read: () => Promise<unknown>): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('observation-timeout')), OBSERVATION_READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([read(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Cost bound of one merge-queue listing walk, in entries. Far above a real
+ * queue's depth; a longer listing is refused in O(1) by `readBoundedDenseArray`
+ * before any entry is read.
+ */
+const QUEUE_LISTING_MAX = 256;
+
+/** How long one queue or forge read may take, from the advance's own clock. */
+const FORGE_CALL_BUDGET_MS = 60_000;
+
+/**
+ * Cost bound of one key's journal listing walk, in entries. A key family holds
+ * a handful of intents and results at most; a longer listing is refused in O(1)
+ * by `readBoundedDenseArray` before any entry is read.
+ */
+const JOURNAL_KEY_MAX = 64;
+
+/**
+ * The safe snapshot of one untrusted journal entry, read through its own
+ * property descriptors. The reflection itself is wrapped: a hostile Proxy may
+ * throw from `getOwnPropertyDescriptor` or `ownKeys`, and a throw is a refusal
+ * (null), never a propagated error and never a pass.
+ */
+function snapshotEntry(value: unknown): Record<string, unknown> | null {
+  try {
+    return snapshotPlainDataRecord(value);
+  } catch {
+    return null;
+  }
+}
+
+/** The run stays where it is; nothing is observed, nothing is appended. */
+const PARKED: AdvanceLaneRunResult = { outcome: 'waiting', reason: 'parked' };
+
+/** The deadline of one forge read, from the advance clock; null when that clock does not parse. */
+function forgeDeadlineOf(nowIso: string): string | null {
+  const now = Date.parse(nowIso);
+  return Number.isFinite(now) ? new Date(now + FORGE_CALL_BUDGET_MS).toISOString() : null;
+}
+
+/**
+ * The PR reference for one observation: by number when `record.prNumber` is
+ * set, else the run's recorded branch (`record.branchName`, KF-5b), else the
+ * last path segment of the latest attempt's worktreePath — the same decision
+ * the open-pr/push reconcile takes. Null when neither names a branch.
+ */
+function pullRequestRefOf(record: LaneRunRecord, latest: NonNullable<GatheredLaneRunFacts['latestAttempt']>): PullRequestRef {
+  if (record.prNumber !== null) {
+    return { kind: 'number', number: record.prNumber };
+  }
+  if (record.branchName !== undefined) {
+    return { kind: 'branch', branchName: record.branchName };
+  }
+  const segments = latest.worktreePath.split('/');
+  return { kind: 'branch', branchName: segments[segments.length - 1] ?? '' };
+}
+
+/**
+ * The reconcile of an interrupted forge side effect (UN2). Idempotent: a key
+ * whose latest result is already `uncertain` appends no second `uncertain`
+ * result and calls no observation port. The observation is one read-only
+ * reader per step; its typed outcome is classified by UN1 and appended as the
+ * key's result. A refused journal append returns a typed refusal and issues
+ * nothing further.
+ *
+ * Cost bound: the idempotency read is one `listForKey` call; the observation
+ * is exactly one port call (the queue listing's walk is bounded by
+ * `QUEUE_LISTING_MAX` entries, each snapshotted in O(K) over its own keys).
+ */
+export async function reconcileInterruptedForgeIntent(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
+  // Idempotency: check before observing or appending. The listing is read as
+  // a bounded dense array (a hole, a Proxy, a getter-backed entry or an
+  // oversized listing cannot establish the key's state), and every entry is
+  // snapshotted before any field is read — so the run stays parked instead of
+  // risking a second uncertain result on a hostile listing.
+  let rawEntries: unknown;
+  try {
+    rawEntries = await boundedRead(() => ctx.deps.runJournal.listForKey(decision.key));
+  } catch {
+    return PARKED;
+  }
+  const entries = readBoundedDenseArray(rawEntries, JOURNAL_KEY_MAX);
+  if (entries === null) {
+    return PARKED;
+  }
+  let latestResult: Record<string, unknown> | null = null;
+  for (const rawEntry of entries.array) {
+    const entry = snapshotEntry(rawEntry);
+    if (entry === null) {
+      return PARKED;
+    }
+    if (entry['kind'] === 'result') {
+      latestResult = entry;
+    }
+  }
+  if (latestResult !== null && latestResult['outcome'] === 'uncertain') {
+    // The echoed reason code is only ever one of the typed UN2 tokens the
+    // append below writes; anything else (hostile or legacy free text) reads
+    // as `null`, never as a pass-through string.
+    const reasonCode: unknown = latestResult['reasonCode'];
+    const typedReasonCode =
+      reasonCode === 'observed-done' || reasonCode === 'observed-not-done' || reasonCode === 'unobservable'
+        ? reasonCode
+        : null;
+    return {
+      outcome: 'acted',
+      step: decision.step,
+      key: decision.key,
+      result: 'uncertain',
+      reasonCode: typedReasonCode,
+    };
+  }
+  const observation = await observeInterruptedStep(ctx, record, gathered, decision, request);
+  const classification = classifyInterruptedIntent({ step: decision.step, observation });
+  // `null` and a refusal are unreachable for the three uncertain steps with a
+  // typed observation; they keep the run parked rather than guessing.
+  if (classification === null || classification.outcome === 'refused') {
+    return PARKED;
+  }
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, classification.outcome, classification.reasonCode);
+  if (resultRefusal !== null) {
+    return refusedResult(resultRefusal);
+  }
+  return {
+    outcome: 'acted',
+    step: decision.step,
+    key: decision.key,
+    result: classification.outcome,
+    reasonCode: classification.reasonCode,
+  };
+}
+
+/** One read-only observation reader per uncertain forge step; nothing acts. */
+async function observeInterruptedStep(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+): Promise<InterruptedIntentObservation> {
+  if (decision.step === 'push') {
+    return observePush(ctx, record, gathered);
+  }
+  if (decision.step === 'merge-enqueue') {
+    return observeMergeEnqueue(ctx, record, gathered, request);
+  }
+  if (decision.step === 'premerge') {
+    return observePremerge(ctx, gathered);
+  }
+  return 'unavailable';
+}
+
+/**
+ * `push`: the remote PR's head is the proof. A found PR whose 40-hex head
+ * matches the run's head proves the push landed; a clean not-found or another
+ * head proves it did not; everything else (absent reader, throw, timeout,
+ * `unavailable`, null, malformed or getter-backed answer) is unobservable.
+ */
+async function observePush(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+): Promise<InterruptedIntentObservation> {
+  const forgeRead = ctx.deps.forgeRead;
+  const latest = gathered.latestAttempt;
+  if (forgeRead === undefined || latest === null) {
+    return 'unavailable';
+  }
+  const ref = pullRequestRefOf(record, latest);
+  if (ref.kind === 'branch' && ref.branchName === '') {
+    return 'unavailable';
+  }
+  let raw: unknown;
+  try {
+    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
+  } catch {
+    return 'unavailable';
+  }
+  const snapshot = snapshotEntry(raw);
+  if (snapshot === null) {
+    return 'unavailable';
+  }
+  if (snapshot['outcome'] === 'not-found') {
+    return 'proves-not-done';
+  }
+  if (snapshot['outcome'] !== 'found') {
+    return 'unavailable';
+  }
+  const pullRequest = snapshotEntry(snapshot['pullRequest']);
+  if (pullRequest === null) {
+    return 'unavailable';
+  }
+  const headSha = pullRequest['headSha'];
+  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
+    return 'unavailable';
+  }
+  // The full collected head decides: a remote SHA sharing only the key's
+  // 12-hex prefix is a different commit, never proof of done. Without a
+  // well-formed full collected head to compare against, the read is
+  // unobservable rather than a prefix guess.
+  const artifacts = gathered.latestAttempt?.artifacts;
+  const collectedHead = artifacts === null || artifacts === undefined ? undefined : artifacts.headCommit;
+  if (typeof collectedHead !== 'string' || !HEX_40_PATTERN.test(collectedHead)) {
+    return 'unavailable';
+  }
+  return headSha === collectedHead ? 'proves-done' : 'proves-not-done';
+}
+
+/** What one merge-queue read established about the run's head. */
+type QueueHeadObservation =
+  | { readonly kind: 'done' }      // an entry merged or still live at the head
+  | { readonly kind: 'absent' }    // read cleanly; nothing merged or live at the head
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'not-wired' }; // the queue port or its repository ref is absent
+
+/**
+ * `merge-enqueue`: the queue entry at the run's head is the proof. An entry
+ * merged at the head, or still live there, proves the enqueue landed. A clean
+ * read with nothing at the head lets the PR decide (a merged PR at the head
+ * proves the enqueue landed); with no readable PR either, only the clean
+ * queue-absent answer proves not-done. Every hostile or failing read is
+ * unobservable.
+ */
+async function observeMergeEnqueue(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+): Promise<InterruptedIntentObservation> {
+  const latest = gathered.latestAttempt;
+  if (latest === null || latest.artifacts === null) {
+    return 'unavailable';
+  }
+  const headSha = latest.artifacts.headCommit;
+  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
+    return 'unavailable';
+  }
+  const queue = await queueEntryAtHead(ctx, request, headSha);
+  if (queue.kind === 'done') {
+    return 'proves-done';
+  }
+  if (queue.kind === 'unavailable') {
+    return 'unavailable';
+  }
+  const prObservation = await pullRequestMergedAtHead(ctx, record, latest, headSha);
+  if (prObservation === 'done') {
+    return 'proves-done';
+  }
+  if (prObservation === 'not-done') {
+    return 'proves-not-done';
+  }
+  if (prObservation === 'unavailable') {
+    return 'unavailable';
+  }
+  // Both readers declined: only a clean queue-absent answer proves not-done.
+  return queue.kind === 'absent' ? 'proves-not-done' : 'unavailable';
+}
+
+/** One `listMergeEntries` read, walked bounded: what the queue holds at `headSha`. */
+async function queueEntryAtHead(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  headSha: string,
+): Promise<QueueHeadObservation> {
+  const mergeQueue = ctx.deps.mergeQueue;
+  const repository = ctx.deps.forgeRepository;
+  if (mergeQueue === undefined || repository === undefined) {
+    return { kind: 'not-wired' };
+  }
+  const deadlineIso = forgeDeadlineOf(request.nowIso);
+  if (deadlineIso === null) {
+    return { kind: 'unavailable' };
+  }
+  let raw: unknown;
+  try {
+    raw = await boundedRead(() => mergeQueue.listMergeEntries({ repository, deadlineIso }));
+  } catch {
+    return { kind: 'unavailable' };
+  }
+  const listing = readBoundedDenseArray(raw, QUEUE_LISTING_MAX);
+  if (listing === null) {
+    return { kind: 'unavailable' };
+  }
+  for (const rawEntry of listing.array) {
+    const entry = snapshotEntry(rawEntry);
+    if (entry === null) {
+      // A hole, Proxy or getter-backed entry means the listing was never read
+      // cleanly: the queue's state at this head is unobservable, not absent.
+      return { kind: 'unavailable' };
+    }
+    const entryHead: unknown = entry['headOid'];
+    if (typeof entryHead !== 'string') {
+      // An entry without a readable head is malformed, not absent: the queue's
+      // state at this head cannot be established cleanly, so the read is
+      // unobservable rather than a silent skip that could classify a hostile
+      // listing as a clean not-done.
+      return { kind: 'unavailable' };
+    }
+    if (entryHead !== headSha) {
+      continue;
+    }
+    const state: unknown = entry['state'];
+    if (typeof state !== 'string') {
+      // An entry at this head whose state cannot be read is unobservable.
+      return { kind: 'unavailable' };
+    }
+    // Merged or still live at the head proves the enqueue; dropped and
+    // superseded entries at the head do not (the head moved past them). An
+    // unrecognized state string is not proof of either: it is unobservable.
+    if (state === 'dropped' || state === 'superseded') {
+      continue;
+    }
+    if (MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number])) {
+      return { kind: 'done' };
+    }
+    return { kind: 'unavailable' };
+  }
+  return { kind: 'absent' };
+}
+
+/** One `readPullRequest` read: whether the PR is merged at exactly `headSha`. */
+async function pullRequestMergedAtHead(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: NonNullable<GatheredLaneRunFacts['latestAttempt']>,
+  headSha: string,
+): Promise<'done' | 'not-done' | 'unavailable' | 'not-wired'> {
+  const forgeRead = ctx.deps.forgeRead;
+  if (forgeRead === undefined) {
+    return 'not-wired';
+  }
+  const ref = pullRequestRefOf(record, latest);
+  if (ref.kind === 'branch' && ref.branchName === '') {
+    return 'not-wired';
+  }
+  let raw: unknown;
+  try {
+    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
+  } catch {
+    return 'unavailable';
+  }
+  const snapshot = snapshotEntry(raw);
+  if (snapshot === null) {
+    return 'unavailable';
+  }
+  if (snapshot['outcome'] === 'not-found') {
+    return 'not-done';
+  }
+  if (snapshot['outcome'] !== 'found') {
+    return 'unavailable';
+  }
+  const pullRequest = snapshotEntry(snapshot['pullRequest']);
+  if (pullRequest === null) {
+    return 'unavailable';
+  }
+  const prHead = pullRequest['headSha'];
+  if (typeof prHead !== 'string' || !HEX_40_PATTERN.test(prHead)) {
+    return 'unavailable';
+  }
+  if (pullRequest['state'] === 'merged' && prHead === headSha) {
+    return 'done';
+  }
+  return 'not-done';
+}
+
+/**
+ * `premerge`: the commit context named `premerge` at the run's head is the
+ * proof. A found context in any state but `missing` proves the post landed;
+ * `not-found` or `missing` proves it did not; an absent port, an absent
+ * optional method, a throw, `unavailable`, null or a malformed answer is
+ * unobservable.
+ */
+async function observePremerge(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+): Promise<InterruptedIntentObservation> {
+  const forgeRead = ctx.deps.forgeRead;
+  const latest = gathered.latestAttempt;
+  if (forgeRead === undefined || latest === null || latest.artifacts === null) {
+    return 'unavailable';
+  }
+  const headSha = latest.artifacts.headCommit;
+  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
+    return 'unavailable';
+  }
+  const readCommitContext = forgeRead.readCommitContext?.bind(forgeRead);
+  if (readCommitContext === undefined) {
+    return 'unavailable';
+  }
+  let raw: unknown;
+  try {
+    raw = await boundedRead(() => readCommitContext({ headSha, contextName: 'premerge' }));
+  } catch {
+    return 'unavailable';
+  }
+  const snapshot = snapshotEntry(raw);
+  if (snapshot === null) {
+    return 'unavailable';
+  }
+  if (snapshot['outcome'] === 'not-found') {
+    return 'proves-not-done';
+  }
+  if (snapshot['outcome'] !== 'found') {
+    return 'unavailable';
+  }
+  const state = snapshot['state'];
+  if (typeof state !== 'string') {
+    return 'unavailable';
+  }
+  // Item 7: the found context must be the context of the requested commit. A
+  // success context for a different head is not proof of done — the read is
+  // unobservable rather than a mismatched pass.
+  const contextHead = snapshot['headSha'];
+  if (typeof contextHead !== 'string' || !HEX_40_PATTERN.test(contextHead)) {
+    return 'unavailable';
+  }
+  return contextHead === headSha && state !== 'missing' ? 'proves-done' : 'proves-not-done';
+}

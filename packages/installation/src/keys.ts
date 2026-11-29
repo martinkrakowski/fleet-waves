@@ -50,6 +50,7 @@ import type {
   OpencodeHostRunnerSection,
   OwnerSection,
   PolicySection,
+  ProviderBudget,
   ProcedureCoverage,
   ReviewerSection,
   RunnerCapabilityDeclaration,
@@ -343,6 +344,7 @@ export const DAEMON_SHADOW_KEYS: readonly string[] =
 
 export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'forbiddenRoutes',
+  'providerBudgets',
   'perLaneCostCeiling',
   'useFreeSeats',
   'notifications',
@@ -359,6 +361,12 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
 export const FORBIDDEN_ROUTE_KEYS: readonly string[] = freezeKeys<ForbiddenRouteRule>()([
   'tool',
   'modelPattern',
+]);
+
+/** One `policy.providerBudgets` entry (CL2). */
+export const PROVIDER_BUDGET_KEYS: readonly string[] = freezeKeys<ProviderBudget>()([
+  'provider',
+  'monthlyUsd',
 ]);
 
 export const LIVE_TAIL_KEYS: readonly string[] = freezeKeys<LiveTailPolicy>()(['content']);

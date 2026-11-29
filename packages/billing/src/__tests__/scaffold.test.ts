@@ -34,13 +34,28 @@ describe("@fleet/billing scaffold", () => {
     expect(fleetNames).toEqual(["@fleet/shared"]);
   });
 
-  it("src/index.ts re-exports the domain SpendCap and DailyMeter modules at runtime (FC9B, FC-10.3)", async () => {
+  it("src/index.ts re-exports the domain SpendCap, DailyMeter, MeterReadModel and plan-version modules at runtime (FC9B, FC-10.3, FC-10.4, FC-14.1)", async () => {
     const mod = await import("../index.js");
     expect(Object.keys(mod).sort()).toEqual([
       "DAILY_METER_MAX_ROWS",
+      "MAX_ID_LENGTH",
+      "MAX_NAME_LENGTH",
+      "MAX_UNIT_REFS",
+      "MAX_VERSIONS",
+      "METER_READ_MODEL_MAX_DAYS",
+      "SUBSCRIPTION_EVENTS",
+      "SUBSCRIPTION_STATES",
+      "SUBSCRIPTION_TRANSITIONS",
       "aggregateDailyMeter",
+      "applySubscriptionEvent",
+      "buildMeterReadModel",
+      "decidePriceVersionForInstant",
       "decideSpend",
+      "newRunsAllowed",
+      "parsePlanRecord",
+      "parsePriceVersionRecord",
       "parseSpendCap",
+      "parseSubscription",
       "periodKeyOf",
     ]);
   });

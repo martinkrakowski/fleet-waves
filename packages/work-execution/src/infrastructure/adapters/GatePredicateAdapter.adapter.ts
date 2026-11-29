@@ -69,6 +69,10 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
+import {
+  isCiOrderedGateCommandList,
+  invokesPackageScript,
+} from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 
 export interface GatePredicateAdapterOptions {
@@ -121,6 +125,53 @@ const RESOURCE_EXHAUSTED_EXIT_CODES: ReadonlySet<number> = new Set([137, 143]);
 const GATE_SLOT_MAX_WAIT_SECONDS = 600;
 const GATE_SLOT_WAIT_DIVISOR_MS = 3000;
 const GIT_TIMEOUT_MS = 60 * 1000;
+/**
+ * Unit GATE1: CI's `e2e` job bounds `yarn build` plus both e2e steps to 15
+ * minutes in total. The conducted gate keeps that combined budget across the
+ * `yarn build` and `yarn test:e2e` commands of the CI-parity set: the e2e
+ * command runs within what the build left of the 15 minutes and fails closed
+ * when the build consumed the budget.
+ */
+const E2E_JOB_BUDGET_MS = 15 * 60 * 1000;
+/** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
+const CI_TEST_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'OCM_IT_REQUIRE=1'];
+/** The environment CI declares for the e2e conductor scenarios (`CI`, `FLEET_E2E_SSH`). */
+const CI_E2E_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'CI=true', 'FLEET_E2E_SSH=1'];
+/**
+ * Unit GATE1: the e2e fixture starts sshd and needs `nc` (as CI's e2e job
+ * installs them). When either is missing on the worktree host the command
+ * fails closed with this fixed detail — never silently skipped.
+ */
+const E2E_PREREQUISITES_PROBE_ARGV: readonly string[] = [
+  'sh',
+  '-c',
+  'command -v sshd >/dev/null 2>&1 && command -v nc >/dev/null 2>&1',
+];
+const E2E_PREREQUISITES_MISSING_DETAIL = 'e2e prerequisites missing: sshd and nc must be installed';
+const E2E_BUDGET_CONSUMED_DETAIL =
+  'e2e budget consumed: yarn build used the 15-minute combined yarn build + test:e2e budget before test:e2e started';
+
+/**
+ * The environment prefix CI declares for one gate command: `OCM_IT_REQUIRE=1`
+ * for the full test suite, `CI=true` and `FLEET_E2E_SSH=1` for `test:e2e`,
+ * and none otherwise. The prefix travels in the argv through `/usr/bin/env`,
+ * so both the local and the ssh transport carry it without widening either
+ * executor's environment allow-list and without leaking any credential.
+ */
+function ciEnvPrefix(command: GateCommand): readonly string[] {
+  if (invokesPackageScript(command.argv, 'test:e2e')) {
+    return CI_E2E_ENV_PREFIX;
+  }
+  if (invokesPackageScript(command.argv, 'test')) {
+    return CI_TEST_ENV_PREFIX;
+  }
+  return [];
+}
+
+/** Per-gate-run state of the CI-parity time budgets: what `yarn build` spent. */
+interface CiGateRunState {
+  buildDurationMs: number;
+}
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -969,6 +1020,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       budget,
       contextOnce,
       environmentReady,
+      { buildDurationMs: 0 },
     );
 
     return {
@@ -986,9 +1038,39 @@ export class GatePredicateAdapter implements GatePredicatePort {
     budget: GateSlotBudget,
     contextOnce: () => Promise<ReceiptContext | null>,
     environmentReady: () => Promise<EnvironmentReadiness>,
+    ciRunState: CiGateRunState,
   ): Promise<GatePredicateResult[]> {
     const commands = request.spec.commands;
-    if (budget.capacity !== 1) {
+    // Unit GATE1: the ordered CI-parity command set runs sequentially in its
+    // declared order whatever the slot budget is — `yarn build` completes
+    // before typecheck, lint, lint:arch, sync:check, test, test:bin and
+    // test:e2e start, because those commands race on the shared generated
+    // outputs (`dist/**`, `.next/**`, `.output/**`, `.nitro/**`) that CI runs
+    // as ordered steps.
+    const sequential = budget.capacity === 1 || isCiOrderedGateCommandList(commands);
+    const runOne = async (
+      command: GateCommand,
+      index: number,
+    ): Promise<GatePredicateResult> => {
+      const result = await this.predicateForCommand(
+        executor,
+        request,
+        command,
+        index,
+        gateSlot,
+        budget,
+        contextOnce,
+        environmentReady,
+        ciRunState,
+      );
+      // The combined 15-minute `yarn build` + `test:e2e` budget needs what the
+      // build actually spent in this gate run.
+      if (invokesPackageScript(command.argv, 'build')) {
+        ciRunState.buildDurationMs = result.durationMs;
+      }
+      return result;
+    };
+    if (!sequential) {
       // Every command starts at once; the budget decides how many really run. Each
       // predicateForCommand call settles on its own and never throws, so one
       // command's failure or timeout cannot cancel or relabel another's result.
@@ -996,19 +1078,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
         commands.map((command, index) =>
           gated
             ? Promise.resolve(skipped(commandName(command, index), 'command'))
-            : this.predicateForCommand(executor, request, command, index, gateSlot, budget, contextOnce, environmentReady),
+            : runOne(command, index),
         ),
       );
     }
-    // One slot: exactly the sequential gate of old. The first non-pass stops the
-    // run and every later command is reported skipped and never executed.
+    // One slot, or the ordered CI-parity set: the sequential gate of old. The
+    // first non-pass stops the run and every later command is reported skipped
+    // and never executed.
     const results: GatePredicateResult[] = [];
     for (const [index, command] of commands.entries()) {
       const blocked = gated || results.some((result) => result.verdict !== 'pass');
       results.push(
         blocked
           ? skipped(commandName(command, index), 'command')
-          : await this.predicateForCommand(executor, request, command, index, gateSlot, budget, contextOnce, environmentReady),
+          : await runOne(command, index),
       );
     }
     return results;
@@ -1049,6 +1132,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     budget: GateSlotBudget,
     contextOnce: () => Promise<ReceiptContext | null>,
     environmentReady: () => Promise<EnvironmentReadiness>,
+    ciRunState: CiGateRunState,
   ): Promise<GatePredicateResult> {
     const name = commandName(command, index);
     const started = this.nowMs();
@@ -1068,14 +1152,18 @@ export class GatePredicateAdapter implements GatePredicatePort {
           );
         }
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot),
+          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState),
         );
         return run.ok
           ? run.value
           : unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
       };
       const wiring = this.receiptReuse;
-      const key = wiring === undefined ? null : await this.receiptKeyFor(command, name, contextOnce);
+      // Unit GATE1: a command with CI-declared environment or the e2e
+      // prerequisite and budget checks always runs; a reused receipt would
+      // return before `runCommand` applies them.
+      const mustRun = ciEnvPrefix(command).length > 0;
+      const key = wiring === undefined || mustRun ? null : await this.receiptKeyFor(command, name, contextOnce);
       if (wiring === undefined || key === null) {
         return await execute();
       }
@@ -1200,6 +1288,30 @@ export class GatePredicateAdapter implements GatePredicatePort {
       ['git', '-C', worktreePath, ...GIT_HARDENING, ...argv],
       { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS },
     );
+  }
+
+  /**
+   * Unit GATE1: whether the worktree host can run the e2e fixture at all —
+   * `sshd` and `nc` must both be on PATH, as CI's e2e job installs them.
+   * Probed through the host executor; any failure, throw or unusable probe
+   * reads as missing, so the e2e command fails closed.
+   */
+  private async probeE2ePrerequisites(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly exitCode: number | null }> {
+    try {
+      const probe = await executor.run(E2E_PREREQUISITES_PROBE_ARGV, {
+        cwd: worktreePath,
+        timeoutMs: PROBE_TIMEOUT_MS,
+      });
+      if (isUsableRun(probe) && probe.error === undefined && probe.exitCode === 0) {
+        return { ok: true };
+      }
+      return { ok: false, exitCode: isUsableRun(probe) ? probe.exitCode : null };
+    } catch {
+      return { ok: false, exitCode: null };
+    }
   }
 
   /**
@@ -1508,9 +1620,41 @@ export class GatePredicateAdapter implements GatePredicatePort {
     command: GateCommand,
     index: number,
     gateSlot: GateSlotConfiguration | undefined,
+    ciRunState: CiGateRunState,
   ): Promise<GatePredicateResult> {
     const started = this.nowMs();
     const name = commandName(command, index);
+    // Unit GATE1: `test:e2e` fails closed before it runs when the host lacks
+    // the e2e fixture's prerequisites (sshd and nc, as CI's e2e job installs
+    // them), or when `yarn build` already consumed the combined 15-minute
+    // `yarn build` + `test:e2e` budget. When both are fine, the command runs
+    // within what the build left of that budget — never silently skipped.
+    let effectiveTimeoutMs = this.commandTimeoutMs;
+    if (invokesPackageScript(command.argv, 'test:e2e')) {
+      const probe = await this.probeE2ePrerequisites(executor, worktreePath);
+      if (!probe.ok) {
+        return {
+          name,
+          kind: 'command',
+          verdict: 'fail',
+          exitCode: probe.exitCode,
+          durationMs: this.nowMs() - started,
+          detail: E2E_PREREQUISITES_MISSING_DETAIL,
+        };
+      }
+      const remaining = E2E_JOB_BUDGET_MS - ciRunState.buildDurationMs;
+      if (remaining <= 0) {
+        return {
+          name,
+          kind: 'command',
+          verdict: 'fail',
+          exitCode: null,
+          durationMs: this.nowMs() - started,
+          detail: E2E_BUDGET_CONSUMED_DETAIL,
+        };
+      }
+      effectiveTimeoutMs = Math.min(this.commandTimeoutMs, remaining);
+    }
     // KF-30b: with a declared gate slot the command is prefixed so it takes
     // one of the host-wide flock slots through the trusted, host-installed
     // wrapper — never the worktree's own `bin/gate-slot`. The slot wait may
@@ -1523,12 +1667,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
         Math.floor(this.commandTimeoutMs / GATE_SLOT_WAIT_DIVISOR_MS),
       ),
     );
-    const argv = worktreeCommandArgv(worktreePath, gateSlot, command.argv, waitSeconds);
+    const argv = worktreeCommandArgv(
+      worktreePath,
+      gateSlot,
+      [...ciEnvPrefix(command), ...command.argv],
+      waitSeconds,
+    );
     let run: CommandRunResult;
     try {
       run = await executor.run(argv, {
         cwd: worktreePath,
-        timeoutMs: this.commandTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         maxBufferBytes: this.maxOutputBytes,
       });
     } catch {
