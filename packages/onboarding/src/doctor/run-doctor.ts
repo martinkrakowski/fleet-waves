@@ -21,6 +21,7 @@ import type { ToolId } from '@fleet/tooling';
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
 
 import { checkGhAuthNonInteractive } from './gh-binary.js';
+import { NO_GATE_TOOLCHAIN_PROBE, gateToolchainVerdict } from './gate-toolchain.js';
 import type { DoctorLine, DoctorStatus } from './types.js';
 import type { DoctorProbes, DiskQuotaUsage } from './probes.js';
 
@@ -526,6 +527,45 @@ async function diskQuotaLine(
   return line('host', name, 'disk-quota', status, detail);
 }
 
+/**
+ * One gate-toolchain line per ssh host that holds the `lane-runner` role and
+ * declares a worktree root (AB-CB17A): the host's non-interactive `node` and
+ * `yarn`, checked by one bounded remote command inside the worktree root.
+ * The port read, the call and the answer all happen inside `safely`, so a
+ * throwing getter, a throwing or rejecting probe and a hostile answer are
+ * UNKNOWN, never a crash. Details carry the reason and the shown host only.
+ */
+async function gateToolchainLine(
+  name: string,
+  host: HostModel,
+  probeHost: string,
+  probes: DoctorProbes,
+): Promise<DoctorLine | undefined> {
+  if (
+    host.transport !== 'ssh' ||
+    !host.roles.includes('lane-runner') ||
+    host.worktreeRoot === undefined
+  ) {
+    return undefined;
+  }
+  const worktreeRoot: string = host.worktreeRoot;
+  const raw: unknown = await safely(async () => {
+    // The port is read through its own data descriptor, so a getter on
+    // `probes.gateToolchain` is refused without ever being invoked.
+    const descriptor = Object.getOwnPropertyDescriptor(probes, 'gateToolchain');
+    if (
+      descriptor === undefined ||
+      !('value' in descriptor) ||
+      typeof descriptor.value !== 'function'
+    ) {
+      return NO_GATE_TOOLCHAIN_PROBE;
+    }
+    return await descriptor.value.call(probes, probeHost, worktreeRoot);
+  });
+  const [status, detail] = gateToolchainVerdict(raw, probeHost);
+  return line('host', name, 'gate-toolchain', status, detail);
+}
+
 /** Detail of every unprobed line of a host whose login shell failed the canary. */
 const NOT_PROBED_DETAIL = 'not probed: login shell failed the canary';
 
@@ -666,6 +706,9 @@ function skippedHostLines(name: string, host: HostModel): DoctorLine[] {
   if (host.transport === 'ssh' && host.runner !== undefined) {
     lines.push(skipped('disk-quota'));
   }
+  if (host.transport === 'ssh' && host.roles.includes('lane-runner') && host.worktreeRoot !== undefined) {
+    lines.push(skipped('gate-toolchain'));
+  }
   return lines;
 }
 
@@ -763,6 +806,10 @@ async function hostLines(
     const diskQuota = await diskQuotaLine(name, host, probeHost, probes);
     if (diskQuota !== undefined) {
       lines.push(diskQuota);
+    }
+    const gateToolchain = await gateToolchainLine(name, host, probeHost, probes);
+    if (gateToolchain !== undefined) {
+      lines.push(gateToolchain);
     }
   }
   return lines;
