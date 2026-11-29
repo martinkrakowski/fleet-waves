@@ -14,7 +14,6 @@
  * quarantining, and an unreadable store keeps a quarantine copy.
  */
 
-import { types } from 'node:util';
 import * as path from 'node:path';
 
 import {
@@ -35,6 +34,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { isNonNegativeSafeInteger, isProxy } from './adapter-guards.js';
 
 /** The schema-version policy of `forge-installations.json`. */
 export const FORGE_INSTALLATION_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy(
@@ -48,20 +48,6 @@ export interface ForgeInstallationRepositoryAdapterOptions {
 }
 
 const FORGE_INSTALLATION_STORE_NAME = 'forge-installations.json';
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER
-  );
-}
-
-/** A trusted `types.isProxy` adapted to the domain's `IsProxy` signature. */
-function isProxy(value: unknown): boolean {
-  return types.isProxy(value as object);
-}
 
 /**
  * Validate an untrusted create/save input. `parseForgeInstallationRecord`
@@ -82,8 +68,15 @@ function snapshotInstallationInput(
   // `schemaVersion` is a storage envelope concern: it is stripped here so a
   // caller-supplied `schemaVersion: 1` is stored and returned identically in
   // memory and on disk (where the envelope writes its own).
-  const { schemaVersion: _envelope, ...record } = validated.record;
-  void _envelope;
+  const source = validated.record;
+  const record: ForgeInstallationRecord = {
+    installationId: source.installationId,
+    organizationId: source.organizationId,
+    forge: source.forge,
+    repositories: source.repositories,
+    installedAtIso: source.installedAtIso,
+    status: source.status,
+  };
   return { ok: true, record };
 }
 
