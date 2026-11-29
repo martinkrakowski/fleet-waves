@@ -14,6 +14,7 @@ import { gatePreCheck, runCollectBody, runGateBody } from './collect-gate.js';
 import { reconcileReview } from './review-fix.js';
 import { reconcileAccept, reconcileMerge, reconcilePrPush } from './merge.js';
 import { reconcileMergeEnqueue } from './merge-enqueue.js';
+import { reconcileInterruptedForgeIntent } from './reconcile-uncertain-intent.js';
 import { reconcilePremerge, recordCiFailure } from './premerge.js';
 
 /**
@@ -42,7 +43,13 @@ export async function performReconcile(ctx: AdvanceStepContext,
   if (decision.step === 'accept') {
     return reconcileAccept(ctx, record, gathered, decision, request);
   }
-  if (decision.step === 'open-pr' || decision.step === 'push') {
+  // UN2: a pending `push` intent with no final result (`unread` or an
+  // `uncertain` result) is reconciled by one read-only forge observation —
+  // never by re-running the push. Only `open-pr` stays on `reconcilePrPush`.
+  if (decision.step === 'push') {
+    return reconcileInterruptedForgeIntent(ctx, record, gathered, decision, request);
+  }
+  if (decision.step === 'open-pr') {
     return reconcilePrPush(ctx, record, gathered, decision, request);
   }
   if (decision.step === 'merge') {
