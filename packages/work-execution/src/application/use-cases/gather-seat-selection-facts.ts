@@ -66,7 +66,7 @@ import {
   laneRunAttemptPlacement,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
-import { laneRunReviewSeatUsage, laneRunReviewFact, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
+import { laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunSeatFact } from '../../domain/lane-run-decider.js';
@@ -77,6 +77,7 @@ import type { SeatTicketRepositoryPort } from '../ports/out/SeatTicketRepository
 import type { SeatObservationRepositoryPort } from '../ports/out/SeatObservationRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { ReviewReceiptOfKind } from '../ports/out/ReviewRequestPort.out-port.js';
 import type { ReviewRequestPort } from '../ports/out/ReviewRequestPort.out-port.js';
 import type { AcceptanceReceiptReadPort } from '../ports/out/AcceptanceReceiptReadPort.out-port.js';
 
@@ -214,6 +215,26 @@ export interface SeatSelectionFacts {
   readonly ticket: { readonly read: number; readonly revision: number } | null;
   /** A review receipt of the requested kind at the head recorded a fail (informational). */
   readonly headReviewFail: boolean;
+  /**
+   * Review facts per (attempt, kind) at each attempt's own collected head
+   * (§3.5.7): the receipts the request port answers and, when the run
+   * journal is wired, the latest counted request id (RV3/RV4) per kind.
+   */
+  readonly reviewFacts: readonly GatheredReviewFact[];
+}
+
+/** One (attempt, kind) review fact the gatherer read at the attempt's head. */
+export interface GatheredReviewFact {
+  readonly attemptId: string;
+  /** The attempt's collected 40-hex head the fact was read at. */
+  readonly candidateHeadSha: string;
+  readonly kind: LaneRunReviewKind;
+  /** The latest receipt of exactly `kind` at the head, when the port answers one. */
+  readonly receipt: ReviewReceiptOfKind | null;
+  /** The journal's latest counted request id of `kind` at the head, or null. */
+  readonly requestId: string | null;
+  /** The request port could not be read: neither a receipt nor its absence is known. */
+  readonly receiptStoreUnreadable: boolean;
 }
 
 export type GatherSeatSelectionFactsResult =
@@ -684,6 +705,56 @@ export async function gatherSeatSelectionFacts(
     }
   }
 
+  // Review facts per (attempt, kind) at each attempt's own collected head
+  // (§3.5.7): the receipt the request port answers — its `unavailable` and a
+  // throw alike are `receiptStoreUnreadable`, never read as absence — and,
+  // when the run journal is wired, the latest counted request id per kind
+  // (RV3/RV4 via `laneRunReviewLatestIntent`), so a request-only review is a
+  // fact the caller reads, not an intent it re-derives.
+  const reviewFacts: GatheredReviewFact[] = [];
+  const receiptPort = deps.reviewRequest;
+  for (const attempt of laneAttempts) {
+    const artifacts = attempt.artifacts;
+    const head =
+      artifacts !== null &&
+      artifacts !== undefined &&
+      typeof artifacts.headCommit === 'string' &&
+      isHeadSha(artifacts.headCommit)
+        ? artifacts.headCommit
+        : null;
+    if (head === null) {
+      continue;
+    }
+    for (const kind of SEAT_PREVIEW_REVIEW_KINDS) {
+      let receipt: ReviewReceiptOfKind | null = null;
+      let receiptStoreUnreadable = false;
+      if (receiptPort !== undefined) {
+        const receiptRead = await readOrNull(() =>
+          receiptPort.findLatestReceiptOfKind({
+            attemptId: attempt.id,
+            candidateHeadSha: head,
+            kind,
+          }),
+        );
+        if (receiptRead !== null && receiptRead.outcome === 'found' && receiptRead.receipt.kind === kind) {
+          receipt = receiptRead.receipt;
+        } else if (receiptRead === null || receiptRead.outcome === 'unavailable') {
+          receiptStoreUnreadable = true;
+        }
+      }
+      const intent = journalWired ? laneRunReviewLatestIntent(entries, deps.runId!, kind, head.slice(0, 12)) : null;
+      reviewFacts.push({
+        attemptId: attempt.id,
+        candidateHeadSha: head,
+        kind,
+        receipt,
+        requestId:
+          intent !== null && typeof intent.mintedId === 'string' && intent.mintedId.length > 0 ? intent.mintedId : null,
+        receiptStoreUnreadable,
+      });
+    }
+  }
+
   const skipped = skippedSeatsOf(roleSeats, unhealthySeatIds, unavailable);
 
   return {
@@ -711,6 +782,7 @@ export async function gatherSeatSelectionFacts(
           ? null
           : { read: ticketRecord.ticket, revision: ticketRecord.revision },
       headReviewFail,
+      reviewFacts,
     },
     pin,
     exhaustedSeatIndexes,
