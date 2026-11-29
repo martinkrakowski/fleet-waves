@@ -190,6 +190,50 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
       ),
     ).toBeNull();
   });
+
+  it('returns null without throwing for a throwing getter or a throwing Proxy trap (item 1)', () => {
+    // A record whose requestId is a throwing accessor: the getter is never
+    // run; the field read fails closed and the body is refused with null.
+    const getterRecord: Record<string, unknown> = {
+      projectId: PROJECT,
+      kind: 'prepare-fix',
+      target: { attemptId: 'attempt-example-1' },
+    };
+    Object.defineProperty(getterRecord, 'requestId', {
+      enumerable: true,
+      get() {
+        throw new Error('getter refused');
+      },
+    });
+    expect(() => buildRequestStalledAttentionBody(getterRecord as never)).not.toThrow();
+    expect(buildRequestStalledAttentionBody(getterRecord as never)).toBeNull();
+
+    // A target whose ref is a throwing accessor: the getter is never run.
+    const getterTarget: Record<string, unknown> = {};
+    Object.defineProperty(getterTarget, 'attemptId', {
+      enumerable: true,
+      get() {
+        throw new Error('getter refused');
+      },
+    });
+    expect(() =>
+      buildRequestStalledAttentionBody(record('stalled', { target: getterTarget as never })),
+    ).not.toThrow();
+    expect(buildRequestStalledAttentionBody(record('stalled', { target: getterTarget as never }))).toBeNull();
+
+    // A Proxy target whose ownKeys trap throws: the enumeration fails closed.
+    const throwingProxyTarget = new Proxy({ attemptId: 'attempt-example-1' }, {
+      ownKeys() {
+        throw new Error('trap refused');
+      },
+    });
+    expect(() =>
+      buildRequestStalledAttentionBody(record('stalled', { target: throwingProxyTarget as never })),
+    ).not.toThrow();
+    expect(
+      buildRequestStalledAttentionBody(record('stalled', { target: throwingProxyTarget as never })),
+    ).toBeNull();
+  });
 });
 
 describe('emitOrchestratorRequestTransitionNotices through the real ports (O10)', () => {
@@ -321,6 +365,12 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
       record('claimed', { state: 'nonsense' as never }),
       record('claimed', { kind: 'unknown-kind' as never }),
       record('claimed', { projectId: '' }),
+      // Item 2: a target with no subject key, more than one, or an invalid
+      // ref id is refused at validation, even on a notifying state.
+      record('claimed', { target: {} as never }),
+      record('claimed', { target: { attemptId: 'a', runId: 'r' } as never }),
+      record('claimed', { target: { attemptId: 'not a slug' } as never }),
+      record('claimed', { target: { unknownKey: 'attempt-example-1' } as never }),
     ];
     for (const value of cases) {
       const result = await emitOrchestratorRequestTransitionNotices(value, types.isProxy, bothPorts().deps);
@@ -378,14 +428,20 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
     expect(result.attention).toEqual({ status: 'port-missing' });
   });
 
-  it('refuses stalled request with malformed target', async () => {
+  it('refuses a stalled request with a malformed target as invalid-request-record', async () => {
     const attention = realAttentionRecorder();
     const result = await emitOrchestratorRequestTransitionNotices(
       record('stalled', { target: {} as never }),
       types.isProxy,
       { recordAttentionItem: attention.port },
     );
-    expect(result.attention).toEqual({ status: 'refused', code: null, reason: 'invalid-target' });
+    // The full target shape is validated up front (item 2), so a stalled
+    // record whose target is malformed is refused at validation, not at the
+    // attention-item step; no item is stored either way.
+    expect(result).toEqual({
+      notification: { status: 'refused', reason: 'invalid-request-record' },
+      attention: { status: 'skipped' },
+    });
     expect(await storedItems(attention.repo)).toHaveLength(0);
   });
 

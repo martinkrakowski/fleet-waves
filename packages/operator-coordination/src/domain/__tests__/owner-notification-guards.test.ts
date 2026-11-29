@@ -97,6 +97,14 @@ describe('isOwnerNotificationTrigger', () => {
     // A Proxy is refused, not unwrapped.
     expect(isOwnerNotificationTrigger(new Proxy({}, {}))).toBe(false);
   });
+
+  it('bounds hostile cost: an enormous string is refused before the scan or regex runs', () => {
+    // Without the O(1) length bound, `includes` would scan all ten million
+    // characters and a regex would run on them; the bound refuses first.
+    expect(isOwnerNotificationTrigger('x'.repeat(10_000_000))).toBe(false);
+    expect(isOwnerNotificationTrigger(`attempt-ended${'x'.repeat(1_000_000)}`)).toBe(false);
+    expect(isOwnerNotificationId('a'.repeat(10_000_000))).toBe(false);
+  });
 });
 
 describe('isOwnerNotificationId', () => {

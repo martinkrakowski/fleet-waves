@@ -98,43 +98,88 @@ const INVALID_RECORD_RESULT: OrchestratorRequestNoticeResult = Object.freeze({
 });
 
 /** The id an id-shaped field must carry; a bounded check before the regex. */
-function isIdSlug(value: unknown): boolean {
+function isIdSlug(value: unknown): value is string {
   // O(1): the length bound is checked before the pattern runs.
   return typeof value === 'string' && value.length <= REQUEST_NOTICE_LIMITS.idMaxLength && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+}
+
+/**
+ * Read one own property through its descriptor, never invoking a getter and
+ * never running a Proxy handler other than what a descriptor read requires;
+ * a trap that throws fails closed. Cost: O(1), one descriptor lookup.
+ */
+function readOwnDataProperty(
+  target: object,
+  key: string,
+): { readonly present: boolean; readonly value: unknown } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor === undefined) {
+      return { present: false, value: undefined };
+    }
+    if ('get' in descriptor || 'set' in descriptor) {
+      // An accessor is never read: its getter is untrusted code.
+      return { present: false, value: undefined };
+    }
+    return { present: true, value: descriptor.value };
+  } catch {
+    return { present: false, value: undefined };
+  }
+}
+
+/** Read one own data property, or null when it is absent, an accessor or a trap. */
+function readDataField(record: object, key: string): unknown {
+  return readOwnDataProperty(record, key).value;
+}
+
+/** The own string keys, or null when the enumeration itself throws (a Proxy trap). */
+function ownKeysSafely(target: object): readonly string[] | null {
+  try {
+    return Object.keys(target);
+  } catch {
+    return null;
+  }
 }
 
 /**
  * The AM3b attention-item body for one stalled request, or null when the
  * record is malformed or its target names none of the three subject kinds.
  * The body carries ids and kinds only; the summary is a fixed sentence.
+ * The record is read only through property descriptors and the enumeration
+ * is trap-guarded, so a throwing getter or Proxy never makes this throw —
+ * a malformed record is refused with null (one enumeration, O(own keys)).
  */
 export function buildRequestStalledAttentionBody(
   record: OrchestratorRequestRecord,
 ): RecordAttentionItemBody | null {
-  if (record === null || typeof record !== 'object') {
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
     return null;
   }
-  const requestId = record.requestId;
-  const kind = record.kind;
-  const projectId = record.projectId;
+  const rec = record as unknown as Record<string, unknown>;
+  const requestId = readDataField(rec, 'requestId');
+  const kind = readDataField(rec, 'kind');
+  const projectId = readDataField(rec, 'projectId');
   if (!isIdSlug(requestId) || !isIdSlug(projectId)) {
     return null;
   }
   if (typeof kind !== 'string' || !(ORCHESTRATOR_REQUEST_KINDS as readonly string[]).includes(kind)) {
     return null;
   }
-  const target: unknown = record.target;
+  const target: unknown = readDataField(rec, 'target');
   if (target === null || typeof target !== 'object' || Array.isArray(target)) {
     return null;
   }
   // One enumeration of the target's own keys, O(own keys) with at most the
-  // three expected keys on a well-formed record.
-  const keys = Object.keys(target as Record<string, unknown>);
-  const subjectKey = keys.length === 1 && keys[0] !== null ? keys[0] : null;
+  // three expected keys on a well-formed record; a throwing trap is null.
+  const keys = ownKeysSafely(target);
+  if (keys === null || keys.length !== 1) {
+    return null;
+  }
+  const subjectKey = keys[0];
   if (subjectKey !== 'attemptId' && subjectKey !== 'workOrderId' && subjectKey !== 'runId') {
     return null;
   }
-  const ref = (target as Record<string, unknown>)[subjectKey];
+  const ref = readDataField(target, subjectKey);
   if (!isIdSlug(ref)) {
     return null;
   }
@@ -159,17 +204,45 @@ const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototyp
 
 /** Whether a plain object carries no prototype-polluting own key; O(own keys). */
 function hasNoPollutingKeys(value: Record<string, unknown>): boolean {
-  return !Object.keys(value).some((key) => POLLUTING_KEYS.includes(key));
+  const keys = ownKeysSafely(value);
+  return keys !== null && !keys.some((key) => POLLUTING_KEYS.includes(key));
+}
+
+/**
+ * Whether a target is a plain object naming exactly one of the three subject
+ * keys with an id-slug ref; one enumeration, O(own keys), trap-guarded.
+ */
+function isWellFormedTarget(target: unknown): boolean {
+  if (target === null || typeof target !== 'object' || Array.isArray(target)) {
+    return false;
+  }
+  if (!hasNoPollutingKeys(target as Record<string, unknown>)) {
+    return false;
+  }
+  const keys = ownKeysSafely(target);
+  if (keys === null || keys.length !== 1) {
+    return false;
+  }
+  const key = keys[0];
+  if (key !== 'attemptId' && key !== 'workOrderId' && key !== 'runId') {
+    return false;
+  }
+  return isIdSlug(readDataField(target, key));
 }
 
 /**
  * Validate the fields the notices read off a plain snapshot of a request
- * record and return it narrowed, or null. Every check is O(own keys) or a
- * bounded byte/length check before a regex; the snapshot already refused
- * getters, proxies and holes. The target is validated as a plain object
- * here; which single key it must name is decided by
- * `buildRequestStalledAttentionBody`, so a stalled request with a malformed
- * target reaches that function's `invalid-target` refusal.
+ * record and return it narrowed, or null. Every field is read through its
+ * own property descriptor (never a getter) and every enumeration is
+ * trap-guarded, so a hostile record is refused with null instead of a
+ * throw; each check is O(own keys) or a bounded byte/length check before a
+ * regex. The target is validated in full here — a plain object naming
+ * exactly one subject key with an id-slug ref — so a claimed record with a
+ * malformed target or target id is refused as `invalid-request-record`
+ * rather than passing validation and emitting a notification; which
+ * subject kind the key names is decided by
+ * `buildRequestStalledAttentionBody`, which keeps the `invalid-target`
+ * refusal as defence in depth.
  */
 function validateRequestRecordSnapshot(value: unknown): OrchestratorRequestRecord | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -179,26 +252,24 @@ function validateRequestRecordSnapshot(value: unknown): OrchestratorRequestRecor
   if (!hasNoPollutingKeys(record)) {
     return null;
   }
-  if (!isIdSlug(record.requestId) || !isIdSlug(record.projectId)) {
+  if (!isIdSlug(readDataField(record, 'requestId')) || !isIdSlug(readDataField(record, 'projectId'))) {
     return null;
   }
+  const state = readDataField(record, 'state');
   if (
-    typeof record.state !== 'string' ||
-    !(ORCHESTRATOR_REQUEST_STATES as readonly string[]).includes(record.state)
+    typeof state !== 'string' ||
+    !(ORCHESTRATOR_REQUEST_STATES as readonly string[]).includes(state)
   ) {
     return null;
   }
+  const kind = readDataField(record, 'kind');
   if (
-    typeof record.kind !== 'string' ||
-    !(ORCHESTRATOR_REQUEST_KINDS as readonly string[]).includes(record.kind)
+    typeof kind !== 'string' ||
+    !(ORCHESTRATOR_REQUEST_KINDS as readonly string[]).includes(kind)
   ) {
     return null;
   }
-  const target = record.target;
-  if (target === null || typeof target !== 'object' || Array.isArray(target)) {
-    return null;
-  }
-  if (!hasNoPollutingKeys(target as Record<string, unknown>)) {
+  if (!isWellFormedTarget(readDataField(record, 'target'))) {
     return null;
   }
   return record as unknown as OrchestratorRequestRecord;
