@@ -1285,13 +1285,10 @@ bounded_contexts:
         entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
         value_objects: [Role]
       application:
-        use_cases: [GrantOperatorAccessUseCase, CreateOrganizationUseCase]
+        use_cases: [GrantOperatorAccessUseCase, CreateOrganizationUseCase, StoreTenantKeyUseCase]
         ports:
-          in: [CreateOrganizationPort]
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, AdmissionGateReaderPort]
-        use_cases: [GrantOperatorAccessUseCase, StoreTenantKeyUseCase]
-          in: [StoreTenantKeyPort]
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, TenantDataKeyRepositoryPort]
+          in: [CreateOrganizationPort, StoreTenantKeyPort]
+          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, AdmissionGateReaderPort, TenantDataKeyRepositoryPort]
       infrastructure:
         adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter, ForgeInstallationRepositoryAdapter]
     contracts:
