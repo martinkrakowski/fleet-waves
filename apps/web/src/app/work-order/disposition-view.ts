@@ -321,7 +321,14 @@ export type DispositionResponseParse =
       readonly revision: number;
     }
   | { readonly kind: "rejected"; readonly reason: string }
-  | { readonly kind: "error"; readonly reason: string };
+  | { readonly kind: "error"; readonly reason: string }
+  /**
+   * The transport failed after the request was sent (a timeout or a lost
+   * response): the API may or may not have committed the write. This is
+   * deliberately not an `error`: an `error` names an outcome the API
+   * answered, and an ambiguous result is never rendered as "not recorded".
+   */
+  | { readonly kind: "unknown"; readonly reason: string };
 
 interface PropRead {
   readonly present: boolean;

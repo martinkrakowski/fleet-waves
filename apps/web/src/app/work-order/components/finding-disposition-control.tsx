@@ -5,7 +5,10 @@
  * finding disposition through the same-origin write proxy, behind an explicit
  * `AlertBox` confirmation. Nothing writes on click alone, form values survive
  * a refusal, and no state changes optimistically: the typed outcome envelope
- * decides what the banner reports.
+ * decides what the banner reports. An ambiguous outcome (a timeout or a lost
+ * response after the request was sent) is reported as unknown, never as
+ * "not recorded", and locks the control: a fresh attempt could mint a new id
+ * and append a duplicate disposition to the recorded history.
  */
 
 import { useState } from "react";
@@ -51,10 +54,22 @@ export function FindingDispositionControl({
   const [refusal, setRefusal] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<OutcomeBannerState | null>(null);
+  /**
+   * The one disposition id for the confirmed attempt. It is minted when the
+   * confirmation opens and reused by the submission itself, so a retried
+   * build never mints a second identity for the same intent.
+   */
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  /**
+   * Set when a submission ends with an unknown outcome (a timeout or a lost
+   * response): the API may already have committed, and resubmitting would
+   * append a second disposition to the history. The control locks itself.
+   */
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
 
   const disposal = canDisposeOnAssessment(assessmentState);
 
-  function buildRequest() {
+  function buildRequest(id: string) {
     return buildDispositionRequest({
       assessmentId,
       findingId,
@@ -63,24 +78,28 @@ export function FindingDispositionControl({
       reason,
       evidenceRef,
       recordedAtIso: new Date().toISOString(),
-      id: mintDispositionId(),
+      id,
     });
   }
 
   function openConfirmation(): void {
     // Validate before anything opens: an invalid form never reaches the
     // AlertBox and never sends a request.
-    const request = buildRequest();
+    const id = attemptId ?? mintDispositionId();
+    const request = buildRequest(id);
     if (!request.ok) {
       setRefusal(request.reason);
       return;
     }
     setRefusal(null);
+    setAttemptId(id);
     setOpen(true);
   }
 
   async function onConfirm(): Promise<void> {
-    const request = buildRequest();
+    const id = attemptId ?? mintDispositionId();
+    setAttemptId(id);
+    const request = buildRequest(id);
     if (!request.ok) {
       setRefusal(request.reason);
       setOpen(false);
@@ -97,14 +116,19 @@ export function FindingDispositionControl({
       });
       parsed =
         !result.ok && result.status === null
-          ? { kind: "error", reason: result.error }
+          ? // The transport failed without an HTTP answer: a timeout or a
+            // lost response. The API may or may not have committed, so this
+            // is an unknown outcome, never a definite failure.
+            { kind: "unknown", reason: result.error }
           : parseDispositionResponse(
               result.status,
               result.ok ? result.body : (result.body ?? { error: result.error }),
             );
     } catch (error) {
+      // A thrown transport failure is the same ambiguity as a lost response:
+      // the request may have been sent, so the outcome is unknown.
       parsed = {
-        kind: "error",
+        kind: "unknown",
         reason:
           error instanceof Error && error.message.length > 0
             ? error.message
@@ -120,6 +144,16 @@ export function FindingDispositionControl({
         title: "Disposition recorded",
         detail: `Assessment ${parsed.assessmentId} is now ${parsed.state} at revision ${parsed.revision}.`,
       });
+    } else if (parsed.kind === "unknown") {
+      // An ambiguous result is never labelled "not recorded": the write may
+      // already be in the history. Lock the control so no fresh attempt can
+      // mint a new id and append a duplicate disposition.
+      setOutcomeUnknown(true);
+      setOutcome({
+        tone: "danger",
+        title: "The disposition outcome is unknown",
+        detail: `${parsed.reason} The connection failed after the request was sent, so the disposition may or may not have been recorded. This control is locked for this finding: submitting again could record the disposition twice. Check the refreshed timeline, which shows the recorded truth.`,
+      });
     } else {
       setOutcome({
         tone: "danger",
@@ -134,6 +168,10 @@ export function FindingDispositionControl({
       // The record may have changed server-side; re-read it, never patch it.
       void router.refresh();
     }
+    if (parsed.kind !== "unknown") {
+      // A definite outcome closes this attempt: the next one mints a fresh id.
+      setAttemptId(null);
+    }
   }
 
   const copy = confirmCopy({ findingId, candidateHeadSha, assessmentId, state });
@@ -142,79 +180,88 @@ export function FindingDispositionControl({
     <div className={styles.dispositionControl}>
       <p className={styles.dispositionTitle}>Record a disposition</p>
       {disposal.allowed ? (
-        <>
-          <div className={styles.dispositionForm}>
-            <Select
-              id={`disposition-state-${findingId}`}
-              label="Disposition state"
-              value={state}
-              onChange={(event) =>
-                setState(event.target.value as DispositionStateChoice)
-              }
+        outcomeUnknown ? (
+          <p className={styles.dispositionRefusal} role="alert">
+            A previous submission for this finding ended with an unknown
+            outcome; it may already be recorded. Submitting again could record
+            the disposition twice, so this control is locked — check the
+            refreshed timeline for the recorded truth.
+          </p>
+        ) : (
+          <>
+            <div className={styles.dispositionForm}>
+              <Select
+                id={`disposition-state-${findingId}`}
+                label="Disposition state"
+                value={state}
+                onChange={(event) =>
+                  setState(event.target.value as DispositionStateChoice)
+                }
+              >
+                {DISPOSITION_STATES.map((choice) => (
+                  <option key={choice} value={choice}>
+                    {choice}
+                  </option>
+                ))}
+              </Select>
+              <label
+                className={styles.dispositionLabel}
+                htmlFor={`disposition-reason-${findingId}`}
+              >
+                Reason
+              </label>
+              <textarea
+                id={`disposition-reason-${findingId}`}
+                className={styles.dispositionInput}
+                rows={2}
+                maxLength={2000}
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+              />
+              <label
+                className={styles.dispositionLabel}
+                htmlFor={`disposition-evidence-${findingId}`}
+              >
+                Evidence reference
+              </label>
+              <input
+                id={`disposition-evidence-${findingId}`}
+                className={styles.dispositionInput}
+                type="text"
+                maxLength={512}
+                value={evidenceRef}
+                onChange={(event) => setEvidenceRef(event.target.value)}
+              />
+            </div>
+            {refusal !== null ? (
+              <p className={styles.dispositionRefusal} role="alert">
+                {refusal}
+              </p>
+            ) : null}
+            <div className={styles.dispositionRow}>
+              <Button variant="outline" onClick={openConfirmation}>
+                Record disposition…
+              </Button>
+            </div>
+            <AlertBox
+              open={open}
+              tone="neutral"
+              title={copy.title}
+              confirmLabel="Record disposition"
+              confirmDisabled={submitting}
+              onConfirm={() => void onConfirm()}
+              onCancel={() => {
+                if (!submitting) {
+                  setOpen(false);
+                }
+              }}
             >
-              {DISPOSITION_STATES.map((choice) => (
-                <option key={choice} value={choice}>
-                  {choice}
-                </option>
-              ))}
-            </Select>
-            <label
-              className={styles.dispositionLabel}
-              htmlFor={`disposition-reason-${findingId}`}
-            >
-              Reason
-            </label>
-            <textarea
-              id={`disposition-reason-${findingId}`}
-              className={styles.dispositionInput}
-              rows={2}
-              maxLength={2000}
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-            />
-            <label
-              className={styles.dispositionLabel}
-              htmlFor={`disposition-evidence-${findingId}`}
-            >
-              Evidence reference
-            </label>
-            <input
-              id={`disposition-evidence-${findingId}`}
-              className={styles.dispositionInput}
-              type="text"
-              maxLength={512}
-              value={evidenceRef}
-              onChange={(event) => setEvidenceRef(event.target.value)}
-            />
-          </div>
-          {refusal !== null ? (
-            <p className={styles.dispositionRefusal} role="alert">
-              {refusal}
-            </p>
-          ) : null}
-          <div className={styles.dispositionRow}>
-            <Button variant="outline" onClick={openConfirmation}>
-              Record disposition…
-            </Button>
-          </div>
-          <AlertBox
-            open={open}
-            tone="neutral"
-            title={copy.title}
-            confirmLabel="Record disposition"
-            confirmDisabled={submitting}
-            onConfirm={() => void onConfirm()}
-            onCancel={() => {
-              if (!submitting) {
-                setOpen(false);
-              }
-            }}
-          >
-            <p>{copy.does}</p>
-            <p>{copy.doesNot}</p>
-            <p>{copy.routeNote}</p>
-          </AlertBox>
-        </>
+              <p>{copy.does}</p>
+              <p>{copy.doesNot}</p>
+              <p>{copy.routeNote}</p>
+            </AlertBox>
+          </>
+        )
       ) : (
         <div className={styles.dispositionRow}>
           <Button variant="outline" disabled aria-disabled="true">
