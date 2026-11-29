@@ -131,6 +131,19 @@ describe("buildMeterReadModel", () => {
     expect(reads).toBe(0);
   });
 
+  it("refuses an organizationId carrying a trailing line terminator, expected or on a row", () => {
+    expect(buildMeterReadModel(`${ORG}\n`, [])).toEqual({
+      ok: false,
+      reason: "invalid-organization-id",
+    });
+    expect(
+      buildMeterReadModel(ORG, [row({ organizationId: `${ORG}\n` })]),
+    ).toEqual({
+      ok: false,
+      reason: "invalid-organization-id",
+    });
+  });
+
   it("returns a fully frozen empty model for an empty days array", () => {
     const result = buildMeterReadModel(ORG, []);
     expect(result).toEqual({
