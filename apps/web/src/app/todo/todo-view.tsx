@@ -63,7 +63,9 @@ export function TodoView({ data }: { data: TodoData }) {
 
 const FILTER_ALL = "all";
 
-function TodoListed({ list }: { list: OwnerTodoList }) {
+function TodoListed({
+  list,
+}: Readonly<{ list: OwnerTodoList }>) {
   useChangeSignals({ kinds: TODO_SIGNAL_KINDS, enabled: true });
   const [filter, setFilter] = useState<TodoFilter>(DEFAULT_TODO_FILTER);
   const header = readTodoListHeader(list);
@@ -95,7 +97,7 @@ function TodoListed({ list }: { list: OwnerTodoList }) {
           Unread sources: {unread.join(", ")}
         </p>
       ) : null}
-      <div className={classes.toolbar} role="group" aria-label="To-do filters">
+      <fieldset className={classes.toolbar} aria-label="To-do filters">
         <label className={classes.filterField}>
           <span>Project</span>
           <select
@@ -148,7 +150,7 @@ function TodoListed({ list }: { list: OwnerTodoList }) {
         >
           Reset filters
         </button>
-      </div>
+      </fieldset>
       {vm.unreadable ? (
         <p className={classes.muted}>The to-do list could not be read.</p>
       ) : null}

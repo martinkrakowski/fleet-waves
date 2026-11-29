@@ -121,12 +121,13 @@ const TODO_KINDS: readonly OwnerTodoKind[] = [
   "backup",
   "other",
 ];
-const CLOSED_BY_VALUES: readonly OwnerTodoClosedBy[] = [
+const TODO_KIND_SET: ReadonlySet<string> = new Set(TODO_KINDS);
+const CLOSED_BY_VALUES: ReadonlySet<string> = new Set<OwnerTodoClosedBy>([
   "owner",
   "merge-observed",
   "recorded-choice",
   "answer",
-];
+]);
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -156,7 +157,7 @@ export function readTodoEntry(raw: unknown): OwnerTodoEntry | null {
   if (origin !== "owner-item" && origin !== "question") return null;
   if (!isNonEmptyString(id) || !isNonEmptyString(sinceIso)) return null;
   if (!isStringOrNull(projectId) || !isStringOrNull(subject)) return null;
-  if (typeof kind !== "string" || !TODO_KINDS.includes(kind as OwnerTodoKind)) {
+  if (typeof kind !== "string" || !TODO_KIND_SET.has(kind)) {
     return null;
   }
   if (typeof ageDays !== "number" || !Number.isFinite(ageDays) || ageDays < 0) {
@@ -165,7 +166,7 @@ export function readTodoEntry(raw: unknown): OwnerTodoEntry | null {
   if (typeof gating !== "boolean") return null;
   if (
     typeof closedBy !== "string" ||
-    !CLOSED_BY_VALUES.includes(closedBy as OwnerTodoClosedBy)
+    !CLOSED_BY_VALUES.has(closedBy)
   ) {
     return null;
   }
@@ -211,7 +212,7 @@ export function readTodoFilter(raw: unknown): TodoFilter {
   if (r === null) return { ...DEFAULT_TODO_FILTER };
   const project = isNonEmptyString(r.project) ? r.project : "all";
   const kind =
-    typeof r.kind === "string" && TODO_KINDS.includes(r.kind as OwnerTodoKind)
+    typeof r.kind === "string" && TODO_KIND_SET.has(r.kind)
       ? (r.kind as OwnerTodoKind)
       : "all";
   return { project, kind };
@@ -294,7 +295,7 @@ export function todoProjectOptions(entries: unknown): string[] {
     const entry = readTodoEntry(item);
     if (entry !== null && entry.projectId !== null) ids.add(entry.projectId);
   }
-  return [...ids].sort();
+  return [...ids].sort((a, b) => a.localeCompare(b));
 }
 
 export const TODO_KIND_OPTIONS = TODO_KINDS;
@@ -305,6 +306,27 @@ export interface TodoListHeader {
   readonly complete: boolean;
   readonly parksWithoutItem: number | null;
   readonly unreadSources: readonly string[];
+}
+
+const SOURCE_FIELDS = [
+  "source",
+  "repository",
+  "readAtIso",
+  "status",
+  "reason",
+] as const;
+
+/** Names of the sources whose status is "not-read"; null when the list is unreadable. */
+function readUnreadSources(sources: readonly unknown[] | null): string[] | null {
+  if (sources === null) return null;
+  const unread: string[] = [];
+  for (const item of sources) {
+    const src = snapshotPlainRecord(item, SOURCE_FIELDS);
+    if (src?.status === "not-read" && typeof src.source === "string") {
+      unread.push(src.source);
+    }
+  }
+  return unread;
 }
 
 /** Reads the list envelope through snapshots; `entries` stays raw for todoViewModel. */
@@ -318,39 +340,16 @@ export function readTodoListHeader(list: unknown): TodoListHeader {
     "parksWithoutItem",
     "entries",
   ]);
-  const unread: string[] = [];
-  let complete = false;
-  if (r !== null && r.complete === true) complete = true;
-  const sources = r === null ? null : snapshotPlainArray(r.sources);
-  if (sources === null) {
-    complete = false;
-  } else {
-    for (const item of sources) {
-      const src = snapshotPlainRecord(item, [
-        "source",
-        "repository",
-        "readAtIso",
-        "status",
-        "reason",
-      ]);
-      if (
-        src !== null &&
-        src.status === "not-read" &&
-        typeof src.source === "string"
-      ) {
-        unread.push(src.source);
-      }
-    }
-  }
+  const unread = readUnreadSources(r === null ? null : snapshotPlainArray(r.sources));
   const entries: unknown = r === null ? undefined : r.entries;
   const rows = snapshotPlainArray(entries);
   const parks = r === null ? null : r.parksWithoutItem;
   return {
     entries,
     rowCount: rows === null ? 0 : rows.length,
-    complete,
+    complete: r?.complete === true && unread !== null,
     parksWithoutItem:
       typeof parks === "number" && Number.isFinite(parks) ? parks : null,
-    unreadSources: unread,
+    unreadSources: unread ?? [],
   };
 }
