@@ -3,6 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryWakeDeliveryLedgerAdapter } from '../InMemoryWakeDeliveryLedgerAdapter.adapter.js';
 
 describe('InMemoryWakeDeliveryLedgerAdapter', () => {
+  it('refuses a capacity that is not a positive safe integer, so the bound cannot be switched off', () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 1.5]) {
+      expect(() => new InMemoryWakeDeliveryLedgerAdapter(bad)).toThrow(RangeError);
+    }
+  });
+
   it('never evicts a pending claim: a ledger full of pending claims rejects the new claim and still suppresses the pending pair', async () => {
     const ledger = new InMemoryWakeDeliveryLedgerAdapter(2);
     expect(await ledger.claimDelivery('org-1', 'a')).toBe(true);

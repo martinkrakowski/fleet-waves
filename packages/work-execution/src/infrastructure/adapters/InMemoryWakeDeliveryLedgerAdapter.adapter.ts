@@ -25,7 +25,11 @@ export class InMemoryWakeDeliveryLedgerAdapter implements WakeDeliveryLedgerPort
   /** Claims whose wake posted, oldest first; evicted first on overflow. */
   private readonly committed = new Set<string>();
 
-  constructor(private readonly maxEntries: number = MAX_LEDGER_ENTRIES) {}
+  constructor(private readonly maxEntries: number = MAX_LEDGER_ENTRIES) {
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError('wake ledger capacity must be a positive safe integer');
+    }
+  }
 
   async claimDelivery(organizationId: string, deliveryId: string): Promise<boolean> {
     const key = ledgerKey(organizationId, deliveryId);
