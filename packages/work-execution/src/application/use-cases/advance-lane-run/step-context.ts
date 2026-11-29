@@ -102,7 +102,7 @@ export async function performEnter(ctx: AdvanceStepContext,
     const saved = await saveOrRefuse(ctx,
       // AB-TP4A/AB-TP4B: leaving a park clears it; so does a state exit with
       // an outstanding review-transport retry for a different step.
-      { ...record, parked: null, reviewTransportRetry: staleRetry ? null : record.reviewTransportRetry, revision: record.revision + 1 },
+      { ...record, parked: null, reviewTransportRetry: staleRetry ? null : (record.reviewTransportRetry ?? null), revision: record.revision + 1 },
       request,
     );
     if (!saved.ok) {
