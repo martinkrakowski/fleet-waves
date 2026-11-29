@@ -391,16 +391,32 @@ describe('FC3M outside-tenant admission canary', () => {
       configurable: true,
     });
     const { useCase, repo } = wire(gateReaderReturning(gate));
-    const outcome = await useCase.createOrganization(makeOrganizationRecord('getter-org'));
-    expect(getterRuns).toEqual([]);
-    expect(assertRefusal(outcome)).toEqual({ reason: 'gate-invalid', gateReason: 'invalid-gate' });
-    await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+    // The throwing-getter hostile gate is exercised against every matrix
+    // organisation id, not a single fixed id.
+    expect(NON_DEFAULT_ORGANIZATION_IDS.length).toBeGreaterThanOrEqual(20);
+    for (const organizationId of NON_DEFAULT_ORGANIZATION_IDS) {
+      expect(ORGANIZATION_ID_PATTERN.test(organizationId)).toBe(true);
+      expect(organizationId).not.toBe(DEFAULT_ORGANIZATION_ID);
+      const outcome = await useCase.createOrganization(makeOrganizationRecord(organizationId));
+      expect(getterRuns, organizationId).toEqual([]);
+      expect(assertRefusal(outcome), organizationId).toEqual({
+        reason: 'gate-invalid',
+        gateReason: 'invalid-gate',
+      });
+      await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+    }
   });
 
   it('refuses Proxy, array-like, enormous length, and prototype-polluting keys on gate record', async () => {
     const repo = new OrganizationRepositoryAdapter({ stateDir: tempDir });
     const proxyGate = new Proxy({ ...openGate }, {});
-    for (const [name, gate, gateReason] of [
+    // Each hostile shape is exercised against every matrix organisation id,
+    // not a single fixed id.
+    expect(NON_DEFAULT_ORGANIZATION_IDS.length).toBeGreaterThanOrEqual(20);
+    for (const organizationId of NON_DEFAULT_ORGANIZATION_IDS) {
+      expect(ORGANIZATION_ID_PATTERN.test(organizationId)).toBe(true);
+      expect(organizationId).not.toBe(DEFAULT_ORGANIZATION_ID);
+      for (const [name, gate, gateReason] of [
       ['Proxy root', proxyGate, 'invalid-gate'],
       ['array-like root', { length: 1 }, 'invalid-gate'],
       ['enormous length root', { length: 1_000_000_000 }, 'invalid-gate'],
@@ -419,9 +435,13 @@ describe('FC3M outside-tenant admission canary', () => {
         admissionGateReader: gateReaderReturning(gate),
         isProxy,
       });
-      const outcome = await wired.createOrganization(makeOrganizationRecord('hostile-shape-org'));
-      expect(assertRefusal(outcome), name).toEqual({ reason: 'gate-invalid', gateReason });
+      const outcome = await wired.createOrganization(makeOrganizationRecord(organizationId));
+      expect(assertRefusal(outcome), `${name} with organizationId ${organizationId}`).toEqual({
+        reason: 'gate-invalid',
+        gateReason,
+      });
       await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+      }
     }
   });
 
