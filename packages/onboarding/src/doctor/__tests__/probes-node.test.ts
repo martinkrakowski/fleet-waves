@@ -1621,6 +1621,39 @@ describe('createNodeDoctorProbes untrusted gh candidates, seat and model list', 
   });
 });
 
+describe('createNodeDoctorProbes gateToolchain (AB-CB17A)', () => {
+  it('runs the toolchain command through the ssh executor with the probe budget', async () => {
+    const fake = fakeExecutor({ stdout: 'node=v22.1.0\nyarn=4.12.0\n' });
+    const probes = createNodeDoctorProbes({ localExecutor: fake.executor });
+    await expect(probes.gateToolchain!('lane-host', '/srv/worktrees')).resolves.toMatchObject({
+      outcome: 'pass',
+      nodeVersion: 'v22.1.0',
+      yarnVersion: '4.12.0',
+    });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.argv.slice(0, 7)).toEqual([
+      'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'lane-host', '--',
+    ]);
+    expect(fake.calls[0]?.options?.timeoutMs).toBe(10_000);
+  });
+
+  it('answers unknown without spawning for local, an unsafe alias or an exhausted budget', async () => {
+    const fake = fakeExecutor({ stdout: 'node=v22.1.0\nyarn=4.12.0\n' });
+    const probes = createNodeDoctorProbes({ localExecutor: fake.executor });
+    await expect(probes.gateToolchain!('local', '/srv/worktrees')).resolves.toMatchObject({ outcome: 'unknown' });
+    await expect(probes.gateToolchain!('-dash', '/srv/worktrees')).resolves.toMatchObject({ outcome: 'unknown' });
+    const budgeted = createNodeDoctorProbes({ localExecutor: fake.executor, timeoutMs: 0 });
+    await expect(budgeted.gateToolchain!('lane-host', '/srv/worktrees')).resolves.toMatchObject({ outcome: 'unknown' });
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('reports fail when the remote shell finds no yarn', async () => {
+    const fake = fakeExecutor({ exitCode: 127, stdout: 'MISSING:yarn:127\n' });
+    const probes = createNodeDoctorProbes({ localExecutor: fake.executor });
+    await expect(probes.gateToolchain!('lane-host', '/srv/worktrees')).resolves.toMatchObject({ outcome: 'fail' });
+  });
+});
+
 describe('createNodeDoctorProbes diskQuotaUsage (OPQ1)', () => {
   it('pins the fixed file path and the parse budget', () => {
     expect(DISK_QUOTA_FILE).toBe('/etc/fleet/disk-quota-bytes');
