@@ -200,7 +200,7 @@ function makeUseCase(
   records: readonly MergeQueueEntryRecord[] = [makeEntry()],
   options: { spendClockOnKey?: string } = {},
 ): { useCase: RunMergePassUseCase; journal: LaneRunJournalAdapter; request: RunMergePassRequest } {
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
   // The budget test flips the pass clock the moment the already-merged key
   // is looked up, so only the lookup's own guard can still see a spent
@@ -958,7 +958,7 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
         return true;
       },
     };
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
     const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
@@ -1046,7 +1046,7 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action entry-failed when the journal read throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
     const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
@@ -1080,7 +1080,7 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action with the refusal reason when the would-merge append is refused', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
     const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
@@ -1119,7 +1119,7 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action entry-failed when the journal append throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
     const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),

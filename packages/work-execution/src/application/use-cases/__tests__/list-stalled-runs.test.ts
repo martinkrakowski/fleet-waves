@@ -40,7 +40,7 @@ async function seed(repo: LaneRunRepositoryAdapter, journal: LaneRunJournalAdapt
 describe('ListStalledRunsUseCase (PT1a)', () => {
   it('lists id, class, age and work order, oldest first, with the threshold it used', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(repo, journal, RUN_B, 'wo-fleet-v2-co14b-2026-11-06', '2026-11-06T20:00:00.000Z', undefined);
     await seed(repo, journal, RUN_A, 'wo-fleet-v2-rv4-2026-11-06', '2026-11-06T19:00:00.000Z', 'blocker');
     const result = await new ListStalledRunsUseCase({ runRepo: repo, runJournal: journal, stallAfterMinutes: 45 }).listStalledRuns({ nowIso: NOW });
@@ -56,7 +56,7 @@ describe('ListStalledRunsUseCase (PT1a)', () => {
 
   it('lists a non-parked gating run as an idle row without a class', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const created = LaneRun.create({
       version: 1,
       runId: RUN_C,
@@ -97,7 +97,7 @@ describe('ListStalledRunsUseCase (PT1a)', () => {
 
   it('defaults the threshold to 30 and lists nothing under it', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(repo, journal, RUN_A, 'wo-fleet-v2-rv4-2026-11-06', '2026-11-06T20:45:00.000Z', 'blocker');
     const result = await new ListStalledRunsUseCase({ runRepo: repo, runJournal: journal }).listStalledRuns({ nowIso: NOW });
     expect(result).toEqual({ outcome: 'listed', stallAfterMinutes: 30, stalled: [] });
@@ -105,7 +105,7 @@ describe('ListStalledRunsUseCase (PT1a)', () => {
 
   it('refuses a malformed clock and an unreadable store as typed values', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const useCase = new ListStalledRunsUseCase({ runRepo: repo, runJournal: journal });
     expect(await useCase.listStalledRuns({ nowIso: 'yesterday' })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     expect(await useCase.listStalledRuns(null as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });

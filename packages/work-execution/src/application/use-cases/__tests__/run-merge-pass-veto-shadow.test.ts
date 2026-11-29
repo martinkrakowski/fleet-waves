@@ -222,7 +222,7 @@ function vetoAdviceFake(
 }
 
 function journalFake(): LaneRunJournalAdapter {
-  return new LaneRunJournalAdapter();
+  return new LaneRunJournalAdapter({ verifyFence: async () => null });
 }
 
 const greenForge: ReadForgeMergeResult = {

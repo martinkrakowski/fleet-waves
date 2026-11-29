@@ -49,6 +49,7 @@ export * from "./PreparePullRequestFeedbackFixPort.in-port.js";
 export * from "./PreviewSeatSelectionPort.in-port.js";
 export * from "./ProbeProjectPort.in-port.js";
 export * from "./PublishSnapshotSectionPort.in-port.js";
+export * from "./ReadOwnerTodoPort.in-port.js";
 export * from "./ReadSeatCatalogPort.in-port.js";
 export * from "./ReapLaneWorktreesPort.in-port.js";
 export * from "./ReapOrphanReservationsPort.in-port.js";

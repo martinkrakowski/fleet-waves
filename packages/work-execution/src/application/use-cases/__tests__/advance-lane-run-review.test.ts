@@ -295,7 +295,7 @@ async function makeHarness(
   } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const reviewRequests: ReviewRequest[] = [];
@@ -2628,7 +2628,7 @@ describe('fix prepare reads the archived failed gate tails (GD2)', () => {
 
   async function makeFixHarness(archive: EvidenceArchivePort | undefined): Promise<FixPrepareDeps> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const runJournal = new LaneRunJournalAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const minter = makeUlidMinter();
