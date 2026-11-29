@@ -19,8 +19,6 @@ import type {
   CommandRunResult,
 } from '../../ports/out/CommandExecutorPort.out-port.js';
 import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.out-port.js';
-import type { SpendBudgetPort } from '../../ports/out/SpendBudgetPort.out-port.js';
-import { providerOfModel } from '../../../domain/spend-ledger.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import { AttemptArtifactAdapter } from '../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
@@ -304,11 +302,7 @@ describe('dispatch through the real adapters recomputes the frozen brief digest 
     return { runner, startCalls };
   }
 
-  function makeRealDispatchSetup(
-    repoPath: string,
-    runner: ExecutionRunnerPort,
-    spendBudget?: SpendBudgetPort,
-  ) {
+  function makeRealDispatchSetup(repoPath: string, runner: ExecutionRunnerPort) {
     const workOrderRepo = makeWorkOrderRepo();
     const attempts = new Map<string, AttemptRecord>();
     const attemptRepo: AttemptRepositoryPort & { attempts: Map<string, AttemptRecord> } = {
@@ -334,7 +328,6 @@ describe('dispatch through the real adapters recomputes the frozen brief digest 
       workspace: new WorkspaceAdapter({ executor: new LocalExecutor() }),
       runner,
       artifactPort: new AttemptArtifactAdapter({ executor: new LocalExecutor() }),
-      ...(spendBudget !== undefined ? { spendBudget } : {}),
     });
     return { attemptRepo, journal, runner, useCase };
   }
@@ -408,59 +401,6 @@ describe('dispatch through the real adapters recomputes the frozen brief digest 
 
     expect(result.outcome).toBe('started');
     expect(startCalls).toHaveLength(1);
-  });
-
-  it('a provider whose metered spend equals its cap is refused budget-exhausted before any runner start', { timeout: 30000 }, async () => {
-    const { repoPath, head } = await createTempGitWorktree();
-    const prepared = await prepareRealBrief(repoPath, head);
-    const { runner, startCalls } = makeStartedRunner();
-    const checks: unknown[] = [];
-    const spendBudget: SpendBudgetPort = {
-      async checkProvider(input) {
-        checks.push(input);
-        return { allowed: false, reason: 'budget-exhausted' as const };
-      },
-    };
-    const { attemptRepo, journal, useCase } = makeRealDispatchSetup(repoPath, runner, spendBudget);
-
-    const result = await useCase.dispatchAttempt(realDispatchRequest(repoPath, head, prepared));
-
-    expect(result).toEqual({ outcome: 'refused', reason: 'budget-exhausted' });
-    // The check is made exactly at the seat's effective model's provider,
-    // at the request's canonical instant.
-    expect(checks).toEqual([
-      { provider: providerOfModel('implementer-model'), nowIso: '2026-10-15T08:00:00.000Z' },
-    ]);
-    expect(startCalls).toHaveLength(0);
-    expect(attemptRepo.attempts.size).toBe(0);
-    expect(
-      journal.entries.some(
-        (entry) => entry.action === 'dispatch' && entry.status === 'refused' && (entry.detail ?? '').includes('budget-exhausted'),
-      ),
-    ).toBe(true);
-  });
-
-  it('a budget-unknown spend check refuses dispatch and never starts the runner', { timeout: 30000 }, async () => {
-    const { repoPath, head } = await createTempGitWorktree();
-    const prepared = await prepareRealBrief(repoPath, head);
-    const { runner, startCalls } = makeStartedRunner();
-    const spendBudget: SpendBudgetPort = {
-      async checkProvider() {
-        return { allowed: false, reason: 'budget-unknown' as const };
-      },
-    };
-    const { attemptRepo, journal, useCase } = makeRealDispatchSetup(repoPath, runner, spendBudget);
-
-    const result = await useCase.dispatchAttempt(realDispatchRequest(repoPath, head, prepared));
-
-    expect(result).toEqual({ outcome: 'refused', reason: 'budget-unknown' });
-    expect(startCalls).toHaveLength(0);
-    expect(attemptRepo.attempts.size).toBe(0);
-    expect(
-      journal.entries.some(
-        (entry) => entry.action === 'dispatch' && entry.status === 'refused' && (entry.detail ?? '').includes('budget-unknown'),
-      ),
-    ).toBe(true);
   });
 
   it('refuses when the frozen prose is edited after prepare, saving nothing and starting no runner', { timeout: 30000 }, async () => {

@@ -39,6 +39,48 @@ export interface SpendBudgetAdapterOptions {
 /** An identifier a budget's provider must carry; never free text, never a secret shape. */
 const PROVIDER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
+/**
+ * Validate the ledger's response envelope before any property is read: a
+ * non-Proxy plain object whose own data properties (never accessors) are
+ * `outcome === 'read'` and `rows`, a non-Proxy dense array of at most
+ * `MAX_ENVELOPE_ROWS` entries. Anything else yields null (budget-unknown).
+ * Cost: O(rows), bounded by the row cap.
+ */
+const MAX_ENVELOPE_ROWS = 20_000;
+
+function ownData(target: object, key: string): { readonly value: unknown } | null {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  if (descriptor === undefined || !('value' in descriptor)) {
+    return null;
+  }
+  return { value: descriptor.value };
+}
+
+function readEnvelopeRows(read: unknown): readonly never[] | null {
+  if (typeof read !== 'object' || read === null || types.isProxy(read) || Array.isArray(read)) {
+    return null;
+  }
+  const proto = Object.getPrototypeOf(read);
+  if (proto !== Object.prototype && proto !== null) {
+    return null;
+  }
+  const outcome = ownData(read, 'outcome');
+  const rows = ownData(read, 'rows');
+  if (outcome === null || outcome.value !== 'read' || rows === null) {
+    return null;
+  }
+  const list = rows.value;
+  if (!Array.isArray(list) || types.isProxy(list) || list.length > MAX_ENVELOPE_ROWS) {
+    return null;
+  }
+  for (let i = 0; i < list.length; i += 1) {
+    if (ownData(list, String(i)) === null) {
+      return null;
+    }
+  }
+  return list as unknown as readonly never[];
+}
+
 export class SpendBudgetAdapter implements SpendBudgetPort {
   private readonly ledger: SpendLedgerPort;
   private readonly budgets: ReadonlyMap<string, number>;
@@ -83,10 +125,11 @@ export class SpendBudgetAdapter implements SpendBudgetPort {
       } catch {
         return unknown;
       }
-      if (read.outcome !== 'read') {
+      const rows = readEnvelopeRows(read);
+      if (rows === null) {
         return unknown;
       }
-      const summary = summariseSpendMonth(read.rows, month, types.isProxy);
+      const summary = summariseSpendMonth(rows, month, types.isProxy);
       const budget: ProviderBudget = { provider, monthlyUsd };
       return decideProviderBudget({ budget, summary, isProxy: types.isProxy });
     } catch {

@@ -144,4 +144,38 @@ describe('SpendBudgetAdapter', () => {
     await expect(adapter.checkProvider({ provider: 'openai', nowIso: NOW_ISO })).resolves.toEqual({ allowed: true });
     expect(ledger.readCalls).toBe(1);
   });
+
+  it('a malformed ledger response envelope is refused budget-unknown, never allowed', async () => {
+    const exhausted = [row('attempt-1', 0.025), row('attempt-2', 0.025)];
+    const getterEnvelope = {
+      outcome: 'read',
+      get rows(): SpendLedgerRow[] {
+        return exhausted;
+      },
+    };
+    const holey: SpendLedgerRow[] = [];
+    holey.length = 2;
+    const envelopes: unknown[] = [
+      new Proxy({ outcome: 'read', rows: exhausted }, {}),
+      { outcome: 'read', rows: new Proxy(exhausted, {}) },
+      getterEnvelope,
+      { outcome: 'read' },
+      { outcome: 'read', rows: 'not-an-array' },
+      { outcome: 'read', rows: holey },
+      Object.create({ outcome: 'read', rows: exhausted }),
+      null,
+      [],
+    ];
+    for (const envelope of envelopes) {
+      const ledger = new LedgerFake(() => envelope as SpendLedgerReadMonthResult);
+      const adapter = new SpendBudgetAdapter({
+        ledger: ledger as SpendLedgerPort,
+        budgets: [{ provider: 'openai', monthlyUsd: 0.05 }],
+      });
+      await expect(adapter.checkProvider({ provider: 'openai', nowIso: NOW_ISO })).resolves.toEqual({
+        allowed: false,
+        reason: 'budget-unknown',
+      });
+    }
+  });
 });

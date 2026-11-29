@@ -20,17 +20,7 @@ export interface CollectAttemptArtifactsRequest {
 }
 
 export type CollectAttemptArtifactsResult =
-  | {
-      readonly outcome: 'collected';
-      readonly artifacts: CollectedAttemptArtifacts;
-      /**
-       * Spend ledger gap (CL2 fix round 2): `true` when the collected
-       * attempt's spend row was not recorded — the append refused or failed.
-       * The collection outcome is unchanged; the understated month is named
-       * in the collect journal entry.
-       */
-      readonly spendLedgerGap?: true;
-    }
+  | { readonly outcome: 'collected'; readonly artifacts: CollectedAttemptArtifacts }
   | { readonly outcome: 'refused'; readonly reason: string };
 
 export interface CollectAttemptArtifactsPort {

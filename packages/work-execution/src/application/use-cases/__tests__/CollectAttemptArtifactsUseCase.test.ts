@@ -233,7 +233,6 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(order).toEqual(['save', 'spend']);
     expect(journal.entries.some((entry) => entry.action === 'collect')).toBe(true);
     // A recorded row leaves no gap on the result and none in the journal.
-    expect(Object.hasOwn(result, 'spendLedgerGap')).toBe(false);
     const completed = journal.entries.find((entry) => entry.action === 'collect');
     expect(completed?.detail).not.toContain('spend ledger gap');
   });
@@ -253,7 +252,6 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     if (result.outcome !== 'collected') {
       throw new Error('expected collected');
     }
-    expect(result.spendLedgerGap).toBe(true);
     const completed = journal.entries.find((entry) => entry.action === 'collect');
     expect(completed?.detail).toContain('spend ledger gap: append failed');
   });
@@ -273,7 +271,6 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     if (result.outcome !== 'collected') {
       throw new Error('expected collected');
     }
-    expect(result.spendLedgerGap).toBe(true);
     const completed = journal.entries.find((entry) => entry.action === 'collect');
     expect(completed?.detail).toContain('spend ledger gap: append refused: store-unreadable');
   });

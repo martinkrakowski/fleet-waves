@@ -51,8 +51,6 @@ import type {
 } from '../ports/out/WorkspacePort.out-port.js';
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
-import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
-import { providerOfModel } from '../../domain/spend-ledger.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 
@@ -90,12 +88,6 @@ export interface DispatchAttemptDependencies {
   readonly runnerSelector?: RunnerSelectorPort;
   /** Free-seat check (plan F3): refuses a free or unknown seat when wired. */
   readonly allowedSeats?: AllowedSeatPort;
-  /**
-   * Spend cap check (CL2): checked before any runner start. A configured
-   * monthly cap stops a new attempt at its dispatch boundary; `budget-unknown`
-   * refuses too — an unknown meter never dispatches as allowed.
-   */
-  readonly spendBudget?: SpendBudgetPort;
   /**
    * Optional (PK-1b). When wired, a started session that must be stopped
    * after a second save conflict also terminates the worktree process tree
@@ -861,33 +853,6 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { outcome: 'refused', reason: verdict.reason };
       }
       seatPolicyFlag = verdict.useFreeSeats;
-    }
-
-    // Spend cap (CL2 fix round 2): a configured monthly provider cap is
-    // enforced at the dispatch boundary, before the durable intent and the
-    // runner start. The provider is derived from the effective model exactly
-    // as the ledger row's `provider` was, so the meter and the cap speak the
-    // same key. `budget-unknown` refuses: an unknown meter never dispatches
-    // as allowed.
-    if (this.deps.spendBudget) {
-      const budgetProvider = providerOfModel(effectiveModel);
-      const budget = await this.deps.spendBudget.checkProvider({
-        provider: budgetProvider,
-        nowIso,
-      });
-      if (!budget.allowed) {
-        await appendJournalEntry(this.deps.journal, {
-          attemptId: request.attemptId,
-          workOrderId: request.workOrderId,
-          action: 'dispatch',
-          baseCommit: request.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'refused',
-          sessionId: null,
-          detail: `Provider spend budget refused dispatch: provider ${budgetProvider}, model ${effectiveModel}, reason: ${budget.reason}`,
-        });
-        return { outcome: 'refused', reason: budget.reason };
-      }
     }
 
     // Durable intent first: the journal records the dispatch before the

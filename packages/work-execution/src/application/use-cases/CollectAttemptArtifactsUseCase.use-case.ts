@@ -67,8 +67,7 @@ export interface CollectAttemptArtifactsDependencies {
    * Optional (CL2). When wired with an `append`, one spend ledger row is
    * written after the collected attempt is saved. A failing or throwing
    * spend ledger never changes the collection outcome, but it is never
-   * dropped silently: the collected result flags `spendLedgerGap` and the
-   * collect journal entry names the gap.
+   * dropped silently: the collect journal entry names the gap.
    */
   readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
   /**
@@ -305,8 +304,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     // CL2: one spend ledger row per collected attempt, after the save. A
     // failing or throwing spend ledger never changes or fails collection,
     // but it is never dropped silently (fix round 2): a refused or failed
-    // append flags `spendLedgerGap` on the collected result and names the
-    // gap in the collect journal entry, so a later cap check cannot read an
+    // append names the gap in the collect journal entry, so a later cap check cannot read an
     // apparently valid but understated month without anyone knowing.
     let spendLedgerGap: string | undefined;
     if (typeof this.deps.spendLedger?.append === 'function' && typeof this.deps.isProxy === 'function') {
@@ -341,11 +339,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       detail:
         usageDetail + (spendLedgerGap !== undefined ? `; spend ledger gap: ${spendLedgerGap}` : ''),
     });
-    return {
-      outcome: 'collected',
-      artifacts,
-      ...(spendLedgerGap !== undefined ? { spendLedgerGap: true } : {}),
-    };
+    return { outcome: 'collected', artifacts };
   }
 
   async execute(input?: unknown): Promise<CollectAttemptArtifactsResult> {
