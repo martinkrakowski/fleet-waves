@@ -4,3 +4,4 @@ export * from "./ForgeInstallationRepositoryPort.out-port.js";
 export * from "./KmsPort.out-port.js";
 export * from "./MembershipRepositoryPort.out-port.js";
 export * from "./OrganizationRepositoryPort.out-port.js";
+export * from "./TenantDataKeyRepositoryPort.out-port.js";
