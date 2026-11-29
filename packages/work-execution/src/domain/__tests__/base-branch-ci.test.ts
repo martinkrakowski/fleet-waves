@@ -26,7 +26,7 @@ function found(
 function expectUnknown(classification: BaseCiClassification): void {
   expect(classification).toEqual({
     state: 'unknown',
-    holdDispatch: false,
+    holdDispatch: true,
     notice: true,
     headSha: null,
   });
@@ -57,10 +57,10 @@ describe('classifyBaseCi', () => {
     });
   });
 
-  it('returns unknown with notice for undefined, not-found, unavailable, and unknown states', () => {
+  it('returns unknown holding dispatch with a notice for undefined, not-found, unavailable, and unknown states', () => {
     expect(classifyBaseCi(undefined, types.isProxy, 'main')).toEqual({
       state: 'unknown',
-      holdDispatch: false,
+      holdDispatch: true,
       notice: true,
       headSha: null,
     });
@@ -69,7 +69,7 @@ describe('classifyBaseCi', () => {
     expectUnknown(classifyBaseCi(found('detected'), types.isProxy, 'main'));
   });
 
-  it('returns unknown with notice when the found result has a missing, malformed, or mismatched baseBranch', () => {
+  it('returns unknown holding dispatch with a notice when the found result has a missing, malformed, or mismatched baseBranch', () => {
     expectUnknown(classifyBaseCi({ outcome: 'found', headSha: HEAD, state: 'red' }, types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { baseBranch: 'release/x' }), types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { baseBranch: 'MAIN' }), types.isProxy, 'main'));
@@ -82,13 +82,13 @@ describe('classifyBaseCi', () => {
     });
   });
 
-  it('returns unknown with notice when the requested baseBranch is invalid', () => {
+  it('returns unknown holding dispatch with a notice when the requested baseBranch is invalid', () => {
     expectUnknown(classifyBaseCi(found('red'), types.isProxy, 'release/not-a-chain'));
     expectUnknown(classifyBaseCi(found('red'), types.isProxy, ''));
     expectUnknown(classifyBaseCi(found('red'), types.isProxy, 42 as unknown as string));
   });
 
-  it('returns unknown with notice for an invalid headSha', () => {
+  it('returns unknown holding dispatch with a notice for an invalid headSha', () => {
     expectUnknown(classifyBaseCi(found('red', { headSha: 'A'.repeat(40) }), types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { headSha: 'abc' }), types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { headSha: null }), types.isProxy, 'main'));
@@ -100,7 +100,7 @@ describe('classifyBaseCi', () => {
     });
   });
 
-  it('returns unknown with notice for reserved own keys and extra keys on the result', () => {
+  it('returns unknown holding dispatch with a notice for reserved own keys and extra keys on the result', () => {
     const reserved: Record<string, unknown> = { outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'red' };
     Object.defineProperty(reserved, '__proto__', {
       value: 'x',
@@ -214,7 +214,7 @@ describe('BaseBranchCiCache', () => {
   const RED: BaseCiClassification = { state: 'red', holdDispatch: true, notice: false, headSha: HEAD };
   const GREEN: BaseCiClassification = { state: 'green', holdDispatch: false, notice: false, headSha: HEAD };
   const PENDING: BaseCiClassification = { state: 'pending', holdDispatch: false, notice: false, headSha: HEAD };
-  const UNKNOWN: BaseCiClassification = { state: 'unknown', holdDispatch: false, notice: true, headSha: null };
+  const UNKNOWN: BaseCiClassification = { state: 'unknown', holdDispatch: true, notice: true, headSha: null };
 
   it('stores and returns a classification within the TTL, then expires it', () => {
     const cache = new BaseBranchCiCache(types.isProxy, { ttlMs: 100 });
@@ -238,6 +238,9 @@ describe('BaseBranchCiCache', () => {
     const cache = new BaseBranchCiCache(types.isProxy);
     cache.set('owner', 'repo', 'main', { ...RED, holdDispatch: false }, 1000);
     cache.set('owner', 'repo', 'main', { ...GREEN, holdDispatch: true }, 1000);
+    // An unknown that does not hold dispatch would be an implicit pass, so
+    // the cross-check must refuse it: unknown holds, always.
+    cache.set('owner', 'repo', 'main', { ...UNKNOWN, holdDispatch: false }, 1000);
     cache.set('owner', 'repo', 'main', { ...UNKNOWN, notice: false, headSha: HEAD }, 1000);
     cache.set('owner', 'repo', 'main', { ...PENDING, notice: true }, 1000);
     cache.set('owner', 'repo', 'main', { ...RED, headSha: 'not-a-sha' }, 1000);

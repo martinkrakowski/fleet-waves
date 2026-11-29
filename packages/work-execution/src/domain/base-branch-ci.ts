@@ -14,7 +14,7 @@ import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-r
 /** Owner and repo identifiers retained by a cache entry are at most this long. */
 export const MAX_CACHE_IDENTIFIER_LENGTH = 128;
 
-/** The folded cache states. `unknown` never holds and is only ever a notice. */
+/** The folded cache states. `unknown` is a notice that still holds dispatch. */
 export type BaseCiState = 'green' | 'red' | 'pending' | 'unknown';
 
 /** One classified base-branch CI answer. `unknown` carries no head SHA. */
@@ -31,9 +31,13 @@ function isHex40(value: unknown): value is string {
   return typeof value === 'string' && HEX_40.test(value);
 }
 
+// Fail closed: an unreadable or unclassifiable CI read must hold dispatch,
+// never release it. `holdDispatch: false` on an `unknown` would turn a forge
+// timeout or malformed result into an implicit pass for any caller gating
+// dispatch on this flag.
 const UNKNOWN_NOTICE: BaseCiClassification = Object.freeze({
   state: 'unknown',
-  holdDispatch: false,
+  holdDispatch: true,
   notice: true,
   headSha: null,
 });
@@ -43,7 +47,9 @@ const UNKNOWN_NOTICE: BaseCiClassification = Object.freeze({
  * detector with no default: a hostile or revoked Proxy is `unknown`, never a
  * pass. Every refusal path — a snapshot refusal, a reserved own key, an
  * extra key, a missing or mismatched `baseBranch`, an invalid `headSha`, an
- * unknown `state`, or a non-`found` outcome — is the same unknown notice.
+ * unknown `state`, or a non-`found` outcome — is the same unknown notice,
+ * and an unknown notice holds dispatch (fail closed): only a known-green
+ * read may release it.
  * Cost: one bounded snapshot plus one exact-key read; no unbounded input.
  */
 export function classifyBaseCi(result: unknown, isProxy: IsProxy, expectedBaseBranch: string): BaseCiClassification {
@@ -237,7 +243,8 @@ export class BaseBranchCiCache {
 /**
  * `state` is never trusted independently of its sibling fields: a red entry
  * must hold dispatch, green and pending must not, and unknown must be a
- * notice with no head SHA. Any other combination is refused.
+ * notice that also holds dispatch (fail closed) with no head SHA. Any other
+ * combination is refused.
  */
 function crossCheckClassification(record: Record<string, unknown>): boolean {
   const { state, holdDispatch, notice, headSha } = record;
@@ -251,7 +258,7 @@ function crossCheckClassification(record: Record<string, unknown>): boolean {
     return holdDispatch === false && notice === false && isHex40(headSha);
   }
   if (state === 'unknown') {
-    return holdDispatch === false && notice === true && headSha === null;
+    return holdDispatch === true && notice === true && headSha === null;
   }
   return false;
 }
