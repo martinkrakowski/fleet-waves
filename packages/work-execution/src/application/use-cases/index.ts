@@ -45,6 +45,7 @@ export * from "./ListMergeQueueUseCase.use-case.js";
 export * from "./ListStaleWorkOrdersUseCase.use-case.js";
 export * from "./ListStalledRunsUseCase.use-case.js";
 export * from "./ListUnregisteredProjectsUseCase.use-case.js";
+export * from "./ManageConductorSupervisorUseCase.use-case.js";
 export * from "./ManageCutoverUseCase.use-case.js";
 export * from "./ManageDaemonSchedulerUseCase.use-case.js";
 export * from "./ManageReleaseUseCase.use-case.js";

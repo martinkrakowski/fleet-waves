@@ -40,6 +40,7 @@ export * from "./ListMergeQueuePort.in-port.js";
 export * from "./ListStaleWorkOrdersPort.in-port.js";
 export * from "./ListStalledRunsPort.in-port.js";
 export * from "./ListUnregisteredProjectsPort.in-port.js";
+export * from "./ManageConductorSupervisorPort.in-port.js";
 export * from "./ManageCutoverPort.in-port.js";
 export * from "./ManageDaemonSchedulerPort.in-port.js";
 export * from "./ManageReleasePort.in-port.js";
