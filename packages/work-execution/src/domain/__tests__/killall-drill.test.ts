@@ -258,9 +258,10 @@ describe('readKillallDrillRecord', () => {
     const refusals = [
       readOf(null),
       readOf(42),
+      readOf(validInput({ stopPathVersion: 'secret-token!' })),
+      readOf(validInput({ passed: false, failedScenario: 'late-start', reasonCode: 'secret-reason!' })),
+      readOf(validInput({ scenariosPassed: ['secret-token'] })),
       readOf(validInput({ stopPathVersion: 42 })),
-      readOf(validInput({ reasonCode: 'free text!' })),
-      readOf(validInput({ scenariosPassed: ['not-a-scenario'] })),
     ];
     for (const refusal of refusals) {
       const text = JSON.stringify(refusal);

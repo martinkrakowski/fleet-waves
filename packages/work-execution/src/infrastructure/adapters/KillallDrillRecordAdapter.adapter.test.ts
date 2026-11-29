@@ -109,7 +109,7 @@ describe('KillallDrillRecordAdapter', () => {
     await expect(adapter.read()).resolves.toEqual({ status: 'unreadable' });
   });
 
-  it('stores in memory when no state directory is given and never touches the filesystem', async () => {
+  it('stores in memory when no state directory is given: write then read round-trips', async () => {
     const memory = new KillallDrillRecordAdapter();
     expect(await memory.read()).toEqual({ status: 'missing' });
     expect(await memory.write(passingRecord())).toEqual({ outcome: 'written' });

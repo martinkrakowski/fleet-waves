@@ -5,8 +5,7 @@
  * in `<stateDir>/killall-drill.json`, optionally in memory only, written under
  * the shared exclusive lock with an atomic rename, the exact bytes quarantined
  * when the file is unreadable. It never shares another store's file. An
- * unreadable drill record is a value, never a default. The file joins
- * `fleet-v2 state check` and `state restore`.
+ * unreadable drill record is a value, never a default.
  */
 
 import { types } from 'node:util';
@@ -54,7 +53,7 @@ function assertOwnedFileName(name: string): void {
 }
 
 /**
- * The reader's record parser, shared with `fleet-v2 state check`. Never throws:
+ * The reader's record parser. Never throws:
  * any malformed entry is `undefined`, which makes the file unreadable so the
  * exact bytes are quarantined instead of silently dropped. Reads through
  * `readKillallDrillRecord` with the trusted `types.isProxy` detector, so no
