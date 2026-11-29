@@ -40,6 +40,7 @@ import type {
 } from '../../domain/merge-queue-decider.js';
 import { decideMergeStep, isMergedHeadRetroMergeEligible, premergeLoginsMatch } from '../../domain/merge-queue-decider.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
+import { isMergeHex40 } from '../../domain/merge-queue-records.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
 import type { IsProxy } from '@fleet/shared';
@@ -57,7 +58,7 @@ import type {
 } from '../ports/out/MergeVetoStatePort.out-port.js';
 import type { MergeVetoStateFields } from '../ports/out/MergeVetoPort.out-port.js';
 import type { MergeQueueVetoRecord } from '../../domain/merge-queue-records.js';
-import { buildVetoEntry } from '../../domain/merge-pass-transitions.js';
+import { buildVetoEntry, buildExternallyMergedEntry } from '../../domain/merge-pass-transitions.js';
 import {
   buildDroppedEntry,
   buildParkedEntry,
@@ -878,6 +879,47 @@ export class RunMergePassUseCase implements RunMergePassPort {
     return this.report(entry, 'no-action', 'retro-incomplete', null);
   }
 
+  /** The `act` decision: two-way actions this lane never performs, live deferral, or a shadow journal row. */
+  private async actOnActDecision(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    decision: Extract<MergeStepDecision, { kind: 'act' }>,
+  ): Promise<MergePassEntryReport> {
+    if (decision.action === 'macos-verify') {
+      // Two-way actions this lane never performs (DT9b).
+      return this.report(entry, 'no-action', decision.action, null);
+    }
+    if (decision.action === 'veto') {
+      // Live, off or an unbound port pair: the veto row stays a no-action.
+      // (The bound shadow veto is performed by `actOnEntry`.)
+      return this.report(entry, 'no-action', 'veto', null);
+    }
+    if (decision.execution === 'live') {
+      // Do not call the forge: DT9b performs the action with a grant.
+      return this.report(entry, 'live-deferred', decision.action, null);
+    }
+    return this.journalShadowAct(request, entry, decision);
+  }
+
+  /** The `wait` decision: only `already-merged` does work, shadow or live. */
+  private async actOnWaitDecision(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    decision: Extract<MergeStepDecision, { kind: 'wait' }>,
+    facts: MergeStepFacts,
+  ): Promise<MergePassEntryReport> {
+    if (decision.reason !== 'already-merged') {
+      return this.report(entry, 'no-action', decision.reason, null);
+    }
+    if (request.policy.shadow === true) {
+      return this.actOnShadowAlreadyMerged(request, entry, facts);
+    }
+    // Live mode: the forge says the pull request is merged. Persist the
+    // externally merged record once; a hostile read leaves the entry
+    // untouched for this pass (fail closed).
+    return this.recordExternalMerge(request, entry, facts);
+  }
+
   /** One action per entry per tick (plan §3.3); shadow mode journals, live defers. */
   private async actOnDecision(
     request: RunMergePassRequest,
@@ -886,26 +928,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
     facts: MergeStepFacts,
   ): Promise<MergePassEntryReport> {
     if (decision.kind === 'act') {
-      if (decision.action === 'macos-verify') {
-        // Two-way actions this lane never performs (DT9b).
-        return this.report(entry, 'no-action', decision.action, null);
-      }
-      if (decision.action === 'veto') {
-        // Live, off or an unbound port pair: the veto row stays a no-action.
-        // (The bound shadow veto is performed by `actOnEntry`.)
-        return this.report(entry, 'no-action', 'veto', null);
-      }
-      if (decision.execution === 'live') {
-        // Do not call the forge: DT9b performs the action with a grant.
-        return this.report(entry, 'live-deferred', decision.action, null);
-      }
-      return this.journalShadowAct(request, entry, decision);
+      return this.actOnActDecision(request, entry, decision);
     }
     if (decision.kind === 'wait') {
-      if (request.policy.shadow === true && decision.reason === 'already-merged') {
-        return this.actOnShadowAlreadyMerged(request, entry, facts);
-      }
-      return this.report(entry, 'no-action', decision.reason, null);
+      return this.actOnWaitDecision(request, entry, decision, facts);
     }
     if (decision.kind === 'park') {
       return this.recordPark(request, entry, decision);
@@ -919,6 +945,40 @@ export class RunMergePassUseCase implements RunMergePassPort {
     // Owner decision A+ (2026-11-18): enter-ready persists as on main; the
     // write above (`persist` in `actOnEntry`) already recorded it.
     return this.report(entry, 'no-action', 'enter-ready', null);
+  }
+
+  /**
+   * The external-merge reconciliation (live mode only): the forge reports the
+   * pull request merged, so the entry moves to `merged` with the forge's
+   * merge-commit oid and time. Fails closed: a read that does not carry a
+   * 40-hex oid and a zoned merge time leaves the entry untouched for this
+   * pass (never throws, never invents an audit field). Runs inside the
+   * existing per-entry budget guard and the MAX_ENTRIES_PER_PASS window —
+   * no extra loop; reconciled entries go terminal and leave the live set.
+   */
+  private async recordExternalMerge(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    facts: MergeStepFacts,
+  ): Promise<MergePassEntryReport> {
+    const mergeCommitOid: unknown = facts.mergeCommitOid;
+    const mergedAtIso: unknown = facts.mergedAtIso;
+    if (!isMergeHex40(mergeCommitOid) || !isZonedIsoDateTime(mergedAtIso)) {
+      // No observable merge commit: leave the entry untouched this pass.
+      return this.report(entry, 'no-action', 'already-merged', null);
+    }
+    const built = buildExternallyMergedEntry(entry, { mergeCommitOid, mergedAtIso }, this.deps.isProxy);
+    if (!built.ok) {
+      return this.report(entry, 'no-action', 'entry-refused', null);
+    }
+    const persisted = await this.persist(request, entry, built.record, null, {
+      event: 'merged',
+      id: entry.entryId,
+    });
+    if (persisted.status === 'failed') {
+      return this.report(entry, 'no-action', persisted.reasonCode, null);
+    }
+    return this.report(entry, persisted.status === 'written' ? 'recorded' : 'no-action', 'already-merged', null);
   }
 
   /**
@@ -1626,6 +1686,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
       // EV2: the merge-commit time the forge read observed (null when the
       // forge did not report one); only the shadow retro check reads it.
       ...('mergedAtIso' in read ? { mergedAtIso: read.mergedAtIso } : {}),
+      // The external-merge reconciliation reads the merge-commit oid the
+      // forge reported (null when there is none); only the already-merged
+      // reconciliation consumes it.
+      ...('mergeCommitOid' in read ? { mergeCommitOid: read.mergeCommitOid } : {}),
     };
   }
 

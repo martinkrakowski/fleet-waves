@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-31_conductor-visualizer",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-31_conductor-visualizer-plan.md",
+  "featureSet": {
+    "id": "conductor",
+    "title": "Conductor"
+  },
+  "lanes": [
+    {
+      "laneId": "CV1",
+      "scope": "Pure deriveConductorSchedule + reservation series + session marks",
+      "packages": ["work-execution"],
+      "tier": 1,
+      "after": []
+    },
+    {
+      "laneId": "CV2",
+      "scope": "ListLaneRunsPort, use case (Pick read of halt + lease), CLI conductor schedule --json. After A's T0 manifest commit; one slot in A's serial CLI list",
+      "packages": ["work-execution", "cli"],
+      "tier": 1,
+      "after": ["CV1"]
+    },
+    {
+      "laneId": "CV3",
+      "scope": "GET /v1/runs (A-R-1). After T3a merges; batched in C's api queue",
+      "packages": ["api"],
+      "tier": 1,
+      "after": ["CV2"]
+    },
+    {
+      "laneId": "CV4",
+      "scope": "W7a-1 /conductor: board, gauge, session strip, nav, not-configured, 30s refresh. No wait-reason chip",
+      "packages": ["web"],
+      "tier": 1,
+      "after": ["CV3"]
+    },
+    {
+      "laneId": "CV5",
+      "scope": "Out-port + JSON ring; CLI eachPass of run --live only. D-VZ8 grants this before Q5b. schemaVersion: 1",
+      "packages": ["work-execution", "cli"],
+      "tier": 2,
+      "after": ["CV2"]
+    },
+    {
+      "laneId": "CV6",
+      "scope": "GET /v1/runs/passes. After T3a; C's api queue",
+      "packages": ["api"],
+      "tier": 1,
+      "after": ["CV5"]
+    },
+    {
+      "laneId": "CV7",
+      "scope": "Pass list + concurrency strip (reservations now; pass samples when present)",
+      "packages": ["web"],
+      "tier": 1,
+      "after": ["CV4", "CV6"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D-VZ1",
+      "question": "Wait reasons",
+      "default": "Pass-trace ring, not journal entries. No inferred wait chip on the board (state, pending step, park, and the neutral waiting line only). Accepted (rev 1)",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ2",
+      "question": "Cap on the gauge",
+      "default": "Store maxActiveRuns, passConcurrency, and dispatchStaggerMs on the trace only. Do not read profile maxConcurrentLanes",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ3",
+      "question": "Wire DTO",
+      "default": "Drop holder, ssh alias, port, transport, and worktree path. Keep host-name aliases. Lease holder stays off this wire even though a later A-R card may show it",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ4",
+      "question": "Feed",
+      "default": "30s poll. A lane-run feed kind waits until the stores emit signals",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ5",
+      "question": "Where SVG lives",
+      "default": "Page-local until a second consumer exists",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ6",
+      "question": "Trace-write failure",
+      "default": "The pass still completes. The adapter returns not-recorded; the CLI prints one line",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ7",
+      "question": "Re-home",
+      "default": "Slices 1–3 are A-R-1 (GET /v1/runs + admission block). Slice 4 is W7a-1 (/conductor as W7a's nav entry). Passes stay GET /v1/runs/passes",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ8",
+      "question": "D-R8 exception",
+      "default": "The pass-trace ring may land before Q5b. Field name is schemaVersion; absent means 1; unknown is refused. The record adopts Q5a's convention unchanged when Q5a lands",
+      "state": "decided"
+    },
+    {
+      "id": "D-VZ9",
+      "question": "Where the trace is written",
+      "default": "CLI eachPass of conductor run --live only. The use case is untouched. Dry-run writes nothing",
+      "state": "decided"
+    }
+  ]
+}

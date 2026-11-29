@@ -1,0 +1,181 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-27_waits-for-view",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-27_waits-for-view-plan.md",
+  "featureSet": {
+    "id": "work-board",
+    "title": "Work board"
+  },
+  "lanes": [
+    {
+      "laneId": "WF0",
+      "scope": "This plan, and the amendment note in the work board plan",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "WB2b-amend",
+      "scope": "waitsOn: WaitGuard[] with one typed subject per row, LaneGlance, clearedBy and clearedByText per reason (§3.1 table), per-row sources and unreadBeside, the SourceReading.reason enum; per-card waitCounts, firstBlocker, summary, all in the one row order of §3.2 (a Waiting lane's gating owner row",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["2026-10-27_work-board/WB2a"]
+    },
+    {
+      "laneId": "WB6-amend",
+      "scope": "gatherBoardFacts is a named application helper from the first commit, so WB6w reuses it without a refactor",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["2026-10-27_work-board/WB5c", "2026-10-27_work-board/WB2b"]
+    },
+    {
+      "laneId": "WB10-amend",
+      "scope": "board --watch --lane <ref> re-renders one lane's §3.5 output",
+      "packages": ["cli"],
+      "tier": 1,
+      "after": ["2026-10-27_work-board/WB7b", "WB7d"]
+    },
+    {
+      "laneId": "WB14-split",
+      "scope": "Becomes WB14a and WB14b below",
+      "packages": ["cli"],
+      "rollupOf": true,
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "WB2c",
+      "scope": "deriveLaneWaits: row order, summary and verdict wording (§3.2), chains (edges followed, the visited set, heads including blocked-by-resource, leaves, the distinct-lane cap, cycle row and head, cross-project, dropped, unresolved), otherBlockedDependencies and \"at least\", noWaits, unblocks, the tree",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB2b-amend", "WB6-amend"]
+    },
+    {
+      "laneId": "WB6w",
+      "scope": "ReadBoardLaneUseCase and ReadBoardLanePort; BoardLane with unblocks and noWaits for every column; ref resolution (full forms and wo: only, rename aliases; a short label refused with the full refs it could mean); not-read propagation into sources",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB6-amend", "WB2c"]
+    },
+    {
+      "laneId": "WB7d",
+      "scope": "board lane prints §3.5 for Queued and Waiting lanes: stacked rows, chains, unblocks, sources; --all-guards; --json (BoardLane); exit codes; 80-column snapshot tests, TTY and non-TTY",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["2026-10-27_work-board/WB7b", "WB6w"]
+    },
+    {
+      "laneId": "WB8w",
+      "scope": "GET /v1/board/lane?ref=; 400, 404, 200 with not-read sources; route tests",
+      "packages": ["api"],
+      "sharedFiles": ["apps/api/server/wiring/runtime.ts"],
+      "tier": 1,
+      "after": ["2026-10-27_work-board/WB8", "WB6w"]
+    },
+    {
+      "laneId": "WB9c",
+      "scope": "Card affordance on Queued and Waiting cards: chips, first-blocker line, the inline WaitsForTable in compact mode from the board read model's waitsOn, waitCounts, firstBlocker and summary only (no chain; the link to the lane page renders only once WB9d's route exists); expanded state across re-reads",
+      "packages": ["web"],
+      "tier": 2,
+      "after": ["2026-10-27_work-board/WB9a"]
+    },
+    {
+      "laneId": "WB9d",
+      "scope": "/board/lane?ref= page (full encoded ref): WaitsForTable in full mode, summary, chains, unblocks, sources, copyable command; the §3.4 states including each noWaits wording; mobile stacked rows",
+      "packages": ["web"],
+      "tier": 2,
+      "after": ["WB9c", "WB8w"]
+    },
+    {
+      "laneId": "WB14a",
+      "scope": "The Board screen in the shared fleet-v2 tui shell (the board plan's WB14)",
+      "packages": ["cli"],
+      "tier": 2,
+      "after": ["2026-10-24_project-onboarding-and-config-ui/P9", "2026-10-18_orchestrator-interaction/T8a", "2026-10-27_work-board/WB7b"]
+    },
+    {
+      "laneId": "WB14b",
+      "scope": "The waits panel: Enter opens, row navigation to subjects with a back stack, clear rows, unblocks, copy",
+      "packages": ["cli"],
+      "tier": 2,
+      "after": ["WB14a", "WB6w"]
+    },
+    {
+      "laneId": "WB7e",
+      "scope": "board lane --tree [--depth n|all] drawing tree with ASCII branches; --json already carries it",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts"],
+      "decisions": ["Q3"],
+      "status": "deferred",
+      "tier": 1,
+      "after": ["WB7d"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "Q1",
+      "question": "Where does the full table open on the web: a page, or a drawer over the board?",
+      "default": "Open. A page, /board/lane?ref=, deep-linkable and consistent with /work-order?id=; the card's inline table is the quick look. A desktop side panel can reuse WaitsForTable later",
+      "state": "open"
+    },
+    {
+      "id": "Q2",
+      "question": "Is \"lanes to merge first\", with no time estimate, acceptable for v1?",
+      "default": "Open. Yes, labelled \"lanes, not time\". A time-weighted chain waits for WB12a's history and is labelled an estimate",
+      "state": "open"
+    },
+    {
+      "id": "Q3",
+      "question": "Chains or a tree?",
+      "default": "Open. Chains on every surface in v1; the tree only in --json and the optional CLI --tree (WB7e). The tree is for authors checking a plan's shape, not for \"why isn't this running\"",
+      "state": "open"
+    },
+    {
+      "id": "Q4",
+      "question": "Do Waiting lanes get the same table, or only Queued?",
+      "default": "Open. Both. The owner's own item is the first row, marked \"waiting on you\"",
+      "state": "open"
+    },
+    {
+      "id": "Q5",
+      "question": "Should lane history (WB12c) share the lane page and route instead of a separate drawer?",
+      "default": "Open. Yes: one lane page and one GET /v1/board/lane, with \"Waits for\" now and \"History\" later",
+      "state": "open"
+    },
+    {
+      "id": "Q6",
+      "question": "Include \"Unblocks\" (the lanes this one gates)?",
+      "default": "Open. Yes, one level. The same graph read backwards",
+      "state": "open"
+    },
+    {
+      "id": "Q7",
+      "question": "Should board --watch become interactive before the TUI shell exists?",
+      "default": "Open. No. --watch stays non-interactive and gains --lane; interactive selection only in the TUI, so there is one keyboard model",
+      "state": "open"
+    },
+    {
+      "id": "Q8",
+      "question": "Should a blocked lane make board lane exit 1?",
+      "default": "Open. No. 0 is \"read completely\", 1 is \"unknown or not read\", as board reads the contract. Scripts read waits.verdict; --fail-if-blocked can come later without changing the codes",
+      "state": "open"
+    },
+    {
+      "id": "Q9",
+      "question": "Should the card affordance (WB9c) ship before the page (WB9d)?",
+      "default": "Open. Yes. It needs only /v1/board and already answers the request (\"clicking the queued lane should display the waits-for dependency table\"); the page adds deep links, chains and unblocks from GET /v1/board/lane",
+      "state": "open"
+    }
+  ],
+  "exclusiveOrder": [
+    {
+      "file": ".architecture/manifest.yaml",
+      "lanes": ["WB6-amend", "WB6w"]
+    }
+  ]
+}
