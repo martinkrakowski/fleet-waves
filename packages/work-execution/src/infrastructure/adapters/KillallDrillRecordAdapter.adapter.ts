@@ -4,7 +4,7 @@
  * drill record of a state directory (KA3a, plan §6 "Live drill"): one record
  * in `<stateDir>/killall-drill.json`, optionally in memory only, written under
  * the shared exclusive lock with an atomic rename, the exact bytes quarantined
- * when the file is unreadable. It never shares another store's file. An
+ * when the file is unreadable (read-only mode excepted). It never shares another store's file. An
  * unreadable drill record is a value, never a default.
  */
 
