@@ -216,26 +216,46 @@ function readMissingTool(stdout: string): 'node' | 'yarn' | undefined {
 }
 
 /**
- * A bounded, single-line version value: non-empty, within
- * `MAX_VERSION_LENGTH`, free of control, separator and bidi characters. The
- * tool's own output is trusted to name a version, nothing else.
+ * A version value accepted verbatim or refused, never cleaned: non-empty,
+ * within `MAX_VERSION_LENGTH` with no whitespace to trim at either edge, and
+ * free of control, separator and bidi characters anywhere. Trimming here
+ * would turn a padded or control-bearing answer into a version it never
+ * printed, so anything unpresentable is unusable instead. The tool's own
+ * output is trusted to name a version, nothing else.
  */
 function cleanVersion(value: string): string | undefined {
-  const trimmed = value.replace(/\r$/, '').trim();
-  if (trimmed === '' || trimmed.length > MAX_VERSION_LENGTH || UNPRINTABLE.test(trimmed)) {
+  if (
+    value === '' ||
+    value.trim() !== value ||
+    value.length > MAX_VERSION_LENGTH ||
+    UNPRINTABLE.test(value)
+  ) {
     return undefined;
   }
-  return trimmed;
+  return value;
 }
 
-/** The version printed after `<tool>=` in the remote command's stdout. */
-function readVersionLine(stdout: string, tool: 'node' | 'yarn'): string | undefined {
-  for (const line of stdout.split('\n')) {
-    if (line.startsWith(`${tool}=`)) {
-      return cleanVersion(line.slice(tool.length + 1));
-    }
+/** The exact shape of a successful remote answer: `node=<v>` then `yarn=<v>`. */
+const SUCCESS_OUTPUT = /^node=([^\r\n]*)\r?\nyarn=([^\r\n]*)\r?\n?$/;
+
+/**
+ * The two versions a successful remote answer must carry. The whole stdout
+ * must be exactly `node=<node version>` then `yarn=<yarn version>` (tolerating
+ * `\r\n` line endings and one final newline): a missing, extra, duplicated or
+ * misplaced line makes the answer unparsable, so a version carrying an
+ * embedded newline is never accepted as its first line. Each captured value
+ * is read verbatim through `cleanVersion`; `undefined` overall when the shape
+ * does not match, otherwise one entry per tool, `undefined` when that tool's
+ * value is unusable.
+ */
+function readVersionPair(
+  stdout: string,
+): readonly [string | undefined, string | undefined] | undefined {
+  const match = SUCCESS_OUTPUT.exec(stdout);
+  if (match === null) {
+    return undefined;
   }
-  return undefined;
+  return [cleanVersion(match[1]), cleanVersion(match[2])];
 }
 
 /**
@@ -272,18 +292,28 @@ function outcomeFromRunResult(result: DoctorCommandRunResult): GateToolchainProb
       reason: `the gate toolchain command exited ${result.exitCode} unexpectedly`,
     };
   }
-  const nodeVersion = readVersionLine(result.stdout, 'node');
-  if (nodeVersion === undefined) {
-    return { outcome: 'fail', reason: 'node printed no usable version on the non-interactive ssh PATH' };
+  const pair = readVersionPair(result.stdout);
+  if (pair === undefined || pair[0] === undefined) {
+    // The node line leads the answer, so an answer whose leading node line is
+    // itself absent or unusable names node; otherwise yarn's line is the
+    // unusable one. A malformed answer is never a pass either way.
+    const leadingNode = /^node=([^\r\n]*)/.exec(result.stdout);
+    const nodeUsable = leadingNode !== null && cleanVersion(leadingNode[1]) !== undefined;
+    return {
+      outcome: 'fail',
+      reason: nodeUsable
+        ? 'yarn printed no usable version on the non-interactive ssh PATH'
+        : 'node printed no usable version on the non-interactive ssh PATH',
+    };
   }
-  const yarnVersion = readVersionLine(result.stdout, 'yarn');
+  const yarnVersion = pair[1];
   if (yarnVersion === undefined) {
     return { outcome: 'fail', reason: 'yarn printed no usable version on the non-interactive ssh PATH' };
   }
   return {
     outcome: 'pass',
-    reason: `gate toolchain ready: node ${nodeVersion}, yarn ${yarnVersion}`,
-    nodeVersion,
+    reason: `gate toolchain ready: node ${pair[0]}, yarn ${yarnVersion}`,
+    nodeVersion: pair[0],
     yarnVersion,
   };
 }

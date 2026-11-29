@@ -287,6 +287,53 @@ describe('probeGateToolchain', () => {
     }
   });
 
+  it('never passes a malformed multi-line or padded version', async () => {
+    for (const run of [
+      // A version with an embedded newline followed by text must not be
+      // accepted as its first line: the extra line makes the answer
+      // unparsable.
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nmalware\nyarn=4.9.1\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nyarn=4.9.1\nmalware\n', stderr: '' },
+      // Leading, duplicated or reordered marker lines are equally unusable.
+      { exitCode: 0, signal: null, stdout: 'warning\nnode=v22.14.0\nyarn=4.9.1\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nnode=v22.14.0\nyarn=4.9.1\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'yarn=4.9.1\nnode=v22.14.0\n', stderr: '' },
+      // A padded version is refused, not trimmed into one the tool never
+      // printed: a tab is a control character at either edge.
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\t\nyarn=4.9.1\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'node=\tv22.14.0\nyarn=4.9.1\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'node=v22.14.0\nyarn=4.9.1 \n', stderr: '' },
+    ]) {
+      const { executor } = fakeExecutor(run);
+      const result = await probeGateToolchain(SSH_ALIAS, WORKTREE_ROOT, executor);
+      expect(result.outcome).toBe('fail');
+      expect(result.nodeVersion).toBeUndefined();
+      expect(result.yarnVersion).toBeUndefined();
+    }
+    // A CRLF transport answer keeps parsing: \r line endings are tolerated
+    // and the versions are still read verbatim.
+    const { executor } = fakeExecutor({
+      exitCode: 0,
+      signal: null,
+      stdout: 'node=v22.14.0\r\nyarn=4.9.1\r\n',
+      stderr: '',
+    });
+    expect(await probeGateToolchain(SSH_ALIAS, WORKTREE_ROOT, executor)).toEqual({
+      outcome: 'pass',
+      reason: 'gate toolchain ready: node v22.14.0, yarn 4.9.1',
+      nodeVersion: 'v22.14.0',
+      yarnVersion: '4.9.1',
+    });
+    // The same verbatim rule guards a hostile probe result's versions: a
+    // padded version is refused unread, not trimmed into a pass.
+    expect(
+      readGateToolchainResult({ ...GATE_PASS, nodeVersion: 'v22.14.0\t' }),
+    ).toBeUndefined();
+    expect(
+      readGateToolchainResult({ ...GATE_PASS, nodeVersion: 'v22.14.0\nmore' }),
+    ).toBeUndefined();
+  });
+
   it('returns unknown on ssh failure or spawn error', async () => {
     for (const run of [
       { exitCode: 255, signal: null, stdout: '', stderr: 'ssh refused' },
