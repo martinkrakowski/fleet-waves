@@ -491,4 +491,48 @@ describe('OwnerItemsReadAdapter refusals', () => {
     const { delegate } = recorder(() => listedResponse([]), () => questionsResponse([questionWithConstructor]));
     expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
   });
+
+  it('returns unavailable on an enormous identifier, project id or ref', async () => {
+    const huge = 'i'.repeat(100_000);
+    const items: unknown[][] = [
+      [entry(ownerItemRecord({ itemId: huge }))],
+      [entry(ownerItemRecord({ projectId: huge }))],
+    ];
+    for (const response of items) {
+      const { delegate } = recorder(() => listedResponse(response), () => questionsResponse([]));
+      expect(await adapter(delegate).readOwnerItems()).toEqual(UNAVAILABLE);
+    }
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse([questionRecord({ questionId: huge })]));
+    expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+  });
+
+  it('returns unavailable, never rejects, when a delegate method getter throws', async () => {
+    const throwing = {};
+    for (const key of ['listOwnerItems', 'listOwnerQuestions']) {
+      Object.defineProperty(throwing, key, {
+        enumerable: true,
+        get() {
+          throw new Error('hostile getter');
+        },
+      });
+    }
+    const revoked = revokedProxy({});
+    for (const delegate of [throwing, revoked]) {
+      expect(await adapter(delegate).readOwnerItems()).toEqual(UNAVAILABLE);
+      expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+    }
+  });
+
+  it('falls back to the real clock when the injected clock returns a non-canonical value', async () => {
+    for (const bad of [Symbol('x'), 'not-a-time', 42, null]) {
+      const { delegate } = recorder(() => listedResponse([]), () => questionsResponse([]));
+      const subject = new OwnerItemsReadAdapter(delegate as OwnerItemsReadDelegate, (() => bad) as never, {
+        isProxy: types.isProxy,
+      });
+      const result = await subject.readOwnerItems();
+      expect(result.outcome).toBe('read');
+      expect(Number.isNaN(Date.parse((result as { readAtIso: string }).readAtIso))).toBe(false);
+    }
+  });
 });
+

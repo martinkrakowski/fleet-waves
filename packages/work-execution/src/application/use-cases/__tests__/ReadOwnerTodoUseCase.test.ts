@@ -467,4 +467,32 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       expect(JSON.stringify(result)).not.toContain(secret);
     }
   });
+
+  it('reads an enormous identifier or text as unavailable without throwing', async () => {
+    const huge = 'z'.repeat(1_000_000);
+    const cases = [
+      { items: () => itemsOutcome([itemFact({ itemId: huge })]), questions: () => questionsOutcome(), source: 'owner-items' },
+      { items: () => itemsOutcome([itemFact({ subject: huge })]), questions: () => questionsOutcome(), source: 'owner-items' },
+      { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ questionId: huge })]), source: 'questions' },
+      { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ title: huge })]), source: 'questions' },
+    ];
+    for (const c of cases) {
+      const { useCase } = harness({ items: c.items, questions: c.questions });
+      const result = await useCase.readOwnerTodo();
+      const todo = (result as unknown as { todo: { sources: { source: string; status: string }[] } }).todo;
+      expect(todo.sources.find((s) => s.source === c.source)).toMatchObject({ status: 'not-read' });
+    }
+  });
+
+  it('falls back to the real clock when the injected clock returns a non-canonical value', async () => {
+    for (const bad of [Symbol('x'), 'not-a-time', 42, null]) {
+      const { useCase } = harness(
+        { items: () => itemsOutcome(), questions: () => questionsOutcome() },
+        { nowIso: (() => bad) as never },
+      );
+      const result = await useCase.readOwnerTodo();
+      expect(result.outcome).toBe('read');
+    }
+  });
 });
+

@@ -21,7 +21,9 @@
  */
 
 import {
+  MAX_FACT_STRING_LENGTH,
   QUESTION_TITLE_MAX_CODE_POINTS,
+  isNonEmptyString,
   isOwnerItemSubject,
   isQuestionTitle,
 } from '../../application/use-cases/ReadOwnerTodoUseCase.use-case.js';
@@ -171,8 +173,8 @@ function hasAllowedKeys(snapped: Record<string, unknown>, allowed: readonly stri
   return Object.keys(snapped).every((key) => allowed.includes(key));
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+function isBoundedString(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_FACT_STRING_LENGTH;
 }
 
 export { QUESTION_TITLE_MAX_CODE_POINTS };
@@ -190,7 +192,7 @@ function validatedBlock(value: unknown, isProxy: ProxyDetector): BoardBlockFact 
   if (!(BLOCK_KINDS as readonly string[]).includes(snapped.kind as string)) {
     return null;
   }
-  if (typeof snapped.ref !== 'string' || snapped.ref.length === 0) {
+  if (!isNonEmptyString(snapped.ref)) {
     return null;
   }
   return { kind: snapped.kind as BoardBlockFact['kind'], ref: snapped.ref };
@@ -266,7 +268,7 @@ function validatedItemFact(value: unknown, isProxy: ProxyDetector): BoardOwnerIt
   if (!ITEM_RECORD_REQUIRED_KEYS.every((key) => Object.hasOwn(snapped, key))) {
     return null;
   }
-  if (!isNonEmptyString(snapped.itemId) || typeof snapped.projectId !== 'string') {
+  if (!isNonEmptyString(snapped.itemId) || !isBoundedString(snapped.projectId)) {
     return null;
   }
   if (!(BOARD_OWNER_ITEM_KINDS as readonly string[]).includes(snapped.kind as string)) {
@@ -409,17 +411,18 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
   }
 
   async readOwnerItems(): Promise<OwnerItemsReadOutcome> {
-    const listOwnerItems = this.delegate?.listOwnerItems;
-    if (typeof listOwnerItems !== 'function') {
-      return NOT_CONFIGURED_ITEMS;
-    }
-    const readAtIso = this.readNowIso();
     let raw: unknown;
     try {
+      const delegate = this.delegate;
+      const listOwnerItems = delegate?.listOwnerItems;
+      if (typeof listOwnerItems !== 'function') {
+        return NOT_CONFIGURED_ITEMS;
+      }
       raw = await withDelegateDeadline(() => Promise.resolve(listOwnerItems({ state: 'open' })), this.deadlineMs);
     } catch {
       return UNAVAILABLE_ITEMS;
     }
+    const readAtIso = this.readNowIso();
     const snapped = snap(raw, this.isProxy);
     if (snapped === null || snapped.outcome !== 'listed') {
       return UNAVAILABLE_ITEMS;
@@ -448,17 +451,18 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
   }
 
   async readQuestions(): Promise<OwnerQuestionsReadOutcome> {
-    const listOwnerQuestions = this.delegate?.listOwnerQuestions;
-    if (typeof listOwnerQuestions !== 'function') {
-      return NOT_CONFIGURED_QUESTIONS;
-    }
-    const readAtIso = this.readNowIso();
     let raw: unknown;
     try {
+      const delegate = this.delegate;
+      const listOwnerQuestions = delegate?.listOwnerQuestions;
+      if (typeof listOwnerQuestions !== 'function') {
+        return NOT_CONFIGURED_QUESTIONS;
+      }
       raw = await withDelegateDeadline(() => Promise.resolve(listOwnerQuestions({})), this.deadlineMs);
     } catch {
       return UNAVAILABLE_QUESTIONS;
     }
+    const readAtIso = this.readNowIso();
     const snapped = snap(raw, this.isProxy);
     if (snapped === null || !hasExactKeys(snapped, ['questions'])) {
       return UNAVAILABLE_QUESTIONS;
@@ -480,9 +484,13 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
 
   private readNowIso(): string {
     try {
-      return this.nowIso();
+      const value: unknown = this.nowIso();
+      if (isCanonicalIso(value)) {
+        return value;
+      }
     } catch {
-      return new Date().toISOString();
+      // fall through to the real clock
     }
+    return new Date().toISOString();
   }
 }

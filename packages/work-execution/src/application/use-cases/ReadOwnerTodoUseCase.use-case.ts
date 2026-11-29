@@ -80,7 +80,9 @@ function isSecretShaped(text: string): boolean {
  * `maxCodePoints` code points, no control code point and no secret shape.
  */
 function isPlainBoundedText(text: string, maxCodePoints: number): boolean {
-  if ([...text].length > maxCodePoints) {
+  // A code point is at most two UTF-16 units, so this constant-time bound runs
+  // before any code-point materialisation of an enormous supplier string.
+  if (text.length > maxCodePoints * 2 || [...text].length > maxCodePoints) {
     return false;
   }
   for (const char of text) {
@@ -170,8 +172,16 @@ function isSourceReadingReason(value: unknown): value is SourceReadingReason {
   return (SOURCE_READING_REASONS as readonly string[]).includes(value as string);
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+/** The longest identifier or reference string accepted across the port (UTF-16 units). */
+export const MAX_FACT_STRING_LENGTH = 512 as const;
+
+/** A string within the fact-string bound (may be empty). */
+function isBoundedString(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_FACT_STRING_LENGTH;
+}
+
+export function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_FACT_STRING_LENGTH;
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
@@ -217,7 +227,7 @@ function validatedBlock(value: unknown, isProxy: ProxyDetector): BoardBlockFact 
   if (!(BLOCK_KINDS as readonly string[]).includes(snapped.kind as string)) {
     return null;
   }
-  if (typeof snapped.ref !== 'string' || snapped.ref.length === 0) {
+  if (!isNonEmptyString(snapped.ref)) {
     return null;
   }
   return { kind: snapped.kind as BoardBlockFact['kind'], ref: snapped.ref };
@@ -261,7 +271,7 @@ function validatedItemFact(value: unknown, isProxy: ProxyDetector): BoardOwnerIt
   if (snapped === null || !hasExactKeys(snapped, ITEM_FACT_KEYS)) {
     return null;
   }
-  if (!isNonEmptyString(snapped.itemId) || typeof snapped.projectId !== 'string') {
+  if (!isNonEmptyString(snapped.itemId) || !isBoundedString(snapped.projectId)) {
     return null;
   }
   if (!isOwnerItemKind(snapped.kind)) {
@@ -496,7 +506,10 @@ export class ReadOwnerTodoUseCase implements ReadOwnerTodoPort {
     try {
       const clock = this.deps?.nowIso;
       if (typeof clock === 'function') {
-        return clock();
+        const value: unknown = clock();
+        if (isCanonicalIso(value)) {
+          return value;
+        }
       }
     } catch {
       // fall through to the real clock
