@@ -69,6 +69,9 @@ describe("buildMeterReadModel", () => {
 
   it("freezes every returned row and the rows array on success", () => {
     const result = buildMeterReadModel(ORG, [row()]);
+    // Assert success first: a constant refusal must fail this test, not skip
+    // the frozen-row guarantees via the early return.
+    expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(Object.isFrozen(result.model.rows)).toBe(true);
     for (const frozen of result.model.rows) {
@@ -233,7 +236,15 @@ describe("buildMeterReadModel", () => {
 
   it("refuses prototype-polluting, missing, and extra keys on a row", () => {
     const polluting: Record<string, unknown> = { ...row() };
-    Reflect.set(polluting, "__proto__", {});
+    // `Reflect.set(row, "__proto__", ...)` goes through `Object.prototype`'s
+    // accessor and only re-points the prototype; the polluting key must be an
+    // OWN data property, so it is defined directly.
+    Reflect.defineProperty(polluting, "__proto__", {
+      value: {},
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     expect(buildMeterReadModel(ORG, [polluting])).toEqual({ ok: false, reason: "invalid-row" });
     const constructorRow: Record<string, unknown> = { ...row() };
     Reflect.set(constructorRow, "constructor", Object);
@@ -273,14 +284,12 @@ describe("buildMeterReadModel", () => {
 
   it("refuses invalid metric values", () => {
     for (const bad of [-1, 1.5, NaN, Infinity, -Infinity, -0, Number.MAX_SAFE_INTEGER + 1, "5", null]) {
-      expect(buildMeterReadModel(ORG, [row({ attempts: bad as number })])).toEqual({
-        ok: false,
-        reason: "invalid-metric",
-      });
-      expect(buildMeterReadModel(ORG, [row({ tokens: bad as number })])).toEqual({
-        ok: false,
-        reason: "invalid-metric",
-      });
+      for (const field of ["attempts", "runnerMinutes", "tokens", "modelCostMicros"] as const) {
+        expect(buildMeterReadModel(ORG, [row({ [field]: bad as number })])).toEqual({
+          ok: false,
+          reason: "invalid-metric",
+        });
+      }
     }
   });
 
