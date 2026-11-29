@@ -366,20 +366,46 @@ export function createLaneSessionGapEvent(input: unknown, isProxy: IsProxy): Lan
 }
 
 /**
+ * Reads `kind` off `source` through its own property descriptor, so no getter
+ * ever runs and a revoked Proxy that throws during reflection becomes a typed
+ * refusal instead of a propagated error. Cost: O(1) — one descriptor read.
+ */
+function readSourceKind(source: object): { ok: true; kind: unknown } | { ok: false } {
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(source, 'kind');
+  } catch {
+    return { ok: false };
+  }
+  if (descriptor === undefined || !descriptor.enumerable || descriptor.get !== undefined) {
+    return { ok: false };
+  }
+  return { ok: true, kind: descriptor.value };
+}
+
+/**
  * Formats a cursor as `${kind}:${seq}`. Cost: O(1) — the source kind is
- * checked against the 2-element tuple and `seq` with `Number.isSafeInteger`.
+ * checked against the 2-element tuple and `seq` with `Number.isSafeInteger`;
+ * `kind` is read through its property descriptor, so a getter never runs and
+ * a revoked Proxy is a typed refusal.
  */
 export function formatLaneSessionCursor(source: unknown, seq: unknown): LaneSessionCursorFormat {
-  if (typeof source !== 'object' || source === null || Array.isArray(source)) {
+  if (typeof source !== 'object' || source === null) {
     return { ok: false, reason: 'invalid-source' };
   }
-  if (!isValidSourceKind((source as Record<string, unknown>).kind)) {
+  const kindRead = readSourceKind(source as object);
+  // A revoked Proxy throws on any reflection, including `Array.isArray`, so
+  // the array check rides on the same guarded descriptor read.
+  if (kindRead.ok && Array.isArray(source)) {
+    return { ok: false, reason: 'invalid-source' };
+  }
+  if (!kindRead.ok || !isValidSourceKind(kindRead.kind)) {
     return { ok: false, reason: 'invalid-source' };
   }
   if (!isValidSeq(seq)) {
     return { ok: false, reason: 'invalid-seq' };
   }
-  return { ok: true, cursor: `${(source as Record<string, unknown>).kind}:${seq}` };
+  return { ok: true, cursor: `${String(kindRead.kind)}:${String(seq)}` };
 }
 
 /**

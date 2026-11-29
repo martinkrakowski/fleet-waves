@@ -561,6 +561,25 @@ describe('lane session cursors', () => {
     expect(formatLaneSessionCursor('runner', 1)).toEqual({ ok: false, reason: 'invalid-source' });
   });
 
+  it('reads the format source kind through its descriptor and never runs a getter', () => {
+    let getterRuns = 0;
+    const source = {
+      get kind(): string {
+        getterRuns += 1;
+        return 'runner';
+      },
+    };
+    expect(formatLaneSessionCursor(source, 1)).toEqual({ ok: false, reason: 'invalid-source' });
+    expect(getterRuns).toBe(0);
+  });
+
+  it('returns a typed refusal when the format source is a revoked Proxy', () => {
+    const { proxy, revoke } = Proxy.revocable({ kind: 'runner' }, {});
+    revoke();
+    expect(() => formatLaneSessionCursor(proxy, 1)).not.toThrow();
+    expect(formatLaneSessionCursor(proxy, 1)).toEqual({ ok: false, reason: 'invalid-source' });
+  });
+
   it('refuses formatting a non-safe or negative seq as invalid-seq', () => {
     for (const seq of [-1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
       expect(formatLaneSessionCursor({ kind: 'runner' }, seq)).toEqual({ ok: false, reason: 'invalid-seq' });
