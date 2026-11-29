@@ -23,6 +23,7 @@ export * from "./ConductorForgeGrantAdapter.adapter.js";
 export * from "./ConductorHaltAdapter.adapter.js";
 export * from "./ConductorPassTraceAdapter.adapter.js";
 export * from "./ConfirmRecordedHost.js";
+export * from "./ContainerDiskQuotaAdapter.adapter.js";
 export * from "./CutoverJournalAdapter.adapter.js";
 export * from "./CutoverRecordRepositoryAdapter.adapter.js";
 export * from "./DaemonEventProjectionAdapter.adapter.js";
