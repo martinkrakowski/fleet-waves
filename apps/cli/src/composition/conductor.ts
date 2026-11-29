@@ -145,8 +145,13 @@ export function composeConductor(input: ComposeConductorInput) {
   // K7: the conductor's stores and its record-only controls. Nothing here
   // dispatches.
   const laneRunRepository = new LaneRunRepositoryAdapter({ stateDir });
-  const laneRunJournal = new LaneRunJournalAdapter({ stateDir });
+  // FT2: the lease adapter is built first so the journal can verify the fence
+  // token each fenced append presents against the current driver lease.
   const conductorDriverLease = new ConductorDriverLeaseAdapter({ stateDir });
+  const laneRunJournal = new LaneRunJournalAdapter({
+    stateDir,
+    verifyFence: (token, nowIso) => conductorDriverLease.verifyFence(token, nowIso),
+  });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
   // The pass-trace ring: the live driver appends to it (with limits) and the
   // read side here has no limits — listing and the schedule's cap read it.

@@ -183,7 +183,7 @@ function makeUseCase(
     killallTrainPause?: Pick<KillallTrainPausePort, 'read'> | null;
   } = {},
 ): { useCase: RunMergePassUseCase; deps: Deps; request: RunMergePassRequest } {
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const forgeRead = forgeReadFake(forgeResult);
   const verification = verificationFake();
   let ulid = 0;
@@ -622,7 +622,7 @@ describe('RunMergePassUseCase (DT9a, shadow mode)', () => {
     // The pass clock jumps past the deadline the moment the intent is appended,
     // so the result append is not started (D-DT9 guards every journal call).
     // The next pass finds the open intent and writes only its result.
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let clock = NOW;
     const clockControlledJournal: Pick<LaneRunJournalPort, 'append' | 'listForKey'> = {
       async append(entry) {
@@ -806,7 +806,7 @@ describe('RunMergePassUseCase (DT9a, shadow mode)', () => {
       queue: queueFake([makeEntry()]),
       forgeRead: forgeReadFake(greenForge),
       verification: verificationFake(),
-      journal: new LaneRunJournalAdapter() as LaneRunJournalPort,
+      journal: new LaneRunJournalAdapter({ verifyFence: async () => null }) as LaneRunJournalPort,
       nowIso: () => NOW,
       newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
       halt: undefined as unknown as Pick<ConductorHaltPort, 'read'>,
@@ -880,7 +880,7 @@ describe('RunMergePassUseCase shadow mode never mutates the queue (SH24a)', () =
       notifier?: Pick<MergeNotificationPort, 'notifyMergeEvent'>;
     } = {},
   ): { useCase: RunMergePassUseCase; journal: LaneRunJournalAdapter; request: RunMergePassRequest } {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
     const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: fixture.queue,
@@ -979,7 +979,7 @@ describe('RunMergePassUseCase shadow mode never mutates the queue (SH24a)', () =
     // under a shadow policy. The first decision is enter ready ('contexts');
     // the persisted ready record still owes the procedure row, so the second
     // decision is enter ready ('procedure') and the pass reports recorded.
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const writer = queueWriterSpy();
     const verification = {
       calls: 0,

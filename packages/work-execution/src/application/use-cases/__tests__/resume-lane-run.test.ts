@@ -92,7 +92,7 @@ interface Fixture {
 /** A run parked `halted` (parkCount 1) with its parked conduct, leased by `driver-example-1` at fence 1. */
 async function seededParked(park: LaneRunParkRecord = PARKED): Promise<Fixture> {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const record = runRecord();
   expect(await repo.create(record)).toEqual({ outcome: 'saved', record });
   expect(
@@ -188,7 +188,7 @@ describe('ResumeLaneRunUseCase requestResume', () => {
 
   it('refuses a stopped run as run-stopped and appends nothing', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const record = runRecord();
     expect(await repo.create(record)).toEqual({ outcome: 'saved', record });
     expect(await journal.append(laneRunConductEntry(ENTRY_1, RUN_ID, 'stopped', NOW))).toMatchObject({
@@ -232,7 +232,7 @@ describe('ResumeLaneRunUseCase requestResume', () => {
 
   it('refuses an unparked run as not-parked and appends nothing', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const record = runRecord();
     expect(await repo.create(record)).toEqual({ outcome: 'saved', record });
     const resume = new ResumeLaneRunUseCase({ runRepo: repo, runJournal: journal, newUlid: ulidMinter() });
@@ -529,7 +529,7 @@ describe('ResumeLaneRunUseCase applyPendingResume', () => {
     const reviewKey = keyBuilt.ok ? keyBuilt.key : '';
 
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const park: LaneRunParkRecord = {
       reason: 'review-seat-unavailable',
       qualifier: null,
@@ -1201,7 +1201,7 @@ describe('reviewTransportRetry record round-trip (AB-TP4A)', () => {
   /** A run parked `halted` (parkCount 1) carrying an outstanding review-transport retry. */
   async function seededParkedWithRetry(retry: LaneRunReviewRetryRecord): Promise<Fixture> {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     expect(await repo.create(runRecord())).toEqual({ outcome: 'saved', record: runRecord() });
     expect(
       await repo.acquireLease(RUN_ID, {
@@ -1336,7 +1336,7 @@ describe('reviewTransportRetry record round-trip (AB-TP4A)', () => {
 
   it('performPark clears reviewTransportRetry to null when the run parks', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     expect(await repo.create(runRecord())).toEqual({ outcome: 'saved', record: runRecord() });
     expect(
       await repo.acquireLease(RUN_ID, {

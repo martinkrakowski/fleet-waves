@@ -189,7 +189,7 @@ interface SeedOptions {
 
 async function seededEscalation(options: SeedOptions = {}): Promise<EscalationFixture> {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptIds = options.attemptIds ?? [ATTEMPT_ID];
   const record = resumeRunRecord({ attemptIds });
   expect(await repo.create(record)).toEqual({ outcome: 'saved', record });
@@ -420,7 +420,7 @@ function parkKey(round: number, seatIndex: number): string {
 
 async function makeHarness(record: LaneRunRecord, attempts: readonly AttemptRecord[]): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const created = await runRepo.create(record);

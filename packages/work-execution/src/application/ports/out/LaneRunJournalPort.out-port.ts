@@ -5,6 +5,7 @@
  * store's guard, so a refused append wrote nothing.
  */
 
+import type { FenceToken } from '../../../domain/fence-token.js';
 import type {
   LaneRunJournalEntryRecord,
   LaneRunJournalRefusal,
@@ -15,8 +16,14 @@ export type LaneRunJournalAppendResult =
   | { readonly outcome: 'refused'; readonly reason: LaneRunJournalRefusal; readonly detail: string | null };
 
 export interface LaneRunJournalPort {
-  /** Validate and append one entry under the store's guard; a refusal writes nothing. */
-  append(entry: LaneRunJournalEntryRecord): Promise<LaneRunJournalAppendResult>;
+  /**
+   * Validate and append one entry under the store's guard; a refusal writes nothing.
+   * With a `FenceToken` (FT2) the append is additionally fenced against the
+   * store's monotonic high-water mark and the lease verifier, and a stale or
+   * unverifiable token is refused as `stale-fence` with nothing written.
+   * Without one, the legacy unfenced behaviour is kept exactly.
+   */
+  append(entry: LaneRunJournalEntryRecord, fence?: FenceToken): Promise<LaneRunJournalAppendResult>;
   /** Every entry whose runId is `runId`, in append order; [] for an unknown or malformed run id. */
   listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]>;
   /**

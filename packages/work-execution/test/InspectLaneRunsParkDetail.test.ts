@@ -83,7 +83,7 @@ function resultPair(
 
 async function inspectView(record: LaneRunRecord, pairs: readonly [LaneRunJournalEntryRecord, LaneRunJournalEntryRecord][]) {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const created = await repo.create(record);
   expect(created.outcome).toBe('saved');
   for (const [intent, result] of pairs) {

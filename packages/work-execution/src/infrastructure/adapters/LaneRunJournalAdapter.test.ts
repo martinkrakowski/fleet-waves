@@ -24,6 +24,9 @@ import { LANE_RUN_KEY_ATTEMPT_RULE, LANE_RUN_KEY_HEAD_RULE } from '../../domain/
 import type { LaneRunKeyStep } from '../../domain/lane-run-records.js';
 import { StateFileUnreadableError } from './file-store.js';
 import { LaneRunJournalAdapter } from './LaneRunJournalAdapter.adapter.js';
+import { ConductorDriverLeaseAdapter } from './ConductorDriverLeaseAdapter.adapter.js';
+import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
+import type { FenceVerifier } from './LaneRunJournalAdapter.adapter.js';
 
 let ulidCounter = 0;
 
@@ -506,5 +509,322 @@ describe('LaneRunJournalAdapter', () => {
         readSpy.mockRestore();
       }
     });
+  });
+});
+
+/**
+ * FT2: the fenced append path. Every refusal below writes nothing; in file
+ * mode the refusal test asserts the journal file is byte-identical.
+ */
+describe('LaneRunJournalAdapter fence (FT2)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-lane-run-journal-fence-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const HOLDER = 'holder-a';
+  const STALE_HOLDER = 'holder-old';
+  const OLD_HOLDER = 'driver-old';
+  const NEW_HOLDER = 'driver-new';
+
+  function token(fence: number, holderId: string = HOLDER): FenceToken {
+    return { holderId, fence };
+  }
+
+  function okVerifier(): FenceVerifier {
+    return vi.fn(async () => null);
+  }
+
+  function refusingVerifier(refusal: FenceRefusal | null): FenceVerifier {
+    return vi.fn(async () => refusal);
+  }
+
+  function journalPath(): string {
+    return path.join(tempDir, 'run-journal.json');
+  }
+
+  async function journalBytes(): Promise<string | null> {
+    try {
+      return (await fs.readFile(journalPath())).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeJournalFile(entries: LaneRunJournalEntryRecord[]): Promise<void> {
+    await fs.writeFile(journalPath(), `${JSON.stringify(entries, null, 2)}\n`, 'utf8');
+  }
+
+  function fenceAdapter(verifyFence?: FenceVerifier): LaneRunJournalAdapter {
+    return new LaneRunJournalAdapter({ stateDir: tempDir, verifyFence });
+  }
+
+  async function appendedCount(adapter: LaneRunJournalAdapter): Promise<number> {
+    return (await adapter.listForRun(RUN_ID)).length;
+  }
+
+  it('an append with no token still appends for the legacy path', async () => {
+    const adapter = new LaneRunJournalAdapter({ stateDir: tempDir });
+    const result = await adapter.append(stepIntent('dispatch'));
+    expect(result.outcome).toBe('appended');
+    expect(await appendedCount(adapter)).toBe(1);
+  });
+
+  it('an append with the current fence token is appended', async () => {
+    const adapter = fenceAdapter(okVerifier());
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result.outcome).toBe('appended');
+    expect(await appendedCount(adapter)).toBe(1);
+    // The accepted fenced write raised the high-water mark to 3, on disk.
+    const mark = JSON.parse(await fs.readFile(`${journalPath()}.fence.json`, 'utf8')) as unknown;
+    expect(mark).toEqual({ version: 1, highWaterFence: 3 });
+  });
+
+  it('an append with a stale fence token after takeover refuses stale-fence and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(okVerifier());
+    // The current mark is 5 (an earlier write raised it); a token below it is stale.
+    await fs.writeFile(`${journalPath()}.fence.json`, `${JSON.stringify({ version: 1, highWaterFence: 5 })}\n`, 'utf8');
+    const result = await adapter.append(stepIntent('dispatch'), token(2));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'stale-fence' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append with a fence-ahead token refuses and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(refusingVerifier('fence-ahead'));
+    const result = await adapter.append(stepIntent('dispatch'), token(9));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'fence-ahead' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('a journal append after the lease expired refuses lease-expired and the journal file is unchanged', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(refusingVerifier('lease-expired'));
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'lease-expired' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append whose verifier throws refuses and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(
+      vi.fn(async () => {
+        throw new Error('boom');
+      }),
+    );
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'verifier-threw' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append whose verifier rejects refuses and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(
+      vi.fn(async () => {
+        throw new Error('timeout');
+      }),
+    );
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'verifier-threw' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append whose verifier returns a malformed value refuses and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    // Not a `FenceRefusal` token (nor null): fail closed. `lease-moved` is a
+    // `LeaseRefusal`, never a valid verifier answer here.
+    const adapter = fenceAdapter(refusingVerifier('lease-moved' as unknown as FenceRefusal));
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'malformed-verifier-result',
+    });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append presenting a token with no verifier configured refuses', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = new LaneRunJournalAdapter({ stateDir: tempDir });
+    const result = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'no-verifier' });
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append with a malformed fence token refuses stale-fence and writes nothing', async () => {
+    await writeJournalFile([]);
+    const before = await journalBytes();
+    const adapter = fenceAdapter(okVerifier());
+    const malformed: readonly unknown[] = [
+      null,
+      'fence',
+      42,
+      { holderId: HOLDER, fence: 0 },
+      { holderId: HOLDER, fence: 1.5 },
+      { holderId: '', fence: 1 },
+      { holderId: HOLDER },
+      new Proxy({}, { get: () => 1 }),
+      Object.defineProperty({ holderId: HOLDER, fence: 1 }, 'fence', {
+        get: () => 1,
+        enumerable: true,
+      }),
+    ];
+    for (const bad of malformed) {
+      const result = await adapter.append(stepIntent('dispatch'), bad as FenceToken);
+      expect(result).toEqual({
+        outcome: 'refused', reason: 'stale-fence', detail: 'invalid-fence-token',
+      });
+    }
+    expect(await journalBytes()).toBe(before);
+    expect(await appendedCount(adapter)).toBe(0);
+  });
+
+  it('an append with a fence token refuses when the high-water sidecar is unreadable while an unfenced legacy append still works', async () => {
+    await writeJournalFile([]);
+    const adapter = fenceAdapter(okVerifier());
+    // Corrupt sidecar: fenced appends refuse, never treat the mark as 0.
+    await fs.writeFile(`${journalPath()}.fence.json`, 'not json at all', 'utf8');
+    const fenced = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(fenced).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
+    });
+    expect(await appendedCount(adapter)).toBe(0);
+    // A wrong-shape sidecar refuses too.
+    await fs.writeFile(`${journalPath()}.fence.json`, `${JSON.stringify({ version: 2 })}\n`, 'utf8');
+    const wrongShape = await adapter.append(stepIntent('collect'), token(3));
+    expect(wrongShape).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
+    });
+    expect(await appendedCount(adapter)).toBe(0);
+    // The legacy unfenced path never consults the sidecar and still appends.
+    const legacy = await adapter.append(stepIntent('gate'));
+    expect(legacy.outcome).toBe('appended');
+    expect(await appendedCount(adapter)).toBe(1);
+  });
+
+  it("a stale holder append before the new holder's first write is accepted and then the new holder raises the mark so the stale holder is refused", async () => {
+    // Memory and file both: the takeover window comment on `appendFenced`.
+    const adapters: Array<readonly [string, LaneRunJournalAdapter]> = [
+      ['memory', new LaneRunJournalAdapter({ verifyFence: okVerifier() })],
+      ['file', fenceAdapter(okVerifier())],
+    ];
+    for (const [mode, adapter] of adapters) {
+      // The new holder (fence 2) has taken over, but has not written yet, so
+      // the stale holder's (fence 1) write is ordered before the takeover
+      // and accepted.
+      const staleFirst = await adapter.append(stepIntent('dispatch'), token(1, STALE_HOLDER));
+      expect(staleFirst.outcome, mode).toBe('appended');
+      // The new holder's first accepted write raises the mark to 2.
+      const newHolder = await adapter.append(stepIntent('collect'), token(2));
+      expect(newHolder.outcome, mode).toBe('appended');
+      // Now the stale holder is below the mark: refused, nothing written.
+      const staleAfter = await adapter.append(stepIntent('gate'), token(1, STALE_HOLDER));
+      expect(staleAfter, mode).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'stale-fence' });
+      expect(await appendedCount(adapter)).toBe(2);
+    }
+  });
+
+  it('the high-water mark never goes down', async () => {
+    const adapter = fenceAdapter(okVerifier());
+    await adapter.append(stepIntent('dispatch'), token(7));
+    // A higher-equal fence (7, other holder) passes the mark check and appends
+    // without lowering the mark; a fenced append below 7 is refused.
+    const equal = await adapter.append(stepIntent('collect'), token(7, STALE_HOLDER));
+    expect(equal.outcome).toBe('appended');
+    const below = await adapter.append(stepIntent('gate'), token(6));
+    expect(below).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'stale-fence' });
+    const mark = JSON.parse(await fs.readFile(`${journalPath()}.fence.json`, 'utf8')) as unknown;
+    expect(mark).toEqual({ version: 1, highWaterFence: 7 });
+  });
+
+  it('the previous driver cannot append an intent after the new driver acquired the lease', async () => {
+    // The composed behaviour: the real lease adapter verifies the journal's
+    // tokens, so the takeover refusal is not a mock.
+    const lease = new ConductorDriverLeaseAdapter({ stateDir: tempDir });
+    const journal = new LaneRunJournalAdapter({
+      stateDir: tempDir,
+      verifyFence: (fence, nowIso) => lease.verifyFence(fence, nowIso),
+    });
+    const intentOf = (key: string) => baseEntry('intent', { key, runId: RUN_ID, mintedId: nextUlid() });
+
+    // The old driver holds fence 1 and appends its intent under it: accepted.
+    const acquiredByOld = await lease.acquire({
+      holderId: OLD_HOLDER,
+      observedFence: 0,
+      leaseUntilIso: '2026-10-27T10:05:00.000Z',
+      nowIso: '2026-10-27T10:00:00.000Z',
+    });
+    expect(acquiredByOld.outcome).toBe('ok');
+    const first = await journal.append(intentOf(stepKeyFor('dispatch')), token(1, OLD_HOLDER));
+    expect(first.outcome).toBe('appended');
+
+    // Takeover: the old driver releases, the new driver acquires fence 2.
+    const released = await lease.release({
+      holderId: OLD_HOLDER,
+      fence: 1,
+      nowIso: '2026-10-27T10:00:00.000Z',
+    });
+    expect(released.outcome).toBe('ok');
+    const acquiredByNew = await lease.acquire({
+      holderId: NEW_HOLDER,
+      observedFence: 1,
+      leaseUntilIso: '2026-10-27T10:05:00.000Z',
+      nowIso: '2026-10-27T10:00:00.000Z',
+    });
+    expect(acquiredByNew.outcome).toBe('ok');
+    // The new driver's first append raises the journal's high-water mark to 2.
+    const second = await journal.append(intentOf(stepKeyFor('collect')), token(2, NEW_HOLDER));
+    expect(second.outcome).toBe('appended');
+
+    // The previous driver's token is now stale: refused, nothing written.
+    const stale = await journal.append(intentOf(stepKeyFor('gate')), token(1, OLD_HOLDER));
+    expect(stale).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'stale-fence' });
+    expect(await appendedCount(journal)).toBe(2);
+  });
+
+  it('two fenced in-memory appends whose verifier awaits are serialized, so the check and update are atomic', async () => {
+    // Memory only: the promise-chain mutex. Two appends for the SAME key race;
+    // the mutex plus the pure decision must refuse the second (duplicate-key),
+    // proving no interleaving slipped past the verifier await.
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let verifierCalls = 0;
+    const verifier: FenceVerifier = vi.fn(async () => {
+      verifierCalls += 1;
+      if (verifierCalls === 1) {
+        await firstGate;
+      }
+      return null;
+    });
+    const adapter = new LaneRunJournalAdapter({ verifyFence: verifier });
+    const first = adapter.append(stepIntent('dispatch'), token(1));
+    // A fresh entry (its own entryId) for the same key: only a stale read of
+    // the entries could let both pass, so duplicate-key proves serialization.
+    const second = adapter.append(stepIntent('dispatch'), token(2));
+    releaseFirst();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.outcome).toBe('appended');
+    expect(secondResult).toEqual({ outcome: 'refused', reason: 'duplicate-key', detail: null });
+    expect(verifier).toHaveBeenCalledTimes(2);
   });
 });

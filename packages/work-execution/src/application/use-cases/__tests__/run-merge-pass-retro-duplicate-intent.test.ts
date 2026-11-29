@@ -248,7 +248,7 @@ function harness(options: {
   nowIso?: () => string;
   policy?: Record<string, unknown>;
 } = {}): Harness {
-  const journal = options.journal ?? new LaneRunJournalAdapter();
+  const journal = options.journal ?? new LaneRunJournalAdapter({ verifyFence: async () => null });
   const forge = forgeReadFake(options.forgeResult ?? retroForge());
   const ids = makeIds('01JB');
   const records = options.records ?? [makeEntry()];
@@ -338,7 +338,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('completes an open merge-pr intent as retro then writes would-already-merged when the head is eligible', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     const pass = harness({ journal });
     const result = await pass.useCase.runMergePass(pass.request);
@@ -352,7 +352,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('closes an open merge-pr intent as shadow-intent-closed and writes would-already-merged when the head is not retro eligible', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     const pass = harness({ journal, forgeResult: retroForge({ mergedAtIso: null }) });
     const result = await pass.useCase.runMergePass(pass.request);
@@ -370,7 +370,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('re-lists after duplicate-key and completes the open merge-pr intent as retro before would-already-merged', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     const seen = hideFirstMergeList(journal, MERGE_KEY);
     const pass = harness({ journal, port: seen.port });
@@ -386,7 +386,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('re-lists after duplicate-key and writes would-already-merged without a second retro row when a retro row is already seeded', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     await seed(journal, 'result', MERGE_KEY, {
       reasonCode: 'would-merge',
@@ -412,7 +412,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('writes would-already-merged and no retro row when duplicate-key re-list finds only an ordinary would-merge result', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedOrdinaryMerge(journal);
     const seen = hideFirstMergeList(journal, MERGE_KEY);
     const pass = harness({ journal, port: seen.port });
@@ -433,7 +433,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('writes would-already-merged and no retro row when an ordinary would-merge result already exists on the key', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedOrdinaryMerge(journal);
     let mergeLists = 0;
     const port: ShadowJournalPort = {
@@ -498,7 +498,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
       },
     ];
     for (const variant of variants) {
-      const journal = new LaneRunJournalAdapter();
+      const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
       await seed(journal, 'intent', MERGE_KEY);
       await seed(journal, 'result', MERGE_KEY, variant.fields);
       let retroAppends = 0;
@@ -531,7 +531,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('refuses retro-incomplete when re-list after already-journalled is empty', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const seen = emptyRelist(journal, MERGE_KEY);
     const pass = harness({ journal, port: seen.port });
     const result = await pass.useCase.runMergePass(pass.request);
@@ -548,7 +548,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('returns no-action entry-failed when retro re-list throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let mergeLists = 0;
     const port: ShadowJournalPort = {
       async listForKey(key: string) {
@@ -739,7 +739,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('returns budget-exhausted when deadline is spent before retro re-list', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     let clockSpent = false;
     let mergeLists = 0;
@@ -787,7 +787,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('returns budget-exhausted when deadline is spent before retro completion append', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     let clockSpent = false;
     let mergeLists = 0;
@@ -836,7 +836,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
     // duplicate-key stays mapped to already-journalled. Either refusal must
     // still leave would-already-merged unwritten.
     for (const reason of ['invalid-entry', 'duplicate-key'] as const) {
-      const journal = new LaneRunJournalAdapter();
+      const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
       await seed(journal, 'intent', MERGE_KEY);
       const port: ShadowJournalPort = {
         listForKey: (key) => journal.listForKey(key),
@@ -865,7 +865,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('returns no-action entry-failed when retro completion append throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', MERGE_KEY);
     const port: ShadowJournalPort = {
       listForKey: (key) => journal.listForKey(key),
@@ -891,7 +891,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('closes an open merge-pr intent as shadow-intent-closed when would-already-merged is already journalled and writes no would-merge', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', ALREADY_KEY);
     await seed(journal, 'result', ALREADY_KEY, { reasonCode: 'would-already-merged', detail: null });
     await seed(journal, 'intent', MERGE_KEY);
@@ -916,7 +916,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
 
   it('returns the close refusal and writes no would-already-merged when closing an open merge-pr intent is refused', async () => {
     for (const reason of ['invalid-entry', 'duplicate-key'] as const) {
-      const journal = new LaneRunJournalAdapter();
+      const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
       await seed(journal, 'intent', MERGE_KEY);
       const port: ShadowJournalPort = {
         listForKey: (key) => journal.listForKey(key),
@@ -951,7 +951,7 @@ describe('RunMergePassUseCase retro duplicate-key and replay', () => {
   });
 
   it('preserves an open merge-pr intent on a moved merged successor head, completes it as retro, and writes would-already-merged', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seed(journal, 'intent', SUCCESSOR_MERGE);
     const pass = harness({
       journal,
@@ -1052,7 +1052,7 @@ async function runHostileRelist(list: unknown): Promise<{
   merge: number;
   reread: boolean;
 }> {
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let mergeLists = 0;
   const port: ShadowJournalPort = {
     async listForKey(key: string) {
