@@ -592,8 +592,9 @@ export async function performReview(
   // AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
   // reached. The result is journalled `completed` / `seat-busy` (never
   // `review-no-receipt`), then the retry state is recorded with the capped
-  // backoff — or the run parks directly on the cap. An in-flight start never
-  // saves the retry state and never parks: the state rules decide next pass.
+  // backoff — or the run parks directly on the cap. An in-flight start also
+  // records the retry state (it counts toward the cap); it never parks
+  // itself: the state rules park on the next pass.
   if (outcome.outcome === 'no-receipt' && isLaneRunReviewUnreachableDetail(outcome.detail)) {
     const busyHead12 = head12Of(head);
     if (busyHead12 === null) {
@@ -603,9 +604,11 @@ export async function performReview(
     if (busyRefusal !== null) {
       return refusedResult(busyRefusal);
     }
-    if (inFlight) {
-      return { outcome: 'waiting', reason: 'review-seat-unavailable' };
-    }
+    // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
+    // and records the backoff state too, so a busy start beside the gate can
+    // neither bypass the backoff window nor dodge the four-attempt cap. Only
+    // the final park stays exclusive to the state-driven pass: an in-flight
+    // start reports the busy wait and lets the state's own rules park.
     const priorRetry = record.reviewTransportRetry;
     const priorCount =
       priorRetry !== undefined && priorRetry !== null &&
@@ -613,9 +616,12 @@ export async function performReview(
         ? priorRetry.count
         : 0;
     const nextCount = priorCount + 1;
-    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
       return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
     }
+    // At the cap an in-flight start still records the count (with the capped
+    // delay): the next state-driven pass reads `count >= 4` and parks, so the
+    // cap is never escaped by a start that runs beside the gate.
     const delayMs = reviewTransportBusyBackoffMs(nextCount);
     const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
     const saved = await saveOrRefuse(ctx,
@@ -816,6 +822,24 @@ export async function reconcileReview(
   }
   const ambiguous = found.outcome === 'unavailable';
   const reasonCode = ambiguous ? 'review-unknown' : 'review-no-receipt';
+  // AB-TP4B round 2: finalizing an intent as `review-no-receipt` is a real
+  // (non-busy) review failure — it spends the retry budget — so any
+  // outstanding review-transport retry state is cleared with it; otherwise a
+  // later busy attempt would inherit a stale count and hit the cap before its
+  // own four consecutive unreachable attempts.
+  if (
+    !ambiguous &&
+    record.reviewTransportRetry !== undefined &&
+    record.reviewTransportRetry !== null
+  ) {
+    const cleared = await saveOrRefuse(ctx,
+      { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+      request,
+    );
+    if (!cleared.ok) {
+      return { outcome: 'refused', reason: cleared.reason };
+    }
+  }
   const resultRefusal = await appendRunResult(ctx, request, decision.key, ambiguous ? 'ambiguous' : 'completed', reasonCode);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
