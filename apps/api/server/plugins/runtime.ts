@@ -8,6 +8,7 @@ import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
 import { configureFleetApiRuntime } from "../wiring/runtime";
+import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureSessionExchange } from "../wiring/session-exchange";
 import { readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
 import { issueWebLoginCode, removeWebLoginCodeFile, resetWebLogin } from "../wiring/web-login";
@@ -60,6 +61,16 @@ const definePlugin =
     : <T>(plugin: T) => plugin;
 
 export default definePlugin(() => {
+  if (process.env.FLEET_SETUP_MODE?.trim() === "1") {
+    // Setup mode never configures the normal runtime: only the `/setup`
+    // routes are served, on a Unix socket, with the setup bearer token.
+    const setup = bootstrapSetupModeFromEnv(process.env);
+    if (!setup.ok) {
+      process.stderr.write(`fleet-api: refusing to start: ${setup.reason}\n`);
+      process.exit(1);
+    }
+    return;
+  }
   const refusal = listenHostRefusal(process.env);
   if (refusal !== null) {
     process.stderr.write(`fleet-api: refusing to start: ${refusal}\n`);
