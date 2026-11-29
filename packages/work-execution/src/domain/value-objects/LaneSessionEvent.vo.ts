@@ -366,26 +366,6 @@ export function createLaneSessionGapEvent(input: unknown, isProxy: IsProxy): Lan
 }
 
 /**
- * Reads `kind` off `source` through its own property descriptor, so no getter
- * ever runs. The caller must already have refused Proxies with the trusted
- * `isProxy` detector: reflection alone cannot detect a Proxy, because a
- * Proxy's `getOwnPropertyDescriptor` trap runs during the read and can forge
- * any descriptor. Cost: O(1) — one descriptor read.
- */
-function readSourceKind(source: object): { ok: true; kind: unknown } | { ok: false } {
-  let descriptor: PropertyDescriptor | undefined;
-  try {
-    descriptor = Object.getOwnPropertyDescriptor(source, 'kind');
-  } catch {
-    return { ok: false };
-  }
-  if (descriptor === undefined || !descriptor.enumerable || descriptor.get !== undefined) {
-    return { ok: false };
-  }
-  return { ok: true, kind: descriptor.value };
-}
-
-/**
  * Formats a cursor as `${kind}:${seq}`. Cost: O(1) — the trusted `isProxy`
  * detector (production: `types.isProxy`; required, never defaulted, per the
  * shared hostile-input rule) refuses any Proxy before reflection; then the
@@ -412,14 +392,14 @@ export function formatLaneSessionCursor(source: unknown, seq: unknown, isProxy: 
   if (detectedProxy || Array.isArray(source)) {
     return { ok: false, reason: 'invalid-source' };
   }
-  const kindRead = readSourceKind(source as object);
-  if (!kindRead.ok || !isValidSourceKind(kindRead.kind)) {
+  const sourceRecord = readPlainRecordWithOptionalKeys(source, ['kind'], ['attemptId']);
+  if (sourceRecord === null || !isValidSourceKind(sourceRecord.kind)) {
     return { ok: false, reason: 'invalid-source' };
   }
   if (!isValidSeq(seq)) {
     return { ok: false, reason: 'invalid-seq' };
   }
-  return { ok: true, cursor: `${String(kindRead.kind)}:${String(seq)}` };
+  return { ok: true, cursor: `${String(sourceRecord.kind)}:${String(seq)}` };
 }
 
 /**
