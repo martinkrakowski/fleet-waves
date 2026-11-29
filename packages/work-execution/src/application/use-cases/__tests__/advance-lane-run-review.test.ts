@@ -55,7 +55,7 @@ import type { AcceptanceAssessmentRequest } from '../../ports/out/AcceptanceAsse
 import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
-import { appendRunIntent, appendRunResult } from '../advance-lane-run/step-context.js';
+import { appendRunIntent, appendRunResult, performEnter } from '../advance-lane-run/step-context.js';
 import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { SECRET_PATTERNS } from '@fleet/shared';
@@ -2433,6 +2433,22 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
     expect(record?.cursors).toEqual({ 'first-pass': 0, fix: null, review: null });
     expect(record?.reviewTransportRetry ?? null).toBeNull();
     expect(record?.parked).toBeNull();
+  });
+
+  it('AB-TP4B: entering the retried step keeps its retry state; entering another step clears it', async () => {
+    const retry = { step: 'brief-check', head12: HEAD12_A, count: 2, nextRetryAtIso: '2026-10-27T10:05:00.000Z' } as const;
+    for (const [from, target, expected] of [['gating', 'brief-check', retry], ['brief-check', 'code-review', null]] as const) {
+      const harness = await makeHarness(runRecord({ reviewTransportRetry: retry }), [collectedAttempt()]);
+      await conduct(harness, from, NOW);
+      const record = (await harness.runRepo.get(RUN_ID))!;
+      const ctx: AdvanceStepContext = { deps: harness.deps };
+      const entered = await performEnter(ctx, record, from, target, {
+        runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+      });
+      expect(entered).toEqual({ outcome: 'entered', state: target });
+      const after = await harness.runRepo.get(RUN_ID);
+      expect(after?.reviewTransportRetry ?? null).toEqual(expected);
+    }
   });
 });
 

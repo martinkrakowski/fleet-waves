@@ -91,11 +91,18 @@ export async function performEnter(ctx: AdvanceStepContext,
   if (!appended.ok) {
     return refusedResult(appended);
   }
-  if (record.parked !== null || (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null)) {
+  // AB-TP4B: a retry recorded for the very step being entered (an in-flight
+  // brief-check started beside the gate) is kept: it still counts toward the
+  // cap and the backoff window. Any other outstanding retry is cleared.
+  const staleRetry =
+    record.reviewTransportRetry !== undefined &&
+    record.reviewTransportRetry !== null &&
+    record.reviewTransportRetry.step !== to;
+  if (record.parked !== null || staleRetry) {
     const saved = await saveOrRefuse(ctx,
-      // AB-TP4A/AB-TP4B: leaving a park — or any state exit with an
-      // outstanding review-transport retry — clears it.
-      { ...record, parked: null, reviewTransportRetry: null, revision: record.revision + 1 },
+      // AB-TP4A/AB-TP4B: leaving a park clears it; so does a state exit with
+      // an outstanding review-transport retry for a different step.
+      { ...record, parked: null, reviewTransportRetry: staleRetry ? null : record.reviewTransportRetry, revision: record.revision + 1 },
       request,
     );
     if (!saved.ok) {
