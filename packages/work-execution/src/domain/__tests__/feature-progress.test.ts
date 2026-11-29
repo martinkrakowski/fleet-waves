@@ -226,6 +226,32 @@ describe('deriveFeatureProgress', () => {
     expect(reasonOf(derive(pollutedFacts))).toBe('hostile-facts');
   });
 
+  it('refuses prototype-polluting keys in policy and options with hostile-facts', () => {
+    // A polluting key in the policy object is boundary input too.
+    const pollutedPolicy = {
+      forgeStaleMinutes: 15,
+      declarationTtlMinutes: 90,
+      doneWindowDays: 14,
+    };
+    Object.defineProperty(pollutedPolicy, 'prototype', {
+      value: { evil: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(reasonOf(derive(facts(), { policy: pollutedPolicy }))).toBe('hostile-facts');
+
+    // A polluting key nested inside options is refused the same way.
+    const pollutedOptions = { sinceIso: READ_AT };
+    Object.defineProperty(pollutedOptions, 'constructor', {
+      value: { evil: true },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(reasonOf(derive(facts(), { options: pollutedOptions }))).toBe('hostile-facts');
+  });
+
   it('refuses non-function isProxy detector with invalid-detector', () => {
     expect(reasonOf(derive(facts(), { isProxy: undefined }))).toBe('invalid-detector');
     expect(reasonOf(derive(facts(), { isProxy: 'types.isProxy' }))).toBe('invalid-detector');

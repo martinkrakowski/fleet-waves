@@ -217,7 +217,13 @@ export function deriveFeatureProgress(
     return { ok: false, reason: 'hostile-facts' };
   }
   const snapshotValue: unknown = safeFactsSnapshot.value;
-  if (snapshotHasPollutingKey(snapshotValue, new Set<object>())) {
+  const safePolicyValue: unknown = safePolicySnapshot.value;
+  const safeOptionsValue: unknown = safeOptionsSnapshot.value;
+  if (
+    snapshotHasPollutingKey(snapshotValue, new Set<object>()) ||
+    snapshotHasPollutingKey(safePolicyValue, new Set<object>()) ||
+    snapshotHasPollutingKey(safeOptionsValue, new Set<object>())
+  ) {
     return { ok: false, reason: 'hostile-facts' };
   }
   if (!factsShapeIsPlain(snapshotValue)) {
