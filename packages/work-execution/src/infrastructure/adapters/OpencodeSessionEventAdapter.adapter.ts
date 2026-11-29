@@ -146,8 +146,72 @@ export interface OpencodeSessionEventAdapterOptions {
   readonly now?: () => Date;
 }
 
+/** One own data property of a caller-supplied object; a Proxy or accessor throws. */
+function ownData(source: object, key: string): unknown {
+  if (types.isProxy(source)) {
+    throw new TypeError('options are not plain data');
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined) {
+    return undefined;
+  }
+  if (!('value' in descriptor)) {
+    throw new TypeError('options are not plain data');
+  }
+  return descriptor.value;
+}
+
+/**
+ * The adapter's options, copied once at construction through own data
+ * properties only, so a later read can run no getter or Proxy trap.
+ */
+interface ResolvedOptions {
+  readonly routeForAttempt: OpencodeSessionEventAdapterOptions['routeForAttempt'];
+  readonly liveTailContent: unknown;
+  readonly ocmRunBin: unknown;
+  readonly run: unknown;
+  readonly timeoutMs: unknown;
+  readonly maxEvents: unknown;
+  readonly now: unknown;
+}
+
+function resolveOptions(options: OpencodeSessionEventAdapterOptions): ResolvedOptions | null {
+  try {
+    const routeForAttempt = ownData(options, 'routeForAttempt');
+    if (typeof routeForAttempt !== 'function') {
+      return null;
+    }
+    return Object.freeze({
+      routeForAttempt: routeForAttempt as ResolvedOptions['routeForAttempt'],
+      liveTailContent: ownData(options, 'liveTailContent'),
+      ocmRunBin: ownData(options, 'ocmRunBin'),
+      run: ownData(options, 'run'),
+      timeoutMs: ownData(options, 'timeoutMs'),
+      maxEvents: ownData(options, 'maxEvents'),
+      now: ownData(options, 'now'),
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** A route refusal's reason, bounded and screened; never echoed raw. */
+function routeRefusalReason(reason: unknown): string {
+  if (typeof reason !== 'string' || reason === '') {
+    return 'route refused';
+  }
+  if (secretShapeOf(reason) !== null || CONTROL_CHAR_PATTERN.test(reason)) {
+    return 'route refused';
+  }
+  return reason.length > SUMMARY_TEXT_LIMIT ? reason.slice(0, SUMMARY_TEXT_LIMIT) : reason;
+}
+
 export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
-  constructor(private readonly options: OpencodeSessionEventAdapterOptions) {}
+  private readonly options: ResolvedOptions | null;
+
+  constructor(options: OpencodeSessionEventAdapterOptions) {
+    this.options = resolveOptions(options);
+  }
 
   async readEvents(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
     // The request, its attempt and this adapter's options all arrive from
@@ -163,6 +227,10 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   }
 
   private async readGuarded(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
+    const options = this.options;
+    if (options === null) {
+      return this.unavailable('malformed');
+    }
     // Snapshot the whole request first so no field read — `attempt`,
     // `after`, `contentPolicy`, `maxEvents` — can run a getter or a Proxy
     // trap. The snapshot is a frozen plain-data copy, so indexing it runs
@@ -198,14 +266,23 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     }
     // The route callback is caller-supplied and may itself throw; the
     // refusal path is the same typed result, never an escape.
-    let route: UsageRoute | UsageRouteRefusal;
+    let route: UsageRoute;
     try {
-      route = this.options.routeForAttempt(request.attempt);
+      const routeSnapshot = snapshotPlainData(
+        options.routeForAttempt(request.attempt),
+        types.isProxy,
+        READ_LIMITS,
+      );
+      if (!routeSnapshot.ok || !isPlainRecord(routeSnapshot.value)) {
+        return this.unavailable('malformed');
+      }
+      const routeRecord = routeSnapshot.value;
+      if (routeRecord.ok !== true) {
+        return this.unavailable(routeRefusalReason(routeRecord.reason));
+      }
+      route = routeRecord as unknown as UsageRoute;
     } catch {
       return this.unavailable('malformed');
-    }
-    if (!route.ok) {
-      return this.unavailable(route.reason);
     }
     const afterSeq = this.afterSeqOf(requestRecord.after);
     if (afterSeq === null) {
@@ -234,12 +311,21 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
 
     let result: SubprocessResult;
     try {
-      result = await (this.options.run ?? runViaExecFile)(
-        this.options.ocmRunBin ?? defaultOcmRunPath(),
+      const runFn = (options.run ?? runViaExecFile) as typeof runViaExecFile;
+      const ocmRunBin = options.ocmRunBin ?? defaultOcmRunPath();
+      if (typeof runFn !== 'function' || typeof ocmRunBin !== 'string') {
+        return this.unavailable('malformed');
+      }
+      const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      if (typeof timeoutMs !== 'number') {
+        return this.unavailable('malformed');
+      }
+      result = await runFn(
+        ocmRunBin,
         ['--usage', sessionId],
         env,
         envOptions,
-        { timeoutMs: this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
+        { timeoutMs },
       );
     } catch (error) {
       // A subprocess killed by its timeout is reported as timeout; any other
@@ -652,12 +738,12 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   }
 
   private contentPolicyOf(value: unknown): 'summaries' | 'full' | null {
-    const effective = (value === undefined ? this.options.liveTailContent : value) ?? 'summaries';
+    const effective = (value === undefined ? this.options?.liveTailContent : value) ?? 'summaries';
     return effective === 'summaries' || effective === 'full' ? effective : null;
   }
 
   private maxEventsOf(value: unknown): number | null {
-    const effective = (value === undefined ? this.options.maxEvents : value) ?? DEFAULT_MAX_EVENTS;
+    const effective = (value === undefined ? this.options?.maxEvents : value) ?? DEFAULT_MAX_EVENTS;
     if (typeof effective !== 'number' || !Number.isSafeInteger(effective)) {
       return null;
     }
@@ -689,6 +775,6 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   }
 
   private now(): Date {
-    return (this.options.now ?? (() => new Date()))();
+    return (typeof this.options?.now === 'function' ? (this.options.now as () => Date) : () => new Date())();
   }
 }

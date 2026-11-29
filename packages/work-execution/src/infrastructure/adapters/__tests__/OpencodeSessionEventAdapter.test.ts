@@ -445,4 +445,46 @@ describe('OpencodeSessionEventAdapter', () => {
     expect(unavailable.reason).toBe('exit 2: [withheld: secret-shaped (aws-access-key)]');
     expect(JSON.stringify(result)).not.toContain(awsKey);
   });
+  it('withholds a secret-shaped route refusal reason by name, never echoing it', async () => {
+    const awsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const run = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const result = await adapter({ run: run.run, routeForAttempt: () => refusal(`denied ${awsKey}`) })
+      .readEvents({ attempt: attempt() });
+    expect(isUnavailable(result)).toMatchObject({ reason: 'route refused' });
+    expect(JSON.stringify(result)).not.toContain(awsKey);
+    expect(run.calls).toHaveLength(0);
+  });
+
+  it('refuses a Proxy route result without running the subprocess', async () => {
+    const run = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const result = await adapter({ run: run.run, routeForAttempt: () => new Proxy(route(), {}) })
+      .readEvents({ attempt: attempt() });
+    expect(isUnavailable(result)).toMatchObject({ reason: 'malformed' });
+    expect(run.calls).toHaveLength(0);
+  });
+
+  it('refuses a Proxy options object without running the subprocess', async () => {
+    const run = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const options = new Proxy({ routeForAttempt: () => route(), run: run.run }, {});
+    const result = await new OpencodeSessionEventAdapter(options).readEvents({ attempt: attempt() });
+    expect(isUnavailable(result)).toMatchObject({ reason: 'malformed' });
+    expect(run.calls).toHaveLength(0);
+  });
+
+  it('refuses options carrying an accessor property without invoking it', async () => {
+    const run = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    let reads = 0;
+    const options = { routeForAttempt: () => route(), run: run.run };
+    Object.defineProperty(options, 'timeoutMs', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return 1000;
+      },
+    });
+    const result = await new OpencodeSessionEventAdapter(options).readEvents({ attempt: attempt() });
+    expect(isUnavailable(result)).toMatchObject({ reason: 'malformed' });
+    expect(reads).toBe(0);
+    expect(run.calls).toHaveLength(0);
+  });
 });
