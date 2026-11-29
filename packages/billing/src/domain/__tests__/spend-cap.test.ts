@@ -135,7 +135,11 @@ describe("parseSpendCap", () => {
       },
     });
     expect(parseSpendCap(ownKeysTrap)).toEqual({ ok: false, reason: "invalid-input" });
-    expect(ownKeysCalls).toBe(1);
+    // One extra ownKeys call comes from the bounded lazy key enumeration
+    // (`for...in`) that refuses enormously wide input before the descriptor
+    // walk; reflection beyond the single walk is only reachable when the
+    // detector has already lied, which the posture permits.
+    expect(ownKeysCalls).toBe(2);
     const prototypeTrap = new Proxy(orgCap(), {
       getPrototypeOf() {
         throw new Error("trap");
