@@ -1,0 +1,860 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-27_web-ui-interactivity",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-27_web-ui-interactivity-plan.md",
+  "featureSet": {
+    "id": "web-ui",
+    "title": "Web UI"
+  },
+  "lanes": [
+    {
+      "laneId": "UI0",
+      "scope": "This plan and the owner’s decisions",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "UI-A",
+      "scope": "Amend the orchestrator plan: operate, orchestrate and tail scopes in T3a; Q4/T7 read half ahead of T6; the D2 interim for E3b",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "UI0"
+      ]
+    },
+    {
+      "laneId": "UI-B",
+      "scope": "Amend the conductor plan: the run-stop outcome mapping (§3.3), park reason stop-unconfirmed, ResumeLaneRun refuses run-stopped with tests for it and for one-way-door parks",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "UI0"
+      ]
+    },
+    {
+      "laneId": "W0",
+      "scope": "Split api-client.ts into per-resource readers; no behaviour change",
+      "packages": [
+        "web"
+      ],
+      "tier": 1,
+      "after": [],
+      "sharedFiles": [
+        "apps/web/src/lib/api-client.ts"
+      ]
+    },
+    {
+      "laneId": "A-J",
+      "scope": "GET /v1/attempts/:id/journal over listJournalEntriesForAttempt; no legality block",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 1,
+      "after": [],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "L1b",
+      "scope": "policy.liveTail (summaries default, full opt-in)",
+      "packages": [
+        "installation"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "O1a",
+      "scope": "OrchestratorSession aggregate: record, lease, attached/attentive, statuses",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "UI0",
+        "A-J"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "W1a",
+      "scope": "Live /attempt: inspect read, unknown outcome, recorded runner facts, usage, artifacts; map-attempt.ts keeps usage/runner/artifacts; rows open the page; shorter visible-tab poll",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W0"
+      ]
+    },
+    {
+      "laneId": "W1b",
+      "scope": "Work-order sidebar (GET /v1/work-orders/:id), journal panel, P12 sample labels and “sample digest”",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W1a",
+        "A-J"
+      ]
+    },
+    {
+      "laneId": "O1b",
+      "scope": "OrchestratorRequest aggregate (closed payload, reasonKind, lifecycle)",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "O1a"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "O2a",
+      "scope": "register/heartbeat/retire/list with orchestrators.json",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "O1b"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "O2b",
+      "scope": "create/claim/renew/complete/refuse/defer/cancel/expire and the dispatcher-host gate, with only dispatch-attempt enabled; the claim use case refuses dispatch-attempt with reasonKind: policy while policy.conductor.enabled is on and the installation has not opted in (D7 enforced here, not in O9); the",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "O2a"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "L0",
+      "scope": "LaneSessionEvent contract only: type, schemaVersion 1, cursor, ordering and gap semantics, tests of the invariants",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "A-J",
+        "O2b"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "L1",
+      "scope": "LaneSessionEventPort and the opencode adapter against L0’s type, summaries, full behind policy",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "L0"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "L2",
+      "scope": "the agy file-tail adapter",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "L1"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "Q4",
+      "scope": "Questions view, badge, attention card from /v1/attention",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W1b"
+      ]
+    },
+    {
+      "laneId": "W8a",
+      "scope": "Work-order timeline: attempts by workOrderId/priorAttemptId, journal, head evidence; reviewTally and kind when served",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "Q4"
+      ]
+    },
+    {
+      "laneId": "W10",
+      "scope": "Usage and seat/model chips per row, sums per work order, source and estimate labels",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W8a"
+      ]
+    },
+    {
+      "laneId": "O3",
+      "scope": "/v1/orchestrators*, /v1/requests*; orchestrator and request feed kinds; heartbeat excluded from DATA_KINDS",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "O2b",
+        "L1"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/operator/composition.ts",
+        "apps/api/server/wiring/changes/change-feed.ts",
+        "apps/api/server/wiring/runtime.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "L3",
+      "scope": "Tail routes (/v1/attempts/:id/tail, /v1/orchestrators/:id/activity), ring, redaction, control lines",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "L1",
+        "O3"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts"
+      ]
+    },
+    {
+      "laneId": "E3b",
+      "scope": "/v1/changes (live-updates plan), on the shared bearer for the web server until T3a (D2)",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-24_live-updates-and-state-resilience/E3a",
+        "L3"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/changes/change-feed.ts",
+        "apps/api/server/wiring/runtime.ts"
+      ]
+    },
+    {
+      "laneId": "O4",
+      "scope": "MCP registration, heartbeat, retire, fleet_requests_*",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": [
+        "O3"
+      ]
+    },
+    {
+      "laneId": "O5",
+      "scope": "CLI orchestrator attach | status | pending --format hook (labelled data output)",
+      "packages": [
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "O3"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/index.ts"
+      ]
+    },
+    {
+      "laneId": "O6",
+      "scope": "Hook recipe, rule-book text (how to handle requests), .mcp.json.example",
+      "packages": [
+        "docs"
+      ],
+      "tier": 1,
+      "after": [
+        "O4",
+        "O5"
+      ]
+    },
+    {
+      "laneId": "O7",
+      "scope": "Presence chip and /orchestrators read",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "O3",
+        "W10"
+      ],
+      "sharedFiles": [
+        "apps/web/src/shell/topbar.tsx"
+      ]
+    },
+    {
+      "laneId": "L4",
+      "scope": "Web /live/tail SSE relay (E3c owns /live/changes only)",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "L3",
+        "O7"
+      ]
+    },
+    {
+      "laneId": "L5",
+      "scope": "/console view",
+      "packages": [
+        "web",
+        "ui"
+      ],
+      "tier": 2,
+      "after": [
+        "L4"
+      ]
+    },
+    {
+      "laneId": "L6",
+      "scope": "Attempt-page lane pane, silent and ended states",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "L5",
+        "W1a"
+      ]
+    },
+    {
+      "laneId": "T3a",
+      "scope": "Scopes with operate, orchestrate and tail",
+      "packages": [
+        "api",
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "UI-A"
+      ],
+      "sharedFiles": [
+        "apps/api/server/middleware/security.ts"
+      ]
+    },
+    {
+      "laneId": "T3b",
+      "scope": "Session exchange",
+      "packages": [
+        "api",
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "T3a"
+      ],
+      "sharedFiles": [
+        "apps/api/server/middleware/security.ts"
+      ]
+    },
+    {
+      "laneId": "T6",
+      "scope": "Web proxy and first write route",
+      "packages": [
+        "api",
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "T3b",
+        "L6"
+      ],
+      "sharedFiles": [
+        "apps/api/server/middleware/security.ts"
+      ]
+    },
+    {
+      "laneId": "L9",
+      "scope": "tail scope enforced on the tail routes; the interim bearer read retired (with read for /v1/changes)",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "T6",
+        "L3",
+        "E3b"
+      ],
+      "sharedFiles": [
+        "apps/api/server/middleware/security.ts",
+        "apps/api/server/wiring/*/composition.ts"
+      ]
+    },
+    {
+      "laneId": "E3c",
+      "scope": "Web change relay",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "E3b",
+        "T6"
+      ]
+    },
+    {
+      "laneId": "E5",
+      "scope": "Offline display",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "E3c"
+      ]
+    },
+    {
+      "laneId": "W5a",
+      "scope": "Reconcile, stop (attempts with no run only), collect from the attempt page",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "T6",
+        "E5"
+      ]
+    },
+    {
+      "laneId": "W5b",
+      "scope": "Request acceptance",
+      "packages": [
+        "web",
+        "ui"
+      ],
+      "tier": 2,
+      "after": [
+        "W5a"
+      ]
+    },
+    {
+      "laneId": "O8",
+      "scope": "Request button (eligible-orchestrator list, disabled reasons), AlertBox body, lifecycle card, cancel; card in the inbox",
+      "packages": [
+        "web",
+        "ui"
+      ],
+      "tier": 2,
+      "after": [
+        "W5b",
+        "O7",
+        "T3a",
+        "T3b",
+        "T6",
+        "Q4"
+      ]
+    },
+    {
+      "laneId": "Q5",
+      "scope": "Question answers, one-way answers show bytes to sign",
+      "packages": [
+        "web",
+        "ui"
+      ],
+      "tier": 2,
+      "after": [
+        "O8"
+      ]
+    },
+    {
+      "laneId": "W8b",
+      "scope": "Finding dispositions from the timeline",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "Q5",
+        "W8a"
+      ]
+    },
+    {
+      "laneId": "O2c",
+      "scope": "Journal-key reconciliation (request/<requestId>); enables start-lane-run, prepare-fix, request-review, resume-run; start-lane-run is claimable only by cliKind: conductor from the start (D7); intent before the action, result after; the same fault-injection tests under K1b",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "O2b",
+        "O3"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "A-R",
+      "scope": "GET /v1/runs, /v1/runs/:id, run journal by key",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "O2c",
+        "L2"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "A-C",
+      "scope": "Direct run routes: halt marker through the CLI’s adapter; run stop as a keyed run-journal entry <runId>/stop@web with expectedRevision (amended by K-GC: graceful; <runId>/stop-force@web for “Stop now”); attempt stop refuses run-owned attempts; run reads report the stop outcome mapping (§3.3),",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "A-R",
+        "T3a"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "O9",
+      "scope": "The conductor driver registers and claims start-lane-run (the claim rules already exist from O2b and O2c)",
+      "packages": [
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "A-C",
+        "O5",
+        "O2c"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/index.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "W7a",
+      "scope": "Run board read, dry-run and shadow entries distinct",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "A-R",
+        "W8b"
+      ]
+    },
+    {
+      "laneId": "W7b",
+      "scope": "Halt and run-stop controls; resume and start as requests (O8’s card)",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W7a",
+        "A-C",
+        "O8"
+      ]
+    },
+    {
+      "laneId": "L8",
+      "scope": "Per-run journal tail",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "L3",
+        "A-C"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts"
+      ]
+    },
+    {
+      "laneId": "L7",
+      "scope": "Orchestrator activity from PostToolUse summaries",
+      "packages": [
+        "mcp",
+        "docs"
+      ],
+      "tier": 2,
+      "after": [
+        "O4"
+      ]
+    },
+    {
+      "laneId": "O10",
+      "scope": "E4 triggers for requests; AM3b attention item for stalled",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-24_live-updates-and-state-resilience/E4",
+        "O2c"
+      ]
+    },
+    {
+      "laneId": "A-WO",
+      "scope": "ListWorkOrders use case, manifest, GET /v1/work-orders",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 1,
+      "after": [
+        "O9"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "W6",
+      "scope": "Work-order list and brief viewer for a real attempt’s frozen brief",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "A-WO",
+        "W7b"
+      ]
+    },
+    {
+      "laneId": "A-K",
+      "scope": "Knowledge candidates route over ListCandidateClaims",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "A-WO"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "WK",
+      "scope": "Live /knowledge read",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "W6"
+      ]
+    },
+    {
+      "laneId": "A-S",
+      "scope": "Seats read route (plan, cursors, last probe)",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "A-K"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "W9",
+      "scope": "Seats view",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "WK"
+      ]
+    },
+    {
+      "laneId": "A-F",
+      "scope": "Reaper findings read route (GET /v1/reaper/findings) over a list use case on K11a’s findings store; read-only (amendment K-GC)",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "A-S"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/*/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "W7c",
+      "scope": "Reaper findings on the run board: kind, subject, sightings, report or repaired; read-only; repairs stay in the CLI (amendment K-GC)",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "A-F",
+        "W7b",
+        "W9"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "May the web dispatch when an orchestrator is registered?",
+      "default": "The web writes a typed request; a registered orchestrator with a live lease claims it and acts under its own existing authority; the web never dispatches. Web requests go under the message scope; no web token gets a dispatch scope, ever (§3.6).",
+      "state": "open"
+    },
+    {
+      "id": "D2",
+      "question": "May the web server read /v1/changes on the shared bearer before T3a’s read scope?",
+      "default": "Yes, the web server only, re-scoped to read at T3a. It holds no forge credentials, so conductor D9 is not engaged; the same interim as the tail (D11). The attempt page keeps its shorter visible-tab poll until E3c lands.",
+      "state": "open"
+    },
+    {
+      "id": "D3",
+      "question": "Amend T3a with operate, orchestrate and tail scopes?",
+      "default": "Yes, filed as UI-A before T3a is dispatched.",
+      "state": "open"
+    },
+    {
+      "id": "D4",
+      "question": "Seats writes from the web?",
+      "default": "Deferred. The CLI keeps the writes; the web reads seats after S1a.",
+      "state": "open"
+    },
+    {
+      "id": "D5",
+      "question": "Free text in requests?",
+      "default": "None. Typed ids and enums only; prose goes through the T2b owner-message thread.",
+      "state": "open"
+    },
+    {
+      "id": "D6",
+      "question": "Request TTL, claim lease, heartbeat",
+      "default": "30 min / 2 min / 30 s heartbeat with a 90 s session lease.",
+      "state": "open"
+    },
+    {
+      "id": "D7",
+      "question": "Who claims dispatch while the conductor is enabled?",
+      "default": "Only the conductor claims start-lane-run; dispatch-attempt is refused with policy unless the installation opts in.",
+      "state": "open"
+    },
+    {
+      "id": "D8",
+      "question": "Remote orchestrators",
+      "default": "May register with an orchestrate-scoped token; dispatch kinds only when the orchestrator’s host is the profile’s designatedDispatcherHost.",
+      "state": "open"
+    },
+    {
+      "id": "D9",
+      "question": "Which actions bypass the channel?",
+      "default": "Halt, stop, reconcile, collect and question answers are direct routes, never queued.",
+      "state": "open"
+    },
+    {
+      "id": "D10",
+      "question": "Tail content",
+      "default": "Summaries by default; full opt-in per installation, stream-through, never persisted.",
+      "state": "open"
+    },
+    {
+      "id": "D11",
+      "question": "Tail scope and interim",
+      "default": "A separate tail scope under T3a; until then the web server, and only it, reads the tail with its server-side bearer, re-scoped to tail at T3a (the same interim as D2). Tail content stays summaries by default (D10).",
+      "state": "open"
+    },
+    {
+      "id": "D12",
+      "question": "Registration carrier",
+      "default": "The MCP process heartbeat plus hooks; the attach sidecar as the fallback for any CLI.",
+      "state": "open"
+    }
+  ],
+  "exclusiveOrder": [
+    {
+      "file": ".architecture/manifest.yaml",
+      "lanes": [
+        "A-J",
+        "O1a",
+        "O1b",
+        "O2a",
+        "O2b",
+        "L0",
+        "L1",
+        "O3",
+        "O2c",
+        "A-R",
+        "A-C",
+        "O9",
+        "A-WO",
+        "A-K",
+        "A-S",
+        "A-F"
+      ]
+    }
+  ]
+}
