@@ -134,12 +134,15 @@ describe('parseWebhookWakeRecord', () => {
     const { proxy: revoked, revoke } = Proxy.revocable(validRecord(), {});
     revoke();
     expect(parseWebhookWakeRecord(revoked, IS_PROXY)).toEqual({ ok: false, reason: 'invalid-wake-record' });
+    let trapRuns = 0;
     const throwing = new Proxy(validRecord(), {
       ownKeys() {
+        trapRuns += 1;
         throw new Error('ownKeys must never escape the parser');
       },
     });
     expect(parseWebhookWakeRecord(throwing, IS_PROXY)).toEqual({ ok: false, reason: 'invalid-wake-record' });
+    expect(trapRuns).toBe(0);
   });
 
   it('refuses prototype-polluting keys (__proto__, constructor, prototype)', () => {
