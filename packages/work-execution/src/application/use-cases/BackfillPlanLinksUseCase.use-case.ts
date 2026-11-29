@@ -5,8 +5,8 @@
  * proposal, every ambiguous match and the counts, and writes nothing.
  * Applying goes one proposal at a time through the existing
  * `LinkPullRequestPort` rules — never an ambiguous or unmatched pull request,
- * never more than one proposal per pull request — and every failure is a
- * typed refusal, never a partial apply.
+ * never more than one proposal per pull request. Failures before any write are
+ * a typed refusal; a failure while applying is reported per pull request.
  */
 
 import type { IsProxy } from '@fleet/shared';
