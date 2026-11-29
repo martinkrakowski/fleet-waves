@@ -405,6 +405,14 @@ describe("actionDisabledReason", () => {
   });
 
   it("never claims offline for the unconfigured sample view", () => {
-    expect(notFoundData.view).toBe("not-found");
+    const sample = pageData({
+      view: "sample",
+      source: "fixture-fallback",
+      fallbackReason: "api boundary is not configured",
+    });
+    expect(isAttemptOffline(sample)).toBe(false);
+    expect(actionDisabledReason("reconcile", sample, isAttemptOffline(sample))).toBe(
+      "Sample data: no live write route is backed here.",
+    );
   });
 });

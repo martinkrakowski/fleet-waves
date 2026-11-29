@@ -47,7 +47,7 @@ export const ACTION_SPECS: Readonly<
   stop: {
     label: "Stop",
     tone: "danger",
-    does: "Stops the session of attempt <id>, which belongs to no lane run.",
+    does: "Stops the session of attempt <id>. The API decides whether the attempt may be stopped.",
     doesNot: "Does not collect, merge, or delete anything. Refused if the attempt belongs to a lane run.",
     routeNote: "Live route: POST /v1/attempts/:id/stop (safe to repeat).",
   },
