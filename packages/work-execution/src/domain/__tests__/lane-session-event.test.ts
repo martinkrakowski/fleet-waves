@@ -57,7 +57,7 @@ describe('parseLaneSessionEvent', () => {
     }
   });
 
-  it('accepts every kind and both redactions and both sources', () => {
+  it('accepts every non-gap kind with both redactions and both sources', () => {
     for (const kind of LANE_SESSION_EVENT_KINDS) {
       if (kind === 'gap') {
         continue;
