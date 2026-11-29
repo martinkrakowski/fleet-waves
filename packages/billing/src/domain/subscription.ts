@@ -30,25 +30,25 @@
 import { snapshotPlainData, type IsProxy } from "@fleet/shared";
 
 /** Every lifecycle state a subscription can hold. */
-export const SUBSCRIPTION_STATES = [
+export const SUBSCRIPTION_STATES = Object.freeze([
   "trialing",
   "active",
   "past-due",
   "suspended",
   "cancelled",
-] as const;
+] as const);
 
 export type SubscriptionState = (typeof SUBSCRIPTION_STATES)[number];
 
 /** Every lifecycle event a subscription can receive. */
-export const SUBSCRIPTION_EVENTS = [
+export const SUBSCRIPTION_EVENTS = Object.freeze([
   "start",
   "activate",
   "mark-past-due",
   "suspend",
   "resume",
   "cancel",
-] as const;
+] as const);
 
 export type SubscriptionEvent = (typeof SUBSCRIPTION_EVENTS)[number];
 
@@ -230,7 +230,8 @@ export function applySubscriptionEvent(
   if (typeof event !== "string" || !SUBSCRIPTION_EVENTS.includes(event as SubscriptionEvent)) {
     return { ok: false, reason: "invalid-input" };
   }
-  const nextState = SUBSCRIPTION_TRANSITIONS[parsed.subscription.state][event as SubscriptionEvent];
+  const row = SUBSCRIPTION_TRANSITIONS[parsed.subscription.state];
+  const nextState = Object.hasOwn(row, event) ? row[event as SubscriptionEvent] : undefined;
   if (nextState === undefined) {
     return { ok: false, reason: "illegal-transition" };
   }

@@ -14,6 +14,7 @@ import {
   applySubscriptionEvent,
   newRunsAllowed,
   parseSubscription,
+  SUBSCRIPTION_EVENTS,
   SUBSCRIPTION_STATES,
   SUBSCRIPTION_TRANSITIONS,
   type Subscription,
@@ -97,7 +98,7 @@ describe("parseSubscription", () => {
     expect(parseSubscription(undefined)).toEqual({ ok: false, reason: "invalid-input" });
   });
 
-  it("refuses wrong primitives and unknown state or event strings", () => {
+  it("refuses wrong primitives and unknown state strings", () => {
     for (const hostile of [42, true, 10n, Symbol("s"), () => 1, "not-a-subscription"]) {
       expect(parseSubscription(hostile)).toEqual({ ok: false, reason: "invalid-input" });
     }
@@ -281,6 +282,29 @@ describe("applySubscriptionEvent", () => {
     expect(Object.isFrozen(SUBSCRIPTION_TRANSITIONS)).toBe(true);
     for (const state of SUBSCRIPTION_STATES) {
       expect(Object.isFrozen(SUBSCRIPTION_TRANSITIONS[state])).toBe(true);
+    }
+  });
+
+  it("freezes the state and event lists and ignores inherited transition keys", () => {
+    expect(Object.isFrozen(SUBSCRIPTION_STATES)).toBe(true);
+    expect(Object.isFrozen(SUBSCRIPTION_EVENTS)).toBe(true);
+    expect(applySubscriptionEvent(subscription({ state: "active" }), "toString")).toEqual({
+      ok: false,
+      reason: "invalid-input",
+    });
+    Object.defineProperty(Object.prototype, "resume", {
+      value: "active",
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+    try {
+      expect(applySubscriptionEvent(subscription({ state: "active" }), "resume")).toEqual({
+        ok: false,
+        reason: "illegal-transition",
+      });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).resume;
     }
   });
 
