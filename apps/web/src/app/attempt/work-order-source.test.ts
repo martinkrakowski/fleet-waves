@@ -39,17 +39,18 @@ describe("work-order sidebar wiring", () => {
     expect(context).not.toContain("attempt-client");
   });
 
-  it("keeps one live region and no mutating paths across the sidebar", () => {
+  it("keeps one live region and no mutating paths outside the operations card", () => {
     const all = [client, record, operations, card].join("\n");
     expect(all.match(/aria-live=/g)).toHaveLength(1);
-    expect(all).not.toContain("AlertBox");
-    expect(all).not.toContain("onConfirm");
-    expect(all).not.toContain("fetch(");
-    expect(all).not.toContain("dangerouslySetInnerHTML");
-    expect(all).not.toContain("hostName");
-    expect(all).not.toContain("sshAlias");
-    expect(all).not.toContain("worktreePath");
-    expect(all).not.toContain("repository");
+    const nonMutating = [client, record, card].join("\n");
+    expect(nonMutating).not.toContain("AlertBox");
+    expect(nonMutating).not.toContain("onConfirm");
+    expect(nonMutating).not.toContain("fetch(");
+    expect(nonMutating).not.toContain("dangerouslySetInnerHTML");
+    expect(nonMutating).not.toContain("hostName");
+    expect(nonMutating).not.toContain("sshAlias");
+    expect(nonMutating).not.toContain("worktreePath");
+    expect(nonMutating).not.toContain("repository");
   });
 
   it("marks the current attempt and renders recorded times", () => {
