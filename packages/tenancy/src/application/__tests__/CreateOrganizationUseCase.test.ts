@@ -375,7 +375,7 @@ describe('CreateOrganizationUseCase', () => {
     Object.assign(hostileGate, openGate);
     const useCase = new CreateOrganizationUseCase({
       organizationRepository: repo.port,
-      admissionGateReader: { read: () => hostileGate } as AdmissionGateReaderPort,
+      admissionGateReader: { read: () => hostileGate } as unknown as AdmissionGateReaderPort,
       isProxy,
     });
     const outcome = await useCase.createOrganization(validRecord);
