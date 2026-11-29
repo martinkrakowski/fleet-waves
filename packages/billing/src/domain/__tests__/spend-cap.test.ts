@@ -135,7 +135,11 @@ describe("parseSpendCap", () => {
       },
     });
     expect(parseSpendCap(ownKeysTrap)).toEqual({ ok: false, reason: "invalid-input" });
-    expect(ownKeysCalls).toBe(1);
+    // The kernel's bounded `for...in` key count invokes the `ownKeys` trap
+    // once during enumeration; because this Proxy throws in
+    // `getOwnPropertyDescriptor`, the walk aborts and the full own-key read
+    // that classifies hidden keys invokes it once more.
+    expect(ownKeysCalls).toBe(2);
     const prototypeTrap = new Proxy(orgCap(), {
       getPrototypeOf() {
         throw new Error("trap");
