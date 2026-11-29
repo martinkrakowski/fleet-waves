@@ -26,4 +26,13 @@ export interface WakeDeliveryLedgerPort {
    * not claimed changes nothing.
    */
   releaseDelivery(organizationId: string, deliveryId: string): Promise<void>;
+
+  /**
+   * Commit a claim whose wake posted. A pending (uncommitted) claim is never
+   * evicted to make room, so a full ledger of pending claims refuses a new
+   * claim (`claimDelivery` rejects, reported as `ledger-failed`) rather than
+   * forgetting an in-flight pair. Only a committed pair may be evicted, and
+   * releasing a committed pair changes nothing.
+   */
+  commitDelivery(organizationId: string, deliveryId: string): Promise<void>;
 }

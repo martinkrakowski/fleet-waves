@@ -145,6 +145,11 @@ describe('parseWebhookWakeRecord', () => {
     expect(trapRuns).toBe(0);
   });
 
+  it('maps a node-bound overrun inside a field to invalid-wake-record, not to that field reason', () => {
+    const wide = { ...validRecord(), organizationId: { a: 1, b: 2, c: 3, d: 4, e: 5 } };
+    expect(parseWebhookWakeRecord(wide, IS_PROXY)).toEqual({ ok: false, reason: 'invalid-wake-record' });
+  });
+
   it('refuses prototype-polluting keys (__proto__, constructor, prototype)', () => {
     const protoKey: Record<string, unknown> = {};
     Object.defineProperty(protoKey, '__proto__', {

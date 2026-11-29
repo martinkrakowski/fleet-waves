@@ -104,6 +104,14 @@ export class WakeConductorFromWebhookUseCase implements WakeConductorFromWebhook
         ? { outcome: 'wake-failed', deliveryId, reason: 'wake-emit-failed' }
         : { outcome: 'refused', reason: 'ledger-failed' };
     }
+    // The wake posted: commit the claim so it can be evicted later and a
+    // stale release can never undo it. A failing commit leaves the claim
+    // pending, which still suppresses a duplicate; the wake is not undone.
+    try {
+      await this.deps.deliveryLedger.commitDelivery(organizationId, deliveryId);
+    } catch {
+      // The wake was posted; the outcome stays woken.
+    }
     return { outcome: 'woken', deliveryId };
   }
 }

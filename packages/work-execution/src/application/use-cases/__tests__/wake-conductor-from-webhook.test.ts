@@ -29,6 +29,7 @@ class LedgerFixture implements WakeDeliveryLedgerPort {
   readonly known = new Set<string>();
   readonly claims: string[] = [];
   readonly releases: string[] = [];
+  readonly commits: string[] = [];
   throwOnClaim = false;
   throwOnRelease = false;
 
@@ -45,6 +46,10 @@ class LedgerFixture implements WakeDeliveryLedgerPort {
     }
     this.known.add(key);
     return true;
+  }
+
+  async commitDelivery(organizationId: string, deliveryId: string): Promise<void> {
+    this.commits.push(`${organizationId}\u0000${deliveryId}`);
   }
 
   async releaseDelivery(organizationId: string, deliveryId: string): Promise<void> {
@@ -123,6 +128,8 @@ describe('WakeConductorFromWebhookUseCase', () => {
       { kind: 'work-order', id: 'delivery-1', stateFile: null, before: null, written: null },
     ]);
     expect(Object.hasOwn(signal.emitted[0] ?? {}, 'payload')).toBe(false);
+    // The posted wake commits its claim, so it is evictable and a stale release cannot undo it.
+    expect(ledger.commits).toEqual(['org-1\u0000delivery-1']);
     expect(ledger.claims).toEqual(['org-1\u0000delivery-1']);
     expect(ledger.releases).toEqual([]);
   });
@@ -327,6 +334,7 @@ describe('WakeConductorFromWebhookUseCase', () => {
       reason: 'wake-emit-failed',
     });
     // The failed emission releases its claim, so the retry can still wake.
+    expect(ledger.commits).toEqual([]);
     expect(ledger.claims).toHaveLength(1);
     expect(ledger.releases).toEqual(['org-1\u0000delivery-1']);
     signal.throwOnEmit = false;
