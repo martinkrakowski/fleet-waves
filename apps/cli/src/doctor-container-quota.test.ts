@@ -251,6 +251,74 @@ describe('doctor --host container disk quota (AB-OP1B)', () => {
     expect(stdout2.join('')).toContain('UNKNOWN host lanehost container-disk-quota — quota-unknown');
   });
 
+  it('never falls back to a real adapter when a supplied port lacks a method, even if the fallback would pass', async () => {
+    const lxdState = JSON.stringify({ disk: { root: { usage: 1, total: 1000 } } });
+    const probe = {
+      async run(argv: readonly string[]) {
+        if (argv.join(' ').includes('lxc')) {
+          return { exitCode: 0, signal: null, stdout: lxdState, stderr: '' };
+        }
+        return passingProbeExecutor.run(argv);
+      },
+    };
+    for (const port of [{}, { readContainerDiskQuota: 'nope' }]) {
+      const { io, stdout } = captureIo();
+      await doctorCommand(['--host', 'lanehost'], io, {
+        loadResult: loadResultWith('lane1'),
+        hostProbeExecutor: probe,
+        containerDiskQuota: port as unknown as ContainerDiskQuotaPort,
+      });
+      const out = stdout.join('');
+      expect(out).toContain('UNKNOWN host lanehost container-disk-quota — quota-unknown');
+      expect(out).not.toContain('PASS host lanehost container-disk-quota');
+    }
+  });
+
+  it('reports UNKNOWN quota-unknown when options carry throwing getters', async () => {
+    const hostileOptions = {
+      loadResult: loadResultWith('lane1'),
+      hostProbeExecutor: passingProbeExecutor,
+      get containerDiskQuota(): ContainerDiskQuotaPort {
+        throw new Error('getter must never run');
+      },
+    };
+    const { io, stdout } = captureIo();
+    const code = await doctorCommand(['--host', 'lanehost'], io, hostileOptions);
+    expect(code).toBe(1);
+    expect(stdout.join('')).toContain('UNKNOWN host lanehost container-disk-quota — quota-unknown');
+
+    const { port } = fakePort(ok(900, 1000));
+    const hostileThreshold = {
+      loadResult: loadResultWith('lane1'),
+      hostProbeExecutor: passingProbeExecutor,
+      containerDiskQuota: port,
+      get diskQuotaMinHeadroom(): number {
+        throw new Error('getter must never run');
+      },
+    };
+    const { io: io2, stdout: stdout2 } = captureIo();
+    const code2 = await doctorCommand(['--host', 'lanehost'], io2, hostileThreshold);
+    expect(code2).toBe(1);
+    expect(stdout2.join('')).toContain('UNKNOWN host lanehost container-disk-quota — quota-unknown');
+  });
+
+  it('reports UNKNOWN quota-unknown when the port returns a class instance rather than a plain record', async () => {
+    class Reading {
+      outcome = 'ok';
+      usedBytes = 100;
+      totalBytes = 1000;
+    }
+    const { io, stdout } = captureIo();
+    const { port } = fakePort(new Reading());
+    const code = await doctorCommand(['--host', 'lanehost'], io, {
+      loadResult: loadResultWith('lane1'),
+      hostProbeExecutor: passingProbeExecutor,
+      containerDiskQuota: port,
+    });
+    expect(code).toBe(1);
+    expect(stdout.join('')).toContain('UNKNOWN host lanehost container-disk-quota — quota-unknown');
+  });
+
   it('passes not-checked for a lane-runner host with no declared container', async () => {
     const { io, stdout } = captureIo();
     let portUsed = false;

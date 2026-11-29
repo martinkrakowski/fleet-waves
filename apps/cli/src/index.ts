@@ -545,6 +545,10 @@ function readQuotaResultNumbers(result: unknown): { readonly usedBytes: number; 
     if (typeof result !== 'object' || result === null || Array.isArray(result)) {
       return undefined;
     }
+    const proto: unknown = Object.getPrototypeOf(result);
+    if (proto !== Object.prototype && proto !== null) {
+      return undefined;
+    }
     const outcomeDescriptor = Object.getOwnPropertyDescriptor(result, 'outcome');
     if (outcomeDescriptor === undefined || !('value' in outcomeDescriptor) || outcomeDescriptor.value !== 'ok') {
       return undefined;
@@ -585,10 +589,13 @@ async function containerDiskQuotaLine(
   // The port is read through its own data descriptor inside try/catch, so a
   // getter on `options.containerDiskQuota` is refused without ever running.
   let port: ContainerDiskQuotaPort | undefined;
+  let supplied = false;
+  let minHeadroom: unknown = DISK_QUOTA_MIN_HEADROOM;
   try {
-    if (options.containerDiskQuota !== undefined) {
-      const descriptor = Object.getOwnPropertyDescriptor(options, 'containerDiskQuota');
-      const candidate = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+    const portDescriptor = Object.getOwnPropertyDescriptor(options, 'containerDiskQuota');
+    if (portDescriptor !== undefined) {
+      supplied = !('value' in portDescriptor) || portDescriptor.value !== undefined;
+      const candidate = 'value' in portDescriptor ? portDescriptor.value : undefined;
       if (typeof candidate === 'object' && candidate !== null) {
         const method = Object.getOwnPropertyDescriptor(candidate, 'readContainerDiskQuota');
         port =
@@ -597,24 +604,29 @@ async function containerDiskQuotaLine(
             : undefined;
       }
     }
+    const minDescriptor = Object.getOwnPropertyDescriptor(options, 'diskQuotaMinHeadroom');
+    if (minDescriptor !== undefined) {
+      minHeadroom = 'value' in minDescriptor ? (minDescriptor.value ?? DISK_QUOTA_MIN_HEADROOM) : Number.NaN;
+    }
   } catch {
     port = undefined;
+    supplied = true;
+    minHeadroom = Number.NaN;
   }
   let result: unknown;
   try {
-    if (port === undefined) {
+    if (port === undefined && !supplied) {
       const executor =
         options.hostProbeExecutor !== undefined
           ? hostProbeContainerExecutor(hostEntry, options.hostProbeExecutor)
           : executorForHost(hostEntry);
       port = new ContainerDiskQuotaAdapter({ executor });
     }
-    result = await port.readContainerDiskQuota({ instanceName: container });
+    result = port === undefined ? undefined : await port.readContainerDiskQuota({ instanceName: container });
   } catch {
     result = undefined;
   }
-  const minHeadroom = options.diskQuotaMinHeadroom ?? DISK_QUOTA_MIN_HEADROOM;
-  const evaluated = evaluateDiskQuotaHeadroom(readQuotaResultNumbers(result), minHeadroom);
+  const evaluated = evaluateDiskQuotaHeadroom(readQuotaResultNumbers(result), minHeadroom as number);
   if (evaluated.status === 'UNKNOWN') {
     return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'UNKNOWN', detail: 'quota-unknown' };
   }
