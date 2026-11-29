@@ -34,11 +34,13 @@ describe("@fleet/billing scaffold", () => {
     expect(fleetNames).toEqual(["@fleet/shared"]);
   });
 
-  it("src/index.ts re-exports the domain SpendCap and DailyMeter modules at runtime (FC9B, FC-10.3)", async () => {
+  it("src/index.ts re-exports the domain SpendCap, DailyMeter and MeterReadModel modules at runtime (FC9B, FC-10.3, FC-10.4)", async () => {
     const mod = await import("../index.js");
     expect(Object.keys(mod).sort()).toEqual([
       "DAILY_METER_MAX_ROWS",
+      "METER_READ_MODEL_MAX_DAYS",
       "aggregateDailyMeter",
+      "buildMeterReadModel",
       "decideSpend",
       "parseSpendCap",
       "periodKeyOf",
