@@ -166,6 +166,34 @@ describe('halt and pause (row 3)', () => {
     const decision = decideMergeStep(makeEntry(), makeOpenFacts({ halted: true }), null, NOW);
     expectWait(decision, 'halted');
   });
+
+  // The external-merge reconciliation: terminal PR facts are evaluated before
+  // the backoff park, so a forge-merged or closed pull request never waits
+  // out its backoff before the pass can reconcile it. Halt and pause still
+  // win, so a halted or paused pass writes nothing.
+  describe('terminal PR facts before backoff', () => {
+    const notBeforeIso = computeMergeBackoffIso(NOW, 0);
+
+    it('waits already-merged for a backoff-parked entry whose pull request is merged', () => {
+      const entry = makeEntry({ state: 'parked', reason: 'checks', notBeforeIso });
+      const decision = decideMergeStep(entry, makeOpenFacts({ pr: { status: 'merged', headOid: HEAD } }), makePolicy(), NOW);
+      expectWait(decision, 'already-merged');
+    });
+
+    it('drops closed for a backoff-parked entry whose pull request is closed unmerged', () => {
+      const entry = makeEntry({ state: 'parked', reason: 'checks', notBeforeIso });
+      const decision = decideMergeStep(entry, makeOpenFacts({ pr: { status: 'closed', headOid: HEAD } }), makePolicy(), NOW);
+      expect(decision).toEqual({ kind: 'drop', reason: 'closed', detail: null });
+    });
+
+    it('waits halted and paused before terminal PR facts are read', () => {
+      const entry = makeEntry({ state: 'parked', reason: 'checks', notBeforeIso });
+      const halted = decideMergeStep(entry, makeOpenFacts({ halted: true, pr: { status: 'merged', headOid: HEAD } }), makePolicy(), NOW);
+      expectWait(halted, 'halted');
+      const paused = decideMergeStep(entry, makeOpenFacts({ paused: true, pr: { status: 'closed', headOid: HEAD } }), makePolicy(), NOW);
+      expectWait(paused, 'paused');
+    });
+  });
 });
 
 describe('policy unreadable (row 5)', () => {
