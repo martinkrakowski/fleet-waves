@@ -55,9 +55,11 @@ import type {
   StartLaneRunStep,
 } from '../ports/in/StartLaneRunPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
-import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
+import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -352,6 +354,32 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (request.brief.acceptanceSpec === undefined) {
       return { outcome: 'refused', reason: 'no-acceptance-spec' };
     }
+    // Unit GATE1: a conducted start freezes the CI-parity gate command set —
+    // every check CI's required `gate` job runs — before the brief is
+    // validated and frozen. A spec that cannot carry the parity set (it would
+    // exceed the command cap) is refused here with the same brief-rejection
+    // shape a prepare would produce, before any reserve.
+    const platformGate = isPlatformRepository(profile.repository);
+    const parity = !platformGate
+      ? ({ ok: true, spec: request.brief.acceptanceSpec, acceptanceChecks: request.brief.acceptanceChecks } as const)
+      : applyCiGateParity({
+      acceptanceSpec: request.brief.acceptanceSpec,
+      ...(request.brief.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.brief.acceptanceChecks }),
+    });
+    if (!parity.ok) {
+      // A shell rejection keeps its class (test 4k): the parity augmentation
+      // validates the whole spec, so its shell reason is the spec's own.
+      return briefRejectionResult(
+        request,
+        parity.reason,
+        isAcceptanceSpecShellError(parity.reason) ? 'acceptance-spec-shell' : undefined,
+      );
+    }
+    const brief: PrepareBriefPackageRequest = {
+      ...request.brief,
+      acceptanceSpec: parity.spec,
+      ...(parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: parity.acceptanceChecks }),
+    };
     // D7: a conducted run refuses a brief without frozen PR notes. They are
     // optional at prepare time (manual prepare works without them) but
     // required to start, exactly like the seat plan and the acceptance spec.
@@ -400,7 +428,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // reserves nothing: the slot is never taken for a request the brief
     // would refuse on its face. Refusals that need the worktree or the
     // prepare's I/O stay at the brief step below, with the reservation held.
-    const staticBrief = validateStaticBriefRequest(request.brief);
+    const staticBrief = validateStaticBriefRequest(brief);
     if (!staticBrief.ok) {
       return briefRejectionResult(request, staticBrief.reason, staticBrief.reasonClass);
     }
@@ -521,7 +549,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // overwritten and the digest recomputed, which is safe because no
     // attempt names a digest yet).
     const briefRequest: PrepareBriefPackageUseCaseRequest = {
-      ...request.brief,
+      ...brief,
       attemptId: request.attemptId,
       worktreePath,
       // KF-8: the placement goes to the reservation's recorded host, so a
@@ -530,6 +558,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // CB-D2: the frozen manifest names the base tip, so the chain run's
       // accept refuses when the attempt's baseCommit moved off it.
       baseCommit: baseTip.tip,
+      // Unit GATE1: the prepare re-applies (idempotently) the CI-parity
+      // augmentation on its private copy before freezing the manifest.
+      ciGateParity: platformGate,
     };
     const briefResult = await deps.prepareBrief.prepareBriefPackage(briefRequest);
     if (briefResult.outcome === 'rejected') {

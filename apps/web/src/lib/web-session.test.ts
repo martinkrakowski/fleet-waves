@@ -314,6 +314,31 @@ describe("postWriteOperation", () => {
       ok: false,
       status: 403,
       error: "Forbidden: write operation is not enabled",
+      body: { error: "Forbidden: write operation is not enabled" },
+    });
+  });
+
+  it("preserves the api envelope on a non-2xx proxy answer", async () => {
+    const storage = new FakeStorage();
+    writeStoredWebSessionId("web-session-1", storage);
+    const result = await postWriteOperation({
+      operationId: "append-evidence",
+      storage,
+      fetchImpl: (async () =>
+        jsonResponse(
+          409,
+          { code: "CONFLICT", result: { outcome: "refused", reason: "run-owned", runId: "run-9" } },
+        )) as typeof fetch,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      throw new Error("expected a failure result");
+    }
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({
+      code: "CONFLICT",
+      result: { outcome: "refused", reason: "run-owned", runId: "run-9" },
     });
   });
 

@@ -637,8 +637,16 @@ export type ProjectPrepareArgvRead =
  * The v2 `policy` section: shape only. The rules are enforced by the loader
  * itself through `validateSeatPolicy` (lane O5) on every v2 file.
  */
+/** One provider's monthly spend cap (CL2). `monthlyUsd` is a positive number. */
+export interface ProviderBudget {
+  readonly provider: string;
+  readonly monthlyUsd: number;
+}
+
 export interface PolicySection {
   readonly forbiddenRoutes?: readonly ForbiddenRouteRule[];
+  /** Absent means no cap anywhere; read it through `providerBudgets`. */
+  readonly providerBudgets?: readonly ProviderBudget[];
   readonly perLaneCostCeiling?: number;
   /** Absent means true: free-tier seats are used. */
   readonly useFreeSeats?: boolean;

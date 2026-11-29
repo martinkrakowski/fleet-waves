@@ -30,7 +30,8 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
-import { historyEntryOf, implementerModelsOf as strictImplementerModelsOf, selectPreMergeSeat, selectReviewSeat } from '../../../domain/seat-selection.js';
+import { historyEntryOf } from '../../../domain/seat-selection.js';
+import { latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -52,57 +53,10 @@ export interface ReviewFacts {
   readonly preMergeReview: LaneRunReviewFact;
 }
 
-/** The latest non-null attempt's seat plan; null without one or when it does not parse. */
-function latestSeatPlanOf(attemptRecords: readonly (AttemptRecord | null)[]): SeatPlan | null {
-  const latest = [...attemptRecords].reverse().find((attempt): attempt is AttemptRecord => attempt !== null) ?? null;
-  if (latest === null) {
-    return null;
-  }
-  const planResult = SeatPlan.create(latest.seatPlan);
-  return planResult.success && planResult.value !== undefined ? planResult.value : null;
-}
-
-/** The models that ran or were bound for the run's attempts, in record order. */
-function implementerModelsOf(attemptRecords: readonly (AttemptRecord | null)[]): string[] {
-  const models: string[] = [];
-  for (const attempt of attemptRecords) {
-    const model = attempt === null ? null : historyEntryOf(attempt).model;
-    if (model !== null) {
-      models.push(model);
-    }
-  }
-  return models;
-}
-
 /**
- * D10: the seat pinned by a recorded `review-failed` result of `kind` in this
- * run, on any head: the LATEST such result's seat index; null when none.
- */
-function pinnedReviewSeatIndex(
-  entries: readonly LaneRunJournalEntryRecord[],
-  runId: string,
-  kind: ReviewKind,
-): number | null {
-  let pinned: number | null = null;
-  for (const entry of entries) {
-    if (entry.kind !== 'result' || entry.runId !== runId || entry.reasonCode !== 'review-failed' || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed !== null && parsed.kind === 'step' && parsed.step === kind) {
-      pinned = parsed.seatIndex;
-    }
-  }
-  return pinned;
-}
-
-/**
- * The review seat for `kind` (plan §3.4). D10 first, independent of the
- * family comparison: a recorded fail pins its seat even when
- * `sameModelFamily` is unbound; a pinned index outside the plan reads
- * `{ ok: false }` (the run parks rather than switching seats). Without a pin,
- * `selectReviewSeat` over the run's implementer models; no plan or no
- * comparison → `{ ok: false }`.
+ * The review seat for `kind` (plan §3.4): D10 first, RM2 skipping, PMR1
+ * pre-merge re-checks. The derivations are the shared gathering's (SR4a2),
+ * so the preview answers the same seat from the same records.
  */
 function reviewSeatOf(
   ctx: AdvanceStepContext,
@@ -116,72 +70,16 @@ function reviewSeatOf(
   if (plan === null) {
     return { ok: false };
   }
-  if (kind === 'pre-merge') {
-    return preMergeSeatOf(ctx, record, entries, attemptRecords, plan);
-  }
-  // RM2: seats that gave two unparseable verdicts at this head are skipped, and
-  // a D10 pin on such a seat yields to the next eligible seat.
-  const exhausted = new Set(laneRunReviewSeatUsage(entries, record.runId, kind, head12).exhaustedSeatIndexes);
-  const pinned = pinnedReviewSeatIndex(entries, record.runId, kind);
-  if (pinned !== null && !exhausted.has(pinned)) {
-    return pinned < plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
-  }
-  const sameFamily = ctx.deps.sameModelFamily;
-  if (sameFamily === undefined) {
-    return { ok: false };
-  }
-  const selected = selectReviewSeat({
+  return laneReviewSeatOf({
     plan,
+    kind,
+    entries,
+    runId: record.runId,
     round: record.round,
-    implementerModels: implementerModelsOf(attemptRecords),
-    sameFamily,
-    excludedSeatIndexes: exhausted,
+    attemptRecords,
+    head12,
+    sameFamily: ctx.deps.sameModelFamily,
   });
-  return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
-}
-
-/**
- * PMR1: the independent pre-merge reviewer. It fails closed where the other
- * kinds do not: an attempt with no known implementer model, or an unbound
- * family comparison, reads `{ ok: false }`, because a same-family reviewer
- * must never be drawn on a guess. No `high-risk-reviewer` chain is wired, so
- * the `review` seats are passed to `selectPreMergeSeat` explicitly, which
- * also excludes fallback (`on`) seats. A seat pinned by a recorded pre-merge
- * failure (D10) is re-checked against EVERY implementer attempt, because a
- * fix round after that failure may have added a same-family implementer; a
- * conflict, an out-of-range pin, a fallback (`on`) seat or an unknown model reads `{ ok: false }`,
- * never the stale pin.
- */
-function preMergeSeatOf(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  entries: readonly LaneRunJournalEntryRecord[],
-  attemptRecords: readonly (AttemptRecord | null)[],
-  plan: SeatPlan,
-): LaneRunSeatFact {
-  const sameFamily = ctx.deps.sameModelFamily;
-  if (sameFamily === undefined) {
-    return { ok: false };
-  }
-  const attempts: AttemptRecord[] = [];
-  for (const attempt of attemptRecords) {
-    if (attempt === null || historyEntryOf(attempt).model === null) {
-      return { ok: false };
-    }
-    attempts.push(attempt);
-  }
-  const seats = plan.getSeats('review');
-  const pinned = pinnedReviewSeatIndex(entries, record.runId, 'pre-merge');
-  if (pinned !== null) {
-    const seat = seats[pinned];
-    const models = strictImplementerModelsOf(attempts);
-    if (seat === undefined || seat.on !== undefined || !models.ok || models.models.some((model) => sameFamily(seat.model, model))) {
-      return { ok: false };
-    }
-    return { ok: true, seatIndex: pinned };
-  }
-  const selected = selectPreMergeSeat({ seats, attempts, sameFamily });
-  return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
 /**

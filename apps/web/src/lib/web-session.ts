@@ -48,7 +48,13 @@ export type BootstrapWebSessionResult =
 
 export type PostWriteOperationResult =
   | { readonly ok: true; readonly status: number; readonly body: unknown }
-  | { readonly ok: false; readonly status: number | null; readonly error: string };
+  | {
+      readonly ok: false;
+      readonly status: number | null;
+      readonly error: string;
+      /** The proxy's parsed answer body, when one was readable. */
+      readonly body?: unknown;
+    };
 
 export interface BootstrapWebSessionOptions {
   readonly location?: WebSessionLocationLike;
@@ -298,7 +304,7 @@ export async function postWriteOperation(
     typeof body === "object" && body !== null && typeof (body as { error?: unknown }).error === "string"
       ? (body as { error: string }).error
       : `the write proxy answered ${response.status}`;
-  return { ok: false, status: response.status, error };
+  return { ok: false, status: response.status, error, body };
 }
 
 async function fetchWithTimeout(

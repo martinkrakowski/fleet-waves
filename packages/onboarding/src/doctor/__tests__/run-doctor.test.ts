@@ -2090,6 +2090,7 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'runner-availability:PASS',
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
+      'gate-toolchain:UNKNOWN',
       // The runner host's opencode server answer is not gated by the canary
       // (that is SHP1b); it is a host line for `main` and follows the slots.
       'server-answers:PASS',

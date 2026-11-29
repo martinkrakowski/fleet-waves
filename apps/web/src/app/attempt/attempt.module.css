@@ -572,6 +572,27 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* Live action buttons (W5a)                                            */
+/* ------------------------------------------------------------------ */
+
+.actionRow {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-color-light);
+}
+
+.actionRow:last-of-type {
+  border-bottom: none;
+}
+
+.actionBanner {
+  margin-top: var(--space-2);
+}
+
+/* ------------------------------------------------------------------ */
 /* Work-order sidebar (W1b)                                             */
 /* ------------------------------------------------------------------ */
 

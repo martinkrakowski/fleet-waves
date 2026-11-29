@@ -22,6 +22,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { validateAllowedPathPrefix } from '../../domain/lane-diff-check.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isPlanSecretShaped } from '../../domain/lane-plan-sidecar.js';
+import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { AcceptanceSpec, isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
@@ -72,6 +73,12 @@ export type PrepareBriefPackageUseCaseRequest = PrepareBriefPackageRequest & {
   readonly handWrittenBriefPath?: string | null;
   /** KF-8: the recorded host of the worktree; the placement writes there. */
   readonly recordedHost?: AttemptRunnerRecord | null;
+  /**
+   * Unit GATE1: when true (a conducted start), the frozen acceptance spec is
+   * augmented to the CI-parity gate command set before it is frozen, so the
+   * conducted gate runs every check CI's required `gate` job runs.
+   */
+  readonly ciGateParity?: boolean;
 };
 
 /**
@@ -695,6 +702,30 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     // what was validated. A request that cannot be copied (a throwing
     // getter, a function value) is refused by the callers' catch.
     const request: PrepareBriefPackageUseCaseRequest = structuredClone(callerRequest);
+    // Unit GATE1: a conducted start freezes the CI-parity gate command set, so
+    // the conducted gate runs every check CI's required `gate` job runs. The
+    // augmentation runs on the private copy before any other validation, and
+    // a refusal here is the prepare's own refusal reason.
+    if (request.ciGateParity === true) {
+      const parity = applyCiGateParity({
+        acceptanceSpec: request.acceptanceSpec,
+        ...(request.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.acceptanceChecks }),
+      });
+      if (!parity.ok) {
+        return {
+          reason: parity.reason,
+          ...(isAcceptanceSpecShellError(parity.reason) ? { reasonClass: 'acceptance-spec-shell' as const } : {}),
+        };
+      }
+      const augmented: PrepareBriefPackageUseCaseRequest = {
+        ...request,
+        acceptanceSpec: parity.spec,
+        ...(parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: parity.acceptanceChecks }),
+      };
+      // The augmentation output is plain validated data; the later checks read
+      // the augmented copy only.
+      Object.assign(request, augmented);
+    }
     const fieldsError = validateBriefFields(request, { requireBaseCommit: true });
     if (fieldsError !== null) {
       return { reason: fieldsError };

@@ -38,6 +38,7 @@ import {
   OWNER_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
+  PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   SEATS_POLICY_KEYS,
@@ -75,6 +76,7 @@ import type {
   MergeVetoPolicy,
   OwnerSection,
   PolicySection,
+  ProviderBudget,
   ProcedureCoverage,
   RunnerCapabilityDeclaration,
   SeatSection,
@@ -223,6 +225,10 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     forbiddenRoutes: (routes) =>
       (routes as readonly ForbiddenRouteRule[]).map((route) =>
         serializeByKeys(route, FORBIDDEN_ROUTE_KEYS),
+      ),
+    providerBudgets: (budgets) =>
+      (budgets as readonly ProviderBudget[]).map((budget) =>
+        serializeByKeys(budget, PROVIDER_BUDGET_KEYS),
       ),
     liveTail: (liveTail) => serializeByKeys(liveTail as LiveTailPolicy, LIVE_TAIL_KEYS),
     autoMerge: (autoMerge) => serializeByKeys(autoMerge as AutoMergePolicy, AUTO_MERGE_KEYS),

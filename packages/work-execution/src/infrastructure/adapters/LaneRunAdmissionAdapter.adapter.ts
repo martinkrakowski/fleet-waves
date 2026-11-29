@@ -12,7 +12,8 @@
  *   the reservation is written (KF-34c1). A reservation that comes back at
  *   any other path is released and refused (`worktree-mismatch`): the
  *   fail-closed guard for records created otherwise — a start-created run
- *   never hits it.
+ *   never hits it. A host marked `draining` or `absent` is never dispatched
+ *   to again (AB-TP3B fix round 1): the attempt waits `no-capacity`.
  *
  * Active runs (both checks): non-terminal runs (`laneRunJournalState`)
  * holding a reservation for one of their attempts. A run that lists the
@@ -186,6 +187,16 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // A seat of another tool cannot run in this host's worktree; K5's fix
       // rounds decide this case.
       return { outcome: 'refused', reason: 'host-kind-differs' };
+    }
+    if (candidate.availability === 'draining' || candidate.availability === 'absent') {
+      // AB-TP3B fix round 1: a run pinned to a host later marked `draining`
+      // or `absent` must never dispatch its next attempt there. Availability
+      // is not only a selection rule for `reserveFirst`: the legacy reserve
+      // path used here would otherwise pin the attempt to a host declared
+      // expected down. The attempt waits (`no-capacity`, never a park) until
+      // the host is available again or the operator reroutes the run; the
+      // host's existing held reservations and running lanes stay untouched.
+      return { outcome: 'no-capacity' };
     }
     // A later attempt must use the run's first attempt's worktree path. Read
     // the first attempt record and compare it with the request before

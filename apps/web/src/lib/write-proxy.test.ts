@@ -562,8 +562,8 @@ describe("exchangeLoginCode", () => {
   });
 });
 
-describe("proxyWriteOperation against the empty production map", () => {
-  it("refuses every operation with 403 and never calls the api", async () => {
+describe("proxyWriteOperation against the production map", () => {
+  it("refuses operations outside the map with 403 and never calls the api", async () => {
     const store = new WebSessionStore();
     const webSessionId = await createSession(store);
     const { fetchImpl, calls } = makeFetch(() => jsonResponse(200, {}));

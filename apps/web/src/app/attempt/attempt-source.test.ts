@@ -37,14 +37,27 @@ describe("AttemptPage live-source wiring", () => {
     expect(client).toContain("Recorded host cannot be resolved: holds its slot");
   });
 
-  it("keeps one live region and no mutating paths", () => {
+  it("keeps one live region across the page's mutating and read-only cards", () => {
     const all = [client, record, operations].join("\n");
     expect(all.match(/aria-live=/g)).toHaveLength(1);
-    expect(operations).toContain('aria-disabled="true"');
     expect(operations).toContain("disabled=");
-    expect(all).not.toContain("AlertBox");
-    expect(all).not.toContain("onConfirm");
-    expect(all).not.toContain("fetch(");
+    expect(operations).toContain('aria-disabled={disabled ? "true" : undefined}');
+    expect(operations).toContain("AlertBox");
+    expect(operations).toContain("onConfirm");
+    expect(operations).toContain("actionDisabledReason");
+    expect(operations).toContain("buildActionRequest");
+    expect(operations).toContain("parseActionResponse");
+    expect(operations).toContain("Banner");
+    expect(operations).toContain("router.refresh()");
+  });
+
+  it("keeps the mutating paths out of the client and record components", () => {
+    for (const part of [client, record]) {
+      expect(part).not.toContain("AlertBox");
+      expect(part).not.toContain("onConfirm");
+      expect(part).not.toContain("fetch(");
+    }
+    const all = [client, record, operations].join("\n");
     expect(all).not.toContain("dangerouslySetInnerHTML");
     expect(all).not.toContain("remotePort");
     expect(all).not.toContain("hostName");
