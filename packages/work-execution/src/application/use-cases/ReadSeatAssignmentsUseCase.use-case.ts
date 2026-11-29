@@ -150,13 +150,18 @@ function implementerFamilyCheckOf(
   if (model.length === 0) {
     return 'unknown';
   }
+  let unknownReview = false;
   for (const review of reviews) {
     const reviewModel = (review.model ?? '').trim();
-    if (reviewModel.length > 0 && isSameModelFamily(underlyingModelFamily(reviewModel), underlyingModelFamily(model))) {
+    if (reviewModel.length === 0) {
+      unknownReview = true;
+      continue;
+    }
+    if (isSameModelFamily(underlyingModelFamily(reviewModel), underlyingModelFamily(model))) {
       return 'conflict';
     }
   }
-  return 'pass';
+  return unknownReview ? 'unknown' : 'pass';
 }
 
 function familyRuleHoldsOf(rows: readonly { readonly familyCheck: SeatFamilyCheck }[]): boolean | 'unknown' {
@@ -309,7 +314,7 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
         model: entry.model,
         variant: attempt.runner?.variant ?? attempt.seatSelection?.variant ?? null,
         agent: attempt.runner?.agent ?? attempt.seatSelection?.agent ?? null,
-        billing: assignmentBilling(tool, seatId !== null ? deps.costClassBySeatId?.get(seatId) : undefined),
+        billing: assignmentBilling(tool, seatId !== null ? (deps.costClassBySeatId ?? deps.seatCostClasses)?.get(seatId) : undefined),
         cooling:
           coolingOfSeat === null
             ? null

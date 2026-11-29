@@ -502,6 +502,7 @@ describe('ReadSeatAssignmentsUseCase', () => {
         familyCheck: 'unknown',
       },
     ]);
+    expect(result.implementers.map((row) => row.familyCheck)).not.toContain('pass');
     expect(result.familyRuleHolds).toBe('unknown');
   });
 
