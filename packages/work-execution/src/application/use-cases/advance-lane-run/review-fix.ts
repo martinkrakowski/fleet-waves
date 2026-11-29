@@ -807,12 +807,9 @@ export async function reconcileReview(
     // RV3: the receipt's severity outcome decides the reconciled result,
     // identically to `performReview`'s mapping (keyed idempotence).
     const resolved = reviewResultOfReceiptDecision(found.receipt);
-    const resultRefusal = await appendRunResult(ctx, request, decision.key, resolved.result, resolved.reasonCode, resolved.detail);
-    if (resultRefusal !== null) {
-      return refusedResult(resultRefusal);
-    }
     // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so
-    // any outstanding review-transport retry state ends with it.
+    // any outstanding review-transport retry state ends with it. It is cleared before the result is journalled, so a refused
+    // save leaves the reconcile to run again.
     if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
       const clearedOnReceipt = await saveOrRefuse(ctx,
         { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
@@ -821,6 +818,10 @@ export async function reconcileReview(
       if (!clearedOnReceipt.ok) {
         return { outcome: 'refused', reason: clearedOnReceipt.reason };
       }
+    }
+    const resultRefusal = await appendRunResult(ctx, request, decision.key, resolved.result, resolved.reasonCode, resolved.detail);
+    if (resultRefusal !== null) {
+      return refusedResult(resultRefusal);
     }
     return {
       outcome: 'acted',
