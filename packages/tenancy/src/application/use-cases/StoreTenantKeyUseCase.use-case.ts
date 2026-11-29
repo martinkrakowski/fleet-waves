@@ -101,10 +101,16 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     } catch {
       return refused('kms-unavailable');
     }
-    if (typeof wrapped !== 'object' || wrapped === null || wrapped.outcome !== 'ok') {
+    let wrappedRecord: unknown;
+    try {
+      if (typeof wrapped !== 'object' || wrapped === null || wrapped.outcome !== 'ok') {
+        return refused('kms-unavailable');
+      }
+      wrappedRecord = wrapped.record;
+    } catch {
       return refused('kms-unavailable');
     }
-    const parsed = parseTenantDataKeyRecord(wrapped.record, isProxy);
+    const parsed = parseTenantDataKeyRecord(wrappedRecord, isProxy);
     if (!parsed.ok || parsed.record.organizationId !== organizationId) {
       return refused('kms-unavailable');
     }
@@ -116,11 +122,17 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     } catch {
       return refused('kms-unavailable');
     }
-    if (typeof saved !== 'object' || saved === null) {
+    let savedRecord: unknown;
+    try {
+      if (typeof saved !== 'object' || saved === null) {
+        return refused('kms-unavailable');
+      }
+      if (saved.status === 'refused') {
+        return refused(saved.reason === 'already-exists' ? 'already-exists' : 'invalid-input');
+      }
+      savedRecord = saved.record;
+    } catch {
       return refused('kms-unavailable');
-    }
-    if (saved.status === 'refused') {
-      return refused(saved.reason === 'already-exists' ? 'already-exists' : 'invalid-input');
     }
     // The repository's response is untrusted too: the stored record is
     // re-validated *and* compared field-by-field against the record this
@@ -128,7 +140,7 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     // including one whose `wrappedKeyRef` holds plaintext — so a malformed
     // response can never be echoed out as a success. Failing closed maps
     // any mismatch to `kms-unavailable` without echoing any value.
-    const savedParse = parseTenantDataKeyRecord(saved.record, isProxy);
+    const savedParse = parseTenantDataKeyRecord(savedRecord, isProxy);
     if (!savedParse.ok || !isSameTenantDataKeyRecord(savedParse.record, storedRecord)) {
       return refused('kms-unavailable');
     }

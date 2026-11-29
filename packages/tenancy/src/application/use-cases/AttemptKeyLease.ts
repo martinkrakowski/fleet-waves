@@ -293,11 +293,27 @@ export class AttemptKeyLease {
       this.reservations.delete(leaseId);
       return issueRefused('kms-unavailable');
     }
-    if (unwrapped.outcome !== 'ok') {
+    // Each field is read exactly once, inside a guard: a throwing accessor on
+    // a malformed result is a typed failure and still releases the reservation.
+    let outcome: unknown;
+    let refusalReason: unknown;
+    let handle: unknown;
+    try {
+      outcome = unwrapped.outcome;
+      if (outcome === 'ok') {
+        handle = (unwrapped as { handle?: unknown }).handle;
+      } else {
+        refusalReason = (unwrapped as { reason?: unknown }).reason;
+      }
+    } catch {
       this.reservations.delete(leaseId);
-      return issueRefused(mapUnwrapRefusal(unwrapped.reason));
+      return issueRefused('kms-unavailable');
     }
-    if (!(unwrapped.handle instanceof OpaqueKeyHandle)) {
+    if (outcome !== 'ok') {
+      this.reservations.delete(leaseId);
+      return issueRefused(mapUnwrapRefusal(refusalReason as Parameters<typeof mapUnwrapRefusal>[0]));
+    }
+    if (!(handle instanceof OpaqueKeyHandle)) {
       this.reservations.delete(leaseId);
       return issueRefused('kms-unavailable');
     }
@@ -308,7 +324,7 @@ export class AttemptKeyLease {
       attemptId,
       organizationId,
       keyId,
-      handle: unwrapped.handle,
+      handle,
       expiresAtIso,
     });
     return Object.freeze({

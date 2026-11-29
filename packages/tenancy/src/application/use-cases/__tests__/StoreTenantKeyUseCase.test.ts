@@ -582,6 +582,49 @@ describe('AttemptKeyLease', () => {
     });
   });
 
+  it('treats throwing accessors on port results as typed failures and releases the reservation', async () => {
+    const boom = (field: string, rest: Record<string, unknown> = {}) =>
+      Object.defineProperty({ ...rest }, field, {
+        enumerable: true,
+        get() {
+          throw 'not-an-error';
+        },
+      });
+    const repo = new InMemoryKeyRepository();
+    repo.seed(keyRecord());
+    const unwrapBad = [
+      boom('outcome'),
+      boom('handle', { outcome: 'ok' }),
+      boom('reason', { outcome: 'refused' }),
+    ];
+    for (const bad of unwrapBad) {
+      const kms = new FakeKms();
+      const realUnwrap = kms.unwrap.bind(kms);
+      let first = true;
+      (kms as unknown as { unwrap: () => Promise<unknown> }).unwrap = async () => {
+        if (first) {
+          first = false;
+          return bad;
+        }
+        return realUnwrap({ keyId: 'key-acme-1', organizationId: 'acme' });
+      };
+      const lease = new AttemptKeyLease(kms, repo, 1);
+      expectRefusal(await lease.issueLease(leaseInput(), types.isProxy), 'refused', 'kms-unavailable');
+      expect((await lease.issueLease(leaseInput(), types.isProxy)).status).toBe('issued');
+    }
+    for (const bad of [boom('outcome'), boom('record', { outcome: 'ok' })]) {
+      const kms = new FakeKms();
+      (kms as unknown as { wrap: () => Promise<unknown> }).wrap = async () => bad;
+      expect(await store(storeInput(), kms)).toEqual({ status: 'refused', reason: 'kms-unavailable' });
+    }
+    for (const bad of [boom('status'), boom('record', { status: 'saved' }), boom('reason', { status: 'refused' })]) {
+      const saveRepo = new InMemoryKeyRepository();
+      (saveRepo as unknown as { saveNewTenantDataKey: () => Promise<unknown> }).saveNewTenantDataKey = async () => bad;
+      const out = await store(storeInput(), new FakeKms(), saveRepo);
+      expect(out.status).toBe('refused');
+    }
+  });
+
   it('frees the cap slot of an expired lease when a new lease is issued', async () => {
     const repo = new InMemoryKeyRepository();
     repo.seed(keyRecord());
