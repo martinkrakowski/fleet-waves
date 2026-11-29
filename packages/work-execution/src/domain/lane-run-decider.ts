@@ -17,6 +17,7 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
+import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -113,13 +114,28 @@ function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * What `ownProp` returns for an own accessor property. Distinct from
+ * `undefined` so a getter-shaped field is never mistaken for an absent one:
+ * validated records never carry accessors, so every consumer that sees this
+ * value fails closed.
+ */
+const OWN_PROP_ACCESSOR = Symbol('own-prop-accessor');
+
 /** The receiver's own data property `key`, read without running any accessor. */
 function ownProp(source: unknown, key: string): unknown {
   try {
     if (typeof source !== 'object' || source === null) {
       return undefined;
     }
-    return Object.getOwnPropertyDescriptor(source, key)?.value;
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return OWN_PROP_ACCESSOR;
+    }
+    return descriptor.value;
   } catch {
     return undefined;
   }
@@ -330,6 +346,29 @@ export const GATE_UNKNOWN_MAX_RETRIES = 1;
 
 /** PT1d: passes with no free review seat before parking `review-seat-unavailable`. */
 export const REVIEW_SEAT_UNAVAILABLE_MAX_PASSES = 6;
+
+/** AB-TP4B: the base backoff before a `seat-busy`/`transport` review retry. */
+export const REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS = 15_000;
+
+/** AB-TP4B: the cap of the review-transport busy backoff. */
+export const REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS = 300_000;
+
+/**
+ * AB-TP4B: the deterministic capped exponential backoff before the next
+ * `seat-busy`/`transport` review attempt: 15s, 30s, 60s … capped at
+ * `REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS`. `attemptCount` is the count of
+ * busy attempts already made (1 = the first). Any invalid or non-positive
+ * input fails closed to the cap; never throws.
+ */
+export function reviewTransportBusyBackoffMs(attemptCount: number): number {
+  if (typeof attemptCount !== 'number' || !Number.isSafeInteger(attemptCount) || attemptCount < 1) {
+    return REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS;
+  }
+  return Math.min(
+    REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
+    REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS * 2 ** (attemptCount - 1),
+  );
+}
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
 export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false };
@@ -938,6 +977,41 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       review: LaneRunReviewFact,
       pendingReason: 'review-pending' | 'premerge-pending',
     ): LaneRunDecision | null => {
+      // AB-TP4B: an outstanding review-transport retry for this step at this
+      // head holds the re-request behind its backoff and its cap. Malformed
+      // retry state is facts-inconsistent (fail closed); the cap parks
+      // `review-seat-unavailable` so counts 1..3 are never parked early, and
+      // before `nextRetryAtIso` the re-request waits. A decided verdict
+      // (`passed`/`failed`) falls through to the caller's own rules.
+      const retryState = ownProp(record, 'reviewTransportRetry');
+      if (retryState !== undefined && retryState !== null) {
+        if (!isPlainRecordObject(retryState)) {
+          return WAIT_FACTS_INCONSISTENT;
+        }
+        const retryStep = ownProp(retryState, 'step');
+        const retryHead12 = ownProp(retryState, 'head12');
+        const retryCount = ownProp(retryState, 'count');
+        const nextRetryAtIso = ownProp(retryState, 'nextRetryAtIso');
+        if (retryStep === kind && retryHead12 === facts.head12) {
+          if (
+            typeof retryCount !== 'number' ||
+            !Number.isSafeInteger(retryCount) ||
+            retryCount < 0 ||
+            typeof nextRetryAtIso !== 'string' ||
+            Number.isNaN(Date.parse(nextRetryAtIso))
+          ) {
+            return WAIT_FACTS_INCONSISTENT;
+          }
+          if (review.verdict !== 'passed' && review.verdict !== 'failed') {
+            if (retryCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+              return park('review-seat-unavailable', null);
+            }
+            if ((review.verdict === 'none' || review.verdict === 'no-receipt') && now < Date.parse(nextRetryAtIso)) {
+              return wait('review-seat-unavailable');
+            }
+          }
+        }
+      }
       if (review.verdict === 'none') {
         if (!facts.reviewSeat.ok) {
           return reviewSeatUnavailableDecision();
