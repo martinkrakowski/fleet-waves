@@ -7,6 +7,7 @@ export * from "./ApplyRelaunchPort.in-port.js";
 export * from "./AttestShadowFactPort.in-port.js";
 export * from "./AuthorBriefPort.in-port.js";
 export * from "./AutoMergeAttemptPort.in-port.js";
+export * from "./BackfillPlanLinksPort.in-port.js";
 export * from "./BuildFactPackPort.in-port.js";
 export * from "./CancelPreparedAttemptPort.in-port.js";
 export * from "./CloseWorkOrderPort.in-port.js";
