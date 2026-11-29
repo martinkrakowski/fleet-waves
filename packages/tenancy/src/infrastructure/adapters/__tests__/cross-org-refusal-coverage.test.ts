@@ -13,7 +13,9 @@ import {
 } from '../../../application/ports/out/__tests__/cross-org-refusal.contract.js';
 import { OrganizationRepositoryAdapter } from '../OrganizationRepositoryAdapter.adapter.js';
 import { MembershipRepositoryAdapter } from '../MembershipRepositoryAdapter.adapter.js';
+import { ForgeInstallationRepositoryAdapter } from '../ForgeInstallationRepositoryAdapter.adapter.js';
 import type { ProjectRecord } from '../../../domain/entities/Project.js';
+import { makeInstallation } from '../../../application/ports/out/__tests__/forge-installation-repository.contract.js';
 
 const NOW = '2026-11-26T00:00:00.000Z';
 const SEED_ID = 'rec-b-only';
@@ -524,6 +526,22 @@ describe('cross-org refusal coverage enumeration', () => {
       },
     };
     expect(await runCrossOrgRefusalContract(membershipFactory, types.isProxy)).toEqual({
+      ok: true,
+    });
+
+    const forgeInstallationAdapter = new ForgeInstallationRepositoryAdapter();
+    const forgeInstallationFactory = {
+      createForOrg: (orgId: string) => ({
+        get: (id: string) => forgeInstallationAdapter.findInstallation(orgId, id),
+        list: () => forgeInstallationAdapter.listInstallations(orgId),
+      }),
+      seedRecord: async (orgId: string, id: string) => {
+        await forgeInstallationAdapter.createInstallation(
+          makeInstallation({ organizationId: orgId, installationId: id }),
+        );
+      },
+    };
+    expect(await runCrossOrgRefusalContract(forgeInstallationFactory, types.isProxy)).toEqual({
       ok: true,
     });
 

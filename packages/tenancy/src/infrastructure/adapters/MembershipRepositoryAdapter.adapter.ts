@@ -48,6 +48,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { isNonNegativeSafeInteger, isProxy } from './adapter-guards.js';
 
 /** The schema-version policy of `membership.json` (Q5a/Q5b). */
 export const MEMBERSHIP_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('membership.json', {
@@ -84,19 +85,6 @@ export class UnsafeMembershipFileNameError extends Error {
     super(`MembershipRepositoryAdapter refuses the state file name: ${reason}`);
     this.name = 'UnsafeMembershipFileNameError';
   }
-}
-
-function isProxy(value: unknown): boolean {
-  return types.isProxy(value as object);
-}
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER
-  );
 }
 
 /**
