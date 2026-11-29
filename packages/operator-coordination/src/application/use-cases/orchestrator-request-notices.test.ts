@@ -140,6 +140,12 @@ async function storedItems(repo: AttentionItemRepositoryPort): Promise<readonly 
 }
 
 describe('requestNotificationTriggerForState (O10)', () => {
+  it('returns null for an inherited object property name rather than a function', () => {
+    for (const inherited of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect(requestNotificationTriggerForState(inherited as never)).toBeNull();
+    }
+  });
+
   it('maps each notifying state to its fixed trigger and every other state to null', () => {
     expect(requestNotificationTriggerForState('claimed')).toBe('request-claimed');
     expect(requestNotificationTriggerForState('dispatched')).toBe('request-dispatched');
@@ -152,9 +158,11 @@ describe('requestNotificationTriggerForState (O10)', () => {
   });
 });
 
+const build = (value: unknown) => buildRequestStalledAttentionBody(value, types.isProxy);
+
 describe('buildRequestStalledAttentionBody (O10)', () => {
   it('maps each of the three target shapes to its subject kind and work-order linkage', () => {
-    const attempt = buildRequestStalledAttentionBody(record('stalled'));
+    const attempt = build(record('stalled'));
     expect(attempt).toEqual({
       kind: 'request-stalled',
       projectId: PROJECT,
@@ -162,12 +170,12 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
       workOrderId: null,
       summary: `Orchestrator request ${REQUEST_ID} (prepare-fix) stalled after two expired claims.`,
     });
-    const workOrder = buildRequestStalledAttentionBody(
+    const workOrder = build(
       record('stalled', { kind: 'start-lane-run', target: { workOrderId: 'wo-example-1' } }),
     );
     expect(workOrder?.subject).toEqual({ kind: 'work-order', ref: 'wo-example-1' });
     expect(workOrder?.workOrderId).toBe('wo-example-1');
-    const run = buildRequestStalledAttentionBody(
+    const run = build(
       record('stalled', { kind: 'resume-run', target: { runId: 'run-example-1' } }),
     );
     expect(run?.subject).toEqual({ kind: 'run', ref: 'run-example-1' });
@@ -175,17 +183,17 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
   });
 
   it('returns null for a malformed record or a target naming none or more than one key', () => {
-    expect(buildRequestStalledAttentionBody(null as never)).toBeNull();
-    expect(buildRequestStalledAttentionBody('record' as never)).toBeNull();
-    expect(buildRequestStalledAttentionBody(record('stalled', { target: {} as never }))).toBeNull();
+    expect(build(null as never)).toBeNull();
+    expect(build('record' as never)).toBeNull();
+    expect(build(record('stalled', { target: {} as never }))).toBeNull();
     expect(
-      buildRequestStalledAttentionBody(
+      build(
         record('stalled', { target: { attemptId: 'a', runId: 'r' } as never }),
       ),
     ).toBeNull();
-    expect(buildRequestStalledAttentionBody(record('stalled', { requestId: 'a/b' }))).toBeNull();
+    expect(build(record('stalled', { requestId: 'a/b' }))).toBeNull();
     expect(
-      buildRequestStalledAttentionBody(
+      build(
         record('stalled', { target: { attemptId: 'not a slug' } as never }),
       ),
     ).toBeNull();
@@ -205,8 +213,8 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
         throw new Error('getter refused');
       },
     });
-    expect(() => buildRequestStalledAttentionBody(getterRecord as never)).not.toThrow();
-    expect(buildRequestStalledAttentionBody(getterRecord as never)).toBeNull();
+    expect(() => build(getterRecord as never)).not.toThrow();
+    expect(build(getterRecord as never)).toBeNull();
 
     // A target whose ref is a throwing accessor: the getter is never run.
     const getterTarget: Record<string, unknown> = {};
@@ -217,9 +225,9 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
       },
     });
     expect(() =>
-      buildRequestStalledAttentionBody(record('stalled', { target: getterTarget as never })),
+      build(record('stalled', { target: getterTarget as never })),
     ).not.toThrow();
-    expect(buildRequestStalledAttentionBody(record('stalled', { target: getterTarget as never }))).toBeNull();
+    expect(build(record('stalled', { target: getterTarget as never }))).toBeNull();
 
     // A Proxy target whose ownKeys trap throws: the enumeration fails closed.
     const throwingProxyTarget = new Proxy({ attemptId: 'attempt-example-1' }, {
@@ -228,11 +236,40 @@ describe('buildRequestStalledAttentionBody (O10)', () => {
       },
     });
     expect(() =>
-      buildRequestStalledAttentionBody(record('stalled', { target: throwingProxyTarget as never })),
+      build(record('stalled', { target: throwingProxyTarget as never })),
     ).not.toThrow();
     expect(
-      buildRequestStalledAttentionBody(record('stalled', { target: throwingProxyTarget as never })),
+      build(record('stalled', { target: throwingProxyTarget as never })),
     ).toBeNull();
+  });
+
+  it('returns null for a transparent Proxy record and for a Proxy target, without running a trap', () => {
+    let trapRuns = 0;
+    const handler: ProxyHandler<object> = {
+      get(target, key) {
+        trapRuns += 1;
+        return Reflect.get(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapRuns += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      ownKeys(target) {
+        trapRuns += 1;
+        return Reflect.ownKeys(target);
+      },
+    };
+    expect(build(new Proxy({ ...record('stalled') }, handler))).toBeNull();
+    expect(build(record('stalled', { target: new Proxy({ attemptId: 'attempt-example-1' }, handler) as never }))).toBeNull();
+    expect(trapRuns).toBe(0);
+  });
+
+  it('returns null for an array-like target and for a target carrying a prototype-polluting own key', () => {
+    const polluted: Record<string, unknown> = { attemptId: 'attempt-example-1' };
+    Object.defineProperty(polluted, '__proto__', { enumerable: true, value: 'x', configurable: true, writable: true });
+    expect(build(record('stalled', { target: { 0: 'attempt-example-1', length: 1 } as never }))).toBeNull();
+    expect(build(record('stalled', { target: polluted as never }))).toBeNull();
+    expect(build(record('stalled', { target: ['attempt-example-1'] as never }))).toBeNull();
   });
 });
 
@@ -444,20 +481,63 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
         types.isProxy,
         { recordAttentionItem: attention.port },
       );
-      expect(result.attention).toEqual({ status: 'refused', code: null, reason: 'invalid-target' });
+      expect(result.attention).toEqual({ status: 'refused', reason: 'invalid-target' });
       expect(await storedItems(attention.repo)).toHaveLength(0);
     }
   });
 
-  it('still notifies a non-stalled state whose target is malformed, since validation only checks presence', async () => {
-    const { port, messages } = realNotifier();
-    const result = await emitOrchestratorRequestTransitionNotices(
-      record('claimed', { target: {} as never }),
-      types.isProxy,
-      { ownerNotification: port },
-    );
-    expect(result.notification).toEqual({ status: 'notified', trigger: 'request-claimed' });
-    expect(messages).toHaveLength(1);
+  it('refuses a non-stalled record with a malformed target as an invalid record and sends no notification', async () => {
+    const polluted: Record<string, unknown> = { attemptId: 'attempt-example-1' };
+    Object.defineProperty(polluted, '__proto__', { enumerable: true, value: 'x', configurable: true, writable: true });
+    const badTargets: unknown[] = [
+      {},
+      { attemptId: 'a', runId: 'r' },
+      { attemptId: 'not a slug' },
+      { 0: 'attempt-example-1', length: 1 },
+      ['attempt-example-1'],
+      polluted,
+    ];
+    for (const target of badTargets) {
+      const { port, messages } = realNotifier();
+      const result = await emitOrchestratorRequestTransitionNotices(
+        record('claimed', { target: target as never }),
+        types.isProxy,
+        { ownerNotification: port },
+      );
+      expect(result).toEqual(invalidRecord);
+      expect(messages).toHaveLength(0);
+    }
+  });
+
+  it('never reports an unknown attention outcome as recorded', async () => {
+    const unknownOutcomes: unknown[] = [
+      { outcome: 'mystery', item: { itemId: 'item-1' } },
+      { outcome: 'raised' },
+      { outcome: 'raised', item: { itemId: 5 } },
+    ];
+    for (const value of unknownOutcomes) {
+      const port: RecordAttentionItemPort = {
+        async recordAttentionItem() {
+          return value as never;
+        },
+      };
+      const result = await emitOrchestratorRequestTransitionNotices(record('stalled'), types.isProxy, {
+        recordAttentionItem: port,
+      });
+      expect(result.attention).toEqual({ status: 'failed' });
+    }
+  });
+
+  it('never reports an unknown owner-notification outcome as notified or refused', async () => {
+    const port: OwnerNotificationPort = {
+      async notifyOwner() {
+        return { outcome: 'mystery' } as never;
+      },
+    };
+    const result = await emitOrchestratorRequestTransitionNotices(record('claimed'), types.isProxy, {
+      ownerNotification: port,
+    });
+    expect(result.notification).toEqual({ status: 'failed' });
   });
 
   it('preserves refused attention item code on store failure', async () => {
@@ -469,7 +549,7 @@ describe('emitOrchestratorRequestTransitionNotices refusals (O10)', () => {
     const result = await emitOrchestratorRequestTransitionNotices(record('stalled'), types.isProxy, {
       recordAttentionItem: port,
     });
-    expect(result.attention).toEqual({ status: 'refused', code: 'store-unreadable', reason: null });
+    expect(result.attention).toEqual({ status: 'refused', code: 'store-unreadable' });
   });
 
   it('catches thrown errors from recordAttentionItem port', async () => {

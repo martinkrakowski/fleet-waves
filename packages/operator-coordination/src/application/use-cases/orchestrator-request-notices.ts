@@ -64,8 +64,10 @@ export function requestNotificationTriggerForState(
   state: OrchestratorRequestState,
 ): OwnerNotificationTrigger | null {
   // One table lookup, O(1); the state is a closed domain value, not raw input.
-  const trigger = NOTIFICATION_TRIGGER_BY_STATE[state];
-  return trigger === undefined ? null : trigger;
+  if (typeof state !== 'string' || !Object.hasOwn(NOTIFICATION_TRIGGER_BY_STATE, state)) {
+    return null;
+  }
+  return NOTIFICATION_TRIGGER_BY_STATE[state] ?? null;
 }
 
 /** The optional ports the emitter uses; every one may be absent. */
@@ -85,7 +87,8 @@ export interface OrchestratorRequestNoticeResult {
     | { readonly status: 'skipped' };
   readonly attention:
     | { readonly status: 'recorded'; readonly outcome: 'raised' | 'refreshed' | 'reopened'; readonly itemId: string }
-    | { readonly status: 'refused'; readonly code: RecordAttentionItemRefusalCode | null; readonly reason: string | null }
+    | { readonly status: 'refused'; readonly code: RecordAttentionItemRefusalCode }
+    | { readonly status: 'refused'; readonly reason: 'invalid-target' }
     | { readonly status: 'port-missing' }
     | { readonly status: 'failed' }
     | { readonly status: 'skipped' };
@@ -104,32 +107,14 @@ function isIdSlug(value: unknown): value is string {
 }
 
 /**
- * Read one own property through its descriptor, never invoking a getter and
- * never running a Proxy handler other than what a descriptor read requires;
- * a trap that throws fails closed. Cost: O(1), one descriptor lookup.
+ * Read one own field, or undefined when absent. Every untrusted record
+ * reaches this only as a `snapshotPlainData` result (frozen plain data: no
+ * accessor, no Proxy), and a trusted domain record is a repository-built
+ * value; a throw from either is caught by the callers' outer guard.
+ * Cost: O(1).
  */
-function readOwnDataProperty(
-  target: object,
-  key: string,
-): { readonly present: boolean; readonly value: unknown } {
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(target, key);
-    if (descriptor === undefined) {
-      return { present: false, value: undefined };
-    }
-    if ('get' in descriptor || 'set' in descriptor) {
-      // An accessor is never read: its getter is untrusted code.
-      return { present: false, value: undefined };
-    }
-    return { present: true, value: descriptor.value };
-  } catch {
-    return { present: false, value: undefined };
-  }
-}
-
-/** Read one own data property, or null when it is absent, an accessor or a trap. */
 function readDataField(record: object, key: string): unknown {
-  return readOwnDataProperty(record, key).value;
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
 }
 
 /** The own string keys, or null when the enumeration itself throws (a Proxy trap). */
@@ -139,6 +124,25 @@ function ownKeysSafely(target: object): readonly string[] | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The one subject key and id-slug ref a well-formed target carries, or null.
+ * One enumeration of the target's own keys, O(own keys); a throwing trap is null.
+ */
+function targetSubject(
+  target: object,
+): { readonly subjectKey: 'attemptId' | 'workOrderId' | 'runId'; readonly ref: string } | null {
+  const keys = ownKeysSafely(target);
+  if (keys === null || keys.length !== 1) {
+    return null;
+  }
+  const subjectKey = keys[0];
+  if (subjectKey !== 'attemptId' && subjectKey !== 'workOrderId' && subjectKey !== 'runId') {
+    return null;
+  }
+  const ref = readDataField(target, subjectKey);
+  return isIdSlug(ref) ? { subjectKey, ref } : null;
 }
 
 /**
@@ -152,6 +156,18 @@ function ownKeysSafely(target: object): readonly string[] | null {
  * Proxy, so any unexpected throw from a hostile shape fails closed as null.
  */
 export function buildRequestStalledAttentionBody(
+  record: unknown,
+  isProxy: IsProxy,
+): RecordAttentionItemBody | null {
+  const snapshot = snapshotPlainData(record, isProxy, REQUEST_NOTICE_SNAPSHOT_LIMITS);
+  if (!snapshot.ok) {
+    return null;
+  }
+  return buildBodyFromValidatedRecord(snapshot.value as OrchestratorRequestRecord);
+}
+
+/** Builds the body from a record already read through a snapshot or the domain; never throws. */
+function buildBodyFromValidatedRecord(
   record: OrchestratorRequestRecord,
 ): RecordAttentionItemBody | null {
   try {
@@ -182,20 +198,11 @@ function buildRequestStalledAttentionBodyInner(
   if (target === null || typeof target !== 'object' || Array.isArray(target)) {
     return null;
   }
-  // One enumeration of the target's own keys, O(own keys) with at most the
-  // three expected keys on a well-formed record; a throwing trap is null.
-  const keys = ownKeysSafely(target);
-  if (keys === null || keys.length !== 1) {
+  const subject = targetSubject(target);
+  if (subject === null) {
     return null;
   }
-  const subjectKey = keys[0];
-  if (subjectKey !== 'attemptId' && subjectKey !== 'workOrderId' && subjectKey !== 'runId') {
-    return null;
-  }
-  const ref = readDataField(target, subjectKey);
-  if (!isIdSlug(ref)) {
-    return null;
-  }
+  const { subjectKey, ref } = subject;
   const subjectKind = subjectKey === 'attemptId' ? 'attempt' : subjectKey === 'workOrderId' ? 'work-order' : 'run';
   const summary = `Orchestrator request ${requestId} (${kind}) stalled after two expired claims.`;
   // Bounded: the summary is at most 128 + 32 + the fixed words, far under the
@@ -276,6 +283,15 @@ function validateRequestRecordSnapshotInner(value: unknown): OrchestratorRequest
   if (target === null || typeof target !== 'object' || Array.isArray(target)) {
     return null;
   }
+  if (!hasNoPollutingKeys(target as Record<string, unknown>)) {
+    return null;
+  }
+  // A stalled record with a wrong-shaped target stays reachable so the
+  // attention step can refuse it as `invalid-target`; every other state
+  // carries a well-formed target or is an invalid record.
+  if (state !== 'stalled' && targetSubject(target) === null) {
+    return null;
+  }
   return record as unknown as OrchestratorRequestRecord;
 }
 
@@ -310,8 +326,11 @@ export async function emitSavedRequestTransitionNotices(
           notification = { status: 'notified', trigger };
         } else if (outcome.outcome === 'suppressed') {
           notification = { status: 'suppressed', reason: outcome.reason };
-        } else {
+        } else if (outcome.outcome === 'refused') {
           notification = { status: 'refused', reason: outcome.reason };
+        } else {
+          // An unknown delivery outcome is never success.
+          notification = { status: 'failed' };
         }
       } catch {
         notification = { status: 'failed' };
@@ -324,16 +343,22 @@ export async function emitSavedRequestTransitionNotices(
     if (port === undefined) {
       attention = { status: 'port-missing' };
     } else {
-      const body = buildRequestStalledAttentionBody(validated);
+      const body = buildBodyFromValidatedRecord(validated);
       if (body === null) {
-        attention = { status: 'refused', code: null, reason: 'invalid-target' };
+        attention = { status: 'refused', reason: 'invalid-target' };
       } else {
         try {
           const result = await port.recordAttentionItem(body, REQUEST_STALLED_ATTENTION_ACTOR);
           if (result.outcome === 'refused') {
-            attention = { status: 'refused', code: result.code, reason: null };
-          } else {
+            attention = { status: 'refused', code: result.code };
+          } else if (
+            (result.outcome === 'raised' || result.outcome === 'refreshed' || result.outcome === 'reopened') &&
+            isIdSlug(result.item?.itemId)
+          ) {
             attention = { status: 'recorded', outcome: result.outcome, itemId: result.item.itemId };
+          } else {
+            // An unknown outcome, or a recorded one with no usable item id, is never success.
+            attention = { status: 'failed' };
           }
         } catch {
           attention = { status: 'failed' };
