@@ -904,4 +904,22 @@ describe('UN2 malformed journal results and stalled reads', () => {
       vi.useRealTimers();
     }
   });
+
+  it('a journal listing that never settles or holds an entry with no kind is unavailable to the guard', async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = {
+        listForKey: () => new Promise(() => undefined),
+      } as unknown as LaneRunJournalPort;
+      const pending = latestKeyResultIsUncertain(ctxWith(stalled), pushKey());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await pending).toBe('unavailable');
+    } finally {
+      vi.useRealTimers();
+    }
+    const kindless = {
+      listForKey: async () => [{ key: pushKey(), runId: RUN_ID }],
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(kindless), pushKey())).toBe('unavailable');
+  });
 });

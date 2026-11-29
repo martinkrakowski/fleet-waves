@@ -31,7 +31,7 @@ const OBSERVATION_READ_TIMEOUT_MS = 30_000;
  * Awaits one observation read for at most `OBSERVATION_READ_TIMEOUT_MS`; a read
  * that never settles rejects, which the callers map to `unavailable`.
  */
-async function boundedRead(read: () => Promise<unknown>): Promise<unknown> {
+export async function boundedRead(read: () => Promise<unknown>): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error('observation-timeout')), OBSERVATION_READ_TIMEOUT_MS);

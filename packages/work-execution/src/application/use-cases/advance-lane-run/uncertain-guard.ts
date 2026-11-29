@@ -8,6 +8,7 @@
 
 import { LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { AdvanceStepContext } from './step-context.js';
+import { boundedRead } from './reconcile-uncertain-intent.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 
 /**
@@ -48,7 +49,7 @@ export type UncertainGuardVerdict = 'uncertain' | 'clear' | 'unavailable';
 export async function latestKeyResultIsUncertain(ctx: AdvanceStepContext, key: string): Promise<UncertainGuardVerdict> {
   let rawEntries: unknown;
   try {
-    rawEntries = await ctx.deps.runJournal.listForKey(key);
+    rawEntries = await boundedRead(() => ctx.deps.runJournal.listForKey(key));
   } catch {
     return 'unavailable';
   }
@@ -60,6 +61,9 @@ export async function latestKeyResultIsUncertain(ctx: AdvanceStepContext, key: s
   for (const rawEntry of entries.array) {
     const entry = snapshotEntry(rawEntry);
     if (entry === null) {
+      return 'unavailable';
+    }
+    if (typeof entry['kind'] !== 'string') {
       return 'unavailable';
     }
     if (entry['kind'] === 'result') {
