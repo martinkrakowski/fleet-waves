@@ -325,6 +325,42 @@ describe('CreateOrganizationUseCase', () => {
     expect(repo.saveOrganization).not.toHaveBeenCalled();
   });
 
+  it('refuses with gate-invalid without running any trap when the gate returned by AdmissionGateReaderPort has a Proxy prototype', async () => {
+    const repo = makeRepo();
+    const trap = vi.fn();
+    const hostileProto = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor: (target, key) => {
+          trap();
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+        getPrototypeOf: (target) => {
+          trap();
+          return Reflect.getPrototypeOf(target);
+        },
+      },
+    );
+    const hostileGate = Object.create(hostileProto) as Record<string, unknown>;
+    Object.assign(hostileGate, openGate);
+    let readerCalls = 0;
+    const reader = (): unknown => {
+      readerCalls += 1;
+      return hostileGate;
+    };
+    const useCase = new CreateOrganizationUseCase({
+      organizationRepository: repo.port,
+      admissionGateReader: { read: reader } as AdmissionGateReaderPort,
+      isProxy,
+    });
+    const outcome = await useCase.createOrganization(validRecord);
+    expect(reasonOf(outcome)).toBe('gate-invalid');
+    expect(trap).not.toHaveBeenCalled();
+    expect(readerCalls).toBe(1);
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
   it('refuses with gate-invalid without awaiting when the gate has an accessor then whose getter is never invoked', async () => {
     const repo = makeRepo();
     const thenGetter = vi.fn(() => () => {});

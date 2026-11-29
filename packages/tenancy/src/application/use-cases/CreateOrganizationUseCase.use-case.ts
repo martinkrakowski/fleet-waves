@@ -69,7 +69,7 @@ const decide: AdmissionDecider = decideOutsideTenantAdmission;
  * Cost bound: O(1) — at most one descriptor probe per prototype link of a
  * bounded plain object chain.
  */
-function isAwaitablePromise(value: unknown): boolean {
+function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
     return false;
   }
@@ -82,6 +82,11 @@ function isAwaitablePromise(value: unknown): boolean {
     cursor !== null;
     cursor = Object.getPrototypeOf(cursor)
   ) {
+    // A Proxy anywhere on the chain is never probed: it is not awaited and
+    // the decider's own snapshot refuses it.
+    if (isProxy(cursor)) {
+      return false;
+    }
     const thenSlot = Object.getOwnPropertyDescriptor(cursor, 'then');
     if (thenSlot !== undefined) {
       return thenSlot.get === undefined && thenSlot.set === undefined && typeof thenSlot.value === 'function';
@@ -137,7 +142,7 @@ export class CreateOrganizationUseCase {
         const detector = this.deps.isProxy;
         rawGate = detector(called)
           ? called
-          : isAwaitablePromise(called)
+          : isAwaitablePromise(called, detector)
             ? await Promise.resolve(called)
             : called;
       } catch {
