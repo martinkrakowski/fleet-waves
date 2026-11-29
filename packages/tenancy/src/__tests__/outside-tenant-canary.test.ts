@@ -259,17 +259,21 @@ describe('FC3M outside-tenant admission canary', () => {
     budgetError.name = 'BudgetExhaustedError';
     for (const error of [timeoutError, budgetError]) {
       const { useCase, repo } = wire(gateReaderRejecting(error));
-      const outcome = await useCase.createOrganization(makeOrganizationRecord('timeout-org'));
-      expect(assertRefusal(outcome)).toEqual({ reason: 'gate-unreadable' });
-      await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+      for (const organizationId of NON_DEFAULT_ORGANIZATION_IDS) {
+        const outcome = await useCase.createOrganization(makeOrganizationRecord(organizationId));
+        expect(assertRefusal(outcome), organizationId).toEqual({ reason: 'gate-unreadable' });
+        await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+      }
     }
   });
 
   it('refuses when optional gate reader capability is absent without admitting non-default org', async () => {
     const { useCase, repo } = wire({} as AdmissionGateReaderPort);
-    const outcome = await useCase.createOrganization(makeOrganizationRecord('no-read-org'));
-    expect(assertRefusal(outcome)).toEqual({ reason: 'gate-unreadable' });
-    await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+    for (const organizationId of NON_DEFAULT_ORGANIZATION_IDS) {
+      const outcome = await useCase.createOrganization(makeOrganizationRecord(organizationId));
+      expect(assertRefusal(outcome), organizationId).toEqual({ reason: 'gate-unreadable' });
+      await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
+    }
   });
 
   it('refuses malformed gate records (primitives, wrong shape, invalid-entry-id, invalid-gate-state, invalid-recorded-by, invalid-recorded-at) without echoing values', async () => {
@@ -349,23 +353,29 @@ describe('FC3M outside-tenant admission canary', () => {
       },
     ];
     const repo = new OrganizationRepositoryAdapter({ stateDir: tempDir });
-    for (const testCase of cases) {
-      const reader = gateReaderReturning(testCase.gate);
-      const wired = new CreateOrganizationUseCase({
-        organizationRepository: repo,
-        admissionGateReader: reader,
-        isProxy,
-      });
-      const outcome = await wired.createOrganization(makeOrganizationRecord('malformed-gate-org'));
-      const refusal = assertRefusal(outcome);
-      expect(refusal.reason, testCase.name).toBe('gate-invalid');
-      expect(refusal.gateReason, testCase.name).toBe(testCase.gateReason);
-      // The refusal never echoes the rejected value: for stringy hostile
-      // inputs the marker text appears nowhere in the serialised outcome.
-      if (typeof testCase.gate === 'string') {
-        expect(JSON.stringify(outcome)).not.toContain(testCase.gate);
+    expect(NON_DEFAULT_ORGANIZATION_IDS.length).toBeGreaterThanOrEqual(20);
+    // Every gate state is exercised against every matrix organisation id.
+    for (const organizationId of NON_DEFAULT_ORGANIZATION_IDS) {
+      expect(ORGANIZATION_ID_PATTERN.test(organizationId)).toBe(true);
+      expect(organizationId).not.toBe(DEFAULT_ORGANIZATION_ID);
+      for (const testCase of cases) {
+        const reader = gateReaderReturning(testCase.gate);
+        const wired = new CreateOrganizationUseCase({
+          organizationRepository: repo,
+          admissionGateReader: reader,
+          isProxy,
+        });
+        const outcome = await wired.createOrganization(makeOrganizationRecord(organizationId));
+        const refusal = assertRefusal(outcome);
+        expect(refusal.reason, `${testCase.name} with organizationId ${organizationId}`).toBe('gate-invalid');
+        expect(refusal.gateReason, `${testCase.name} with organizationId ${organizationId}`).toBe(testCase.gateReason);
+        // The refusal never echoes the rejected value: for stringy hostile
+        // inputs the marker text appears nowhere in the serialised outcome.
+        if (typeof testCase.gate === 'string') {
+          expect(JSON.stringify(outcome)).not.toContain(testCase.gate);
+        }
+        await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
       }
-      await assertNoNonDefaultOrganizationLeaked(repo, tempDir);
     }
   });
 
@@ -464,9 +474,11 @@ describe('FC3M outside-tenant admission canary', () => {
     );
   });
 
-  it('refuses when organizations store on disk is unreadable when calling listOrganizations directly', async () => {
+  it('refuses when organizations store on disk is unreadable when calling listOrganizations directly and quarantines the corrupt bytes', async () => {
     const repo = new OrganizationRepositoryAdapter({ stateDir: tempDir });
-    await fs.writeFile(path.join(tempDir, 'organizations.json'), '{corrupt json', 'utf8');
+    const storePath = path.join(tempDir, 'organizations.json');
+    const corruptBytes = '{corrupt json';
+    await fs.writeFile(storePath, corruptBytes, 'utf8');
     let listed: readonly unknown[] | null = null;
     let error: unknown = null;
     try {
@@ -475,6 +487,19 @@ describe('FC3M outside-tenant admission canary', () => {
       error = caught;
     }
     expect(listed).toBeNull();
+    // The corrupt store is refused with the typed error and quarantined: the
+    // error names the quarantine copy and exactly one copy in
+    // `quarantine/` holds the byte-exact corrupt payload. No default
+    // organisation is fabricated in its place.
     expect(error).toBeInstanceOf(StateFileUnreadableError);
+    const unreadable = error as StateFileUnreadableError;
+    expect(unreadable.quarantinePath).not.toBeNull();
+    const quarantineDir = path.join(tempDir, 'quarantine');
+    const quarantine = await fs.readdir(quarantineDir);
+    expect(quarantine).toHaveLength(1);
+    expect(await fs.readFile(path.join(quarantineDir, quarantine[0]!), 'utf8')).toBe(corruptBytes);
+    expect(path.dirname(unreadable.quarantinePath as string)).toBe(quarantineDir);
+    expect(await fs.readFile(unreadable.quarantinePath as string, 'utf8')).toBe(corruptBytes);
+    expect(await fs.readFile(storePath, 'utf8')).toBe(corruptBytes);
   });
 });
