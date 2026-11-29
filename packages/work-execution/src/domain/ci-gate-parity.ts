@@ -44,6 +44,15 @@ export const CI_PARITY_LIMIT_REASON =
   String(MAX_GATE_COMMANDS) +
   '-command limit once the CI-parity gate commands are included';
 
+/**
+ * Whether a project's repository is this platform's own: the CI-parity set
+ * names scripts that exist only in this repository, so any other project's
+ * conducted gate keeps its declared commands.
+ */
+export function isPlatformRepository(repository: string): boolean {
+  return /(?:^|[/:])(?:fleet-v2|fleet-waves)(?:\.git)?\/?$/.test(repository);
+}
+
 /** Byte-identical argv comparison, order-sensitive. */
 export function gateArgvEquals(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((entry, index) => entry === right[index]);

@@ -144,6 +144,7 @@ interface HarnessOptions {
   readonly workOrder?: WorkOrderRecord | null;
   readonly profileStatus?: 'active' | 'retired';
   readonly withProfile?: boolean;
+  readonly profileRepository?: string;
   /** The conductor's halt port; defaults to a fresh in-memory ConductorHaltAdapter. */
   readonly halt?: ConductorHaltPort;
 }
@@ -160,7 +161,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const profile = {
     projectId: 'project-example-1',
     status: options.profileStatus ?? ('active' as const),
-    repository: 'repo-example-1',
+    repository: options.profileRepository ?? 'repo-example-1',
     clones: { [HOST_NAME]: { path: '/tmp/fleet-example/clone', worktreeRoot: WORKTREE_ROOT } },
     gateProcedures: [],
     revision: 1,
@@ -1898,9 +1899,11 @@ describe('StartLaneRunUseCase', () => {
   });
 });
 
+const PLATFORM_REPOSITORY = 'https://github.com/martinkrakowski/fleet-waves.git';
+
 describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
   it('freezes the full CI-parity command set into the brief it hands the prepare, keeping the request command', async () => {
-    const harness = makeHarness();
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
     const result = await harness.useCase.startLaneRun(requestFixture());
     expect(result.outcome).toBe('started');
     const frozen = harness.briefCalls[0]?.acceptanceSpec as {
@@ -1934,8 +1937,20 @@ describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
     }
   });
 
-  it('upgrades a filtered turbo test command to the full yarn test', async () => {
+  it('leaves a non-platform project\'s declared commands untouched', async () => {
     const harness = makeHarness();
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result.outcome).toBe('started');
+    const frozen = harness.briefCalls[0] as PrepareBriefPackageUseCaseRequest;
+    const argvList = (frozen.acceptanceSpec as { commands: readonly { argv: readonly string[] }[] }).commands.map(
+      (command) => command.argv.join(' '),
+    );
+    expect(argvList).toEqual(['node --eval process.exit(0)']);
+    expect(frozen.ciGateParity).toBe(false);
+  });
+
+  it('upgrades a filtered turbo test command to the full yarn test', async () => {
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
     const result = await harness.useCase.startLaneRun(
       requestFixture({
         brief: briefFixture({
@@ -1957,7 +1972,7 @@ describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
   });
 
   it('rebuilds declared acceptance checks 1:1 with the augmented commands', async () => {
-    const harness = makeHarness();
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
     const result = await harness.useCase.startLaneRun(
       requestFixture({
         brief: briefFixture({
@@ -1975,7 +1990,7 @@ describe('StartLaneRunUseCase CI-parity gate freezing (GATE1)', () => {
   });
 
   it('refuses a spec that cannot carry the parity set before any reserve', async () => {
-    const harness = makeHarness();
+    const harness = makeHarness({ profileRepository: PLATFORM_REPOSITORY });
     const extras = Array.from({ length: 19 }, (_, index) => ({
       argv: ['node', '--eval', 'process.exit(' + String(index) + ')'],
     }));

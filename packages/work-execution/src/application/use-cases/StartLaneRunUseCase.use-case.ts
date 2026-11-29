@@ -56,7 +56,7 @@ import type {
 } from '../ports/in/StartLaneRunPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
-import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
+import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
@@ -359,7 +359,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // validated and frozen. A spec that cannot carry the parity set (it would
     // exceed the command cap) is refused here with the same brief-rejection
     // shape a prepare would produce, before any reserve.
-    const parity = applyCiGateParity({
+    const platformGate = isPlatformRepository(profile.repository);
+    const parity = !platformGate
+      ? ({ ok: true, spec: request.brief.acceptanceSpec, acceptanceChecks: request.brief.acceptanceChecks } as const)
+      : applyCiGateParity({
       acceptanceSpec: request.brief.acceptanceSpec,
       ...(request.brief.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.brief.acceptanceChecks }),
     });
@@ -557,7 +560,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       baseCommit: baseTip.tip,
       // Unit GATE1: the prepare re-applies (idempotently) the CI-parity
       // augmentation on its private copy before freezing the manifest.
-      ciGateParity: true,
+      ciGateParity: platformGate,
     };
     const briefResult = await deps.prepareBrief.prepareBriefPackage(briefRequest);
     if (briefResult.outcome === 'rejected') {
