@@ -279,6 +279,25 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(executor.started.some((line) => line.endsWith('yarn test:e2e'))).toBe(false);
   });
 
+  it('never serves a reused passing receipt for the env-declared or e2e commands', async () => {
+    const hitAlways = {
+      port: {
+        findGateReceipt: async () => ({ outcome: 'hit' as const, verdict: 'pass' as const, receiptRef: 'gate-pass:x' }),
+        recordGateReceipt: async () => ({ outcome: 'already-recorded' as const }),
+      },
+      toolchainVersions: async () => ({ node: 'v22.23.3', yarn: '4.12.0', hexagen: '1', turbo: '2' }),
+      declaredEnvironmentDigest: async () => 'd'.repeat(64),
+    };
+    const executor = new RecordingExecutor();
+    executor.e2ePrerequisitesPresent = false;
+    const adapter = makeAdapter(executor, 1, { receiptReuse: hitAlways });
+    const results = commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
+    expect(executor.started).toContain('/usr/bin/env OCM_IT_REQUIRE=1 yarn test');
+    const e2e = results[results.length - 1];
+    expect(e2e.verdict).toBe('fail');
+    expect(e2e.detail).toContain('e2e prerequisites missing');
+  });
+
   it('skips the commands after the first non-pass in the parity set', async () => {
     const executor = new RecordingExecutor({ 'yarn typecheck': { exitCode: 1 } });
     const adapter = makeAdapter(executor, 2);

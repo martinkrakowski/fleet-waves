@@ -1159,7 +1159,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
           : unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
       };
       const wiring = this.receiptReuse;
-      const key = wiring === undefined ? null : await this.receiptKeyFor(command, name, contextOnce);
+      // Unit GATE1: a command with CI-declared environment or the e2e
+      // prerequisite and budget checks always runs; a reused receipt would
+      // return before `runCommand` applies them.
+      const mustRun = ciEnvPrefix(command).length > 0;
+      const key = wiring === undefined || mustRun ? null : await this.receiptKeyFor(command, name, contextOnce);
       if (wiring === undefined || key === null) {
         return await execute();
       }
