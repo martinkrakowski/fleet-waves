@@ -75,6 +75,7 @@ export * from "./MergeVetoPort.out-port.js";
 export * from "./MergeVetoStatePort.out-port.js";
 export * from "./MicroVmDriverPort.out-port.js";
 export * from "./OwnerDecisionPort.out-port.js";
+export * from "./OwnerItemsReadPort.out-port.js";
 export * from "./OwnerItemsWritePort.out-port.js";
 export * from "./PatchIdentityPort.out-port.js";
 export * from "./PolicyMergeGrantPort.out-port.js";

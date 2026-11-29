@@ -86,6 +86,7 @@ export * from "./OtlpHttpRunTelemetryAdapter.adapter.js";
 export * from "./OtlpHttpTransport.helper.js";
 export * from "./OtlpJsonEncoder.helper.js";
 export * from "./OwnerDecisionAdapter.adapter.js";
+export * from "./OwnerItemsReadAdapter.adapter.js";
 export * from "./OwnerItemsWriteAdapter.adapter.js";
 export * from "./PolicyMergeGrantAdapter.adapter.js";
 export * from "./ProcessTreeTerminationAdapter.adapter.js";
