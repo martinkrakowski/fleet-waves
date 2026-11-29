@@ -31,6 +31,7 @@ import {
   type ExecutionJournalAdapter,
   type LaneRunJournalAdapter,
   type LaneRunRepositoryAdapter,
+  type KillallHaltMarkerPort,
   type ReserveExecutionCapacityCandidateHost,
   type RunConductorPassPort,
   type StartLaneRunPort,
@@ -152,6 +153,8 @@ function buildConductorDriver(parts: {
   readonly runRepo: LaneRunRepositoryAdapter;
   readonly runJournal: LaneRunJournalAdapter;
   readonly halt: ConductorHaltAdapter;
+  /** LCY4: the killall halt marker the pass reads at start and each admission; absent reads as not halted. */
+  readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'>;
   readonly resume: ResumeLaneRunUseCase;
   readonly advance: AdvanceLaneRunUseCase;
   readonly start: StartLaneRunPort | null;
@@ -172,6 +175,8 @@ function buildConductorDriver(parts: {
     runRepo: parts.runRepo,
     runJournal: parts.runJournal,
     halt: parts.halt,
+    ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
+    isProxy: types.isProxy,
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
@@ -373,6 +378,7 @@ export function buildLiveConductorDriver(
       runRepo: conductor.laneRunRepository,
       runJournal: conductor.laneRunJournal,
       halt: conductor.halt,
+      killallHalt: conductor.killallHalt,
       resume: conductor.resumeLaneRun,
       advance,
       start,

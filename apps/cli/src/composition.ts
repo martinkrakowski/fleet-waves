@@ -139,6 +139,7 @@ import {
   sha256HexDigest,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
+  KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
@@ -1181,6 +1182,8 @@ export interface FleetCliRuntime {
     readonly laneRunJournal: LaneRunJournalAdapter;
     readonly driverLease: ConductorDriverLeaseAdapter;
     readonly halt: ConductorHaltAdapter;
+    /** LCY4: the killall halt marker the pass reads at start and each admission (read-only when durable). */
+    readonly killallHalt: KillallHaltMarkerAdapter;
     /** FC12B: the audited stop port; its `auditGap` flags a missed sink write. */
     readonly requestLaneRunStop: AuditedRequestLaneRunStopPort;
     readonly inspectLaneRuns: InspectLaneRunsUseCase;
