@@ -33,6 +33,7 @@ import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
   inspectVersionedRecordListBytes,
+  readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
   StateFileUnknownVersionError,
@@ -378,30 +379,29 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
  * (unreadable bytes, corrupt JSON, wrong shape, an extra key such as
  * `__proto__`, a symbol or accessor key, a non-safe-integer or negative
  * value) is refused, never treated as `0`. Cost bound: one bounded file read
- * plus one `JSON.parse` of at most `FENCE_MARK_MAX_BYTES` bytes.
+ * is refused, never treated as `0`. Cost bound: the sidecar is read through
+ * `readBoundedStoreBytes` with `FENCE_MARK_MAX_BYTES`, so nothing beyond the
+ * bound is ever opened into memory — an oversized sidecar is refused by size
+ * before a single byte is buffered.
  */
 const FENCE_MARK_MAX_BYTES = 1024;
 
 async function readFenceMark(target: string): Promise<{ ok: true; mark: number } | { ok: false }> {
-  let buffer: Buffer;
-  try {
-    buffer = await fs.readFile(`${target}.fence.json`);
-  } catch (error: unknown) {
-    if (
-      typeof error === 'object' &&
-      error !== null &&
-      (error as { code?: string }).code === 'ENOENT'
-    ) {
-      return { ok: true, mark: 0 };
-    }
-    return { ok: false };
+  // Hostile-input rule: read the sidecar through `readBoundedStoreBytes` so the
+  // size limit is enforced before any bytes are read — never `fs.readFile`
+  // first. A missing file is a fresh mark of `0`; a symlink, a non-regular
+  // file, an oversized file, an unknown read failure and every other refused
+  // status is `{ ok: false }`, never treated as `0`.
+  const bounded = await readBoundedStoreBytes(`${target}.fence.json`, FENCE_MARK_MAX_BYTES);
+  if (bounded.status === 'missing') {
+    return { ok: true, mark: 0 };
   }
-  if (buffer.byteLength > FENCE_MARK_MAX_BYTES) {
+  if (bounded.status !== 'ok') {
     return { ok: false };
   }
   let raw: unknown;
   try {
-    raw = JSON.parse(buffer.toString('utf8')) as unknown;
+    raw = JSON.parse(bounded.bytes.toString('utf8')) as unknown;
   } catch {
     return { ok: false };
   }

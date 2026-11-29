@@ -751,6 +751,26 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     expect(await appendedCount(adapter)).toBe(2);
   });
 
+  it('an append with a fence token refuses when the high-water sidecar exceeds the sidecar size bound and writes nothing', async () => {
+    await writeJournalFile([]);
+    const adapter = fenceAdapter(okVerifier());
+    // An oversized hostile sidecar is refused before its bytes are buffered:
+    // the size check happens inside the bounded read, never after a full
+    // `fs.readFile` of the file.
+    await fs.writeFile(
+      `${journalPath()}.fence.json`,
+      JSON.stringify({ version: 1, highWaterFence: 0, pad: 'x'.repeat(4096) }),
+      'utf8',
+    );
+    const before = await journalBytes();
+    const oversized = await adapter.append(stepIntent('dispatch'), token(3));
+    expect(oversized).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
+    });
+    expect(await appendedCount(adapter)).toBe(0);
+    expect(await journalBytes()).toBe(before);
+  });
+
   it("a stale holder append before the new holder's first write is accepted and then the new holder raises the mark so the stale holder is refused", async () => {
     // Memory and file both: the takeover window comment on `appendFenced`.
     const adapters: Array<readonly [string, LaneRunJournalAdapter]> = [
