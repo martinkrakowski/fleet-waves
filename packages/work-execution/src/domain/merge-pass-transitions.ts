@@ -7,6 +7,7 @@
  * `readMergeQueueEntryRecord` and answers a typed refusal otherwise.
  */
 
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import {
   MERGE_DROP_REASONS,
   MERGE_PARK_REASONS,
@@ -14,7 +15,6 @@ import {
   isMergeHex40,
   isMergeQueueEntryLive,
   isMergeSafeId,
-  isPlainObject,
   readMergeQueueEntryRecord,
   sameMergeQueueIdentity,
   compareMergeQueueEntries,
@@ -339,6 +339,18 @@ export function buildMergedEntry(entry: unknown, input: MergedInput): MergeEntry
   }
 }
 
+/** The bounded snapshot limits for the two-field external-merge input. */
+const EXTERNAL_MERGE_INPUT_LIMITS = {
+  maxDepth: 1,
+  maxKeys: 4,
+  maxArrayLength: 0,
+  maxNodes: 8,
+  maxStringLength: 128,
+} as const;
+
+/** The only keys the external-merge input may carry, sorted for the exact-set check. */
+const EXTERNAL_MERGE_INPUT_KEYS = ['mergeCommitOid', 'mergedAtIso'] as const;
+
 /**
  * Record a merge the FORGE performed (the external-merge reconciliation):
  * the entry had no verification audit of its own, so it moves to `merged`
@@ -347,9 +359,20 @@ export function buildMergedEntry(entry: unknown, input: MergedInput): MergeEntry
  * stay null when they were null). Unlike `buildMergedEntry` it does not
  * require the audit — the forge merge is its own receipt — but it refuses the
  * same hostile input with the same typed reasons. Cost bound: one validated
- * read of the fixed-shape entry record and one rebuilt record, O(1).
+ * read of the fixed-shape entry record, one bounded `snapshotPlainData` pass
+ * over the two-field input and one rebuilt record, O(1).
+ *
+ * The input is read ONLY through `snapshotPlainData` under the unit's own
+ * limits: the required `isProxy` detector (production `types.isProxy`) runs
+ * BEFORE any reflection, so a transparent or revoked Proxy is refused without
+ * a trap running; accessors are refused from their own descriptors; a
+ * non-plain value, an array and a plain array-like object (an extra `length`
+ * or index key) are refused by the exact-key check; and a hostile object with
+ * unbounded extra keys is refused by the `maxKeys` bound before any walk.
+ * Every failure, including a throwing trap, is a typed `invalid-input`
+ * refusal, never a throw and never an entry refusal.
  */
-export function buildExternallyMergedEntry(entry: unknown, input: unknown): MergeEntryBuild {
+export function buildExternallyMergedEntry(entry: unknown, input: unknown, isProxy: IsProxy): MergeEntryBuild {
   try {
     const current = validated(entry);
     if (current === null) {
@@ -365,29 +388,38 @@ export function buildExternallyMergedEntry(entry: unknown, input: unknown): Merg
     if (terminal(current)) {
       return { ok: false, reason: 'terminal-entry' };
     }
-    // The input is hostile in its own right: any throw while reading it
-    // (a throwing getter, a Proxy trap) is a typed input refusal, never the
-    // entry refusal.
-    try {
-      if (!isPlainObject(input)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      // Prototype-polluting keys are refused, never trusted as data.
-      if (Object.keys(input).some((key) => key === '__proto__' || key === 'constructor' || key === 'prototype')) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      if (!isMergeHex40(input.mergeCommitOid) || !isZonedIsoDateTime(input.mergedAtIso)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      return next(current, {
-        state: 'merged',
-        reason: null,
-        mergeCommitOid: input.mergeCommitOid,
-        mergedAtIso: input.mergedAtIso,
-      });
-    } catch {
+    // The input is hostile in its own right and is read exactly once, through
+    // the bounded snapshot: any throw while reading it (a throwing getter, a
+    // Proxy trap) is a typed input refusal, never the entry refusal.
+    const snapshot = snapshotPlainData(input, isProxy, EXTERNAL_MERGE_INPUT_LIMITS);
+    if (!snapshot.ok) {
       return { ok: false, reason: 'invalid-input' };
     }
+    const read = snapshot.value;
+    if (typeof read !== 'object' || read === null || Array.isArray(read)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    // Exactly the two known keys: an extra key (an array-like `length`, an
+    // index, a polluted or arbitrary extra key) is a refusal, so the snapshot
+    // is never trusted beyond its two declared fields. The snapshot's key
+    // list is bounded by maxKeys, so this walk is O(1).
+    const keys = Object.keys(read).sort();
+    if (
+      keys.length !== EXTERNAL_MERGE_INPUT_KEYS.length ||
+      keys.some((key, index) => key !== EXTERNAL_MERGE_INPUT_KEYS[index])
+    ) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    const fields = read as { mergeCommitOid: unknown; mergedAtIso: unknown };
+    if (!isMergeHex40(fields.mergeCommitOid) || !isZonedIsoDateTime(fields.mergedAtIso)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    return next(current, {
+      state: 'merged',
+      reason: null,
+      mergeCommitOid: fields.mergeCommitOid,
+      mergedAtIso: fields.mergedAtIso,
+    });
   } catch {
     return { ok: false, reason: 'invalid-entry' };
   }

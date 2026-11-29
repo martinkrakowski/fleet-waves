@@ -948,7 +948,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       // No observable merge commit: leave the entry untouched this pass.
       return this.report(entry, 'no-action', 'already-merged', null);
     }
-    const built = buildExternallyMergedEntry(entry, { mergeCommitOid, mergedAtIso });
+    const built = buildExternallyMergedEntry(entry, { mergeCommitOid, mergedAtIso }, this.deps.isProxy);
     if (!built.ok) {
       return this.report(entry, 'no-action', 'entry-refused', null);
     }
