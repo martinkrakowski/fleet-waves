@@ -22,6 +22,7 @@ import {
   LocalExecutor,
   OwnerDecisionAdapter,
   AttemptOwnerDecisionAdapter,
+  OwnerItemsReadAdapter,
   ProjectProbeAdapter,
   ProjectProbeRecordAdapter,
   ProjectProfileReadAdapter,
@@ -46,6 +47,7 @@ import {
   type ChangeSignalPort,
   type OwnerDecisionDelegate,
   type AttemptOwnerDecisionDelegate,
+  type OwnerItemsReadDelegate,
   type ConductorHaltPort,
   type RequestLaneRunStopPort,
   type StopAttemptRequest,
@@ -69,6 +71,7 @@ import {
   PrepareBriefPackageUseCase,
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
+  ReadOwnerTodoUseCase,
   ProbeProjectUseCase,
   ReconcileAttemptUseCase,
   RegisterWorkOrderUseCase,
@@ -167,6 +170,8 @@ export interface WorkComposition {
   preparePullRequestFeedbackFix: PreparePullRequestFeedbackFixUseCase;
   /** The attempt's recorded implementer seat; never an operator value. */
   readonly resolveAttemptImplementerSeat?: AttemptImplementerSeatResolver;
+  // GET /v1/todo: the owner's to-do read model (TD4)
+  readOwnerTodo: ReadOwnerTodoUseCase;
 }
 
 export interface WorkCompositionOptions {
@@ -280,6 +285,11 @@ export interface WorkCrossContextDelegates {
     readonly inspect: (req: { projectId: string }) => Promise<unknown>;
     readonly record: (req: unknown) => Promise<unknown>;
   };
+  /**
+   * The supplier-side owner item and question reads the to-do read model
+   * delegates to; the API runtime binds the operator use cases.
+   */
+  readonly ownerItemsRead?: OwnerItemsReadDelegate;
 }
 
 let current: WorkComposition | null = null;
@@ -368,6 +378,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     resolveAttemptImplementerSeat: async () => {
       throw new Error("Not implemented: AttemptImplementerSeatResolver");
     },
+    readOwnerTodo: new ReadOwnerTodoUseCase(),
   };
 }
 
@@ -659,6 +670,12 @@ export function createConfiguredWorkComposition(
     }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
     listAttemptJournal: new ListAttemptJournalUseCase({ attemptRepo, journal }),
+    readOwnerTodo: new ReadOwnerTodoUseCase({
+      ownerItemsRead: new OwnerItemsReadAdapter(
+        crossContext?.ownerItemsRead,
+        () => new Date().toISOString(),
+      ),
+    }),
     prepareBriefPackage: new PrepareBriefPackageUseCase({
       briefAuthoring,
       artifactPort,

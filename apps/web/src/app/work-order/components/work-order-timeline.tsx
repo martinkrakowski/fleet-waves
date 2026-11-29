@@ -269,7 +269,7 @@ export function WorkOrderTimeline({ data }: { data: TimelineData }) {
     <div className={styles.page}>
       <PageHeader
         title={title}
-        description="One work order's recorded attempts in fix-chain order, first pass first, each with its journal. Recorded facts, not runner observations. Read-only."
+        description="One work order's recorded attempts in fix-chain order, first pass first, each with its journal. Work-order and attempt facts are recorded here; finding dispositions write to the API only behind an explicit confirmation. Recorded facts, not runner observations."
         actions={actions}
       />
       {readMeta ? (
