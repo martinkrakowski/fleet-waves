@@ -165,7 +165,11 @@ export class BaseBranchCiCache {
       this.entries.delete(key);
       return undefined;
     }
-    return entry.classification;
+    // A returned entry must not expose the stored object: a caller could
+    // mutate a cached red classification's `holdDispatch` to `false` and the
+    // cache would later serve that inconsistent value despite the
+    // cross-check in `set`. Serve a frozen copy instead.
+    return Object.freeze({ ...entry.classification });
   }
 
   /**

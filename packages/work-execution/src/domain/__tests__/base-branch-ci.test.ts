@@ -335,4 +335,24 @@ describe('BaseBranchCiCache', () => {
     cache.set('owner', 'repo', 'main', UNKNOWN, 1000);
     expect(cache.get('owner', 'repo', 'main', 1000)).toEqual(UNKNOWN);
   });
+
+  it('serves a frozen copy so mutating a returned classification does not alter the cache', () => {
+    const cache = new BaseBranchCiCache(types.isProxy);
+    cache.set('owner', 'repo', 'main', RED, 1000);
+    const served = cache.get('owner', 'repo', 'main', 1000);
+    expect(served).toBeDefined();
+    expect(Object.isFrozen(served)).toBe(true);
+    // Mutating the returned object must not touch the stored entry.
+    const mutated = cache.get('owner', 'repo', 'main', 1001) as BaseCiClassification;
+    try {
+      (mutated as { holdDispatch: boolean }).holdDispatch = false;
+    } catch {
+      // Frozen objects may reject the write in strict mode; either way the
+      // stored value must still read as the original classification.
+    }
+    expect(cache.get('owner', 'repo', 'main', 1002)).toEqual(RED);
+    // Even if the copy were somehow unfrozen, it is a distinct object: a
+    // mutation of one served copy never leaks into another served copy.
+    expect(cache.get('owner', 'repo', 'main', 1003)).not.toBe(mutated);
+  });
 });
