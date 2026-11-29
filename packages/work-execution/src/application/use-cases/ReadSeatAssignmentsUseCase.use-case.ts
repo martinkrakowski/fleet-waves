@@ -1,24 +1,38 @@
 // Implemented for lane SR8 — the read-only seat-assignment read (plan §3.3,
-// §3.5.5–§3.5.8).
+// §3.5.5–§3.5.8); fix round 1.
 /**
  * ReadSeatAssignmentsUseCase answers one work order's implementer seat
  * assignments and its review seats. The lane's attempts are read through the
  * repositories and the shared `gatherSeatSelectionFacts` (plan §3.5.7, SR4a2)
  * supplies the cooling facts (`coolingSeatIds`, so `cooling` and
- * `cooling-observed` with its `observationId` are visible); the review
- * receipts at each attempt's candidate head are read per kind. Billing is
- * labelled per §3.5.8: `billingOf(tool)` and a known cost class that
- * disagrees with it on a runner seat read as `mismatch`; any spend figure
- * reads as unknown. The reviewer-never-implementer model-family invariant is
- * checked with `isSameModelFamily(underlyingModelFamily(a),
- * underlyingModelFamily(b))`; an unknown comparison is never a pass. The use
- * case never mutates a store and never invokes a runner; every failure path
- * is a typed result.
+ * `cooling-observed` with its `observationId` are visible). The gatherer is
+ * called with a narrowed dependency object that carries no `attentionPort`:
+ * a read-only use case raises nothing, even when the caller wired an
+ * attention sink, and the whole gather call (clock included) is guarded, so a
+ * throwing helper or clock is the typed `unavailable`, never a throw.
+ *
+ * Review rows exist where a receipt or a request exists at the attempt's
+ * candidate head. A receipt comes from `findLatestReceiptOfKind`; when the
+ * port answers `not-found` and the run journal is wired, the latest journal
+ * review intent of that kind at that head carries the minted request id
+ * (the same RV3 fallback the conductor reads), so a journalled request with
+ * no receipt yet is a request-only row: `receiptId: null`, `verdict: null`.
+ *
+ * Billing is labelled per §3.5.8: `billingOf(tool)` and a known cost class
+ * that disagrees with it on a runner seat read as `mismatch`; any spend
+ * figure reads as unknown. The reviewer-never-implementer model-family
+ * invariant is checked with `isSameModelFamily(underlyingModelFamily(a),
+ * underlyingModelFamily(b))`; a row whose reviewer seat is missing, whose
+ * model is missing, or whose comparison cannot be made is `unknown`, never a
+ * pass. The use case never mutates a store and never invokes a runner; every
+ * failure path is a typed result.
  */
 
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { billingOf, snapshotPlainData, type IsProxy, type SeatBilling } from '@fleet/shared';
 import { historyEntryOf, implementerModelsOf, type SeatUnavailability } from '../../domain/seat-selection.js';
+import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { WorkOrderRecord } from '../../domain/execution-records.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type {
@@ -46,11 +60,15 @@ const MAX_ID_LENGTH = 256;
 export interface ReadSeatAssignmentsDependencies extends Omit<GatherSeatSelectionDependencies, 'nowIso'> {
   readonly workOrderRepo: WorkOrderRepositoryPort;
   readonly attemptRepo: AttemptRepositoryPort;
-  /** Fresh clock, read only when a request carries no `nowIso`. */
+  /** Fresh clock, read only by the guarded fact gathering, never before it. */
   readonly nowIso?: () => string;
   /** The owner's cost class per seat id (§3.5.8); absent means unknown. */
   readonly costClassBySeatId?: ReadonlyMap<string, ReadSeatAssignmentsCostClass>;
-  /** Required by `snapshotPlainData`; absent refuses proxy and accessor input. */
+  /**
+   * Required by `snapshotPlainData` and passed through, never defaulted:
+   * `execute` refuses every input as `request must be a plain object` when no
+   * detector is wired, because plainness cannot be proven without it.
+   */
   readonly isProxy?: IsProxy;
 }
 
@@ -98,6 +116,41 @@ function coolingMapOf(facts: { readonly unavailable: ReadonlyMap<string, SeatUna
   return cooling;
 }
 
+/** One promise read; a throw or rejection reads as not-read (null). */
+async function readOrNull<T>(read: () => Promise<T>): Promise<T | null> {
+  try {
+    return await read();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One review row's family check: a missing reviewer seat or model, or a
+ * comparison that cannot be made, is `unknown` — never a pass.
+ */
+function reviewFamilyCheckOf(
+  reviewModel: string | null,
+  seatId: string | null,
+  implementerModels: ReturnType<typeof implementerModelsOf>,
+): SeatFamilyCheck {
+  if (seatId === null) {
+    return 'unknown';
+  }
+  const model = (reviewModel ?? '').trim();
+  if (model.length === 0 || !implementerModels.ok) {
+    return 'unknown';
+  }
+  if (
+    implementerModels.models.some(
+      (implModel) => isSameModelFamily(underlyingModelFamily(model), underlyingModelFamily(implModel)),
+    )
+  ) {
+    return 'conflict';
+  }
+  return 'pass';
+}
+
 /** The implementer row's family check against every emitted review row. */
 function implementerFamilyCheckOf(
   attempt: AttemptRecord,
@@ -127,6 +180,31 @@ function familyRuleHoldsOf(rows: readonly { readonly familyCheck: SeatFamilyChec
     }
   }
   return unknown ? 'unknown' : true;
+}
+
+/**
+ * The minted request id of the run journal's latest review intent of `kind`
+ * at `head12` (the RV3 fallback), or null when the journal names none.
+ * Pure over the entries; never throws.
+ */
+function latestReviewRequestIdOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  kind: ReviewSeatKind,
+  head12: string,
+): string | null {
+  let minted: string | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== kind || parsed.head12 !== head12) {
+      continue;
+    }
+    minted = typeof entry.mintedId === 'string' && entry.mintedId.length > 0 ? entry.mintedId : null;
+  }
+  return minted;
 }
 
 export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
@@ -159,12 +237,37 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
     }
     const sorted = sortAttempts(attempts);
 
-    const gathered = await gatherSeatSelectionFacts(this.deps, {
-      projectId: workOrder.projectId,
-      role: 'first-pass',
-      workOrderId,
-      nowIso: this.deps.nowIso?.(),
-    });
+    // The gatherer receives a narrowed dependency object: the read-only read
+    // never carries an attention sink, so a corrupt ticket store is a typed
+    // refusal and nothing is raised. The clock is read inside the guarded
+    // call, so a throwing helper or clock is `unavailable`, never a throw.
+    const deps = this.deps;
+    const gatherDeps: GatherSeatSelectionDependencies = {
+      seatCatalog: deps.seatCatalog,
+      workOrderRepo: deps.workOrderRepo,
+      attemptRepo: deps.attemptRepo,
+      seatTicketRepo: deps.seatTicketRepo,
+      seatObservationRepo: deps.seatObservationRepo,
+      executionJournal: deps.executionJournal,
+      hosts: deps.hosts,
+      reviewRequest: deps.reviewRequest,
+      acceptanceReceiptRead: deps.acceptanceReceiptRead,
+      laneRunJournal: deps.laneRunJournal,
+      runId: deps.runId,
+      seatsPolicy: deps.seatsPolicy,
+      seatCostClasses: deps.seatCostClasses,
+      nowIso: deps.nowIso,
+    };
+    let gathered: Awaited<ReturnType<typeof gatherSeatSelectionFacts>>;
+    try {
+      gathered = await gatherSeatSelectionFacts(gatherDeps, {
+        projectId: workOrder.projectId,
+        role: 'first-pass',
+        workOrderId,
+      });
+    } catch {
+      return { outcome: 'unavailable', reason: 'fact-gathering-unreadable' };
+    }
     if (gathered.outcome === 'refused') {
       return { outcome: 'unavailable', reason: gathered.reason };
     }
@@ -172,10 +275,23 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
     const cooling = coolingMapOf(facts);
     const implementerModels = implementerModelsOf(sorted);
 
-    // Review rows only where a receipt (or request) exists at an attempt's
-    // candidate head — never a synthetic row for an absent review.
+    // The journalled review requests, read once when the run journal is
+    // wired: the request ids the conductor minted per (run, kind, head).
+    let journalEntries: readonly LaneRunJournalEntryRecord[] | null = null;
+    const journalPort = deps.laneRunJournal;
+    const runId = deps.runId;
+    if (journalPort !== undefined && typeof runId === 'string') {
+      const journalRead = await readOrNull(() => journalPort.listForRun(runId));
+      if (journalRead === null) {
+        return { outcome: 'unavailable', reason: 'run-journal-unreadable' };
+      }
+      journalEntries = journalRead;
+    }
+
+    // Review rows only where a receipt (or a journalled request) exists at an
+    // attempt's candidate head — never a synthetic row for an absent review.
     const reviews: ReviewSeatAssignment[] = [];
-    const reviewPort = this.deps.reviewRequest;
+    const reviewPort = deps.reviewRequest;
     if (reviewPort !== undefined) {
       for (const attempt of sorted) {
         const rawHead = attempt.artifacts?.headCommit;
@@ -183,6 +299,7 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
         if (head === null) {
           continue;
         }
+        const seatId = attempt.reviewerSeat ?? null;
         for (const kind of REVIEW_SEAT_KINDS) {
           let receiptRead: Awaited<ReturnType<typeof reviewPort.findLatestReceiptOfKind>>;
           try {
@@ -197,36 +314,42 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
           if (receiptRead.outcome === 'unavailable') {
             return { outcome: 'unavailable', reason: 'review-receipt-store-unreadable' };
           }
-          if (receiptRead.outcome !== 'found') {
+          if (receiptRead.outcome === 'found' && receiptRead.receipt.kind === kind) {
+            const receipt = receiptRead.receipt;
+            const reviewModel = receipt.reviewerModel.trim();
+            reviews.push({
+              attemptId: attempt.id,
+              candidateHeadSha: head,
+              kind,
+              seatId,
+              model: reviewModel.length > 0 ? receipt.reviewerModel : null,
+              receiptId: receipt.receiptId,
+              requestId: receipt.requestId,
+              verdict: receipt.verdict,
+              familyCheck: reviewFamilyCheckOf(reviewModel, seatId, implementerModels),
+            });
             continue;
           }
-          const receipt = receiptRead.receipt;
-          if (receipt.kind !== kind) {
-            continue;
+          // No receipt: the journalled request, when one exists, is a
+          // request-only row — the receipt has not landed yet, so the model
+          // and the verdict are unknown, never a pass.
+          const requestId =
+            journalEntries !== null && runId !== undefined
+              ? latestReviewRequestIdOf(journalEntries, runId, kind, head.slice(0, 12))
+              : null;
+          if (requestId !== null) {
+            reviews.push({
+              attemptId: attempt.id,
+              candidateHeadSha: head,
+              kind,
+              seatId,
+              model: null,
+              receiptId: null,
+              requestId,
+              verdict: null,
+              familyCheck: reviewFamilyCheckOf(null, seatId, implementerModels),
+            });
           }
-          let familyCheck: SeatFamilyCheck;
-          if (!implementerModels.ok || receipt.reviewerModel.trim().length === 0) {
-            familyCheck = 'unknown';
-          } else if (
-            implementerModels.models.some(
-              (implModel) => isSameModelFamily(underlyingModelFamily(receipt.reviewerModel.trim()), underlyingModelFamily(implModel)),
-            )
-          ) {
-            familyCheck = 'conflict';
-          } else {
-            familyCheck = 'pass';
-          }
-          reviews.push({
-            attemptId: attempt.id,
-            candidateHeadSha: head,
-            kind,
-            seatId: attempt.reviewerSeat ?? null,
-            model: receipt.reviewerModel.trim().length > 0 ? receipt.reviewerModel : null,
-            receiptId: receipt.receiptId,
-            requestId: receipt.requestId,
-            verdict: receipt.verdict,
-            familyCheck,
-          });
         }
       }
     }
@@ -245,7 +368,7 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
         model: entry.model,
         variant: attempt.runner?.variant ?? attempt.seatSelection?.variant ?? null,
         agent: attempt.runner?.agent ?? attempt.seatSelection?.agent ?? null,
-        billing: assignmentBilling(tool, seatId !== null ? this.deps!.costClassBySeatId?.get(seatId) : undefined),
+        billing: assignmentBilling(tool, seatId !== null ? deps.costClassBySeatId?.get(seatId) : undefined),
         cooling:
           coolingOfSeat === null
             ? null
@@ -274,32 +397,22 @@ export class ReadSeatAssignmentsUseCase implements ReadSeatAssignmentsPort {
       throw new Error('Not implemented: ReadSeatAssignmentsUseCase');
     }
     const isProxy = this.deps.isProxy;
-    let request: ReadSeatAssignmentsRequest | undefined;
-    if (isProxy !== undefined) {
-      // One bounded `snapshotPlainData` pass refuses a Proxy, an accessor and
-      // every other hostile shape; `isProxy` is a required parameter of
-      // `snapshotPlainData` and is passed through, never defaulted.
-      const snapshot = snapshotPlainData(input, isProxy);
-      if (!snapshot.ok) {
-        return { outcome: 'rejected', reason: 'request must be a plain object' };
-      }
-      const value = snapshot.value;
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        return { outcome: 'rejected', reason: 'request must be a plain object' };
-      }
-      request = value as ReadSeatAssignmentsRequest;
-    } else {
-      // Without a wired detector the request is validated structurally and a
-      // hostile property read is refused, never propagated as a throw.
-      if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-        return { outcome: 'rejected', reason: 'request must be a plain object' };
-      }
-      request = input as ReadSeatAssignmentsRequest;
+    if (isProxy === undefined) {
+      // Plainness cannot be proven without the required detector: a Proxy,
+      // an accessor and every other input are refused the same way.
+      return { outcome: 'rejected', reason: 'request must be a plain object' };
     }
-    try {
-      return await this.readSeatAssignments(request);
-    } catch {
-      return { outcome: 'unavailable', reason: 'request-unreadable' };
+    // One bounded `snapshotPlainData` pass refuses a Proxy, an accessor and
+    // every other hostile shape; `isProxy` is a required parameter of
+    // `snapshotPlainData` and is passed through, never defaulted.
+    const snapshot = snapshotPlainData(input, isProxy);
+    if (!snapshot.ok) {
+      return { outcome: 'rejected', reason: 'request must be a plain object' };
     }
+    const value = snapshot.value;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return { outcome: 'rejected', reason: 'request must be a plain object' };
+    }
+    return await this.readSeatAssignments(value as ReadSeatAssignmentsRequest);
   }
 }

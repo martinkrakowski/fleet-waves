@@ -7,6 +7,8 @@
 import { isProxy as typesIsProxy } from 'node:util/types';
 import { describe, expect, it } from 'vitest';
 import type { AttemptRecord, SeatObservationRecord, WorkOrderRecord } from '../../domain/execution-records.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { SeatPlanProps } from '../../domain/value-objects/SeatPlan.vo.js';
 import type {
   FindLatestReceiptOfKindRequest,
@@ -25,6 +27,7 @@ import { ReadSeatAssignmentsUseCase as RootReadSeatAssignmentsUseCase } from '..
 const NOW_ISO = '2026-01-02T03:04:05.000Z';
 const HEAD_A = 'a'.repeat(40);
 const HEAD_B = 'b'.repeat(40);
+const RUN_ID = 'run-01M8K1Q665H8H891D85QWE5EPH';
 
 const PLAN: SeatPlanProps = {
   version: 1,
@@ -113,6 +116,9 @@ function makeDeps(overrides: {
   readonly seatCatalog?: SeatCatalogPort;
   readonly seatObservationRepo?: SeatObservationRepositoryPort;
   readonly costClassBySeatId?: ReadonlyMap<string, 'free' | 'plan-quota' | 'paid'>;
+  readonly journalEntries?: readonly LaneRunJournalEntryRecord[];
+  readonly journalThrows?: boolean;
+  readonly nowIso?: () => string;
 } = {}): { deps: ReadSeatAssignmentsDependencies; fakeReceipts: FakeReceipts; fakeWorkOrderRepo: WorkOrderRepositoryPort; fakeAttemptRepo: AttemptRepositoryPort } {
   const fakeReceipts: FakeReceipts = { receipts: overrides.receipts ?? new Map(), calls: [] };
   const fakeWorkOrderRepo: WorkOrderRepositoryPort =
@@ -149,6 +155,15 @@ function makeDeps(overrides: {
       appendSeatObservation: neverWrite('appendSeatObservation') as never,
       listSeatObservations: () => Promise.resolve(overrides.observations ?? []),
     };
+  const fakeRunJournal: LaneRunJournalPort | undefined =
+    overrides.journalEntries === undefined && overrides.journalThrows !== true
+      ? undefined
+      : {
+          append: neverWrite('append') as never,
+          listForRun: () =>
+            overrides.journalThrows ? Promise.reject(new Error('journal down')) : Promise.resolve(overrides.journalEntries ?? []),
+          listForKey: () => Promise.resolve([]),
+        };
   const deps: ReadSeatAssignmentsDependencies = {
     workOrderRepo: fakeWorkOrderRepo,
     attemptRepo: fakeAttemptRepo,
@@ -156,9 +171,10 @@ function makeDeps(overrides: {
     seatCatalog: fakeSeatCatalog,
     seatObservationRepo: fakeSeatObservationRepo,
     seatsPolicy: overrides.seatsPolicy,
-    nowIso: () => NOW_ISO,
+    nowIso: overrides.nowIso ?? (() => NOW_ISO),
     costClassBySeatId: overrides.costClassBySeatId,
     isProxy: typesIsProxy,
+    ...(fakeRunJournal !== undefined ? { laneRunJournal: fakeRunJournal, runId: RUN_ID } : {}),
   };
   return { deps, fakeReceipts, fakeWorkOrderRepo, fakeAttemptRepo };
 }
@@ -172,6 +188,7 @@ const HAPPY_ATTEMPTS: readonly AttemptRecord[] = [
     seatPlan: PLAN,
     seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-a', model: 'openai/gpt-5', tool: 'opencode', variant: null, agent: null },
     runner: { kind: 'opencode', remotePort: 4096, host: 'h', hostName: 'lane-host', agent: 'build', model: 'openai/gpt-5', variant: null },
+    reviewerSeat: 'seat-review',
   }),
   makeAttempt({
     id: 'att-fix',
@@ -185,6 +202,7 @@ const HAPPY_ATTEMPTS: readonly AttemptRecord[] = [
     // An agy fix round: no runner block, only the bound seat selection.
     runner: null,
     seatSelection: { role: 'fix', seatIndex: 0, seatId: 'seat-b', model: 'z-ai/glm-5', tool: 'agy', variant: null, agent: null },
+    reviewerSeat: 'seat-review',
   }),
 ];
 
@@ -447,5 +465,93 @@ describe('ReadSeatAssignmentsUseCase', () => {
     // The fakes' write methods throw on any call (neverWrite), so reaching a
     // `found` answer proves nothing was written. The ticket read is the
     // gatherer's own read-only path; no seat ticket is taken or advanced.
+  });
+
+  it('emits a request-only review row from the journalled request when no receipt exists', async () => {
+    const intent: LaneRunJournalEntryRecord = {
+      version: 1,
+      entryId: '01JXXXXXXXXXXXXXXXXXXXXXX',
+      kind: 'intent',
+      key: RUN_ID + '/r0/code-review/0@' + HEAD_A.slice(0, 12),
+      runId: RUN_ID,
+      recordedAtIso: NOW_ISO,
+      mode: null,
+      expectedRevision: null,
+      mintedId: 'req-journal-1',
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    };
+    const { deps } = makeDeps({ attempts: HAPPY_ATTEMPTS, receipts: new Map(), journalEntries: [intent] });
+    const result = await new ReadSeatAssignmentsUseCase(deps).readSeatAssignments({ workOrderId: 'wo-1' });
+    if (result.outcome !== 'found') {
+      throw new Error('expected found');
+    }
+    expect(result.reviews).toEqual([
+      {
+        attemptId: 'att-initial',
+        candidateHeadSha: HEAD_A,
+        kind: 'code-review',
+        seatId: 'seat-review',
+        model: null,
+        receiptId: null,
+        requestId: 'req-journal-1',
+        verdict: null,
+        familyCheck: 'unknown',
+      },
+    ]);
+    expect(result.familyRuleHolds).toBe('unknown');
+  });
+
+  it('answers unavailable when the run journal or the clock cannot be read', async () => {
+    const { deps: throwingJournal } = makeDeps({ attempts: HAPPY_ATTEMPTS, journalThrows: true });
+    await expect(
+      new ReadSeatAssignmentsUseCase(throwingJournal).readSeatAssignments({ workOrderId: 'wo-1' }),
+    ).resolves.toMatchObject({ outcome: 'unavailable' });
+    const { deps: throwingClock } = makeDeps({ attempts: HAPPY_ATTEMPTS, nowIso: () => { throw new Error('clock down'); } });
+    await expect(
+      new ReadSeatAssignmentsUseCase(throwingClock).readSeatAssignments({ workOrderId: 'wo-1' }),
+    ).resolves.toMatchObject({ outcome: 'unavailable' });
+  });
+
+  it('never raises an attention item and never mutates through the gatherer on a corrupt ticket store', async () => {
+    let raised = 0;
+    const { deps } = makeDeps({
+      attempts: [
+        makeAttempt({
+          id: 'att-initial',
+          artifacts: HEAD_ARTIFACTS,
+          seatPlan: PLAN,
+          seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-a', model: 'openai/gpt-5', tool: 'opencode', variant: null, agent: null, ticket: 3 },
+        }),
+      ],
+      seatsPolicy: { rotate: ['first-pass'], cooldownMinutes: 60, observationCooldownMinutes: 0 },
+    });
+    const guardedDeps: ReadSeatAssignmentsDependencies = {
+      ...deps,
+      seatTicketRepo: {
+        findSeatTicket: () =>
+          Promise.resolve({ version: 1, projectId: 'proj-1', role: 'first-pass', ticket: 1, revision: 1, updatedAtIso: NOW_ISO }),
+      } as ReadSeatAssignmentsDependencies['seatTicketRepo'],
+      attentionPort: {
+        raise: () => {
+          raised += 1;
+          return Promise.resolve({});
+        },
+      },
+    };
+    const result = await new ReadSeatAssignmentsUseCase(guardedDeps).readSeatAssignments({ workOrderId: 'wo-1' });
+    expect(result).toMatchObject({ outcome: 'unavailable' });
+    expect(raised).toBe(0);
+  });
+
+  it('rejects every execute input when no proxy detector is wired', async () => {
+    const { deps } = makeDeps();
+    const useCase = new ReadSeatAssignmentsUseCase({ ...deps, isProxy: undefined });
+    for (const input of [{ workOrderId: 'wo-1' }, new Proxy({}, {}), 3, null] as unknown[]) {
+      await expect(useCase.execute(input)).resolves.toEqual({ outcome: 'rejected', reason: 'request must be a plain object' });
+    }
   });
 });
