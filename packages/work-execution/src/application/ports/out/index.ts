@@ -62,6 +62,7 @@ export * from "./LaneRunRepositoryPort.out-port.js";
 export * from "./LaneRunStartCapacityPort.out-port.js";
 export * from "./LaneScorecardPort.out-port.js";
 export * from "./LaneServerSessionReadPort.out-port.js";
+export * from "./LaneSessionEventPort.out-port.js";
 export * from "./LaneUsageLogPort.out-port.js";
 export * from "./LegacyTrainStateReadPort.out-port.js";
 export * from "./MergeForgeActionPort.out-port.js";
