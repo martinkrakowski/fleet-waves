@@ -38,6 +38,9 @@ export interface KillallDrillRecordAdapterOptions {
 const DEFAULT_FILE_NAME = 'killall-drill.json';
 /** The other work-execution stores own their own files; never those. */
 const OTHER_STORE_FILE_NAMES = [
+  'cutover.json',
+  'cutover-journal.json',
+  'relaunch-plans.json',
   'cutover-shadow-attestations.json',
   'work-orders.json',
   'attempts.json',

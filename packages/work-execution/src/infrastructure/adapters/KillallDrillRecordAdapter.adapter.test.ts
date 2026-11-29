@@ -80,6 +80,9 @@ describe('KillallDrillRecordAdapter', () => {
 
   it('refuses file names that collide with another store or are unsafe at construction', () => {
     for (const colliding of [
+      'cutover.json',
+      'cutover-journal.json',
+      'relaunch-plans.json',
       'lane-plans.json',
       'merge-queue.json',
       'killall-halt.json',
