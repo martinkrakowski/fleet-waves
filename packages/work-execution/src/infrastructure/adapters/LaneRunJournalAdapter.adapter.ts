@@ -378,8 +378,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
  * is not exactly `{ version: 1, highWaterFence: <non-negative safe integer> }`
  * (unreadable bytes, corrupt JSON, wrong shape, an extra key such as
  * `__proto__`, a symbol or accessor key, a non-safe-integer or negative
- * value) is refused, never treated as `0`. Cost bound: one bounded file read
- * is refused, never treated as `0`. Cost bound: the sidecar is read through
+ * value) is refused, never treated as `0`.
+ * Cost bound: the sidecar is read through
  * `readBoundedStoreBytes` with `FENCE_MARK_MAX_BYTES`, so nothing beyond the
  * bound is ever opened into memory — an oversized sidecar is refused by size
  * before a single byte is buffered.
