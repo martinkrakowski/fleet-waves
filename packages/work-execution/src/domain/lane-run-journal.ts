@@ -604,6 +604,8 @@ function entryStateError(kind: LaneRunJournalEntryKind, state: unknown): string 
 export const LANE_RUN_JOURNAL_REFUSALS = [
   'stop-mode-mismatch', 'invalid-entry', 'duplicate-entry-id', 'stop-already-requested',
   'stop-already-forced', 'duplicate-key', 'result-without-intent', 'result-after-final',
+  // FT2: a fenced append whose token is stale, malformed or unverifiable.
+  'stale-fence',
 ] as const;
 export type LaneRunJournalRefusal = (typeof LANE_RUN_JOURNAL_REFUSALS)[number];
 

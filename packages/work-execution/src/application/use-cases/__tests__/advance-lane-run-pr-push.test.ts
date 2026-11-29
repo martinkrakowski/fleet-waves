@@ -282,7 +282,7 @@ async function makeHarness(
   options: HarnessOptions = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const grantRequests: ConductorForgeGrantRequest[] = [];

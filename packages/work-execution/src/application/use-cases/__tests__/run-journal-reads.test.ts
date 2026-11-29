@@ -251,7 +251,7 @@ function reaperIntentEntry(entryId: string, nowIso: string): LaneRunJournalEntry
 
 function makeHarness(overrides: Partial<LaneRunBoardReadsDependencies> = {}) {
   const laneRunRepository = new LaneRunRepositoryAdapter();
-  const laneRunJournal = new LaneRunJournalAdapter();
+  const laneRunJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const halt = new ConductorHaltAdapter();
   const driverLease = new ConductorDriverLeaseAdapter();
   const attemptRepo = new AttemptRepositoryAdapter();

@@ -184,7 +184,7 @@ function makeHarness(options: HarnessOptions = {}) {
   };
 
   const executionJournal = new ExecutionJournalAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
 
   const runRepoStore = new LaneRunRepositoryAdapter();
   let failCreateRunOnce = false;

@@ -2070,13 +2070,19 @@ function isEnoent(error: unknown): boolean {
 /** The scratch adapters of a dry-run: on `scratchDir`, or in-memory without one. */
 function storesForScratch(scratchDir: string | null): DryRunStores {
   const stateDir = scratchDir ?? undefined;
+  // FT2: the scratch journal verifies the fence tokens the driver presents
+  // against the scratch lease, exactly as the composed live stores do.
+  const driverLease = new ConductorDriverLeaseAdapter({ stateDir });
   return {
     runRepo: new LaneRunRepositoryAdapter({ stateDir }),
-    runJournal: new LaneRunJournalAdapter({ stateDir }),
+    runJournal: new LaneRunJournalAdapter({
+      stateDir,
+      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
+    }),
     attemptRepo: new AttemptRepositoryAdapter({ stateDir }),
     executionJournal: new ExecutionJournalAdapter({ stateDir }),
     workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir }),
-    driverLease: new ConductorDriverLeaseAdapter({ stateDir }),
+    driverLease,
     halt: new ConductorHaltAdapter({ stateDir }),
   };
 }
