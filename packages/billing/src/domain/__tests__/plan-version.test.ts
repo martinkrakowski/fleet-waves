@@ -345,6 +345,33 @@ describe("parsePriceVersionRecord", () => {
   });
 });
 
+describe("calendar and limits boundaries", () => {
+  it("accepts a leap-day timestamp and refuses month 00, month 13, day 00 and a non-leap Feb 29", () => {
+    for (const ok of ["2024-02-29T00:00:00Z", "2000-02-29T00:00:00Z", "2026-12-31T00:00:00Z"]) {
+      expect(parsePriceVersionRecord(version({ effectiveFromIso: ok })).ok).toBe(true);
+    }
+    for (const bad of [
+      "2026-00-10T00:00:00Z",
+      "2026-13-10T00:00:00Z",
+      "2026-01-00T00:00:00Z",
+      "2026-04-31T00:00:00Z",
+      "2025-02-29T00:00:00Z",
+      "2100-02-29T00:00:00Z",
+    ]) {
+      expect(parsePriceVersionRecord(version({ effectiveFromIso: bad }))).toEqual({
+        ok: false,
+        reason: "invalid-input",
+      });
+    }
+  });
+
+  it("refuses a limits value that is null, an array or a primitive with invalid-input", () => {
+    for (const limits of [null, [], ["a", "b"], "limits", 7]) {
+      expect(parsePlanRecord(plan({ limits }))).toEqual({ ok: false, reason: "invalid-input" });
+    }
+  });
+});
+
 describe("decidePriceVersionForInstant", () => {
   it("returns the latest version at or before the instant as in-force", () => {
     const versions = chain(3);
