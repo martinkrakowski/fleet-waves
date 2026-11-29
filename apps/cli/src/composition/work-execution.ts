@@ -67,6 +67,7 @@ import {
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
+  SpendBudgetAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -565,6 +566,17 @@ export function composeExecution(input: ComposeExecutionInput) {
     policy: installationModel?.policy,
   });
 
+  // Spend cap (CL2 fix round 2): one spend ledger instance feeds both the
+  // collection's row appends and the dispatch budget check, and a configured
+  // `policy.providerBudgets` cap is enforced at the dispatch boundary. An
+  // absent policy or entry list means no cap anywhere; the adapter then
+  // answers allowed without reading the ledger.
+  const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
+  const spendBudget = new SpendBudgetAdapter({
+    ledger: spendLedger,
+    budgets: installationModel?.policy?.providerBudgets ?? [],
+  });
+
   // GP-wire: the frozen gate for auto-merge and the conductor. It runs the predicates on the attempt's recorded
   // host through the same recorded-host executor as artifact reads, journals each predicate, and checks the
   // frozen brief's digest with the same SHA-256 prepare uses. `attempt accept` keeps its own instance.
@@ -791,6 +803,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      // CL2 fix round 2: the configured monthly provider cap is checked
+      // before any runner start.
+      spendBudget,
       processTreeTermination,
       // SN2: the lane diff check for a clean strict-descendant head adoption
       // runs on the dispatching runner's recorded host.
@@ -851,7 +866,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       runnerForAttempt,
       usage: opencodeUsage,
       processTreeTermination,
-      spendLedger: new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir }),
+      spendLedger,
       isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),

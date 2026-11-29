@@ -29,7 +29,7 @@ import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTermina
 import type { ReadUsageResult, UsagePort } from '../ports/out/UsagePort.out-port.js';
 import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
 import { buildLaneUsageLogRow } from '../../domain/lane-usage-log.js';
-import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
+import type { SpendLedgerAppendResult, SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
 import { buildSpendLedgerRow } from '../../domain/spend-ledger.js';
 import type { IsProxy } from '@fleet/shared';
 import { terminateAttemptProcessTree } from './StopAttemptUseCase.use-case.js';
@@ -66,7 +66,9 @@ export interface CollectAttemptArtifactsDependencies {
   /**
    * Optional (CL2). When wired with an `append`, one spend ledger row is
    * written after the collected attempt is saved. A failing or throwing
-   * spend ledger never changes the collection outcome.
+   * spend ledger never changes the collection outcome, but it is never
+   * dropped silently: the collected result flags `spendLedgerGap` and the
+   * collect journal entry names the gap.
    */
   readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
   /**
@@ -302,15 +304,24 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     }
     // CL2: one spend ledger row per collected attempt, after the save. A
     // failing or throwing spend ledger never changes or fails collection,
-    // and its outcome is never read back here.
+    // but it is never dropped silently (fix round 2): a refused or failed
+    // append flags `spendLedgerGap` on the collected result and names the
+    // gap in the collect journal entry, so a later cap check cannot read an
+    // apparently valid but understated month without anyone knowing.
+    let spendLedgerGap: string | undefined;
     if (typeof this.deps.spendLedger?.append === 'function' && typeof this.deps.isProxy === 'function') {
+      let appendResult: SpendLedgerAppendResult | null = null;
       try {
         const row = buildSpendLedgerRow({ attempt: savedAttempt, nowIso, isProxy: this.deps.isProxy });
         if (row !== null) {
-          await this.deps.spendLedger.append(row);
+          appendResult = await this.deps.spendLedger.append(row);
         }
       } catch {
-        // A failing spend ledger never changes the collection outcome.
+        appendResult = null;
+        spendLedgerGap = 'append failed';
+      }
+      if (appendResult !== null && appendResult.outcome === 'refused') {
+        spendLedgerGap = `append refused: ${appendResult.reason}`;
       }
     }
     const usageDetail =
@@ -327,9 +338,14 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       recordedAtIso: nowIso,
       status: 'completed',
       sessionId: request.completionReceipt.sessionId,
-      detail: usageDetail,
+      detail:
+        usageDetail + (spendLedgerGap !== undefined ? `; spend ledger gap: ${spendLedgerGap}` : ''),
     });
-    return { outcome: 'collected', artifacts };
+    return {
+      outcome: 'collected',
+      artifacts,
+      ...(spendLedgerGap !== undefined ? { spendLedgerGap: true } : {}),
+    };
   }
 
   async execute(input?: unknown): Promise<CollectAttemptArtifactsResult> {

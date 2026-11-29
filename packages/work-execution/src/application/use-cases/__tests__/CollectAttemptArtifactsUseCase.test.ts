@@ -232,6 +232,10 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     // The row was appended only after the attempt was saved.
     expect(order).toEqual(['save', 'spend']);
     expect(journal.entries.some((entry) => entry.action === 'collect')).toBe(true);
+    // A recorded row leaves no gap on the result and none in the journal.
+    expect(Object.hasOwn(result, 'spendLedgerGap')).toBe(false);
+    const completed = journal.entries.find((entry) => entry.action === 'collect');
+    expect(completed?.detail).not.toContain('spend ledger gap');
   });
 
   it('a throwing spend ledger leaves the collection outcome unchanged', async () => {
@@ -243,6 +247,15 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(result.outcome).toBe('collected');
     expect(repo.attempts.get('attempt-1')?.state).toBe('collected');
     expect(journal.entries.some((entry) => entry.action === 'collect' && entry.status === 'completed')).toBe(true);
+    // The dropped spend is never silent: the result flags the gap and the
+    // collect entry names it, so a later cap check cannot read an apparently
+    // valid but understated month without anyone knowing.
+    if (result.outcome !== 'collected') {
+      throw new Error('expected collected');
+    }
+    expect(result.spendLedgerGap).toBe(true);
+    const completed = journal.entries.find((entry) => entry.action === 'collect');
+    expect(completed?.detail).toContain('spend ledger gap: append failed');
   });
 
   it('a refused spend ledger append leaves the collection outcome unchanged', async () => {
@@ -256,6 +269,13 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(spendLedger.rows).toHaveLength(0);
     expect(repo.attempts.get('attempt-1')?.state).toBe('collected');
     expect(journal.entries.some((entry) => entry.action === 'collect' && entry.status === 'completed')).toBe(true);
+    // A refused append flags the gap and names the refusal reason.
+    if (result.outcome !== 'collected') {
+      throw new Error('expected collected');
+    }
+    expect(result.spendLedgerGap).toBe(true);
+    const completed = journal.entries.find((entry) => entry.action === 'collect');
+    expect(completed?.detail).toContain('spend ledger gap: append refused: store-unreadable');
   });
 
   it('no spend ledger dependency builds no row', async () => {
