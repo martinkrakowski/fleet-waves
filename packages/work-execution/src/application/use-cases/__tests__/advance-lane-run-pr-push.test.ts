@@ -941,12 +941,16 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     });
     expect(harness.forgeRequests).toHaveLength(1);
     harness.setForgeReadAnswer(openPullRequestAtHead(7));
+    // UN2: the push reconcile observes the forge instead of re-pushing; a PR
+    // found at the exact head proves the push landed, so the reason code is
+    // the typed `observed-done`, and the forge action port is never called
+    // again (one request from the act, none from the reconcile).
     expect(await advance(harness)).toEqual({
       outcome: 'acted',
       step: 'push',
       key: pushKey(),
       result: 'reconciled',
-      reasonCode: 'pushed',
+      reasonCode: 'observed-done',
     });
     expect(harness.forgeRequests).toHaveLength(1);
   });

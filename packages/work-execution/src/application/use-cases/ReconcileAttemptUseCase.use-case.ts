@@ -36,6 +36,33 @@ export interface ReconcileAttemptDependencies {
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
 
+/**
+ * UN2: whether the attempt's history holds a `dispatch` entry with
+ * `status: 'uncertain'` and no session id — a start whose runner call was made
+ * and timed out or crashed before any session id came back. Cost bound: one
+ * `listJournalEntriesForAttempt` read and one linear walk over that history. A
+ * failed read answers false, which keeps the pre-UN2 behaviour (an idle
+ * session-less `reconciling` attempt is cancelled) instead of inventing an
+ * uncertain start that may not exist.
+ */
+async function journalHasUncertainSessionlessDispatch(
+  journal: ExecutionJournalPort,
+  attemptId: string,
+): Promise<boolean> {
+  let history: readonly ActionJournalEntryRecord[];
+  try {
+    history = await journal.listJournalEntriesForAttempt(attemptId);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(history)) {
+    return false;
+  }
+  return history.some(
+    (entry) => entry.action === 'dispatch' && entry.status === 'uncertain' && entry.sessionId === null,
+  );
+}
+
 /** Append one journal entry with an identity derived from the attempt's history. */
 /**
  * True when `detail` names `sessionId` as a whole token: the id is bounded by
@@ -169,6 +196,14 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       !attempt.sessionId &&
       (attempt.state === 'dispatching' || attempt.state === 'reconciling' || attempt.state === 'blocked')
     ) {
+      // UN2: an uncertain dispatch start (timeout/crash before any session id
+      // was returned) is never resolved into a cancel by an idle worktree —
+      // the session may exist unseen, so the attempt stays `reconciling` and
+      // the reservation held. Cost bound: one `listJournalEntriesForAttempt`
+      // read, only for a session-less `reconciling` attempt.
+      const uncertainDispatchPending =
+        attempt.state === 'reconciling' &&
+        (await journalHasUncertainSessionlessDispatch(deps.journal, attempt.id));
       if (!runner.inspectWorktreeRun) {
         return {
           outcome: 'unknown',
@@ -186,6 +221,11 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       const stateLabel = `${attempt.state[0]!.toUpperCase()}${attempt.state.slice(1)}`;
 
       if (worktreeState.state === 'idle') {
+        if (uncertainDispatchPending) {
+          const reason =
+            "The reconciling attempt's dispatch ended uncertain and nothing runs in its worktree, but the started session may still exist unseen. Run 'attempt reconcile' again later, or 'attempt stop' to cancel it";
+          return { outcome: 'unknown', attempt, reason };
+        }
         if (attempt.state === 'dispatching') {
           const reason =
             "Nothing runs in the dispatching attempt's worktree yet; a start may still be in progress. Run 'attempt reconcile' again later, or 'attempt stop' to cancel it";
@@ -258,9 +298,18 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
             history.some(
               (entry) =>
                 entry.action === 'dispatch' &&
-                entry.status === 'ambiguous' &&
+                // UN2: `uncertain` marks an unfinished dispatch start exactly
+                // like `ambiguous`, so a detail that names the id adopts too.
+                (entry.status === 'ambiguous' || entry.status === 'uncertain') &&
                 entry.detail !== null &&
                 detailNamesSession(entry.detail, observedId),
+            ) ||
+            // UN2: an uncertain start (timeout/crash before any session id was
+            // returned) names no id, yet the attempt did start a session: the
+            // one observed running in its own worktree is that session, and it
+            // is adoptable.
+            history.some(
+              (entry) => entry.action === 'dispatch' && entry.status === 'uncertain' && entry.sessionId === null,
             );
           if (!namedByHistory) {
             refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
