@@ -44,7 +44,7 @@ export type OrgSeatChainFilterResult =
  * It is required, never defaulted: omitting it would accept Proxies and run
  * their reflection traps, so the filter fails closed without one.
  */
-export type ProxyDetector = (value: unknown) => boolean;
+export type OrgSeatProxyDetector = (value: unknown) => boolean;
 
 /** A non-empty string; no trimming, no case folding. */
 function isNonEmptyString(value: unknown): value is string {
@@ -52,7 +52,7 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /** Run the injected detector; false when it reports no Proxy, null when it throws or is not a function. */
-function detectProxy(value: unknown, isProxy: ProxyDetector): boolean | null {
+function detectProxy(value: unknown, isProxy: OrgSeatProxyDetector): boolean | null {
   if (typeof isProxy !== 'function') {
     return null;
   }
@@ -78,7 +78,7 @@ function detectProxy(value: unknown, isProxy: ProxyDetector): boolean | null {
  * mapped to the typed refusal; a Proxy that lies consistently in every trap
  * is the accepted residual. No rejected value is ever echoed.
  */
-export function filterSeatChainForOrg(input: unknown, isProxy: ProxyDetector): OrgSeatChainFilterResult {
+export function filterSeatChainForOrg(input: unknown, isProxy: OrgSeatProxyDetector): OrgSeatChainFilterResult {
   try {
     // Every object is shown to the detector before any reflection touches it.
     if (detectProxy(input, isProxy) === null) {
