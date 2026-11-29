@@ -54,6 +54,8 @@ import {
   isValidHostName,
   parseInstallation,
   resolveInstallationFile,
+  resolveRunnerAvailability,
+  resolveRunnerRank,
   resolveMergePolicy,
   screenErrorLine,
   screenHostKey,
@@ -1706,6 +1708,9 @@ function printHostTable(
     const host = hosts[name];
     const runner = host.runner;
     const tunnelOffset = runner?.tunnelOffset ?? 1;
+    const rank = runner === undefined ? "-" : String(resolveRunnerRank(runner));
+    const availability =
+      runner === undefined ? "-" : resolveRunnerAvailability(runner);
     const dialPort =
       runner === undefined
         ? "-"
@@ -1737,6 +1742,8 @@ function printHostTable(
       dialPort,
       auth: runner?.authFile !== undefined ? "configured" : "-",
       optional: runner === undefined ? "-" : String(runner.optional ?? false),
+      rank,
+      availability,
     };
   });
   const widths = {
@@ -1751,6 +1758,8 @@ function printHostTable(
     dialPort: Math.max("DIAL_PORT".length, ...rows.map((r) => r.dialPort.length)),
     auth: Math.max("AUTH".length, ...rows.map((r) => r.auth.length)),
     optional: Math.max("OPTIONAL".length, ...rows.map((r) => r.optional.length)),
+    rank: Math.max("RANK".length, ...rows.map((r) => r.rank.length)),
+    availability: Math.max("AVAILABILITY".length, ...rows.map((r) => r.availability.length)),
   };
   const header = [
     "HOST".padEnd(widths.name),
@@ -1764,6 +1773,8 @@ function printHostTable(
     "DIAL_PORT".padEnd(widths.dialPort),
     "AUTH".padEnd(widths.auth),
     "OPTIONAL".padEnd(widths.optional),
+    "RANK".padEnd(widths.rank),
+    "AVAILABILITY".padEnd(widths.availability),
   ].join("  ");
   out.stdout(`${header}\n`);
   for (const row of rows) {
@@ -1780,6 +1791,8 @@ function printHostTable(
         row.dialPort.padEnd(widths.dialPort),
         row.auth.padEnd(widths.auth),
         row.optional.padEnd(widths.optional),
+        row.rank.padEnd(widths.rank),
+        row.availability.padEnd(widths.availability),
       ].join("  ") + "\n",
     );
   }

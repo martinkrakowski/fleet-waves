@@ -14,6 +14,7 @@ import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
+import { snapshotPlainDataRecord } from './plain-record-reads.js';
 
 export const LANE_RUN_RECORD_VERSION = 1 as const;
 
@@ -196,6 +197,64 @@ export function resolveLaneRunProvenance(record: unknown): LaneRunProvenance | '
   }
 }
 
+/**
+ * The review steps that carry a transport-retry counter (AB-TP4A). The counter is
+ * parked on the run record and cleared whenever the run parks or is resumed.
+ */
+export const LANE_RUN_REVIEW_RETRY_STEPS = ['brief-check', 'code-review', 'pre-merge'] as const;
+export type LaneRunReviewRetryStep = (typeof LANE_RUN_REVIEW_RETRY_STEPS)[number];
+
+export interface LaneRunReviewRetryRecord {
+  readonly step: LaneRunReviewRetryStep;
+  readonly head12: string;
+  readonly count: number;
+  readonly nextRetryAtIso: string;
+}
+
+/**
+ * The run's outstanding review-transport retry, if any (AB-TP4A): `null` reads as
+ * "no retry outstanding"; absent reads the same way for records written before
+ * this field existed.
+ */
+export function reviewTransportRetryCountOf(
+  record: unknown,
+  step?: LaneRunReviewRetryStep,
+  head12?: string,
+): number {
+  try {
+    if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+      return 0;
+    }
+    if (!Object.hasOwn(record, 'reviewTransportRetry')) {
+      return 0;
+    }
+    // Snapshot through the existing codec: a hostile accessor, symbol key or
+    // non-enumerable key anywhere on the record or the retry returns 0, and
+    // no getter is ever invoked (AB-TP4A, hostile-input ratchet).
+    const recordSnapshot = snapshotPlainDataRecord(record);
+    if (recordSnapshot === null) {
+      return 0;
+    }
+    const retry = snapshotPlainDataRecord(recordSnapshot.reviewTransportRetry);
+    if (retry === null) {
+      return 0;
+    }
+    const count: unknown = retry.count;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > 100) {
+      return 0;
+    }
+    if (step !== undefined && retry.step !== step) {
+      return 0;
+    }
+    if (head12 !== undefined && retry.head12 !== head12) {
+      return 0;
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
 /** Serializable snapshot of the LaneRun aggregate (version 1). */
 export interface LaneRunRecord {
   readonly version: typeof LANE_RUN_RECORD_VERSION;
@@ -238,4 +297,10 @@ export interface LaneRunRecord {
   readonly provenance?: LaneRunProvenance;
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
   readonly schemaVersion?: number;
+  /**
+   * The run's outstanding review-transport retry (AB-TP4A); `null` or absent reads as
+   * none. Cleared whenever the run parks or is resumed. Read through
+   * `reviewTransportRetryCountOf`.
+   */
+  readonly reviewTransportRetry?: LaneRunReviewRetryRecord | null;
 }
