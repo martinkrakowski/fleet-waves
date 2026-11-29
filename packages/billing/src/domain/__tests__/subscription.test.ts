@@ -210,6 +210,34 @@ describe("parseSubscription", () => {
     });
   });
 
+  it("refuses own symbol keys and non-enumerable keys", () => {
+    const symbolKey = Symbol("hidden");
+    const withSymbol: Record<string, unknown> = { ...subscription() };
+    Object.defineProperty(withSymbol, symbolKey, {
+      value: 1,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    expect(parseSubscription(withSymbol)).toEqual({ ok: false, reason: "invalid-input" });
+
+    const hidden: Record<string, unknown> = { ...subscription() };
+    Object.defineProperty(hidden, "amountDue", {
+      value: 100,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    expect(parseSubscription(hidden)).toEqual({ ok: false, reason: "invalid-input" });
+
+    // Both also refuse through applySubscriptionEvent and newRunsAllowed.
+    expect(applySubscriptionEvent(withSymbol, "activate")).toEqual({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(newRunsAllowed(hidden)).toBe(false);
+  });
+
   it("refuses malformed organizationId, planId, or priceVersionId", () => {
     expect(parseSubscription(subscription({ organizationId: "Org_A" }))).toEqual({
       ok: false,
