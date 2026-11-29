@@ -8,6 +8,7 @@ export * from "./ApplyRelaunchUseCase.use-case.js";
 export * from "./AttestShadowFactUseCase.use-case.js";
 export * from "./AuthorBriefUseCase.use-case.js";
 export * from "./AutoMergeAttemptUseCase.use-case.js";
+export * from "./BackfillPlanLinksUseCase.use-case.js";
 export * from "./BuildFactPackUseCase.use-case.js";
 export * from "./cancel-prepared-run-active.js";
 export * from "./CancelPreparedAttemptUseCase.use-case.js";
