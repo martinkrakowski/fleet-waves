@@ -490,26 +490,19 @@ describe('composed organisation root isolation (FC4B)', () => {
     // Budget with maxNodes 4: 4 * 16 = 64 examined edges. The root scan
     // charges 2 edges (two keys) and the wide node charges exactly the
     // remaining 62, so the budget is spent precisely between queue
-    // entries: the holder node after it must never be enumerated. If it
-    // were, its accessor would surface as 'accessor-property' instead of
-    // the budget refusal.
+    // entries. The node after it has no own keys, so enumerating it would
+    // charge nothing and the walk would succeed; only the gate evaluated
+    // before enumeration turns it into the budget refusal.
     const wide: Record<string, number> = {};
     for (let index = 0; index < 62; index += 1) {
       wide[`k${index}`] = index;
     }
-    let getterCalls = 0;
-    const holder = {
-      get leaked(): number {
-        getterCalls += 1;
-        return 1;
-      },
-    };
-    const root = { wide, holder };
+    const empty = {};
+    const root = { wide, empty };
     expect(walkRepositoryInstances(root, isProxy, { maxNodes: 4 })).toEqual({
       ok: false,
       reason: 'node-budget-exhausted',
     });
-    expect(getterCalls).toBe(0);
   });
 
   it('refuses hostile organization records on composed repository without echoing values or invoking getters', async () => {
