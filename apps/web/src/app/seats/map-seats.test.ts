@@ -173,6 +173,18 @@ describe("parseSeatCatalogEnvelope", () => {
     };
     expect(parseSeatCatalogEnvelope(unknownBilling)).toBeNull();
 
+    const unknownHealth = {
+      code: "OK",
+      result: {
+        ...OK_CATALOG.result,
+        catalog: {
+          ...OK_CATALOG.result.catalog,
+          seats: [{ ...SEAT, health: "degraded" }],
+        },
+      },
+    };
+    expect(parseSeatCatalogEnvelope(unknownHealth)).toBeNull();
+
     const pinnedWithoutReason = {
       code: "OK",
       result: { ...SELECTED.result, outcome: "pinned" },
@@ -224,6 +236,55 @@ describe("parseSeatCatalogEnvelope", () => {
       },
     };
     expect(parseSeatCatalogEnvelope(oversized)).toBeNull();
+  });
+
+  it("refuses array index getters and holes in list positions", () => {
+    const getterSeats = [...OK_CATALOG.result.catalog.seats];
+    Object.defineProperty(getterSeats, 0, {
+      get() {
+        throw new Error("index getter must never be invoked");
+      },
+    });
+    expect(
+      parseSeatCatalogEnvelope({
+        code: "OK",
+        result: {
+          ...OK_CATALOG.result,
+          catalog: { ...OK_CATALOG.result.catalog, seats: getterSeats },
+        },
+      }),
+    ).toBeNull();
+
+    const getterRotate = [...OK_CATALOG.result.policy.seats.rotate];
+    Object.defineProperty(getterRotate, 0, {
+      get() {
+        throw new Error("index getter must never be invoked");
+      },
+    });
+    expect(
+      parseSeatCatalogEnvelope({
+        code: "OK",
+        result: {
+          ...OK_CATALOG.result,
+          policy: {
+            ...OK_CATALOG.result.policy,
+            seats: { ...OK_CATALOG.result.policy.seats, rotate: getterRotate },
+          },
+        },
+      }),
+    ).toBeNull();
+
+    const holed = [...OK_CATALOG.result.catalog.seats];
+    holed.length = 2;
+    expect(
+      parseSeatCatalogEnvelope({
+        code: "OK",
+        result: {
+          ...OK_CATALOG.result,
+          catalog: { ...OK_CATALOG.result.catalog, seats: holed },
+        },
+      }),
+    ).toBeNull();
   });
 
   it("refuses oversized chains and non-plain objects", () => {

@@ -218,6 +218,28 @@ describe("loadSeats", () => {
     }
   });
 
+  it("returns error without invoking a throwing code accessor", async () => {
+    const envelope: Record<string, unknown> = JSON.parse(
+      JSON.stringify(OK_CATALOG),
+    );
+    Object.defineProperty(envelope, "code", {
+      get() {
+        throw new Error("code getter must never be invoked");
+      },
+    });
+    const data = await loadSeats(
+      NO_QUERY,
+      fakeClient(apiReply(envelope)),
+      now,
+    );
+    expect(data.view).toBe("error");
+    if (data.view === "error") {
+      expect(data.reason).toBe(
+        "api boundary returned an unexpected seat catalog shape for /v1/seats",
+      );
+    }
+  });
+
   it("returns absent and unknown states from loadSeats", async () => {
     const absent = await loadSeats(
       NO_QUERY,

@@ -38,9 +38,16 @@ function billingLabel(billing: SeatRecordView["billing"]): string {
   return billing;
 }
 
-function healthBadge(seat: SeatRecordView, unhealthy: boolean): ReactNode {
-  return unhealthy ? (
-    <Badge tone="failed" title={`${seat.id} is listed in unhealthySeatIds`}>
+function healthBadge(seat: SeatRecordView, inUnhealthyList: boolean): ReactNode {
+  return inUnhealthyList || seat.health === "unhealthy" ? (
+    <Badge
+      tone="failed"
+      title={
+        inUnhealthyList
+          ? `${seat.id} is listed in unhealthySeatIds`
+          : `${seat.id} is marked ${seat.health} by the installation`
+      }
+    >
       <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M12 5v9" />
         <path d="M12 17.5v.01" />
@@ -48,7 +55,7 @@ function healthBadge(seat: SeatRecordView, unhealthy: boolean): ReactNode {
       unhealthy
     </Badge>
   ) : (
-    <Badge tone="active" title={`${seat.health} per the installation`}>
+    <Badge tone="active" title={`${seat.id} is healthy per the installation`}>
       <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4 12l5 5 11-11" />
       </svg>

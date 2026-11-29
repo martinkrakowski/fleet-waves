@@ -38,7 +38,7 @@ export interface SeatRecordView {
   readonly agent: string | null;
   readonly costClass: string;
   readonly billing: SeatBilling;
-  readonly health: string;
+  readonly health: "healthy" | "unhealthy";
 }
 
 export interface SeatChainView {
@@ -96,6 +96,13 @@ export type SeatNextView = {
 };
 
 const BANNED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HEALTHS: readonly ("healthy" | "unhealthy")[] = ["healthy", "unhealthy"];
+
+function parseHealth(value: string): "healthy" | "unhealthy" | null {
+  return HEALTHS.includes(value as "healthy" | "unhealthy")
+    ? (value as "healthy" | "unhealthy")
+    : null;
+}
 const BILLINGS = new Set<SeatBilling>([
   "metered",
   "plan",
@@ -154,6 +161,25 @@ function ownProperty(
     return null;
   }
   return { found: true, value: descriptor.value };
+}
+
+/**
+ * Reads one array element by its own index property without ever invoking
+ * it: an accessor element is a refusal, and so is a hole — a JSON array
+ * cannot have one, so a missing index means the shape is not trusted.
+ */
+function arrayElement(
+  value: readonly unknown[],
+  index: number,
+): { readonly value: unknown } | null {
+  const descriptor = Object.getOwnPropertyDescriptor(value, index);
+  if (descriptor === undefined) {
+    return null;
+  }
+  if (descriptor.get !== undefined || descriptor.set !== undefined) {
+    return null;
+  }
+  return { value: descriptor.value };
 }
 
 function readString(
@@ -323,6 +349,10 @@ function parseSeatRecord(value: unknown): SeatRecordView | null {
   ) {
     return null;
   }
+  const healthValue = parseHealth(health);
+  if (healthValue === null) {
+    return null;
+  }
   const billingProperty = ownProperty(record, "billing");
   if (billingProperty === null || !billingProperty.found) {
     return null;
@@ -339,7 +369,7 @@ function parseSeatRecord(value: unknown): SeatRecordView | null {
     agent,
     costClass,
     billing,
-    health,
+    health: healthValue,
   };
 }
 
@@ -351,8 +381,12 @@ function parseChainSteps(
     return null;
   }
   const seatIds: string[] = [];
-  for (const step of value) {
-    const record = plainRecord(step);
+  for (let index = 0; index < value.length; index++) {
+    const element = arrayElement(value, index);
+    if (element === null) {
+      return null;
+    }
+    const record = plainRecord(element.value);
     if (record === null) {
       return null;
     }
@@ -392,11 +426,15 @@ function parseRotate(value: unknown): readonly string[] | null {
     return null;
   }
   const roles: string[] = [];
-  for (const role of value) {
-    if (typeof role !== "string") {
+  for (let index = 0; index < value.length; index++) {
+    const element = arrayElement(value, index);
+    if (element === null) {
       return null;
     }
-    roles.push(role);
+    if (typeof element.value !== "string") {
+      return null;
+    }
+    roles.push(element.value);
   }
   return roles;
 }
@@ -443,11 +481,15 @@ function parseUnhealthySeatIds(value: unknown): readonly string[] | null {
     return null;
   }
   const ids: string[] = [];
-  for (const id of value) {
-    if (typeof id !== "string") {
+  for (let index = 0; index < value.length; index++) {
+    const element = arrayElement(value, index);
+    if (element === null) {
       return null;
     }
-    ids.push(id);
+    if (typeof element.value !== "string") {
+      return null;
+    }
+    ids.push(element.value);
   }
   return ids;
 }
@@ -462,8 +504,12 @@ function parseCatalogOk(result: Record<string, unknown>): SeatCatalogView | null
     return null;
   }
   const seats: SeatRecordView[] = [];
-  for (const seat of rawSeats) {
-    const parsed = parseSeatRecord(seat);
+  for (let index = 0; index < rawSeats.length; index++) {
+    const element = arrayElement(rawSeats, index);
+    if (element === null) {
+      return null;
+    }
+    const parsed = parseSeatRecord(element.value);
     if (parsed === null) {
       return null;
     }
@@ -660,8 +706,12 @@ export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
     return null;
   }
   const fallbackChain: SeatFallbackView[] = [];
-  for (const entry of rawFallbackChain) {
-    const parsed = parseFallbackEntry(entry);
+  for (let index = 0; index < rawFallbackChain.length; index++) {
+    const element = arrayElement(rawFallbackChain, index);
+    if (element === null) {
+      return null;
+    }
+    const parsed = parseFallbackEntry(element.value);
     if (parsed === null) {
       return null;
     }
@@ -672,8 +722,12 @@ export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
     return null;
   }
   const skipped: SkippedSeatView[] = [];
-  for (const entry of rawSkipped) {
-    const parsed = parseSkippedEntry(entry);
+  for (let index = 0; index < rawSkipped.length; index++) {
+    const element = arrayElement(rawSkipped, index);
+    if (element === null) {
+      return null;
+    }
+    const parsed = parseSkippedEntry(element.value);
     if (parsed === null) {
       return null;
     }

@@ -65,14 +65,24 @@ function notConfigured(observedAtIso: string): SeatsData {
   };
 }
 
+/**
+ * Reads the envelope `code` without ever invoking a property: an accessor
+ * on `code` yields no code (so the caller names the unexpected shape) rather
+ * than throwing past the loader.
+ */
 function envelopeCode(data: unknown): string | null {
-  if (typeof data === "object" && data !== null) {
-    const code = (data as Record<string, unknown>).code;
-    if (typeof code === "string") {
-      return code;
-    }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    return null;
   }
-  return null;
+  const descriptor = Object.getOwnPropertyDescriptor(data, "code");
+  if (
+    descriptor === undefined ||
+    descriptor.get !== undefined ||
+    descriptor.set !== undefined
+  ) {
+    return null;
+  }
+  return typeof descriptor.value === "string" ? descriptor.value : null;
 }
 
 /**
