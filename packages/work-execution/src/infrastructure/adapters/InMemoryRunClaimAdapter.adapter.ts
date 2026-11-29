@@ -4,7 +4,9 @@
  * `SKIP LOCKED` arbitration: no persistence, no clock read (every `nowIso`
  * is an explicit input), no randomness. It never throws on hostile input —
  * it refuses with a typed reason — and it never lets two claimers hold the
- * same run. Every untrusted input is validated by the pure domain readers
+ * same run. Claim ids are single-use for the life of the adapter. Its state
+ * is private to one instance: arbitration across instances or processes needs
+ * a durable adapter behind the same port. Every untrusted input is validated by the pure domain readers
  * with `types.isProxy` from `node:util` passed as the separate positional
  * detector parameter, so no getter and no Proxy `get` trap ever runs.
  */
@@ -50,6 +52,12 @@ interface HeldClaim {
 export class InMemoryRunClaimAdapter implements RunClaimPort {
   private readonly runs: QueuedRunCandidate[] = [];
   private readonly claimsByClaimId = new Map<string, HeldClaim>();
+  /**
+   * Claim ids that have ended (released or lapsed). A claim id is single-use:
+   * a release carries no token beyond (claimId, claimerId), so reusing an id
+   * would let a late release from a previous holder end a newer claim.
+   */
+  private readonly retiredClaimIds = new Set<string>();
 
   /**
    * Replace the whole queued-run list with the validated candidates. The
@@ -100,6 +108,7 @@ export class InMemoryRunClaimAdapter implements RunClaimPort {
     for (const [claimId, claim] of this.claimsByClaimId) {
       if (claim.expiresAtMs <= nowMs) {
         this.claimsByClaimId.delete(claimId);
+        this.retiredClaimIds.add(claimId);
       }
     }
   }
@@ -117,7 +126,7 @@ export class InMemoryRunClaimAdapter implements RunClaimPort {
       // expired claim never blocks the reuse of its claimId.
       this.expireLapsedClaims(nowMs);
 
-      if (this.claimsByClaimId.has(claimId)) {
+      if (this.claimsByClaimId.has(claimId) || this.retiredClaimIds.has(claimId)) {
         return { outcome: 'refused', reason: 'duplicate-claim-id' };
       }
 
@@ -164,11 +173,11 @@ export class InMemoryRunClaimAdapter implements RunClaimPort {
       if (claim === undefined || claim.claimerId !== claimerId) {
         return { outcome: 'not-found' };
       }
+      this.claimsByClaimId.delete(claimId);
+      this.retiredClaimIds.add(claimId);
       if (claim.expiresAtMs <= nowMs) {
-        this.claimsByClaimId.delete(claimId);
         return { outcome: 'expired' };
       }
-      this.claimsByClaimId.delete(claimId);
       return { outcome: 'released', claimId, runId: claim.runId };
     } catch {
       return { outcome: 'refused', reason: 'invalid-request' };

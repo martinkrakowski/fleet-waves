@@ -212,28 +212,18 @@ function isExactPlainRecord(
  * O(1) pre-gate for the raw queued-run array: run before any key
  * enumeration, so a `length > MAX_CLAIM_QUEUE_RUNS` or `>= 2**32 - 1` list
  * is refused as `'too-many-runs'` without `ownKeys` or traversal. Checks the
- * injected `isProxy` detector, `Array.isArray`, the prototype and the own
- * `length` property descriptor (a Proxy throwing on any of these reads is
- * not overlong; the caller's later reads refuse it). Never throws.
+ * injected `isProxy` detector and `Array.isArray`, then reads the array's
+ * own data `length` (a Proxy is never read here; the caller's later reads
+ * refuse it). Never throws.
  */
 function isOverlongRunList(value: unknown, isProxy: IsProxy): boolean {
   try {
     if (isProxy(value) || !Array.isArray(value)) {
       return false;
     }
-    if (Object.getPrototypeOf(value) !== Array.prototype) {
-      return false;
-    }
-    const lengthDescriptor = Object.getOwnPropertyDescriptor(value, 'length');
-    if (
-      lengthDescriptor === undefined ||
-      lengthDescriptor.get !== undefined ||
-      lengthDescriptor.set !== undefined ||
-      typeof lengthDescriptor.value !== 'number'
-    ) {
-      return false;
-    }
-    const length = lengthDescriptor.value;
+    // A genuine (non-Proxy) array's own `length` is always a data property,
+    // so this read can run no user code.
+    const length = value.length;
     if (!Number.isSafeInteger(length) || length < 0) {
       return false;
     }
@@ -277,7 +267,7 @@ function mapReleaseRequestSnapshotFailure(
  */
 export function readRunClaimRequest(
   request: unknown,
-  isProxy: IsProxy = () => false,
+  isProxy: IsProxy,
 ): RunClaimRequestRead {
   if (typeof isProxy !== 'function') {
     return { ok: false, reason: 'invalid-request' };
@@ -345,7 +335,7 @@ function missingClaimRequestKeyReason(value: unknown): RunClaimRefusalReason {
  */
 export function readReleaseClaimRequest(
   request: unknown,
-  isProxy: IsProxy = () => false,
+  isProxy: IsProxy,
 ): ReleaseClaimRequestRead {
   if (typeof isProxy !== 'function') {
     return { ok: false, reason: 'invalid-request' };
@@ -415,7 +405,7 @@ function readQueuedRunRecord(run: unknown, isProxy: IsProxy): QueuedRunRead {
  * limits; a non-record, a getter, a Proxy or an invalid field is
  * `'invalid-run'`. Never throws.
  */
-export function readQueuedRun(run: unknown, isProxy: IsProxy = () => false): QueuedRunRead {
+export function readQueuedRun(run: unknown, isProxy: IsProxy): QueuedRunRead {
   if (typeof isProxy !== 'function') {
     return { ok: false, reason: 'invalid-run' };
   }
@@ -433,7 +423,7 @@ export function readQueuedRun(run: unknown, isProxy: IsProxy = () => false): Que
  * traversal bound plus the accepted O(K) engine bound for the
  * `Reflect.ownKeys` calls. Never throws, never echoes a rejected value.
  */
-export function readQueuedRuns(runs: unknown, isProxy: IsProxy = () => false): QueuedRunsRead {
+export function readQueuedRuns(runs: unknown, isProxy: IsProxy): QueuedRunsRead {
   if (typeof isProxy !== 'function') {
     return { ok: false, reason: 'invalid-run' };
   }

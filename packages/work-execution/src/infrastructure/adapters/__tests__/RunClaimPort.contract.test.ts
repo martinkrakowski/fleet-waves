@@ -2,7 +2,7 @@
  * FC8I: the RunClaimPort contract suite. Reusable `runClaimPortContractSuite`
  * covers the shared `SKIP LOCKED` arbitration guarantees — two concurrent
  * claimers never receive the same run, claimed runs are skipped, releases
- * make runs claimable again, expiry reclaims and allows claimId reuse, claim
+ * make runs claimable again, expiry reclaims the run and retires the claimId, claim
  * order follows queuePosition, and every refusal path is a typed result.
  */
 
@@ -122,7 +122,7 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
       expect(await port.release(releaseRequest('claim-1', T1))).toEqual({ outcome: 'not-found' });
     });
 
-    it('returns expired when the owner releases at or past expiresAtIso, and reclaims after expiry before duplicate-claim-id checks', async () => {
+    it('returns expired when the owner releases at or past expiresAtIso, then reclaims the run under a fresh claimId and refuses the retired one', async () => {
       const port = makePort();
       port.enqueueRuns([{ runId: 'run-1', queuePosition: 0 }]);
       const first = await port.claim(claimRequest('claim-1', T0));
@@ -136,12 +136,13 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
         outcome: 'expired',
       });
 
-      // Re-claim and let the claim lapse, then reuse the same claimId: expiry
-      // happens BEFORE the duplicate-claim-id check, so the reuse is granted.
-      const second = await port.claim(claimRequest('claim-1', T1));
-      expect(second.outcome).toBe('claimed');
-      const expiresAtIso2 = second.outcome === 'claimed' ? second.claim.expiresAtIso : '';
-      expect(await port.claim(claimRequest('claim-1', expiresAtIso2))).toMatchObject({
+      // The ended claimId is retired: reusing it is refused, so a late release
+      // from the previous holder can never end a newer claim.
+      expect(await port.claim(claimRequest('claim-1', T1))).toEqual({
+        outcome: 'refused',
+        reason: 'duplicate-claim-id',
+      });
+      expect(await port.claim(claimRequest('claim-2', T1))).toMatchObject({
         outcome: 'claimed',
         claim: { runId: 'run-1' },
       });
@@ -254,7 +255,7 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
       }
     });
 
-    it('refuses reusing an unexpired active claimId with duplicate-claim-id, while allowing reuse after expiry', async () => {
+    it('refuses reusing an unexpired active claimId with duplicate-claim-id, and keeps an ended claimId retired (single-use)', async () => {
       const port = makePort();
       port.enqueueRuns([
         { runId: 'run-1', queuePosition: 0 },
@@ -266,13 +267,21 @@ export function runClaimPortContractSuite(name: string, makePort: RunClaimPortFa
         outcome: 'refused',
         reason: 'duplicate-claim-id',
       });
-      // A one-millisecond claim lapses one millisecond after its nowIso.
+      // A released id is retired too, and a late release of it finds nothing.
+      expect(await port.release(releaseRequest('claim-1', T1))).toMatchObject({ outcome: 'released' });
+      expect(await port.release(releaseRequest('claim-1', T1))).toEqual({ outcome: 'not-found' });
+      expect(await port.claim(claimRequest('claim-1', T1))).toEqual({
+        outcome: 'refused',
+        reason: 'duplicate-claim-id',
+      });
+      // A claim lapses at its expiresAtIso.
       const brief = await port.claim(claimRequest('claim-2', T1));
       expect(brief.outcome).toBe('claimed');
       const briefExpiry = brief.outcome === 'claimed' ? brief.claim.expiresAtIso : '';
-      // At exactly the expiry the claim is gone first, so the reuse is granted.
-      expect(await port.claim(claimRequest('claim-2', briefExpiry))).toMatchObject({
-        outcome: 'claimed',
+      // After the lapse the id stays retired: single-use, never reusable.
+      expect(await port.claim(claimRequest('claim-2', briefExpiry))).toEqual({
+        outcome: 'refused',
+        reason: 'duplicate-claim-id',
       });
     });
 

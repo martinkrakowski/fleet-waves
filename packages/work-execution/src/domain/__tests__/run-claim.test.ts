@@ -6,20 +6,31 @@
  * ordering and expiry semantics.
  */
 
+import { types } from 'node:util';
 import { containsSecretShape } from '@fleet/shared';
 import { describe, expect, it } from 'vitest';
 
 import {
   MAX_CLAIM_QUEUE_RUNS,
   MAX_CLAIM_TTL_MS,
-  readQueuedRun,
-  readQueuedRuns,
-  readReleaseClaimRequest,
-  readRunClaimRequest,
+  readQueuedRun as readQueuedRunWith,
+  readQueuedRuns as readQueuedRunsWith,
+  readReleaseClaimRequest as readReleaseClaimRequestWith,
+  readRunClaimRequest as readRunClaimRequestWith,
   selectNextClaimableRun,
   type ActiveRunClaim,
   type QueuedRunCandidate,
 } from '../run-claim.js';
+
+// The domain readers require the trusted detector as an explicit argument;
+// the tests default it to the runtime's own Proxy detector.
+type Detector = (value: unknown) => boolean;
+const readRunClaimRequest = (request: unknown, isProxy: Detector = types.isProxy) =>
+  readRunClaimRequestWith(request, isProxy);
+const readReleaseClaimRequest = (request: unknown, isProxy: Detector = types.isProxy) =>
+  readReleaseClaimRequestWith(request, isProxy);
+const readQueuedRun = (run: unknown, isProxy: Detector = types.isProxy) => readQueuedRunWith(run, isProxy);
+const readQueuedRuns = (runs: unknown, isProxy: Detector = types.isProxy) => readQueuedRunsWith(runs, isProxy);
 
 /** A revoked Proxy throws on every trap, including [[GetPrototypeOf]]. */
 function revokedProxy(): unknown {
@@ -300,26 +311,24 @@ describe('readQueuedRuns', () => {
   });
 
   it('refuses lengths over MAX_CLAIM_QUEUE_RUNS or >= 2**32-1 in O(1) before ownKeys with too-many-runs', () => {
-    let ownKeysReached = false;
-    const proxied = new Proxy([VALID_RUN], {
-      getOwnPropertyDescriptor(t, prop) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(t, prop);
-        if (prop === 'length' && descriptor !== undefined) {
-          return { ...descriptor, value: MAX_CLAIM_QUEUE_RUNS + 1 };
-        }
-        return descriptor;
-      },
-      ownKeys() {
-        ownKeysReached = true;
-        throw new Error('ownKeys must never be reached past the O(1) pre-gate');
-      },
-    });
-    expect(readQueuedRuns(proxied)).toEqual({ ok: false, reason: 'too-many-runs' });
-    expect(ownKeysReached).toBe(false);
-    expect(readQueuedRuns(throwingOwnKeysProxy([VALID_RUN], 2 ** 32 - 1))).toEqual({
+    // Real sparse arrays carry the length without any element to traverse.
+    expect(readQueuedRuns(new Array(MAX_CLAIM_QUEUE_RUNS + 1))).toEqual({
       ok: false,
       reason: 'too-many-runs',
     });
+    expect(readQueuedRuns(new Array(2 ** 32 - 1))).toEqual({ ok: false, reason: 'too-many-runs' });
+  });
+
+  it('refuses a Proxy list as invalid-run without reaching ownKeys', () => {
+    let ownKeysReached = false;
+    const proxied = new Proxy([VALID_RUN], {
+      ownKeys() {
+        ownKeysReached = true;
+        throw new Error('ownKeys must never be reached');
+      },
+    });
+    expect(readQueuedRuns(proxied)).toEqual({ ok: false, reason: 'invalid-run' });
+    expect(ownKeysReached).toBe(false);
   });
 });
 
