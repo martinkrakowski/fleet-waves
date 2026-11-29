@@ -73,6 +73,9 @@ describe('classifyBaseCi', () => {
     expectUnknown(classifyBaseCi({ outcome: 'found', headSha: HEAD, state: 'red' }, types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { baseBranch: 'release/x' }), types.isProxy, 'main'));
     expectUnknown(classifyBaseCi(found('red', { baseBranch: 'MAIN' }), types.isProxy, 'main'));
+    // A valid chain branch that differs from the expected branch is a mismatch.
+    expectUnknown(classifyBaseCi(found('red', { baseBranch: 'chain/other' }), types.isProxy, 'main'));
+    expectUnknown(classifyBaseCi(found('red', { baseBranch: 'main' }), types.isProxy, 'chain/other'));
     // A mismatched branch must come out differently from a matching one.
     expect(classifyBaseCi(found('red', { baseBranch: 'chain/other' }), types.isProxy, 'chain/other')).toEqual({
       state: 'red',
@@ -257,12 +260,20 @@ describe('BaseBranchCiCache', () => {
     cache.set('owner', 'repo', 'main', RED, -1);
     cache.set('owner', 'repo', 'main', RED, Number.NaN);
     expect(cache.get('owner', 'repo', 'main', 1000)).toBeUndefined();
+    // Over-long identifiers were refused at set, so nothing is served at the long key.
+    const longOwner = 'a'.repeat(MAX_CACHE_IDENTIFIER_LENGTH + 1);
+    const longRepo = 'r'.repeat(MAX_CACHE_IDENTIFIER_LENGTH + 1);
+    expect(cache.get(longOwner, 'repo', 'main', 1000)).toBeUndefined();
+    expect(cache.get('owner', longRepo, 'main', 1000)).toBeUndefined();
+    // An identifier of exactly the maximum length is accepted.
+    const maxOwner = 'a'.repeat(MAX_CACHE_IDENTIFIER_LENGTH);
+    cache.set(maxOwner, 'repo', 'main', RED, 1000);
+    expect(cache.get(maxOwner, 'repo', 'main', 1000)).toEqual(RED);
     // A valid entry with a non-positive read time is never served.
     cache.set('owner', 'repo', 'main', RED, 1000);
     expect(cache.get('owner', 'repo', 'main', 0)).toBeUndefined();
     expect(cache.get('owner', 'repo', 'main', 999)).toBeUndefined();
     expect(cache.get('owner', 'repo', 'main', 1000)).toEqual(RED);
-    expect(cache.get('a'.repeat(MAX_CACHE_IDENTIFIER_LENGTH), 'repo', 'main', 1000)).toBeUndefined();
   });
 
   it('evicts the oldest entry when maxEntries is reached', () => {

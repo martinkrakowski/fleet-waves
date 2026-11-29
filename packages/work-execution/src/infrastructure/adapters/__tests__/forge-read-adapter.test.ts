@@ -1198,10 +1198,14 @@ describe('readBaseBranchCiState', () => {
         stderr: '',
       }),
     );
-    expect(await readBaseCi({ runGh: makeSequentialRunGh(endless).runGh })).toEqual({
+    const endlessRun = makeSequentialRunGh(endless);
+    expect(await readBaseCi({ runGh: endlessRun.runGh })).toEqual({
       outcome: 'unavailable',
       reason: 'partial-ci',
     });
+    // The cap is a literal ten pages, not whatever the constant currently says.
+    expect(MAX_BASE_CI_PAGES).toBe(10);
+    expect(endlessRun.calls).toHaveLength(10);
     const nullCursor = baseCiStdout({ hasNextPage: true, endCursor: null });
     expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: nullCursor, stderr: '' }).runGh })).toEqual({
       outcome: 'unavailable',
