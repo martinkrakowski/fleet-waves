@@ -233,6 +233,27 @@ function readOptionalNullableString(
   return typeof property.value === "string" ? property.value : REFUSED;
 }
 
+/** An optional nullable non-negative integer: wrong type is a refusal. */
+function readOptionalNullableInteger(
+  record: Record<string, unknown>,
+  key: string,
+): Field<number | null> {
+  const property = ownProperty(record, key);
+  if (property === null) {
+    return REFUSED;
+  }
+  if (!property.found) {
+    return ABSENT;
+  }
+  if (property.value === null) {
+    return null;
+  }
+  const value = property.value;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : REFUSED;
+}
+
 /** An optional boolean: present but the wrong type is a refusal. */
 function readOptionalBoolean(
   record: Record<string, unknown>,
@@ -420,12 +441,10 @@ function parseChains(value: unknown): readonly SeatChainView[] | null {
   const chains: SeatChainView[] = [];
   for (const role of SEAT_CHAIN_ROLES) {
     const property = ownProperty(record, role);
-    if (property === null) {
+    if (property === null || !property.found) {
       return null;
     }
-    // A role the payload omits reads as an empty chain; a present role must
-    // still be a well-formed bounded list.
-    const chain = parseChainSteps(role, property.found ? property.value : []);
+    const chain = parseChainSteps(role, property.value);
     if (chain === null) {
       return null;
     }
@@ -444,7 +463,10 @@ function parseRotate(value: unknown): readonly string[] | null {
     if (element === null) {
       return null;
     }
-    if (typeof element.value !== "string") {
+    if (
+      typeof element.value !== "string" ||
+      !SEAT_CHAIN_ROLES.includes(element.value as SeatChainRole)
+    ) {
       return null;
     }
     roles.push(element.value);
@@ -534,6 +556,14 @@ function parseCatalogOk(result: Record<string, unknown>): SeatCatalogView | null
   }
   const chains = parseChains(chainsProperty.value);
   if (chains === null) {
+    return null;
+  }
+  const planProperty = ownProperty(result, "plan");
+  if (
+    planProperty === null ||
+    !planProperty.found ||
+    plainRecord(planProperty.value) === null
+  ) {
     return null;
   }
   const unhealthy = readArray(result, "unhealthySeatIds", MAX_SEAT_LIST);
@@ -720,7 +750,7 @@ export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
   const inputKind = readOptionalNullableString(input, "kind");
   const inputWorkOrderId = readOptionalNullableString(input, "workOrderId");
   const inputAttemptId = readOptionalNullableString(input, "attemptId");
-  const inputRound = readOptionalNullableString(input, "round");
+  const inputRound = readOptionalNullableInteger(input, "round");
   if (
     isRefused(inputKind) ||
     isRefused(inputWorkOrderId) ||
@@ -738,14 +768,12 @@ export function parseSeatNextEnvelope(payload: unknown): SeatNextView | null {
     pinReason = reason;
   }
   const rawSeat = ownProperty(result, "seat");
-  if (rawSeat === null) {
+  if (rawSeat === null || !rawSeat.found) {
     return null;
   }
   const seat =
-    !rawSeat.found || rawSeat.value === null
-      ? null
-      : parseSeatRecord(rawSeat.value);
-  if (rawSeat.found && rawSeat.value !== null && seat === null) {
+    rawSeat.value === null ? null : parseSeatRecord(rawSeat.value);
+  if (rawSeat.value !== null && seat === null) {
     return null;
   }
   const rawFallbackChain = readArray(result, "fallbackChain", MAX_SEAT_LIST);

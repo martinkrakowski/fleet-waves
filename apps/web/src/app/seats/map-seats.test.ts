@@ -510,4 +510,52 @@ describe("parseSeatNextEnvelope", () => {
       }),
     ).toBeNull();
   });
+  it("refuses an unknown rotate role, a missing chain role, a missing plan, a missing seat and a non-numeric round", () => {
+    const cat = OK_CATALOG.result;
+    const withResult = (patch: Record<string, unknown>) => ({
+      code: "OK",
+      result: { ...cat, ...patch },
+    });
+    expect(
+      parseSeatCatalogEnvelope(
+        withResult({
+          policy: {
+            seats: { ...cat.policy.seats, rotate: ["first-pass", "barter"] },
+          },
+        }),
+      ),
+    ).toBeNull();
+    const chainsWithoutFix: Record<string, unknown> = { ...cat.catalog.chains };
+    delete chainsWithoutFix.fix;
+    expect(
+      parseSeatCatalogEnvelope(
+        withResult({ catalog: { ...cat.catalog, chains: chainsWithoutFix } }),
+      ),
+    ).toBeNull();
+    const noPlan: Record<string, unknown> = { ...cat };
+    delete noPlan.plan;
+    expect(parseSeatCatalogEnvelope({ code: "OK", result: noPlan })).toBeNull();
+    expect(parseSeatCatalogEnvelope(withResult({ plan: "x" }))).toBeNull();
+    expect(parseSeatCatalogEnvelope(withResult({ plan: [] }))).toBeNull();
+
+    const noSeat: Record<string, unknown> = { ...SELECTED.result };
+    delete noSeat.seat;
+    expect(parseSeatNextEnvelope({ code: "OK", result: noSeat })).toBeNull();
+    const withInput = (input: Record<string, unknown>) => ({
+      code: "OK",
+      result: { ...SELECTED.result, input },
+    });
+    expect(
+      parseSeatNextEnvelope(withInput({ projectId: "p", role: "fix", round: 2 })),
+    ).not.toBeNull();
+    expect(
+      parseSeatNextEnvelope(withInput({ projectId: "p", role: "fix", round: null })),
+    ).not.toBeNull();
+    expect(
+      parseSeatNextEnvelope(withInput({ projectId: "p", role: "fix", round: "2" })),
+    ).toBeNull();
+    expect(
+      parseSeatNextEnvelope(withInput({ projectId: "p", role: "fix", round: 1.5 })),
+    ).toBeNull();
+  });
 });
