@@ -221,7 +221,8 @@ describe("aggregateDailyMeter", () => {
       ok: false,
       reason: "invalid-input",
     });
-    expect(ownKeysCalls).toBe(1);
+    // One ownKeys read from the shared kernel's bounded walk, one from its classification read.
+    expect(ownKeysCalls).toBe(2);
     const prototypeTrap = new Proxy(input([row()]), {
       getPrototypeOf() {
         throw new Error("trap");
