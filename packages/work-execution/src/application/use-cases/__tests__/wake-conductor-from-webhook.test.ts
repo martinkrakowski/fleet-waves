@@ -27,25 +27,32 @@ function wakeRecord(organizationId: string, deliveryId: string): Record<string, 
 /** An in-memory ledger fixture recording every call for assertions. */
 class LedgerFixture implements WakeDeliveryLedgerPort {
   readonly known = new Set<string>();
-  readonly reads: string[] = [];
-  readonly writes: string[] = [];
-  throwOnRead = false;
-  throwOnWrite = false;
+  readonly claims: string[] = [];
+  readonly releases: string[] = [];
+  throwOnClaim = false;
+  throwOnRelease = false;
 
-  async hasDelivery(organizationId: string, deliveryId: string): Promise<boolean> {
-    this.reads.push(`${organizationId}\u0000${deliveryId}`);
-    if (this.throwOnRead) {
-      throw new Error('ledger read must be reported, never a guess');
+  async claimDelivery(organizationId: string, deliveryId: string): Promise<boolean> {
+    const key = `${organizationId}\u0000${deliveryId}`;
+    this.claims.push(key);
+    if (this.throwOnClaim) {
+      throw new Error('ledger claim must be reported, never a guess');
     }
-    return this.known.has(`${organizationId}\u0000${deliveryId}`);
+    // Atomic check-and-record: no await between the read and the write, so
+    // concurrent claims of the same pair yield exactly one true.
+    if (this.known.has(key)) {
+      return false;
+    }
+    this.known.add(key);
+    return true;
   }
 
-  async recordDelivery(organizationId: string, deliveryId: string): Promise<void> {
-    this.writes.push(`${organizationId}\u0000${deliveryId}`);
-    if (this.throwOnWrite) {
-      throw new Error('ledger write must be reported, never a guess');
+  async releaseDelivery(organizationId: string, deliveryId: string): Promise<void> {
+    this.releases.push(`${organizationId}\u0000${deliveryId}`);
+    if (this.throwOnRelease) {
+      throw new Error('ledger release must be reported, never a guess');
     }
-    this.known.add(`${organizationId}\u0000${deliveryId}`);
+    this.known.delete(`${organizationId}\u0000${deliveryId}`);
   }
 }
 
@@ -116,7 +123,8 @@ describe('WakeConductorFromWebhookUseCase', () => {
       { kind: 'work-order', id: 'delivery-1', stateFile: null, before: null, written: null },
     ]);
     expect(Object.hasOwn(signal.emitted[0] ?? {}, 'payload')).toBe(false);
-    expect(ledger.writes).toEqual(['org-1\u0000delivery-1']);
+    expect(ledger.claims).toEqual(['org-1\u0000delivery-1']);
+    expect(ledger.releases).toEqual([]);
   });
 
   it('posts one wake per (organizationId, deliveryId) and returns already-woken on second call', async () => {
@@ -126,7 +134,28 @@ describe('WakeConductorFromWebhookUseCase', () => {
     const second = await instance.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'));
     expect(second).toEqual({ outcome: 'already-woken', deliveryId: 'delivery-1' });
     expect(signal.emitted).toHaveLength(1);
-    expect(ledger.writes).toEqual(['org-1\u0000delivery-1']);
+    expect(ledger.claims).toEqual(['org-1\u0000delivery-1', 'org-1\u0000delivery-1']);
+  });
+
+  it('emits exactly one wake for two concurrent calls for the same pair', async () => {
+    // The atomicity regression: the claim is a single check-and-record, so
+    // two concurrent calls cannot both observe an absent pair and both emit.
+    const { case: instance, signal, ledger } = useCase();
+    const [first, second] = await Promise.all([
+      instance.wakeFromWebhook(wakeRecord('org-1', 'delivery-1')),
+      instance.wakeFromWebhook(wakeRecord('org-1', 'delivery-1')),
+    ]);
+    const outcomes = [first, second].map((result) => result.outcome).sort();
+    expect(outcomes).toEqual(['already-woken', 'woken']);
+    expect(signal.emitted).toHaveLength(1);
+    expect(signal.emitted[0]).toEqual({
+      kind: 'work-order',
+      id: 'delivery-1',
+      stateFile: null,
+      before: null,
+      written: null,
+    });
+    expect(ledger.claims).toEqual(['org-1\u0000delivery-1', 'org-1\u0000delivery-1']);
   });
 
   it('allows the same deliveryId for two different organisations without suppressing either wake', async () => {
@@ -136,7 +165,7 @@ describe('WakeConductorFromWebhookUseCase', () => {
     expect(first).toEqual({ outcome: 'woken', deliveryId: 'delivery-1' });
     expect(second).toEqual({ outcome: 'woken', deliveryId: 'delivery-1' });
     expect(signal.emitted).toHaveLength(2);
-    expect(ledger.writes).toEqual(['org-1\u0000delivery-1', 'org-2\u0000delivery-1']);
+    expect(ledger.claims).toEqual(['org-1\u0000delivery-1', 'org-2\u0000delivery-1']);
   });
 
   it('refuses null, undefined, primitives, non-iterables, arrays, array-likes, holes, and non-plain prototypes', async () => {
@@ -149,7 +178,7 @@ describe('WakeConductorFromWebhookUseCase', () => {
       expect(await instance.wakeFromWebhook(input)).toEqual({ outcome: 'refused', reason: 'invalid-wake-record' });
     }
     expect(signal.emitted).toHaveLength(0);
-    expect(ledger.reads).toHaveLength(0);
+    expect(ledger.claims).toHaveLength(0);
   });
 
   it('refuses getters without invoking them', async () => {
@@ -247,7 +276,7 @@ describe('WakeConductorFromWebhookUseCase', () => {
     const result = await instance.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'));
     expect(result).toEqual({ outcome: 'refused', reason: 'unknown-organization' });
     expect(signal.emitted).toHaveLength(0);
-    expect(ledger.reads).toHaveLength(0);
+    expect(ledger.claims).toHaveLength(0);
   });
 
   it('surfaces organization-check-failed when organisation lookup throws or is missing', async () => {
@@ -277,8 +306,9 @@ describe('WakeConductorFromWebhookUseCase', () => {
       deliveryId: 'delivery-1',
       reason: 'wake-port-missing',
     });
-    // Not recorded in the ledger, so polling or a retry can still succeed.
-    expect(withoutPort.ledger.writes).toHaveLength(0);
+    // The claim is released, so polling or a retry can still succeed.
+    expect(withoutPort.ledger.claims).toHaveLength(1);
+    expect(withoutPort.ledger.releases).toHaveLength(1);
 
     const withoutEmit = useCase({ changeSignal: {} as ChangeSignalPort });
     expect(await withoutEmit.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
@@ -297,26 +327,35 @@ describe('WakeConductorFromWebhookUseCase', () => {
       deliveryId: 'delivery-1',
       reason: 'wake-emit-failed',
     });
-    // A failed emission is never recorded, so the retry can still wake.
-    expect(ledger.writes).toHaveLength(0);
+    // The failed emission releases its claim, so the retry can still wake.
+    expect(ledger.claims).toHaveLength(1);
+    expect(ledger.releases).toEqual(['org-1\u0000delivery-1']);
+    signal.throwOnEmit = false;
+    expect(await instance.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
+      outcome: 'woken',
+      deliveryId: 'delivery-1',
+    });
+    expect(signal.emitted).toHaveLength(1);
   });
 
-  it('returns ledger-failed when the delivery ledger throws on read or on write', async () => {
-    const onRead = useCase({ ledger: new LedgerFixture() });
-    onRead.ledger.throwOnRead = true;
-    expect(await onRead.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
+  it('returns ledger-failed when the delivery ledger throws on claim or on release', async () => {
+    const onClaim = useCase({ ledger: new LedgerFixture() });
+    onClaim.ledger.throwOnClaim = true;
+    expect(await onClaim.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
       outcome: 'refused',
       reason: 'ledger-failed',
     });
-    expect(onRead.signal.emitted).toHaveLength(0);
+    // No wake is posted when the claim itself fails.
+    expect(onClaim.signal.emitted).toHaveLength(0);
 
-    const onWrite = useCase({ ledger: new LedgerFixture() });
-    onWrite.ledger.throwOnWrite = true;
-    expect(await onWrite.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
+    const onRelease = useCase({ signal: new SignalFixture() });
+    onRelease.signal.throwOnEmit = true;
+    onRelease.ledger.throwOnRelease = true;
+    expect(await onRelease.case.wakeFromWebhook(wakeRecord('org-1', 'delivery-1'))).toEqual({
       outcome: 'refused',
       reason: 'ledger-failed',
     });
-    // The wake was posted before the ledger write failed.
-    expect(onWrite.signal.emitted).toHaveLength(1);
+    // The wake failed and the claim could not be released.
+    expect(onRelease.signal.emitted).toHaveLength(0);
   });
 });

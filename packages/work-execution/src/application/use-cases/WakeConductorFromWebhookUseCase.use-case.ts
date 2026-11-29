@@ -49,17 +49,33 @@ export class WakeConductorFromWebhookUseCase implements WakeConductorFromWebhook
     }
 
     // Deduplicate per (organizationId, deliveryId): the same delivery for a
-    // different organisation is a separate pair and wakes separately. A
-    // throwing ledger read is a typed refusal, never an already-woken guess.
-    let alreadyWoken: boolean;
+    // different organisation is a separate pair and wakes separately. The
+    // claim is the ledger's atomic check-and-record, so two concurrent
+    // calls for the same pair cannot both observe "absent" and both emit;
+    // exactly one caller wins the claim. A throwing ledger is a typed
+    // refusal, never an already-woken guess.
+    let claimed: boolean;
     try {
-      alreadyWoken = await this.deps.deliveryLedger.hasDelivery(organizationId, deliveryId);
+      claimed = await this.deps.deliveryLedger.claimDelivery(organizationId, deliveryId);
     } catch {
       return { outcome: 'refused', reason: 'ledger-failed' };
     }
-    if (alreadyWoken) {
+    if (!claimed) {
       return { outcome: 'already-woken', deliveryId };
     }
+
+    // The claim must not outlive a wake that never posted: release it on
+    // every path below that returns without emitting, so polling or a
+    // retry can still claim and wake the pair. A throwing release is a
+    // typed refusal, never a silent suppression.
+    const releaseClaim = async (): Promise<'released' | 'ledger-failed'> => {
+      try {
+        await this.deps.deliveryLedger.releaseDelivery(organizationId, deliveryId);
+        return 'released';
+      } catch {
+        return 'ledger-failed';
+      }
+    };
 
     // Probe the wake port: absent or not a function is `wake-port-missing`.
     let emit: ((signal: ChangeSignal) => void) | undefined;
@@ -70,25 +86,20 @@ export class WakeConductorFromWebhookUseCase implements WakeConductorFromWebhook
       emit = undefined;
     }
     if (emit === undefined) {
-      return { outcome: 'wake-failed', deliveryId, reason: 'wake-port-missing' };
+      return (await releaseClaim()) === 'released'
+        ? { outcome: 'wake-failed', deliveryId, reason: 'wake-port-missing' }
+        : { outcome: 'refused', reason: 'ledger-failed' };
     }
 
     // One wake signal, no payload passthrough. A throwing emit is
-    // `wake-emit-failed` and is not recorded in the ledger, so polling or a
-    // retry can still succeed.
+    // `wake-emit-failed`; the claim is released so the retry can still
+    // succeed. A throwing release dominates as `ledger-failed`.
     try {
       emit.call(this.deps.changeSignal, toConductorWakeSignal(parsed.record));
     } catch {
-      return { outcome: 'wake-failed', deliveryId, reason: 'wake-emit-failed' };
-    }
-
-    // Record only after a successful emission; a failing ledger write is a
-    // typed refusal (the wake was posted but not deduplicated yet, so a
-    // retry is still safe).
-    try {
-      await this.deps.deliveryLedger.recordDelivery(organizationId, deliveryId);
-    } catch {
-      return { outcome: 'refused', reason: 'ledger-failed' };
+      return (await releaseClaim()) === 'released'
+        ? { outcome: 'wake-failed', deliveryId, reason: 'wake-emit-failed' }
+        : { outcome: 'refused', reason: 'ledger-failed' };
     }
     return { outcome: 'woken', deliveryId };
   }

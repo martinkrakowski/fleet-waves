@@ -3,10 +3,13 @@
  * InMemoryWakeDeliveryLedgerAdapter implements WakeDeliveryLedgerPort
  * in-process with no filesystem: a bounded `Set` keyed by
  * `${organizationId}\0${deliveryId}` — safe because the `\0` separator is
- * excluded from both validated fields, so no two pairs can collide. Entries
- * are capped at `MAX_LEDGER_ENTRIES`; on overflow the oldest entry is
- * evicted first, so a re-wake of an evicted pair is merely one extra wake
- * signal, never a suppressed one.
+ * excluded from both validated fields, so no two pairs can collide.
+ * `claimDelivery` performs the read and the write in one synchronous
+ * section with no `await` between them, so within this process the
+ * check-and-record is atomic and concurrent claims of the same pair yield
+ * exactly one `true`. Entries are capped at `MAX_LEDGER_ENTRIES`; on
+ * overflow the oldest entry is evicted first, so a re-wake of an evicted
+ * pair is merely one extra wake signal, never a suppressed one.
  */
 
 import type { WakeDeliveryLedgerPort } from '../../application/ports/out/WakeDeliveryLedgerPort.out-port.js';
@@ -17,15 +20,14 @@ export const MAX_LEDGER_ENTRIES = 10_000;
 export class InMemoryWakeDeliveryLedgerAdapter implements WakeDeliveryLedgerPort {
   private readonly entries = new Set<string>();
 
-  async hasDelivery(organizationId: string, deliveryId: string): Promise<boolean> {
-    return this.entries.has(ledgerKey(organizationId, deliveryId));
-  }
-
-  async recordDelivery(organizationId: string, deliveryId: string): Promise<void> {
+  async claimDelivery(organizationId: string, deliveryId: string): Promise<boolean> {
     const key = ledgerKey(organizationId, deliveryId);
-    // Re-inserting an existing key moves it to the insertion end, so the
-    // oldest-not-recently-recorded entry is the eviction candidate.
-    this.entries.delete(key);
+    // Atomic check-and-record: no await between the read and the write, so
+    // no other claim for this key can interleave (JavaScript runs this
+    // synchronous section to completion).
+    if (this.entries.has(key)) {
+      return false;
+    }
     this.entries.add(key);
     if (this.entries.size > MAX_LEDGER_ENTRIES) {
       const oldest = this.entries.values().next();
@@ -33,6 +35,11 @@ export class InMemoryWakeDeliveryLedgerAdapter implements WakeDeliveryLedgerPort
         this.entries.delete(oldest.value);
       }
     }
+    return true;
+  }
+
+  async releaseDelivery(organizationId: string, deliveryId: string): Promise<void> {
+    this.entries.delete(ledgerKey(organizationId, deliveryId));
   }
 }
 
