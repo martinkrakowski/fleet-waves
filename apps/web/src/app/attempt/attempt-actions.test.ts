@@ -44,8 +44,6 @@ const foundData = pageData({
   attempt: foundAttempt as never,
 });
 
-const notFoundData = pageData({ view: "not-found" });
-
 describe("ACTION_SPECS", () => {
   it("covers exactly the three W5a ops with the fixed copy", () => {
     expect(ATTEMPT_ACTION_OPS).toEqual(["reconcile", "stop", "collect"]);
