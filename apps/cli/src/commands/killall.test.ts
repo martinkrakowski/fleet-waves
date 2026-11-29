@@ -216,6 +216,14 @@ describe('killall command', () => {
     });
     expect(sameDir.exitCode).toBe(2);
     expect(sameDir.stderr.join('')).toContain('Usage: fleet-v2 killall');
+
+    for (const blank of ['', '   ']) {
+      const blankScratch = await runKillall(['--drill', '--scratch-state-dir', blank], {
+        terminal: { isTTY: true, readLine: async () => 'DRILL' },
+      });
+      expect(blankScratch.exitCode).toBe(2);
+      expect(blankScratch.stderr.join('')).toContain('Usage: fleet-v2 killall');
+    }
   });
 
   it('refuses drill when no interactive terminal is attached', async () => {

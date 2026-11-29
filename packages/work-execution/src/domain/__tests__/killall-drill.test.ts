@@ -149,6 +149,14 @@ describe('readKillallDrillRecord', () => {
     expect(readOf(validInput({ reasonCode: 'free text!' }))).toEqual({ ok: false, reason: 'malformed' });
   });
 
+  it('refuses a failed record whose reasonCode is free text or longer than the bound', () => {
+    const failed = { passed: false, scenariosPassed: ['partial-failure'], failedScenario: 'late-start' };
+    expect(readOf(validInput({ ...failed, reasonCode: 'free text!' }))).toEqual({ ok: false, reason: 'malformed' });
+    expect(readOf(validInput({ ...failed, reasonCode: 'a'.repeat(129) }))).toEqual({ ok: false, reason: 'malformed' });
+    expect(readOf(validInput({ ...failed, reasonCode: 7 }))).toEqual({ ok: false, reason: 'malformed' });
+    expect(okRecord(validInput({ ...failed, reasonCode: 'sweep-unreachable' })).reasonCode).toBe('sweep-unreachable');
+  });
+
   it('refuses inconsistent records: passed true with a failed scenario or reason, passed false with neither', () => {
     expect(readOf(validInput({ failedScenario: 'lift' }))).toEqual({ ok: false, reason: 'malformed' });
     expect(readOf(validInput({ reasonCode: 'sweep-unreachable' }))).toEqual({ ok: false, reason: 'malformed' });
