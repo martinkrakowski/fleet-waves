@@ -21,6 +21,11 @@ export const LANE_RUN_RESUMABLE_STATES: readonly LaneRunStateValue[] = LANE_RUN_
   (state) => state !== 'parked' && state !== 'merged' && state !== 'stopped',
 );
 
+/** True when `value` is one of the terminal run states (`merged`, `stopped`). */
+export function isTerminalLaneRunState(value: unknown): boolean {
+  return typeof value === 'string' && (LANE_RUN_TERMINAL_STATES as readonly string[]).includes(value);
+}
+
 const LANE_RUN_STATE_VALUES: readonly string[] = LANE_RUN_STATES;
 
 /** A state as a refusal may print it: a declared state, otherwise `'unknown'` (never the raw value). */

@@ -27,6 +27,7 @@ import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js'
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
 import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
@@ -35,9 +36,41 @@ import { isLeaseLapsed } from '../../domain/lane-run-lease.js';
 /** Code-unit string order (a deterministic sort for ids). */
 const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 
+/** The journal-read and status-projection batch size for a whole-run listing. */
+export const DEFAULT_JOURNAL_READ_CONCURRENCY = 16;
+
+/**
+ * Bounded-concurrency map: at most `concurrency` calls of `fn` in flight at
+ * once, results in `items` order. A non-finite, zero or negative limit is
+ * clamped to 1, so the map never deadlocks and never exceeds its bound;
+ * empty input returns `[]` without calling `fn`.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const concurrency = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 1;
+  if (items.length === 0) {
+    return [];
+  }
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  return results;
+}
+
 export interface InspectLaneRunsDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'get' | 'list'>;
-  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun'> &
+    Partial<Pick<LaneRunJournalPort, 'listForRuns'>>;
   readonly halt: Pick<ConductorHaltPort, 'read'>;
   readonly driverLease: Pick<ConductorDriverLeasePort, 'read'>;
   /** Read the parked head's latest code-review receipt (GB2); optional so unwired callers keep today's shape. */
@@ -314,10 +347,9 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
     }
 
     const known = records.filter((record): record is LaneRunRecord => record !== null);
-    // The journals are independent reads, collected with Promise.all over a map.
-    const journals = await Promise.all(
-      known.map((record) => this.deps.runJournal.listForRun(record.runId)),
-    );
+    // Live-only mode (`--live` with no run id): every run is projected from
+    // its journal and terminal runs are omitted. `runId` keeps today's shape.
+    const liveOnly = request.live === true && request.runId === undefined;
 
     const driverLease = driver === null ? null : {
       holderId: driver.holderId,
@@ -326,13 +358,54 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
       lapsed: isLeaseLapsed(driver, request.nowIso),
     };
 
-    const runs = await Promise.all(
-      known.map((record, index) => statusViewOf(this.deps, record, journals[index], request.nowIso)),
-    );
+    // The journals are read in bounded batches so only the current batch's
+    // per-run entry maps stay in memory: with the grouped read one read of
+    // the store serves the whole batch, and a batch's terminal journals are
+    // discarded before the next batch begins.
+    const runs: LaneRunStatusView[] = [];
+    for (let start = 0; start < known.length; start += DEFAULT_JOURNAL_READ_CONCURRENCY) {
+      const batch = known.slice(start, start + DEFAULT_JOURNAL_READ_CONCURRENCY);
+      const grouped = typeof this.deps.runJournal.listForRuns === 'function'
+        ? await this.deps.runJournal.listForRuns(batch.map((record) => record.runId))
+        : null;
+      // A grouped read returns every requested id; the fallback is one read
+      // per run, bounded by the same concurrency.
+      const fallback = grouped === null
+        ? await mapWithConcurrency(
+            batch,
+            DEFAULT_JOURNAL_READ_CONCURRENCY,
+            (record) => this.deps.runJournal.listForRun(record.runId),
+          )
+        : null;
+      const entriesOf = (record: LaneRunRecord, index: number): readonly LaneRunJournalEntryRecord[] =>
+        grouped !== null ? (grouped.get(record.runId) ?? []) : fallback![index]!;
+
+      if (liveOnly) {
+        // Project first, drop the terminal runs' journals, and build status
+        // views only for the projected-live runs.
+        const live = batch
+          .map((record, index) => ({ record, entries: entriesOf(record, index) }))
+          .filter(({ record, entries }) => !isTerminalLaneRunState(laneRunJournalState(entries, record.runId)));
+        const views = await mapWithConcurrency(
+          live,
+          DEFAULT_JOURNAL_READ_CONCURRENCY,
+          ({ record, entries }) => statusViewOf(this.deps, record, entries, request.nowIso),
+        );
+        runs.push(...views);
+      } else {
+        const views = await mapWithConcurrency(
+          batch,
+          DEFAULT_JOURNAL_READ_CONCURRENCY,
+          (record, index) => statusViewOf(this.deps, record, entriesOf(record, index), request.nowIso),
+        );
+        runs.push(...views);
+      }
+    }
 
     // AD-2: the crashed starts are computed over *all* runs, even when one
     // run id was asked for (a run lists its attempt ids regardless of the
-    // requested view).
+    // requested view). The whole-run listing already read every run once;
+    // it is reused here instead of a second `list()`.
     const crashed = await crashedStartsOf(
       this.deps,
       request.runId === undefined ? known : await this.deps.runRepo.list(),

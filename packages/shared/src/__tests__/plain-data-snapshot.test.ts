@@ -332,6 +332,66 @@ describe('snapshotPlainData', () => {
       });
     });
 
+    it('enforces maxKeys during enumeration without materialising the full own-key list', () => {
+      // The own-key read (`Reflect.ownKeys`) must never run on an object whose
+      // enumerable key count already exceeds `maxKeys`: the bound is enforced
+      // by the lazy `for...in` count, so an over-wide object costs O(maxKeys)
+      // work, not O(own keys) enumeration and allocation. (`Reflect.ownKeys`
+      // legitimately runs on the `limits` argument, so the assertion excludes
+      // every call whose target is not the hostile input.)
+      const wide: Record<string, number> = {};
+      for (let i = 0; i < 512; i += 1) {
+        wide[`k${i}`] = i;
+      }
+      const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        expect(snapshotPlainData(wide, types.isProxy, { maxKeys: 8 })).toEqual({
+          ok: false,
+          reason: 'too-many-keys',
+          path: null,
+        });
+        expect(ownKeysSpy.mock.calls.every((call) => call[0] !== wide)).toBe(true);
+      } finally {
+        ownKeysSpy.mockRestore();
+      }
+    });
+
+    it('refuses a very wide object as too-many-keys without touching its values', () => {
+      const getter = vi.fn(() => 1);
+      const wide: Record<string, unknown> = {};
+      for (let i = 0; i < 50_000; i += 1) {
+        Object.defineProperty(wide, `k${i}`, {
+          enumerable: true,
+          get: getter,
+        });
+      }
+      expect(snapshotPlainData(wide, types.isProxy, { maxKeys: 4 })).toEqual({
+        ok: false,
+        reason: 'too-many-keys',
+        path: null,
+      });
+      // Refusing the walk never reads a value, so no getter ran.
+      expect(getter).not.toHaveBeenCalled();
+    });
+
+    it('still refuses hidden keys on an object within the enumerable maxKeys bound', () => {
+      const withSymbol: Record<string, unknown> = { a: 1, b: 2 };
+      Object.defineProperty(withSymbol, Symbol('s'), { enumerable: true, value: 4 });
+      expect(snapshotPlainData(withSymbol, types.isProxy, { maxKeys: 8 })).toEqual({
+        ok: false,
+        reason: 'symbol-key',
+        path: null,
+      });
+
+      const withHidden: Record<string, unknown> = { a: 1, b: 2 };
+      Object.defineProperty(withHidden, 'hidden', { enumerable: false, value: 3 });
+      expect(snapshotPlainData(withHidden, types.isProxy, { maxKeys: 8 })).toEqual({
+        ok: false,
+        reason: 'not-enumerable',
+        path: 'hidden',
+      });
+    });
+
     it('refuses an array longer than maxArrayLength as too-many-items', () => {
       expect(snapshotPlainData([1, 2, 3], types.isProxy, { maxArrayLength: 2 })).toEqual({
         ok: false,

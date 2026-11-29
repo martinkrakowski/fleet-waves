@@ -10,6 +10,8 @@ import { isProxy } from "node:util/types";
 import { fileURLToPath } from "node:url";
 
 import { snapshotPlainData } from "@fleet/shared";
+import { InMemoryInstallationTokenBroker } from "../application/ports/out/__tests__/in-memory-installation-token-broker.js";
+import { InMemoryKmsSigner } from "../application/ports/out/__tests__/in-memory-kms-signer.js";
 import { describe, expect, it } from "vitest";
 
 const manifestPath = fileURLToPath(new URL("../../package.json", import.meta.url));
@@ -44,6 +46,27 @@ describe("@fleet/cloud-runtime scaffold", () => {
     expect(fleetNames).toEqual(["@fleet/shared", "@fleet/work-execution"]);
   });
 
+  it("exports both ports and validators from @fleet/cloud-runtime package root", async () => {
+    // The package root resolves to the built dist entrypoint; the specifier
+    // is held in a variable so the package's own tsc build, which precedes
+    // the first dist on a cold tree, does not statically self-resolve.
+    const root = "@fleet/cloud-runtime";
+    const mod = (await import(root)) as typeof import("../index.js");
+    expect(mod.MAX_INSTALLATION_TOKEN_TTL_SECONDS).toBe(3600);
+    expect(mod.FORGE_CREDENTIAL_PERMISSIONS).toEqual(["read", "push", "status", "merge"]);
+    expect(mod.MAX_SIGN_PAYLOAD_BYTES).toBe(65_536);
+    expect(typeof mod.validateBrokerRequest).toBe("function");
+    expect(typeof mod.validateSignInputs).toBe("function");
+    expect(typeof mod.isInstallationTokenExpired).toBe("function");
+    // The two port types are usable in type position against the fakes, so
+    // the package root grants the ports themselves, not only helpers.
+    const broker: import("../index.js").InstallationTokenBrokerPort = new InMemoryInstallationTokenBroker();
+    const signer: import("../index.js").KmsSignerPort = new InMemoryKmsSigner();
+    expect(typeof broker.issue).toBe("function");
+    expect(typeof signer.sign).toBe("function");
+    expect(mod.isInstallationTokenExpired("2026-11-28T00:00:00.000Z", "2026-11-28T00:00:00.000Z")).toBe(true);
+  });
+
   it("package.json has no own prototype-polluting key at the top level or in dependencies", () => {
     const manifest = readManifest();
     const dependencies = manifest.dependencies as Record<string, unknown>;
@@ -60,9 +83,19 @@ describe("@fleet/cloud-runtime scaffold", () => {
     expect(snapshotPlainData(withGetter, isProxy).ok).toBe(false);
   });
 
-  it("the built entrypoint exports no runtime symbols, so the scaffold imports cleanly but grants nothing", async () => {
+  it("the built entrypoint exports the port constants and validators at runtime", async () => {
     const mod = await import("../index.js");
-    expect(Object.keys(mod)).toEqual([]);
+    expect(Object.keys(mod).sort()).toEqual(
+      [
+        "FORGE_CREDENTIAL_PERMISSIONS",
+        "MAX_INSTALLATION_TOKEN_TTL_SECONDS",
+        "MAX_ISO_INSTANT_MS",
+        "MAX_SIGN_PAYLOAD_BYTES",
+        "isInstallationTokenExpired",
+        "validateBrokerRequest",
+        "validateSignInputs",
+      ].sort(),
+    );
   });
 
   it("the domain barrel exports exactly decideMigrationRun, checksumOfMigration, MIGRATION_ID_PATTERN, MAX_MIGRATIONS, MAX_SQL_LENGTH and EXECUTION_JOURNAL_DDL_STATEMENTS", async () => {

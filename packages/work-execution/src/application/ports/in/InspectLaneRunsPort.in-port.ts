@@ -87,6 +87,13 @@ export interface LaneRunStatusView {
 export interface InspectLaneRunsRequest {
   readonly runId?: string;
   readonly nowIso: string;
+  /**
+   * Live-only listing (`conductor status --live`): with no `runId`, every run
+   * whose journal-projected state is not terminal (`stopped`, `merged`) is
+   * listed and terminal runs are omitted. Ignored when `runId` is given, so
+   * `status <runId>` is unchanged.
+   */
+  readonly live?: boolean;
 }
 
 export type InspectLaneRunsResult =
