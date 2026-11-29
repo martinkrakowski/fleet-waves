@@ -32,24 +32,20 @@ export type KmsRefusalReason = 'unavailable' | 'key-not-usable' | 'invalid-reque
 export type KmsHealthSwitch = () => KmsHealth | unknown;
 
 /**
- * An opaque handle on key material. The material lives behind a `#private`
- * field with no enumerable or public accessor, and the instance is frozen;
- * every string-shaped view reports `[REDACTED]`.
+ * Handle material lives in this module-private table, never on the
+ * instance: no property, accessor or comparison reaches it.
+ */
+const HANDLE_MATERIAL: WeakMap<OpaqueKeyHandle, string> = new WeakMap();
+
+/**
+ * An opaque handle on key material. The material is held outside the
+ * instance with no enumerable or public accessor, and the instance is
+ * frozen; every string-shaped view reports `[REDACTED]`.
  */
 export class OpaqueKeyHandle {
-  readonly #material: string;
-
   constructor(material: string) {
-    this.#material = material;
+    HANDLE_MATERIAL.set(this, material);
     Object.freeze(this);
-  }
-
-  /**
-   * Compare two handles without revealing either's material: the private
-   * read stays inside the class, and every serialisation stays redacted.
-   */
-  sameMaterialAs(other: OpaqueKeyHandle): boolean {
-    return this === other || this.#material === other.#material;
   }
 
   toJSON(): string {

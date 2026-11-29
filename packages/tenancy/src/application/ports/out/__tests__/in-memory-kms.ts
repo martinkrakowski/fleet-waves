@@ -184,6 +184,11 @@ export class InMemoryKms implements KmsPort {
     } catch {
       return { outcome: 'refused', reason: 'unavailable' };
     }
+    // Fail-closed: an id that is already issued is never reused, so an
+    // existing key (and its handle) is never replaced by a later wrap.
+    if (this.#keys.has(keyId)) {
+      return { outcome: 'refused', reason: 'unavailable' };
+    }
     // Test material is constructed at runtime, never stored as a literal.
     const material = 'k'.repeat(16) + ':' + keyId;
     const record: TenantDataKeyRecord = Object.freeze({

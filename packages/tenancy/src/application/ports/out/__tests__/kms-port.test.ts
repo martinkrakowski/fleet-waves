@@ -173,3 +173,30 @@ describe('InMemoryKms fail-closed injected id and clock switches', () => {
     expect(healthReads).toBe(1);
   });
 });
+
+describe('InMemoryKms issued key ids are never reused', () => {
+  it('refuses a wrap whose injected key id is already issued and leaves the first key intact', async () => {
+    const kms = new InMemoryKms({ getHealth: () => 'healthy', nextKeyId: () => 'key-x' });
+    const first = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(first.outcome).toBe('ok');
+    const second = await kms.wrap({ organizationId: 'org-b', purpose: 'test' });
+    expect(second).toEqual({ outcome: 'refused', reason: 'unavailable' });
+    // The first organisation's key still unwraps; the second never gained it.
+    const ownUnwrap = await kms.unwrap({ keyId: 'key-x', organizationId: 'org-a' });
+    expect(ownUnwrap.outcome).toBe('ok');
+    const otherUnwrap = await kms.unwrap({ keyId: 'key-x', organizationId: 'org-b' });
+    expect(otherUnwrap).toEqual({ outcome: 'refused', reason: 'key-not-usable' });
+  });
+});
+
+describe('OpaqueKeyHandle exposes no comparison of its material', () => {
+  it('offers no public method that reports whether two handles hold equal material', () => {
+    const one = new OpaqueKeyHandle('k'.repeat(16) + ':same');
+    const two = new OpaqueKeyHandle('k'.repeat(16) + ':same');
+    const methods = Object.getOwnPropertyNames(Object.getPrototypeOf(one)).sort();
+    expect(methods).toEqual(['constructor', 'toJSON', 'toString']);
+    expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(one)).map(String))
+      .toEqual(['Symbol(nodejs.util.inspect.custom)']);
+    expect(two).not.toBe(one);
+  });
+});
