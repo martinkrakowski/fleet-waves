@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-18_orchestrator-interaction",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-18_orchestrator-interaction-plan.md",
+  "featureSet": {
+    "id": "orchestrator",
+    "title": "Orchestrator interaction"
+  },
+  "lanes": [
+    {
+      "laneId": "T0",
+      "scope": "Owner uses Remote Control now for phone and web access; no code",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "T1a",
+      "scope": "OrchestratorThread domain: entity, entry kinds, sequence, invariants; manifest text",
+      "packages": ["operator-coordination", "manifest"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "T1b",
+      "scope": "Ports, use cases, JSON-lines store under the lock",
+      "packages": ["operator-coordination"],
+      "tier": 2,
+      "after": ["T1a"]
+    },
+    {
+      "laneId": "T2a",
+      "scope": "API: entries page and the chunked stream (after=<seq>, reconnect)",
+      "packages": ["api"],
+      "tier": 2,
+      "after": ["T1b"]
+    },
+    {
+      "laneId": "T2b",
+      "scope": "API: owner messages with idempotency keys",
+      "packages": ["api"],
+      "tier": 2,
+      "after": ["T1b"]
+    },
+    {
+      "laneId": "T3a",
+      "scope": "Scopes in security.ts (read, message, hook, verdict) and their enforcement on every route",
+      "packages": ["api"],
+      "tier": 2,
+      "after": ["T2a", "T2b"]
+    },
+    {
+      "laneId": "T3b",
+      "scope": "Minting: the session exchange that issues an in-memory verdict token to the TUI or web; no verdict token on disk",
+      "packages": ["api"],
+      "tier": 2,
+      "after": ["T3a"]
+    },
+    {
+      "laneId": "T2c",
+      "scope": "API: permission requests (hook scope, API-issued id, verbatim input, 540 s explicit deny, no updatedInput) and verdicts (verdict scope, first wins)",
+      "packages": ["api"],
+      "tier": 2,
+      "after": ["T3a"]
+    },
+    {
+      "laneId": "T4",
+      "scope": "MCP tools fleet_thread_read (typed entries) and fleet_thread_post; M3 fleet_ask_owner and fleet_wait_for_answer. Waits for the MCP plan's M2 and M4, or supersedes them, recorded in that plan",
+      "packages": ["mcp"],
+      "tier": 2,
+      "after": ["T2a", "T2b", "T3a", "2026-10-16_mcp-server/M2", "2026-10-16_mcp-server/M4"]
+    },
+    {
+      "laneId": "T5",
+      "scope": "PermissionRequest hook recipe: matcher that excludes outward tools, a PreToolUse guard and permissions.deny rules that deny them in every mode, onFailure: block with a minimum Claude Code version and a start-up check, headers and allowedEnvVars; operator settings example",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": ["T2c"]
+    },
+    {
+      "laneId": "T6",
+      "scope": "Web session (U3) and the first web write route (Q5)",
+      "packages": ["web", "api"],
+      "tier": 2,
+      "after": ["T3b"]
+    },
+    {
+      "laneId": "T7",
+      "scope": "Web Questions view (Q4) and Conversation view, through the web's server proxy",
+      "packages": ["web"],
+      "tier": 2,
+      "after": ["T6"]
+    },
+    {
+      "laneId": "T8a",
+      "scope": "TUI shell: fleet-v2 tui, the library choice, the stream view and reconnect",
+      "packages": ["cli"],
+      "tier": 2,
+      "after": ["T2a", "T3b"]
+    },
+    {
+      "laneId": "T8b",
+      "scope": "TUI input: messages, question answers, verdicts",
+      "packages": ["cli"],
+      "tier": 2,
+      "after": ["T8a", "T2c"]
+    },
+    {
+      "laneId": "T9",
+      "scope": "Rule-book text: the orchestrator reads its thread each step; only a typed, verified owner-message counts as the owner's words",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": ["T4"]
+    },
+    {
+      "laneId": "T10",
+      "scope": "Agent SDK adapter (orchestrator serve)",
+      "packages": ["operator-coordination", "cli"],
+      "tier": 2,
+      "after": ["T2c"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "Billing for the orchestrator",
+      "default": "The plan-quota path first; decide T10 after using it",
+      "state": "open"
+    },
+    {
+      "id": "D2",
+      "question": "Remote Control now?",
+      "default": "Yes, as T0, while T1–T8 are built",
+      "state": "open"
+    },
+    {
+      "id": "D3",
+      "question": "Unsigned two-way verdicts from the web",
+      "default": "Allowed for two-way actions with a scoped verdict token and the AlertBox rule; one-way stays signed",
+      "state": "open"
+    },
+    {
+      "id": "D4",
+      "question": "Channels",
+      "default": "Not until it is generally available",
+      "state": "open"
+    }
+  ]
+}

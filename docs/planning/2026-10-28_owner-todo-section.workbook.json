@@ -1,0 +1,271 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-28_owner-todo-section",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-28_owner-todo-section-plan.md",
+  "featureSet": {
+    "id": "owner-todo",
+    "title": "Owner to-do"
+  },
+  "lanes": [
+    {
+      "laneId": "TD0",
+      "scope": "This plan and the owner's decisions",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "TD1a",
+      "scope": "Extract the owner-entry derivation (isClosedQuestion, draftForItem, draftForQuestion, buildEntries, finalizeEntry) from work-board.ts into an exported pure deriveOwnerEntries(ownerItems, questions, cards); computeBoard calls it (2 units)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 1,
+      "after": [
+        "2026-10-27_work-board/WB2a"
+      ]
+    },
+    {
+      "laneId": "TD1b",
+      "scope": "deriveOwnerTodo: groups, ordering, closedBy, counts, ageDays, CLI commands built from ids only (refusing an id that starts with a dash, as the question card does), plain-text guard (3 units)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "TD1a"
+      ]
+    },
+    {
+      "laneId": "TDM",
+      "scope": "Manifest: ReadOwnerTodoUseCase, ReadOwnerTodoPort; OwnerItemsReadPort and its adapter with delegates_to ListOwnerItemsPort, ListOwnerQuestionsPort (if WB6 has not declared them); invariant \"the To-do list writes nothing; a derived row is never stored as an owner item\"; regenerate",
+      "packages": [
+        "manifest"
+      ],
+      "tier": 0,
+      "after": [
+        "TD0"
+      ]
+    },
+    {
+      "laneId": "TD2",
+      "scope": "ReadOwnerTodoUseCase: gather owner items and questions through OwnerItemsReadPort, lane sources reported not read, call deriveOwnerTodo; adapter over the two in-ports (2-3 units)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "TD1b",
+        "TDM"
+      ]
+    },
+    {
+      "laneId": "TD3a",
+      "scope": "fleet-v2 todo table and --json, filters, exit codes; compose the owner-item store if WB7a has not (2 units)",
+      "packages": [
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "TD2",
+        "2026-10-27_work-board/WB7a"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/index.ts",
+        "apps/cli/src/composition.ts"
+      ]
+    },
+    {
+      "laneId": "TD3b",
+      "scope": "--digest [--since] (2 units)",
+      "packages": [
+        "cli"
+      ],
+      "tier": 1,
+      "after": [
+        "TD3a"
+      ]
+    },
+    {
+      "laneId": "TD4",
+      "scope": "GET /v1/todo, unconfigured fallback, owner-item in DATA_KINDS (2 units)",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "TD2",
+        "2026-10-27_work-board/WB8"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/work/composition.ts",
+        "apps/api/server/wiring/changes/change-feed.ts"
+      ]
+    },
+    {
+      "laneId": "TD5a",
+      "scope": "/todo page: groups, rows, states, links; sidebar entry and badge (3 units)",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "TD4"
+      ],
+      "sharedFiles": [
+        "apps/web/src/shell/view-nav.tsx"
+      ]
+    },
+    {
+      "laneId": "TD5b",
+      "scope": "Filters, the 720 px layout, \"the filter hides N\", visible-tab poll and feed refresh (2 units)",
+      "packages": [
+        "web"
+      ],
+      "tier": 1,
+      "after": [
+        "TD5a"
+      ]
+    },
+    {
+      "laneId": "TD-R",
+      "scope": "Runbook: the morning digest with the owner's own scheduler (generic recipe)",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "TD3b"
+      ]
+    },
+    {
+      "laneId": "TD6",
+      "scope": "Switch the read to the board's facts so gatesLanes is filled, and parksWithoutItem is counted (2 units)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-27_work-board/WB6",
+        "2026-10-27_work-board/WB11"
+      ]
+    },
+    {
+      "laneId": "TD7",
+      "scope": "Web done and withdraw for secret, backup, other behind AlertBox (2 units)",
+      "packages": [
+        "web",
+        "ui"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-18_orchestrator-interaction/T6",
+        "2026-10-27_work-board/WB13a",
+        "TD5b"
+      ]
+    },
+    {
+      "laneId": "TD8",
+      "scope": "To-do screen in the shared TUI shell",
+      "packages": [
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-24_project-onboarding-and-config-ui/P9",
+        "2026-10-18_orchestrator-interaction/T8a",
+        "TD3a"
+      ]
+    },
+    {
+      "laneId": "TD9",
+      "scope": "Web \"add a personal to-do\" (other only) behind AlertBox",
+      "packages": [
+        "api",
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "TD7"
+      ],
+      "decisions": [
+        "TD-D5"
+      ],
+      "sharedFiles": [
+        "apps/api/server/middleware/security.ts"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "TD-D1",
+      "question": "What counts as a to-do?",
+      "default": "Open owner items of every kind, plus owner questions in state open that no item references. An owner-waiting park appears only through its recorded owner item; a park without one stays the board's badge, with a count and link on the list. rejected, expired and answered-without-a-choice questions are",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D2",
+      "question": "Ship the list before the full board (WB6)?",
+      "default": "Yes. Extract the board's owner-entry rule (TD1a) and read items and questions only, with lanes shown as not read; switch to the board's facts in TD6 without changing the wire shape",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D3",
+      "question": "Where does it live on the web?",
+      "default": "A /todo sidebar view between Lanes and Questions. Questions stay the place answers are given; the board keeps its Waiting column; /todo links to both",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D4",
+      "question": "What does the badge count?",
+      "default": "Every open row that needs the owner, a folded question counted once. The Questions badge stays as it is",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D5",
+      "question": "May the owner add a personal to-do from the web?",
+      "default": "Later (TD9), other kind only, after T6. Until then owner-items add in the CLI (WB7a)",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D6",
+      "question": "Snooze or due dates?",
+      "default": "Not in v1. Both are record-version changes; revisit after a few weeks of use",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D7",
+      "question": "Which state changes from the list?",
+      "default": "Mark done or withdraw secret, backup, other only, through WB13a's route under operate, behind AlertBox. Never merge, answer a decision, withdraw merge/decision or close a derived row (restates board D9 and D11)",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D8",
+      "question": "How does the morning reminder work?",
+      "default": "fleet-v2 todo --digest, plain text on stdout, run by the owner's own scheduler (runbook TD-R)",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D9",
+      "question": "Add an outbound notification service (email, chat, push)?",
+      "default": "Not now. If wanted later: a separate plan, opt-in per installation, counts and ids only by default",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D10",
+      "question": "The TUI?",
+      "default": "A To-do screen in the shared fleet-v2 tui shell (board D8); fleet-v2 todo until the shell exists",
+      "state": "decided"
+    },
+    {
+      "id": "TD-D11",
+      "question": "A sample-data fallback on /todo when the API is not configured?",
+      "default": "No. Show \"not configured\", as /questions does",
+      "state": "decided"
+    }
+  ]
+}

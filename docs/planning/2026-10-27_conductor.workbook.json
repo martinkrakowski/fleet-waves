@@ -1,0 +1,428 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-27_conductor",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-27_conductor-plan.md",
+  "featureSet": {
+    "id": "conductor",
+    "title": "Conductor"
+  },
+  "lanes": [
+    {
+      "laneId": "K0",
+      "scope": "This plan, decisions, manifest text; amends the execution-order plan's at-most-two lines with the owner's lift of the two-lane cap, keeping never two in evidence-and-acceptance",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "K1",
+      "scope": "LaneRun record, transition table, guards, keys, pure nextAction; one test per row of §3.2. Split into the four lanes below",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K0"]
+    },
+    {
+      "laneId": "K1-1",
+      "scope": "LaneRunRecord, LaneRunState, park reasons, keys (implemented); sync barrels",
+      "packages": ["work-execution", "manifest"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["K0"]
+    },
+    {
+      "laneId": "K1-2a",
+      "scope": "Transition table, guards, stop mapping, stop modes, drain and halt-exit data, resume refusals; sync barrel",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1-1"]
+    },
+    {
+      "laneId": "K1-2b",
+      "scope": "Facts and the pure decider; forced stop, record-only cancel, halt-marker exit, merged-before-stopped; sync barrel",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1-2a"]
+    },
+    {
+      "laneId": "K1-2c",
+      "scope": "The graceful drain rules in the decider",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1-2b"]
+    },
+    {
+      "laneId": "AM1",
+      "scope": "policy.autoMerge; then policy.conductor",
+      "packages": ["installation"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "AM3a",
+      "scope": "Policy grants, covering every forge kind including push-to-pr",
+      "packages": ["operator-coordination"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "RW1",
+      "scope": "Review kind and request id on requests and receipts; R1 selection per (reviewer, kind); InspectHeadCiState in-port",
+      "packages": ["evidence-and-acceptance"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "K1b",
+      "scope": "Keyed journal: key, intent/result pairing, uniqueness check, per-run listing; file and memory stores",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1"]
+    },
+    {
+      "laneId": "AM3b",
+      "scope": "Attention store; then an idempotency key on AskOwnerQuestion",
+      "packages": ["operator-coordination"],
+      "tier": 2,
+      "after": ["AM3a"]
+    },
+    {
+      "laneId": "RW2",
+      "scope": "Wire OcmReviewTransport and the local review-CLI transport",
+      "packages": ["evidence-and-acceptance", "cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["RW1"]
+    },
+    {
+      "laneId": "AM2",
+      "scope": "risk on work orders, absent = high; --risk",
+      "packages": ["work-execution", "cli"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "S1a",
+      "scope": "SeatPlan, stopReason, seatUsed; refusal-to-fix",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1b"]
+    },
+    {
+      "laneId": "AM3c",
+      "scope": "Structured blockers",
+      "packages": ["evidence-and-acceptance", "work-execution", "api"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["RW2"]
+    },
+    {
+      "laneId": "AG",
+      "scope": "Wire AgyRunnerAdapter; edit-only commit step",
+      "packages": ["work-execution", "cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["AM3c"]
+    },
+    {
+      "laneId": "AM4b",
+      "scope": "Forge refusal kinds, PR-state read, push-to-pr kind",
+      "packages": ["work-execution", "cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts", "apps/cli/src/index.ts"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "PC",
+      "scope": "ReviewRequestPort, CiStatePort and their adapters",
+      "packages": ["work-execution", "cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["RW2", "AG"]
+    },
+    {
+      "laneId": "S2a",
+      "scope": "AcceptanceSpec; acceptance runs it",
+      "packages": ["work-execution", "evidence-and-acceptance"],
+      "tier": 2,
+      "after": ["S1a", "AM3c"]
+    },
+    {
+      "laneId": "K3",
+      "scope": "LaneRunRepositoryPort, run and driver leases",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K1b"]
+    },
+    {
+      "laneId": "K4",
+      "scope": "Dispatch to gate, seat pivots, crash-resume tests (amended by KS: gate receipts keyed by predicate, tree, definition digest, toolchain versions and declared environment digest; predicates concurrent under the slot budget; WorktreePoolPort; file-level admission)",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K3", "S2a", "2026-10-25_agensh-adoption/C1", "AG"]
+    },
+    {
+      "laneId": "K5",
+      "scope": "Review and fix rounds, renderHandoverBrief, §3.4 (amended by KS: reviews may start in gating as the reviews-in-flight set; the fix brief is rendered from review findings plus gate deltas; the re-review reads the delta)",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K4", "PC"]
+    },
+    {
+      "laneId": "AM4a",
+      "scope": "AutoMergeAttemptUseCase; CLI",
+      "packages": ["work-execution", "cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["AM1", "AM2", "AM3a", "AM3b", "AM3c", "AM4b"]
+    },
+    {
+      "laneId": "K6",
+      "scope": "Acceptance, pre-merge wait, PR, push, CI, merge, parks (amended by KS: the pre-merge wait overlaps watching-ci under the required premerge status; the merge action is post premerge, then auto-merge at the expected head; CiStatePort gains queued and merge-group)",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K5", "AM4a", "AM3b"]
+    },
+    {
+      "laneId": "K7",
+      "scope": "conductor run|halt|resume|stop|status, polling, dry-run fakes (amended by KS: a 10 s poll floor in watching-ci and merging; the other states keep the back-off)",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["K4", "K1-2c", "K1b"]
+    },
+    {
+      "laneId": "K8",
+      "scope": "Shadow replay of recorded journals",
+      "packages": ["cli"],
+      "tier": 1,
+      "after": ["K7"]
+    },
+    {
+      "laneId": "K9",
+      "scope": "/v1/changes wake-ups as D9 allows (amended by KS: no new decision and D9 unchanged; K9 moves up the queue)",
+      "packages": ["cli"],
+      "tier": 1,
+      "after": ["K7", "2026-10-24_live-updates-and-state-resilience/E3b"]
+    },
+    {
+      "laneId": "K10",
+      "scope": "ReaperFinding, REAPER_FINDING_KINDS, reaper/ keys, pure classifyZombies with the two-sighting and grace rules; one test per kind and per row of §3.9.2",
+      "packages": ["work-execution", "manifest"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["K1-2c", "K1b", "K3"]
+    },
+    {
+      "laneId": "K11a",
+      "scope": "ReapZombiesUseCase, ReaperFindingRepositoryPort and its file and memory stores; record-only repairs through ReconcileAttempt, the reservation release and the attention store; keyed repair entries; fault-injection tests",
+      "packages": ["work-execution", "manifest"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["K10", "K4", "AM3b", "AM4b"]
+    },
+    {
+      "laneId": "K11b",
+      "scope": "conductor reap [--dry-run]; the driver's reaper pass and its interval; policy.conductor.reaper read",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["K11a", "K7", "AM1", "AM4a", "2026-10-27_web-ui-interactivity/O5"]
+    },
+    {
+      "laneId": "K12",
+      "scope": "Destructive repair orphan-session abort, behind its per-kind opt-in and the unpushed-commits check",
+      "packages": ["work-execution", "cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["K11b"]
+    },
+    {
+      "laneId": "KW1",
+      "scope": "merged-worktree and disk-pressure in REAPER_FINDING_KINDS; tri-state MergedWorktreeFacts and evidence (merged-pr, ancestor-only); classifier rules: unknown is never true, precedence over orphan-worktree, ancestor-only report-only; one test per fact and per rule",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K10"]
+    },
+    {
+      "laneId": "KW2",
+      "scope": "Reads on WorkspacePort: listWorktrees, inspectWorktreeForRemoval, readFilesystemSpace; verifies reserveCapacityAtomically refuses a dispatch into a worktree under a reaper hold; WorkspaceAdapter through the recorded host's executor; tests on a temporary git repository",
+      "packages": ["work-execution", "manifest"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "KW3",
+      "scope": "removeWorktree: containment, re-check of HEAD, branch, status, lock file and in-progress operations and git worktree remove in one executor call; ships only with the hold refusal KW2 verified; never --force, no branch change, no prune",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["KW2"]
+    },
+    {
+      "laneId": "KW4a",
+      "scope": "Gathering in ReapZombiesUseCase: record-named worktrees now, and each active profile's clones once D18 is decided; merged-worktree and worktree-busy reports with sizes; disk-pressure with two sightings and hysteresis; findings keep their id across passes; report only",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["K11a", "KW1", "KW2", "2026-10-27_work-board/WB5a", "2026-10-27_work-board/WB5c"]
+    },
+    {
+      "laneId": "KW4b",
+      "scope": "The repair: worktree hold, re-read of every fact, removeWorktree, keyed intent and result, caps and pass budget, worktree-remove-failed; verifies the busy-worktree check covers a hold with no attempt; fault-injection tests",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["KW4a", "KW3"]
+    },
+    {
+      "laneId": "KWp",
+      "scope": "policy.conductor.reaper.repairs['merged-worktree'], worktrees retention, maxRemovalsPerPass, passBudgetSeconds, disk.minFreePercent, disk.clearFreePercent; absent = report-only",
+      "packages": ["installation"],
+      "tier": 1,
+      "after": ["AM1"]
+    },
+    {
+      "laneId": "KW5a",
+      "scope": "conductor reap --dry-run lists merged-worktree candidates with bytes and totals; --kind merged-worktree; needs no D17, so the ten dry-run passes can precede the opt-in",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["K11b", "KW4a"]
+    },
+    {
+      "laneId": "KW5b",
+      "scope": "The repair in the CLI and the driver: the policy read, the opt-in, the per-pass cap and pass budget",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["KW5a", "KW4b", "KWp"]
+    },
+    {
+      "laneId": "KW6",
+      "scope": "A-F's summary fields (counts, sizes, removed in 24 h, failures, disk reading; no paths) and the read-only badges on W7c and the board header",
+      "packages": ["api", "web"],
+      "tier": 2,
+      "after": ["2026-10-27_web-ui-interactivity/A-F", "2026-10-27_web-ui-interactivity/W7c", "2026-10-27_work-board/WB9a", "KW4a"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "Application service in work-execution, or a fifth context?",
+      "default": "work-execution (§3.1)",
+      "state": "open"
+    },
+    {
+      "id": "D2",
+      "question": "Where does the driver run?",
+      "default": "A CLI process on the orchestrator's machine, not the API process",
+      "state": "open"
+    },
+    {
+      "id": "D3",
+      "question": "Who runs the Tier 2 pre-merge pass?",
+      "default": "The orchestrator: the run waits in awaiting-premerge until that receipt is recorded for the head (amended by KS: the pass runs after the PR opens, beside CI, and the hold is the required premerge status, posted on the exact head by the conductor",
+      "state": "open"
+    },
+    {
+      "id": "D4",
+      "question": "Rollout",
+      "default": "Dry-run, shadow for five lanes, live up to the PR, merges for Tier 1, then Tier 2",
+      "state": "open"
+    },
+    {
+      "id": "D5",
+      "question": "A CI failure",
+      "default": "A fix round if one is left, else park",
+      "state": "open"
+    },
+    {
+      "id": "D6",
+      "question": "A branch behind its base at merge",
+      "default": "Park; no branch updates by the conductor in v1 (amended by KS: the conductor updates a behind branch through the forge, never by a local rebase, and waits for CI on the merged result; the park stays for an overlap on a shared file found at merge time)",
+      "state": "open"
+    },
+    {
+      "id": "D7",
+      "question": "PR Hard to undo, Assumptions, Challenge this",
+      "default": "Frozen in the brief package; a conducted run refuses a brief without them",
+      "state": "open"
+    },
+    {
+      "id": "D8",
+      "question": "Rotation state",
+      "default": "One cursor per (project, role), advanced when a dispatch is recorded",
+      "state": "open"
+    },
+    {
+      "id": "D9",
+      "question": "May the driver read /v1/changes (shared /v1 bearer until T3a's read scope) in the process that holds forge credentials?",
+      "default": "No: until T3a, a separate reader process wakes the driver, or the driver polls",
+      "state": "open"
+    },
+    {
+      "id": "D10",
+      "question": "Amend R1: selection per (reviewer, kind), and a seat switch never answers a recorded fail",
+      "default": "Yes, with the same seat re-running on the next head; seat unavailable → park",
+      "state": "open"
+    },
+    {
+      "id": "D11",
+      "question": "The default stop mode for conductor stop and the web's first button",
+      "default": "Graceful. Force is explicit (--force, Stop now); a force may follow a graceful stop, never the reverse",
+      "state": "decided"
+    },
+    {
+      "id": "D12",
+      "question": "How long a graceful drain runs before it raises an attention item",
+      "default": "45 minutes (policy.conductor.stopGraceMinutes, the lane size); one attention item, never an automatic force",
+      "state": "open"
+    },
+    {
+      "id": "D13",
+      "question": "Reaper grace G and interval",
+      "default": "G = 5 minutes (at least twice the driver's longest poll); a pass every 10 minutes in the driver, plus conductor reap on demand",
+      "state": "decided"
+    },
+    {
+      "id": "D14",
+      "question": "Which repairs may ever be automatic",
+      "default": "Record-only, per kind: release a leaked slot, reconcile a dead attempt or a stale stop through ReconcileAttempt, close attention for a terminal run. Aborting an orphan session: off; per-kind opt-in only, never with commits not on the remote",
+      "state": "decided"
+    },
+    {
+      "id": "D15",
+      "question": "Is removing an orphan worktree in scope?",
+      "default": "No. Report-only, with no remove method on any port, unless the owner opts in by a later decision",
+      "state": "decided"
+    },
+    {
+      "id": "D16",
+      "question": "Should the reaper enumerate every runner session and worktree on a host, beyond those the records name?",
+      "default": "Not in v1. It would need new listing reads on the runner and workspace ports; decide after ten reaper passes are recorded. Narrowed for worktrees by D18 if the owner decides it",
+      "state": "open"
+    },
+    {
+      "id": "D17",
+      "question": "May the reaper remove a worktree? (D15 revisited, K-WT)",
+      "default": "Yes, for merged-worktree only, behind its own per-kind opt-in that defaults off. Only a worktree whose HEAD a recorded merge names, that is clean, unlocked, idle on the runner, quiet for retentionHours and named by no live record or uncollected attempt",
+      "state": "decided"
+    },
+    {
+      "id": "D18",
+      "question": "May the reaper list the worktrees of registered projects' clones, beyond those records name? (K-WT)",
+      "default": "Yes, narrowly: listWorktrees per clone of an active project profile, on that clone's host. No host-wide scan, no unregistered repository, no runner-session enumeration (the rest of D16 is unchanged)",
+      "state": "decided"
+    }
+  ],
+  "exclusiveOrder": [
+    {
+      "file": "apps/cli/src/composition.ts",
+      "lanes": ["AM3c", "AG", "AM4b", "PC"]
+    },
+    {
+      "file": "apps/cli/src/index.ts",
+      "lanes": ["AM4a", "K7", "K11b"]
+    }
+  ]
+}
