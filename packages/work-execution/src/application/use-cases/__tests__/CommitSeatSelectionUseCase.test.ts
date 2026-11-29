@@ -366,16 +366,17 @@ describe('CommitSeatSelectionUseCase', () => {
       expect(attention).not.toHaveBeenCalled();
     });
 
-  describe('crash ordering', () => {
-    it('crash simulation (ticket first, then failing placement): the ticket stays consumed and the next commit takes the following ticket', async () => {
+  describe('ticket ordering across repeated commits', () => {
+    it('repeated commits consume distinct tickets; when refusal attempts make every seat unavailable by hand, the next commit is exhausted on the following ticket and the consumed one is never rewound', async () => {
       const store = makeStore();
       const useCase = new CommitSeatSelectionUseCase(depsOf(store));
       const first = await useCase.commitSeatSelection(request() as never);
       expect(first).toMatchObject({ outcome: 'selected', ticket: 0 });
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(1);
-      // The placement fails after the ticket is taken: every seat becomes
-      // unavailable, so the next commit is exhausted — on the following
-      // ticket, never a rewind of the consumed one.
+      // No placement runs in this test: refusal attempts are pushed into the
+      // store by hand, so every seat becomes unavailable and the next commit
+      // is exhausted — on the following ticket, never a rewind of the
+      // consumed one.
       store.attempts.push(
         refusalAttempt('fp-1', 0),
         refusalAttempt('fp-2', 1),

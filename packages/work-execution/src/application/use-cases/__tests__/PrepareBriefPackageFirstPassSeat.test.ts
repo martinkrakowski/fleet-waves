@@ -249,6 +249,8 @@ describe('PrepareBriefPackageUseCase firstPassSeat auto', () => {
     ['a selected reply whose seat index is beyond the frozen plan', { outcome: 'selected', seat: SEAT, seatIndex: 1, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
     ['a selected reply with a fractional ticket', { outcome: 'selected', seat: SEAT, seatIndex: 0, ticket: 1.5, availableCount: 1 }, 'malformed selected answer'],
     ['a selected reply with a negative availableCount', { outcome: 'selected', seat: SEAT, seatIndex: 0, ticket: 1, availableCount: -1 }, 'malformed selected answer'],
+    ['a selected reply whose seat has a different model than the plan entry at its in-range index', { outcome: 'selected', seat: { ...SEAT, model: 'other-model' }, seatIndex: 0, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
+    ['a selected reply whose seat has a different tool than the plan entry at its in-range index', { outcome: 'selected', seat: { ...SEAT, tool: 'agy' }, seatIndex: 0, ticket: 1, availableCount: 1 }, 'malformed selected answer'],
   ])('rejects and writes nothing for %s', async (_title, reply, expected) => {
     const placeFrozenBrief = vi.fn(async () => {
       throw new Error('must not place');

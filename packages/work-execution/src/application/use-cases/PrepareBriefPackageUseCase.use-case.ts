@@ -1021,6 +1021,28 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       ) {
         return { outcome: 'rejected', reason: 'seat commit returned a malformed selected answer: the seat must carry a model with a non-negative integer index inside the frozen plan, ticket and availableCount' };
       }
+      // SR5a-r: an in-range index alone does not tie the answer to the
+      // frozen plan — a port could return an in-range index whose seat the
+      // plan never carries. The returned seat must be the plan entry at
+      // `seatIndex`, field for field (seat id, model, tool, variant, agent,
+      // as the plan entry carries them); anything else is a malformed port
+      // answer and rejects the prepare before anything is frozen.
+      const plannedSeat = built.plan?.getSeats('first-pass')[seatIndex];
+      const samePlanSeat =
+        plannedSeat !== undefined &&
+        committed.seat.id === plannedSeat.id &&
+        committed.seat.model === plannedSeat.model &&
+        committed.seat.tool === plannedSeat.tool &&
+        committed.seat.variant === plannedSeat.variant &&
+        committed.seat.agent === plannedSeat.agent;
+      if (!samePlanSeat) {
+        return {
+          outcome: 'rejected',
+          reason:
+            'seat commit returned a malformed selected answer: the seat must be the frozen plan entry at seatIndex ' +
+            String(seatIndex),
+        };
+      }
       const seatTool = parseSeatTool(committed.seat.tool);
       if (seatTool === undefined) {
         return { outcome: 'rejected', reason: 'committed first-pass seat declares no runner tool' };
