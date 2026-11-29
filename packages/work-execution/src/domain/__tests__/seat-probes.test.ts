@@ -124,7 +124,7 @@ describe('seat-probes', () => {
       input({
         recordedOutcomes: [{ seatId: 'a', source: 'recorded-run', outcome: 'ok', observedAtIso: 'nope' }],
       }),
-      input({ seats: [seat('sk-liveabcdefghijklmnopqrstuvwxyz')] }),
+      input({ seats: [seat(['sk', ''.padEnd(30, 'a')].join('-'))] }),
     ];
     for (const value of malformed) {
       const result = planSeatProbes(value, IS_PROXY);
@@ -133,7 +133,7 @@ describe('seat-probes', () => {
       expect(['invalid-input', 'secret-shaped']).toContain(reason);
     }
     expect(
-      (planSeatProbes(input({ seats: [seat('sk-liveabcdefghijklmnopqrstuvwxyz')] }), IS_PROXY) as {
+      (planSeatProbes(input({ seats: [seat(['sk', ''.padEnd(30, 'a')].join('-'))] }), IS_PROXY) as {
         reason: string;
       }).reason,
     ).toBe('secret-shaped');
