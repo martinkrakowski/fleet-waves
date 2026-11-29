@@ -383,6 +383,39 @@ describe('composed organisation root isolation (FC4B)', () => {
     expect(setGetterCalls).toBe(0);
   });
 
+  it('refuses a Proxy used as a prototype with proxy-detected without running its getPrototypeOf trap', () => {
+    let trapCalls = 0;
+    const hostilePrototype = new Proxy(
+      {},
+      {
+        getPrototypeOf: () => {
+          trapCalls += 1;
+          return null;
+        },
+        get: () => {
+          trapCalls += 1;
+          return undefined;
+        },
+      },
+    );
+    const child = Object.create(hostilePrototype) as object;
+    expect(walkRepositoryInstances({ child }, isProxy)).toEqual({
+      ok: false,
+      reason: 'proxy-detected',
+    });
+    expect(trapCalls).toBe(0);
+  });
+
+  it('walks an object inheriting Map.prototype without a Map slot as a plain node instead of throwing', () => {
+    const impostor = Object.create(Map.prototype) as object;
+    expect(walkRepositoryInstances({ impostor }, isProxy)).toEqual({
+      ok: true,
+      instances: [],
+      visitedCount: 2,
+      truncatedAtDepth: false,
+    });
+  });
+
   it('terminates cleanly on cyclic object graphs using the visited set', () => {
     const a: Record<string, unknown> = { name: 'a' };
     const b: Record<string, unknown> = { name: 'b' };

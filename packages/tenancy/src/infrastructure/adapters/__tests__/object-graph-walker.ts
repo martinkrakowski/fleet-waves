@@ -167,6 +167,47 @@ interface WalkQueueEntry {
   readonly depth: number;
 }
 
+/** Longest prototype chain the screen will follow. */
+const MAX_PROTOTYPE_CHAIN = 64;
+
+/**
+ * True when a node's prototype chain holds a Proxy (or is longer than
+ * `MAX_PROTOTYPE_CHAIN`), which `instanceof` would otherwise reach through a
+ * `getPrototypeOf` trap. The node itself is already known not to be a Proxy,
+ * so reading its prototype runs no trap; each link is checked with `isProxy`
+ * before it is read in turn. Cost bound: O(MAX_PROTOTYPE_CHAIN).
+ */
+function hasHostilePrototypeChain(node: object, isProxy: IsProxy): boolean {
+  let current: object | null = Object.getPrototypeOf(node);
+  for (let hops = 0; current !== null; hops += 1) {
+    if (hops >= MAX_PROTOTYPE_CHAIN || isProxy(current)) {
+      return true;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return false;
+}
+
+/** True only for a node with a genuine Map internal slot; never throws. */
+function isRealMap(node: object): node is Map<unknown, unknown> {
+  try {
+    Map.prototype.has.call(node, undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True only for a node with a genuine Set internal slot; never throws. */
+function isRealSet(node: object): node is Set<unknown> {
+  try {
+    Set.prototype.has.call(node, undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A walkable node is a non-null object or function. Cost bound: O(1). */
 function isNode(candidate: unknown): candidate is object {
   return (
@@ -262,6 +303,9 @@ export function walkRepositoryInstances(
   while (queue.length > 0) {
     const entry = queue.shift() as WalkQueueEntry;
     const { node, depth } = entry;
+    if (hasHostilePrototypeChain(node, isProxy)) {
+      return { ok: false, reason: 'proxy-detected' };
+    }
     if (activePredicates.some((predicate) => predicate(node) === true)) {
       instances.push(node);
     }
@@ -305,8 +349,8 @@ export function walkRepositoryInstances(
     // Collection entries live in internal slots with no descriptors: Map
     // keys and values, and Set values, are offered through the same depth,
     // Proxy and budget guards as descriptor values.
-    if (node instanceof Map) {
-      for (const [key, value] of node as Map<unknown, unknown>) {
+    if (isRealMap(node)) {
+      for (const [key, value] of node) {
         for (const candidate of [key, value]) {
           if (!chargeEdge()) {
             return { ok: false, reason: 'node-budget-exhausted' };
@@ -317,8 +361,8 @@ export function walkRepositoryInstances(
           }
         }
       }
-    } else if (node instanceof Set) {
-      for (const value of node as Set<unknown>) {
+    } else if (isRealSet(node)) {
+      for (const value of node) {
         if (!chargeEdge()) {
           return { ok: false, reason: 'node-budget-exhausted' };
         }
