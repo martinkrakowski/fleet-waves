@@ -6,6 +6,7 @@
  * ordering and expiry semantics.
  */
 
+import { containsSecretShape } from '@fleet/shared';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -159,13 +160,19 @@ describe('readRunClaimRequest', () => {
   });
 
   it('refuses empty, untrimmed, oversized and secret-shaped ids with invalid-request', () => {
-    for (const claimerId of ['', ' spaced ', 'x'.repeat(257), 'ghp_secretshapevalue123456']) {
+    // Assembled at runtime so no credential-shaped literal appears in source;
+    // each piece alone is inert, the joined value matches containsSecretShape.
+    const githubTokenShaped = ['ghp_', 'secretshapevalu', 'e123456'].join('');
+    const openaiKeyShaped = ['sk-live-', 'abcdefgh01234', '567890'].join('');
+    expect(containsSecretShape(githubTokenShaped)).toBe(true);
+    expect(containsSecretShape(openaiKeyShaped)).toBe(true);
+    for (const claimerId of ['', ' spaced ', 'x'.repeat(257), githubTokenShaped]) {
       expect(readRunClaimRequest({ ...VALID_REQUEST, claimerId })).toEqual({
         ok: false,
         reason: 'invalid-request',
       });
     }
-    for (const claimId of ['', ' spaced ', 'x'.repeat(257), 'sk-live-abcdefgh01234567890']) {
+    for (const claimId of ['', ' spaced ', 'x'.repeat(257), openaiKeyShaped]) {
       expect(readRunClaimRequest({ ...VALID_REQUEST, claimId })).toEqual({
         ok: false,
         reason: 'invalid-request',
