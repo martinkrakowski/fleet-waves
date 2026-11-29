@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-30_tier2-speed",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-30_tier2-speed-plan.md",
+  "featureSet": {
+    "id": "speed",
+    "title": "Speed"
+  },
+  "lanes": [
+    {
+      "laneId": "S1",
+      "scope": "Before a Tier 2 lane is dispatched, a read-only pass reviews the brief's design section only (contracts, keys, invariants, the facts it cites, and which integration behaviour unit tests cannot see), not its prose; the same checklist applies to Tier 1 with the lighter reviewer seats (SP-D1)",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [],
+      "decisions": [
+        "SP-D1"
+      ]
+    },
+    {
+      "laneId": "S2",
+      "scope": "In scripts/lane-diff-check.sh, run each protected-path pattern once over the whole candidate list (grep -E over the list file, with the dependency-manifest exemption as a second pass) instead of spawning processes per path; keep the per-file loop only for the secret scan, which already skips",
+      "packages": [
+        "docs"
+      ],
+      "tier": 2,
+      "after": [
+        "S1"
+      ]
+    },
+    {
+      "laneId": "S3",
+      "scope": "The gate is split in two: static checks first (build, typecheck, lint, architecture lint, generated-code sync check); the first review starts as soon as they pass, its prompt carrying those results as trusted facts and stating that the slow checks are still running; slow checks (unit tests, the ssh",
+      "packages": [
+        "docs",
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "S2"
+      ],
+      "decisions": [
+        "SP-D4"
+      ]
+    },
+    {
+      "laneId": "S4",
+      "scope": "A duplicated-code check with SonarCloud's threshold on the changed files, in the lane gate and in .github/workflows/gate.yml; reviewer briefs say \"no copies over N lines\"",
+      "packages": [
+        "docs"
+      ],
+      "tier": 2,
+      "after": [
+        "S3"
+      ]
+    },
+    {
+      "laneId": "S5",
+      "scope": "The macOS verification starts when CI starts on the head of the train, not after it; while PR N is in CI, PR N+1 is updated onto N's merged result candidate so its CI can start the moment N merges (speculative; discarded if N fails)",
+      "packages": [
+        "docs"
+      ],
+      "tier": 2,
+      "after": [
+        "S4"
+      ],
+      "decisions": [
+        "SP-D3"
+      ]
+    },
+    {
+      "laneId": "S6",
+      "scope": "A known flaky e2e scenario can be marked quarantined until a date (with an issue reference); a quarantined scenario still runs and reports, but its failure does not fail CI; when the date passes, CI fails loudly until the marker is removed or renewed. No automatic retries",
+      "packages": [
+        "docs"
+      ],
+      "tier": 2,
+      "after": [
+        "S4"
+      ],
+      "decisions": [
+        "SP-D2"
+      ]
+    },
+    {
+      "laneId": "S7",
+      "scope": "For every lane, record: fix rounds; escaped defects by the stage that caught them (review, pre-merge pass, CI or macOS, after merge); scope findings from the diff check; lane, gate, review, CI and train wait times; model cost. Hand-run lanes append a row to the orchestrator's lane log; conducted",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    }
+  ],
+  "decisions": [
+    {
+      "id": "SP-D1",
+      "question": "Who reviews Tier 2 briefs before dispatch",
+      "default": "The pre-merge review seat reads the design section for Tier 2; the lighter review seats cover Tier 1 (as recommended)",
+      "state": "decided"
+    },
+    {
+      "id": "SP-D2",
+      "question": "Flakes: one automatic retry or a quarantine with expiry",
+      "default": "Quarantine with expiry, no retries",
+      "state": "decided"
+    },
+    {
+      "id": "SP-D3",
+      "question": "Speculative pre-update of the next PR (S5b)",
+      "default": "Yes, discarding on failure",
+      "state": "decided"
+    },
+    {
+      "id": "SP-D4",
+      "question": "Split gate with the review beside the slow checks, in the conductor",
+      "default": "Scripts now, conductor after the wide run",
+      "state": "decided"
+    },
+    {
+      "id": "SP-D5",
+      "question": "Duplication tool",
+      "default": "The SonarCloud rule's threshold, run locally",
+      "state": "decided"
+    },
+    {
+      "id": "SP-D6",
+      "question": "Order",
+      "default": "S1, S2, S3, S4, then S5 and S6, with S7 from the start",
+      "state": "decided"
+    }
+  ]
+}

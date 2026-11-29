@@ -57,6 +57,7 @@ export * from "./InMemoryReaperFindingRepositoryAdapter.adapter.js";
 export * from "./InMemoryRunClaimAdapter.adapter.js";
 export * from "./InMemoryRunTelemetryMarkAdapter.adapter.js";
 export * from "./JevMergeVetoAdapter.adapter.js";
+export * from "./KillallDrillRecordAdapter.adapter.js";
 export * from "./KillallHaltMarkerAdapter.adapter.js";
 export * from "./KillallStopAgentUnavailableAdapter.adapter.js";
 export * from "./KillallTrainPauseAdapter.adapter.js";
