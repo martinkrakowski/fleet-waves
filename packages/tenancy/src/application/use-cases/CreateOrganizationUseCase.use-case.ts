@@ -36,7 +36,7 @@ import type {
 export interface CreateOrganizationDependencies {
   readonly organizationRepository: OrganizationRepositoryPort;
   readonly admissionGateReader: AdmissionGateReaderPort;
-  readonly isProxy?: IsProxy;
+  readonly isProxy: IsProxy;
 }
 
 /** A minimal local type for the FC3K decider, so no pre-FC3K typing blocks the call. */
@@ -138,7 +138,7 @@ export class CreateOrganizationUseCase {
         // `then` value. The detector is consulted before `instanceof
         // Promise` too, because `instanceof` walks the prototype chain and
         // would invoke a Proxy's `getPrototypeOf` trap.
-        const detector = this.deps.isProxy ?? (() => false);
+        const detector = this.deps.isProxy;
         rawGate = detector(called)
           ? called
           : called instanceof Promise || isAwaitablePromise(called, detector)
@@ -151,7 +151,7 @@ export class CreateOrganizationUseCase {
         return { status: 'refused', reason: 'gate-unreadable' };
       }
       // 4. Decide on the raw gate; the decider snapshots it itself.
-      const decision = decide(record.organizationId, rawGate, this.deps.isProxy ?? (() => false));
+      const decision = decide(record.organizationId, rawGate, this.deps.isProxy);
       if (!decision.admitted) {
         if (decision.reason === 'gate-closed') {
           return { status: 'refused', reason: 'gate-closed' };
