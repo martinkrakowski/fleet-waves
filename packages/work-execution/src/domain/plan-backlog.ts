@@ -16,7 +16,9 @@
  * - `'reviewed'` comes only from a `brief` declaration outcome `'reviewed'`
  *   and is display-only: it never clears a brief guard and never dispatches.
  * - A `brief` declaration outcome `'failed'` stays at `'drafted'` (or
- *   `'no-brief-recorded'` when no brief path exists) with `briefFailed: true`.
+ *   `'no-brief-recorded'` when no brief path exists) with `briefFailed: true`
+ *   — never promoted to `'reviewed'`, and never promoted to `'dispatched'`
+ *   by a started or in-flight card.
  * - `brief === null` with no brief declaration and no `'read'` brief read is
  *   `'no-brief-recorded'` — displayed as "no brief recorded", never "needed".
  *
@@ -118,8 +120,8 @@ export interface BacklogLaneEntry {
   /** True when a brief read with outcome `'read'` exists for the lane. */
   readonly briefRead: boolean;
   readonly blocked: boolean;
-  /** The unresolved `after` blockers, in `lane.after` order. */
-  readonly blockers: readonly BacklogBlocker[];
+  /** The unresolved `after` blockers, in `lane.after` order (§5.2: `blockedBy`). */
+  readonly blockedBy: readonly BacklogBlocker[];
 }
 
 /** One plan's backlog, in plan lane order. */
@@ -214,6 +216,8 @@ const VALID_PLACEMENTS: ReadonlySet<string> = new Set([
 const PLANNED_LANE_STATUSES: ReadonlySet<string> = new Set(PLANNED_LANE_STATUS_VALUES);
 const BOARD_SOURCES_SET: ReadonlySet<string> = new Set(BOARD_SOURCES);
 
+const DECISION_STATES: ReadonlySet<string> = new Set(['open', 'decided']);
+
 type PlainRecord = Record<string, unknown>;
 
 /** `true` when the record's own keys include a prototype-polluting name. */
@@ -252,6 +256,15 @@ function isPlainRef(value: unknown): value is PlainRecord {
   return isPlainRecordObject(value) && !hasPollutingKey(value as PlainRecord);
 }
 
+/** An array whose every element is a string. */
+function isStringArray(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false;
+  for (const entry of value) {
+    if (typeof entry !== 'string') return false;
+  }
+  return true;
+}
+
 /** A `LaneRef` shape: a plan lane or a work order. */
 function readLaneRef(value: unknown): LaneRef | null {
   if (!isPlainRef(value)) return null;
@@ -269,49 +282,42 @@ function readLaneRef(value: unknown): LaneRef | null {
   return null;
 }
 
+/** The top-level optional keys that may read as explicitly `undefined`. */
+const OPTIONAL_INPUT_PATHS: ReadonlySet<string> = new Set(['declarations', 'briefReads']);
+
 /**
- * A trap-free, getter-free shallow view of a plain top-level record with
- * `undefined`-valued own data keys dropped, so explicitly-`undefined`
- * optional inputs (`declarations`, `briefReads`) read as omitted instead of
- * tripping the snapshot's `unsupported-type`. Only the detector, the
- * prototype read, `Reflect.ownKeys` and property descriptors are touched —
- * no getter runs, and a top-level accessor or a symbol key is refused here
- * with the same refusal the snapshot would give. Nested values are copied
- * raw and left to the snapshot. `O(k)` over the own keys.
+ * A plain top-level record with `undefined`-valued own data keys dropped, so
+ * an explicitly-`undefined` optional input (`declarations`, `briefReads`)
+ * reads as omitted instead of tripping the snapshot's `unsupported-type`.
+ * Runs only after `snapshotPlainData` has refused the raw input at one of
+ * those two paths, and only via the prototype read, `Reflect.ownKeys` and
+ * property descriptors — no getter runs; a symbol key, an accessor or a
+ * non-enumerable property returns `null` (keeping the snapshot's refusal),
+ * and nested values are copied raw and left to the re-snapshot. `O(k)` over
+ * the own keys.
  */
-function shallowPlainCopy(value: unknown, isProxy: IsProxy):
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly reason: PlanBacklogRefusalReason } {
-  let notProxy: boolean;
-  try {
-    notProxy = isProxy(value) === false;
-  } catch {
-    return { ok: false, reason: 'unreadable-input' };
-  }
-  if (!notProxy) return { ok: false, reason: 'unreadable-input' };
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return { ok: true, value };
-  }
-  try {
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) {
-      return { ok: true, value }; // a non-plain prototype: the snapshot refuses it
+function omitUndefinedOptionals(value: unknown): { readonly value: unknown } | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  let dropped = false;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string') return null;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined
+      || descriptor.get !== undefined
+      || descriptor.set !== undefined
+      || !descriptor.enumerable) {
+      return null;
     }
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of Reflect.ownKeys(value)) {
-      if (typeof key !== 'string') return { ok: false, reason: 'invalid-input' };
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (descriptor === undefined) return { ok: false, reason: 'unreadable-input' };
-      if (descriptor.get !== undefined || descriptor.set !== undefined) {
-        return { ok: false, reason: 'unreadable-input' };
-      }
-      if (descriptor.value === undefined) continue;
-      out[key] = descriptor.value;
+    if (descriptor.value === undefined) {
+      dropped = true;
+      continue;
     }
-    return { ok: true, value: out };
-  } catch {
-    return { ok: false, reason: 'unreadable-input' };
+    out[key] = descriptor.value;
   }
+  return dropped ? { value: out } : null;
 }
 
 // --- Board validation ------------------------------------------------------
@@ -367,6 +373,29 @@ function readCard(card: unknown):
   };
 }
 
+function readColumnBuckets(columns: PlainRecord):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: PlanBacklogRefusalReason } {
+  for (const column of ['done', 'waiting', 'inFlight', 'queued']) {
+    if (!isPlainRef(columns[column])) return { ok: false, reason: 'invalid-record' };
+  }
+  const done = columns['done'] as PlainRecord;
+  if (!Array.isArray(done['entries'])
+    || typeof done['hiddenByWindow'] !== 'number'
+    || !Array.isArray(done['notRead'])) {
+    return { ok: false, reason: 'invalid-record' };
+  }
+  for (const column of ['waiting', 'inFlight', 'queued'] as const) {
+    const bucket = columns[column] as PlainRecord;
+    // `waiting` holds `entries`; `inFlight` and `queued` hold `keys`.
+    if (!Array.isArray(bucket['entries']) && !Array.isArray(bucket['keys'])) {
+      return { ok: false, reason: 'invalid-record' };
+    }
+    if (!Array.isArray(bucket['notRead'])) return { ok: false, reason: 'invalid-record' };
+  }
+  return { ok: true };
+}
+
 function readBoard(value: unknown):
   | { readonly ok: true; readonly board: ValidatedBoard }
   | { readonly ok: false; readonly reason: PlanBacklogRefusalReason } {
@@ -374,8 +403,29 @@ function readBoard(value: unknown):
   if (value['schemaVersion'] !== WORK_BOARD_SCHEMA_VERSION) {
     return { ok: false, reason: 'invalid-record' };
   }
-  if (typeof value['readAtIso'] !== 'string' || typeof value['complete'] !== 'boolean') {
+  if (typeof value['readAtIso'] !== 'string' || typeof value['doneCutoffIso'] !== 'string'
+    || typeof value['complete'] !== 'boolean') {
     return { ok: false, reason: 'invalid-record' };
+  }
+  // `policy` (WB6p): a plain record; every threshold present must be a
+  // finite number, so a malformed policy record is invalid, never defaulted.
+  const policy = value['policy'];
+  if (!isPlainRef(policy)) return { ok: false, reason: 'invalid-record' };
+  for (const key of ['forgeStaleMinutes', 'declarationTtlMinutes', 'doneWindowDays']) {
+    const bound = policy[key];
+    if (bound !== undefined && (typeof bound !== 'number' || !Number.isFinite(bound))) {
+      return { ok: false, reason: 'invalid-record' };
+    }
+  }
+  // `columns`: every column bucket present with its own entry shape.
+  const columns = value['columns'];
+  if (!isPlainRef(columns)) return { ok: false, reason: 'invalid-record' };
+  const buckets = readColumnBuckets(columns);
+  if (!buckets.ok) return buckets;
+  // `ownerItems`: open entries only, each a plain record.
+  if (!Array.isArray(value['ownerItems'])) return { ok: false, reason: 'invalid-record' };
+  for (const entry of value['ownerItems']) {
+    if (!isPlainRef(entry)) return { ok: false, reason: 'invalid-record' };
   }
   const sources = value['sources'];
   if (sources === undefined) return { ok: false, reason: 'invalid-record' };
@@ -448,6 +498,20 @@ function readPlanLane(value: unknown):
   if (typeof brief === 'string' && brief.length > MAX_BACKLOG_PATH_LENGTH) {
     return { ok: false, reason: 'limit-exceeded' };
   }
+  // Former ids, scope, packages, shared files and decision refs are required
+  // fields of a plan lane: missing or malformed is a record, never a default.
+  const aliases = value['aliases'];
+  if (aliases === undefined) return { ok: false, reason: 'invalid-record' };
+  if (!isStringArray(aliases)) return { ok: false, reason: 'invalid-input' };
+  for (const alias of aliases) {
+    if (!isNonEmptyId(alias)) return { ok: false, reason: 'invalid-record' };
+  }
+  if (typeof value['scope'] !== 'string') return { ok: false, reason: 'invalid-record' };
+  for (const key of ['packages', 'sharedFiles', 'decisions']) {
+    const list = value[key];
+    if (list === undefined) return { ok: false, reason: 'invalid-record' };
+    if (!isStringArray(list)) return { ok: false, reason: 'invalid-input' };
+  }
   const after = value['after'];
   if (after === undefined) return { ok: false, reason: 'invalid-record' };
   if (!Array.isArray(after)) return { ok: false, reason: 'invalid-input' };
@@ -474,6 +538,33 @@ function readPlanFact(value: unknown):
   const revision = value['revision'];
   if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) {
     return { ok: false, reason: 'invalid-record' };
+  }
+  // Plan-level decisions and the exclusive order are required fields.
+  const decisions = value['decisions'];
+  if (decisions === undefined) return { ok: false, reason: 'invalid-record' };
+  if (!Array.isArray(decisions)) return { ok: false, reason: 'invalid-input' };
+  for (const entry of decisions) {
+    if (!isPlainRef(entry)) return { ok: false, reason: 'invalid-record' };
+    if (!isNonEmptyId(entry['id'])) return { ok: false, reason: 'invalid-record' };
+    if (!DECISION_STATES.has(entry['state'] as string)) {
+      return { ok: false, reason: 'unknown-state' };
+    }
+  }
+  const exclusiveOrder = value['exclusiveOrder'];
+  if (exclusiveOrder === undefined) return { ok: false, reason: 'invalid-record' };
+  if (!Array.isArray(exclusiveOrder)) return { ok: false, reason: 'invalid-input' };
+  for (const entry of exclusiveOrder) {
+    if (!isPlainRef(entry)) return { ok: false, reason: 'invalid-record' };
+    const file = entry['file'];
+    if (typeof file !== 'string' || file.length === 0 || file.length > MAX_BACKLOG_PATH_LENGTH) {
+      return { ok: false, reason: 'invalid-record' };
+    }
+    const lanes = entry['lanes'];
+    if (lanes === undefined) return { ok: false, reason: 'invalid-record' };
+    if (!isStringArray(lanes)) return { ok: false, reason: 'invalid-input' };
+    for (const lane of lanes) {
+      if (!isNonEmptyId(lane)) return { ok: false, reason: 'invalid-record' };
+    }
   }
   const lanes = value['lanes'];
   if (lanes === undefined) return { ok: false, reason: 'invalid-record' };
@@ -550,9 +641,26 @@ function compareIds(a: string, b: string): number {
  * required parameter with no default: there is no fallback detector.
  */
 export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanBacklogResult {
-  const shallow = shallowPlainCopy(input, isProxy);
-  if (!shallow.ok) return { ok: false, reason: shallow.reason };
-  const snapshot = snapshotPlainData(shallow.value, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
+  // First step, always: the bounded snapshot over the raw input — nothing
+  // copies or inspects the root before it, so a Proxy is refused with zero
+  // traps, an own getter/setter is refused by descriptor without running, a
+  // non-enumerable property by its descriptor, and a non-plain prototype
+  // before any domain code sees the value.
+  let snapshot = snapshotPlainData(input, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
+  if (!snapshot.ok
+    && snapshot.reason === 'unsupported-type'
+    && snapshot.path !== null
+    && OPTIONAL_INPUT_PATHS.has(snapshot.path)) {
+    // A top-level optional carrying a value the snapshot cannot represent:
+    // if it is the literal `undefined` — an own, enumerable, non-accessor
+    // data property, checked by descriptor — the optional reads as omitted;
+    // anything else (a function, an accessor, a symbol key) keeps the
+    // snapshot's refusal.
+    const pruned = omitUndefinedOptionals(input);
+    if (pruned !== null) {
+      snapshot = snapshotPlainData(pruned.value, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
+    }
+  }
   if (!snapshot.ok) {
     return { ok: false, reason: refusalFromSnapshot(snapshot.reason) };
   }
@@ -654,6 +762,16 @@ export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanB
     }
   }
   for (const card of board.lanes) {
+    // Every identifier of the card's own reference is scanned, not just the
+    // denormalised display fields: a secret-shaped `ref.projectId`,
+    // `ref.planId`, `ref.laneId` or `ref.workOrderId` is refused too.
+    if (card.ref.kind === 'plan') {
+      if (isSecret(card.ref.projectId) || isSecret(card.ref.planId) || isSecret(card.ref.laneId)) {
+        return { ok: false, reason: 'secret-shaped' };
+      }
+    } else if (isSecret(card.ref.projectId) || isSecret(card.ref.workOrderId)) {
+      return { ok: false, reason: 'secret-shaped' };
+    }
     if (isSecret(card.projectId)) return { ok: false, reason: 'secret-shaped' };
     if (card.planId !== null && isSecret(card.planId)) return { ok: false, reason: 'secret-shaped' };
   }
@@ -698,50 +816,50 @@ export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanB
       // --- stage ---
       let stage: BacklogStage;
       let briefFailed = false;
+      const declaration = briefDeclarations.get(key);
+      const hasBriefPath = lane.brief !== null;
+      const hasReadBrief = readBriefLanes.has(key);
       const dispatched = card !== undefined
         && (card.started === true || card.placement === 'in-flight' || card.placement === 'done');
-      if (dispatched) {
+      if (declaration !== undefined && declaration.outcome === 'failed') {
+        // A failed brief declaration never promotes: not to `'reviewed'` and
+        // not to `'dispatched'`, not even past a started or in-flight card.
+        stage = hasBriefPath ? 'drafted' : 'no-brief-recorded';
+        briefFailed = true;
+      } else if (dispatched) {
         stage = 'dispatched';
+      } else if (declaration !== undefined && declaration.outcome === 'reviewed') {
+        stage = 'reviewed';
+      } else if (declaration !== undefined
+        && (declaration.outcome === 'in-review' || declaration.outcome === 'changes-requested')) {
+        stage = 'edited';
+      } else if (hasBriefPath || hasReadBrief
+        || (declaration !== undefined
+          && (declaration.outcome === 'writing' || declaration.outcome === 'written'))) {
+        stage = 'drafted';
       } else {
-        const declaration = briefDeclarations.get(key);
-        const hasBriefPath = lane.brief !== null;
-        const hasReadBrief = readBriefLanes.has(key);
-        if (declaration !== undefined && declaration.outcome === 'reviewed') {
-          stage = 'reviewed';
-        } else if (declaration !== undefined && declaration.outcome === 'failed') {
-          stage = hasBriefPath ? 'drafted' : 'no-brief-recorded';
-          briefFailed = true;
-        } else if (declaration !== undefined
-          && (declaration.outcome === 'in-review' || declaration.outcome === 'changes-requested')) {
-          stage = 'edited';
-        } else if (hasBriefPath || hasReadBrief
-          || (declaration !== undefined
-            && (declaration.outcome === 'writing' || declaration.outcome === 'written'))) {
-          stage = 'drafted';
-        } else {
-          stage = 'no-brief-recorded';
-        }
+        stage = 'no-brief-recorded';
       }
 
       // --- blockers ---
-      const blockers: BacklogBlocker[] = [];
+      const blockedBy: BacklogBlocker[] = [];
       for (const ref of lane.after) {
         const predecessor = lanesByPlanLane.get(laneKey(ref.projectId, ref.planId, ref.laneId));
         if (predecessor === undefined) {
-          blockers.push({ ref, reason: 'after-unresolved' });
+          blockedBy.push({ ref, reason: 'after-unresolved' });
           continue;
         }
         const predecessorCard = cardsByLane.get(laneKey(ref.projectId, ref.planId, ref.laneId));
         if (predecessor.status === 'dropped'
           || (predecessorCard !== undefined && predecessorCard.placement === 'dropped')) {
-          blockers.push({ ref, reason: 'after-dropped' });
+          blockedBy.push({ ref, reason: 'after-dropped' });
           continue;
         }
         if (predecessorCard === undefined || predecessorCard.placement !== 'done') {
-          blockers.push({ ref, reason: 'after-not-done' });
+          blockedBy.push({ ref, reason: 'after-not-done' });
         }
       }
-      activeBlockers += blockers.length;
+      activeBlockers += blockedBy.length;
 
       // --- placement (for progress) ---
       const placement: BoardPlacement = card !== undefined
@@ -759,8 +877,8 @@ export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanB
         stage,
         briefFailed,
         briefRead: readBriefLanes.has(key),
-        blocked: blockers.length > 0,
-        blockers,
+        blocked: blockedBy.length > 0,
+        blockedBy,
       });
     }
     entries.push({

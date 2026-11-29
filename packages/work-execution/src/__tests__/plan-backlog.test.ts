@@ -26,7 +26,7 @@ type BacklogEntry = {
   briefFailed: boolean;
   briefRead: boolean;
   blocked: boolean;
-  blockers: { ref: { laneId: string }; reason: string }[];
+  blockedBy: { ref: { laneId: string }; reason: string }[];
 };
 type Progress = {
   done: number; inFlight: number; waiting: number; queued: number;
@@ -266,6 +266,17 @@ describe('derivePlanBacklog', () => {
     expect(withoutPath.briefFailed).toBe(true);
     expect(withoutPath.stage).not.toBe('reviewed');
     expect(withoutPath.stage).not.toBe('dispatched');
+
+    // A failed declaration never promotes to dispatched, even past a started
+    // in-flight card: failure takes precedence over dispatch.
+    const withStartedCard = expectOk(derive(input({
+      board: board([planCard('l1', { started: true, placement: 'in-flight' })]),
+      plans: [planFact([planLane({ brief: 'b.md' })])],
+      declarations: [briefDeclaration('l1', 'failed')],
+    }))).backlog.plans[0]!.lanes[0]!;
+    expect(withStartedCard.stage).toBe('drafted');
+    expect(withStartedCard.briefFailed).toBe(true);
+    expect(withStartedCard.stage).not.toBe('dispatched');
   });
 
   it('carries after blockers: after-not-done, after-dropped, after-unresolved', () => {
@@ -292,7 +303,7 @@ describe('derivePlanBacklog', () => {
     const lanes = result.backlog.plans[0]!.lanes;
     const target = lanes.find((lane) => lane.laneId === 'target')!;
     expect(target.blocked).toBe(true);
-    expect(target.blockers).toEqual([
+    expect(target.blockedBy).toEqual([
       { ref: { projectId: P, planId: PLAN, laneId: 'queued-lane' }, reason: 'after-not-done' },
       { ref: { projectId: P, planId: PLAN, laneId: 'drop-lane' }, reason: 'after-dropped' },
       { ref: { projectId: P, planId: PLAN, laneId: 'missing-lane' }, reason: 'after-unresolved' },
@@ -386,6 +397,31 @@ describe('derivePlanBacklog', () => {
     delete cardMissingStarted['started'];
     expect(derive(input({ board: board([cardMissingStarted]) })))
       .toEqual({ ok: false, reason: 'invalid-record' });
+  });
+
+  it('refuses records missing required board, plan, or lane fields', () => {
+    // Board: policy, columns, ownerItems.
+    for (const key of ['policy', 'columns', 'ownerItems', 'doneCutoffIso']) {
+      const missing = board();
+      delete missing[key];
+      expect(derive(input({ board: missing }))).toEqual({ ok: false, reason: 'invalid-record' });
+    }
+    const badColumns = board();
+    badColumns['columns'] = { ...badColumns['columns'] as Record<string, unknown>, queued: {} };
+    expect(derive(input({ board: badColumns }))).toEqual({ ok: false, reason: 'invalid-record' });
+    // Plan: decisions and exclusiveOrder.
+    for (const key of ['decisions', 'exclusiveOrder']) {
+      const missing = planFact([planLane()]);
+      delete missing[key];
+      expect(derive(input({ plans: [missing] }))).toEqual({ ok: false, reason: 'invalid-record' });
+    }
+    // Lane: aliases, scope, packages, sharedFiles, decisions.
+    for (const key of ['aliases', 'scope', 'packages', 'sharedFiles', 'decisions']) {
+      const lane = planLane();
+      delete lane[key];
+      expect(derive(input({ plans: [planFact([lane])] })))
+        .toEqual({ ok: false, reason: 'invalid-record' });
+    }
   });
 
   it('refuses proxy with zero traps, throwing getter without invoking it, and non-function detector', () => {
@@ -500,6 +536,15 @@ describe('derivePlanBacklog', () => {
 
     expect(derive(input({ plans: [planFact([planLane()], { projectId: 'sk-abcdefghijklmnopqrst' })] })))
       .toEqual({ ok: false, reason: 'secret-shaped' });
+
+    // A secret-shaped identifier on a card's own reference is refused too,
+    // not only the card's display fields.
+    expect(derive(input({
+      board: board([planCard('clean-lane', {
+        ref: { kind: 'plan', projectId: P, planId: PLAN, laneId: 'xoxa-abcdefghij' },
+      })]),
+      plans: [planFact([planLane({ laneId: 'clean-lane' })])],
+    }))).toEqual({ ok: false, reason: 'secret-shaped' });
 
     // The canonical seventeen: a home-credential-shaped brief path.
     expect(derive(input({ plans: [planFact([planLane({ brief: 'x /home/me/.ssh/id_rsa' })])] })))
