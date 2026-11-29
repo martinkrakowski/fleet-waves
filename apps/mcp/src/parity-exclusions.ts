@@ -745,6 +745,7 @@ export const PARITY_EXCLUSIONS: readonly ParityExclusion[] = [
   // operate scope — stewardship writes; tools land with FVM4.
   excluded("POST", "/v1/attempts/:id/artifacts", "FVM4", "artifact"),
   excluded("POST", "/v1/attempts/:id/notes", "FVM4", "attempt-note"),
+  excluded("POST", "/v1/owner-items", "FVM4", "owner-item-create"),
   excluded("POST", "/v1/owner-items/:id/resolution", "FVM4", "owner-item"),
   excluded("POST", "/v1/verifications", "FVM4", "verification"),
   excluded("POST", "/v1/verifications/:id/receipt", "FVM4", "verification-receipt"),
