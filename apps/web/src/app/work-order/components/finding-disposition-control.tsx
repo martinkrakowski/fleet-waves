@@ -147,6 +147,22 @@ export function FindingDispositionControl({
       });
       return;
     }
+    // Persist the pending attempt BEFORE sending: a reload or close while the
+    // request is in flight must still find the lock. A definite outcome
+    // clears it; if it cannot be stored, nothing is sent.
+    if (
+      !writeDispositionLock(
+        findingId,
+        { attemptId: id, assessmentId },
+        window.sessionStorage,
+      )
+    ) {
+      setOpen(false);
+      setRefusal(
+        "This browser tab could not record the pending submission, so nothing was sent.",
+      );
+      return;
+    }
     setSubmitting(true);
     let parsed: DispositionResponseParse;
     let result: PostWriteOperationResult;
@@ -192,11 +208,6 @@ export function FindingDispositionControl({
       // its attempt id, so a reload or a remount cannot mint a new id and
       // append a duplicate disposition.
       setOutcomeUnknown(true);
-      writeDispositionLock(
-        findingId,
-        { attemptId: id, assessmentId },
-        window.sessionStorage,
-      );
       setOutcome({
         tone: "danger",
         title: "The disposition outcome is unknown",
@@ -212,7 +223,7 @@ export function FindingDispositionControl({
         detail: parsed.reason,
       });
     }
-    if (parsed.kind === "recorded") {
+    if (parsed.kind === "recorded" || parsed.kind === "unknown") {
       // The record may have changed server-side; re-read it, never patch it.
       void router.refresh();
     }

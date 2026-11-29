@@ -276,6 +276,25 @@ describe("disposition unknown-outcome lock persistence", () => {
     expect(storage.map.has(dispositionLockKey("finding-1"))).toBe(true);
   });
 
+  it("reports whether the lock was stored", () => {
+    const record = { attemptId: "a", assessmentId: "as-1" };
+    expect(writeDispositionLock("finding-1", record, memoryStorage())).toBe(true);
+    expect(writeDispositionLock("finding-1", record, null)).toBe(false);
+    expect(
+      writeDispositionLock(
+        "finding-1",
+        record,
+        {
+          getItem: () => null,
+          setItem: () => {
+            throw new Error("quota");
+          },
+          removeItem: () => undefined,
+        },
+      ),
+    ).toBe(false);
+  });
+
   it("reads as no lock when the store is null, empty, or malformed", () => {
     expect(readDispositionLock("finding-1", null)).toBeNull();
     expect(readDispositionLock("finding-1", memoryStorage())).toBeNull();
@@ -339,12 +358,11 @@ describe("parseDispositionResponse", () => {
     });
   });
 
-  it("returns typed error for 401, 403, 501, 500 and unexpected HTTP statuses", () => {
+  it("returns typed error for 401, 403, 501 and unexpected HTTP statuses", () => {
     for (const [status, needle] of [
       [401, "401"],
       [403, "403"],
       [501, "501"],
-      [500, "500"],
       [418, "418"],
     ] as const) {
       const parsed = parseDispositionResponse(status, null);
@@ -361,14 +379,20 @@ describe("parseDispositionResponse", () => {
     if (notImplemented.kind === "error") {
       expect(notImplemented.reason).toContain("NOT_IMPLEMENTED");
     }
-    const internal = parseDispositionResponse(500, {
-      code: "INTERNAL_ERROR",
-      result: null,
-    });
-    expect(internal.kind).toBe("error");
-    if (internal.kind === "error") {
-      expect(internal.reason).toContain("INTERNAL_ERROR");
+  });
+
+  it("reports a 5xx answer as unknown, since the write may have committed", () => {
+    for (const status of [500, 502, 503, 504]) {
+      const parsed = parseDispositionResponse(status, {
+        code: "INTERNAL_ERROR",
+        result: null,
+      });
+      expect(parsed.kind).toBe("unknown");
+      if (parsed.kind === "unknown") {
+        expect(parsed.reason).toContain(String(status));
+      }
     }
+    expect(parseDispositionResponse(501, null).kind).toBe("error");
   });
 
   it("returns typed error when the transport did not answer", () => {
@@ -417,7 +441,7 @@ describe("parseDispositionResponse", () => {
   });
 
   it("keeps a non-2xx answer a typed error", () => {
-    expect(parseDispositionResponse(500, {}).kind).toBe("error");
+    expect(parseDispositionResponse(404, {}).kind).toBe("error");
   });
 });
 

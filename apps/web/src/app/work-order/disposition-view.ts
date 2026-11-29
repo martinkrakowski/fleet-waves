@@ -374,8 +374,9 @@ export function readDispositionLock(
 }
 
 /**
- * Persist the lock for a finding. Never throws: storage that refuses writes
- * (a private tab, a quota error) leaves the in-memory lock as the only one.
+ * Persist the lock for a finding. Never throws; returns false when storage
+ * refuses the write (a private tab, a quota error), so the caller can refuse
+ * to send instead of relying on an in-memory lock.
  */
 export function canPersistDispositionLock(
   storage: DispositionLockStorage,
@@ -398,14 +399,16 @@ export function writeDispositionLock(
   findingId: string,
   record: DispositionLockRecord,
   storage: DispositionLockStorage,
-): void {
+): boolean {
   if (storage === null) {
-    return;
+    return false;
   }
   try {
     storage.setItem(dispositionLockKey(findingId), JSON.stringify(record));
+    return true;
   } catch {
-    // The in-memory lock still guards this instance.
+    // The caller learns the lock was not persisted and must not send.
+    return false;
   }
 }
 
@@ -506,6 +509,14 @@ export function parseDispositionResponse(
       return {
         kind: "error",
         reason: `The disposition endpoint is not implemented on this station; the API answered ${status}${named}.`,
+      };
+    }
+    if (status >= 500) {
+      // A server-side failure can follow a committed write, so the outcome is
+      // unknown rather than "not recorded".
+      return {
+        kind: "unknown",
+        reason: `The API answered ${status}${named}${detail === null ? "" : `: ${detail}`}.`,
       };
     }
     return {

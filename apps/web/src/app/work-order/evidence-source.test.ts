@@ -42,6 +42,9 @@ describe("work-order head evidence wiring", () => {
     expect(session).toBeLessThan(post);
     expect(control).toContain("canPersistDispositionLock(window.sessionStorage)");
     expect(control.indexOf("canPersistDispositionLock(")).toBeLessThan(post);
+    const pending = control.indexOf("writeDispositionLock(");
+    expect(pending).toBeGreaterThan(0);
+    expect(pending).toBeLessThan(post);
   });
 
   it("renders the disposition control inside each finding, server-side", () => {
