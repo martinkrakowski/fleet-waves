@@ -38,11 +38,11 @@ describe("@fleet/billing scaffold", () => {
     const mod = await import("../index.js");
     expect(Object.keys(mod).sort()).toEqual([
       "DAILY_METER_MAX_ROWS",
-      "METER_READ_MODEL_MAX_DAYS",
       "MAX_ID_LENGTH",
       "MAX_NAME_LENGTH",
       "MAX_UNIT_REFS",
       "MAX_VERSIONS",
+      "METER_READ_MODEL_MAX_DAYS",
       "aggregateDailyMeter",
       "buildMeterReadModel",
       "decidePriceVersionForInstant",
