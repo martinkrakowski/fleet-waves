@@ -40,6 +40,7 @@ import {
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
 
@@ -290,6 +291,7 @@ export function buildLiveConductorDriver(
     computeDigest: sha256HexDigest,
     reconcileAttempt: execution.reconcileAttempt,
     admission,
+    isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
@@ -428,6 +430,7 @@ export function buildDryRunConductorDriver(
     computeDigest: sha256HexDigest,
     reconcileAttempt: fakes.reconcileAttempt,
     admission: fakes.admission,
+    isProxy: types.isProxy,
     newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
     dispatchAttempt: fakes.dispatchAttempt,

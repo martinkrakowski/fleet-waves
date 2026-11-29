@@ -1151,4 +1151,36 @@ describe('ResumeLaneRunUseCase GU2 bounded gate retry', () => {
     ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
     expect(gateRetryIntents(await fx.journal.listForRun(RUN_ID))).toHaveLength(0);
   });
+
+  it('GU2: resuming a gate-infrastructure park from gating mints the retry1 gate intent at the same head and round', async () => {
+    const fx = await seededGateFailedPark([], { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null });
+    expect(
+      await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_1, nowIso: NOW }),
+    ).toMatchObject({ outcome: 'resume-recorded', to: 'gating' });
+    expect(
+      await fx.resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: NOW }),
+    ).toEqual({ outcome: 'resumed', to: 'gating', key: RESUME_CLI_KEY });
+    const entries = await fx.journal.listForRun(RUN_ID);
+    expect(gateRetryIntents(entries)).toHaveLength(1);
+    expect(gateRetryIntents(entries)[0]).toMatchObject({ key: RETRY_KEY(1) });
+    expect(laneRunJournalPendingIntent(entries, RUN_ID)).toEqual({ key: RETRY_KEY(1), step: 'gate', reconciliation: 'unread' });
+    expect(laneRunGateFact(entries, RUN_ID, '0123456789ab')).toBe('pending');
+    const record = await fx.repo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+    // The retry never consumes a fix round: the run's round is unchanged.
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+  });
+
+  it('GU2: resuming past the gate retry cap refuses with gate-retry-cap-reached for a gate-infrastructure park', async () => {
+    const fx = await seededGateFailedPark(
+      [1, 2, 3],
+      { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null },
+    );
+    expect(
+      await fx.resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: ENTRY_2, nowIso: NOW }),
+    ).toEqual({ outcome: 'refused', reason: 'gate-retry-cap-reached' });
+    expect((await fx.repo.get(RUN_ID))?.parked).toMatchObject({ reason: 'gate-infrastructure', parkedFrom: 'gating' });
+    expect(gateRetryIntents(await fx.journal.listForRun(RUN_ID))).toHaveLength(3);
+  });
 });
