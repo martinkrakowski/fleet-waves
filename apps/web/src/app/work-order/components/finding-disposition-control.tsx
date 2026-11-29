@@ -16,11 +16,12 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertBox, Banner, Button, Select } from "@fleet/ui";
-import { postWriteOperation } from "../../../lib/web-session";
+import { postWriteOperation, readStoredWebSessionId } from "../../../lib/web-session";
 import type { PostWriteOperationResult } from "../../../lib/web-session";
 import {
   DISPOSITION_STATES,
   buildDispositionRequest,
+  canPersistDispositionLock,
   canDisposeOnAssessment,
   clearDispositionLock,
   confirmCopy,
@@ -109,6 +110,12 @@ export function FindingDispositionControl({
   function openConfirmation(): void {
     // Validate before anything opens: an invalid form never reaches the
     // AlertBox and never sends a request.
+    if (!canPersistDispositionLock(window.sessionStorage)) {
+      setRefusal(
+        "This browser tab cannot keep a record of an unfinished submission, so the disposition cannot be sent safely from here. Enable session storage for this tab and try again.",
+      );
+      return;
+    }
     const id = attemptId ?? mintDispositionId();
     const request = buildRequest(id);
     if (!request.ok) {
@@ -127,6 +134,17 @@ export function FindingDispositionControl({
     if (!request.ok) {
       setRefusal(request.reason);
       setOpen(false);
+      return;
+    }
+    if (readStoredWebSessionId() === null) {
+      // Nothing is sent without a session, so this is a definite refusal.
+      setOpen(false);
+      setOutcome({
+        tone: "danger",
+        title: "The disposition was not recorded",
+        detail:
+          "No web session is stored in this tab, so no request was sent. Sign in again and retry.",
+      });
       return;
     }
     setSubmitting(true);

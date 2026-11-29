@@ -377,6 +377,23 @@ export function readDispositionLock(
  * Persist the lock for a finding. Never throws: storage that refuses writes
  * (a private tab, a quota error) leaves the in-memory lock as the only one.
  */
+export function canPersistDispositionLock(
+  storage: DispositionLockStorage,
+): boolean {
+  if (storage === null) {
+    return false;
+  }
+  const key = "fleet:disposition-lock-probe";
+  try {
+    storage.setItem(key, "1");
+    const readBack = storage.getItem(key);
+    storage.removeItem(key);
+    return readBack === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function writeDispositionLock(
   findingId: string,
   record: DispositionLockRecord,
@@ -497,16 +514,18 @@ export function parseDispositionResponse(
     };
   }
 
+  // A 2xx answer means the request reached the API and may have committed, so
+  // an answer that cannot be read is an unknown outcome, never "not recorded".
   if (codeText === null) {
     return {
-      kind: "error",
-      reason: "The disposition answer was unreadable: no envelope code.",
+      kind: "unknown",
+      reason: "The API answered but the disposition answer was unreadable: no envelope code.",
     };
   }
   if (codeText !== "OK") {
     return {
-      kind: "error",
-      reason: `The disposition answer was unexpected: envelope code ${codeText}.`,
+      kind: "unknown",
+      reason: `The API answered but the disposition answer was unexpected: envelope code ${codeText}.`,
     };
   }
   if (
@@ -516,16 +535,16 @@ export function parseDispositionResponse(
     Array.isArray(result.value)
   ) {
     return {
-      kind: "error",
-      reason: "The disposition answer was unreadable: no result record.",
+      kind: "unknown",
+      reason: "The API answered but the disposition answer was unreadable: no result record.",
     };
   }
 
   const outcome = readProp(result.value, "outcome");
   if (!outcome.present || typeof outcome.value !== "string") {
     return {
-      kind: "error",
-      reason: "The disposition answer was unreadable: no outcome.",
+      kind: "unknown",
+      reason: "The API answered but the disposition answer was unreadable: no outcome.",
     };
   }
 
@@ -541,8 +560,8 @@ export function parseDispositionResponse(
 
   if (outcome.value !== "recorded") {
     return {
-      kind: "error",
-      reason: `The disposition answer was unexpected: outcome ${outcome.value}.`,
+      kind: "unknown",
+      reason: `The API answered but the disposition answer was unexpected: outcome ${outcome.value}.`,
     };
   }
 
@@ -566,9 +585,9 @@ export function parseDispositionResponse(
     revision.value < 0
   ) {
     return {
-      kind: "error",
+      kind: "unknown",
       reason:
-        "The disposition answer was unreadable: the assessment record is incomplete.",
+        "The API answered but the disposition answer was unreadable: the assessment record is incomplete.",
     };
   }
 

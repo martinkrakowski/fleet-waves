@@ -11,6 +11,7 @@ import {
   buildDispositionRequest,
   canDisposeOnAssessment,
   confirmCopy,
+  canPersistDispositionLock,
   clearDispositionLock,
   dispositionLockKey,
   mintDispositionId,
@@ -383,43 +384,64 @@ describe("parseDispositionResponse", () => {
     expect(parsed.kind).toBe("error");
   });
 
-  it("returns typed error on null, non-object, array, malformed envelope, or throwing getter", () => {
-    expect(parseDispositionResponse(200, null).kind).toBe("error");
-    expect(parseDispositionResponse(200, "nope").kind).toBe("error");
-    expect(parseDispositionResponse(200, []).kind).toBe("error");
-    expect(parseDispositionResponse(200, {}).kind).toBe("error");
-    expect(parseDispositionResponse(200, { code: "OK" }).kind).toBe("error");
-    expect(
-      parseDispositionResponse(200, { code: "INTERNAL_ERROR", result: null })
-        .kind,
-    ).toBe("error");
-    expect(
-      parseDispositionResponse(200, {
+  it("reports an unreadable 2xx answer as unknown, never as a definite failure", () => {
+    const unreadable: unknown[] = [
+      null,
+      "nope",
+      [],
+      {},
+      { code: "OK" },
+      { code: "INTERNAL_ERROR", result: null },
+      { code: "OK", result: { outcome: "recorded", assessment: {} } },
+      {
         code: "OK",
-        result: { outcome: "recorded", assessment: {} },
-      }).kind,
-    ).toBe("error");
-    expect(
-      parseDispositionResponse(200, {
-        code: "OK",
-        result: { outcome: "recorded", assessment: { id: "as-1", state: "nope", revision: 1 } },
-      }).kind,
-    ).toBe("error");
-    expect(
-      parseDispositionResponse(200, {
-        code: "OK",
-        result: { outcome: "something-else" },
-      }).kind,
-    ).toBe("error");
-    const throwing = {
-      get code(): string {
-        throw new Error("boom");
+        result: {
+          outcome: "recorded",
+          assessment: { id: "as-1", state: "nope", revision: 1 },
+        },
       },
-    };
-    const parsed = parseDispositionResponse(200, throwing);
-    expect(parsed.kind).toBe("error");
-    if (parsed.kind === "error") {
-      expect(parsed.reason).not.toBe("");
+      { code: "OK", result: { outcome: "something-else" } },
+      {
+        get code(): string {
+          throw new Error("boom");
+        },
+      },
+    ];
+    for (const payload of unreadable) {
+      const parsed = parseDispositionResponse(200, payload);
+      expect(parsed.kind).toBe("unknown");
+      if (parsed.kind === "unknown") {
+        expect(parsed.reason).not.toBe("");
+      }
     }
+  });
+
+  it("keeps a non-2xx answer a typed error", () => {
+    expect(parseDispositionResponse(500, {}).kind).toBe("error");
+  });
+});
+
+describe("disposition lock storage probe", () => {
+  it("accepts working storage and refuses null or throwing storage", () => {
+    const map = new Map<string, string>();
+    const working = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+      removeItem: (k: string) => void map.delete(k),
+    };
+    expect(canPersistDispositionLock(working)).toBe(true);
+    expect(map.size).toBe(0);
+    expect(canPersistDispositionLock(null)).toBe(false);
+    expect(
+      canPersistDispositionLock({
+        ...working,
+        setItem: () => {
+          throw new Error("quota");
+        },
+      }),
+    ).toBe(false);
+    expect(
+      canPersistDispositionLock({ ...working, setItem: () => undefined }),
+    ).toBe(false);
   });
 });
