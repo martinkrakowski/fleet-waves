@@ -265,14 +265,18 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
       return { outcome: 'appended', entry: copyEntry(stamped) };
     }
-    entries.push(stamped);
-    await writeJsonAtomically(target, entries);
+    // The mark is raised BEFORE the entry is written: a crash or write failure
+    // between the two leaves a raised mark with no entry (safe: the holder was
+    // verified current and the mark only ever refuses lower fences), never an
+    // entry recorded under a mark that did not rise.
     if (token.fence > mark.mark) {
       await writeJsonAtomically(`${target}.fence.json`, {
         version: 1,
         highWaterFence: token.fence,
       });
     }
+    entries.push(stamped);
+    await writeJsonAtomically(target, entries);
     return { outcome: 'appended', entry: copyEntry(stamped) };
   }
 
