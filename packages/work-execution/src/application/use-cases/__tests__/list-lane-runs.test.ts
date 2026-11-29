@@ -107,7 +107,7 @@ const RESERVATION: CapacityReservationRecord = {
 
 function makeHarness(passTrace?: Pick<ConductorPassTracePort, 'list'>) {
   const laneRunRepository = new LaneRunRepositoryAdapter();
-  const laneRunJournal = new LaneRunJournalAdapter();
+  const laneRunJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const halt = new ConductorHaltAdapter();
   const driverLease = new ConductorDriverLeaseAdapter();
   const attemptRepo = new AttemptRepositoryAdapter();

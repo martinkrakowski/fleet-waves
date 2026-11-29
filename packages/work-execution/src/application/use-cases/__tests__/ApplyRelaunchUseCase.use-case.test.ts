@@ -2815,7 +2815,7 @@ describe('AR3d — end-attempt transition on relaunch adopt', () => {
     const attemptRepo = new AttemptRepositoryAdapter();
     const workOrderRepo = new WorkOrderRepositoryAdapter();
     const runRepo = new LaneRunRepositoryAdapter();
-    const runJournal = new LaneRunJournalAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let entryCounter = 0;
     const nextEntryId = (): string => ulid((entryCounter += 1));
     const adoptLaneUseCase = new AdoptLaneUseCase({

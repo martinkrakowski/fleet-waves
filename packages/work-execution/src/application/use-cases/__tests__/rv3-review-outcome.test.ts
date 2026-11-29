@@ -351,7 +351,7 @@ async function makeHarness(
   options: { readonly wireReviewRequest?: boolean; readonly wireGrant?: boolean; readonly wireForge?: boolean } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const reviewRequests: ReviewRequest[] = [];

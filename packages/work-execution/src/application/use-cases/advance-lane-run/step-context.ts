@@ -5,6 +5,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -489,8 +490,17 @@ export async function appendRunIntent(ctx: AdvanceStepContext,
   mintedId: string | null,
   carry?: PremergeCarry,
 ): Promise<AdvanceStepRefusal | null> {
+  // FT2: every journal append the advance use case makes presents the lease's
+  // fence token, so a stale or expired holder cannot write after a takeover.
+  // The request's lease is validated upstream; an absent one (only partial
+  // callers) keeps the legacy unfenced append.
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
     laneRunIntentEntry(ctx.deps.newUlid(), request.runId, key, mintedId, request.nowIso, carry),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? null
     : { reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
@@ -503,8 +513,13 @@ export async function appendRunResult(ctx: AdvanceStepContext,
   reasonCode: LaneRunResultReasonCode | null,
   detail: string | null = null,
 ): Promise<AdvanceStepRefusal | null> {
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
     laneRunResultEntry(ctx.deps.newUlid(), request.runId, key, outcome, reasonCode, request.nowIso, detail),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? null
     : { reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
@@ -525,8 +540,14 @@ export async function appendConduct(ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   state: LaneRunStateValue,
 ): Promise<WriteOutcome> {
+  // FT2: the conduct entry is fenced like the intent and the result.
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
     laneRunConductEntry(ctx.deps.newUlid(), request.runId, state, request.nowIso),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? { ok: true }
     : { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };

@@ -97,7 +97,7 @@ interface Stores {
 function stores(): Stores {
   return {
     repo: new LaneRunRepositoryAdapter(),
-    journal: new LaneRunJournalAdapter(),
+    journal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
     driverLease: new ConductorDriverLeaseAdapter(),
     halt: new ConductorHaltAdapter(),
   };
@@ -1204,7 +1204,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
 
   async function realHarness(runs: { runId: string; attemptId: string }[]): Promise<RealHarness> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const runJournal = new LaneRunJournalAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const driverLease = new ConductorDriverLeaseAdapter();
@@ -1442,7 +1442,7 @@ describe('RunConductorPassUseCase ambiguous intent stop and resume (PT1b3a / HN1
   /** HN1's exact shape (or its running twin): a run parked `ambiguous` over an open, ambiguous pending intent. */
   async function hn1(shape: 'gate' | 'stop'): Promise<Hn1> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const workOrderRepo = new WorkOrderRepositoryAdapter();
