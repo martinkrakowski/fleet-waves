@@ -14,12 +14,14 @@
  * hostile Proxy trap or a throwing descriptor is a typed refusal (`hostile`),
  * and no input value or over-long key text is ever echoed into a refusal.
  *
- * Key-count and key-text bounds apply only after the full own-key list has
- * been materialised: `snapRecord` calls `Reflect.ownKeys(value)` in full
- * before `maxKeys` and the per-key length bound are checked, so the
- * enumeration itself is not bounded by those limits — only what is walked
- * afterwards. (`snapArray` is different: its `length` bound is checked
- * before its `Reflect.ownKeys` call.)
+ * Key-count bounds are enforced DURING enumeration, not after it: `snapRecord`
+ * counts the own enumerable string keys with a `for...in` walk that exits at
+ * `maxKeys + 1`, so an over-wide object is refused before any key list is
+ * materialised. Only an object already known to carry at most `maxKeys`
+ * enumerable string keys reaches the single `Reflect.ownKeys` read that
+ * classifies hidden keys (symbols, non-enumerables) and the exact total —
+ * detecting those is impossible without enumerating them. (`snapArray` checks
+ * its `length` bound before its `Reflect.ownKeys` call.)
  *
  * Refusal paths are bounded by `boundPath`: control characters (including
  * CR, LF, and TAB) are replaced with `?`, and a path longer than
@@ -296,6 +298,37 @@ function snapRecord(
   state: SnapshotState,
   count: NodeCount,
 ): PlainDataSnapshot {
+  // The `maxKeys` bound is enforced during enumeration, never after: the own
+  // enumerable string keys are counted with a `for...in` walk that exits as
+  // soon as the bound is exceeded, so an over-wide object is refused without
+  // ever materialising its key list. `Object.prototype` carries no enumerable
+  // properties and the prototype has already been checked, so the walk sees
+  // own enumerable string keys; a key that is not an own property (possible
+  // only through a polluted `Object.prototype`) is skipped, not counted.
+  // Cost: O(maxKeys + 1) walk steps, no retained key list.
+  //
+  // If the walk itself throws — a lying detector let a hostile Proxy through,
+  // and its enumerability probe threw — the full own-key read below runs and
+  // surfaces the same typed refusal with the same in-flight path as before.
+  let seen = 0;
+  try {
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        continue;
+      }
+      seen += 1;
+      if (seen > limits.maxKeys) {
+        return refusal('too-many-keys', path);
+      }
+    }
+  } catch {
+    // Fall through to the full own-key read below; it owns the classification.
+  }
+  // Hidden keys (symbols, non-enumerables) are invisible to `for...in`, so the
+  // exact classification needs one full own-key read. It runs only on an
+  // object already known to hold at most `maxKeys` enumerable string keys (or
+  // on a value whose bounded walk threw), and the loop below still exits at
+  // the first offending key. O(maxKeys) here.
   const keys = Reflect.ownKeys(value);
   if (keys.length > limits.maxKeys) {
     return refusal('too-many-keys', path);

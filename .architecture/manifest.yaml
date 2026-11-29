@@ -1301,9 +1301,12 @@ bounded_contexts:
         use_cases: []
         ports:
           in: []
-          out: []
+          out: [InstallationTokenBrokerPort, KmsSignerPort]
       infrastructure:
         adapters: []
+    contracts:
+      InstallationTokenBrokerPort: "Issue one short-lived forge installation token per request: read the untrusted request once through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys, oversized strings and malformed ISO instants with invalid-request, refuse a TTL above 3600 seconds with ttl-too-long, refuse a request whose organization, repository or permission sits outside the credential's scope with scope-denied and an already-expired credential with credential-expired; cap the computed expiresAtIso at the year-9999 instant so no expanded-year ISO string is ever emitted, mint a deterministic opaque token with no randomness and no ambient clock, keep the App private key out of every request, result and exported type, and expose fail-closed token-use verification."
+      KmsSignerPort: "Sign one bounded UTF-8 payload with one KMS-held key: read keyHandle and payload each at most once per call through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys and identifiers over 300 characters with invalid-request, fail closed with unavailable whenever keyHandle.health or the signer's configured health is a string other than healthy, refuse a payload over 65536 UTF-8 bytes with invalid-request, refuse an unregistered keyId or a mismatched algorithm with unknown-key, mint a deterministic opaque signature with no randomness and no ambient clock, and keep every key seed out of any result, serialisation and exported type."
 
 context_mappings:
   - { upstream: evidence-and-acceptance, downstream: work-execution, pattern: OHS, mechanism: in-process-application-contract, notes: "AcceptanceAssessmentAdapter delegates to supplier-owned application ports; AcceptanceReceiptReadAdapter (telemetry, OT2b) reads receipts through its own read-only InspectAcceptanceEvidenceUseCase instance; dependency is declared on work-execution." }
