@@ -24,6 +24,7 @@ import {
 } from '../../domain/lane-run-journal.js';
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import { readFenceToken } from '../../domain/fence-token.js';
+import { readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import type {
   LaneRunJournalAppendResult,
   LaneRunJournalPort,
@@ -374,7 +375,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
  * FT2: read the high-water fence mark from the sidecar next to the journal
  * (`<journal>.fence.json`). ENOENT is a fresh mark of `0`; anything else that
  * is not exactly `{ version: 1, highWaterFence: <non-negative safe integer> }`
- * (unreadable bytes, corrupt JSON, wrong shape, a non-safe-integer or negative
+ * (unreadable bytes, corrupt JSON, wrong shape, an extra key such as
+ * `__proto__`, a symbol or accessor key, a non-safe-integer or negative
  * value) is refused, never treated as `0`. Cost bound: one bounded file read
  * plus one `JSON.parse` of at most `FENCE_MARK_MAX_BYTES` bytes.
  */
@@ -403,20 +405,19 @@ async function readFenceMark(target: string): Promise<{ ok: true; mark: number }
   } catch {
     return { ok: false };
   }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return { ok: false };
-  }
-  const descriptor = Object.getOwnPropertyDescriptor(raw, 'highWaterFence');
-  const version = Object.getOwnPropertyDescriptor(raw, 'version');
+  // Hostile-input rule: read the parsed sidecar through `readExactPlainRecord`
+  // so anything other than a plain object with exactly the own enumerable data
+  // keys `version` and `highWaterFence` — an extra key such as `__proto__`, a
+  // symbol key, a non-enumerable or accessor key — is refused, never accepted.
+  // Cost bound: one enumeration of at most `FENCE_MARK_MAX_BYTES`-sized input.
+  const record = readExactPlainRecord(raw, ['version', 'highWaterFence']);
   if (
-    descriptor === undefined ||
-    version === undefined ||
-    version.value !== 1 ||
-    descriptor.get !== undefined ||
-    !Number.isSafeInteger(descriptor.value) ||
-    (descriptor.value as number) < 0
+    record === null ||
+    record['version'] !== 1 ||
+    !Number.isSafeInteger(record['highWaterFence']) ||
+    (record['highWaterFence'] as number) < 0
   ) {
     return { ok: false };
   }
-  return { ok: true, mark: descriptor.value as number };
+  return { ok: true, mark: record['highWaterFence'] as number };
 }

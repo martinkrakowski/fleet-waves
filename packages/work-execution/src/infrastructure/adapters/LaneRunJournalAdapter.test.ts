@@ -714,10 +714,41 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
       outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
     });
     expect(await appendedCount(adapter)).toBe(0);
+    // A sidecar carrying extra keys — the prototype-polluting `__proto__`
+    // included — is not exactly the declared shape and refuses too.
+    await fs.writeFile(
+      `${journalPath()}.fence.json`,
+      `${JSON.stringify({ version: 1, highWaterFence: 0, ['__proto__']: {} })}\n`,
+      'utf8',
+    );
+    const protoPolluted = await adapter.append(stepIntent('collect'), token(3));
+    expect(protoPolluted).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
+    });
+    expect(await appendedCount(adapter)).toBe(0);
+    await fs.writeFile(
+      `${journalPath()}.fence.json`,
+      `${JSON.stringify({ version: 1, highWaterFence: 0, extra: 1 })}\n`,
+      'utf8',
+    );
+    const extraKey = await adapter.append(stepIntent('collect'), token(3));
+    expect(extraKey).toEqual({
+      outcome: 'refused', reason: 'stale-fence', detail: 'unreadable-fence-mark',
+    });
+    expect(await appendedCount(adapter)).toBe(0);
+    // A well-formed sidecar still accepts the same append.
+    await fs.writeFile(
+      `${journalPath()}.fence.json`,
+      `${JSON.stringify({ version: 1, highWaterFence: 1 })}\n`,
+      'utf8',
+    );
+    const goodMark = await adapter.append(stepIntent('collect'), token(3));
+    expect(goodMark.outcome).toBe('appended');
+    expect(await appendedCount(adapter)).toBe(1);
     // The legacy unfenced path never consults the sidecar and still appends.
     const legacy = await adapter.append(stepIntent('gate'));
     expect(legacy.outcome).toBe('appended');
-    expect(await appendedCount(adapter)).toBe(1);
+    expect(await appendedCount(adapter)).toBe(2);
   });
 
   it("a stale holder append before the new holder's first write is accepted and then the new holder raises the mark so the stale holder is refused", async () => {
