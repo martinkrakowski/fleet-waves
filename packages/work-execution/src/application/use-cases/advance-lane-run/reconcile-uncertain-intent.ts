@@ -11,10 +11,9 @@
 
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
-import { head12Of } from '../../../domain/lane-run-keys.js';
-import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
 import type { InterruptedIntentObservation } from '../../../domain/lane-run-uncertain.js';
+import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
@@ -34,6 +33,27 @@ const QUEUE_LISTING_MAX = 256;
 
 /** How long one queue or forge read may take, from the advance's own clock. */
 const FORGE_CALL_BUDGET_MS = 60_000;
+
+/**
+ * Cost bound of one key's journal listing walk, in entries. A key family holds
+ * a handful of intents and results at most; a longer listing is refused in O(1)
+ * by `readBoundedDenseArray` before any entry is read.
+ */
+const JOURNAL_KEY_MAX = 64;
+
+/**
+ * The safe snapshot of one untrusted journal entry, read through its own
+ * property descriptors. The reflection itself is wrapped: a hostile Proxy may
+ * throw from `getOwnPropertyDescriptor` or `ownKeys`, and a throw is a refusal
+ * (null), never a propagated error and never a pass.
+ */
+function snapshotEntry(value: unknown): Record<string, unknown> | null {
+  try {
+    return snapshotPlainDataRecord(value);
+  } catch {
+    return null;
+  }
+}
 
 /** The run stays where it is; nothing is observed, nothing is appended. */
 const PARKED: AdvanceLaneRunResult = { outcome: 'waiting', reason: 'parked' };
@@ -80,29 +100,36 @@ export async function reconcileInterruptedForgeIntent(
   decision: ReconcileDecision,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
-  // Idempotency: check before observing or appending. A journal read that
-  // fails or answers a non-array cannot establish the key's state, so the run
-  // stays parked instead of risking a second uncertain result.
-  let entries: readonly LaneRunJournalEntryRecord[];
+  // Idempotency: check before observing or appending. The listing is read as
+  // a bounded dense array (a hole, a Proxy, a getter-backed entry or an
+  // oversized listing cannot establish the key's state), and every entry is
+  // snapshotted before any field is read — so the run stays parked instead of
+  // risking a second uncertain result on a hostile listing.
+  let rawEntries: unknown;
   try {
-    entries = await ctx.deps.runJournal.listForKey(decision.key);
+    rawEntries = await ctx.deps.runJournal.listForKey(decision.key);
   } catch {
     return PARKED;
   }
-  if (!Array.isArray(entries)) {
+  const entries = readBoundedDenseArray(rawEntries, JOURNAL_KEY_MAX);
+  if (entries === null) {
     return PARKED;
   }
-  let latestResult: LaneRunJournalEntryRecord | null = null;
-  for (const entry of entries) {
-    if (entry.kind === 'result') {
+  let latestResult: Record<string, unknown> | null = null;
+  for (const rawEntry of entries.array) {
+    const entry = snapshotEntry(rawEntry);
+    if (entry === null) {
+      return PARKED;
+    }
+    if (entry['kind'] === 'result') {
       latestResult = entry;
     }
   }
-  if (latestResult !== null && latestResult.outcome === 'uncertain') {
+  if (latestResult !== null && latestResult['outcome'] === 'uncertain') {
     // The echoed reason code is only ever one of the typed UN2 tokens the
     // append below writes; anything else (hostile or legacy free text) reads
     // as `null`, never as a pass-through string.
-    const reasonCode = latestResult.reasonCode;
+    const reasonCode: unknown = latestResult['reasonCode'];
     const typedReasonCode =
       reasonCode === 'observed-done' || reasonCode === 'observed-not-done' || reasonCode === 'unobservable'
         ? reasonCode
@@ -181,7 +208,7 @@ async function observePush(
   } catch {
     return 'unavailable';
   }
-  const snapshot = snapshotPlainDataRecord(raw);
+  const snapshot = snapshotEntry(raw);
   if (snapshot === null) {
     return 'unavailable';
   }
@@ -191,7 +218,7 @@ async function observePush(
   if (snapshot['outcome'] !== 'found') {
     return 'unavailable';
   }
-  const pullRequest = snapshotPlainDataRecord(snapshot['pullRequest']);
+  const pullRequest = snapshotEntry(snapshot['pullRequest']);
   if (pullRequest === null) {
     return 'unavailable';
   }
@@ -199,7 +226,16 @@ async function observePush(
   if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
     return 'unavailable';
   }
-  return head12Of(headSha) === gathered.facts.head12 ? 'proves-done' : 'proves-not-done';
+  // The full collected head decides: a remote SHA sharing only the key's
+  // 12-hex prefix is a different commit, never proof of done. Without a
+  // well-formed full collected head to compare against, the read is
+  // unobservable rather than a prefix guess.
+  const artifacts = gathered.latestAttempt?.artifacts;
+  const collectedHead = artifacts === null || artifacts === undefined ? undefined : artifacts.headCommit;
+  if (typeof collectedHead !== 'string' || !HEX_40_PATTERN.test(collectedHead)) {
+    return 'unavailable';
+  }
+  return headSha === collectedHead ? 'proves-done' : 'proves-not-done';
 }
 
 /** What one merge-queue read established about the run's head. */
@@ -278,20 +314,31 @@ async function queueEntryAtHead(
     return { kind: 'unavailable' };
   }
   for (const rawEntry of listing.array) {
-    const entry = snapshotPlainDataRecord(rawEntry);
+    const entry = snapshotEntry(rawEntry);
     if (entry === null) {
+      // A hole, Proxy or getter-backed entry means the listing was never read
+      // cleanly: the queue's state at this head is unobservable, not absent.
+      return { kind: 'unavailable' };
+    }
+    const entryHead: unknown = entry['headOid'];
+    if (typeof entryHead !== 'string' || entryHead !== headSha) {
       continue;
     }
-    const entryHead = entry['headOid'];
-    const state = entry['state'];
-    if (typeof entryHead !== 'string' || typeof state !== 'string' || entryHead !== headSha) {
-      continue;
+    const state: unknown = entry['state'];
+    if (typeof state !== 'string') {
+      // An entry at this head whose state cannot be read is unobservable.
+      return { kind: 'unavailable' };
     }
     // Merged or still live at the head proves the enqueue; dropped and
-    // superseded entries at the head do not (the head moved past them).
-    if (state !== 'dropped' && state !== 'superseded') {
+    // superseded entries at the head do not (the head moved past them). An
+    // unrecognized state string is not proof of either: it is unobservable.
+    if (state === 'dropped' || state === 'superseded') {
+      continue;
+    }
+    if (MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number])) {
       return { kind: 'done' };
     }
+    return { kind: 'unavailable' };
   }
   return { kind: 'absent' };
 }
@@ -317,7 +364,7 @@ async function pullRequestMergedAtHead(
   } catch {
     return 'unavailable';
   }
-  const snapshot = snapshotPlainDataRecord(raw);
+  const snapshot = snapshotEntry(raw);
   if (snapshot === null) {
     return 'unavailable';
   }
@@ -327,7 +374,7 @@ async function pullRequestMergedAtHead(
   if (snapshot['outcome'] !== 'found') {
     return 'unavailable';
   }
-  const pullRequest = snapshotPlainDataRecord(snapshot['pullRequest']);
+  const pullRequest = snapshotEntry(snapshot['pullRequest']);
   if (pullRequest === null) {
     return 'unavailable';
   }
@@ -370,7 +417,7 @@ async function observePremerge(
   } catch {
     return 'unavailable';
   }
-  const snapshot = snapshotPlainDataRecord(raw);
+  const snapshot = snapshotEntry(raw);
   if (snapshot === null) {
     return 'unavailable';
   }
@@ -384,5 +431,12 @@ async function observePremerge(
   if (typeof state !== 'string') {
     return 'unavailable';
   }
-  return state === 'missing' ? 'proves-not-done' : 'proves-done';
+  // Item 7: the found context must be the context of the requested commit. A
+  // success context for a different head is not proof of done — the read is
+  // unobservable rather than a mismatched pass.
+  const contextHead = snapshot['headSha'];
+  if (typeof contextHead !== 'string' || !HEX_40_PATTERN.test(contextHead)) {
+    return 'unavailable';
+  }
+  return contextHead === headSha && state !== 'missing' ? 'proves-done' : 'proves-not-done';
 }

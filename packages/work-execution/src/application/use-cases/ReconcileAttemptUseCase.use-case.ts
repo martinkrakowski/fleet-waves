@@ -8,6 +8,7 @@
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type {
   ReconcileAttemptPort,
   ReconcileAttemptRequest,
@@ -40,27 +41,50 @@ type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
  * UN2: whether the attempt's history holds a `dispatch` entry with
  * `status: 'uncertain'` and no session id — a start whose runner call was made
  * and timed out or crashed before any session id came back. Cost bound: one
- * `listJournalEntriesForAttempt` read and one linear walk over that history. A
- * failed read answers false, which keeps the pre-UN2 behaviour (an idle
- * session-less `reconciling` attempt is cancelled) instead of inventing an
- * uncertain start that may not exist.
+ * `listJournalEntriesForAttempt` read, an O(1) dense-array gate on the
+ * history, and one linear walk whose entries are each snapshotted in O(K) over
+ * their own keys. The history is untrusted: a non-array, an oversized list, a
+ * hole, a Proxy, a getter-backed entry or a throwing reflection refuses the
+ * whole read (it cannot establish what the history holds), which answers
+ * false and keeps the pre-UN2 behaviour (an idle session-less `reconciling`
+ * attempt is cancelled) instead of inventing an uncertain start that may not
+ * exist.
  */
+const JOURNAL_HISTORY_MAX = 256;
+
 async function journalHasUncertainSessionlessDispatch(
   journal: ExecutionJournalPort,
   attemptId: string,
 ): Promise<boolean> {
-  let history: readonly ActionJournalEntryRecord[];
+  let rawHistory: unknown;
   try {
-    history = await journal.listJournalEntriesForAttempt(attemptId);
+    rawHistory = await journal.listJournalEntriesForAttempt(attemptId);
   } catch {
     return false;
   }
-  if (!Array.isArray(history)) {
+  const history = readBoundedDenseArray(rawHistory, JOURNAL_HISTORY_MAX);
+  if (history === null) {
     return false;
   }
-  return history.some(
-    (entry) => entry.action === 'dispatch' && entry.status === 'uncertain' && entry.sessionId === null,
-  );
+  for (const rawEntry of history.array) {
+    let entry: Record<string, unknown> | null;
+    try {
+      entry = snapshotPlainDataRecord(rawEntry);
+    } catch {
+      return false;
+    }
+    if (entry === null) {
+      return false;
+    }
+    if (
+      entry['action'] === 'dispatch' &&
+      entry['status'] === 'uncertain' &&
+      entry['sessionId'] === null
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Append one journal entry with an identity derived from the attempt's history. */
