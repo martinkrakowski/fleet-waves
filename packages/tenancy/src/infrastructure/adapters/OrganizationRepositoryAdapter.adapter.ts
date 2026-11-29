@@ -15,7 +15,6 @@
  * unreadable store keeps a quarantine copy.
  */
 
-import { types } from 'node:util';
 import * as path from 'node:path';
 
 import {
@@ -43,6 +42,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { isNonNegativeSafeInteger, isProxy } from './adapter-guards.js';
 
 /** The schema-version policy of `organizations.json`. */
 export const ORGANIZATION_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('organizations.json', {
@@ -65,20 +65,6 @@ export const PROJECT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('proj
 
 /** `projects.json` — a separate store file from `organizations.json`. */
 const PROJECT_STORE_NAME = 'projects.json';
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER
-  );
-}
-
-/** A trusted `types.isProxy` adapted to the domain's `IsProxy` signature. */
-function isProxy(value: unknown): boolean {
-  return types.isProxy(value as object);
-}
 
 /**
  * Validate an untrusted create/save input. `validateOrganizationRecord`

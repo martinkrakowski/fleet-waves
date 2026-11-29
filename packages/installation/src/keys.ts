@@ -190,6 +190,8 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
   'maxLanes',
   'gateSlot',
   'optional',
+  'rank',
+  'availability',
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */
@@ -205,6 +207,8 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'maxLanes',
   'gateSlot',
   'optional',
+  'rank',
+  'availability',
   'agyMode',
   'agyAcknowledgement',
 ]);
