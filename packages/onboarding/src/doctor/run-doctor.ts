@@ -15,7 +15,7 @@ import type {
   LoadResult,
   SeatModel,
 } from '@fleet/installation';
-import { isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled } from '@fleet/installation';
+import { isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -575,6 +575,27 @@ function runnerConfigLines(name: string, host: HostModel): DoctorLine[] {
           : optional === false
             ? 'required (runner.optional false)'
             : 'required (runner.optional absent; absent means required)',
+      ),
+    );
+    // AB-TP3A: the runner's scheduling rank and declared availability.
+    // Absent fields resolve to the documented defaults, so the lines are
+    // PASS either way; nothing here is probed.
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-rank',
+        'PASS',
+        `rank ${resolveRunnerRank(host.runner)}`,
+      ),
+    );
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-availability',
+        'PASS',
+        `availability ${resolveRunnerAvailability(host.runner)}`,
       ),
     );
   }
