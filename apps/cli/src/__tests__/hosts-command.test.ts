@@ -1441,13 +1441,64 @@ describe("fleet-v2 hosts show and the P2 host-draft fixes", () => {
     const shown = await runHosts(["show"], file);
     expect(shown.code).toBe(0);
     const rows = shown.stdout.trim().split("\n");
-    expect(rows[0].trimEnd().endsWith("OPTIONAL")).toBe(true);
-    const lastCell = (name: string): string | undefined =>
-      rows.find((row) => row.startsWith(name))?.trimEnd().split(/\s+/).pop();
-    expect(lastCell("lanea")).toBe("true");
-    expect(lastCell("laneb")).toBe("false");
-    expect(lastCell("lanec")).toBe("false");
-    expect(lastCell("mac")).toBe("-");
+    // RANK and AVAILABILITY follow OPTIONAL, so OPTIONAL is second-to-last.
+    expect(rows[0].trimEnd().endsWith("AVAILABILITY")).toBe(true);
+    const cell = (name: string, fromEnd: number): string | undefined => {
+      const cells = rows.find((row) => row.startsWith(name))?.trimEnd().split(/\s+/);
+      return cells?.at(-fromEnd);
+    };
+    expect(cell("lanea", 3)).toBe("true");
+    expect(cell("laneb", 3)).toBe("false");
+    expect(cell("lanec", 3)).toBe("false");
+    expect(cell("mac", 3)).toBe("-");
+  });
+
+  it("hosts show prints RANK and AVAILABILITY columns: explicit values, documented defaults when omitted, and - without a runner (AB-TP3A)", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeJsonFile(file, {
+      schemaVersion: 2,
+      forge: { mode: "none" },
+      hosts: {
+        explicit: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "explicit"),
+          roles: ["orchestrator", "lane-runner"],
+          runner: {
+            kind: "opencode",
+            port: 4110,
+            rank: 250,
+            availability: "draining",
+          },
+        },
+        defaults: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "defaults"),
+          roles: ["lane-runner"],
+          runner: { kind: "opencode", port: 4111 },
+        },
+        bare: {
+          transport: "local",
+          worktreeRoot: path.join(dir, "bare"),
+          roles: ["verifier"],
+        },
+      },
+    });
+    const shown = await runHosts(["show"], file);
+    expect(shown.code).toBe(0);
+    for (const column of ["RANK", "AVAILABILITY"]) {
+      expect(shown.stdout).toContain(column);
+    }
+    const row = (name: string): string =>
+      shown.stdout
+        .trim()
+        .split("\n")
+        .find((line) => line.startsWith(name)) ?? "";
+    expect(row("explicit")).toContain("250");
+    expect(row("explicit")).toContain("draining");
+    expect(row("defaults")).toContain("100");
+    expect(row("defaults")).toContain("available");
+    expect(row("bare")).toContain(" - ");
   });
 
   it("hosts edit keeps runner.optional true in the written file when only the port changes (IH1a)", async () => {
