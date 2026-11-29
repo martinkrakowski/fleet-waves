@@ -260,14 +260,14 @@ describe("MCP-to-API mutation route parity", () => {
     path: EXPECTED_ROUTES[tool.name].path,
   }));
 
-  it("parseMutationRouteRules extracts 48 rules with 7 message and 27 operate routes from the live route-scopes file", () => {
+  it("parseMutationRouteRules extracts 49 rules with 7 message and 28 operate routes from the live route-scopes file", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) {
       return;
     }
-    expect(parsed.rules.length).toBe(48);
+    expect(parsed.rules.length).toBe(49);
     expect(parsed.rules.filter((rule) => rule.scope === "message")).toHaveLength(7);
-    expect(parsed.rules.filter((rule) => rule.scope === "operate")).toHaveLength(27);
+    expect(parsed.rules.filter((rule) => rule.scope === "operate")).toHaveLength(28);
   });
 
   it("checkRouteParity passes for the live registry, live rules and the published exclusion list", () => {
