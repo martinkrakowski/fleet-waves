@@ -60,9 +60,9 @@ const MAX_PURPOSE_LENGTH = 128;
 export interface InMemoryKmsDependencies {
   /** Reports KMS health; missing, throwing or non-`'healthy'` results are fail-closed. */
   getHealth?: () => 'healthy' | 'degraded' | 'down' | unknown;
-  /** Issues the next key id; the default is deterministic (`key-1`, `key-2`, ...). */
+  /** Issues the next key id; the default is deterministic (`key-1`, `key-2`, ...). A throwing switch is fail-closed (`'unavailable'`), never a thrown rejection. */
   nextKeyId?: () => string;
-  /** Supplies creation and retirement timestamps; the default is a fixed zoned ISO-8601 instant. */
+  /** Supplies creation and retirement timestamps; the default is a fixed zoned ISO-8601 instant. A throwing switch is fail-closed (`'unavailable'`), never a thrown rejection. */
   nowIso?: () => string;
 }
 
@@ -173,7 +173,17 @@ export class InMemoryKms implements KmsPort {
     if (this.#readHealth() === null) {
       return { outcome: 'refused', reason: 'unavailable' };
     }
-    const keyId = this.#nextKeyId();
+    // Fail-closed: an injected id or clock switch that throws is a broken
+    // backend, never a throw out of `wrap` — the failure path is a typed
+    // refusal like every other unavailable outcome.
+    let keyId: string;
+    let createdAtIso: string;
+    try {
+      keyId = this.#nextKeyId();
+      createdAtIso = this.#nowIso();
+    } catch {
+      return { outcome: 'refused', reason: 'unavailable' };
+    }
     // Test material is constructed at runtime, never stored as a literal.
     const material = 'k'.repeat(16) + ':' + keyId;
     const record: TenantDataKeyRecord = Object.freeze({
@@ -182,7 +192,7 @@ export class InMemoryKms implements KmsPort {
       organizationId: checked.fields.organizationId,
       wrappedKeyRef: 'wrapped' + '-' + keyId,
       status: 'active',
-      createdAtIso: this.#nowIso(),
+      createdAtIso,
       retiredAtIso: null,
     });
     // Fail-closed invariant: the record the fake is about to store must

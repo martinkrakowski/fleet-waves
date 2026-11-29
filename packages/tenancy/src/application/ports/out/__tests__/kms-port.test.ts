@@ -2,8 +2,8 @@
  * `InMemoryKms` and `OpaqueKeyHandle` unit tests (FC9A2).
  *
  * The contract suite runs first, proving wrap/unwrap behaviour; the unit
- * cases below prove the redaction guarantees and the fail-closed health
- * path. Each title states what the test asserts and its body proves it: the
+ * cases below prove the redaction guarantees and the fail-closed health,
+ * key-id and clock paths. Each title states what the test asserts and its body proves it: the
  * redaction assertions would fail against an implementation that stored its
  * material in an enumerable property or echoed it in any string view.
  */
@@ -93,5 +93,54 @@ describe('InMemoryKms fail-closed health', () => {
     const wrap = await kms.wrap(undefined as unknown as { organizationId: string; purpose: string });
     expect(wrap).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     expect(healthReads).toBe(0);
+  });
+});
+
+describe('InMemoryKms fail-closed injected id and clock switches', () => {
+  it('refuses wrap with unavailable when the injected nextKeyId switch throws', async () => {
+    const kms = new InMemoryKms({
+      getHealth: () => 'healthy',
+      nextKeyId: () => {
+        throw new Error('key-id switch exploded');
+      },
+    });
+    const wrap = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(wrap).toEqual({ outcome: 'refused', reason: 'unavailable' });
+    // Nothing was stored: the same key id still reads as missing.
+    const unwrap = await kms.unwrap({ keyId: 'key-1', organizationId: 'org-a' });
+    expect(unwrap).toEqual({ outcome: 'refused', reason: 'key-not-usable' });
+  });
+
+  it('refuses wrap with unavailable when the injected nowIso switch throws', async () => {
+    const kms = new InMemoryKms({
+      getHealth: () => 'healthy',
+      nowIso: () => {
+        throw new Error('clock switch exploded');
+      },
+    });
+    const wrap = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(wrap).toEqual({ outcome: 'refused', reason: 'unavailable' });
+    // Nothing was stored: the same key id still reads as missing.
+    const unwrap = await kms.unwrap({ keyId: 'key-1', organizationId: 'org-a' });
+    expect(unwrap).toEqual({ outcome: 'refused', reason: 'key-not-usable' });
+  });
+
+  it('refuses the throwing switches with unavailable only after validation and health pass', async () => {
+    let healthReads = 0;
+    const kms = new InMemoryKms({
+      getHealth: () => {
+        healthReads += 1;
+        return 'healthy';
+      },
+      nextKeyId: () => {
+        throw new Error('key-id switch exploded');
+      },
+    });
+    // A malformed request is still refused with invalid-request first.
+    const hostile = await kms.wrap({ organizationId: 'org-a', extra: true } as unknown as { organizationId: string; purpose: string });
+    expect(hostile).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    const wrap = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(wrap).toEqual({ outcome: 'refused', reason: 'unavailable' });
+    expect(healthReads).toBe(1);
   });
 });
