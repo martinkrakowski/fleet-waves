@@ -96,6 +96,11 @@ export type StartRunnerSessionResult =
     }
   | { readonly outcome: 'unknown'; readonly reason: string }
   /**
+   * The start failed before any session id existed: exit status, no named
+   * session id and an empty `--status` lookup say so; message text never does.
+   */
+  | { readonly outcome: 'runner-unavailable'; readonly reason: string }
+  /**
    * The start created nothing, a session may be live in the worktree, so the
    * reservation is kept and the attempt is resolved by reconcile or stop.
    */
@@ -159,6 +164,28 @@ export type AbortWorktreeRunResult =
   | { readonly outcome: 'refused'; readonly reason: string }
   | { readonly outcome: 'unknown'; readonly reason: string };
 
+/**
+ * A read-only session listing addressed to a worktree directory rather than
+ * to a recorded session id. The runner record, when given, must match the
+ * adapter's own configuration before any command runs.
+ */
+export interface ListRunnerSessionsRef {
+  readonly worktreePath?: string;
+  readonly runner?: AttemptRunnerRecord | null;
+}
+
+/** Why a session listing could not be read: the runner was unreachable or its output was unreadable. */
+export type ListRunnerSessionsError = 'unreachable' | 'unreadable';
+
+/**
+ * The session ids a runner reports for a worktree directory, or a typed
+ * refusal. Every failure fails closed: an unknown state is never success and
+ * never an empty list.
+ */
+export type ListRunnerSessionsResult =
+  | { readonly ok: true; readonly sessions: readonly string[] }
+  | { readonly ok: false; readonly error: ListRunnerSessionsError; readonly reason: string };
+
 export interface ExecutionRunnerPort {
   /** Capabilities this runner can actually enforce, declared before dispatch. */
   describeCapabilities(): RunnerIsolationCapabilities;
@@ -186,4 +213,10 @@ export interface ExecutionRunnerPort {
    * A missing method means "cannot tell".
    */
   abortWorktreeRun?(request: AbortWorktreeRunRequest): Promise<AbortWorktreeRunResult>;
+
+  /**
+   * Optional: list the session ids a runner reports for a worktree
+   * directory. A missing method means "cannot tell".
+   */
+  listSessions?(ref?: ListRunnerSessionsRef): Promise<ListRunnerSessionsResult>;
 }

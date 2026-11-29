@@ -179,9 +179,32 @@ export interface GateSlotSection {
   readonly slots: number;
 }
 
+/**
+ * The declared availability of a runner (AB-TP3A): `available` takes
+ * dispatch, `draining` finishes in-flight work, `absent` is expected down.
+ */
+export type RunnerAvailability = 'available' | 'draining' | 'absent';
+
+/** Documented runner rank and availability defaults and bounds (AB-TP3A). */
+export const DEFAULT_RUNNER_RANK = 100;
+export const MAX_RUNNER_RANK = 1000;
+export const DEFAULT_RUNNER_AVAILABILITY: RunnerAvailability = 'available';
+export const RUNNER_AVAILABILITY_VALUES: readonly RunnerAvailability[] = [
+  'available',
+  'draining',
+  'absent',
+];
+
 /** The fields a host runner carries regardless of its kind. */
 interface HostRunnerCommon {
   readonly port: number;
+  /**
+   * Scheduling rank among comparable runners; lower dispatches first.
+   * Absent means `DEFAULT_RUNNER_RANK`.
+   */
+  readonly rank?: number;
+  /** Declared availability; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   /**
    * The offset the bundled runner program adds to `port` when it dials the
    * server over an ssh tunnel. The frozen `bin/ocm-run` dials `port + 1`, so
@@ -192,6 +215,8 @@ interface HostRunnerCommon {
   readonly capabilities?: RunnerCapabilityDeclaration;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** When true the runner may be absent without blocking; absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** The `runner` block of a v2 host (D7): the kind selects the extra fields. */
@@ -617,6 +642,12 @@ export interface PolicySection {
   readonly perLaneCostCeiling?: number;
   /** Absent means true: free-tier seats are used. */
   readonly useFreeSeats?: boolean;
+  /**
+   * Absent means on for a single-machine profile (at least one configured
+   * host and every host `transport: 'local'`) and off otherwise; read it
+   * through `resolveNotificationsEnabled`.
+   */
+  readonly notifications?: boolean;
   /** Absent means `{ content: 'summaries' }`; read it through `resolveLiveTailContent`. */
   readonly liveTail?: LiveTailPolicy;
   /** Absent means off (`DEFAULT_AUTO_MERGE_POLICY`); read it through `resolveAutoMergePolicy`. */
@@ -810,22 +841,34 @@ export interface DerivedRunnerCapabilities {
 export interface OpencodeHostRunnerModel {
   readonly kind: 'opencode';
   readonly port?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_RANK`. */
+  readonly rank?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   readonly tunnelOffset?: number;
   readonly authFile?: string;
   readonly capabilities: DerivedRunnerCapabilities;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** Absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** An agy runner of the model; the mode decides the agy argv (D7). */
 export interface AgyHostRunnerModel {
   readonly kind: 'agy';
   readonly port?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_RANK`. */
+  readonly rank?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   readonly tunnelOffset?: number;
   readonly authFile?: string;
   readonly capabilities: DerivedRunnerCapabilities;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** Absent means `false` (required). */
+  readonly optional?: boolean;
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
 }

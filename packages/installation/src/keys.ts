@@ -189,6 +189,9 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
   'capabilities',
   'maxLanes',
   'gateSlot',
+  'optional',
+  'rank',
+  'availability',
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */
@@ -203,6 +206,9 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'capabilities',
   'maxLanes',
   'gateSlot',
+  'optional',
+  'rank',
+  'availability',
   'agyMode',
   'agyAcknowledgement',
 ]);
@@ -339,6 +345,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'forbiddenRoutes',
   'perLaneCostCeiling',
   'useFreeSeats',
+  'notifications',
   'liveTail',
   'autoMerge',
   'conductor',

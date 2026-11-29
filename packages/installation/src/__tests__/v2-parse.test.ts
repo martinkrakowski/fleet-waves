@@ -5,7 +5,12 @@ import { describe, expect, it } from 'vitest';
 
 import { containsSecretShape } from '@fleet/shared';
 
-import { deriveInstallationModel } from '../model.js';
+import { deriveInstallationModel, resolveRunnerAvailability, resolveRunnerRank } from '../model.js';
+import {
+  DEFAULT_RUNNER_AVAILABILITY,
+  DEFAULT_RUNNER_RANK,
+  MAX_RUNNER_RANK,
+} from '../types.js';
 import {
   HOST_NAME_SECRET_REFUSAL,
   isValidHostName,
@@ -1294,6 +1299,205 @@ describe('parseInstallation v2', () => {
         kind,
         gateSlot,
       });
+    }
+  });
+
+  // IH1a: the runner's optional flag; absent means required.
+  const withOptional = (kind: 'opencode' | 'agy', optional: unknown) => ({
+    ...validV2,
+    hosts: {
+      'lane-host': {
+        ...validV2.hosts['lane-host'],
+        runner:
+          kind === 'agy'
+            ? { kind, port: 46000, agyMode: 'edit-only', optional }
+            : { kind, port: 46000, optional },
+      },
+    },
+  });
+
+  it('parses runner.optional true and false for both runner kinds and leaves it undefined when absent', () => {
+    for (const kind of ['opencode', 'agy'] as const) {
+      for (const optional of [true, false]) {
+        const parsed = parseInstallation(withOptional(kind, optional));
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok) {
+          return;
+        }
+        const { model } = deriveInstallationModel(parsed.installation);
+        expect(model.hosts['lane-host']?.runner?.optional).toBe(optional);
+      }
+      const absent = parseInstallation(withOptional(kind, undefined));
+      expect(absent.ok).toBe(true);
+      if (!absent.ok) {
+        return;
+      }
+      const { model } = deriveInstallationModel(absent.installation);
+      expect(model.hosts['lane-host']?.runner).not.toHaveProperty('optional');
+    }
+  });
+
+  it('refuses a non-boolean runner.optional and an accessor on it without running the getter', () => {
+    for (const bad of ['true', 1, null, {}, []]) {
+      expect(parseInstallation(withOptional('opencode', bad))).toEqual({
+        ok: false,
+        errors: ['hosts.lane-host.runner.optional: must be a boolean'],
+      });
+    }
+    let getterRan = false;
+    const runner = { kind: 'opencode', port: 46000 };
+    Object.defineProperty(runner, 'optional', {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        return true;
+      },
+    });
+    const result = parseInstallation({
+      ...validV2,
+      hosts: { 'lane-host': { ...validV2.hosts['lane-host'], runner } },
+    });
+    expect(result).toEqual({
+      ok: false,
+      errors: ['hosts.lane-host.runner.optional: must be a plain data property'],
+    });
+    expect(getterRan).toBe(false);
+  });
+  // AB-TP3A: the runner's scheduling rank and declared availability.
+  const withRankAvailability = (
+    kind: 'opencode' | 'agy',
+    fields: Record<string, unknown>,
+  ) => ({
+    ...validV2,
+    hosts: {
+      'lane-host': {
+        ...validV2.hosts['lane-host'],
+        runner:
+          kind === 'agy'
+            ? { kind, port: 46000, agyMode: 'edit-only', ...fields }
+            : { kind, port: 46000, ...fields },
+      },
+    },
+  });
+
+  it('parses valid runner rank and availability for both runner kinds and carries them into the model', () => {
+    for (const kind of ['opencode', 'agy'] as const) {
+      for (const rank of [0, 100, MAX_RUNNER_RANK]) {
+        for (const availability of ['available', 'draining', 'absent']) {
+          const parsed = parseInstallation(
+            withRankAvailability(kind, { rank, availability }),
+          );
+          expect(parsed.ok).toBe(true);
+          if (!parsed.ok) {
+            return;
+          }
+          const { model } = deriveInstallationModel(parsed.installation);
+          expect(model.hosts['lane-host']?.runner).toMatchObject({
+            kind,
+            rank,
+            availability,
+          });
+        }
+      }
+    }
+  });
+
+  it('resolves the documented defaults when rank or availability are absent', () => {
+    for (const kind of ['opencode', 'agy'] as const) {
+      const parsed = parseInstallation(withRankAvailability(kind, {}));
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) {
+        return;
+      }
+      expect(parsed.installation.hosts?.['lane-host'].runner).not.toHaveProperty('rank');
+      expect(parsed.installation.hosts?.['lane-host'].runner).not.toHaveProperty('availability');
+      const { model } = deriveInstallationModel(parsed.installation);
+      const runner = model.hosts['lane-host']?.runner;
+      expect(runner).not.toHaveProperty('rank');
+      expect(runner).not.toHaveProperty('availability');
+      expect(resolveRunnerRank(runner)).toBe(DEFAULT_RUNNER_RANK);
+      expect(resolveRunnerAvailability(runner)).toBe(DEFAULT_RUNNER_AVAILABILITY);
+    }
+    expect(resolveRunnerRank(undefined)).toBe(DEFAULT_RUNNER_RANK);
+    expect(resolveRunnerAvailability(undefined)).toBe(DEFAULT_RUNNER_AVAILABILITY);
+  });
+
+  it('refuses every invalid rank class without echoing the value', () => {
+    for (const rank of [-1, 1.5, NaN, Infinity, MAX_RUNNER_RANK + 1, '100', null]) {
+      const result = parseInstallation(withRankAvailability('opencode', { rank }));
+      expect(result).toEqual({
+        ok: false,
+        errors: ['hosts.lane-host.runner.rank: must be an integer from 0 to 1000'],
+      });
+    }
+  });
+
+  it('refuses every invalid availability class without echoing the value', () => {
+    for (const availability of [
+      'unknown',
+      '',
+      null,
+      1,
+      true,
+      [],
+      {},
+    ]) {
+      const result = parseInstallation(
+        withRankAvailability('agy', { availability }),
+      );
+      expect(result).toEqual({
+        ok: false,
+        errors: [
+          'hosts.lane-host.runner.availability: must be one of available, draining, absent',
+        ],
+      });
+    }
+  });
+
+  it('refuses an accessor on rank or availability without running the getter', () => {
+    for (const field of ['rank', 'availability'] as const) {
+      let getterRan = false;
+      const runner: Record<string, unknown> = { kind: 'opencode', port: 46000 };
+      Object.defineProperty(runner, field, {
+        enumerable: true,
+        get() {
+          getterRan = true;
+          return field === 'rank' ? 100 : 'available';
+        },
+      });
+      const result = parseInstallation({
+        ...validV2,
+        hosts: { 'lane-host': { ...validV2.hosts['lane-host'], runner } },
+      });
+      expect(result).toEqual({
+        ok: false,
+        errors: [`hosts.lane-host.runner.${field}: must be a plain data property`],
+      });
+      expect(getterRan).toBe(false);
+    }
+  });
+
+  it('refuses a non-object runner and a non-array roles list', () => {
+    const nonObjectRunner = {
+      ...validV2,
+      hosts: {
+        'lane-host': { ...validV2.hosts['lane-host'], runner: 'opencode' },
+      },
+    };
+    expect(parseInstallation(nonObjectRunner)).toEqual({
+      ok: false,
+      errors: ['hosts.lane-host.runner: must be an object'],
+    });
+    const nonArrayRoles = {
+      ...validV2,
+      hosts: {
+        'lane-host': { ...validV2.hosts['lane-host'], roles: 'lane-runner' },
+      },
+    };
+    const rolesResult = parseInstallation(nonArrayRoles);
+    expect(rolesResult.ok).toBe(false);
+    if (!rolesResult.ok) {
+      expect(rolesResult.errors).toContain('hosts.lane-host.roles: must be an array');
     }
   });
 });

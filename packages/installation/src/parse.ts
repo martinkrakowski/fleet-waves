@@ -52,8 +52,17 @@ import type {
   ProcedureCoverage,
   ReviewerSection,
   ReviewerTool,
+  RunnerAvailability,
   RunnerCapabilityDeclaration,
   RunnerSection,
+} from './types.js';
+
+import {
+  MAX_RUNNER_RANK,
+  RUNNER_AVAILABILITY_VALUES,
+} from './types.js';
+
+import type {
   SeatHealth,
   SeatSection,
   SeatRole,
@@ -1322,6 +1331,95 @@ function parseRunnerTunnelOffset(
   return value;
 }
 
+/**
+ * The optional `hosts.<name>.runner.optional` flag: absent means required.
+ * Read without running a getter; an accessor or a non-boolean is refused.
+ */
+function parseRunnerOptional(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): boolean | undefined {
+  const fieldPath = `${runnerPath}.optional`;
+  const field = readOptionalDataField(runner, 'optional');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  if (typeof field.value !== 'boolean') {
+    errors.push(`${fieldPath}: must be a boolean`);
+    return undefined;
+  }
+  return field.value;
+}
+
+/**
+ * The optional `hosts.<name>.runner.rank` field (AB-TP3A): scheduling rank
+ * among comparable runners. Read without running a getter; an accessor or a
+ * number outside the documented range is refused.
+ */
+function parseRunnerRank(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): number | undefined {
+  const fieldPath = `${runnerPath}.rank`;
+  const field = readOptionalDataField(runner, 'rank');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_RUNNER_RANK
+  ) {
+    errors.push(`${fieldPath}: must be an integer from 0 to ${MAX_RUNNER_RANK}`);
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * The optional `hosts.<name>.runner.availability` field (AB-TP3A): the
+ * declared availability of the runner. Read without running a getter; an
+ * accessor or a value outside the documented set is refused.
+ */
+function parseRunnerAvailability(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): RunnerAvailability | undefined {
+  const fieldPath = `${runnerPath}.availability`;
+  const field = readOptionalDataField(runner, 'availability');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (
+    typeof value !== 'string' ||
+    !RUNNER_AVAILABILITY_VALUES.includes(value as RunnerAvailability)
+  ) {
+    errors.push(
+      `${fieldPath}: must be one of ${RUNNER_AVAILABILITY_VALUES.join(', ')}`,
+    );
+    return undefined;
+  }
+  return value as RunnerAvailability;
+}
+
 function parseHostRunner(
   runner: JsonObject,
   runnerPath: string,
@@ -1364,6 +1462,9 @@ function parseHostRunner(
     errors,
   );
   const gateSlot = parseGateSlot(runner, runnerPath, errors);
+  const optional = parseRunnerOptional(runner, runnerPath, errors);
+  const rank = parseRunnerRank(runner, runnerPath, errors);
+  const availability = parseRunnerAvailability(runner, runnerPath, errors);
   let agyMode: 'edit-only' | 'full' | undefined;
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
@@ -1409,6 +1510,9 @@ function parseHostRunner(
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(maxLanes !== undefined ? { maxLanes } : {}),
     ...(gateSlot !== undefined ? { gateSlot } : {}),
+    ...(optional !== undefined ? { optional } : {}),
+    ...(rank !== undefined ? { rank } : {}),
+    ...(availability !== undefined ? { availability } : {}),
   };
   if (kind === 'agy') {
     if (agyMode === undefined) {
@@ -2228,6 +2332,15 @@ function parseV2Policy(
       useFreeSeats = value;
     }
   }
+  let notifications: boolean | undefined;
+  if (Object.hasOwn(section, 'notifications')) {
+    const value = section.notifications;
+    if (typeof value !== 'boolean') {
+      errors.push('policy.notifications: must be a boolean');
+    } else {
+      notifications = value;
+    }
+  }
   const liveTail = parseLiveTailPolicy(section, errors);
   const autoMerge = parseAutoMergePolicy(section, errors);
   const conductor = parseConductorPolicy(section, errors);
@@ -2240,6 +2353,7 @@ function parseV2Policy(
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(perLaneCostCeiling !== undefined ? { perLaneCostCeiling } : {}),
     ...(useFreeSeats !== undefined ? { useFreeSeats } : {}),
+    ...(notifications !== undefined ? { notifications } : {}),
     ...(liveTail !== undefined ? { liveTail } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
     ...(conductor !== undefined ? { conductor } : {}),

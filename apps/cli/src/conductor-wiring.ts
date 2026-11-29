@@ -22,6 +22,8 @@ import {
   RunConductorPassUseCase,
   StartLaneRunUseCase,
   sha256HexDigest,
+  GitMirrorReceiptCarryEvidenceAdapter,
+  mergeQueueRepositoryDigest,
   type AttemptRepositoryAdapter,
   type ConductorDriverLeaseAdapter,
   type ConductorHaltAdapter,
@@ -38,6 +40,7 @@ import {
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
 
@@ -78,6 +81,40 @@ export function laneRunnerCandidateHosts(
     });
   }
   return candidates;
+}
+
+/**
+ * IH1b: whether a host may still be offered to the reserve given the runner
+ * tunnel's up-set. Only a tunnel-managed `ssh` `opencode` host can ever be
+ * excluded by it: a `local` or `agy` host needs no tunnel and is always up.
+ * An absent `upHosts` (a port mock without the method) or a `null` answer
+ * (the tunnel has not started, e.g. `conductor start`) reads as unrestricted;
+ * a throwing call or a non-`Set` answer fails closed, excluding the host.
+ */
+export function isTunnelHostUp(
+  hostName: string,
+  tunnelManagedHosts: ReadonlySet<string>,
+  upHosts?: () => ReadonlySet<string> | null,
+): boolean {
+  if (!tunnelManagedHosts.has(hostName)) {
+    return true;
+  }
+  if (typeof upHosts !== 'function') {
+    return true;
+  }
+  let up: ReadonlySet<string> | null;
+  try {
+    up = upHosts();
+  } catch {
+    return false;
+  }
+  if (up === null) {
+    return true;
+  }
+  if (!(up instanceof Set)) {
+    return false;
+  }
+  return up.has(hostName);
 }
 
 /**
@@ -175,6 +212,29 @@ function forgeRepositoryOf(
   return { owner: forge.owner, repo: forge.repo };
 }
 
+/**
+ * U6: the receipt-carry evidence wiring: the read-only bare-mirror adapter under
+ * the installation's state directory and the repository digest naming the
+ * mirror. Empty (no carry; the hold keeps waiting) without a state directory or
+ * a forge repository.
+ */
+function carryWiringOf(
+  runtime: FleetCliRuntime,
+  stateDir: string | undefined,
+): {
+  readonly receiptCarryEvidence?: GitMirrorReceiptCarryEvidenceAdapter;
+  readonly repositoryDigest?: string;
+} {
+  const repository = forgeRepositoryOf(runtime.installation);
+  if (stateDir === undefined || repository === undefined) {
+    return {};
+  }
+  return {
+    receiptCarryEvidence: new GitMirrorReceiptCarryEvidenceAdapter({ stateDir }),
+    repositoryDigest: mergeQueueRepositoryDigest(repository),
+  };
+}
+
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
   options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
@@ -187,6 +247,15 @@ export function buildLiveConductorDriver(
   // installation has no candidate hosts, so `reserveFirst` refuses `no-host`:
   // the conductor needs a v2 installation's lane-runner hosts, because the
   // reserve is the single authority for worktree paths (owner decision K7-D7).
+  const candidateHosts = laneRunnerCandidateHosts(runtime.installation);
+  // IH1b: the hosts the runner tunnel set actually manages — the `ssh`
+  // `opencode` lane-runner hosts. Only these are ever excluded by the
+  // tunnel's up-set; a `local` or `agy` candidate needs no forward.
+  const tunnelManagedHosts = new Set(
+    (candidateHosts ?? [])
+      .filter((host) => host.transport === 'ssh' && host.kind === 'opencode')
+      .map((host) => host.name),
+  );
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
     runRepo: conductor.laneRunRepository,
@@ -196,7 +265,15 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     maxActiveRuns: options.maxActiveRuns,
     profileRead: conductor.profileRead,
-    candidateHosts: laneRunnerCandidateHosts(runtime.installation),
+    candidateHosts,
+    // IH1b: a tunnel-managed `ssh` `opencode` host whose forward is down is
+    // excluded at reservation only; every other host kind is never excluded.
+    isHostUp: (hostName) =>
+      isTunnelHostUp(
+        hostName,
+        tunnelManagedHosts,
+        runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
+      ),
     forgeRead: execution.forgeRead,
     newReservationId: () => 'res-' + conductor.newUlid(),
   });
@@ -214,6 +291,7 @@ export function buildLiveConductorDriver(
     computeDigest: sha256HexDigest,
     reconcileAttempt: execution.reconcileAttempt,
     admission,
+    isProxy: types.isProxy,
     newUlid: conductor.newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
@@ -256,6 +334,10 @@ export function buildLiveConductorDriver(
     // GD2: the runtime's evidence archive — the fix handover reads failed
     // gate output tails from it.
     evidenceArchive: runtime.evidence.evidenceArchive,
+    // U6: the read-only mirror evidence that lets a Tier 2 premerge release
+    // carry across a clean base merge. Both need the installation's state
+    // directory and forge repository; absent either, the hold keeps waiting.
+    ...carryWiringOf(runtime, options.stateDir),
   });
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
@@ -348,6 +430,7 @@ export function buildDryRunConductorDriver(
     computeDigest: sha256HexDigest,
     reconcileAttempt: fakes.reconcileAttempt,
     admission: fakes.admission,
+    isProxy: types.isProxy,
     newUlid,
     stopGraceMinutes: policy.stopGraceMinutes,
     dispatchAttempt: fakes.dispatchAttempt,

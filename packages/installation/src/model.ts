@@ -16,12 +16,19 @@ import type {
   HostModel,
   HostRole,
   HostRunnerModel,
+  HostRunnerSection,
   HostSection,
   MutableHostModel,
   ReviewerTool,
   SeatModel,
   SeatSection,
 } from './types.js';
+
+import {
+  DEFAULT_RUNNER_AVAILABILITY,
+  DEFAULT_RUNNER_RANK,
+} from './types.js';
+import type { RunnerAvailability } from './types.js';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -171,6 +178,11 @@ function deriveHostRunner(runner: NonNullable<HostSection['runner']>): HostRunne
     capabilities,
     ...(runner.maxLanes !== undefined ? { maxLanes: runner.maxLanes } : {}),
     ...(runner.gateSlot !== undefined ? { gateSlot: runner.gateSlot } : {}),
+    ...(runner.optional !== undefined ? { optional: runner.optional } : {}),
+    ...(runner.rank !== undefined ? { rank: runner.rank } : {}),
+    ...(runner.availability !== undefined
+      ? { availability: runner.availability }
+      : {}),
   };
   if (runner.kind === 'agy') {
     return {
@@ -183,6 +195,26 @@ function deriveHostRunner(runner: NonNullable<HostSection['runner']>): HostRunne
     };
   }
   return { kind: 'opencode', ...common };
+}
+
+/**
+ * The scheduling rank a runner dispatches at (AB-TP3A): the declared rank,
+ * or the documented default when the section or the field is absent.
+ */
+export function resolveRunnerRank(
+  runner: HostRunnerSection | HostRunnerModel | undefined,
+): number {
+  return runner?.rank ?? DEFAULT_RUNNER_RANK;
+}
+
+/**
+ * The declared availability of a runner (AB-TP3A): the declared value, or
+ * the documented default when the section or the field is absent.
+ */
+export function resolveRunnerAvailability(
+  runner: HostRunnerSection | HostRunnerModel | undefined,
+): RunnerAvailability {
+  return runner?.availability ?? DEFAULT_RUNNER_AVAILABILITY;
 }
 
 function copySeat(seat: SeatSection): SeatModel {

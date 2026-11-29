@@ -10,6 +10,9 @@
 
 // Hashing is pure computation: it performs no I/O.
 import { createHash } from 'node:crypto';
+// The Proxy detector is a pure runtime classification: it reads the value's
+// Proxy slot and runs no trap, no getter and no I/O.
+import { types } from 'node:util';
 
 import { containsSecretShape } from '@fleet/shared';
 
@@ -377,6 +380,188 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
     allowHighRisk: block.allowHighRisk,
     onBlocked: block.onBlocked,
   });
+}
+
+/**
+ * `isPlainRecord` that fails closed: a Proxy is never a plain record. A Proxy
+ * whose traps throw (for example a throwing `getPrototypeOf` trap) fails
+ * closed through the catch; a *transparent* Proxy — one whose traps only
+ * forward and never throw — is rejected by the `types.isProxy` detector,
+ * which observes the runtime Proxy slot without running a single trap, so
+ * neither shape can ever pass. The required result for either is `false`,
+ * never an uncaught exception and never a pass.
+ */
+function isPlainRecordSafe(value: unknown): value is Record<string, unknown> {
+  try {
+    // The detector reads the value's runtime Proxy classification only; it
+    // never invokes a trap, a getter, or any other observable operation.
+    if (types.isProxy(value)) {
+      return false;
+    }
+    return isPlainRecord(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read one own property through `ownDataRead` semantics, failing closed: a
+ * Proxy trap that throws (a `has` or `getOwnPropertyDescriptor` trap, say)
+ * is an `unreadable` read, never an uncaught exception. An accessor property
+ * is `accessor` — it is never run.
+ */
+function ownDataReadSafe(
+  record: Record<string, unknown>,
+  key: string,
+):
+  | { kind: 'absent' }
+  | { kind: 'accessor' }
+  | { kind: 'unreadable' }
+  | { kind: 'value'; value: unknown } {
+  if (!isPlainRecordSafe(record)) {
+    return { kind: 'unreadable' };
+  }
+  try {
+    return ownDataRead(record, key);
+  } catch {
+    return { kind: 'unreadable' };
+  }
+}
+
+/**
+ * The most own host entries the single-machine check will walk. A record
+ * with more keys is refused outright (not a single-machine profile) rather
+ * than walked: the check costs one key enumeration plus at most this many
+ * descriptor reads.
+ */
+export const MAX_NOTIFICATION_HOSTS = 128;
+
+/**
+ * Whether `policy.notifications` is absent and the model still is a
+ * single-machine profile: at least one own configured host and every own host
+ * entry a plain record whose own `transport` data property is exactly
+ * `'local'`. Pure, and reads through property descriptors only, so a getter
+ * or a Proxy never runs; anything unreadable — including a Proxy whose traps
+ * throw — is not a single-machine profile.
+ * One pass over the host keys bounds the cost.
+ */
+export function isSingleMachineProfile(
+  model: Pick<FleetInstallationModel, 'hosts'> | undefined,
+): boolean {
+  if (!isPlainRecordSafe(model)) {
+    return false;
+  }
+  const hostsRead = ownDataReadSafe(model, 'hosts');
+  if (hostsRead.kind !== 'value' || !isPlainRecordSafe(hostsRead.value)) {
+    return false;
+  }
+  const hosts = hostsRead.value;
+  let names: (string | symbol)[];
+  try {
+    // ECMAScript has no count-only key primitive, so this is one engine-level
+    // enumeration, `O(own keys)`, taken before the count bound applies. It
+    // includes non-enumerable and symbol keys: a hidden own host entry is a
+    // non-local candidate, never ignored.
+    names = Reflect.ownKeys(hosts);
+  } catch {
+    // A Proxy `ownKeys` trap that throws is unreadable, not a machine profile.
+    return false;
+  }
+  if (names.length === 0 || names.length > MAX_NOTIFICATION_HOSTS) {
+    return false;
+  }
+  for (const name of names) {
+    if (typeof name !== 'string') {
+      return false;
+    }
+    const hostRead = ownDataReadSafe(hosts, name);
+    if (hostRead.kind !== 'value' || !isPlainRecordSafe(hostRead.value)) {
+      return false;
+    }
+    const transport = ownDataReadSafe(hostRead.value, 'transport');
+    if (transport.kind !== 'value' || transport.value !== 'local') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Read one own data property through its descriptor without running any
+ * getter: `absent` when the key is missing, `accessor` when the property is
+ * a getter (refused — never run), `value` otherwise.
+ */
+function ownDataRead(
+  record: Record<string, unknown>,
+  key: string,
+): { kind: 'absent' } | { kind: 'accessor' } | { kind: 'value'; value: unknown } {
+  if (!Object.hasOwn(record, key)) {
+    return { kind: 'absent' };
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined) {
+    return { kind: 'absent' };
+  }
+  if (descriptor.get !== undefined || descriptor.set !== undefined) {
+    return { kind: 'accessor' };
+  }
+  return { kind: 'value', value: descriptor.value };
+}
+
+/**
+ * The effective owner-notification switch: an explicit `policy.notifications`
+ * boolean wins, an absent one defaults on for a single-machine profile (at
+ * least one configured host and every host `transport: 'local'`) and off
+ * otherwise. Pure and fail-closed: a non-boolean `policy.notifications` or a
+ * getter in its place is `false`, never a pass and never a throw.
+ */
+export function resolveNotificationsEnabled(
+  model: Pick<FleetInstallationModel, 'hosts' | 'policy'> | undefined,
+): boolean {
+  if (!isPlainRecordSafe(model)) {
+    return false;
+  }
+  // An absent `policy` data property falls through to the topology default;
+  // an accessor or a malformed value in its place, or a read a Proxy trap
+  // throws on, is unreadable and fails closed instead.
+  const policyRead = ownDataReadSafe(model, 'policy');
+  if (policyRead.kind === 'accessor' || policyRead.kind === 'unreadable') {
+    return false;
+  }
+  if (policyRead.kind === 'value') {
+    if (!isPlainRecordSafe(policyRead.value)) {
+      return false;
+    }
+    const read = ownDataReadSafe(policyRead.value, 'notifications');
+    if (read.kind === 'accessor' || read.kind === 'unreadable') {
+      return false;
+    }
+    if (read.kind === 'value') {
+      return typeof read.value === 'boolean' ? read.value : false;
+    }
+  }
+  return isSingleMachineProfile(model);
+}
+
+/**
+ * Whether `policy.notifications` is an own data property that is exactly
+ * `false`. Reads through descriptors behind the same Proxy and accessor
+ * guards as the resolver, so a throwing getter or Proxy trap is `false`
+ * here, never an exception: the doctor line uses this instead of reading
+ * `model.policy.notifications` a second time.
+ */
+export function isNotificationsExplicitlyDisabled(
+  model: Pick<FleetInstallationModel, 'policy'> | undefined,
+): boolean {
+  if (!isPlainRecordSafe(model)) {
+    return false;
+  }
+  const policyRead = ownDataReadSafe(model, 'policy');
+  if (policyRead.kind !== 'value' || !isPlainRecordSafe(policyRead.value)) {
+    return false;
+  }
+  const read = ownDataReadSafe(policyRead.value, 'notifications');
+  return read.kind === 'value' && read.value === false;
 }
 
 /** The destructive repair kinds: an opt-in per installation, never a default (D14, D17). */
