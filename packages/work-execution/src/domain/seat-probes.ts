@@ -496,7 +496,9 @@ export function planSeatProbes(input: unknown, isProxy: IsProxy): SeatProbePlan 
       skipReason: null,
       probeScheduled: true,
     });
-    probesToRun.push(seat.seatId);
+    if (!probesToRun.includes(seat.seatId)) {
+      probesToRun.push(seat.seatId);
+    }
   }
   return { ok: true, entries, probesToRun };
 }
@@ -567,6 +569,9 @@ export function seatAvailabilityOfOutcome(raw: unknown, isProxy: IsProxy): SeatA
   const outcome = snap.value;
   if (typeof outcome !== 'string') {
     return failure('invalid-input');
+  }
+  if (isSecretShaped(outcome)) {
+    return failure('secret-shaped');
   }
   if (outcome === 'ok') {
     return { ok: true, availability: 'available' };
@@ -753,7 +758,7 @@ export function decodeSeatsSnapshotTokens(
       !SEAT_ID_PATTERN.test(seatId) ||
       !(SEAT_AVAILABILITY_VALUES as readonly string[]).includes(availability) ||
       !(SEAT_AVAILABILITY_SOURCES as readonly string[]).includes(source) ||
-      !/^(0|[1-9][0-9]{0,14})$/.test(seconds)
+      !/^(0|[1-9][0-9]{0,11})$/.test(seconds)
     ) {
       return failure('invalid-input');
     }

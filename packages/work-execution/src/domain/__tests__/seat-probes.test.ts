@@ -387,4 +387,26 @@ describe('seat-probes', () => {
       maxStringLength: 256,
     });
   });
+
+  it("schedules a duplicated seatId for at most one probe", () => {
+    const result = planSeatProbes(input({ seats: [seat('dup'), seat('dup')] }), IS_PROXY);
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.probesToRun).toEqual(['dup']);
+  });
+
+  it("refuses a seat token whose epoch seconds exceed twelve digits", () => {
+    const refused = decodeSeatsSnapshotTokens(["seat:x:available:probe:999999999999999"], IS_PROXY);
+    expect(refused.ok).toBe(false);
+    const accepted = decodeSeatsSnapshotTokens(["seat:x:available:probe:1793534400"], IS_PROXY);
+    expect(accepted.ok).toBe(true);
+  });
+
+  it("refuses a secret-shaped outcome string in seatAvailabilityOfOutcome", () => {
+    const secret = ["sk", "".padEnd(30, "a")].join("-");
+    expect(seatAvailabilityOfOutcome(secret, IS_PROXY).ok).toBe(false);
+    expect(seatAvailabilityOfOutcome("ok", IS_PROXY)).toEqual({ ok: true, availability: "available" });
+  });
 });
