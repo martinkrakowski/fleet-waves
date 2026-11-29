@@ -7,7 +7,7 @@
  * network.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type {
   ActionJournalEntryRecord,
@@ -868,5 +868,40 @@ describe('UN2 executor guard', () => {
       },
     } as unknown as LaneRunJournalPort;
     expect(await latestKeyResultIsUncertain(ctxWith(throwing), pushKey())).toBe('unavailable');
+  });
+});
+
+describe('UN2 malformed journal results and stalled reads', () => {
+  it('a journal result with an unrecognised outcome is unavailable to the guard, not clear', async () => {
+    const malformed = {
+      listForKey: async () => [{ kind: 'result', outcome: 'bogus', key: pushKey(), runId: RUN_ID }],
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(malformed), pushKey())).toBe('unavailable');
+    const missingOutcome = {
+      listForKey: async () => [{ kind: 'result', key: pushKey(), runId: RUN_ID }],
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(missingOutcome), pushKey())).toBe('unavailable');
+  });
+
+  it('a pull request read that never settles records uncertain unobservable instead of hanging', async () => {
+    vi.useFakeTimers();
+    try {
+      const journal = new FakeRunJournal();
+      journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, pushKey(), null, NOW));
+      const forgeRead = {
+        readPullRequest: () => new Promise(() => undefined),
+      } as unknown as ForgeReadPort;
+      const ctx = ctxWith(journal, { forgeRead });
+      const pending = reconcileInterruptedForgeIntent(
+        ctx, runRecord(), gathered('push', pushKey()), reconcileDecision('push', pushKey()), advanceRequest(),
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await pending).toEqual({
+        outcome: 'acted', step: 'push', key: pushKey(), result: 'uncertain', reasonCode: 'unobservable',
+      });
+      expect(journal.entries.filter((entry) => entry.kind === 'result')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

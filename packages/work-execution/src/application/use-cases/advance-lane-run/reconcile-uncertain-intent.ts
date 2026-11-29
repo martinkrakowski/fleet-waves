@@ -24,6 +24,25 @@ type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
 
 const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
 
+/** Wall-clock bound of one forge observation read, in milliseconds. */
+const OBSERVATION_READ_TIMEOUT_MS = 30_000;
+
+/**
+ * Awaits one observation read for at most `OBSERVATION_READ_TIMEOUT_MS`; a read
+ * that never settles rejects, which the callers map to `unavailable`.
+ */
+async function boundedRead(read: () => Promise<unknown>): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('observation-timeout')), OBSERVATION_READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([read(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Cost bound of one merge-queue listing walk, in entries. Far above a real
  * queue's depth; a longer listing is refused in O(1) by `readBoundedDenseArray`
@@ -204,7 +223,7 @@ async function observePush(
   }
   let raw: unknown;
   try {
-    raw = await forgeRead.readPullRequest({ ref });
+    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
   } catch {
     return 'unavailable';
   }
@@ -305,7 +324,7 @@ async function queueEntryAtHead(
   }
   let raw: unknown;
   try {
-    raw = await mergeQueue.listMergeEntries({ repository, deadlineIso });
+    raw = await boundedRead(() => mergeQueue.listMergeEntries({ repository, deadlineIso }));
   } catch {
     return { kind: 'unavailable' };
   }
@@ -367,7 +386,7 @@ async function pullRequestMergedAtHead(
   }
   let raw: unknown;
   try {
-    raw = await forgeRead.readPullRequest({ ref });
+    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
   } catch {
     return 'unavailable';
   }
@@ -415,12 +434,13 @@ async function observePremerge(
   if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
     return 'unavailable';
   }
-  if (forgeRead.readCommitContext === undefined) {
+  const readCommitContext = forgeRead.readCommitContext?.bind(forgeRead);
+  if (readCommitContext === undefined) {
     return 'unavailable';
   }
   let raw: unknown;
   try {
-    raw = await forgeRead.readCommitContext({ headSha, contextName: 'premerge' });
+    raw = await boundedRead(() => readCommitContext({ headSha, contextName: 'premerge' }));
   } catch {
     return 'unavailable';
   }
