@@ -303,6 +303,15 @@ describe('BackfillPlanLinksUseCase: dry run', () => {
 });
 
 describe('BackfillPlanLinksUseCase: apply', () => {
+  it('treats apply false as a dry run and never calls linkPullRequest', async () => {
+    const { links, useCase } = makeHarness();
+    const result = await useCase.backfillPlanLinks(request({ apply: false }));
+    expect(result.outcome).toBe('proposed');
+    if (result.outcome !== 'proposed') return;
+    expect(result.dryRun).toBe(true);
+    expect(links.calls).toEqual([]);
+  });
+
   it('calls linkPullRequest once per unambiguous proposal with source cli and never for ambiguous or unmatched ones', async () => {
     const { forgeRead, links, useCase } = makeHarness({
       lanePlanRepo: new FakeLanePlanRepo([

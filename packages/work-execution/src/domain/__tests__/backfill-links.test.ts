@@ -447,3 +447,19 @@ describe('proposeBackfillLinks: hostile runtime input', () => {
     expect(touched).toBe(false);
   });
 });
+
+describe('proposeBackfillLinks: duplicates and detector', () => {
+  it('proposes a pull request number listed twice exactly once', () => {
+    const result = propose(
+      input({ mergedPullRequests: [merged(7, 'PV1', 'Lane PV1'), merged(7, 'PV1', 'Lane PV1')] }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.proposals).toHaveLength(1);
+  });
+
+  it('refuses a non-function Proxy detector as hostile', () => {
+    const result = proposeBackfillLinks(input(), 'nope' as unknown as typeof isProxy);
+    expect(result).toMatchObject({ ok: false, code: 'hostile' });
+  });
+});
