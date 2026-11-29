@@ -219,6 +219,8 @@ export function describeInstallationTokenBrokerContract(
       expect(await port.issue(hugeRepository)).toEqual({ ok: false, reason: 'invalid-request' });
       const malformedIso = validBrokerRequest({ nowIso: '2026-02-31T00:00:00.000Z' });
       expect(await port.issue(malformedIso)).toEqual({ ok: false, reason: 'invalid-request' });
+      const badOffset = validBrokerRequest({ nowIso: "2026-11-28T00:00:00+99:99" });
+      expect(await port.issue(badOffset)).toEqual({ ok: false, reason: "invalid-request" });
       const expandedYear = validBrokerRequest({ nowIso: '+020000-01-01T00:00:00.000Z' });
       expect(await port.issue(expandedYear)).toEqual({ ok: false, reason: 'invalid-request' });
       for (const ttlSeconds of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
