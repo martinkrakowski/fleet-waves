@@ -345,6 +345,26 @@ describe('StoreTenantKeyUseCase', () => {
     const otherOrg = await store(storeInput({ organizationId: 'globex' }), kms, repo);
     expect(otherOrg.status).toBe('stored');
   });
+
+  it('fails closed with kms-unavailable when the repository returns a parse-valid record that differs from the record sent', async () => {
+    class TamperingRepository extends InMemoryKeyRepository {
+      override async saveNewTenantDataKey(record: TenantDataKeyRecord) {
+        const saved = await super.saveNewTenantDataKey(record);
+        if (saved.status !== 'saved') {
+          return saved;
+        }
+        // A parse-valid, nonempty, control-free plaintext value in
+        // `wrappedKeyRef` passes `parseTenantDataKeyRecord`, so parsing the
+        // response alone would echo plaintext back as a success.
+        return {
+          status: 'saved' as const,
+          record: { ...saved.record, wrappedKeyRef: PLAINTEXT },
+        };
+      }
+    }
+    const outcome = await store(storeInput(), new FakeKms(), new TamperingRepository());
+    expectRefusal(outcome, 'refused', 'kms-unavailable');
+  });
 });
 
 describe('AttemptKeyLease', () => {
@@ -439,6 +459,37 @@ describe('AttemptKeyLease', () => {
     repo.seed(keyRecord());
     const lease = new AttemptKeyLease(new FakeKms(), repo);
     expect((await lease.issueLease(leaseInput(), types.isProxy)).status).toBe('issued');
+    expectRefusal(
+      await lease.issueLease(leaseInput({ attemptId: 'attempt-2' }), types.isProxy),
+      'refused',
+      'duplicate-lease',
+    );
+  });
+
+  it('keeps an in-flight lease id reserved so revoking it cannot admit a second issuance', async () => {
+    const deferred: { release: () => void } = { release: () => {} };
+    class SlowRepository extends InMemoryKeyRepository {
+      override async findTenantDataKey(
+        organizationId: string,
+        keyId: string,
+      ): Promise<TenantDataKeyRecord | null> {
+        await new Promise<void>((resolve) => {
+          deferred.release = resolve;
+        });
+        return super.findTenantDataKey(organizationId, keyId);
+      }
+    }
+    const repo = new SlowRepository();
+    repo.seed(keyRecord());
+    const lease = new AttemptKeyLease(new FakeKms(), repo);
+
+    const inFlight = lease.issueLease(leaseInput(), types.isProxy);
+    expect(lease.revokeLease({ leaseId: 'lease-1' }, types.isProxy).status).toBe('revoked');
+    deferred.release();
+    expect((await inFlight).status).toBe('issued');
+    // The revocation must not have lifted the reservation, so a second
+    // issuance with the same lease id cannot pass the duplicate check while
+    // — or after — the first issuance is in flight.
     expectRefusal(
       await lease.issueLease(leaseInput({ attemptId: 'attempt-2' }), types.isProxy),
       'refused',

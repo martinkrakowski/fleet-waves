@@ -120,14 +120,30 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
       return refused(saved.reason === 'already-exists' ? 'already-exists' : 'invalid-input');
     }
     // The repository's response is untrusted too: the stored record is
-    // re-validated before it can appear in the use-case result, so a
-    // malformed response — one carrying plaintext in `wrappedKeyRef` or
-    // another violation — can never be echoed out as a success. Failing
-    // closed maps it to `kms-unavailable` without echoing any value.
+    // re-validated *and* compared field-by-field against the record this
+    // use case sent. Parsing alone would accept any parse-valid record —
+    // including one whose `wrappedKeyRef` holds plaintext — so a malformed
+    // response can never be echoed out as a success. Failing closed maps
+    // any mismatch to `kms-unavailable` without echoing any value.
     const savedParse = parseTenantDataKeyRecord(saved.record, isProxy);
-    if (!savedParse.ok || savedParse.record.organizationId !== organizationId) {
+    if (!savedParse.ok || !isSameTenantDataKeyRecord(savedParse.record, storedRecord)) {
       return refused('kms-unavailable');
     }
     return Object.freeze({ status: 'stored', record: savedParse.record });
   }
+}
+
+/** Field-by-field equality of two tenant data key records. O(1) over bounded strings. */
+function isSameTenantDataKeyRecord(
+  left: TenantDataKeyRecord,
+  right: TenantDataKeyRecord,
+): boolean {
+  return (
+    left.keyId === right.keyId
+    && left.organizationId === right.organizationId
+    && left.wrappedKeyRef === right.wrappedKeyRef
+    && left.status === right.status
+    && left.createdAtIso === right.createdAtIso
+    && left.retiredAtIso === right.retiredAtIso
+  );
 }

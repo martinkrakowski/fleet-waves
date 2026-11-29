@@ -350,8 +350,12 @@ export class AttemptKeyLease {
     if (!isLeaseId(leaseId)) {
       return Object.freeze({ status: 'refused', reason: 'invalid-input' });
     }
+    // Revocation removes a committed lease only. It must never clear a
+    // reservation: while an issuance is awaiting the repository or the KMS,
+    // its lease id is protected by the reservation, so revoking that id
+    // cannot lift the duplicate/capacity guard and let a second issuance
+    // pass the same checks and store under the same lease id.
     this.leases.delete(leaseId);
-    this.reservations.delete(leaseId);
     return Object.freeze({ status: 'revoked' });
   }
 }
