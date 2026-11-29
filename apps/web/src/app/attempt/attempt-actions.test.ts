@@ -567,6 +567,31 @@ describe("requestAttemptAcceptance", () => {
     }
   });
 
+  it("never reports a non-OK HTTP answer as accepted, even when its body holds a valid OK success envelope", async () => {
+    const successBody = {
+      code: "OK",
+      result: {
+        outcome: "accepted",
+        candidateHeadSha: "abc123",
+        receiptId: "receipt-1",
+      },
+    };
+    for (const status of [409, 429, 500, 501]) {
+      const { send } = sendResponding({
+        ok: false,
+        status,
+        error: `the write proxy answered ${status}`,
+        body: successBody,
+      });
+      const outcome = await requestAttemptAcceptance(input, send);
+      if (outcome.ok !== false || outcome.kind !== "http-error") {
+        throw new Error(`expected an http-error for status ${status}`);
+      }
+      expect(outcome.status).toBe(status);
+      expect(outcome.reason).toContain(String(status));
+    }
+  });
+
   it("classifies a timeout answer as a timeout", async () => {
     const { send } = sendResponding({
       ok: false,

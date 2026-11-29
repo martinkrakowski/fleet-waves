@@ -411,6 +411,33 @@ function readAcceptanceAnswer(
   status: number | null,
   payload: unknown,
 ): AcceptanceWriteOutcome {
+  // A non-OK HTTP answer is never a success, whatever its body claims: the
+  // envelope is read only for its reason, and 409/429/501 (or any other
+  // non-2xx) must never become `accepted`.
+  if (status !== null && !(status >= 200 && status < 300)) {
+    const record = isPlainRecord(payload) ? payload : null;
+    const code =
+      record !== null && typeof record.code === "string" ? record.code : null;
+    const result =
+      record !== null && isPlainRecord(record.result) ? record.result : null;
+    const reason =
+      result !== null &&
+      typeof result.reason === "string" &&
+      result.reason.length > 0
+        ? result.reason
+        : record !== null &&
+            typeof record.error === "string" &&
+            record.error.length > 0
+          ? record.error
+          : `The API answered ${status} for the acceptance request.`;
+    return {
+      ok: false,
+      kind: "http-error",
+      status,
+      code,
+      reason,
+    };
+  }
   const parsed = parseAcceptanceEnvelope(payload);
   if (!parsed.ok && parsed.kind === "http-error") {
     return {
