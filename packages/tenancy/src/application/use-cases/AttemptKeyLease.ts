@@ -45,7 +45,7 @@ import {
   isZonedIsoDateTime,
   readRecord,
 } from '../../domain/entities/record-guards.js';
-import type { KmsPort, OpaqueKeyHandle } from '../ports/out/KmsPort.out-port.js';
+import { OpaqueKeyHandle, type KmsPort } from '../ports/out/KmsPort.out-port.js';
 import type { TenantDataKeyRepositoryPort } from '../ports/out/TenantDataKeyRepositoryPort.out-port.js';
 
 /** The default active-lease capacity. */
@@ -250,6 +250,13 @@ export class AttemptKeyLease {
     if (this.leases.has(leaseId) || this.reservations.has(leaseId)) {
       return issueRefused('duplicate-lease');
     }
+    // Expired leases free their slot here, so abandoned leases cannot hold the
+    // cap forever; the sweep is bounded by `maxLeases` entries.
+    for (const [id, held] of this.leases) {
+      if (compareZonedIsoInstants(nowIso, held.expiresAtIso) >= 0) {
+        this.leases.delete(id);
+      }
+    }
     if (this.leases.size + this.reservations.size >= this.maxLeases) {
       return issueRefused('lease-limit-reached');
     }
@@ -282,9 +289,17 @@ export class AttemptKeyLease {
       this.reservations.delete(leaseId);
       return issueRefused('kms-unavailable');
     }
+    if (typeof unwrapped !== 'object' || unwrapped === null) {
+      this.reservations.delete(leaseId);
+      return issueRefused('kms-unavailable');
+    }
     if (unwrapped.outcome !== 'ok') {
       this.reservations.delete(leaseId);
       return issueRefused(mapUnwrapRefusal(unwrapped.reason));
+    }
+    if (!(unwrapped.handle instanceof OpaqueKeyHandle)) {
+      this.reservations.delete(leaseId);
+      return issueRefused('kms-unavailable');
     }
 
     this.reservations.delete(leaseId);

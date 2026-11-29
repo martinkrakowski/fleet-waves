@@ -101,7 +101,7 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     } catch {
       return refused('kms-unavailable');
     }
-    if (wrapped.outcome !== 'ok') {
+    if (typeof wrapped !== 'object' || wrapped === null || wrapped.outcome !== 'ok') {
       return refused('kms-unavailable');
     }
     const parsed = parseTenantDataKeyRecord(wrapped.record, isProxy);
@@ -114,6 +114,9 @@ export class StoreTenantKeyUseCase implements StoreTenantKeyPort {
     try {
       saved = await this.keyRepository.saveNewTenantDataKey(storedRecord);
     } catch {
+      return refused('kms-unavailable');
+    }
+    if (typeof saved !== 'object' || saved === null) {
       return refused('kms-unavailable');
     }
     if (saved.status === 'refused') {

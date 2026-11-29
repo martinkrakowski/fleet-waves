@@ -552,6 +552,53 @@ describe('AttemptKeyLease', () => {
     expect(outcome).toEqual({ status: 'refused', reason: 'kms-unavailable' });
   });
 
+  it('refuses malformed port results with a typed refusal and releases the reservation', async () => {
+    const repo = new InMemoryKeyRepository();
+    repo.seed(keyRecord());
+    for (const bad of [null, { outcome: 'ok', handle: PLAINTEXT }, { outcome: 'ok' }]) {
+      const kms = new FakeKms();
+      const realUnwrap = kms.unwrap.bind(kms);
+      let first = true;
+      (kms as unknown as { unwrap: () => Promise<unknown> }).unwrap = async () => {
+        if (first) {
+          first = false;
+          return bad;
+        }
+        return realUnwrap({ keyId: 'key-acme-1', organizationId: 'acme' });
+      };
+      const lease = new AttemptKeyLease(kms, repo, 1);
+      expectRefusal(await lease.issueLease(leaseInput(), types.isProxy), 'refused', 'kms-unavailable');
+      // A leaked reservation would make the cap-1 retry refuse.
+      expect((await lease.issueLease(leaseInput(), types.isProxy)).status).toBe('issued');
+    }
+    const wrapNull = new FakeKms();
+    (wrapNull as unknown as { wrap: () => Promise<unknown> }).wrap = async () => null;
+    expect(await store(storeInput(), wrapNull)).toEqual({ status: 'refused', reason: 'kms-unavailable' });
+    const saveNull = new InMemoryKeyRepository();
+    (saveNull as unknown as { saveNewTenantDataKey: () => Promise<unknown> }).saveNewTenantDataKey = async () => null;
+    expect(await store(storeInput(), new FakeKms(), saveNull)).toEqual({
+      status: 'refused',
+      reason: 'kms-unavailable',
+    });
+  });
+
+  it('frees the cap slot of an expired lease when a new lease is issued', async () => {
+    const repo = new InMemoryKeyRepository();
+    repo.seed(keyRecord());
+    const lease = new AttemptKeyLease(new FakeKms(), repo, 1);
+    expect((await lease.issueLease(leaseInput(), types.isProxy)).status).toBe('issued');
+    expectRefusal(
+      await lease.issueLease(leaseInput({ leaseId: 'lease-2' }), types.isProxy),
+      'refused',
+      'lease-limit-reached',
+    );
+    const afterExpiry = await lease.issueLease(
+      leaseInput({ leaseId: 'lease-2', nowIso: LATER, expiresAtIso: '2026-03-01T11:00:00.000Z' }),
+      types.isProxy,
+    );
+    expect(afterExpiry.status).toBe('issued');
+  });
+
   it('refuses issueLease with lease-limit-reached when active leases reach the cap', async () => {
     const repo = new InMemoryKeyRepository();
     repo.seed(keyRecord());
