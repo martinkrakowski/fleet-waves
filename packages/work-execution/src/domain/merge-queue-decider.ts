@@ -128,6 +128,12 @@ export interface MergeStepFacts {
    * check (EV2) reads it.
    */
   readonly mergedAtIso?: string | null;
+  /**
+   * The merge-commit oid the forge read observed; null or absent means the
+   * forge gave no 40-hex merge commit. Only the external-merge
+   * reconciliation reads it.
+   */
+  readonly mergeCommitOid?: string | null;
 }
 
 export interface MergeRepoPolicy {
@@ -551,13 +557,25 @@ function detectSupersede(entry: MergeQueueEntryRecord, facts: MergeStepFacts): S
   return CONTINUE;
 }
 
-/** Halt wins over pause; a future not-before waits before the policy is even read. */
+/**
+ * Halt wins over pause; terminal PR facts win over the backoff park, so an
+ * externally merged or closed pull request never waits out its backoff
+ * before the reconciliation can act on it. A halted or paused pass still
+ * writes nothing.
+ */
 function decideGuards(entry: MergeQueueEntryRecord, facts: MergeStepFacts, nowIso: string): MergeStepDecision | null {
   if (facts.halted !== false) {
     return waitDecision('halted');
   }
   if (facts.paused !== false) {
     return waitDecision('paused');
+  }
+  const status = facts.pr.status;
+  if (status === 'merged') {
+    return waitDecision('already-merged');
+  }
+  if (status === 'closed') {
+    return { kind: 'drop', reason: 'closed', detail: null };
   }
   const notBeforeIso = entry.notBeforeIso;
   if (notBeforeIso !== null && Date.parse(nowIso) < Date.parse(notBeforeIso)) {

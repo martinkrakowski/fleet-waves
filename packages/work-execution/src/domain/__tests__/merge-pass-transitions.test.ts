@@ -1,9 +1,12 @@
 // DT9c: pure builders and the compare-and-set decision of the merge pass.
+import * as types from 'node:util/types';
 import { describe, expect, it } from 'vitest';
+import type { IsProxy } from '@fleet/shared';
 
 import {
   MERGE_NOTIFICATION_EVENTS,
   buildDroppedEntry,
+  buildExternallyMergedEntry,
   buildMergedEntry,
   buildParkedEntry,
   buildReadyEntry,
@@ -36,6 +39,9 @@ function entry(overrides: Partial<MergeQueueEntryRecord> = {}): MergeQueueEntryR
 }
 
 const audit = { verifiedHeadOid: HEAD, verifiedBy: 'contexts' as const, policyRevision: 'rev-1', premergeReceiptHeadOid: HEAD };
+
+/** The trusted production detector, as infrastructure passes it. */
+const isProxy: IsProxy = types.isProxy;
 
 describe('merge-pass builders', () => {
   it('buildReadyEntry records every verification audit field and bumps the revision', () => {
@@ -111,6 +117,106 @@ describe('merge-pass builders', () => {
     expect(buildMergedEntry(entry(), { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({ ok: false, reason: 'audit-incomplete' });
     expect(buildMergedEntry(withVeto.record, { mergeCommitOid: 'short', mergedAtIso: '2026-11-01T11:00:00.000Z' }).ok).toBe(false);
     expect(buildVetoEntry(entry(), { outcome: 'merge-safe', confidence: 9, mode: 'shadow', decisionReceiptId: null }).ok).toBe(false);
+  });
+
+  it('records an externally merged entry without a verification audit', () => {
+    // The forge merged the PR: no verifiedHeadOid/verifiedBy/policyRevision
+    // audit of its own is required; the forge read is the receipt.
+    const current = entry({ state: 'parked', reason: 'checks', notBeforeIso: '2026-11-01T10:05:00.000Z' });
+    const built = buildExternallyMergedEntry(current, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, isProxy);
+    expect(built).toMatchObject({
+      ok: true,
+      record: {
+        state: 'merged', reason: null, mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z',
+        verifiedHeadOid: null, verifiedBy: null, policyRevision: null, premergeReceiptHeadOid: null,
+        veto: null, revision: 2,
+      },
+    });
+  });
+
+  it('still refuses buildMergedEntry without the audit', () => {
+    // The live-path builder is unchanged: without the verification audit it
+    // refuses, so only buildExternallyMergedEntry records a forge merge.
+    expect(buildMergedEntry(entry(), { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' })).toEqual({
+      ok: false, reason: 'audit-incomplete',
+    });
+  });
+
+  it('buildExternallyMergedEntry refuses a terminal or hostile entry', () => {
+    const throwing = new Proxy({}, { get() { throw new Error('boom'); }, ownKeys() { throw new Error('boom'); } });
+    const terminal = entry({ state: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T10:00:00.000Z' });
+    expect(buildExternallyMergedEntry(terminal, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, isProxy)).toEqual({ ok: false, reason: 'terminal-entry' });
+    for (const bad of [null, undefined, 7, 'x', [], throwing, { length: 0 }]) {
+      const built = buildExternallyMergedEntry(bad, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, isProxy);
+      expect(built).toEqual({ ok: false, reason: 'invalid-entry' });
+    }
+    // Prototype-polluting entry keys are refused by the record read.
+    const polluting: Record<string, unknown> = { ...entry() };
+    polluting['__proto__'] = { state: 'merged' };
+    expect(buildExternallyMergedEntry(polluting, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, isProxy)).toEqual({ ok: false, reason: 'invalid-entry' });
+    // An entry with a throwing own getter never has the getter read.
+    const withGetter = entry();
+    Object.defineProperty(withGetter, 'state', { get() { throw new Error('boom'); } });
+    expect(buildExternallyMergedEntry(withGetter, { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, isProxy)).toEqual({ ok: false, reason: 'invalid-entry' });
+  });
+
+  it('buildExternallyMergedEntry refuses a hostile input object', () => {
+    const throwingProxyInput = new Proxy({}, { get() { throw new Error('boom'); }, ownKeys() { throw new Error('boom'); } });
+    for (const badInput of [null, undefined, 7, 'x', [], throwingProxyInput, { mergeCommitOid: MERGE_OID }, { mergedAtIso: '2026-11-01T11:00:00.000Z' }, { mergeCommitOid: 'short', mergedAtIso: '2026-11-01T11:00:00.000Z' }, { mergeCommitOid: MERGE_OID, mergedAtIso: 'not-a-timestamp' }, { length: 2, 0: 'a', 1: 'b' }, JSON.parse('{"__proto__":{},"mergeCommitOid":"' + MERGE_OID + '","mergedAtIso":"2026-11-01T11:00:00.000Z"}')]) {
+      expect(buildExternallyMergedEntry(entry(), badInput, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+  });
+
+  it('buildExternallyMergedEntry refuses a transparent Proxy input through the required detector', () => {
+    // A transparent Proxy forwards every reflection answer, so only the
+    // injected isProxy detector can refuse it — and it must, before any
+    // reflection touches the Proxy.
+    let gets = 0;
+    const transparent = new Proxy(
+      { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' },
+      { get(t, key, recv) { gets += 1; return Reflect.get(t, key, recv); } },
+    );
+    expect(buildExternallyMergedEntry(entry(), transparent, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(gets).toBe(0);
+    // A detector that throws or is not a function is a refusal, never a pass.
+    const throwingDetector: IsProxy = () => {
+      throw new Error('boom');
+    };
+    expect(buildExternallyMergedEntry(entry(), { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }, throwingDetector)).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('buildExternallyMergedEntry refuses an array-like or oversized-key input', () => {
+    // A plain array-like object that carries valid fields still carries the
+    // extra array-like shape: refused, never partially trusted.
+    const arrayLike: Record<string, unknown> = { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' };
+    arrayLike.length = 2;
+    expect(buildExternallyMergedEntry(entry(), arrayLike, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(buildExternallyMergedEntry(entry(), { 0: MERGE_OID, 1: '2026-11-01T11:00:00.000Z', length: 2 }, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    // Unbounded extra keys are refused by the snapshot's maxKeys bound.
+    const manyKeys: Record<string, unknown> = { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' };
+    for (let index = 0; index < 64; index += 1) {
+      manyKeys[`extra${index}`] = index;
+    }
+    expect(buildExternallyMergedEntry(entry(), manyKeys, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    // A single extra key is refused by the exact-key check.
+    expect(buildExternallyMergedEntry(entry(), { ...manyKeys, extra999: 1 }, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('buildExternallyMergedEntry refuses a getter on the input without running it', () => {
+    let count = 0;
+    const withGetter: Record<string, unknown> = {
+      mergeCommitOid: MERGE_OID,
+      mergedAtIso: '2026-11-01T11:00:00.000Z',
+    };
+    Object.defineProperty(withGetter, 'mergeCommitOid', {
+      enumerable: true,
+      get() {
+        count += 1;
+        return MERGE_OID;
+      },
+    });
+    expect(buildExternallyMergedEntry(entry(), withGetter, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(count).toBe(0);
   });
 
   it('sameMergeEntryContent ignores only the revision', () => {
