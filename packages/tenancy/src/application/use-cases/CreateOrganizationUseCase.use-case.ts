@@ -48,6 +48,49 @@ type AdmissionDecider = (
 
 const decide: AdmissionDecider = decideOutsideTenantAdmission;
 
+/**
+ * Whether the gate-read value is a promise (or promise-like) from any realm
+ * that must be awaited before deciding, so a rejection becomes
+ * `gate-unreadable` instead of the value leaking into the decider.
+ *
+ * The check never invokes a getter and never runs a Proxy trap:
+ * - the injected `isProxy` detector is consulted first, so a Proxy is never
+ *   probed at all and falls through to the decider, whose own snapshot
+ *   refuses it;
+ * - `then` is inspected by property descriptor, never by reading the
+ *   property, so an accessor `then` is seen as an accessor, the value is
+ *   not awaited and the getter is never invoked.
+ *
+ * Cost bound: O(1) — at most one descriptor probe per prototype link of a
+ * bounded plain object chain.
+ */
+function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  if (isProxy(value)) {
+    return false;
+  }
+  // Promise-like: `then` must be a function held in a data slot (own or
+  // inherited, which also covers a cross-realm `Promise` whose `then` lives
+  // on its own realm's `Promise.prototype`); an accessor `then` is refused
+  // by the decider instead and is never read, let alone invoked.
+  for (
+    let cursor: object | null = value;
+    cursor !== null;
+    cursor = Object.getPrototypeOf(cursor)
+  ) {
+    const thenSlot = Object.getOwnPropertyDescriptor(cursor, 'then');
+    if (thenSlot !== undefined) {
+      return thenSlot.get === undefined && thenSlot.set === undefined && typeof thenSlot.value === 'function';
+    }
+    if (cursor === Object.prototype) {
+      return false;
+    }
+  }
+  return false;
+}
+
 export class CreateOrganizationUseCase {
   private readonly deps: CreateOrganizationDependencies;
 
@@ -83,9 +126,15 @@ export class CreateOrganizationUseCase {
       let rawGate: unknown;
       try {
         const called = Reflect.apply(read, this.deps.admissionGateReader, []);
-        // Await only a real promise: resolving a non-promise would do a
-        // `then` lookup on the returned value and could run a Proxy trap.
-        rawGate = called instanceof Promise ? await called : called;
+        // Await a promise from any realm (or a promise-like): resolving a
+        // non-promise would do a `then` lookup on the returned value and
+        // could run a Proxy trap, so the awaitable check consults the
+        // injected `isProxy` detector first and never reads a `then` value.
+        const detector = this.deps.isProxy ?? (() => false);
+        rawGate =
+          called instanceof Promise || isAwaitablePromise(called, detector)
+            ? await Promise.resolve(called)
+            : called;
       } catch {
         return { status: 'refused', reason: 'gate-unreadable' };
       }

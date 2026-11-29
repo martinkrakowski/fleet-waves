@@ -12,6 +12,7 @@
  */
 
 import { types } from 'node:util';
+import { runInNewContext } from 'node:vm';
 
 import { type Mock, describe, expect, it, vi } from 'vitest';
 
@@ -213,6 +214,67 @@ describe('CreateOrganizationUseCase', () => {
     });
     const { run } = await runWith(repo, reader);
     expect(reasonOf(await run(validRecord))).toBe('gate-unreadable');
+    expect(repo.findOrganization).not.toHaveBeenCalled();
+    expect(repo.listOrganizations).not.toHaveBeenCalled();
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
+  it('refuses with gate-unreadable and makes zero repository calls when AdmissionGateReaderPort returns a rejected promise from another realm', async () => {
+    const repo = makeRepo();
+    const foreignPromise = runInNewContext('Promise') as typeof Promise;
+    const reader = vi.fn(() => foreignPromise.reject(new Error('cross-realm rejection')));
+    const { run } = await runWith(repo, reader);
+    expect(reasonOf(await run(validRecord))).toBe('gate-unreadable');
+    expect(repo.findOrganization).not.toHaveBeenCalled();
+    expect(repo.listOrganizations).not.toHaveBeenCalled();
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
+  it('creates the organization when AdmissionGateReaderPort returns a fulfilled cross-realm promise holding an open gate', async () => {
+    const repo = makeRepo();
+    const foreignPromise = runInNewContext('Promise') as typeof Promise;
+    const reader = vi.fn(() => foreignPromise.resolve(openGate));
+    const { run } = await runWith(repo, reader);
+    expect(await run(validRecord)).toEqual({
+      status: 'created',
+      record: validRecord,
+      revision: 0,
+    });
+    expect(repo.createOrganization).toHaveBeenCalledTimes(1);
+    expect(repo.createOrganization).toHaveBeenCalledWith(validRecord);
+  });
+
+  it('refuses with gate-unreadable and makes zero repository calls when AdmissionGateReaderPort returns a rejected promise-like with an own then method', async () => {
+    const repo = makeRepo();
+    const rejectingLike = {
+      then: (onFulfilled: unknown, onRejected: unknown): void => {
+        (onRejected as (error: Error) => void)(new Error('promise-like rejection'));
+      },
+    };
+    const reader = vi.fn(() => rejectingLike);
+    const { run } = await runWith(repo, reader);
+    expect(reasonOf(await run(validRecord))).toBe('gate-unreadable');
+    expect(repo.findOrganization).not.toHaveBeenCalled();
+    expect(repo.listOrganizations).not.toHaveBeenCalled();
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
+  it('refuses with gate-invalid without awaiting when the gate has an accessor then whose getter is never invoked', async () => {
+    const repo = makeRepo();
+    const thenGetter = vi.fn(() => () => {});
+    const accessorThenGate = {
+      ...openGate,
+      get then(): unknown {
+        return thenGetter();
+      },
+    };
+    const reader = vi.fn(() => accessorThenGate);
+    const { run } = await runWith(repo, reader);
+    expect(reasonOf(await run(validRecord))).toBe('gate-invalid');
+    expect(thenGetter).not.toHaveBeenCalled();
     expect(repo.findOrganization).not.toHaveBeenCalled();
     expect(repo.listOrganizations).not.toHaveBeenCalled();
     expect(repo.createOrganization).not.toHaveBeenCalled();
