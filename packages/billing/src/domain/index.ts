@@ -4,3 +4,4 @@ export * from "./daily-meter.js";
 export * from "./meter-read-model.js";
 export * from "./plan-version.js";
 export * from "./spend-cap.js";
+export * from "./subscription.js";
