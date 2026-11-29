@@ -543,14 +543,44 @@ export function parseSeatProbeResult(raw: unknown, isProxy: IsProxy): ParsedSeat
  * `unavailable`; a failed, empty, unreadable or budget-exhausted probe — and
  * anything unrecognised — reads as `unknown`, never `available`.
  */
-export function seatAvailabilityOfOutcome(outcome: string): SeatAvailability {
+export type SeatAvailabilityOfOutcome =
+  | { readonly ok: true; readonly availability: SeatAvailability }
+  | SeatProbeFailure;
+
+/**
+ * Maps a caller-supplied probe outcome (untrusted: read through
+ * `snapshotPlainData` bounded by `SEAT_PROBE_INPUT_LIMITS`, with the required
+ * `isProxy` detector and no default) to availability, fail closed: only an
+ * explicit `ok` reads as `available`; an explicit refusal, rate limit or
+ * timeout reads as `unavailable`; a failed, empty, unreadable or
+ * budget-exhausted probe — and anything unrecognised — reads as `unknown`,
+ * never `available`.
+ */
+export function seatAvailabilityOfOutcome(raw: unknown, isProxy: IsProxy): SeatAvailabilityOfOutcome {
+  if (typeof isProxy !== 'function') {
+    return failure('invalid-is-proxy');
+  }
+  const snap = snapshotPlainData(raw, isProxy, SEAT_PROBE_INPUT_LIMITS);
+  if (!snap.ok) {
+    return failure('invalid-input', snap.reason);
+  }
+  const outcome = snap.value;
+  if (typeof outcome !== 'string') {
+    return failure('invalid-input');
+  }
   if (outcome === 'ok') {
-    return 'available';
+    return { ok: true, availability: 'available' };
   }
   if (outcome === 'rate-limited' || outcome === 'timeout' || outcome === 'provider-error') {
-    return 'unavailable';
+    return { ok: true, availability: 'unavailable' };
   }
-  return 'unknown';
+  return { ok: true, availability: 'unknown' };
+}
+
+/** Maps an already snapshotted outcome through the fail-closed mapping. */
+function availabilityOf(outcome: unknown, isProxy: IsProxy): SeatAvailability {
+  const mapped = seatAvailabilityOfOutcome(outcome, isProxy);
+  return mapped.ok ? mapped.availability : 'unknown';
 }
 
 export type SeatProbeRecordResult =
@@ -595,7 +625,7 @@ export function recordSeatProbeOutcome(
     ok: true,
     record: {
       seatId: parsed.result.seatId,
-      availability: seatAvailabilityOfOutcome(parsed.result.outcome),
+      availability: availabilityOf(parsed.result.outcome, isProxy),
       source: 'probe',
       observedAtIso: nowSnap.value,
     },

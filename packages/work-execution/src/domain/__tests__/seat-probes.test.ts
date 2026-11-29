@@ -276,7 +276,11 @@ describe('seat-probes', () => {
       ['unreadable', 'unknown'],
       ['budget-exhausted', 'unknown'],
     ] as const) {
-      expect(seatAvailabilityOfOutcome(outcome)).toBe(expected);
+      const mapped = seatAvailabilityOfOutcome(outcome, IS_PROXY);
+      expect(mapped.ok).toBe(true);
+      if (mapped.ok) {
+        expect(mapped.availability).toBe(expected);
+      }
       const result = recordSeatProbeOutcome({ seatId: 'a', outcome }, NOW, IS_PROXY);
       expect(result.ok).toBe(true);
       if (result.ok) {
@@ -285,7 +289,35 @@ describe('seat-probes', () => {
         expect(result.record.observedAtIso).toBe(NOW);
       }
     }
-    expect(seatAvailabilityOfOutcome('ok')).not.toBe('unknown');
+    expect(seatAvailabilityOfOutcome('ok', IS_PROXY)).toMatchObject({
+      ok: true,
+      availability: 'available',
+    });
+  });
+
+  it('refuses hostile or missing isProxy in seatAvailabilityOfOutcome without leaking availability', () => {
+    for (const hostile of [null, undefined, 7, ['ok'], { outcome: 'ok' }, 'x'.repeat(257)]) {
+      const result = seatAvailabilityOfOutcome(hostile, IS_PROXY);
+      expect(result.ok).toBe(false);
+      expect((result as { reason: string }).reason).toBe('invalid-input');
+    }
+    const noProxy = seatAvailabilityOfOutcome('ok', undefined as never);
+    expect(noProxy.ok).toBe(false);
+    expect((noProxy as { reason: string }).reason).toBe('invalid-is-proxy');
+    expect(seatAvailabilityOfOutcome('failed', IS_PROXY)).toMatchObject({
+      ok: true,
+      availability: 'unknown',
+    });
+  });
+
+  it('refuses planSeatProbes when seats, recordedOutcomes, or priorProbes is omitted', () => {
+    for (const missing of ['seats', 'recordedOutcomes', 'priorProbes'] as const) {
+      const base = input();
+      delete base[missing];
+      const result = planSeatProbes(base, IS_PROXY);
+      expect(result.ok).toBe(false);
+      expect((result as { reason: string }).reason).toBe('invalid-input');
+    }
   });
 
   it('refuses malformed probe results in recordSeatProbeOutcome', () => {
