@@ -296,6 +296,95 @@ export function validateSeatPolicy(
     errors.push('policy.perLaneCostCeiling: must be a positive number');
   }
 
+  // Provider budgets (CL2): every entry is re-read through its own data
+  // properties, so a hand-edited object with a getter or an unknown key is
+  // refused here too; an error names the field and never echoes a value.
+  errors.push(...providerBudgetPolicyErrors(policy));
+
+  return errors;
+}
+
+/** The largest number of provider budgets one policy may declare (CL2). */
+const MAX_PROVIDER_BUDGETS = 16;
+
+const PROVIDER_BUDGET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * The policy.ts re-validation of `policy.providerBudgets` (CL2); empty when it
+ * holds a valid cap list. It fails closed: the block is read through
+ * `ownDataReadSafe`, so an accessor is refused rather than mistaken for an
+ * absent field, and a Proxy — transparent or trap-throwing — is refused
+ * through the `isPlainRecordSafe` check, never accepted as no cap.
+ */
+function providerBudgetPolicyErrors(policy: PolicySection | undefined): string[] {
+  const errors: string[] = [];
+  if (policy === undefined) {
+    return errors;
+  }
+  const read = ownDataReadSafe(policy as unknown as Record<string, unknown>, 'providerBudgets');
+  if (read.kind === 'absent') {
+    return errors;
+  }
+  // An accessor or an unreadable read lands here too: neither is an array.
+  const raw = read.kind === 'value' && !types.isProxy(read.value) ? read.value : undefined;
+  if (!Array.isArray(raw)) {
+    errors.push('policy.providerBudgets: must be an array');
+    return errors;
+  }
+  if (raw.length > MAX_PROVIDER_BUDGETS) {
+    errors.push(`policy.providerBudgets: at most ${MAX_PROVIDER_BUDGETS} entries`);
+    return errors;
+  }
+  const seenProviders = new Set<string>();
+  for (let index = 0; index < raw.length; index += 1) {
+    const entryPath = `policy.providerBudgets[${index}]`;
+    // `raw` is already a validated non-Proxy array, so its indices are read
+    // through `ownDataRead` directly; a throw (which cannot happen on a
+    // plain array, but is not trusted) fails closed as a non-object.
+    let entryRead:
+      | { kind: 'absent' }
+      | { kind: 'accessor' }
+      | { kind: 'value'; value: unknown };
+    try {
+      entryRead = ownDataRead(raw as unknown as Record<string, unknown>, String(index));
+    } catch {
+      entryRead = { kind: 'accessor' };
+    }
+    if (entryRead.kind === 'absent') {
+      errors.push(`${entryPath}: must be present (no array hole)`);
+      continue;
+    }
+    if (entryRead.kind !== 'value' || !isPlainRecordSafe(entryRead.value)) {
+      errors.push(`${entryPath}: must be an object`);
+      continue;
+    }
+    const entry = entryRead.value;
+    if (hasUnknownKeys(entry, ['provider', 'monthlyUsd'])) {
+      errors.push(`${entryPath}: has an unknown key`);
+      continue;
+    }
+    const providerRead = ownDataReadSafe(entry, 'provider');
+    const provider = providerRead.kind === 'value' ? providerRead.value : undefined;
+    if (
+      typeof provider !== 'string' ||
+      !PROVIDER_BUDGET_ID_PATTERN.test(provider) ||
+      containsSecretShape(provider)
+    ) {
+      errors.push(`${entryPath}.provider: must be a provider identifier`);
+      continue;
+    }
+    const monthlyUsdRead = ownDataReadSafe(entry, 'monthlyUsd');
+    const monthlyUsd = monthlyUsdRead.kind === 'value' ? monthlyUsdRead.value : undefined;
+    if (typeof monthlyUsd !== 'number' || !Number.isFinite(monthlyUsd) || monthlyUsd <= 0) {
+      errors.push(`${entryPath}.monthlyUsd: must be a positive number`);
+      continue;
+    }
+    if (seenProviders.has(provider)) {
+      errors.push(`${entryPath}.provider: duplicate provider`);
+      continue;
+    }
+    seenProviders.add(provider);
+  }
   return errors;
 }
 
