@@ -434,6 +434,251 @@ describe("ReserveExecutionCapacityUseCase candidate hosts (H9a2)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Runner rank and availability in candidate selection (AB-TP3B)
+// ---------------------------------------------------------------------------
+
+describe("ReserveExecutionCapacityUseCase runner rank and availability (AB-TP3B)", () => {
+  it("prefers the lowest rank over more free slots", async () => {
+    const useCase = makeUseCase();
+    const result = await useCase.reserveExecutionCapacity(
+      reserveRequest({
+        candidates: [
+          candidate({ name: "low", rank: 1, maxLanes: 1 }),
+          candidate({ name: "high", rank: 2, maxLanes: 4 }),
+        ],
+      }),
+    );
+    expect(result.outcome).toBe("reserved");
+    if (result.outcome !== "reserved")
+      throw new Error("expected a reservation");
+    expect(result.reservation.hostName).toBe("low");
+  });
+
+  it("breaks a defaulted-rank tie by most free slots, then by name", async () => {
+    const useCase = makeUseCase();
+    // All three are unranked, so all default to rank 100.
+    const moreSlots = await useCase.reserveExecutionCapacity(
+      reserveRequest({
+        reservationId: "res-slots",
+        attemptId: "att-slots",
+        candidates: [
+          candidate({ name: "zeta", maxLanes: 3 }),
+          candidate({ name: "alpha", maxLanes: 1 }),
+        ],
+      }),
+    );
+    expect(moreSlots).toMatchObject({
+      outcome: "reserved",
+      reservation: { hostName: "zeta" },
+    });
+    // Equal rank and equal free slots: lexicographical name wins.
+    const byName = await makeUseCase().reserveExecutionCapacity(
+      reserveRequest({
+        reservationId: "res-name",
+        attemptId: "att-name",
+        candidates: [
+          candidate({ name: "zeta", maxLanes: 2 }),
+          candidate({ name: "beta", maxLanes: 2 }),
+          candidate({ name: "alpha", maxLanes: 2 }),
+        ],
+      }),
+    );
+    expect(byName).toMatchObject({
+      outcome: "reserved",
+      reservation: { hostName: "alpha" },
+    });
+  });
+
+  it("skips draining and absent hosts for new reservations and leaves their held reservations untouched", async () => {
+    const journal = new InMemoryJournal();
+    journal.reservations.set("res-drain", heldReservation("draining-host", "att-drain"));
+    journal.reservations.set("res-absent", heldReservation("absent-host", "att-absent"));
+    const before = new Map(journal.reservations);
+    const useCase = makeUseCase(journal);
+    const result = await useCase.reserveExecutionCapacity(
+      reserveRequest({
+        candidates: [
+          candidate({ name: "draining-host", availability: "draining" }),
+          candidate({ name: "absent-host", availability: "absent" }),
+          candidate({ name: "live", worktreeRoot: "/srv/live" }),
+        ],
+      }),
+    );
+    expect(result).toMatchObject({
+      outcome: "reserved",
+      reservation: { hostName: "live" },
+    });
+    // The pre-existing held reservations on the excluded hosts did not move.
+    expect(journal.reservations.get("res-drain")).toEqual(before.get("res-drain"));
+    expect(journal.reservations.get("res-absent")).toEqual(before.get("res-absent"));
+  });
+
+  it("returns no-capacity when all eligible hosts are absent or draining", async () => {
+    const spy = new InMemoryJournal();
+    const reserveCalls: unknown[] = [];
+    const spying: ExecutionJournalPort = {
+      appendJournalEntry: spy.appendJournalEntry.bind(spy),
+      listJournalEntriesForAttempt: spy.listJournalEntriesForAttempt.bind(spy),
+      saveCapacityReservation: spy.saveCapacityReservation.bind(spy),
+      listActiveReservations: spy.listActiveReservations.bind(spy),
+      releaseCapacityReservation: spy.releaseCapacityReservation.bind(spy),
+      reserveCapacityAtomically: (request) => {
+        reserveCalls.push(request);
+        return spy.reserveCapacityAtomically(request);
+      },
+    };
+    const result = await makeUseCase(spying).reserveExecutionCapacity(
+      reserveRequest({
+        candidates: [
+          candidate({ name: "gone", availability: "absent" }),
+          candidate({ name: "winding-down", availability: "draining" }),
+        ],
+      }),
+    );
+    expect(result).toEqual({ outcome: "no-capacity" });
+    expect(reserveCalls).toHaveLength(0);
+  });
+
+  it("returns no-capacity when all available hosts have exhausted slot budgets", async () => {
+    const journal = new InMemoryJournal();
+    journal.reservations.set("res-a", heldReservation("alpha", "att-1"));
+    journal.reservations.set("res-b", heldReservation("beta", "att-2"));
+    const result = await makeUseCase(journal).reserveExecutionCapacity(
+      reserveRequest({
+        candidates: [
+          candidate({ name: "alpha", rank: 0 }),
+          candidate({ name: "beta", rank: 1 }),
+        ],
+      }),
+    );
+    expect(result).toEqual({ outcome: "no-capacity" });
+  });
+
+  it("refuses non-array or empty candidateHosts", async () => {
+    const useCase = makeUseCase();
+    const notArray = await useCase.reserveExecutionCapacity(
+      reserveRequest({ candidates: "nope" as unknown as ReserveExecutionCapacityCandidateHost[] }),
+    );
+    expect(notArray).toEqual({
+      outcome: "refused",
+      reason: "candidateHosts must be a non-empty array of host objects when given",
+    });
+    const empty = await useCase.reserveExecutionCapacity(
+      reserveRequest({ candidates: [] }),
+    );
+    expect(empty).toEqual({
+      outcome: "refused",
+      reason: "candidateHosts must be a non-empty array of host objects when given",
+    });
+  });
+
+  it("refuses null or non-object candidate host entry", async () => {
+    const useCase = makeUseCase();
+    for (const entry of [null, "host", 7]) {
+      const result = await useCase.reserveExecutionCapacity(
+        reserveRequest({
+          candidates: [entry] as unknown as ReserveExecutionCapacityCandidateHost[],
+        }),
+      );
+      expect(result).toEqual({
+        outcome: "refused",
+        reason: "candidateHosts[0] must be an object",
+      });
+    }
+  });
+
+  it("refuses malformed candidate rank", async () => {
+    const useCase = makeUseCase();
+    for (const rank of ["1", NaN, 1.5, -1, 1001, null]) {
+      const result = await useCase.reserveExecutionCapacity(
+        reserveRequest({
+          candidates: [candidate({ name: "host", rank })],
+        }),
+      );
+      expect(result).toEqual({
+        outcome: "refused",
+        reason: "candidateHosts[0].rank must be an integer between 0 and 1000",
+      });
+    }
+  });
+
+  it("refuses unknown candidate availability", async () => {
+    const useCase = makeUseCase();
+    for (const availability of ["maintenance", 1, null]) {
+      const result = await useCase.reserveExecutionCapacity(
+        reserveRequest({
+          candidates: [
+            candidate({ name: "host", availability }) as unknown as ReserveExecutionCapacityCandidateHost,
+          ],
+        }),
+      );
+      expect(result).toEqual({
+        outcome: "refused",
+        reason: 'candidateHosts[0].availability must be "available", "draining", or "absent"',
+      });
+    }
+  });
+
+  it("refuses candidate host with throwing getter", async () => {
+    const useCase = makeUseCase();
+    const result = await useCase.reserveExecutionCapacity(
+      reserveRequest({
+        candidates: [
+          {
+            get name(): string {
+              throw new Error("boom");
+            },
+          } as unknown as ReserveExecutionCapacityCandidateHost,
+        ],
+      }),
+    );
+    expect(result).toEqual({
+      outcome: "refused",
+      reason: "candidateHosts[0] is unreadable",
+    });
+  });
+
+  it("refuses duplicate attempt reservation", async () => {
+    const journal = new InMemoryJournal();
+    journal.reservations.set("res-earlier", heldReservation("alpha", "att-h9a2"));
+    const result = await makeUseCase(journal).reserveExecutionCapacity(
+      reserveRequest({ candidates: [candidate({ name: "alpha", maxLanes: 3 })] }),
+    );
+    expect(result).toEqual({
+      outcome: "refused",
+      reason: "Attempt att-h9a2 already holds an active capacity reservation",
+    });
+  });
+
+  it("propagates journal lock timeout or unreadable store error", async () => {
+    const broken: ExecutionJournalPort = {
+      appendJournalEntry: async () => {},
+      listJournalEntriesForAttempt: async () => [],
+      saveCapacityReservation: async () => {},
+      listActiveReservations: async () => [],
+      releaseCapacityReservation: async () => false,
+      reserveCapacityAtomically: async () => {
+        throw new Error("reservations.json is unreadable");
+      },
+    };
+    await expect(
+      makeUseCase(broken).reserveExecutionCapacity(
+        reserveRequest({ candidates: [candidate({ name: "alpha" })] }),
+      ),
+    ).rejects.toThrow("reservations.json is unreadable");
+  });
+
+  it("throws when use case is unconfigured or execute input is not an object", async () => {
+    await expect(
+      new ReserveExecutionCapacityUseCase().execute({}),
+    ).rejects.toThrow("Not implemented: ReserveExecutionCapacityUseCase");
+    await expect(
+      makeUseCase().execute("not-an-object"),
+    ).rejects.toThrow("Not implemented: ReserveExecutionCapacityUseCase");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // v2 dispatch never defaults the seat tool (H9a2)
 // ---------------------------------------------------------------------------
 

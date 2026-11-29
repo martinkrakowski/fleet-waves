@@ -44,7 +44,7 @@ import {
   sanitizeAdmissionBlockersForOutput,
 } from '../conductor.js';
 import type { ChangeWakeReader } from '../conductor-wake.js';
-import { buildLiveConductorDriver, type ConductorDriver } from '../conductor-wiring.js';
+import { buildLiveConductorDriver, laneRunnerCandidateHosts, type ConductorDriver } from '../conductor-wiring.js';
 import { RunnerTunnelAdapter, type TunnelChild } from '../runner-tunnel.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -1760,6 +1760,48 @@ describe('the live wiring reaches no host in tests (K7-7)', () => {
     // The pass took the driver lease, so releasing releases exactly it.
     expect(await driver.pass.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 1 });
     expect(driver.policy.enabled).toBe(false);
+  });
+});
+
+describe('laneRunnerCandidateHosts passes runner rank and availability only when present (AB-TP3B)', () => {
+  function installationWith(runner: Record<string, unknown>): FleetInstallation {
+    return {
+      schemaVersion: 2,
+      hosts: {
+        local: {
+          transport: 'local',
+          worktreeRoot: '/tmp/fleet-k7-worktrees',
+          roles: ['lane-runner'],
+          runner: runner as never,
+        },
+      },
+      forge: FORGE_NONE,
+    } as unknown as FleetInstallation;
+  }
+
+  it('passes host.runner.rank and host.runner.availability through when present', () => {
+    const candidates = laneRunnerCandidateHosts(
+      installationWith({ kind: 'opencode', port: 46000, rank: 7, availability: 'draining' }),
+    );
+    expect(candidates).toHaveLength(1);
+    expect(candidates?.[0]).toMatchObject({ name: 'local', rank: 7, availability: 'draining' });
+  });
+
+  it('omits the rank and availability keys when the installation declares neither', () => {
+    const candidates = laneRunnerCandidateHosts(
+      installationWith({ kind: 'opencode', port: 46000 }),
+    );
+    expect(candidates).toHaveLength(1);
+    const first = candidates?.[0] as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(first, 'rank')).toBe(false);
+    expect(Object.hasOwn(first, 'availability')).toBe(false);
+  });
+
+  it('returns undefined for a non-v2 installation (legacy path)', () => {
+    expect(
+      laneRunnerCandidateHosts({ schemaVersion: 1 } as unknown as FleetInstallation),
+    ).toBeUndefined();
+    expect(laneRunnerCandidateHosts(undefined)).toBeUndefined();
   });
 });
 
