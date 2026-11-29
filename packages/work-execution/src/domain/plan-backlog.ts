@@ -282,44 +282,6 @@ function readLaneRef(value: unknown): LaneRef | null {
   return null;
 }
 
-/** The top-level optional keys that may read as explicitly `undefined`. */
-const OPTIONAL_INPUT_PATHS: ReadonlySet<string> = new Set(['declarations', 'briefReads']);
-
-/**
- * A plain top-level record with `undefined`-valued own data keys dropped, so
- * an explicitly-`undefined` optional input (`declarations`, `briefReads`)
- * reads as omitted instead of tripping the snapshot's `unsupported-type`.
- * Runs only after `snapshotPlainData` has refused the raw input at one of
- * those two paths, and only via the prototype read, `Reflect.ownKeys` and
- * property descriptors — no getter runs; a symbol key, an accessor or a
- * non-enumerable property returns `null` (keeping the snapshot's refusal),
- * and nested values are copied raw and left to the re-snapshot. `O(k)` over
- * the own keys.
- */
-function omitUndefinedOptionals(value: unknown): { readonly value: unknown } | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return null;
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  let dropped = false;
-  for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== 'string') return null;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined
-      || descriptor.get !== undefined
-      || descriptor.set !== undefined
-      || !descriptor.enumerable) {
-      return null;
-    }
-    if (descriptor.value === undefined) {
-      dropped = true;
-      continue;
-    }
-    out[key] = descriptor.value;
-  }
-  return dropped ? { value: out } : null;
-}
-
 // --- Board validation ------------------------------------------------------
 
 function readSourceReading(value: unknown): SourceReading | null {
@@ -646,21 +608,7 @@ export function derivePlanBacklog(input: unknown, isProxy: IsProxy): DerivePlanB
   // traps, an own getter/setter is refused by descriptor without running, a
   // non-enumerable property by its descriptor, and a non-plain prototype
   // before any domain code sees the value.
-  let snapshot = snapshotPlainData(input, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
-  if (!snapshot.ok
-    && snapshot.reason === 'unsupported-type'
-    && snapshot.path !== null
-    && OPTIONAL_INPUT_PATHS.has(snapshot.path)) {
-    // A top-level optional carrying a value the snapshot cannot represent:
-    // if it is the literal `undefined` — an own, enumerable, non-accessor
-    // data property, checked by descriptor — the optional reads as omitted;
-    // anything else (a function, an accessor, a symbol key) keeps the
-    // snapshot's refusal.
-    const pruned = omitUndefinedOptionals(input);
-    if (pruned !== null) {
-      snapshot = snapshotPlainData(pruned.value, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
-    }
-  }
+  const snapshot = snapshotPlainData(input, isProxy, PLAN_BACKLOG_SNAPSHOT_LIMITS);
   if (!snapshot.ok) {
     return { ok: false, reason: refusalFromSnapshot(snapshot.reason) };
   }

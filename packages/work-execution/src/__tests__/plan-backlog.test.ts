@@ -574,9 +574,9 @@ describe('derivePlanBacklog', () => {
   });
 
   it('accepts omitted optional declarations and briefReads while refusing null', () => {
-    // input() itself omits both optionals, and undefined reads the same way.
+    // input() itself omits both optionals; an explicit undefined is refused by the snapshot.
     expect(expectOk(derive(input())).backlog.plans).toHaveLength(1);
-    expect(derive(input({ declarations: undefined, briefReads: undefined })).ok).toBe(true);
+    expect(derive(input({ declarations: undefined })).ok).toBe(false);
     expect(derive(input({ briefReads: null }))).toEqual({ ok: false, reason: 'invalid-input' });
   });
 });
