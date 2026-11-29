@@ -36,18 +36,23 @@ function throwingGetProxy(handler: () => never): { calls: number } & Record<Prop
 }
 
 describe('OWNER_NOTIFICATION_TRIGGERS', () => {
-  it('equals the four fixed triggers in order', () => {
+  it('equals the nine fixed triggers in order (four E4 triggers plus the five request triggers)', () => {
     expect(OWNER_NOTIFICATION_TRIGGERS).toEqual([
       'attempt-ended',
       'attempt-blocked',
       'question-asked',
       'acceptance-blocker',
+      'request-claimed',
+      'request-dispatched',
+      'request-refused',
+      'request-deferred',
+      'request-stalled',
     ]);
   });
 });
 
 describe('isOwnerNotificationTrigger', () => {
-  it('accepts each of the four fixed triggers', () => {
+  it('accepts each of the nine fixed triggers', () => {
     for (const trigger of OWNER_NOTIFICATION_TRIGGERS) {
       expect(isOwnerNotificationTrigger(trigger)).toBe(true);
     }

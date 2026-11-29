@@ -6,6 +6,9 @@ import {
   OWNER_NOTIFICATION_TRIGGERS,
   LocalDesktopNotificationAdapter,
   NotifyOwnerUseCase,
+  isOwnerNotificationId,
+  isOwnerNotificationTrigger,
+  ownerNotificationRateLimitKey,
   ownerNotificationText,
 } from '@fleet/operator-coordination';
 import type { OwnerNotificationDeliveryPort } from '@fleet/operator-coordination';
@@ -31,16 +34,37 @@ function recordingDelivery(): {
 /** An id slug the pattern accepts; the templates substitute it verbatim. */
 const ID = 'a1.2-x_Y';
 
-describe('owner notification text renders fixed templates only (E4-1)', () => {
+describe('owner notification text renders fixed templates only (E4-1, O10)', () => {
   const EXPECTED: Record<string, string> = {
     'attempt-ended': `Attempt ${ID} ended: collect is available`,
     'attempt-blocked': `Attempt ${ID} blocked: owner attention is needed`,
     'question-asked': `Owner question ${ID} asked: an answer is needed`,
     'acceptance-blocker': `Acceptance ${ID} blocked: a blocker was recorded`,
+    'request-claimed': `Request ${ID} claimed: an orchestrator is handling it`,
+    'request-dispatched': `Request ${ID} dispatched: lane started`,
+    'request-refused': `Request ${ID} refused: orchestrator declined`,
+    'request-deferred': `Request ${ID} deferred: will retry later`,
+    'request-stalled': `Request ${ID} stalled: two claims expired`,
   };
 
+  /** All nine triggers: the four E4-1 triggers plus the five O10 request triggers. */
+  const ALL_TRIGGERS = [
+    'attempt-ended',
+    'attempt-blocked',
+    'question-asked',
+    'acceptance-blocker',
+    'request-claimed',
+    'request-dispatched',
+    'request-refused',
+    'request-deferred',
+    'request-stalled',
+  ] as const;
+
   it('each trigger renders its fixed words and the id slug and nothing else', () => {
-    expect(OWNER_NOTIFICATION_TRIGGERS).toHaveLength(4);
+    // Membership, not a count: the trigger list is closed by the guards test.
+    for (const trigger of ALL_TRIGGERS) {
+      expect(OWNER_NOTIFICATION_TRIGGERS).toContain(trigger);
+    }
     for (const trigger of OWNER_NOTIFICATION_TRIGGERS) {
       const text = ownerNotificationText(trigger, ID);
       expect(text).toBe(EXPECTED[trigger]);
@@ -49,8 +73,68 @@ describe('owner notification text renders fixed templates only (E4-1)', () => {
       expect(text).not.toContain('/');
       expect(text).not.toContain('\\');
       expect(text).not.toContain('srv');
-      expect(text).not.toContain('lane');
+      // The dispatch template's fixed words name the lane (a kind, not lane
+      // output), so the "no lane output" wording check applies to the rest.
+      if (trigger !== 'request-dispatched') {
+        expect(text).not.toContain('lane');
+      }
       expect(text.endsWith(`ended: collect is available`)).toBe(trigger === 'attempt-ended');
+    }
+  });
+
+  it('every trigger passes isOwnerNotificationTrigger and each unknown slug does not', () => {
+    for (const trigger of ALL_TRIGGERS) {
+      expect(isOwnerNotificationTrigger(trigger)).toBe(true);
+    }
+    for (const bad of ['request-claim', 'attempt-end', '', 'REQUEST-CLAIMED', null, undefined, 5]) {
+      expect(isOwnerNotificationTrigger(bad)).toBe(false);
+    }
+  });
+
+  it('the rate-limit key separates distinct triggers for the same request id', () => {
+    expect(ownerNotificationRateLimitKey('request-claimed', ID)).toBe(`request-claimed:${ID}`);
+    expect(ownerNotificationRateLimitKey('request-dispatched', ID)).toBe(`request-dispatched:${ID}`);
+    expect(ownerNotificationRateLimitKey('request-claimed', ID)).not.toBe(
+      ownerNotificationRateLimitKey('request-dispatched', ID),
+    );
+    expect(ownerNotificationRateLimitKey('request-refused', ID)).not.toBe(
+      ownerNotificationRateLimitKey('request-stalled', ID),
+    );
+  });
+
+  it('hostile and non-slug inputs return false from the guards without throwing', () => {
+    const hostile: unknown[] = [
+      null,
+      undefined,
+      7,
+      true,
+      ['attempt-ended'],
+      Object.assign([/* hole below */]) as unknown[],
+      { 0: 'attempt-ended', length: 1 },
+      { length: 1e9 },
+      '__proto__',
+      'a'.repeat(129),
+      'a/b',
+      'a b',
+      'attempt-ended\n',
+      new Proxy({}, {}),
+    ];
+    // An array with a hole.
+    const withHole: unknown[] = ['attempt-ended'];
+    delete withHole[0];
+    hostile[5] = withHole;
+    // An object whose property reads throw.
+    const getterTrap = new Proxy({}, {
+      get() {
+        throw new Error('getter refused');
+      },
+    });
+    hostile.push(getterTrap);
+    for (const value of hostile) {
+      expect(() => isOwnerNotificationTrigger(value)).not.toThrow();
+      expect(() => isOwnerNotificationId(value)).not.toThrow();
+      expect(isOwnerNotificationTrigger(value)).toBe(false);
+      expect(isOwnerNotificationId(value)).toBe(false);
     }
   });
 

@@ -6,12 +6,17 @@
  * and never taken from a caller. The module imports nothing.
  */
 
-/** The four owner-notification triggers, fixed by the plan. */
+/** The owner-notification triggers, fixed by the plan. */
 export const OWNER_NOTIFICATION_TRIGGERS = [
   'attempt-ended',
   'attempt-blocked',
   'question-asked',
   'acceptance-blocker',
+  'request-claimed',
+  'request-dispatched',
+  'request-refused',
+  'request-deferred',
+  'request-stalled',
 ] as const;
 
 export type OwnerNotificationTrigger = (typeof OWNER_NOTIFICATION_TRIGGERS)[number];
@@ -39,6 +44,11 @@ const OWNER_NOTIFICATION_TEMPLATES: Record<OwnerNotificationTrigger, string> = {
   'attempt-blocked': 'Attempt {id} blocked: owner attention is needed',
   'question-asked': 'Owner question {id} asked: an answer is needed',
   'acceptance-blocker': 'Acceptance {id} blocked: a blocker was recorded',
+  'request-claimed': 'Request {id} claimed: an orchestrator is handling it',
+  'request-dispatched': 'Request {id} dispatched: lane started',
+  'request-refused': 'Request {id} refused: orchestrator declined',
+  'request-deferred': 'Request {id} deferred: will retry later',
+  'request-stalled': 'Request {id} stalled: two claims expired',
 };
 
 /** Render the fixed notification text for a trigger and an id. */
