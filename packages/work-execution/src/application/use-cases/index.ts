@@ -17,6 +17,7 @@ export * from "./CloseWorkOrderUseCase.use-case.js";
 export * from "./cloud-provider-registry.js";
 export * from "./CollectAttemptArtifactsUseCase.use-case.js";
 export * from "./CommitEditOnlyAttemptUseCase.use-case.js";
+export * from "./CommitSeatSelectionUseCase.use-case.js";
 export * from "./CompareScorecardUseCase.use-case.js";
 export * from "./conductor-driver-lease-keeper.js";
 export * from "./DecideShadowMergeUseCase.use-case.js";

@@ -39,6 +39,8 @@ import {
   BriefPackage,
   byCodeUnit,
 } from '../../domain/value-objects/BriefPackage.vo.js';
+import { seatSelectionRecord } from '../../domain/seat-selection.js';
+import type { AttemptSeatSelectionRecord } from '../../domain/execution-records.js';
 import type {
   BriefContextDecision,
   PrepareBriefPackagePort,
@@ -49,6 +51,7 @@ import type {
   SelectedKnowledgeVersion,
 } from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
+import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { AuthoredBriefResult, BriefAuthoringPort } from '../ports/out/BriefAuthoringPort.out-port.js';
 import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-port.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -59,6 +62,13 @@ export interface PrepareBriefPackageDependencies {
   readonly briefAuthoring: BriefAuthoringPort;
   readonly artifactPort: AttemptArtifactPort;
   readonly briefKnowledge?: BriefKnowledgePort;
+  /**
+   * SR5a: wired for `firstPassSeat: 'auto'`. When set, a prepare request with
+   * `firstPassSeat: 'auto'` commits the first-pass seat and its ticket before
+   * the brief is placed; previews never commit. Absent, an auto request is
+   * rejected.
+   */
+  readonly commitSeatSelection?: CommitSeatSelectionPort;
   /** Infrastructure digest; when absent the pure helper below is used. */
   readonly computeDigest?: (content: string) => string;
   readonly worktreePath?: string;
@@ -323,16 +333,22 @@ function checkSeatPlan(
     return { reason: 'Independent reviewer shares a model family with seat-plan seat ' + reviewerClash.id };
   }
   const assignment = request.modelAssignment;
-  const matchesFirstPass = plan.getSeats('first-pass').some((seat) =>
-    seatMatchesAssignment(seat, {
-      model: assignment.model,
-      tool: assignment.seatTool,
-      variant: assignment.variant,
-      agent: assignment.agent,
-    }),
-  );
-  if (!matchesFirstPass) {
-    return { reason: 'Model assignment must match a first-pass seat of the seat plan' };
+  // SR5a: with `firstPassSeat: 'auto'` the request may carry a placeholder
+  // assignment (blank model); the committed seat fills the manifest, so the
+  // assignment match check is deferred until after the commit. The plan's
+  // structure and reviewer-family checks above still run.
+  if (request.firstPassSeat !== 'auto') {
+    const matchesFirstPass = plan.getSeats('first-pass').some((seat) =>
+      seatMatchesAssignment(seat, {
+        model: assignment.model,
+        tool: assignment.seatTool,
+        variant: assignment.variant,
+        agent: assignment.agent,
+      }),
+    );
+    if (!matchesFirstPass) {
+      return { reason: 'Model assignment must match a first-pass seat of the seat plan' };
+    }
   }
   return { plan };
 }
@@ -363,13 +379,18 @@ function validateBriefFields(
   ) {
     return 'stepLimit and timeLimitSeconds must be positive';
   }
-  if (!request.modelAssignment || !isNonEmpty(request.modelAssignment.model)) {
-    return 'Model assignment requires a non-empty model';
-  }
-  // The seat tool is frozen into the manifest and covered by the digest
-  // (H8); it is required and never defaulted to a declared kind.
-  if (parseSeatTool(request.modelAssignment.seatTool) === undefined) {
-    return 'Model assignment requires a declared seat tool (opencode or agy)';
+  // SR5a: with `firstPassSeat: 'auto'` the committed seat supplies the model,
+  // so the request may carry a placeholder assignment; every other static
+  // field check still runs.
+  if (request.firstPassSeat !== 'auto') {
+    if (!request.modelAssignment || !isNonEmpty(request.modelAssignment.model)) {
+      return 'Model assignment requires a non-empty model';
+    }
+    // The seat tool is frozen into the manifest and covered by the digest
+    // (H8); it is required and never defaulted to a declared kind.
+    if (parseSeatTool(request.modelAssignment.seatTool) === undefined) {
+      return 'Model assignment requires a declared seat tool (opencode or agy)';
+    }
   }
   // The runner agent (KF-7) is optional and frozen into the manifest with the
   // rest of the assignment; when present it must be a non-empty string of at
@@ -410,7 +431,7 @@ function validatePathsAndSpec(
   ) {
     return { reason: 'allowedPathPrefixes must be an array of strings' };
   }
-  if (request.modelAssignment.seatTool === 'agy' && allowedPathPrefixes.length === 0) {
+  if (request.modelAssignment?.seatTool === 'agy' && allowedPathPrefixes.length === 0) {
     return { reason: 'allowedPathPrefixes is required when the seat tool is agy' };
   }
   for (const prefix of allowedPathPrefixes) {
@@ -553,7 +574,7 @@ function validateReviewerAndPlan(
   if (!isNonEmpty(request.independentReviewer)) {
     return { reason: 'Independent reviewer must be named' };
   }
-  if (request.modelAssignment.model === request.independentReviewer) {
+  if (request.modelAssignment?.model === request.independentReviewer) {
     return { reason: 'Independent reviewer model must differ from the implementer model' };
   }
   const seatPlanCheck = checkSeatPlan(request);
@@ -643,6 +664,8 @@ type BuiltBriefPackage =
       readonly attemptId: string;
       readonly worktreePath: string;
       readonly manifestJson: string;
+      /** The manifest as data, so a post-commit freeze can fill the seat fields. */
+      readonly manifestObject: Record<string, unknown>;
       readonly briefDigest: string;
       readonly acceptanceSpec: AcceptanceSpec;
       readonly plan: SeatPlan | undefined;
@@ -801,8 +824,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     // limits instance owns its own copy, so the manifest reads from it.
     const sortedResourceBounds: Readonly<Record<string, string>> = frozenCheck.limits.getResourceBounds();
 
-    const manifestJson = JSON.stringify(
-      {
+    const manifestObject: Record<string, unknown> = {
         schemaVersion: BRIEF_PACKAGE_SCHEMA_VERSION,
         attemptId,
         workOrderId: request.workOrderId,
@@ -835,10 +857,8 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
             }
           : {}),
         selectedKnowledgeVersions,
-      },
-      null,
-      2,
-    );
+    };
+    const manifestJson = JSON.stringify(manifestObject, null, 2);
 
     const briefContent = authored.brief.proseMarkdown + '\n' + manifestJson;
     const briefDigest = deps.computeDigest
@@ -882,6 +902,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       attemptId,
       worktreePath: placementCheck.worktreePath,
       manifestJson,
+      manifestObject,
       briefDigest,
       acceptanceSpec: pathsCheck.acceptanceSpec,
       plan: reviewerCheck.plan,
@@ -917,11 +938,65 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       };
     }
 
+    // SR5a: `firstPassSeat: 'auto'` commits the first-pass seat and its
+    // ticket before the brief is placed. Durability order: the seat-tickets
+    // CAS write finishes before `placeFrozenBrief` writes the manifest, so a
+    // crash between the two leaves a persisted ticket and no frozen brief,
+    // and the next commit moves on instead of reusing the ticket. A commit
+    // that is absent, exhausted or refused rejects the prepare and writes
+    // nothing to the worktree.
+    let manifestJson = built.manifestJson;
+    let briefDigest = built.briefDigest;
+    if (built.request.firstPassSeat === 'auto') {
+      const commitSeatSelection = this.deps.commitSeatSelection;
+      if (commitSeatSelection === undefined) {
+        return { outcome: 'rejected', reason: 'firstPassSeat auto requires a wired seat commit' };
+      }
+      const committed = await commitSeatSelection.commitSeatSelection({
+        projectId: built.request.projectId,
+        role: 'first-pass',
+        ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
+        ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
+      });
+      if (committed.outcome === 'refused') {
+        return {
+          outcome: 'rejected',
+          reason: 'seat commit refused (' + committed.code + '): ' + committed.reason,
+        };
+      }
+      if (committed.outcome === 'exhausted') {
+        return { outcome: 'rejected', reason: 'seat commit exhausted: ' + committed.reason };
+      }
+      const seatTool = parseSeatTool(committed.seat.tool);
+      if (seatTool === undefined) {
+        return { outcome: 'rejected', reason: 'committed first-pass seat declares no runner tool' };
+      }
+      const committedAssignment = {
+        model: committed.seat.model,
+        variant: committed.seat.variant ?? 'default',
+        fallbackModel: built.request.modelAssignment?.fallbackModel || committed.seat.model,
+        seatTool,
+        ...(committed.seat.agent !== undefined ? { agent: committed.seat.agent } : {}),
+      };
+      const seatSelection: AttemptSeatSelectionRecord = {
+        ...seatSelectionRecord('first-pass', committed.seatIndex, committed.seat),
+        ticket: committed.ticket,
+        availableCount: committed.availableCount,
+      };
+      manifestJson = JSON.stringify(
+        { ...built.manifestObject, modelAssignment: committedAssignment, seatSelection },
+        null,
+        2,
+      );
+      const compute = this.deps.computeDigest ?? simpleDeterministicHexDigest;
+      briefDigest = compute(built.authored.brief.proseMarkdown + '\n' + manifestJson);
+    }
+
     const placed = await this.deps.artifactPort.placeFrozenBrief({
       attemptId: built.attemptId,
       worktreePath: built.worktreePath,
       proseMarkdown: built.authored.brief.proseMarkdown,
-      manifestJson: built.manifestJson,
+      manifestJson,
       ...(built.request.recordedHost !== undefined ? { recordedHost: built.request.recordedHost } : {}),
     });
     if (placed.outcome === 'refused') {
@@ -945,7 +1020,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       outcome: 'prepared',
       prepared: {
         attemptId: built.attemptId,
-        briefDigest: built.briefDigest,
+        briefDigest,
         prosePath: placed.prosePath,
         manifestPath: placed.manifestPath,
         selectedKnowledgeVersions: built.selectedKnowledgeVersions,
@@ -991,9 +1066,9 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       attemptId: built.attemptId,
       briefDigest: built.briefDigest,
       modelAssignment: {
-        model: built.request.modelAssignment.model,
-        variant: built.request.modelAssignment.variant,
-        seatTool: built.request.modelAssignment.seatTool,
+        model: built.request.modelAssignment?.model ?? '',
+        variant: built.request.modelAssignment?.variant ?? 'default',
+        seatTool: built.request.modelAssignment?.seatTool ?? 'opencode',
       },
       seatPlan: built.plan?.toJSON() ?? null,
       acceptance: {

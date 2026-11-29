@@ -65,6 +65,14 @@ export interface PrepareBriefPackageRequest {
   readonly baseCommit: string;
   readonly policyRevision: string;
   readonly modelAssignment: BriefModelAssignment;
+  /**
+   * SR5a: `firstPassSeat: 'auto'` lets prepare commit the first-pass seat
+   * itself. The request may then carry a placeholder model assignment (blank
+   * model); before the brief is placed the wired `CommitSeatSelectionPort`
+   * takes the first-pass seat and its ticket, and the committed seat fills
+   * the frozen manifest. Previews never commit a seat.
+   */
+  readonly firstPassSeat?: 'auto';
 
   /**
    * Frozen prose supplied by the caller (a fix round's handover brief); when
