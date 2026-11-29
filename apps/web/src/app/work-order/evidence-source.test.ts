@@ -15,6 +15,7 @@ describe("work-order head evidence wiring", () => {
   const panel = read("components", "head-evidence-panel.tsx");
   const map = read("map-evidence.ts");
   const live = read("live.ts");
+  const control = read("components", "finding-disposition-control.tsx");
 
   it("renders evidence as plain text with no unsafe or client behaviour", () => {
     expect(panel).toContain("<time");
@@ -31,6 +32,34 @@ describe("work-order head evidence wiring", () => {
     expect(panel).not.toContain("filePath");
     expect(panel).not.toContain('"use client"');
     expect(panel).not.toContain("passed");
+  });
+
+  it("renders the disposition control inside each finding, server-side", () => {
+    expect(panel).toContain("FindingDispositionControl");
+    expect(panel).toContain("assessmentId={evidence.assessmentId}");
+    expect(panel).toContain("candidateHeadSha={evidence.candidateHeadSha}");
+    expect(panel).toContain("assessmentState={evidence.state}");
+    expect(panel).toContain("findingId={finding.findingId}");
+    expect(panel).toContain(
+      "dispositions write via POST /v1/findings/:id/disposition",
+    );
+    expect(panel).not.toContain("write-proxy");
+  });
+
+  it("requires AlertBox confirmation before posting a disposition", () => {
+    expect(control).toContain('"use client"');
+    expect(control).toContain("AlertBox");
+    expect(control).toContain("onConfirm");
+    expect(control).toContain("router.refresh()");
+    expect(control).not.toContain("dangerouslySetInnerHTML");
+    expect(control).not.toContain("write-proxy");
+    // The write is sent only inside onConfirm: the import statement is the
+    // only occurrence outside it, and it never carries the call parentheses.
+    const confirmAt = control.indexOf("onConfirm");
+    const callAt = control.indexOf("postWriteOperation(");
+    expect(confirmAt).toBeGreaterThan(-1);
+    expect(callAt).toBeGreaterThan(confirmAt);
+    expect(control.split("postWriteOperation(").length - 1).toBe(1);
   });
 
   it("maps evidence without carrying provenance or location fields", () => {
