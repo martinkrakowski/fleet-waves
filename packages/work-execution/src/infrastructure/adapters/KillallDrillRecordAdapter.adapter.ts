@@ -47,6 +47,10 @@ const OTHER_STORE_FILE_NAMES = [
   'lane-runs.json',
   'conductor-driver-lease.json',
   'conductor-halt.json',
+  'lane-plans.json',
+  'telemetry-dispositions.json',
+  'conductor-passes.json',
+  'merge-queue.json',
   'killall-halt.json',
   'killall-train-pause.json',
 ];
@@ -100,15 +104,22 @@ export class KillallDrillRecordAdapter implements KillallDrillRecordPort {
     if (target === null) {
       return readOfRecord(this.inMemoryRecord);
     }
-    const outcome = await readCurrentSingleRecord(
-      target,
-      parseKillallDrillStateRecord,
-      this.options?.readOnly === true,
-    );
-    if (outcome.unreadable) {
+    // The port contract: a read is missing/present/unreadable and never throws.
+    // Any filesystem error the shared helper rethrows (it only maps its own two
+    // unreadable-file errors) still reads as `unreadable` here.
+    try {
+      const outcome = await readCurrentSingleRecord(
+        target,
+        parseKillallDrillStateRecord,
+        this.options?.readOnly === true,
+      );
+      if (outcome.unreadable) {
+        return { status: 'unreadable' };
+      }
+      return readOfRecord(outcome.record);
+    } catch {
       return { status: 'unreadable' };
     }
-    return readOfRecord(outcome.record);
   }
 
   async write(record: KillallDrillRecord): Promise<KillallDrillRecordWriteResult> {

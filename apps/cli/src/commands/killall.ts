@@ -177,7 +177,11 @@ async function haltFlow(
       lanes: [],
       train: { paused: true, acknowledged: false, unconfirmedReason: 'sweep-unreachable' },
     };
-    io.stdout(`${JSON.stringify(report)}\n`);
+    const drillStatus = await drillStatusOf(
+      options.stateDir as string,
+      options.stopPathVersion ?? 'v1',
+    );
+    io.stdout(`${JSON.stringify({ ...report, ...drillStatusFields(drillStatus) })}\n`);
     return 1;
   }
 

@@ -79,15 +79,27 @@ describe('KillallDrillRecordAdapter', () => {
   });
 
   it('refuses file names that collide with another store or are unsafe at construction', () => {
-    expect(() => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: 'killall-halt.json' })).toThrow(
-      /collides with another store/,
-    );
-    expect(() => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: 'killall-train-pause.json' })).toThrow(
-      /collides with another store/,
-    );
+    for (const colliding of [
+      'lane-plans.json',
+      'merge-queue.json',
+      'killall-halt.json',
+      'killall-train-pause.json',
+    ]) {
+      expect(
+        () => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: colliding }),
+      ).toThrow(/collides with another store/);
+    }
     expect(() => new KillallDrillRecordAdapter({ stateDir: tempDir, fileName: '../x' })).toThrow(
       /unsafe state file name/,
     );
+  });
+
+  it('returns unreadable, and never throws, when the drill record file cannot be read at all', async () => {
+    // A directory where the record file belongs is a filesystem error (EISDIR)
+    // that is neither of the helper's two unreadable-file errors; the read must
+    // still return `unreadable` per the port contract.
+    await fs.mkdir(path.join(tempDir, 'killall-drill.json'));
+    await expect(adapter.read()).resolves.toEqual({ status: 'unreadable' });
   });
 
   it('stores in memory when no state directory is given and never touches the filesystem', async () => {

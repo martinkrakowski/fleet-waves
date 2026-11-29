@@ -185,6 +185,27 @@ describe('killall command', () => {
   // The drill command (KA3a, D-KA8)
   // -------------------------------------------------------------------------
 
+  it('reports stop not drilled in the halt output when the stop agent is unavailable (the production default path)', async () => {
+    // No injected agent: the production default is the unavailable adapter,
+    // which throws; the halt report must still carry the drill status.
+    const { exitCode, stdout } = await runKillall();
+    expect(exitCode).toBe(1);
+    const parsed = JSON.parse(stdout.join(''));
+    expect(parsed.drillStatus).toBe('stop not drilled');
+    expect(parsed.drillDrilledAtIso).toBeUndefined();
+    expect(parsed.drillStopPathVersion).toBeUndefined();
+  });
+
+  it('reports stop not drilled in the halt output when the stop agent fails with a transport error', async () => {
+    const failingAgent: KillallStopAgentPort = {
+      stop: async () => ({ ok: false, reason: 'transport-error' }),
+    };
+    const { exitCode, stdout } = await runKillall([], { stopAgent: failingAgent });
+    expect(exitCode).toBe(1);
+    const parsed = JSON.parse(stdout.join(''));
+    expect(parsed.drillStatus).toBe('stop not drilled');
+  });
+
   it('refuses drill without a distinct scratch state directory', async () => {
     const withoutScratch = await runKillall(['--drill'], { terminal: { isTTY: false, readLine: async () => null } });
     expect(withoutScratch.exitCode).toBe(2);
