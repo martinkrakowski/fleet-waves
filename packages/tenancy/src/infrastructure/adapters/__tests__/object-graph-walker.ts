@@ -15,11 +15,13 @@
  * `maxArrayLength: 0`, `maxNodes: 8`, `maxStringLength: 64`); the walk itself
  * is bounded by `maxDepth` (default 6), `maxNodes` (default 1024) visited
  * nodes, and an edge budget of `maxNodes * 16` examined edges, so the total
- * work is O(min(nodes, maxNodes) * 16) regardless of how many keys, array
- * indices or collection entries a single hostile node exposes. The edge
- * budget is gated BEFORE every enumeration: `Reflect.ownKeys` eagerly
- * materialises a node's whole key list, so once the budget is spent the
- * walk refuses without enumerating or materialising anything further.
+ * examination work is O(min(nodes, maxNodes) * 16) edges. The one cost the
+ * budget cannot cap is the engine materialising a single node's own-key
+ * list in `Reflect.ownKeys`: that is O(keys of that one node), already
+ * resident in memory, and this helper is test-only over in-memory roots, so
+ * no further bound is claimed. The edge budget is gated BEFORE every
+ * enumeration, so once spent the walk refuses without enumerating any
+ * further node.
  * Sparse
  * arrays are walked through `Reflect.ownKeys` (only present indices), never
  * by iterating `length`. No input value is ever echoed into a refusal
