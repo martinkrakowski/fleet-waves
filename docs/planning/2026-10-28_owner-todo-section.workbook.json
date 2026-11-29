@@ -204,7 +204,7 @@
     {
       "id": "TD-D1",
       "question": "What counts as a to-do?",
-      "default": "Open owner items of every kind, plus open owner questions that no item references. A park appears only through its recorded owner item. Rejected, expired and answered-without-a-choice questions are left off; derived rows are never stored.",
+      "default": "Open owner items of every kind, plus open owner questions that no item references. A park appears only through its recorded owner item. Rejected, expired and answered-without-a-choice questions are left off; a premerge review hold is not a to-do.",
       "state": "decided"
     },
     {
