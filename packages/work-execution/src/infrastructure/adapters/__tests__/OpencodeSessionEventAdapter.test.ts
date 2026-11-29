@@ -487,4 +487,25 @@ describe('OpencodeSessionEventAdapter', () => {
     expect(reads).toBe(0);
     expect(run.calls).toHaveLength(0);
   });
+  it('refuses a route with an out-of-range port, a bad transport or a control-character auth path', async () => {
+    const run = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const bad = [
+      route({ remotePort: 0 }),
+      route({ remotePort: 70_000 }),
+      route({ transport: 'bogus' as unknown as 'local' }),
+      route({ authFile: '/x\n. /evil' }),
+    ];
+    for (const candidate of bad) {
+      const result = await adapter({ run: run.run, routeForAttempt: () => candidate })
+        .readEvents({ attempt: attempt() });
+      expect(isUnavailable(result)).toMatchObject({ reason: 'malformed' });
+    }
+    expect(run.calls).toHaveLength(0);
+  });
+
+  it('drops a stderr first line carrying control characters from the reason', async () => {
+    const run = fakeRun(() => ({ exitCode: 2, stdout: '', stderr: 'boom \u001b[31mred' }));
+    const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
+    expect(isUnavailable(result).reason).toBe('exit 2');
+  });
 });

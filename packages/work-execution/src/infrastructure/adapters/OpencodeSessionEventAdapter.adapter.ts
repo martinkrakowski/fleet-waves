@@ -280,6 +280,22 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
       if (routeRecord.ok !== true) {
         return this.unavailable(routeRefusalReason(routeRecord.reason));
       }
+      const remotePort = routeRecord.remotePort;
+      const sshHost = routeRecord.sshHost;
+      const authFile = routeRecord.authFile;
+      const validPort =
+        typeof remotePort === 'number' && Number.isSafeInteger(remotePort) && remotePort >= 1 && remotePort <= 65_535;
+      const validText = (value: unknown): boolean =>
+        value === null ||
+        (typeof value === 'string' && value !== '' && value.length <= 1024 && !CONTROL_CHAR_PATTERN.test(value));
+      if (
+        !validPort ||
+        !validText(sshHost) ||
+        !validText(authFile) ||
+        (routeRecord.transport !== 'local' && routeRecord.transport !== 'ssh')
+      ) {
+        return this.unavailable('malformed');
+      }
       route = routeRecord as unknown as UsageRoute;
     } catch {
       return this.unavailable('malformed');
@@ -760,6 +776,9 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     const pattern = secretShapeOf(firstLine);
     if (pattern !== null) {
       return `exit ${result.exitCode}: ${WITHHELD_FIELD(pattern)}`;
+    }
+    if (CONTROL_CHAR_PATTERN.test(firstLine)) {
+      return `exit ${result.exitCode}`;
     }
     const bounded = firstLine.length > SUMMARY_TEXT_LIMIT ? firstLine.slice(0, SUMMARY_TEXT_LIMIT) : firstLine;
     return `exit ${result.exitCode}: ${bounded}`;
