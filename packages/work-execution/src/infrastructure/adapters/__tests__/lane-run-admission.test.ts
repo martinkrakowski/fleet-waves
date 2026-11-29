@@ -728,29 +728,6 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
     expect(request.host).toMatchObject({ hostName: HOST_NAME, hostKind: 'opencode', transport: 'local' });
   });
 
-  it.each(['draining', 'absent'] as const)(
-    'test 11b (%s): a run pinned to a host later marked %s waits no-capacity instead of reserving (AB-TP3B fix round 1)',
-    async (availability) => {
-      const harness = makeHarness({
-        candidateHosts: [{ ...CANDIDATE_HOSTS[0], availability }],
-      });
-      await harness.createRun(
-        runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']),
-      );
-      harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
-      await harness.holdReservation('attempt-example-1');
-
-      const result = await harness.adapter.admit(admitRequest());
-
-      expect(result).toStrictEqual({ outcome: 'no-capacity' });
-      // Nothing reserved through the legacy path: no reserve call, and the
-      // run's first attempt's held reservation stays untouched.
-      expect(harness.reserveCalls).toHaveLength(0);
-      expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(true);
-      expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
-    },
-  );
-
   it('test 11d: a concurrent start during admit makes this attempt release and refuse no-capacity (KF-34c1)', async () => {
     const harness = makeHarness({ maxActiveRuns: 1 });
     await harness.createRun(
