@@ -47,6 +47,7 @@ class InMemoryKeyRepository implements TenantDataKeyRepositoryPort {
   findCalls = 0;
   forceSaveRefusal: 'already-exists' | 'invalid-record' | null = null;
   failFind = false;
+  failSave = false;
 
   async findTenantDataKey(
     organizationId: string,
@@ -61,6 +62,9 @@ class InMemoryKeyRepository implements TenantDataKeyRepositoryPort {
 
   async saveNewTenantDataKey(record: TenantDataKeyRecord) {
     this.saveCalls += 1;
+    if (this.failSave) {
+      throw new Error('store unwritable');
+    }
     if (this.forceSaveRefusal !== null) {
       return { status: 'refused' as const, reason: this.forceSaveRefusal };
     }
@@ -484,17 +488,68 @@ describe('AttemptKeyLease', () => {
     const lease = new AttemptKeyLease(new FakeKms(), repo);
 
     const inFlight = lease.issueLease(leaseInput(), types.isProxy);
+    // A second issuance for the same lease id starts while the first is still
+    // awaiting the repository, so only the reservation can refuse it.
+    const concurrent = lease.issueLease(leaseInput({ attemptId: 'attempt-2' }), types.isProxy);
+    expectRefusal(await concurrent, 'refused', 'duplicate-lease');
+    // Revoking the id mid-flight must not lift the reservation either.
     expect(lease.revokeLease({ leaseId: 'lease-1' }, types.isProxy).status).toBe('revoked');
-    deferred.release();
-    expect((await inFlight).status).toBe('issued');
-    // The revocation must not have lifted the reservation, so a second
-    // issuance with the same lease id cannot pass the duplicate check while
-    // — or after — the first issuance is in flight.
     expectRefusal(
-      await lease.issueLease(leaseInput({ attemptId: 'attempt-2' }), types.isProxy),
+      await lease.issueLease(leaseInput({ attemptId: 'attempt-3' }), types.isProxy),
       'refused',
       'duplicate-lease',
     );
+    deferred.release();
+    expect((await inFlight).status).toBe('issued');
+    const resolved = lease.resolveKey(
+      { leaseId: 'lease-1', attemptId: 'attempt-1', nowIso: NOW },
+      types.isProxy,
+    );
+    expect(resolved.status).toBe('resolved');
+  });
+
+  it('counts an in-flight issuance toward the lease cap', async () => {
+    const gate: { release: () => void } = { release: () => {} };
+    class SlowRepository extends InMemoryKeyRepository {
+      override async findTenantDataKey(
+        organizationId: string,
+        keyId: string,
+      ): Promise<TenantDataKeyRecord | null> {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        return super.findTenantDataKey(organizationId, keyId);
+      }
+    }
+    const repo = new SlowRepository();
+    repo.seed(keyRecord());
+    const lease = new AttemptKeyLease(new FakeKms(), repo, 1);
+    const first = lease.issueLease(leaseInput(), types.isProxy);
+    expectRefusal(
+      await lease.issueLease(leaseInput({ leaseId: 'lease-2' }), types.isProxy),
+      'refused',
+      'lease-limit-reached',
+    );
+    gate.release();
+    expect((await first).status).toBe('issued');
+  });
+
+  it('fails closed with kms-unavailable when the key repository throws on read or write', async () => {
+    const readRepo = new InMemoryKeyRepository();
+    readRepo.seed(keyRecord());
+    readRepo.failFind = true;
+    expectRefusal(
+      await new AttemptKeyLease(new FakeKms(), readRepo).issueLease(leaseInput(), types.isProxy),
+      'refused',
+      'kms-unavailable',
+    );
+    const writeRepo = new InMemoryKeyRepository();
+    writeRepo.failSave = true;
+    const outcome = await new StoreTenantKeyUseCase(new FakeKms(), writeRepo).execute(
+      { organizationId: 'org-1', purpose: 'tenant-data', nowIso: NOW },
+      types.isProxy,
+    );
+    expect(outcome).toEqual({ status: 'refused', reason: 'kms-unavailable' });
   });
 
   it('refuses issueLease with lease-limit-reached when active leases reach the cap', async () => {
