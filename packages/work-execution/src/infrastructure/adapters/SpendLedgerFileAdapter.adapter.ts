@@ -1,3 +1,304 @@
-// @generated adapter scaffold — no external operation is implemented.
-/** See adapter_bindings in manifest.yaml for the intended integration. */
-export class SpendLedgerFileAdapter {}
+// Infrastructure adapter for CL2.
+/**
+ * SpendLedgerFileAdapter implements SpendLedgerPort over one JSONL file per
+ * UTC month under `<stateDir>/telemetry/spend-ledger-YYYY-MM.jsonl`: the
+ * first line is `{"schemaVersion":1}` and every later line is one
+ * `SpendLedgerRow`. Every append takes `<file>.lock`, reads the month file
+ * under it, refuses an `attemptId` it already holds and rewrites the whole
+ * file with an atomic rename, so a crash leaves either the old file or the
+ * new one. The store's per-month row and byte budgets are enforced on every
+ * append. A read reports a line it cannot validate by its line number and
+ * never turns it into a row. Without a `stateDir` the rows are held in
+ * memory only, with the same deduplication and budgets. No result carries a
+ * path, a file content or an error message, and the adapter never logs or
+ * throws.
+ */
+
+import { constants as fsConstants, promises as fs } from 'node:fs';
+import { join } from 'node:path';
+import { types } from 'node:util';
+
+import {
+  SPEND_LEDGER_MAX_ROWS,
+  SPEND_LEDGER_ROW_KEYS,
+  readSpendLedgerRow,
+  type SpendLedgerRow,
+} from '../../domain/spend-ledger.js';
+import type {
+  SpendLedgerAppendResult,
+  SpendLedgerPort,
+  SpendLedgerReadMonthResult,
+} from '../../application/ports/out/SpendLedgerPort.out-port.js';
+import { FileLockTimeoutError, withFileLock, writeBytesAtomically } from './file-store.js';
+
+/** The store's byte budget: 4 MiB per month file, header included. */
+const SPEND_LEDGER_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+export interface SpendLedgerFileAdapterOptions {
+  /** When set, the rows persist under `<stateDir>/telemetry/`; without it they are held in memory. */
+  readonly stateDir?: string;
+  /** The lock give-up of every append. */
+  readonly lockTimeoutMs?: number;
+  /** Budget overrides; the store constants are the defaults. */
+  readonly maxRows?: number;
+  readonly maxFileBytes?: number;
+}
+
+const DIRECTORY_NAME = 'telemetry';
+const HEADER_LINE = '{"schemaVersion":1}';
+const HEADER_BYTES = Buffer.byteLength(`${HEADER_LINE}\n`, 'utf8');
+/** A UTC month key: `YYYY-MM`, month `01`..`12`. File names are built only from validated keys. */
+const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+type ParsedMonthFile =
+  | { readonly kind: 'invalid-header' }
+  | {
+      readonly kind: 'parsed';
+      readonly rows: readonly SpendLedgerRow[];
+      readonly dataLineCount: number;
+      readonly endsWithLineFeed: boolean;
+    }
+  | { readonly kind: 'malformed-row'; readonly lineNumber: number };
+
+type MonthFileBytes =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'too-large' }
+  | { readonly kind: 'bytes'; readonly bytes: Buffer };
+
+/** The serialized row line, keys in the canonical order, `null` when it cannot serialize. */
+function serializeSpendLedgerRow(row: SpendLedgerRow): string | null {
+  try {
+    const out: Record<string, unknown> = {};
+    for (const key of SPEND_LEDGER_ROW_KEYS) {
+      out[key] = row[key];
+    }
+    const text = JSON.stringify(out);
+    return typeof text === 'string' && !text.includes('\n') ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse one month file's bytes: header first, then every data line through
+ * `readSpendLedgerRow`, tracking seen `attemptId`s. The first bad data line
+ * names itself by its 1-based file line number.
+ */
+function parseMonthFile(bytes: Buffer): ParsedMonthFile {
+  const text = bytes.toString('utf8');
+  const lines = text.split('\n');
+  if (lines[0] !== HEADER_LINE) {
+    return { kind: 'invalid-header' };
+  }
+  const endsWithLineFeed = lines[lines.length - 1] === '';
+  const dataLines = endsWithLineFeed ? lines.slice(1, -1) : lines.slice(1);
+  const rows: SpendLedgerRow[] = [];
+  const seenAttemptIds = new Set<string>();
+  for (let index = 0; index < dataLines.length; index += 1) {
+    let row: SpendLedgerRow | null = null;
+    try {
+      const read = readSpendLedgerRow(JSON.parse(dataLines[index]), types.isProxy);
+      row = read.ok ? read.row : null;
+    } catch {
+      row = null;
+    }
+    if (row === null || seenAttemptIds.has(row.attemptId)) {
+      return { kind: 'malformed-row', lineNumber: index + 2 };
+    }
+    seenAttemptIds.add(row.attemptId);
+    rows.push(row);
+  }
+  return { kind: 'parsed', rows, dataLineCount: dataLines.length, endsWithLineFeed };
+}
+
+interface MemoryMonth {
+  readonly rows: SpendLedgerRow[];
+  bytes: number;
+}
+
+export class SpendLedgerFileAdapter implements SpendLedgerPort {
+  private readonly stateDir: string | null;
+  private readonly lockTimeoutMs: number;
+  private readonly maxRows: number;
+  private readonly maxFileBytes: number;
+  private readonly memoryMonths = new Map<string, MemoryMonth>();
+
+  constructor(options: SpendLedgerFileAdapterOptions = {}) {
+    const { stateDir } = options;
+    this.stateDir = stateDir === undefined || stateDir.trim().length === 0 ? null : stateDir;
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 500;
+    this.maxRows = options.maxRows ?? SPEND_LEDGER_MAX_ROWS;
+    this.maxFileBytes = options.maxFileBytes ?? SPEND_LEDGER_MAX_FILE_BYTES;
+  }
+
+  /** The month file's path; `null` for a month key the store refuses to name a file after. */
+  private monthFilePath(month: string): string | null {
+    if (this.stateDir === null || !MONTH_PATTERN.test(month)) {
+      return null;
+    }
+    return join(this.stateDir, DIRECTORY_NAME, `spend-ledger-${month}.jsonl`);
+  }
+
+  async readMonth(month: string): Promise<SpendLedgerReadMonthResult> {
+    if (!MONTH_PATTERN.test(month)) {
+      return { outcome: 'unreadable', reason: 'invalid-month' };
+    }
+    if (this.stateDir === null) {
+      const held = this.memoryMonths.get(month);
+      return { outcome: 'read', rows: held === undefined ? [] : [...held.rows] };
+    }
+    const target = this.monthFilePath(month) as string;
+    try {
+      const file = await this.readBounded(target);
+      if (file.kind === 'absent') {
+        return { outcome: 'read', rows: [] };
+      }
+      if (file.kind === 'too-large') {
+        return { outcome: 'unreadable', reason: 'store-unreadable' };
+      }
+      const parsed = parseMonthFile(file.bytes);
+      if (parsed.kind === 'invalid-header') {
+        return { outcome: 'unreadable', reason: 'invalid-header' };
+      }
+      if (parsed.kind === 'malformed-row') {
+        return { outcome: 'unreadable', reason: 'malformed-row', lineNumber: parsed.lineNumber };
+      }
+      return { outcome: 'read', rows: parsed.rows };
+    } catch {
+      return { outcome: 'unreadable', reason: 'store-unreadable' };
+    }
+  }
+
+  async append(row: SpendLedgerRow): Promise<SpendLedgerAppendResult> {
+    const checked = readSpendLedgerRow(row, types.isProxy);
+    if (!checked.ok) {
+      return { outcome: 'refused', reason: 'invalid-row' };
+    }
+    const validRow = checked.row;
+    if (this.stateDir === null) {
+      return this.appendInMemory(validRow);
+    }
+    const target = this.monthFilePath(validRow.month);
+    if (target === null) {
+      return { outcome: 'refused', reason: 'invalid-row' };
+    }
+    try {
+      return await withFileLock(
+        `${target}.lock`,
+        async (): Promise<SpendLedgerAppendResult> => {
+          await fs.mkdir(join(this.stateDir as string, DIRECTORY_NAME), { recursive: true });
+          const line = serializeSpendLedgerRow(validRow);
+          if (line === null) {
+            return { outcome: 'refused', reason: 'invalid-row' };
+          }
+          const rowBytes = Buffer.from(`${line}\n`, 'utf8');
+          const file = await this.readBounded(target);
+          if (file.kind === 'too-large') {
+            return { outcome: 'refused', reason: 'ledger-budget-exhausted' };
+          }
+          if (file.kind === 'absent') {
+            // The first append is budgeted too: header plus one row.
+            const initial = Buffer.concat([Buffer.from(`${HEADER_LINE}\n`, 'utf8'), rowBytes]);
+            if (this.maxRows < 1 || initial.length > this.maxFileBytes) {
+              return { outcome: 'refused', reason: 'ledger-budget-exhausted' };
+            }
+            await writeBytesAtomically(target, initial);
+            return { outcome: 'appended' };
+          }
+          const parsed = parseMonthFile(file.bytes);
+          if (parsed.kind === 'invalid-header' || parsed.kind === 'malformed-row') {
+            // The damaged line may already hold this attempt id, so nothing
+            // is ever appended over a store the adapter cannot fully parse.
+            return { outcome: 'refused', reason: 'store-unreadable' };
+          }
+          if (parsed.rows.some((stored) => stored.attemptId === validRow.attemptId)) {
+            return { outcome: 'duplicate' };
+          }
+          const separator = parsed.endsWithLineFeed ? Buffer.alloc(0) : Buffer.from('\n', 'utf8');
+          const next = Buffer.concat([file.bytes, separator, rowBytes]);
+          if (parsed.dataLineCount >= this.maxRows || next.length > this.maxFileBytes) {
+            return { outcome: 'refused', reason: 'ledger-budget-exhausted' };
+          }
+          await writeBytesAtomically(target, next);
+          return { outcome: 'appended' };
+        },
+        { timeoutMs: this.lockTimeoutMs },
+      );
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reason: 'lock-timeout' };
+      }
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+  }
+
+  private appendInMemory(row: SpendLedgerRow): SpendLedgerAppendResult {
+    const line = serializeSpendLedgerRow(row);
+    if (line === null) {
+      return { outcome: 'refused', reason: 'invalid-row' };
+    }
+    let held = this.memoryMonths.get(row.month);
+    if (held === undefined) {
+      held = { rows: [], bytes: HEADER_BYTES };
+      this.memoryMonths.set(row.month, held);
+    }
+    if (held.rows.some((stored) => stored.attemptId === row.attemptId)) {
+      return { outcome: 'duplicate' };
+    }
+    if (held.rows.length >= this.maxRows) {
+      return { outcome: 'refused', reason: 'ledger-budget-exhausted' };
+    }
+    const rowBytes = Buffer.byteLength(`${line}\n`, 'utf8');
+    if (held.bytes + rowBytes > this.maxFileBytes) {
+      return { outcome: 'refused', reason: 'ledger-budget-exhausted' };
+    }
+    held.rows.push(row);
+    held.bytes += rowBytes;
+    return { outcome: 'appended' };
+  }
+
+  /**
+   * The month file's bytes within the size bound. The open refuses a symlink
+   * (O_NOFOLLOW) and a non-regular file is refused after fstat on the same
+   * handle, and the read itself takes at most the cap plus one byte, so a
+   * file that grows after the open cannot make it unbounded. A refusal or a
+   * filesystem error other than absence throws; callers report it as
+   * store-unreadable.
+   */
+  private async readBounded(target: string): Promise<MonthFileBytes> {
+    let handle: Awaited<ReturnType<typeof fs.open>>;
+    try {
+      handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    } catch (error: unknown) {
+      if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') {
+        return { kind: 'absent' };
+      }
+      throw error;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new Error('spend ledger month file is not a regular file');
+      }
+      if (stat.size > this.maxFileBytes) {
+        return { kind: 'too-large' };
+      }
+      const limit = this.maxFileBytes + 1;
+      const buffer = Buffer.alloc(limit);
+      let filled = 0;
+      while (filled < limit) {
+        const { bytesRead } = await handle.read(buffer, filled, limit - filled, filled);
+        if (bytesRead === 0) {
+          break;
+        }
+        filled += bytesRead;
+      }
+      if (filled > this.maxFileBytes) {
+        return { kind: 'too-large' };
+      }
+      return { kind: 'bytes', bytes: buffer.subarray(0, filled) };
+    } finally {
+      await handle.close();
+    }
+  }
+}

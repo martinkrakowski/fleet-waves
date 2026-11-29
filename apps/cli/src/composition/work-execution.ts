@@ -67,6 +67,7 @@ import {
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
+  SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
   forgeActionScope,
@@ -850,6 +851,8 @@ export function composeExecution(input: ComposeExecutionInput) {
       runnerForAttempt,
       usage: opencodeUsage,
       processTreeTermination,
+      spendLedger: new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir }),
+      isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({

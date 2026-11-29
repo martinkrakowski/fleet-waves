@@ -296,6 +296,73 @@ export function validateSeatPolicy(
     errors.push('policy.perLaneCostCeiling: must be a positive number');
   }
 
+  // Provider budgets (CL2): every entry is re-read through its own data
+  // properties, so a hand-edited object with a getter or an unknown key is
+  // refused here too; an error names the field and never echoes a value.
+  errors.push(...providerBudgetPolicyErrors(policy));
+
+  return errors;
+}
+
+/** The largest number of provider budgets one policy may declare (CL2). */
+const MAX_PROVIDER_BUDGETS = 16;
+
+const PROVIDER_BUDGET_ID_PATTERN = /^[\x21-\x7e]{1,128}$/;
+
+/** The policy.ts re-validation of `policy.providerBudgets` (CL2); empty when it holds a valid cap list. */
+function providerBudgetPolicyErrors(policy: PolicySection | undefined): string[] {
+  const errors: string[] = [];
+  const raw =
+    policy === undefined
+      ? undefined
+      : readOwnDataProperty(policy as unknown as Record<string, unknown>, 'providerBudgets');
+  if (raw === undefined) {
+    return errors;
+  }
+  if (!Array.isArray(raw)) {
+    errors.push('policy.providerBudgets: must be an array');
+    return errors;
+  }
+  if (raw.length > MAX_PROVIDER_BUDGETS) {
+    errors.push(`policy.providerBudgets: at most ${MAX_PROVIDER_BUDGETS} entries`);
+    return errors;
+  }
+  const seenProviders = new Set<string>();
+  for (let index = 0; index < raw.length; index += 1) {
+    const entryPath = `policy.providerBudgets[${index}]`;
+    if (!Object.hasOwn(raw, String(index))) {
+      errors.push(`${entryPath}: must be present (no array hole)`);
+      continue;
+    }
+    const entry = readOwnDataProperty(raw as unknown as Record<string, unknown>, String(index));
+    if (!isPlainRecord(entry)) {
+      errors.push(`${entryPath}: must be an object`);
+      continue;
+    }
+    if (hasUnknownKeys(entry, ['provider', 'monthlyUsd'])) {
+      errors.push(`${entryPath}: has an unknown key`);
+      continue;
+    }
+    const provider = readOwnDataProperty(entry, 'provider');
+    if (
+      typeof provider !== 'string' ||
+      !PROVIDER_BUDGET_ID_PATTERN.test(provider) ||
+      containsSecretShape(provider)
+    ) {
+      errors.push(`${entryPath}.provider: must be a provider identifier`);
+      continue;
+    }
+    const monthlyUsd = readOwnDataProperty(entry, 'monthlyUsd');
+    if (typeof monthlyUsd !== 'number' || !Number.isFinite(monthlyUsd) || monthlyUsd <= 0) {
+      errors.push(`${entryPath}.monthlyUsd: must be a positive number`);
+      continue;
+    }
+    if (seenProviders.has(provider)) {
+      errors.push(`${entryPath}.provider: duplicate provider`);
+      continue;
+    }
+    seenProviders.add(provider);
+  }
   return errors;
 }
 
