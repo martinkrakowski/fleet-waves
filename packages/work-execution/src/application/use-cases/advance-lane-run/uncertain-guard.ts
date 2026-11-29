@@ -6,7 +6,7 @@
  * ask, but the uncertainty forbids the retry. Application-level; ports only.
  */
 
-import { LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_JOURNAL_ENTRY_KINDS, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryKind, type LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { AdvanceStepContext } from './step-context.js';
 import { boundedRead } from './reconcile-uncertain-intent.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
@@ -63,7 +63,7 @@ export async function latestKeyResultIsUncertain(ctx: AdvanceStepContext, key: s
     if (entry === null) {
       return 'unavailable';
     }
-    if (typeof entry['kind'] !== 'string') {
+    if (!LANE_RUN_JOURNAL_ENTRY_KINDS.includes(entry['kind'] as LaneRunJournalEntryKind)) {
       return 'unavailable';
     }
     if (entry['kind'] === 'result') {

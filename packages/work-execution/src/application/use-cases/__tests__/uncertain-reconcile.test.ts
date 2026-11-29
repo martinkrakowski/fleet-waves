@@ -883,6 +883,26 @@ describe('UN2 malformed journal results and stalled reads', () => {
     expect(await latestKeyResultIsUncertain(ctxWith(missingOutcome), pushKey())).toBe('unavailable');
   });
 
+  it('a journal listing that never settles during the idempotency check parks instead of hanging', async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = {
+        append: async () => {
+          throw new Error('must not append');
+        },
+        listForRun: async () => [],
+        listForKey: () => new Promise(() => undefined),
+      } as unknown as LaneRunJournalPort;
+      const pending = reconcileInterruptedForgeIntent(
+        ctxWith(stalled), runRecord(), gathered('push', pushKey()), reconcileDecision('push', pushKey()), advanceRequest(),
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await pending).toEqual({ outcome: 'waiting', reason: 'parked' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a pull request read that never settles records uncertain unobservable instead of hanging', async () => {
     vi.useFakeTimers();
     try {
@@ -921,5 +941,9 @@ describe('UN2 malformed journal results and stalled reads', () => {
       listForKey: async () => [{ key: pushKey(), runId: RUN_ID }],
     } as unknown as LaneRunJournalPort;
     expect(await latestKeyResultIsUncertain(ctxWith(kindless), pushKey())).toBe('unavailable');
+    const unknownKind = {
+      listForKey: async () => [{ kind: 'bogus', key: pushKey(), runId: RUN_ID }],
+    } as unknown as LaneRunJournalPort;
+    expect(await latestKeyResultIsUncertain(ctxWith(unknownKind), pushKey())).toBe('unavailable');
   });
 });

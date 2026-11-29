@@ -126,7 +126,7 @@ export async function reconcileInterruptedForgeIntent(
   // risking a second uncertain result on a hostile listing.
   let rawEntries: unknown;
   try {
-    rawEntries = await ctx.deps.runJournal.listForKey(decision.key);
+    rawEntries = await boundedRead(() => ctx.deps.runJournal.listForKey(decision.key));
   } catch {
     return PARKED;
   }
