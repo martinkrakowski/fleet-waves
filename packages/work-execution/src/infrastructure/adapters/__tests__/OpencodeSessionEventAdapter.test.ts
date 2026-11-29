@@ -59,7 +59,7 @@ function attempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
     priorAttemptId: null,
     worktreePath: '/lanes/attempt-1',
     baseCommit: 'abc123',
-    state: 'ended',
+    state: 'running',
     outcome: null,
     briefDigest: 'digest-1',
     briefPackagePath: '.lane/brief.md',
@@ -204,24 +204,87 @@ describe('OpencodeSessionEventAdapter', () => {
     expect(JSON.stringify(result)).not.toContain('/home/alice');
   });
 
-  it('resumes numbering after the after cursor', async () => {
+  it('resumes by filtering events at or before the after cursor', async () => {
     const result = await adapter().readEvents({ attempt: attempt(), after: 'runner:1' });
     if (result.outcome !== 'read') {
       throw new Error('expected read');
     }
-    expect(result.events.map((event) => event.seq)).toEqual([2, 3, 4]);
-    expect(result.cursor).toBe('runner:4');
+    expect(result.events.map((event) => event.seq)).toEqual([2, 3]);
+    expect(result.events.map((event) => event.kind)).toEqual(['message', 'message']);
+    expect(result.cursor).toBe('runner:3');
   });
 
-  it('emits a gap event when the cursor is past the available tail', async () => {
+  it('reports a cursor past the tail as a single gap event without re-sending old events', async () => {
     const result = await adapter().readEvents({ attempt: attempt(), after: 'runner:10' });
     if (result.outcome !== 'read') {
       throw new Error('expected read');
     }
+    expect(result.events).toHaveLength(1);
     expect(result.events[0]?.kind).toBe('gap');
+    expect(result.events[0]?.seq).toBe(10);
     expect(result.events[0]?.summary.missing).toBe(7);
-    expect(result.events[1]?.seq).toBe(11);
-    expect(result.cursor).toBe('runner:13');
+    expect(result.cursor).toBe('runner:10');
+  });
+
+  it('emits a terminal status for an ended attempt with no receipt and an active-looking session', async () => {
+    // state 'ended' (terminal), completionReceipt null, session not idle.
+    const endedRun = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const result = await adapter({ run: endedRun.run }).readEvents({
+      attempt: attempt({ state: 'ended' }),
+    });
+    if (result.outcome !== 'read') {
+      throw new Error('expected read');
+    }
+    expect(result.events.at(-1)?.kind).toBe('status');
+    expect(result.events).toHaveLength(4);
+    expect(result.cursor).toBe('runner:4');
+
+    // A running attempt with the same active-looking session emits none.
+    const runningRun = fakeRun(() => ({ stdout: stdoutOf(MESSAGE_ENTRIES) }));
+    const running = await adapter({ run: runningRun.run }).readEvents({ attempt: attempt() });
+    if (running.outcome !== 'read') {
+      throw new Error('expected read');
+    }
+    expect(running.events.every((event) => event.kind !== 'status')).toBe(true);
+  });
+
+  it('maps the nested info/parts session structure, not just flat entries', async () => {
+    const entries = [
+      {
+        id: 'msg-1',
+        info: { role: 'assistant', modelID: 'inception/mercury-3' },
+        parts: [
+          { type: 'tool', tool: 'bash', path: 'src/y.ts', exit: 0, elapsedMs: 7 },
+          { type: 'text', text: 'hello there' },
+        ],
+      },
+    ];
+    const run = fakeRun(() => ({ stdout: stdoutOf(entries) }));
+    const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
+    if (result.outcome !== 'read') {
+      throw new Error('expected read');
+    }
+    expect(result.events.map((event) => event.kind)).toEqual(['tool-call', 'message']);
+    expect(result.events[0]?.summary).toEqual({
+      tool: 'bash',
+      path: 'src/y.ts',
+      exit: 0,
+      elapsedMs: 7,
+      model: 'inception/mercury-3',
+    });
+    expect(result.events[1]?.summary).toEqual({ model: 'inception/mercury-3' });
+    expect(result.events.every((event) => event.text === undefined)).toBe(true);
+
+    // Full mode maps part text.
+    const fullRun = fakeRun(() => ({ stdout: stdoutOf(entries) }));
+    const full = await adapter({ run: fullRun.run }).readEvents({
+      attempt: attempt(),
+      contentPolicy: 'full',
+    });
+    if (full.outcome !== 'read') {
+      throw new Error('expected read');
+    }
+    expect(full.events[1]?.text).toBe('hello there');
   });
 
   it('bounds output to maxEvents and emits a gap event on overflow', async () => {
@@ -344,5 +407,37 @@ describe('OpencodeSessionEventAdapter', () => {
     const getterResult = await adapter({ run: run.run }).readEvents({ attempt: getterAttempt });
     expect(isUnavailable(getterResult)).toMatchObject({ reason: 'malformed' });
     expect(run.calls).toHaveLength(0);
+  });
+
+  it('reports a throwing routeForAttempt as unavailable without throwing', async () => {
+    const run = fakeRun(() => ({}));
+    const adapterWithThrowingRoute = new OpencodeSessionEventAdapter({
+      routeForAttempt: () => {
+        throw new Error('trap');
+      },
+      run: run.run,
+    });
+    const result = await adapterWithThrowingRoute.readEvents({ attempt: attempt() });
+    expect(isUnavailable(result)).toMatchObject({ reason: 'malformed', cursor: null });
+    expect(run.calls).toHaveLength(0);
+  });
+
+  it('keeps an out-of-range event timestamp from throwing and uses the clock instead', async () => {
+    const entries = [{ id: 'a-1', type: 'assistant', time: { created: 1e100 } }];
+    const run = fakeRun(() => ({ stdout: stdoutOf(entries) }));
+    const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
+    if (result.outcome !== 'read') {
+      throw new Error('expected read');
+    }
+    expect(result.events[0]?.at).toBe('2026-11-28T12:00:00.000Z');
+  });
+
+  it('never echoes a secret-shaped stderr line in the unavailable reason', async () => {
+    const awsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const run = fakeRun(() => ({ exitCode: 2, stdout: '', stderr: `tunnel failed for ${awsKey}` }));
+    const result = await adapter({ run: run.run }).readEvents({ attempt: attempt() });
+    const unavailable = isUnavailable(result);
+    expect(unavailable.reason).toBe('exit 2: [withheld: secret-shaped (aws-access-key)]');
+    expect(JSON.stringify(result)).not.toContain(awsKey);
   });
 });

@@ -23,6 +23,7 @@ import {
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import {
   createLaneSessionGapEvent,
   formatLaneSessionCursor,
@@ -101,14 +102,21 @@ function nonNegativeNumberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-/** The `model.id` of a parsed session body, else `model`, else null. */
-function modelOf(session: Record<string, unknown>): string | null {
-  const model = session.model;
+/** The `model.id`/`modelID` of a parsed record, else `model`, else null. */
+function modelOf(record: Record<string, unknown>): string | null {
+  const modelID = stringOrNull(record.modelID);
+  if (modelID !== null) {
+    return modelID;
+  }
+  const model = record.model;
   if (isPlainRecord(model) && typeof model.id === 'string') {
     return model.id;
   }
   return stringOrNull(model);
 }
+
+/** ISO timestamps are finite only inside ±100 million days from epoch. */
+const MAX_ISO_MS = 8_640_000_000_000_000;
 
 export interface OpencodeSessionEventAdapterOptions {
   /**
@@ -139,10 +147,29 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   constructor(private readonly options: OpencodeSessionEventAdapterOptions) {}
 
   async readEvents(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
-    // The attempt arrives from outside; snapshot it so no getter or Proxy
-    // trap can run, then read only the fields the guard needs. The snapshot
-    // is a frozen plain-data copy, so indexing it runs no accessor.
-    const attemptSnapshot = snapshotPlainData(request.attempt, types.isProxy, READ_LIMITS);
+    // The request, its attempt and this adapter's options all arrive from
+    // outside this object; nothing they carry is trusted. Every read is
+    // guarded below, and anything that still escapes (a throwing callback,
+    // a revoked Proxy, a detector that itself throws) degrades to
+    // `unavailable: malformed` instead of leaving this method.
+    try {
+      return await this.readGuarded(request);
+    } catch {
+      return this.unavailable('malformed');
+    }
+  }
+
+  private async readGuarded(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
+    // Snapshot the whole request first so no field read — `attempt`,
+    // `after`, `contentPolicy`, `maxEvents` — can run a getter or a Proxy
+    // trap. The snapshot is a frozen plain-data copy, so indexing it runs
+    // no accessor.
+    const requestSnapshot = snapshotPlainData(request, types.isProxy, READ_LIMITS);
+    if (!requestSnapshot.ok || !isPlainRecord(requestSnapshot.value)) {
+      return this.unavailable('malformed');
+    }
+    const requestRecord = requestSnapshot.value;
+    const attemptSnapshot = snapshotPlainData(requestRecord.attempt, types.isProxy, READ_LIMITS);
     if (!attemptSnapshot.ok || !isPlainRecord(attemptSnapshot.value)) {
       return this.unavailable('malformed');
     }
@@ -166,19 +193,26 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     if (!SESSION_ID_PATTERN.test(sessionId)) {
       return this.unavailable('invalid session id');
     }
-    const route = this.options.routeForAttempt(request.attempt);
+    // The route callback is caller-supplied and may itself throw; the
+    // refusal path is the same typed result, never an escape.
+    let route: UsageRoute | UsageRouteRefusal;
+    try {
+      route = this.options.routeForAttempt(request.attempt);
+    } catch {
+      return this.unavailable('malformed');
+    }
     if (!route.ok) {
       return this.unavailable(route.reason);
     }
-    const afterSeq = this.afterSeqOf(request.after);
+    const afterSeq = this.afterSeqOf(requestRecord.after);
     if (afterSeq === null) {
       return this.unavailable('invalid cursor');
     }
-    const contentPolicy = this.contentPolicyOf(request.contentPolicy);
+    const contentPolicy = this.contentPolicyOf(requestRecord.contentPolicy);
     if (contentPolicy === null) {
       return this.unavailable('malformed');
     }
-    const maxEvents = this.maxEventsOf(request.maxEvents);
+    const maxEvents = this.maxEventsOf(requestRecord.maxEvents);
     if (maxEvents === null) {
       return this.unavailable('malformed');
     }
@@ -290,8 +324,12 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   ): { events: readonly LaneSessionEvent[]; cursor: string | null } | null {
     const sessionModel = modelOf(session);
     const nowIso = this.now().toISOString();
+    // The attempt's own state is a terminal signal too: an ended attempt
+    // with no receipt and an active-looking session still emits a status.
     const ended =
-      (attemptRecord.completionReceipt !== undefined && attemptRecord.completionReceipt !== null)
+      (typeof attemptRecord.state === 'string'
+        && (CAPACITY_RELEASE_STATES as readonly string[]).includes(attemptRecord.state))
+      || (attemptRecord.completionReceipt !== undefined && attemptRecord.completionReceipt !== null)
       || this.sessionIdle(session);
 
     const mapped: LaneSessionEvent[] = [];
@@ -299,11 +337,10 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
       if (!isPlainRecord(entry)) {
         return null;
       }
-      const built = this.eventOf(source, entry, sessionModel, contentPolicy, this.atOf(entry, nowIso));
-      if (built === null) {
+      const ok = this.entryEvents(source, entry, sessionModel, contentPolicy, this.atOf(entry, nowIso), mapped);
+      if (!ok) {
         return null;
       }
-      mapped.push(built);
     }
     if (ended) {
       const summary: LaneSessionEventSummary = sessionModel === null ? {} : { model: sessionModel };
@@ -314,24 +351,27 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
       mapped.push(built);
     }
 
-    // A cursor past the tail is a reported gap (the history shrank), not a
-    // silent resume. The gap event is used as created — its seq already
-    // carries the last missing sequence — so it takes no new number.
+    // Resume: the server returns the whole history on every read, so events
+    // at or before the cursor were already delivered — they are filtered,
+    // never re-numbered over. A cursor past the tail means the history
+    // shrank: one reported `gap` event, not a silent re-send of old events.
+    const pastTail = afterSeq > mapped.length;
+    const pending = pastTail ? [] : mapped.slice(afterSeq);
     const numbered: LaneSessionEvent[] = [];
     let seq = afterSeq;
-    let slots = maxEvents;
-    if (afterSeq > mapped.length) {
+    const slots = maxEvents;
+    if (pastTail) {
       const gap = this.gapEvent(source, mapped.length, afterSeq - mapped.length, nowIso);
       if (gap === null) {
         return null;
       }
       numbered.push(gap);
-      slots -= 1;
+      seq = gap.seq;
     }
 
-    const truncated = mapped.length > slots;
-    const keptCount = truncated ? Math.max(0, slots - 1) : mapped.length;
-    for (const item of mapped.slice(0, keptCount)) {
+    const truncated = pending.length > slots;
+    const keptCount = truncated ? Math.max(0, slots - 1) : pending.length;
+    for (const item of pending.slice(0, keptCount)) {
       const built = this.renumbered(source, item, seq + 1, nowIso);
       if (built === null) {
         return null;
@@ -342,7 +382,7 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     if (truncated && slots >= 1) {
       // Overflow: the excluded remainder is reported as one gap event inside
       // the bounded page, so memory never grows with the tail.
-      const gap = this.gapEvent(source, seq, mapped.length - keptCount, nowIso);
+      const gap = this.gapEvent(source, seq, pending.length - keptCount, nowIso);
       if (gap === null) {
         return null;
       }
@@ -359,23 +399,59 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     return { events: Object.freeze(numbered), cursor: formatted.cursor };
   }
 
-  /** Maps one parsed message entry to a validated event. */
-  private eventOf(
+  /**
+   * Maps one parsed message entry — the flat shape or the nested session
+   * structure with an `info` header and a `parts` list — onto zero or more
+   * events appended to `out`. False when the entry is malformed.
+   */
+  private entryEvents(
     source: { readonly attemptId: string; readonly kind: 'runner' },
     entry: Record<string, unknown>,
     sessionModel: string | null,
+    contentPolicy: 'summaries' | 'full',
+    at: string,
+    out: LaneSessionEvent[],
+  ): boolean {
+    const info = isPlainRecord(entry.info) ? entry.info : null;
+    const model = (info === null ? null : modelOf(info)) ?? stringOrNull(entry.model) ?? sessionModel;
+    if (!Array.isArray(entry.parts)) {
+      const built = this.flatEvent(source, entry, model, contentPolicy, at);
+      if (built === null) {
+        return false;
+      }
+      out.push(built);
+      return true;
+    }
+    for (const part of entry.parts) {
+      if (!isPlainRecord(part)) {
+        return false;
+      }
+      const built = this.flatEvent(source, part, model, contentPolicy, at);
+      if (built === null) {
+        return false;
+      }
+      out.push(built);
+    }
+    return true;
+  }
+
+  /** Maps one flat entry (or one nested part) to a validated event. */
+  private flatEvent(
+    source: { readonly attemptId: string; readonly kind: 'runner' },
+    entry: Record<string, unknown>,
+    model: string | null,
     contentPolicy: 'summaries' | 'full',
     at: string,
   ): LaneSessionEvent | null {
     const type = stringOrNull(entry.type);
     let kind: LaneSessionEvent['kind'];
     let summary: LaneSessionEventSummary = {};
-    if (type === 'tool' || type === 'tool_result') {
+    if (type === 'tool' || type === 'tool_result' || type === 'tool-result') {
       kind = type === 'tool' ? 'tool-call' : 'tool-result';
-      summary = this.summaryFields(entry, sessionModel);
-    } else if (type === 'assistant' || type === 'user') {
+      summary = this.summaryFields(entry, model);
+    } else if (type === 'assistant' || type === 'user' || type === 'text' || type === 'step') {
       kind = 'message';
-      summary = this.summaryFields(entry, sessionModel);
+      summary = this.summaryFields(entry, model);
     } else {
       kind = 'status';
     }
@@ -385,20 +461,20 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   /** Bounded summary fields of one entry; cleaning happens in buildEvent. */
   private summaryFields(
     entry: Record<string, unknown>,
-    sessionModel: string | null,
+    model: string | null,
   ): LaneSessionEventSummary {
     const summary: Record<string, unknown> = {};
     const tool = stringOrNull(entry.tool);
     const path = stringOrNull(entry.path);
-    const model = stringOrNull(entry.model) ?? sessionModel;
+    const resolvedModel = stringOrNull(entry.model) ?? model;
     if (tool !== null) {
       summary.tool = tool;
     }
     if (path !== null) {
       summary.path = path;
     }
-    if (model !== null) {
-      summary.model = model;
+    if (resolvedModel !== null) {
+      summary.model = resolvedModel;
     }
     const tokens = isPlainRecord(entry.tokens) ? entry.tokens : {};
     const bytes = nonNegativeNumberOrNull(entry.bytes) ?? nonNegativeNumberOrNull(tokens.output);
@@ -538,8 +614,14 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
 
   private atOf(entry: Record<string, unknown>, nowIso: string): string {
     const time = isPlainRecord(entry.time) ? entry.time : {};
-    const created = typeof time.created === 'number' && Number.isFinite(time.created) ? time.created : null;
+    const created = typeof time.created === 'number'
+      && Number.isFinite(time.created)
+      && Math.abs(time.created) <= MAX_ISO_MS
+      ? time.created
+      : null;
     if (created !== null) {
+      // Finite but out-of-range numbers (a JSON `1e100`, for example) are
+      // excluded above: `toISOString` would throw a RangeError on them.
       const iso = new Date(created).toISOString();
       if (isCanonicalIso(iso)) {
         return iso;
@@ -555,7 +637,7 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
   }
 
   /** The parsed `after` cursor's seq, or null when it is malformed. */
-  private afterSeqOf(after: string | null | undefined): number | null {
+  private afterSeqOf(after: unknown): number | null {
     if (after === null || after === undefined) {
       return 0;
     }
@@ -566,13 +648,13 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
     return parsed.seq;
   }
 
-  private contentPolicyOf(value: 'summaries' | 'full' | undefined): 'summaries' | 'full' | null {
-    const effective = value ?? this.options.liveTailContent ?? 'summaries';
+  private contentPolicyOf(value: unknown): 'summaries' | 'full' | null {
+    const effective = (value === undefined ? this.options.liveTailContent : value) ?? 'summaries';
     return effective === 'summaries' || effective === 'full' ? effective : null;
   }
 
-  private maxEventsOf(value: number | undefined): number | null {
-    const effective = value ?? this.options.maxEvents ?? DEFAULT_MAX_EVENTS;
+  private maxEventsOf(value: unknown): number | null {
+    const effective = (value === undefined ? this.options.maxEvents : value) ?? DEFAULT_MAX_EVENTS;
     if (typeof effective !== 'number' || !Number.isSafeInteger(effective)) {
       return null;
     }
@@ -581,7 +663,17 @@ export class OpencodeSessionEventAdapter implements LaneSessionEventPort {
 
   private reasonFor(result: SubprocessResult): string {
     const firstLine = result.stderr.split('\n').map((line) => line.trim()).find((line) => line !== '');
-    return firstLine === undefined ? `exit ${result.exitCode}` : `exit ${result.exitCode}: ${firstLine}`;
+    if (firstLine === undefined) {
+      return `exit ${result.exitCode}`;
+    }
+    // stderr is untrusted: a secret-shaped line is withheld by pattern name
+    // and never echoed, and every line is bounded.
+    const pattern = secretShapeOf(firstLine);
+    if (pattern !== null) {
+      return `exit ${result.exitCode}: ${WITHHELD_FIELD(pattern)}`;
+    }
+    const bounded = firstLine.length > SUMMARY_TEXT_LIMIT ? firstLine.slice(0, SUMMARY_TEXT_LIMIT) : firstLine;
+    return `exit ${result.exitCode}: ${bounded}`;
   }
 
   private unavailable(reason: string): ReadLaneSessionEventsResult {
