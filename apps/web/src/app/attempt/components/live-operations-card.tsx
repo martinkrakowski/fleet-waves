@@ -121,7 +121,7 @@ export function LiveOperationsCard({
     });
     const outcome = result.ok
       ? parseActionResponse(op, result.status, result.body)
-      : parseActionResponse(op, result.status, { error: result.error });
+      : parseActionResponse(op, result.status, result.body ?? { error: result.error });
     switch (outcome.status) {
       case "completed":
         finish(

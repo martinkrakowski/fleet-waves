@@ -215,8 +215,17 @@ export function parseActionResponse(
   }
 
   if (code === "OK" && status >= 200 && status < 300) {
+    // A 2xx "OK" envelope without a valid result object is a malformed
+    // answer, never a success: the outcome is only trustworthy when the
+    // envelope carries a result record.
+    if (result === null) {
+      return {
+        status: "error",
+        reason: `The ${action} answer was unreadable.`,
+      };
+    }
     const outcome =
-      result !== null && typeof result.outcome === "string"
+      typeof result.outcome === "string" && result.outcome.length > 0
         ? result.outcome
         : "recorded";
     return {

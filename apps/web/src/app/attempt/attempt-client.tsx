@@ -38,7 +38,6 @@ import { ReadinessCard } from "./components/readiness-card";
 import { ReceiptsCard } from "./components/receipts-card";
 import { FrozenBriefAccordion } from "./components/frozen-brief-accordion";
 import { WorkOrderSidebar } from "./components/work-order-sidebar";
-import { OperationsSidebar } from "./components/operations-sidebar";
 import styles from "./attempt.module.css";
 
 function sampleTree(attemptId: string) {
@@ -82,9 +81,8 @@ function renderSidebar(
   onActionComplete: (announcement: string) => void,
 ): ReactNode {
   const offline = isAttemptOffline(data);
-  const operationsCard = (key: "found" | "unknown") => (
+  const operationsCard = () => (
     <LiveOperationsCard
-      key={key}
       data={data}
       hints={cliHints(data)}
       isOffline={offline}
@@ -94,7 +92,7 @@ function renderSidebar(
   );
   switch (data.view) {
     case "sample": {
-      const { attempt, workOrder, siblings, word } = sampleTree(data.attemptId);
+      const { attempt, workOrder, siblings } = sampleTree(data.attemptId);
       return (
         <>
           <aside aria-label="Work order">
@@ -105,7 +103,7 @@ function renderSidebar(
             />
           </aside>
           <aside className={styles.opsCol} aria-label="Operations">
-            <OperationsSidebar attempt={attempt} word={word} />
+            {operationsCard()}
           </aside>
         </>
       );
@@ -137,7 +135,7 @@ function renderSidebar(
             observedAtIso={data.observedAtIso}
             reasonWhenNotRead="Not read: the attempt record is unknown, so its work order is not known here. Not idle, not a pass."
           />
-          {operationsCard("unknown")}
+          {operationsCard()}
         </>
       );
     case "not-found":
@@ -147,7 +145,12 @@ function renderSidebar(
   }
 }
 
-function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode {
+function renderRecord(
+  data: AttemptPageData,
+  context: AttemptContext,
+  onCopied: (message: string) => void,
+  onActionComplete: (announcement: string) => void,
+): ReactNode {
   switch (data.view) {
     case "sample": {
       const { attempt, siblings, word, note, variant } = sampleTree(
@@ -232,7 +235,8 @@ function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode
       );
     case "error":
       return (
-        <Banner tone="danger" title="The API did not answer as expected">
+        <>
+          <Banner tone="danger" title="The API did not answer as expected">
           <p>
             <code>{data.reason}</code>
           </p>
@@ -241,6 +245,14 @@ function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode
             visible; no write is ever retried.
           </p>
         </Banner>
+          <LiveOperationsCard
+            data={data}
+            hints={cliHints(data)}
+            isOffline={isAttemptOffline(data)}
+            onCopied={onCopied}
+            onActionComplete={onActionComplete}
+          />
+        </>
       );
     case "missing-id":
       return (
@@ -299,7 +311,7 @@ export default function AttemptPage({
           {copied ?? actionNote ?? announcementFor(data)}
         </p>
         {routeLine(data)}
-        {renderRecord(data, context)}
+        {renderRecord(data, context, setCopied, setActionNote)}
       </section>
     </div>
   );

@@ -174,6 +174,17 @@ describe("parseActionResponse", () => {
     });
   });
 
+  it("treats an OK envelope with no valid result as an error, never a success", () => {
+    for (const payload of [{ code: "OK" }, { code: "OK", result: "ended" }]) {
+      const outcome = parseActionResponse("reconcile", 200, payload);
+      expect(outcome.status).toBe("error");
+      if (outcome.status !== "error") {
+        throw new Error("expected an error outcome");
+      }
+      expect(outcome.reason).toContain("unreadable");
+    }
+  });
+
   it("reads a run-owned 409 CONFLICT as a refusal naming the run", () => {
     const outcome = parseActionResponse(
       "stop",
