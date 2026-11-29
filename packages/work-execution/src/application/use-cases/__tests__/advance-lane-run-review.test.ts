@@ -1108,6 +1108,30 @@ describe('AdvanceLaneRunUseCase minors-only brief-check override (GB1)', () => {
 });
 
 describe('AdvanceLaneRunUseCase review reconcile (K5-4b)', () => {
+  it('AB-TP4B: a reconciled receipt clears an outstanding review-transport retry', async () => {
+    const retry = { step: 'brief-check', head12: HEAD12_A, count: 2, nextRetryAtIso: '2026-10-27T10:00:30.000Z' } as const;
+    const harness = await makeHarness(runRecord({ reviewTransportRetry: retry }), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    harness.setReviewAnswer(async () => {
+      throw new Error('delegate-failed');
+    });
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1',
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'passed',
+        findings: [],
+      },
+    }));
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'review-unknown' });
+    expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-passed' });
+    expect((await harness.runRepo.get(RUN_ID))?.reviewTransportRetry ?? null).toBeNull();
+  });
+
   it('a throwing request with a receipt already in evidence is reconciled from that receipt into review-passed, then code-review', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'brief-check', NOW);

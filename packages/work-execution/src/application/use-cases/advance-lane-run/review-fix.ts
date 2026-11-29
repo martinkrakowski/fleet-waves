@@ -811,6 +811,17 @@ export async function reconcileReview(
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
+    // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so
+    // any outstanding review-transport retry state ends with it.
+    if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+      const clearedOnReceipt = await saveOrRefuse(ctx,
+        { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+        request,
+      );
+      if (!clearedOnReceipt.ok) {
+        return { outcome: 'refused', reason: clearedOnReceipt.reason };
+      }
+    }
     return {
       outcome: 'acted',
       step: decision.step,
