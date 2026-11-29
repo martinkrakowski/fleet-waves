@@ -292,6 +292,15 @@ describe('deriveFeatureProgress', () => {
     expect(reasonOf(derive(facts({ plans: [{ ...base, projectId: 7 } as never] })))).toBe('hostile-facts');
   });
 
+  it('keeps a feature set whose id looks like the ungrouped key separate from Ungrouped', () => {
+    const odd = { id: '\u0000ungrouped', title: 'Odd' };
+    const second = { ...plan(null), planId: 'second-plan' };
+    const result = derive(facts({ plans: [plan(odd), second] }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.progress.featureSets.map((r) => r.featureSetId)).toEqual(['\u0000ungrouped', null]);
+  });
+
   // --- Honesty fields ------------------------------------------------------
 
   it('marks feature sets not-read with null percentage when any required source is unread', () => {

@@ -296,7 +296,7 @@ export function deriveFeatureProgress(
   for (const project of safeFacts.projects as readonly BoardProjectFact[]) {
     repositoryByProject.set(project.projectId, project.repository);
   }
-  const groupKey = (id: string | null): string => id ?? '\u0000ungrouped';
+  const groupKey = (id: string | null): string => (id === null ? 'n' : 's:' + id);
   const groupFor = (id: string | null): Group => {
     const key = groupKey(id);
     let group = groups.get(key);
