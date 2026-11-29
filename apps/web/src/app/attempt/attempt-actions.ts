@@ -10,6 +10,15 @@
 
 import type { AttemptPageData } from "./live";
 import type { AttemptDetail } from "./map-inspect";
+import {
+  buildAcceptanceRequest,
+  parseAcceptanceEnvelope,
+} from "./acceptance-view";
+import { describeFailure } from "../../lib/api/describe-failure";
+import {
+  postWriteOperation,
+  type PostWriteOperationResult,
+} from "../../lib/web-session";
 
 export type AttemptWriteOp = "reconcile" | "stop" | "collect";
 
@@ -356,4 +365,106 @@ export function actionDisabledReason(
     return "No completion receipt recorded; reconcile first.";
   }
   return null;
+}
+
+/**
+ * W5b: the acceptance write sender, injectable for tests. The default sends
+ * through `postWriteOperation` (the same-origin `/api/write` proxy) with a
+ * five-second request timeout — the browser never calls `/v1` directly.
+ */
+export type AcceptanceSend = (input: {
+  operationId: string;
+  params: Readonly<Record<string, string>>;
+  payload: unknown;
+}) => Promise<PostWriteOperationResult>;
+
+const ACCEPTANCE_TIMEOUT_MS = 5000;
+
+const defaultAcceptanceSend: AcceptanceSend = (input) =>
+  postWriteOperation({ ...input, timeoutMs: ACCEPTANCE_TIMEOUT_MS });
+
+export type AcceptanceWriteOutcome =
+  | {
+      readonly ok: true;
+      readonly outcome: "accepted";
+      readonly candidateHeadSha: string;
+      readonly receiptId: string;
+    }
+  | { readonly ok: true; readonly outcome: "rejected"; readonly reason: string }
+  | {
+      readonly ok: false;
+      readonly kind: "http-error";
+      readonly status: number | null;
+      readonly code: string | null;
+      readonly reason: string;
+    }
+  | { readonly ok: false; readonly kind: "timeout"; readonly reason: string }
+  | { readonly ok: false; readonly kind: "network-error"; readonly reason: string }
+  | { readonly ok: false; readonly kind: "malformed-response"; readonly reason: string }
+  | { readonly ok: false; readonly kind: "invalid-request"; readonly reason: string };
+
+function isTimeoutError(reason: string): boolean {
+  return /abort|timed?\s*out/i.test(reason);
+}
+
+function readAcceptanceAnswer(
+  status: number | null,
+  payload: unknown,
+): AcceptanceWriteOutcome {
+  const parsed = parseAcceptanceEnvelope(payload);
+  if (!parsed.ok && parsed.kind === "http-error") {
+    return {
+      ok: false,
+      kind: "http-error",
+      status: parsed.status ?? status,
+      code: parsed.code,
+      reason: parsed.reason,
+    };
+  }
+  return parsed;
+}
+
+/**
+ * Request acceptance of the recorded candidate head through the same-origin
+ * proxy. Never throws and never retries: every failure is a typed outcome,
+ * and the reviewer model is never defaulted.
+ */
+export async function requestAttemptAcceptance(
+  input: {
+    readonly attemptId: string;
+    readonly candidateHeadSha: string;
+    readonly reviewerModel: string;
+  },
+  send: AcceptanceSend = defaultAcceptanceSend,
+): Promise<AcceptanceWriteOutcome> {
+  const request = buildAcceptanceRequest(
+    input.attemptId,
+    input.candidateHeadSha,
+    input.reviewerModel,
+  );
+  if (!request.ok) {
+    return { ok: false, kind: "invalid-request", reason: request.reason };
+  }
+  let response: PostWriteOperationResult;
+  try {
+    response = await send({
+      operationId: "acceptance",
+      params: { attemptId: input.attemptId },
+      payload: {
+        candidateHeadSha: request.payload.candidateHeadSha,
+        reviewerModel: request.payload.reviewerModel,
+      },
+    });
+  } catch (error) {
+    return { ok: false, kind: "network-error", reason: describeFailure(error) };
+  }
+  if (!response.ok) {
+    if (response.status === null) {
+      return isTimeoutError(response.error)
+        ? { ok: false, kind: "timeout", reason: response.error }
+        : { ok: false, kind: "network-error", reason: response.error };
+    }
+    return readAcceptanceAnswer(response.status, response.body ?? { error: response.error });
+  }
+  return readAcceptanceAnswer(response.status, response.body);
 }
