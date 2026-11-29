@@ -30,6 +30,7 @@ export * from "./gate-receipt-key.js";
 export * from "./held-work-order.js";
 export * from "./host-lifecycle.js";
 export * from "./host-placement.js";
+export * from "./killall-drill.js";
 export * from "./killall-stop.js";
 export * from "./lane-activity-records.js";
 export * from "./lane-diff-check.js";

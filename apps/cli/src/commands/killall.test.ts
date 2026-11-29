@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -122,5 +122,110 @@ describe('killall command', () => {
     expect(parsed.outcome).toBe('completed');
     expect(parsed.marker).toBe('clear');
     expect(parsed.train).toBe('clear');
+  });
+
+  // -------------------------------------------------------------------------
+  // Drill status reporting (KA3a)
+  // -------------------------------------------------------------------------
+
+  it('reports stop not drilled in the completed halt output before a drill record exists', async () => {
+    const { exitCode, stdout } = await runHaltWithAgent(createConfirmedReport(MARKER_TIME));
+    expect(exitCode).toBe(0);
+    const parsed = JSON.parse(stdout.join(''));
+    expect(parsed.drillStatus).toBe('stop not drilled');
+    expect(parsed.drillDrilledAtIso).toBeUndefined();
+    expect(parsed.drillStopPathVersion).toBeUndefined();
+  });
+
+  it('reports drilled with date and version when a matching passing drill record is stored', async () => {
+    const drillRecord = {
+      schemaVersion: 1,
+      passed: true,
+      drilledAtIso: '2026-11-01T09:00:00.000Z',
+      stopPathVersion: 'v1',
+      scenariosPassed: ['partial-failure', 'late-start', 'two-clean-sweeps'],
+      failedScenario: null,
+      reasonCode: null,
+    };
+    writeFileSync(
+      join(tempDir, 'killall-drill.json'),
+      `${JSON.stringify([drillRecord])}\n`,
+      'utf8',
+    );
+    const { exitCode, stdout } = await runHaltWithAgent(createConfirmedReport(MARKER_TIME));
+    expect(exitCode).toBe(0);
+    const parsed = JSON.parse(stdout.join(''));
+    expect(parsed.drillStatus).toBe('drilled');
+    expect(parsed.drillDrilledAtIso).toBe('2026-11-01T09:00:00.000Z');
+    expect(parsed.drillStopPathVersion).toBe('v1');
+  });
+
+  it('reports stop not drilled with a mismatched stopPathVersion even when the drill passed', async () => {
+    const drillRecord = {
+      schemaVersion: 1,
+      passed: true,
+      drilledAtIso: '2026-11-01T09:00:00.000Z',
+      stopPathVersion: 'v0',
+      scenariosPassed: ['partial-failure'],
+      failedScenario: null,
+      reasonCode: null,
+    };
+    writeFileSync(
+      join(tempDir, 'killall-drill.json'),
+      `${JSON.stringify([drillRecord])}\n`,
+      'utf8',
+    );
+    const { exitCode, stdout } = await runHaltWithAgent(createConfirmedReport(MARKER_TIME));
+    expect(exitCode).toBe(0);
+    const parsed = JSON.parse(stdout.join(''));
+    expect(parsed.drillStatus).toBe('stop not drilled');
+  });
+
+  // -------------------------------------------------------------------------
+  // The drill command (KA3a, D-KA8)
+  // -------------------------------------------------------------------------
+
+  it('refuses drill without a distinct scratch state directory', async () => {
+    const withoutScratch = await runKillall(['--drill'], { terminal: { isTTY: false, readLine: async () => null } });
+    expect(withoutScratch.exitCode).toBe(2);
+    expect(withoutScratch.stderr.join('')).toContain('Usage: fleet-v2 killall');
+
+    const sameDir = await runKillall(['--drill', '--scratch-state-dir', tempDir], {
+      terminal: { isTTY: false, readLine: async () => null },
+    });
+    expect(sameDir.exitCode).toBe(2);
+    expect(sameDir.stderr.join('')).toContain('Usage: fleet-v2 killall');
+  });
+
+  it('refuses drill when no interactive terminal is attached', async () => {
+    const { exitCode, stdout } = await runKillall(['--drill', '--scratch-state-dir', join(tempDir, 'scratch')], {
+      terminal: { isTTY: false, readLine: async () => null },
+    });
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(stdout.join(''))).toEqual({ outcome: 'refused', reason: 'terminal-required' });
+  });
+
+  it('refuses drill when typed confirmation word does not match DRILL', async () => {
+    const { exitCode, stdout, stderr } = await runKillall(
+      ['--drill', '--scratch-state-dir', join(tempDir, 'scratch')],
+      { terminal: { isTTY: true, readLine: async () => 'no' } },
+    );
+    expect(exitCode).toBe(1);
+    expect(stderr.join('')).toContain('Type DRILL to authorize live drill on scratch state: ');
+    expect(JSON.parse(stdout.join(''))).toEqual({ outcome: 'refused', reason: 'owner-authorization-required' });
+  });
+
+  it('returns unavailable and stop-not-drilled when stop agent is unavailable', async () => {
+    const { exitCode, stdout } = await runKillall(['--drill', '--scratch-state-dir', join(tempDir, 'scratch')], {
+      terminal: { isTTY: true, readLine: async () => 'DRILL' },
+    });
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(stdout.join(''))).toEqual({
+      outcome: 'unavailable',
+      reason: 'stop-agent-unavailable',
+      drillStatus: 'stop not drilled',
+    });
+    // No drill record may be written by the unavailable path.
+    expect(existsSync(join(tempDir, 'killall-drill.json'))).toBe(false);
   });
 });
