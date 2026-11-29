@@ -211,4 +211,32 @@ describe('PrepareBriefPackageUseCase firstPassSeat auto', () => {
     });
     expect(placeFrozenBrief).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['a null reply', null, 'malformed answer'],
+    ['an undefined reply', undefined, 'malformed answer'],
+    ['an array reply', [], 'malformed answer'],
+    ['a selected reply with no seat', { outcome: 'selected' }, 'without a whole seat'],
+    ['a selected reply whose seat has no model', { outcome: 'selected', seat: {}, seatIndex: 0, ticket: 1, availableCount: 1 }, 'without a whole seat'],
+  ])('rejects and writes nothing for %s', async (_title, reply, expected) => {
+    const placeFrozenBrief = vi.fn(async () => {
+      throw new Error('must not place');
+    });
+    const malformed: CommitSeatSelectionPort = {
+      async commitSeatSelection() {
+        return reply as unknown as CommitSeatSelectionResult;
+      },
+    };
+    const useCase = new PrepareBriefPackageUseCase({
+      briefAuthoring: makeBriefAuthoring(),
+      artifactPort: makeArtifactPort(placeFrozenBrief),
+      commitSeatSelection: malformed,
+    });
+    const result = await useCase.prepareBriefPackage(autoRequest());
+    expect(result, JSON.stringify(result)).toMatchObject({
+      outcome: 'rejected',
+      reason: expect.stringContaining(expected),
+    });
+    expect(placeFrozenBrief).not.toHaveBeenCalled();
+  });
 });

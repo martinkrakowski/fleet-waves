@@ -965,6 +965,11 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
         // plan could name a different first-pass seat.
         ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
       });
+      // The port's runtime answer is untrusted: a null, non-object or array
+      // reply is malformed and rejects the prepare; it is never read.
+      if (typeof committed !== 'object' || committed === null || Array.isArray(committed)) {
+        return { outcome: 'rejected', reason: 'seat commit returned a malformed answer' };
+      }
       if (committed.outcome === 'refused') {
         return {
           outcome: 'rejected',
@@ -986,6 +991,20 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
             String((committed as { outcome?: unknown }).outcome) +
             ')',
         };
+      }
+      // A `selected` answer must carry a whole seat: an object with a string
+      // model, plus the index, ticket and count the record is built from.
+      const answeredSeat: unknown = (committed as { seat?: unknown }).seat;
+      if (
+        typeof answeredSeat !== 'object' ||
+        answeredSeat === null ||
+        Array.isArray(answeredSeat) ||
+        typeof (answeredSeat as { model?: unknown }).model !== 'string' ||
+        typeof (committed as { seatIndex?: unknown }).seatIndex !== 'number' ||
+        typeof (committed as { ticket?: unknown }).ticket !== 'number' ||
+        typeof (committed as { availableCount?: unknown }).availableCount !== 'number'
+      ) {
+        return { outcome: 'rejected', reason: 'seat commit returned a selected answer without a whole seat' };
       }
       const seatTool = parseSeatTool(committed.seat.tool);
       if (seatTool === undefined) {
