@@ -119,8 +119,11 @@ function recorder(items: () => unknown, questions: () => unknown): Recorder {
   };
 }
 
-function adapter(delegate: unknown): OwnerItemsReadAdapter {
-  return new OwnerItemsReadAdapter(delegate as OwnerItemsReadDelegate, () => READ_AT, { isProxy: types.isProxy });
+function adapter(delegate: unknown, options: { readonly delegateDeadlineMs?: number } = {}): OwnerItemsReadAdapter {
+  return new OwnerItemsReadAdapter(delegate as OwnerItemsReadDelegate, () => READ_AT, {
+    isProxy: types.isProxy,
+    ...options,
+  });
 }
 
 function revokedProxy(target: object): object {
@@ -235,6 +238,18 @@ describe('OwnerItemsReadAdapter refusals', () => {
       const { delegate } = recorder(() => listedResponse([]), questions);
       expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
     }
+  });
+
+  it('returns unavailable when a delegate call never settles (timed out)', async () => {
+    const never = (): Promise<unknown> => new Promise<never>(() => {});
+    const started = Date.now();
+    expect(await adapter({ listOwnerItems: never }, { delegateDeadlineMs: 20 }).readOwnerItems()).toEqual(UNAVAILABLE);
+    expect(await adapter({ listOwnerQuestions: never }, { delegateDeadlineMs: 20 }).readQuestions()).toEqual(UNAVAILABLE);
+    const both = adapter({ listOwnerItems: never, listOwnerQuestions: never }, { delegateDeadlineMs: 20 });
+    expect(await both.readOwnerItems()).toEqual(UNAVAILABLE);
+    expect(await both.readQuestions()).toEqual(UNAVAILABLE);
+    // The deadline, not an unbounded wait, ended the reads.
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   it('returns unavailable on supplier refused or unknown outcome', async () => {

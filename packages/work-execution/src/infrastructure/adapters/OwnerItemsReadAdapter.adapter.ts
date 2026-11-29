@@ -10,7 +10,9 @@
  * the use case. A missing delegate refuses `not-configured`; an untrustable
  * answer is `unavailable` — never a guess, never a throw. A `listed` answer
  * whose `truncated` is not exactly `false` is unavailable: a truncated list
- * must never read as complete.
+ * must never read as complete. A delegate call is waited for at most
+ * `OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS` (overridable per adapter); a call
+ * that never settles is a timed-out refusal (`unavailable`), never a hang.
  */
 
 import {
@@ -46,7 +48,19 @@ export interface OwnerItemsReadDelegate {
 export interface OwnerItemsReadOptions {
   /** Detects a Proxy before any property read; tests inject `util.types.isProxy`. */
   readonly isProxy?: (value: unknown) => boolean;
+  /**
+   * The delegate call's deadline in milliseconds. Overrides
+   * `OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS` only with a positive safe integer;
+   * anything else falls back to the default, never to an unbounded wait.
+   */
+  readonly delegateDeadlineMs?: number;
 }
+
+/**
+ * A delegate call is waited for at most this long; past it the call is a
+ * timed-out `unavailable` refusal, never a hang.
+ */
+export const OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS = 15_000 as const;
 
 const NOT_CONFIGURED_ITEMS: OwnerItemsReadOutcome = { outcome: 'not-read', reason: 'not-configured' };
 const NOT_CONFIGURED_QUESTIONS: OwnerQuestionsReadOutcome = { outcome: 'not-read', reason: 'not-configured' };
@@ -81,6 +95,35 @@ const ANSWER_RECORD_KEYS = [
 ] as const;
 
 type ProxyDetector = (value: unknown) => boolean;
+
+/**
+ * The deadline guard, the `withDelegateDeadline` pattern of
+ * `ActionAuthorizationAdapter`: the call's own answer, or a rejection once it
+ * runs past `deadlineMs`, so a delegate whose promise never settles cannot
+ * hang the adapter. The timer is always cleared, and the losing promise's
+ * later rejection is handled by the race, so nothing is left dangling.
+ */
+async function withDelegateDeadline<T>(call: () => Promise<T>, deadlineMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      call(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('delegate call exceeded its deadline')), deadlineMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The delegate deadline, defaulted the same bounded way as the authorization adapter. */
+function delegateDeadlineMs(options: OwnerItemsReadOptions | undefined): number {
+  const value = options?.delegateDeadlineMs;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    ? value
+    : OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS;
+}
 
 /** Shows `value` to the detector and snapshots it as plain data; null when it cannot be trusted. */
 function snap(value: unknown, isProxy: ProxyDetector): Record<string, unknown> | null {
@@ -327,6 +370,7 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
   private readonly delegate: OwnerItemsReadDelegate | undefined;
   private readonly nowIso: () => string;
   private readonly isProxy: ProxyDetector;
+  private readonly deadlineMs: number;
 
   constructor(
     delegate?: OwnerItemsReadDelegate,
@@ -346,6 +390,7 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
             }
           }
         : () => false;
+    this.deadlineMs = delegateDeadlineMs(options);
   }
 
   async readOwnerItems(): Promise<OwnerItemsReadOutcome> {
@@ -356,7 +401,7 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
     const readAtIso = this.readNowIso();
     let raw: unknown;
     try {
-      raw = await listOwnerItems({ state: 'open' });
+      raw = await withDelegateDeadline(() => Promise.resolve(listOwnerItems({ state: 'open' })), this.deadlineMs);
     } catch {
       return UNAVAILABLE_ITEMS;
     }
@@ -395,7 +440,7 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
     const readAtIso = this.readNowIso();
     let raw: unknown;
     try {
-      raw = await listOwnerQuestions({});
+      raw = await withDelegateDeadline(() => Promise.resolve(listOwnerQuestions({})), this.deadlineMs);
     } catch {
       return UNAVAILABLE_QUESTIONS;
     }
