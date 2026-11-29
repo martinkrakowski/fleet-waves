@@ -78,6 +78,7 @@ export * from "./run-telemetry-attributes.js";
 export * from "./run-telemetry-dispositions.js";
 export * from "./run-telemetry-ids.js";
 export * from "./run-telemetry-redaction.js";
+export * from "./run-telemetry-source-scan.js";
 export * from "./run-telemetry-spans.js";
 export * from "./runner-image-window.js";
 export * from "./scoped-halt.js";
