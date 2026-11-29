@@ -466,7 +466,7 @@ describe('LanePlan featureSet and PlannedLane rollupOf (PV1)', () => {
     expect(secretId).toBe('LanePlan featureSet.id: contains a secret-shaped value and was refused');
     expect(secretId).not.toContain(secret);
     expect(createError(withFeature({ id: 'f', title: 2 }))).toBe('LanePlan featureSet.title: must be a string');
-    for (const title of ['', '   ', 'x'.repeat(121), 'a\nb', 'a\u0007b', 'a‮b']) {
+    for (const title of ['', '   ', 'x'.repeat(121), 'a\nb', 'a\u0007b', 'a\u202eb']) {
       expect(createError(withFeature({ id: 'f', title })))
         .toBe('LanePlan featureSet.title: must be plain text of at most 120 bytes');
     }
