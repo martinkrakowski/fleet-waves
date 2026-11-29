@@ -61,11 +61,16 @@ const decide: AdmissionDecider = decideOutsideTenantAdmission;
  *   property, so an accessor `then` is seen as an accessor, the value is
  *   not awaited and the getter is never invoked.
  *
+ * Callable thenables count: JavaScript promise assimilation accepts any
+ * function carrying a `then` data slot, so a rejected callable thenable must
+ * be awaited (and surface as `gate-unreadable`) exactly like an object
+ * promise-like, never leaked into the decider as `gate-invalid`.
+ *
  * Cost bound: O(1) — at most one descriptor probe per prototype link of a
  * bounded plain object chain.
  */
 function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
-  if (typeof value !== 'object' || value === null) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
     return false;
   }
   if (isProxy(value)) {
@@ -126,13 +131,17 @@ export class CreateOrganizationUseCase {
       let rawGate: unknown;
       try {
         const called = Reflect.apply(read, this.deps.admissionGateReader, []);
-        // Await a promise from any realm (or a promise-like): resolving a
-        // non-promise would do a `then` lookup on the returned value and
-        // could run a Proxy trap, so the awaitable check consults the
-        // injected `isProxy` detector first and never reads a `then` value.
+        // Await a promise from any realm (or a promise-like, callable or
+        // not): resolving a non-promise would do a `then` lookup on the
+        // returned value and could run a Proxy trap, so the awaitable check
+        // consults the injected `isProxy` detector first and never reads a
+        // `then` value. The detector is consulted before `instanceof
+        // Promise` too, because `instanceof` walks the prototype chain and
+        // would invoke a Proxy's `getPrototypeOf` trap.
         const detector = this.deps.isProxy ?? (() => false);
-        rawGate =
-          called instanceof Promise || isAwaitablePromise(called, detector)
+        rawGate = detector(called)
+          ? called
+          : called instanceof Promise || isAwaitablePromise(called, detector)
             ? await Promise.resolve(called)
             : called;
       } catch {

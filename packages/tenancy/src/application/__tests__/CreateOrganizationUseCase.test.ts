@@ -262,6 +262,69 @@ describe('CreateOrganizationUseCase', () => {
     expect(repo.saveOrganization).not.toHaveBeenCalled();
   });
 
+  it('refuses with gate-unreadable and makes zero repository calls when AdmissionGateReaderPort returns a rejected callable thenable', async () => {
+    const repo = makeRepo();
+    // JavaScript promise assimilation accepts functions with a `then`
+    // method, so this callable thenable must be awaited: its rejection is a
+    // gate-unreadable refusal, never a gate leaking into the decider.
+    const rejectingCallableThenable = Object.assign(
+      (): void => {},
+      {
+        then: (onFulfilled: unknown, onRejected: unknown): void => {
+          (onRejected as (error: Error) => void)(new Error('callable thenable rejection'));
+        },
+      },
+    );
+    const reader = vi.fn(() => rejectingCallableThenable);
+    const { run } = await runWith(repo, reader);
+    expect(reasonOf(await run(validRecord))).toBe('gate-unreadable');
+    expect(repo.findOrganization).not.toHaveBeenCalled();
+    expect(repo.listOrganizations).not.toHaveBeenCalled();
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
+  it('refuses with gate-invalid without invoking the getPrototypeOf trap when AdmissionGateReaderPort returns a Proxy gate', async () => {
+    const repo = makeRepo();
+    const trap = vi.fn();
+    const hostileGate = new Proxy(
+      { ...openGate },
+      {
+        getPrototypeOf: (target) => {
+          trap();
+          return Reflect.getPrototypeOf(target);
+        },
+      },
+    );
+    // A plain reader spy, not `vi.fn()`: the vitest spy wrapper runs
+    // `instanceof Error` on every recorded return value, which would itself
+    // invoke the Proxy's `getPrototypeOf` trap — harness noise, not the
+    // code under test. A synchronous return: resolving an async result with
+    // the Proxy would itself run a `then` trap during promise resolution,
+    // which is the promise machinery, not the gate read.
+    let readerCalls = 0;
+    const reader = (): unknown => {
+      readerCalls += 1;
+      return hostileGate;
+    };
+    const useCase = new CreateOrganizationUseCase({
+      organizationRepository: repo.port,
+      admissionGateReader: { read: reader } as AdmissionGateReaderPort,
+      isProxy,
+    });
+    const outcome = await useCase.createOrganization(validRecord);
+    expect(outcome.status).toBe('refused');
+    expect(reasonOf(outcome)).toBe('gate-invalid');
+    // `instanceof Promise` would run this trap, so the awaitable check must
+    // consult the detector first and the trap must stay unrun.
+    expect(trap).not.toHaveBeenCalled();
+    expect(readerCalls).toBe(1);
+    expect(repo.findOrganization).not.toHaveBeenCalled();
+    expect(repo.listOrganizations).not.toHaveBeenCalled();
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+    expect(repo.saveOrganization).not.toHaveBeenCalled();
+  });
+
   it('refuses with gate-invalid without awaiting when the gate has an accessor then whose getter is never invoked', async () => {
     const repo = makeRepo();
     const thenGetter = vi.fn(() => () => {});
