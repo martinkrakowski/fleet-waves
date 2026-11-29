@@ -361,6 +361,39 @@ describe('CreateOrganizationUseCase', () => {
     expect(repo.saveOrganization).not.toHaveBeenCalled();
   });
 
+  it('refuses with gate-invalid without awaiting when the gate has a prototype chain longer than the fixed bound', async () => {
+    const repo = makeRepo();
+    // The `then` slot sits beyond the bound, so it is never reached; were it
+    // reached the never-settling thenable would hang the gate read.
+    const farLink = Object.create(Object.prototype) as object;
+    Object.defineProperty(farLink, 'then', { value: () => undefined, configurable: true });
+    let proto: object = farLink;
+    for (let i = 0; i < 20; i += 1) {
+      proto = Object.create(proto) as object;
+    }
+    const hostileGate = Object.create(proto) as Record<string, unknown>;
+    Object.assign(hostileGate, openGate);
+    const useCase = new CreateOrganizationUseCase({
+      organizationRepository: repo.port,
+      admissionGateReader: { read: () => hostileGate } as AdmissionGateReaderPort,
+      isProxy,
+    });
+    const outcome = await useCase.createOrganization(validRecord);
+    expect(reasonOf(outcome)).toBe('gate-invalid');
+    expect(repo.createOrganization).not.toHaveBeenCalled();
+  });
+
+  it('propagates a repository write failure instead of reporting an invalid organization', async () => {
+    const repo = makeRepo();
+    repo.createOrganization.mockRejectedValueOnce(new Error('store down'));
+    const useCase = new CreateOrganizationUseCase({
+      organizationRepository: repo.port,
+      admissionGateReader: { read: async () => openGate } as AdmissionGateReaderPort,
+      isProxy,
+    });
+    await expect(useCase.createOrganization(validRecord)).rejects.toThrow('store down');
+  });
+
   it('refuses with gate-invalid without awaiting when the gate has an accessor then whose getter is never invoked', async () => {
     const repo = makeRepo();
     const thenGetter = vi.fn(() => () => {});

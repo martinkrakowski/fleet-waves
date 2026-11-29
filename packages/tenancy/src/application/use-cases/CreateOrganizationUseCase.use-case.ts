@@ -69,6 +69,8 @@ const decide: AdmissionDecider = decideOutsideTenantAdmission;
  * Cost bound: O(1) — at most one descriptor probe per prototype link of a
  * bounded plain object chain.
  */
+const MAX_PROTOTYPE_DEPTH = 8;
+
 function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
     return false;
@@ -77,11 +79,13 @@ function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
   // inherited, which also covers a cross-realm `Promise` whose `then` lives
   // on its own realm's `Promise.prototype`); an accessor `then` is refused
   // by the decider instead and is never read, let alone invoked.
-  for (
-    let cursor: object | null = value;
-    cursor !== null;
-    cursor = Object.getPrototypeOf(cursor)
-  ) {
+  let cursor: object | null = value;
+  for (let depth = 0; cursor !== null; depth += 1) {
+    // Fixed bound: a chain longer than any real promise or plain gate is not
+    // awaited and is refused by the decider.
+    if (depth >= MAX_PROTOTYPE_DEPTH) {
+      return false;
+    }
     // A Proxy anywhere on the chain is never probed: it is not awaited and
     // the decider's own snapshot refuses it.
     if (isProxy(cursor)) {
@@ -94,6 +98,7 @@ function isAwaitablePromise(value: unknown, isProxy: IsProxy): boolean {
     if (cursor === Object.prototype) {
       return false;
     }
+    cursor = Object.getPrototypeOf(cursor) as object | null;
   }
   return false;
 }
@@ -162,12 +167,9 @@ export class CreateOrganizationUseCase {
     }
 
     // 5. Persist; only the default organisation or an admitted one reaches here.
-    let outcome: Awaited<ReturnType<OrganizationRepositoryPort['createOrganization']>>;
-    try {
-      outcome = await this.deps.organizationRepository.createOrganization(record);
-    } catch {
-      return { status: 'refused', reason: 'invalid-organization' };
-    }
+    // A repository failure is an outage, not a refusal: it propagates rather
+    // than being reported as an invalid organisation.
+    const outcome = await this.deps.organizationRepository.createOrganization(record);
     if (outcome.status === 'saved') {
       return { status: 'created', record: outcome.record, revision: outcome.revision };
     }
