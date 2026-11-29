@@ -171,8 +171,7 @@ describe('WakeConductorFromWebhookUseCase', () => {
   it('refuses null, undefined, primitives, non-iterables, arrays, array-likes, holes, and non-plain prototypes', async () => {
     const { case: instance, signal, ledger } = useCase();
     // Intentional array hole, the hostile input this case refuses.
-    // eslint-disable-next-line no-sparse-arrays
-    const sparse: unknown[] = [,];
+    const sparse: unknown[] = new Array<unknown>(1);
     const classInstance = new (class Held {})();
     for (const input of [null, undefined, 7, 'x', true, () => 1, [], [{}, {}], { length: 1, 0: 1 }, sparse, classInstance]) {
       expect(await instance.wakeFromWebhook(input)).toEqual({ outcome: 'refused', reason: 'invalid-wake-record' });

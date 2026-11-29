@@ -80,8 +80,7 @@ describe('parseWebhookWakeRecord', () => {
 
   it('refuses null, undefined, primitives, non-iterables, arrays, array-likes, holes, and non-plain prototypes', () => {
     // Intentional array hole, the hostile input this case refuses.
-    // eslint-disable-next-line no-sparse-arrays
-    const sparse: unknown[] = [,];
+    const sparse: unknown[] = new Array<unknown>(1);
     const classInstance = new (class Held {})();
     for (const input of [
       null,
