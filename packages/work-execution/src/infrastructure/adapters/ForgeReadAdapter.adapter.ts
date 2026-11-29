@@ -13,6 +13,9 @@ import type {
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
   OpenPullRequestSummary,
+  BaseBranchCiUnavailableReason,
+  ReadBaseBranchCiStateRequest,
+  ReadBaseBranchCiStateResult,
   CommitContextUnavailableReason,
   PullRequestCiCost,
   PullRequestCiCostUnavailableReason,
@@ -39,9 +42,20 @@ import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type { ContainsCommitRequest, ContainsCommitResult } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
 import type { ForgeAncestryPort } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
+import {
+  readExactPlainRecord,
+  readPlainRecordWithOptionalKeys,
+} from '../../domain/plain-record-reads.js';
+import {
+  containsSecretShape,
+  LANE_DIFF_SECRET_PATTERNS,
+  snapshotPlainData,
+  type IsProxy,
+} from '@fleet/shared';
+import { types } from 'node:util';
+
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isSafeBranchName } from './ForgeActionAdapter.adapter.js';
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 export interface ForgeReadAdapterOptions {
   readonly owner?: string;
@@ -863,6 +877,274 @@ const CONTEXT_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: CommitContextUna
   'too-large': 'context-too-large',
 };
 
+// --- Base-branch CI state (AB-TP6A2) -----------------------------------------
+
+/** Pagination pages above this are never read again: the answer stays partial. */
+export const MAX_BASE_CI_PAGES = 10;
+
+/** The required-checks list is bounded to `1..MAX_REQUIRED_BASE_CHECKS` entries. */
+export const MAX_REQUIRED_BASE_CHECKS = 256;
+
+/** The GraphQL query: one page of one base branch's head-commit check rollup. */
+export const BASE_BRANCH_CI_QUERY = `query($owner: String!, $repo: String!, $qualifiedName: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $qualifiedName) {
+      target {
+        ... on Commit {
+          oid
+          statusCheckRollup {
+            contexts(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                __typename
+                ... on CheckRun { name status conclusion }
+                ... on StatusContext { context state }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+const BRANCH_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: BaseBranchCiUnavailableReason } = {
+  'timed-out': 'ci-timed-out',
+  failed: 'ci-failed',
+  'too-large': 'ci-too-large',
+};
+
+const RESERVED_OWN_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * A plain record with no reserved own key (`__proto__`, `constructor`,
+ * `prototype`) and no symbol, accessor or non-enumerable key. The snapshot
+ * preserves reserved keys, so they are rejected here explicitly. Cost: one
+ * bounded copy plus three `hasOwn` checks.
+ */
+function plainRecordWithoutReservedKeys(value: unknown): Record<string, unknown> | null {
+  const record = snapshotPlainDataRecord(value);
+  if (record === null) {
+    return null;
+  }
+  for (const key of RESERVED_OWN_KEYS) {
+    if (Object.hasOwn(record, key)) {
+      return null;
+    }
+  }
+  return record;
+}
+
+/** Mutable fold state carried across the pages of one base-branch CI read. */
+export interface BaseBranchCiFoldState {
+  hasRed: boolean;
+  hasPending: boolean;
+  readonly greenChecks: Set<string>;
+  /** The head SHA seen so far, `null` before the first page's commit. */
+  headSha: string | null;
+}
+
+export function emptyBaseBranchCiFoldState(): BaseBranchCiFoldState {
+  return { hasRed: false, hasPending: false, greenChecks: new Set<string>(), headSha: null };
+}
+
+/** One page's outcome for the base-branch CI fold. */
+export type BaseBranchCiPageOutcome =
+  | { readonly kind: 'folded'; readonly hasMore: boolean; readonly endCursor: string | null }
+  /** Page 0 only: the rollup is `null`, so the state is pending. */
+  | { readonly kind: 'rollup-null' }
+  /** Page 0 only: the base branch has no ref. */
+  | { readonly kind: 'not-found' }
+  /** Page > 0 only: the ref disappeared mid-pagination. */
+  | { readonly kind: 'partial' }
+  | { readonly kind: 'fail'; readonly reason: 'unreadable-ci' };
+
+const UNREADABLE_PAGE: BaseBranchCiPageOutcome = { kind: 'fail', reason: 'unreadable-ci' };
+
+/** The strict `pageInfo` read: a boolean `hasNextPage` and a cursor that is a
+ * non-empty string when there is a next page, `null` only when there is not.
+ * A next page without a usable cursor is `'partial'`, never unreadable. */
+function baseCiPageCursor(
+  pageInfo: unknown,
+): { hasMore: boolean; endCursor: string | null } | 'partial' | null {
+  const info = plainRecordWithoutReservedKeys(pageInfo);
+  if (info === null || !Object.hasOwn(info, 'hasNextPage') || !Object.hasOwn(info, 'endCursor')) {
+    return null;
+  }
+  if (typeof info.hasNextPage !== 'boolean') {
+    return null;
+  }
+  if (typeof info.endCursor === 'string' && info.endCursor.length > 0) {
+    return { hasMore: info.hasNextPage, endCursor: info.endCursor };
+  }
+  if (info.endCursor === null) {
+    return info.hasNextPage ? 'partial' : { hasMore: false, endCursor: null };
+  }
+  return null;
+}
+
+const IN_FLIGHT_CHECK_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']);
+
+/** Fold one required CheckRun node into the state; `false` when unreadable. */
+function foldCheckRunNode(record: Record<string, unknown>, state: BaseBranchCiFoldState, requiredSet: ReadonlySet<string>): boolean {
+  const name = record.name;
+  const status = record.status;
+  const conclusion = record.conclusion;
+  if (typeof name !== 'string' || typeof status !== 'string' || !(conclusion === null || typeof conclusion === 'string')) {
+    return false;
+  }
+  if (!requiredSet.has(name)) {
+    return true;
+  }
+  if (status !== 'COMPLETED') {
+    // A known in-flight status with no conclusion is pending; an unknown
+    // status, or an in-flight status that already carries a conclusion, is an
+    // inconsistent read and is unreadable rather than a downgrade of a result.
+    if (conclusion !== null || !IN_FLIGHT_CHECK_STATUSES.has(status)) {
+      return false;
+    }
+    state.hasPending = true;
+    return true;
+  }
+  if (conclusion === 'SKIPPED' || conclusion === 'NEUTRAL') {
+    return true;
+  }
+  if (conclusion === 'FAILURE' || conclusion === 'CANCELLED' || conclusion === 'TIMED_OUT') {
+    state.hasRed = true;
+    return true;
+  }
+  if (conclusion === 'SUCCESS') {
+    state.greenChecks.add(name);
+    return true;
+  }
+  return false;
+}
+
+/** Fold one required StatusContext node into the state; `false` when unreadable. */
+function foldStatusContextNode(record: Record<string, unknown>, state: BaseBranchCiFoldState, requiredSet: ReadonlySet<string>): boolean {
+  const context = record.context;
+  const rollupState = record.state;
+  if (typeof context !== 'string' || typeof rollupState !== 'string') {
+    return false;
+  }
+  if (!requiredSet.has(context)) {
+    return true;
+  }
+  if (rollupState === 'FAILURE' || rollupState === 'ERROR') {
+    state.hasRed = true;
+    return true;
+  }
+  if (rollupState === 'PENDING' || rollupState === 'EXPECTED') {
+    state.hasPending = true;
+    return true;
+  }
+  if (rollupState === 'SUCCESS') {
+    state.greenChecks.add(context);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The pure fold of one GraphQL page of the base-branch CI read. `page` is the
+ * raw parsed JSON value: it is screened through `snapshotPlainData` (so a
+ * Proxy, a getter, a symbol key, a sparse or oversized array is refused) and
+ * every nested object is checked for reserved own keys before any field is
+ * read. Cost: one bounded snapshot plus O(nodes) exact-key reads, all under
+ * the snapshot's node bound.
+ */
+export function foldBaseBranchCiPage(
+  page: unknown,
+  isProxy: IsProxy,
+  requiredSet: ReadonlySet<string>,
+  pageIndex: number,
+  state: BaseBranchCiFoldState,
+): BaseBranchCiPageOutcome {
+  const snapped = snapshotPlainData(page, isProxy);
+  if (!snapped.ok) {
+    return UNREADABLE_PAGE;
+  }
+  const root = plainRecordWithoutReservedKeys(snapped.value);
+  if (root === null) {
+    return UNREADABLE_PAGE;
+  }
+  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
+    return UNREADABLE_PAGE;
+  }
+  const data = plainRecordWithoutReservedKeys(root.data);
+  if (data === null) {
+    return UNREADABLE_PAGE;
+  }
+  const repository = plainRecordWithoutReservedKeys(data.repository);
+  if (repository === null) {
+    return UNREADABLE_PAGE;
+  }
+  const rawRef = Object.hasOwn(repository, 'ref') ? repository.ref : undefined;
+  if (rawRef === undefined || rawRef === null) {
+    return pageIndex === 0 ? { kind: 'not-found' } : { kind: 'partial' };
+  }
+  const ref = plainRecordWithoutReservedKeys(rawRef);
+  if (ref === null) {
+    return UNREADABLE_PAGE;
+  }
+  const target = plainRecordWithoutReservedKeys(ref.target);
+  if (target === null) {
+    return UNREADABLE_PAGE;
+  }
+  const oid = target.oid;
+  if (typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid)) {
+    return UNREADABLE_PAGE;
+  }
+  if (state.headSha === null) {
+    state.headSha = oid;
+  } else if (state.headSha !== oid) {
+    return UNREADABLE_PAGE;
+  }
+  if (Object.hasOwn(target, 'statusCheckRollup') && target.statusCheckRollup === null) {
+    return pageIndex === 0 ? { kind: 'rollup-null' } : UNREADABLE_PAGE;
+  }
+  const rollup = plainRecordWithoutReservedKeys(target.statusCheckRollup);
+  if (rollup === null) {
+    return UNREADABLE_PAGE;
+  }
+  const contexts = plainRecordWithoutReservedKeys(rollup.contexts);
+  if (contexts === null) {
+    return UNREADABLE_PAGE;
+  }
+  const nodes = contexts.nodes;
+  if (!Array.isArray(nodes)) {
+    return UNREADABLE_PAGE;
+  }
+  for (const node of nodes) {
+    if (plainRecordWithoutReservedKeys(node) === null) {
+      return UNREADABLE_PAGE;
+    }
+    const typename = (node as Record<string, unknown>).__typename;
+    if (typeof typename !== 'string') {
+      return UNREADABLE_PAGE;
+    }
+    if (typename === 'CheckRun') {
+      const record = readExactPlainRecord(node, ['__typename', 'name', 'status', 'conclusion']);
+      if (record === null || !foldCheckRunNode(record, state, requiredSet)) {
+        return UNREADABLE_PAGE;
+      }
+    } else if (typename === 'StatusContext') {
+      const record = readExactPlainRecord(node, ['__typename', 'context', 'state']);
+      if (record === null || !foldStatusContextNode(record, state, requiredSet)) {
+        return UNREADABLE_PAGE;
+      }
+    }
+  }
+  const cursor = baseCiPageCursor(contexts.pageInfo);
+  if (cursor === null) {
+    return UNREADABLE_PAGE;
+  }
+  if (cursor === 'partial') {
+    return { kind: 'partial' };
+  }
+  return { kind: 'folded', hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
 function isPlainDataRequest(request: unknown): request is Record<string, unknown> {
   if (typeof request !== 'object' || request === null || Array.isArray(request)) {
     return false;
@@ -1237,6 +1519,143 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     } catch {
       return { outcome: 'unavailable', reason: 'invalid-request' };
     }
+  }
+
+  /**
+   * The folded CI state of one base branch's head commit (AB-TP6A2): the
+   * request is screened through the plain-data snapshot, then up to
+   * `MAX_BASE_CI_PAGES` GraphQL pages are read and folded. Only `red` holds
+   * dispatch upstream; a partial or unreadable answer is unavailable, never a
+   * guessed state. Mutates nothing.
+   */
+  async readBaseBranchCiState(request: ReadBaseBranchCiStateRequest): Promise<ReadBaseBranchCiStateResult> {
+    if (this.runGh === undefined) {
+      return { outcome: 'unavailable', reason: 'forge-not-configured' };
+    }
+    const snappedRequest = snapshotPlainData(request, types.isProxy);
+    if (!snappedRequest.ok) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requestRecord = readPlainRecordWithOptionalKeys(
+      snappedRequest.value,
+      ['baseBranch', 'requiredChecks'],
+      ['repository', 'timeoutMs'],
+    );
+    if (requestRecord === null) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const baseBranch = parseBaseBranch(requestRecord.baseBranch);
+    if (baseBranch === undefined) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requiredChecks = requestRecord.requiredChecks;
+    if (
+      !Array.isArray(requiredChecks) ||
+      requiredChecks.length < 1 ||
+      requiredChecks.length > MAX_REQUIRED_BASE_CHECKS
+    ) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requiredSet = new Set<string>();
+    for (const required of requiredChecks) {
+      if (typeof required !== 'string' || required.length === 0) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      requiredSet.add(required);
+    }
+    let timeoutMs: number | undefined;
+    const requestedTimeoutMs = requestRecord.timeoutMs;
+    if (requestedTimeoutMs !== undefined) {
+      if (typeof requestedTimeoutMs !== 'number' || !Number.isFinite(requestedTimeoutMs)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      if (!Number.isInteger(requestedTimeoutMs)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      if (requestedTimeoutMs <= 0) {
+        return { outcome: 'unavailable', reason: 'ci-timed-out' };
+      }
+      timeoutMs = requestedTimeoutMs;
+    }
+    let repository: { readonly owner?: unknown; readonly repo?: unknown };
+    if (requestRecord.repository !== undefined) {
+      const repositoryRecord = readExactPlainRecord(requestRecord.repository, ['owner', 'repo']);
+      if (repositoryRecord === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      repository = repositoryRecord;
+    } else {
+      repository = { owner: this.owner, repo: this.repo };
+      if (repository.owner === undefined || repository.repo === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+    }
+    if (!isValidRepository(repository)) {
+      return { outcome: 'unavailable', reason: 'invalid-repository' };
+    }
+    const deadlineMs = this.readDeadlineMs(timeoutMs);
+    const foldState = emptyBaseBranchCiFoldState();
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < MAX_BASE_CI_PAGES; pageIndex += 1) {
+      const args = graphqlPageArgs(
+        BASE_BRANCH_CI_QUERY,
+        String(repository.owner),
+        String(repository.repo),
+        [['-f', `qualifiedName=refs/heads/${baseBranch}`]],
+        cursor,
+      );
+      const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+      if (fetched.kind !== 'stdout') {
+        return { outcome: 'unavailable', reason: BRANCH_TRANSPORT[fetched.kind] };
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fetched.stdout);
+      } catch {
+        return { outcome: 'unavailable', reason: 'unreadable-ci' };
+      }
+      const page = foldBaseBranchCiPage(parsed, types.isProxy, requiredSet, pageIndex, foldState);
+      if (page.kind === 'fail') {
+        return { outcome: 'unavailable', reason: page.reason };
+      }
+      if (page.kind === 'not-found') {
+        return { outcome: 'not-found' };
+      }
+      if (page.kind === 'partial') {
+        return { outcome: 'unavailable', reason: 'partial-ci' };
+      }
+      if (page.kind === 'rollup-null') {
+        return { outcome: 'found', baseBranch, headSha: foldState.headSha as string, state: 'pending' };
+      }
+      if (!page.hasMore) {
+        return this.foldedBaseBranchCiState(baseBranch, foldState, requiredSet);
+      }
+      if (page.endCursor === null) {
+        return { outcome: 'unavailable', reason: 'partial-ci' };
+      }
+      cursor = page.endCursor;
+    }
+    return { outcome: 'unavailable', reason: 'partial-ci' };
+  }
+
+  /** Fold the accumulated pages into one state: red, else pending, else green
+   * only when every required check was seen successful. */
+  private foldedBaseBranchCiState(
+    baseBranch: string,
+    foldState: BaseBranchCiFoldState,
+    requiredSet: ReadonlySet<string>,
+  ): ReadBaseBranchCiStateResult {
+    const headSha = foldState.headSha;
+    if (headSha === null) {
+      return { outcome: 'unavailable', reason: 'unreadable-ci' };
+    }
+    if (foldState.hasRed) {
+      return { outcome: 'found', baseBranch, headSha, state: 'red' };
+    }
+    if (foldState.hasPending || foldState.greenChecks.size !== requiredSet.size) {
+      return { outcome: 'found', baseBranch, headSha, state: 'pending' };
+    }
+    return { outcome: 'found', baseBranch, headSha, state: 'green' };
   }
 
   /**
