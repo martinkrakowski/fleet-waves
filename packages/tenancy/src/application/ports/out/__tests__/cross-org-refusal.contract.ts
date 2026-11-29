@@ -27,6 +27,7 @@ import { snapshotPlainData, type IsProxy } from "@fleet/shared";
 
 /** The repository ports registered for cross-organisation refusal testing. */
 export const REGISTERED_CROSS_ORG_REFUSAL_TESTS: readonly string[] = [
+  "ForgeInstallationRepositoryPort",
   "MembershipRepositoryPort",
   "OrganizationRepositoryPort",
 ];
