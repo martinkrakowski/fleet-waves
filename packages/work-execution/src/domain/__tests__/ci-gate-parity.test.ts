@@ -65,6 +65,12 @@ describe('CI parity gate command set (GATE1)', () => {
   it('isFilteredTestCommand recognises a narrowed test command', () => {
     expect(isFilteredTestCommand(['yarn', 'test', '--filter=...[origin/main]'])).toBe(true);
     expect(isFilteredTestCommand(['turbo', 'test', '--filter', 'pkg'])).toBe(true);
+    expect(isFilteredTestCommand(['yarn', 'turbo', 'run', 'test', '--filter=...[origin/main]'])).toBe(true);
+    expect(isFilteredTestCommand(['yarn', 'turbo', 'test', '--filter', 'pkg'])).toBe(true);
+    expect(isFilteredTestCommand(['corepack', 'yarn', 'turbo', 'run', 'test', '--filter', 'pkg'])).toBe(true);
+    expect(isFilteredTestCommand(['yarn', 'turbo', 'build', 'test', '--filter=...[origin/main]'])).toBe(false);
+    expect(isFilteredTestCommand(['yarn', 'turbo', 'run', 'test'])).toBe(false);
+    expect(isFilteredTestCommand(['node', 'scripts/x.mjs', 'test', '--filter', 'pkg'])).toBe(false);
     expect(isFilteredTestCommand(['yarn', 'test'])).toBe(false);
     expect(isFilteredTestCommand(['yarn', 'lint'])).toBe(false);
   });
@@ -137,6 +143,23 @@ describe('applyCiGateParity (GATE1)', () => {
   it('upgrades a filtered test command to the full yarn test and keeps it once', () => {
     const spec = specOf([
       ['yarn', 'test', '--filter=...[origin/main]'],
+      ['node', '--eval', 'process.exit(0)'],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const testCommands = result.spec.commands.filter((command) => gateArgvEquals(command.argv, ['yarn', 'test']));
+    expect(testCommands).toHaveLength(1);
+    expect(
+      result.spec.commands.some((command) => command.argv.includes('--filter=...[origin/main]')),
+    ).toBe(false);
+  });
+
+  it('upgrades a chained turbo filtered test command to the full yarn test', () => {
+    const spec = specOf([
+      ['yarn', 'turbo', 'run', 'test', '--filter=...[origin/main]'],
       ['node', '--eval', 'process.exit(0)'],
     ]);
     const result = applyCiGateParity({ acceptanceSpec: spec });
