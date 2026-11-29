@@ -96,6 +96,35 @@ describe('InMemoryKms fail-closed health', () => {
   });
 });
 
+describe('InMemoryKms key lifecycle', () => {
+  it('keeps destruction terminal: rotateKey after destroyKey never makes unwrap succeed again', async () => {
+    const kms = new InMemoryKms({ getHealth: () => 'healthy' });
+    const wrap = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(wrap.outcome).toBe('ok');
+    if (wrap.outcome !== 'ok') {
+      return;
+    }
+    const keyId = wrap.record.keyId;
+    kms.destroyKey(keyId);
+    kms.rotateKey(keyId);
+    // The destroyed key stays destroyed: unwrap still refuses uniformly.
+    const unwrap = await kms.unwrap({ keyId, organizationId: 'org-a' });
+    expect(unwrap).toEqual({ outcome: 'refused', reason: 'key-not-usable' });
+  });
+
+  it('still allows unwrap for a rotated key that was never destroyed', async () => {
+    const kms = new InMemoryKms({ getHealth: () => 'healthy' });
+    const wrap = await kms.wrap({ organizationId: 'org-a', purpose: 'test' });
+    expect(wrap.outcome).toBe('ok');
+    if (wrap.outcome !== 'ok') {
+      return;
+    }
+    kms.rotateKey(wrap.record.keyId);
+    const unwrap = await kms.unwrap({ keyId: wrap.record.keyId, organizationId: 'org-a' });
+    expect(unwrap.outcome).toBe('ok');
+  });
+});
+
 describe('InMemoryKms fail-closed injected id and clock switches', () => {
   it('refuses wrap with unavailable when the injected nextKeyId switch throws', async () => {
     const kms = new InMemoryKms({

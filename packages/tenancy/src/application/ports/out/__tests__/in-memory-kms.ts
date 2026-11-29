@@ -259,6 +259,12 @@ export class InMemoryKms implements KmsPort {
     if (stored === undefined) {
       return;
     }
+    // Destruction is terminal: once a key is 'destroyed' no later mutation
+    // (including `rotateKey`) may change its status, so a destroyed key can
+    // never become readable again.
+    if (stored.record.status === 'destroyed') {
+      return;
+    }
     this.#keys.set(keyId, {
       material: stored.material,
       record: Object.freeze({
