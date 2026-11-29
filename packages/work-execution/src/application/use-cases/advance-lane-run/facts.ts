@@ -35,7 +35,8 @@ import type {
 } from '../../../domain/lane-run-decider.js';
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
-import { historyEntryOf, selectSeat, stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
+import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
+import { selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -481,21 +482,14 @@ export function implementerSeatOf(
   if (planResult.value.getSeats('review').length > 0 && sameFamily === undefined) {
     return { ok: false };
   }
-  const history = attemptRecords
-    .filter((attempt): attempt is AttemptRecord => attempt !== null)
-    .sort((left, right) => left.createdAtIso.localeCompare(right.createdAtIso))
-    .map((attempt) => {
-      const entry = historyEntryOf(attempt);
-      const placement = laneRunAttemptPlacement(entries, record.runId, attempt.id);
-      if (placement !== null && laneRunTimedOut(entries, record.runId, placement.round, placement.seatIndex)) {
-        return { ...entry, stopReason: 'timeout' as const };
-      }
-      return entry;
-    });
-  const selected = selectSeat({
+  // The history assembly and the pure selection are the shared gathering's
+  // (SR4a2): the preview derives the same seat from the same records.
+  const selected = selectImplementerSeatFromLane({
     plan: planResult.value,
     role,
-    history,
+    attemptRecords,
+    entries,
+    runId: record.runId,
   });
   if (selected.ok) {
     return { ok: true, seatIndex: selected.seatIndex };
