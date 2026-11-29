@@ -57,6 +57,7 @@ import type { ExecuteAuthorizedForgeActionPort } from '../ports/in/ExecuteAuthor
 import type { CollectAttemptArtifactsPort } from '../ports/in/CollectAttemptArtifactsPort.in-port.js';
 import type { CommitEditOnlyAttemptPort } from '../ports/in/CommitEditOnlyAttemptPort.in-port.js';
 import type { EvaluateAttemptGatePort } from '../ports/in/EvaluateAttemptGatePort.in-port.js';
+import type { ReceiptCarryEvidencePort } from '../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ConductorForgeGrantPort } from '../ports/out/ConductorForgeGrantPort.out-port.js';
@@ -107,6 +108,7 @@ import { performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
 import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import type { IsProxy } from '@fleet/shared';
 
 export interface AdvanceLaneRunDependencies {
   readonly runRepo: LaneRunRepositoryPort;
@@ -215,6 +217,14 @@ export interface AdvanceLaneRunDependencies {
   /** PT1a: read the file the failing gate check named, to class a gate park; absent → a gate park classes `other`. */
   readonly gateFailingFile?: GateFailingFilePort;
   /**
+   * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
+   * classifier requires (production: `types.isProxy` from `node:util`,
+   * injected from the composition root — the domain layer refuses node
+   * builtins). Absent → every gate-failure read fails closed to the
+   * ordinary `gate-failed` path, never to a `gate-infrastructure` park.
+   */
+  readonly isProxy?: IsProxy;
+  /**
    * GD1: read a fix attempt's worktree clean/dirty state (read-only) so a
    * clean gate-driven fix round may be re-gated once; absent → the fix round
    * is never clean and keeps today's `fix-no-progress` park.
@@ -226,6 +236,14 @@ export interface AdvanceLaneRunDependencies {
    * tail and keeps the predicate name and exit code.
    */
   readonly evidenceArchive?: EvidenceArchivePort;
+  /**
+   * U6: the git evidence that lets a Tier 2 premerge release carry across a
+   * base-merge head move (read-only bare mirror); absent → such a move keeps
+   * waiting `premerge-pending`, as before.
+   */
+  readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
+  /** U6: the 12-hex digest naming the bare mirror of the forge repository; absent → no carry. */
+  readonly repositoryDigest?: string;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */

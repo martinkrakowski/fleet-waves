@@ -9,8 +9,9 @@
 import { isZonedIsoDateTime } from './conductor-halt.js';
 import { head12Of, parseLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN, LANE_RUN_ONE_WAY_STEPS } from './lane-run-records.js';
-import { readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
+import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { ShadowCriterionEvaluation } from './shadow-evidence-ledger.js';
+import { divergenceDetailsOf, type ShadowDivergenceDetails, type ShadowDivergenceDiagnosticItem } from './shadow-day-merge-set.js';
 import { LANE_RUN_STATES } from './value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
@@ -158,6 +159,14 @@ export type ShadowConformanceEvaluation = ShadowCriterionEvaluation & {
   readonly conformingTier2: number;
   readonly nonconformingOnDay: number;
   readonly byCode: Readonly<Record<ShadowNonconformanceCode, number>>;
+  /**
+   * Non-digested diagnostics, present only when `nonconformingOnDay` is
+   * positive: the same count plus at most `SHADOW_DIVERGENCE_DIAGNOSTICS_MAX`
+   * items (`pr` from the run's validated pull request, `head12` the prefix of
+   * its validated head oid, `side: 'fleet'`, `code` the nonconformance code).
+   * Never part of any verdict digest.
+   */
+  readonly divergenceDetails?: ShadowDivergenceDetails;
 };
 
 type ReviewReceipt = ShadowConformanceRun['reviewReceipts'][number];
@@ -168,7 +177,7 @@ type JournalKind = ShadowConformanceJournalEntry['kind'];
 /** A rule's verdict: conforming, a code, or an unjudgeable `unknown-<reason>`. */
 type RuleVerdict = ShadowNonconformanceCode | `unknown-${string}` | null;
 
-interface RuleContext {
+export interface RuleContext {
   readonly headMoves: readonly ShadowShellHeadMove[];
   readonly headMovesIncompleteFor: readonly number[];
   /** Built once so rule 1 stays linear in the capped head-move list. */
@@ -217,7 +226,7 @@ type Selection =
   | { readonly kind: 'ok'; readonly runs: readonly MergedRun[] };
 
 /** Deduped runs, or a conflict that must not be judged. */
-type DedupedRuns =
+export type DedupedRuns =
   | { readonly kind: 'unknown'; readonly reason: 'duplicate-run-conflict' }
   | { readonly kind: 'ok'; readonly runs: readonly ShadowConformanceRun[] };
 
@@ -234,6 +243,8 @@ interface Score {
   readonly counts: Counts;
   readonly dayCodes: readonly ShadowNonconformanceCode[];
   readonly unknownReason: string | null;
+  /** Non-digested diagnostics: one item per nonconforming-on-day run that parsed. */
+  readonly divergenceItems: readonly ShadowDivergenceDiagnosticItem[];
 }
 
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -304,11 +315,19 @@ function judgeConformance(input: unknown): ShadowConformanceEvaluation {
 }
 
 function verdictFor(score: Score): ShadowConformanceEvaluation {
-  if (score.unknownReason !== null) return conformanceResult('unknown', score.unknownReason, score.counts);
+  // Non-digested diagnostics: the same `nonconformingOnDay` count the day
+  // already carries, bounded to `SHADOW_DIVERGENCE_DIAGNOSTICS_MAX` items.
+  // Cost: O(R log R) over the merged runs R (R <=
+  // SHADOW_CONFORMANCE_MAX_RUNS) for the sort inside
+  // `divergenceDetailsOf`. The counts themselves are untouched.
+  const divergenceDetails = score.counts.nonconformingOnDay > 0
+    ? divergenceDetailsOf(score.counts.nonconformingOnDay, score.divergenceItems)
+    : undefined;
+  if (score.unknownReason !== null) return conformanceResult('unknown', score.unknownReason, score.counts, divergenceDetails);
   const dayCode = earliestCode(score.dayCodes);
-  if (dayCode !== null) return conformanceResult('fail', dayCode, score.counts);
-  if (floorShort(score.counts)) return conformanceResult('fail', 'too-few-conforming-runs', score.counts);
-  return conformanceResult('pass', 'conducted-runs-conform', score.counts);
+  if (dayCode !== null) return conformanceResult('fail', dayCode, score.counts, divergenceDetails);
+  if (floorShort(score.counts)) return conformanceResult('fail', 'too-few-conforming-runs', score.counts, divergenceDetails);
+  return conformanceResult('pass', 'conducted-runs-conform', score.counts, divergenceDetails);
 }
 
 /**
@@ -405,7 +424,7 @@ function selectMergedRuns(parsed: ParsedInput): Selection {
  * pair's `reviewReceipts` and `journal`, each capped by
  * `SHADOW_CONFORMANCE_MAX_ENTRIES_PER_RUN`.
  */
-function dedupeRunsByRunId(runs: readonly ShadowConformanceRun[]): DedupedRuns {
+export function dedupeRunsByRunId(runs: readonly ShadowConformanceRun[]): DedupedRuns {
   const byRunId = new Map<string, ShadowConformanceRun>();
   for (const run of runs) {
     const existing = byRunId.get(run.runId);
@@ -528,11 +547,12 @@ function scoreMerged(merged: readonly MergedRun[], context: RuleContext): Score 
   const counts = zeroCounts();
   counts.mergedRuns = merged.length;
   const dayCodes: ShadowNonconformanceCode[] = [];
+  const divergenceItems: ShadowDivergenceDiagnosticItem[] = [];
   let unknownReason: string | null = null;
   for (const item of merged) {
-    unknownReason = noteVerdict(item, context, counts, dayCodes, unknownReason);
+    unknownReason = noteVerdict(item, context, counts, dayCodes, divergenceItems, unknownReason);
   }
-  return { counts, dayCodes, unknownReason };
+  return { counts, dayCodes, unknownReason, divergenceItems };
 }
 
 function noteVerdict(
@@ -540,6 +560,7 @@ function noteVerdict(
   context: RuleContext,
   counts: Counts,
   dayCodes: ShadowNonconformanceCode[],
+  divergenceItems: ShadowDivergenceDiagnosticItem[],
   unknownReason: string | null,
 ): string | null {
   const verdict = firstVerdict(item.run, item.merge, context);
@@ -548,7 +569,18 @@ function noteVerdict(
     return unknownReason;
   }
   if (isUnknownVerdict(verdict)) return unknownReason ?? unknownReasonOf(verdict);
-  noteNonconforming(counts, dayCodes, verdict, item.merge.atIso, context);
+  // The diagnostic rides only when the run is really nonconforming on day D
+  // (exactly when `noteNonconforming` raises `nonconformingOnDay`), parsed
+  // from values the reader already validated; a run whose pull request or
+  // head somehow failed validation contributes no item but stays counted.
+  let diagnostic: ShadowDivergenceDiagnosticItem | null = null;
+  if (Number.isSafeInteger(item.run.pullRequest) && item.run.pullRequest > 0) {
+    const head12 = head12Of(item.run.headOid);
+    if (head12 !== null) {
+      diagnostic = { pr: item.run.pullRequest, head12, side: 'fleet', code: verdict };
+    }
+  }
+  noteNonconforming(counts, dayCodes, divergenceItems, diagnostic, verdict, item.merge.atIso, context);
   return unknownReason;
 }
 
@@ -561,6 +593,8 @@ function noteConforming(counts: Counts, tier: 1 | 2): void {
 function noteNonconforming(
   counts: Counts,
   dayCodes: ShadowNonconformanceCode[],
+  divergenceItems: ShadowDivergenceDiagnosticItem[],
+  diagnostic: ShadowDivergenceDiagnosticItem | null,
   code: ShadowNonconformanceCode,
   atIso: string,
   context: RuleContext,
@@ -569,6 +603,7 @@ function noteNonconforming(
   if (!inWindow(atIso, context.dayStart, context.windowEnd)) return;
   counts.nonconformingOnDay += 1;
   dayCodes.push(code);
+  if (diagnostic !== null) divergenceItems.push(diagnostic);
 }
 
 function firstVerdict(run: ShadowConformanceRun, merge: ShadowShellMerge, context: RuleContext): RuleVerdict {
@@ -1050,7 +1085,7 @@ function readTier(value: unknown): 1 | 2 | null {
   return null;
 }
 
-function readPullRequest(value: unknown): number | null {
+export function readPullRequest(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return null;
   return value;
 }
@@ -1113,6 +1148,7 @@ function conformanceResult(
   status: ShadowCriterionEvaluation['status'],
   reason: string,
   counts: Counts,
+  divergenceDetails?: ShadowDivergenceDetails,
 ): ShadowConformanceEvaluation {
   return Object.freeze({
     status,
@@ -1123,6 +1159,7 @@ function conformanceResult(
     conformingTier2: counts.conformingTier2,
     nonconformingOnDay: counts.nonconformingOnDay,
     byCode: Object.freeze({ ...counts.byCode }),
+    ...(divergenceDetails === undefined ? {} : { divergenceDetails }),
   });
 }
 
@@ -1155,4 +1192,227 @@ function emptyByCode(): Record<ShadowNonconformanceCode, number> {
     'stray-one-way-action': 0,
   };
   return byCode;
+}
+
+// SR3 cut-over support: pre-grouped per-run S6 evaluation, a detailed
+// run-record reader and the day-break tally. These reuse the rules, the
+// grouping and the readers above verbatim; none of the existing S1, S4 or
+// S6 verdict logic changes.
+
+/**
+ * The rule context a single run's S6 evaluation reads, with `headMoves`
+ * grouped by pull request exactly once (O(M), M <=
+ * `SHADOW_CONFORMANCE_MAX_SHELL_FACTS`) so per-run evaluation never rescans
+ * the whole list.
+ */
+export interface ShadowRunConformanceContext {
+  readonly ruleContext: RuleContext;
+}
+
+/**
+ * Builds the per-run S6 context for one day: validates `day` with the same
+ * reader the day evaluator uses, then groups `headMoves` ONCE and builds the
+ * incomplete set once. Null when `day` is not a real UTC calendar day.
+ * Cost: O(M + I) over the capped `headMoves` and `headMovesIncompleteFor`.
+ */
+export function createShadowRunConformanceContext(
+  day: string,
+  headMoves: readonly ShadowShellHeadMove[],
+  headMovesIncompleteFor: readonly number[],
+): ShadowRunConformanceContext | null {
+  if (readDay(day) === null) return null;
+  const ruleContext: RuleContext = {
+    headMoves,
+    headMovesIncompleteFor,
+    headMovesByPullRequest: groupHeadMoves(headMoves),
+    incompletePullRequests: new Set(headMovesIncompleteFor),
+    ...windowBounds(day),
+  };
+  return { ruleContext };
+}
+
+/** One run's S6 verdict against one merge, without any aggregate floor. */
+export type ShadowRunS6Verdict =
+  | { readonly kind: 'conforming' }
+  | { readonly kind: 'nonconforming'; readonly code: ShadowNonconformanceCode }
+  | { readonly kind: 'unknown'; readonly reason: string };
+
+/**
+ * Evaluates one run against one merge under the pre-grouped context: the
+ * same rules 1-6 as the day evaluator, in the same order, with NO aggregate
+ * minimum-run floor — a single run is judged on its own rules only. Cost:
+ * the rules' own bounded cost, linear in one capped list per rule.
+ */
+export function evaluateRunS6WithContext(
+  run: ShadowConformanceRun,
+  merge: ShadowShellMerge,
+  context: ShadowRunConformanceContext,
+): ShadowRunS6Verdict {
+  const verdict = firstVerdict(run, merge, context.ruleContext);
+  if (verdict === null) return { kind: 'conforming' };
+  if (isUnknownVerdict(verdict)) return { kind: 'unknown', reason: unknownReasonOf(verdict) };
+  return { kind: 'nonconforming', code: verdict };
+}
+
+/** One shell-recorded head move, or null when out of shape. Thin typed wrapper over the module reader. */
+export function readShadowHeadMove(raw: unknown): ShadowShellHeadMove | null {
+  return readHeadMove(raw);
+}
+
+/**
+ * One conducted run read with the failure reason kept: the read distinguishes
+ * an absent or unknown `tier`, an unreadable `journal` and missing or
+ * malformed `reviewReceipts` from every other structural fault.
+ */
+export type ShadowRunReadResult =
+  | { readonly ok: true; readonly run: ShadowConformanceRun }
+  | { readonly ok: false; readonly reason: 'invalid-tier' | 'unreadable-journal' | 'missing-review-receipts' | 'invalid-input' };
+
+/** True when the snapshot carried an own enumerable `constructor` or `prototype` key. Cost: constant. */
+function hasPollutingOwnKey(record: Record<string, unknown>): boolean {
+  return Object.hasOwn(record, 'constructor') || Object.hasOwn(record, 'prototype');
+}
+
+/** True when the snapshot's own keys are exactly `keys`, each once. Cost: O(K) in the snapshot's own key count. */
+function hasExactOwnKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(record);
+  if (own.length !== keys.length) return false;
+  for (const key of own) {
+    if (!keys.includes(key)) return false;
+  }
+  return true;
+}
+
+/**
+ * Reads one conducted run from untrusted data through
+ * `snapshotPlainDataRecord` (which already refuses `__proto__`; `constructor`
+ * and `prototype` own keys are refused here), so no getter ever runs and a
+ * revoked or throwing Proxy becomes a typed refusal. The first structural
+ * fault decides the reason, in this order: `tier` absent or unknown ->
+ * `invalid-tier`; `reviewReceipts` absent or unreadable ->
+ * `missing-review-receipts`; `journal` absent or unreadable ->
+ * `unreadable-journal`; any other missing, extra or malformed key ->
+ * `invalid-input`. Cost: linear in the capped run record.
+ */
+export function readShadowConformanceRunDetailed(raw: unknown): ShadowRunReadResult {
+  try {
+    const record = snapshotPlainDataRecord(raw);
+    if (record === null || hasPollutingOwnKey(record)) return { ok: false, reason: 'invalid-input' };
+    for (const key of Object.keys(record)) {
+      if (!RUN_KEYS.includes(key)) return { ok: false, reason: 'invalid-input' };
+    }
+    for (const required of RUN_KEYS) {
+      if (Object.hasOwn(record, required)) continue;
+      if (required === 'tier') return { ok: false, reason: 'invalid-tier' };
+      if (required === 'reviewReceipts') return { ok: false, reason: 'missing-review-receipts' };
+      if (required === 'journal') return { ok: false, reason: 'unreadable-journal' };
+      return { ok: false, reason: 'invalid-input' };
+    }
+    const tier = readTier(record.tier);
+    if (tier === null) return { ok: false, reason: 'invalid-tier' };
+    const reviewReceipts = readCapped(record.reviewReceipts, SHADOW_CONFORMANCE_MAX_ENTRIES_PER_RUN, readReceipt);
+    if (reviewReceipts === null) return { ok: false, reason: 'missing-review-receipts' };
+    const journal = readCapped(record.journal, SHADOW_CONFORMANCE_MAX_ENTRIES_PER_RUN, readJournalEntry);
+    if (journal === null) return { ok: false, reason: 'unreadable-journal' };
+    const runId = readRunId(record.runId);
+    const pullRequest = readPullRequest(record.pullRequest);
+    const headOid = readHeadOid(record.headOid);
+    if (runId === null || pullRequest === null || headOid === null) return { ok: false, reason: 'invalid-input' };
+    return { ok: true, run: { runId, tier, pullRequest, headOid, reviewReceipts, journal } };
+  } catch {
+    // A revoked Proxy, or a reflection trap that throws, must become a typed refusal.
+    return { ok: false, reason: 'invalid-input' };
+  }
+}
+
+/** The per-criterion break counts of one shadow day, or a typed refusal. */
+export type BreaksForDayResult =
+  | {
+      readonly ok: true;
+      readonly s1Divergences: number;
+      readonly s6Nonconforming: number;
+      readonly s4FalsePasses: number;
+      readonly total: number;
+    }
+  | { readonly ok: false; readonly reason: 'invalid-input' | 's1-unknown' | 's6-unknown' | 's4-unknown' | 's4-truncated' };
+
+const BREAKS_INPUT_KEYS: readonly string[] = ['s1', 's6', 's4'];
+
+/** A non-negative safe integer. Cost: constant. */
+function isNonNegativeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** One criterion part of a `breaksForDay` snapshot: its status and its count field. */
+interface BreaksPartRead {
+  readonly status: 'pass' | 'fail';
+  readonly count: number;
+}
+
+type BreaksRefusal = Extract<BreaksForDayResult, { readonly ok: false }>;
+
+/**
+ * One criterion part: `status` `'pass'`/`'fail'`, `'unknown'` mapped to the
+ * part's own unknown refusal, anything else invalid; the count field a
+ * non-negative safe integer. Cost: constant.
+ */
+function readBreaksPart(
+  part: Record<string, unknown>,
+  unknownReason: 's1-unknown' | 's6-unknown' | 's4-unknown',
+  countKey: string,
+): BreaksPartRead | BreaksRefusal {
+  if (part.status === 'unknown') return { ok: false, reason: unknownReason };
+  if (part.status !== 'pass' && part.status !== 'fail') return { ok: false, reason: 'invalid-input' };
+  if (!isNonNegativeCount(part[countKey])) return { ok: false, reason: 'invalid-input' };
+  return { status: part.status, count: part[countKey] };
+}
+
+/**
+ * Sums the day's S1 divergences, S6 nonconforming runs and S4 false passes
+ * from three already-evaluated criterion results. The input is read through
+ * `snapshotPlainDataRecord` (which already refuses `__proto__`; `constructor`
+ * and `prototype` own keys are refused here), so no getter ever runs and a
+ * revoked or throwing Proxy becomes a typed refusal. Each part must carry
+ * `status` `'pass'` or `'fail'` (an `'unknown'` status is its own typed
+ * refusal) and a non-negative safe-integer count; S4's `truncated` must be a
+ * boolean and `true` is refused as `s4-truncated`. Cost: constant — the
+ * three parts are read field by field, nothing scales with any list.
+ */
+export function breaksForDay(input: unknown): BreaksForDayResult {
+  try {
+    return judgeBreaksForDay(input);
+  } catch {
+    // A revoked Proxy, or a reflection trap that throws, must become a typed refusal.
+    return { ok: false, reason: 'invalid-input' };
+  }
+}
+
+function judgeBreaksForDay(input: unknown): BreaksForDayResult {
+  const snapshot = snapshotPlainDataRecord(input);
+  if (snapshot === null || hasPollutingOwnKey(snapshot) || !hasExactOwnKeys(snapshot, BREAKS_INPUT_KEYS)) {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  const s1 = snapshotPlainDataRecord(snapshot.s1);
+  const s6 = snapshotPlainDataRecord(snapshot.s6);
+  const s4 = snapshotPlainDataRecord(snapshot.s4);
+  if (s1 === null || s6 === null || s4 === null || hasPollutingOwnKey(s1) || hasPollutingOwnKey(s6) || hasPollutingOwnKey(s4)) {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  const s1Read = readBreaksPart(s1, 's1-unknown', 'divergences');
+  if ('ok' in s1Read) return s1Read;
+  const s6Read = readBreaksPart(s6, 's6-unknown', 'nonconformingOnDay');
+  if ('ok' in s6Read) return s6Read;
+  if (typeof s4.truncated !== 'boolean') return { ok: false, reason: 'invalid-input' };
+  if (s4.truncated) return { ok: false, reason: 's4-truncated' };
+  const s4Read = readBreaksPart(s4, 's4-unknown', 'falsePasses');
+  if ('ok' in s4Read) return s4Read;
+  const total = s1Read.count + s6Read.count + s4Read.count;
+  if (!Number.isSafeInteger(total)) return { ok: false, reason: 'invalid-input' };
+  return Object.freeze({
+    ok: true,
+    s1Divergences: s1Read.count,
+    s6Nonconforming: s6Read.count,
+    s4FalsePasses: s4Read.count,
+    total,
+  });
 }

@@ -15,7 +15,7 @@ import type {
   LoadResult,
   SeatModel,
 } from '@fleet/installation';
-import { isSafeSshHost } from '@fleet/installation';
+import { isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -71,6 +71,12 @@ export interface RunDoctorOptions {
    * no routing lines are reported.
    */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * The process platform the notifications check reports for. The engine
+   * never reads `process.platform`; the CLI root passes it. When omitted,
+   * the notifications detail describes both cases.
+   */
+  readonly platform?: string;
 }
 
 const PLATFORM_TOOLS = ['sh', 'nc', 'curl'] as const;
@@ -211,9 +217,32 @@ function routingEnvLines(
   return lines;
 }
 
+/**
+ * The notifications check detail (E4-1): what `policy.notifications`
+ * resolves to, why, and what the local channel does on this platform. The
+ * platform comes from the CLI root; when it is omitted the detail names
+ * both cases instead of guessing.
+ */
+function renderNotificationsStatus(model: FleetInstallationModel, platform?: string): string {
+  const enabled = resolveNotificationsEnabled(model);
+  if (!enabled) {
+    return isNotificationsExplicitlyDisabled(model)
+      ? 'off (policy.notifications false)'
+      : 'off (policy.notifications absent; off for multi-host profile)';
+  }
+  if (platform === 'darwin') {
+    return 'on (macOS desktop notifications)';
+  }
+  if (platform !== undefined) {
+    return 'headless no-op (desktop notifications need macOS)';
+  }
+  return 'on (desktop notifications on macOS; headless no-op otherwise)';
+}
+
 /** Installation-level lines: schema version and any accepted-and-ignored v1 fields. */
 async function installationLines(
   result: DoctorableInstallation,
+  platform?: string,
 ): Promise<DoctorLine[]> {
   const lines: DoctorLine[] = [];
   const mapped =
@@ -266,6 +295,15 @@ async function installationLines(
         'auto-merge',
         'PASS',
         renderAutoMergeStatus(summariseAutoMerge(result.installation))[0],
+      ),
+    );
+    lines.push(
+      line(
+        'installation',
+        'policy',
+        'notifications',
+        'PASS',
+        renderNotificationsStatus(result.model, platform),
       ),
     );
   }
@@ -525,6 +563,41 @@ function runnerConfigLines(name: string, host: HostModel): DoctorLine[] {
         ),
       );
     }
+    const optional = host.runner.optional;
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-optional',
+        'PASS',
+        optional === true
+          ? 'optional (runner.optional true)'
+          : optional === false
+            ? 'required (runner.optional false)'
+            : 'required (runner.optional absent; absent means required)',
+      ),
+    );
+    // AB-TP3A: the runner's scheduling rank and declared availability.
+    // Absent fields resolve to the documented defaults, so the lines are
+    // PASS either way; nothing here is probed.
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-rank',
+        'PASS',
+        `rank ${resolveRunnerRank(host.runner)}`,
+      ),
+    );
+    lines.push(
+      line(
+        'host',
+        name,
+        'runner-availability',
+        'PASS',
+        `availability ${resolveRunnerAvailability(host.runner)}`,
+      ),
+    );
   }
   return lines;
 }
@@ -1053,7 +1126,7 @@ export async function* runDoctor(
     probeServers && serverAnswers !== undefined
       ? seatModelLine(result.model, serverAnswers.models)
       : undefined;
-  for (const doctorLine of await installationLines(result)) {
+  for (const doctorLine of await installationLines(result, options.platform)) {
     yield doctorLine;
   }
   for (const doctorLine of routingEnvLines(result, options.env)) {

@@ -13,7 +13,18 @@ import { compareShadowMergeSets } from './shadow-comparators.js';
 import type { ShadowCriterionEvaluation } from './shadow-evidence-ledger.js';
 import { SHELL_DETAIL_CODES, SHELL_TRAIN_EVENT_KINDS } from './shell-train-events.js';
 import type { ShellTrainEvent } from './shell-train-events.js';
-import { readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
+import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from './plain-record-reads.js';
+import {
+  SHADOW_CONFORMANCE_MAX_RUNS,
+  SHADOW_CONFORMANCE_MAX_SHELL_FACTS,
+  createShadowRunConformanceContext,
+  dedupeRunsByRunId,
+  evaluateRunS6WithContext,
+  readPullRequest,
+  readShadowConformanceRunDetailed,
+  readShadowHeadMove,
+} from './shadow-day-conformance.js';
+import type { ShadowConformanceRun, ShadowShellHeadMove, ShadowShellMerge } from './shadow-day-conformance.js';
 
 /**
  * How far past either midnight boundary a shell merge or fleet would-merge
@@ -26,6 +37,54 @@ export const SHADOW_DAY_BOUNDARY_GRACE_MS = 600_000;
 
 /** A sanity cap on how many events, results or entries one evaluator walks before refusing as unevaluable. */
 export const SHADOW_MERGE_SET_MAX_ITEMS = 100_000;
+
+/** At most this many per-criterion divergence diagnostics ride on an evaluation as non-digested observability. */
+export const SHADOW_DIVERGENCE_DIAGNOSTICS_MAX = 20;
+
+/**
+ * One non-digested divergence diagnostic. Every field is read from values an
+ * evaluator has already validated, so this type adds no untrusted-input
+ * boundary: `pr` is a positive safe integer, `head12` the 12-hex prefix of a
+ * validated 40/64-hex commit id, `side` the side the divergence is on, and
+ * `code` an evaluator's own divergence code.
+ */
+export interface ShadowDivergenceDiagnosticItem {
+  readonly pr: number;
+  readonly head12: string;
+  readonly side: 'fleet' | 'shell';
+  readonly code: string;
+}
+
+/**
+ * A criterion's non-digested divergence diagnostics: the full divergence
+ * count (the same number the criterion already counted) plus at most
+ * `SHADOW_DIVERGENCE_DIAGNOSTICS_MAX` deterministically sorted items. Never
+ * part of any verdict digest; never echoes a free-text or secret-shaped
+ * value — `code` is an evaluator's own fixed code.
+ */
+export interface ShadowDivergenceDetails {
+  readonly totalCount: number;
+  readonly items: readonly ShadowDivergenceDiagnosticItem[];
+}
+
+/** Deterministic diagnostic order: by pull request, then head, side and code. */
+export function sortDivergenceDiagnosticItems(
+  items: readonly ShadowDivergenceDiagnosticItem[],
+): readonly ShadowDivergenceDiagnosticItem[] {
+  const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  return items
+    .slice()
+    .sort((a, b) => a.pr - b.pr || compare(a.head12, b.head12) || compare(a.side, b.side) || compare(a.code, b.code))
+    .slice(0, SHADOW_DIVERGENCE_DIAGNOSTICS_MAX);
+}
+
+/** Freezes the bounded, sorted diagnostic payload a criterion attaches when its divergence count is positive. */
+export function divergenceDetailsOf(
+  totalCount: number,
+  items: readonly ShadowDivergenceDiagnosticItem[],
+): ShadowDivergenceDetails {
+  return Object.freeze({ totalCount, items: Object.freeze(sortDivergenceDiagnosticItems(items).slice()) });
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -44,12 +103,27 @@ export type ShadowDayMergeSetEvaluation = ShadowCriterionEvaluation & {
   readonly excludedBatchMerges: number;
   readonly compared: number;
   readonly divergences: number;
+  /**
+   * Non-digested diagnostics, present only when `divergences` is positive:
+   * the same divergence count plus at most
+   * `SHADOW_DIVERGENCE_DIAGNOSTICS_MAX` parsed per-divergence items.
+   * Malformed divergence keys stay counted in `divergences` but are omitted
+   * from `items`. Never part of any verdict digest.
+   */
+  readonly divergenceDetails?: ShadowDivergenceDetails;
 };
 
 interface ShellMergeItem { readonly pullRequest: number; readonly headOid: string; readonly atIso: string; }
 interface FleetMergeItem { readonly pullRequest: number; readonly headOid: string; readonly recordedAtIso: string; }
 
-function evaluation(status: ShadowCriterionEvaluation, merges: number, excluded: number, compared: number, divergences: number): ShadowDayMergeSetEvaluation {
+function evaluation(
+  status: ShadowCriterionEvaluation,
+  merges: number,
+  excluded: number,
+  compared: number,
+  divergences: number,
+  divergenceDetails?: ShadowDivergenceDetails,
+): ShadowDayMergeSetEvaluation {
   return Object.freeze({
     status: status.status,
     reason: status.reason,
@@ -57,6 +131,7 @@ function evaluation(status: ShadowCriterionEvaluation, merges: number, excluded:
     excludedBatchMerges: excluded,
     compared,
     divergences,
+    ...(divergenceDetails === undefined ? {} : { divergenceDetails }),
   });
 }
 
@@ -503,7 +578,16 @@ function judgeComparison(
     }
   }
 
-  const surviving = survivingDivergences([...comparison.divergences, ...orderingDivergences], dedupedFleetItems, shellItems.items, day);
+  const divergenceList = [...comparison.divergences, ...orderingDivergences];
+  const surviving = survivingDivergences(divergenceList, dedupedFleetItems, shellItems.items, day);
+  // Non-digested diagnostics: the same divergence count the day already
+  // carries, parsed into bounded per-divergence items. `survivingDivergences`
+  // above already counted every listed divergence exactly as today, so this
+  // extraction never changes a verdict, count or digest; a divergence whose
+  // key is not a parseable `<pr>@<head>` pair (e.g. an `invalid-item` entry)
+  // is omitted from `items` while staying counted. Cost: O(D log D) over the
+  // comparator-capped and day-surviving divergences D.
+  const divergenceDetails = surviving > 0 ? mergeDivergenceDetails(surviving, divergenceList) : undefined;
   // The comparator caps its divergence list; beyond the cap an omitted
   // divergence may yet be same-day, so an all-grace listed set can never
   // certify a pass — the verdict stays open instead.
@@ -511,9 +595,52 @@ function judgeComparison(
     return evaluation({ status: 'unknown', reason: 'merge-set-comparison-truncated' }, shellItems.mergesCompared, shellItems.excludedBatchMerges, comparison.compared, surviving);
   }
   if (surviving > 0) {
-    return evaluation({ status: 'fail', reason: 'merge-set-divergence' }, shellItems.mergesCompared, shellItems.excludedBatchMerges, comparison.compared, surviving);
+    return evaluation({ status: 'fail', reason: 'merge-set-divergence' }, shellItems.mergesCompared, shellItems.excludedBatchMerges, comparison.compared, surviving, divergenceDetails);
   }
   return evaluation({ status: 'pass', reason: 'merge-set-equal' }, shellItems.mergesCompared, shellItems.excludedBatchMerges, comparison.compared, 0);
+}
+
+/**
+ * The side a merge-set divergence sits on, by its own fixed code:
+ * `missing-in-fleet` names a merge only the shell recorded, and
+ * `missing-in-shell` / `fleet-recorded-after-merge` name fleet-side rows.
+ * Any other code (an `invalid-item`, whose key is not a `<pr>@<head>` pair)
+ * carries no side.
+ */
+function sideOfMergeDivergence(code: string): 'fleet' | 'shell' | null {
+  if (code === 'missing-in-fleet') return 'shell';
+  if (code === 'missing-in-shell' || code === 'fleet-recorded-after-merge') return 'fleet';
+  return null;
+}
+
+/**
+ * Parses a comparator key `<pr>@<headOid>`: a positive safe integer pull
+ * request and a 40/64-hex head the `head12Of` prefix accepts, else null.
+ * Cost: O(1) over a comparator-capped key string.
+ */
+function parseMergeDivergenceKey(key: string): { readonly pr: number; readonly head12: string } | null {
+  const separator = key.indexOf('@');
+  if (separator <= 0) return null;
+  const prText = key.slice(0, separator);
+  if (!/^\d+$/.test(prText)) return null;
+  const pr = Number(prText);
+  if (!Number.isSafeInteger(pr) || pr <= 0) return null;
+  const head12 = head12Of(key.slice(separator + 1));
+  if (head12 === null) return null;
+  return { pr, head12 };
+}
+
+/** Cost: O(D log D) over the listed divergences D (comparator-capped). */
+function mergeDivergenceDetails(totalCount: number, divergences: readonly { readonly key: string; readonly code: string }[]): ShadowDivergenceDetails {
+  const items: ShadowDivergenceDiagnosticItem[] = [];
+  for (const divergence of divergences) {
+    const side = sideOfMergeDivergence(divergence.code);
+    if (side === null) continue;
+    const parsed = parseMergeDivergenceKey(divergence.key);
+    if (parsed === null) continue;
+    items.push({ pr: parsed.pr, head12: parsed.head12, side, code: divergence.code });
+  }
+  return divergenceDetailsOf(totalCount, items);
 }
 
 /**
@@ -718,4 +845,261 @@ function survivingDivergences(
     }
   }
   return surviving;
+}
+
+// SR3 cut-over support: how many of the day's conducted runs count toward
+// the certification streak. Reuses the S1 evaluation's own readers and set
+// logic verbatim plus the per-run S6 evaluator; no existing verdict changes.
+
+/** Every reason `countedRunsForDay` can refuse with. */
+export type CountedRunsRefusalReason =
+  | 'invalid-input'
+  | 'invalid-tier'
+  | 'unreadable-journal'
+  | 'missing-review-receipts'
+  | 'duplicate-run-conflict'
+  | 'pull-request-has-several-runs'
+  | 'unpaired-log'
+  | 'unmatched-record'
+  | 'tier2-batch-merge'
+  | 'shell-events-incomplete'
+  | 'live-action-in-shadow'
+  | 'fleet-head-unresolved'
+  | 'fleet-head-ambiguous'
+  | 'head-moves-incomplete';
+
+/** How many of the day's conducted runs count toward the streak, or a typed refusal. */
+export type CountedRunsForDayResult =
+  | { readonly ok: true; readonly countedRuns: number; readonly countedTier2: number }
+  | { readonly ok: false; readonly reason: CountedRunsRefusalReason };
+
+const COUNTED_RUNS_INPUT_KEYS: readonly string[] = ['day', 'repoDigest', 'shell', 'fleet', 'runs', 'headMoves', 'headMovesIncompleteFor'];
+
+/** True when the snapshot carried an own enumerable `constructor` or `prototype` key. Cost: constant. */
+function hasPollutingOwnKey(record: Record<string, unknown>): boolean {
+  return Object.hasOwn(record, 'constructor') || Object.hasOwn(record, 'prototype');
+}
+
+/** True when the snapshot's own keys are exactly `keys`, each once. Cost: O(K) in the snapshot's own key count. */
+function hasExactOwnKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(record);
+  if (own.length !== keys.length) return false;
+  for (const key of own) {
+    if (!keys.includes(key)) return false;
+  }
+  return true;
+}
+
+/**
+ * Counts the day's conducted runs that would count toward the cut-over
+ * certification streak: every non-batch shell merge on day D whose fleet
+ * `would-merge` row matches and whose conducted run conforms on every S6
+ * rule, judged per run with NO aggregate floor. Tier 2 runs count both in
+ * `countedRuns` and `countedTier2`.
+ *
+ * The input is read through `snapshotPlainDataRecord` (which already refuses
+ * `__proto__`; `constructor` and `prototype` own keys are refused here), so
+ * no getter ever runs and a revoked or throwing Proxy becomes a typed
+ * refusal. Every list pays the accepted `readBoundedDenseArray` bound: an
+ * `O(1)` length/prototype pre-gate, the accepted engine-level `O(K)` bound of
+ * the single `Reflect.ownKeys` call, then `O(cap)` element traversal.
+ *
+ * Cost: `headMoves` is grouped once in O(M) (M <=
+ * `SHADOW_CONFORMANCE_MAX_SHELL_FACTS`), the shell and fleet sets are walked
+ * once each, and every run is evaluated against its one merge through the
+ * pre-grouped context, so the whole evaluation is O(M + R) in the capped
+ * head moves M and runs R — not O(M × R). Never throws, never echoes an
+ * input value.
+ */
+export function countedRunsForDay(input: unknown): CountedRunsForDayResult {
+  try {
+    return judgeCountedRunsForDay(input);
+  } catch {
+    // A revoked Proxy, or a reflection trap that throws, must become a typed refusal.
+    return { ok: false, reason: 'invalid-input' };
+  }
+}
+
+/** The most distinct same-day merges one conducted run may pair with before the day is refused. */
+const COUNTED_RUNS_MAX_PAIRINGS_PER_RUN = 64;
+
+function judgeCountedRunsForDay(input: unknown): CountedRunsForDayResult {
+  const INVALID: CountedRunsForDayResult = { ok: false, reason: 'invalid-input' };
+  const snapshot = snapshotPlainDataRecord(input);
+  if (snapshot === null || hasPollutingOwnKey(snapshot) || !hasExactOwnKeys(snapshot, COUNTED_RUNS_INPUT_KEYS)) return INVALID;
+  const day = readUtcDay(snapshot.day);
+  const repoDigest = snapshot.repoDigest;
+  if (day === null || typeof repoDigest !== 'string' || !REPO_DIGEST_PATTERN.test(repoDigest)) return INVALID;
+  const shell = readExactPlainRecord(snapshot.shell, SHELL_INPUT_KEYS);
+  const fleet = readExactPlainRecord(snapshot.fleet, FLEET_INPUT_KEYS);
+  if (shell === null || fleet === null) return INVALID;
+  const events = boundedArray(shell.events, SHADOW_MERGE_SET_MAX_ITEMS);
+  const results = boundedArray(fleet.results, SHADOW_MERGE_SET_MAX_ITEMS);
+  const entries = boundedArray(fleet.entries, SHADOW_MERGE_SET_MAX_ITEMS);
+  const runsRaw = boundedArray(snapshot.runs, SHADOW_CONFORMANCE_MAX_RUNS);
+  const headMovesRaw = boundedArray(snapshot.headMoves, SHADOW_CONFORMANCE_MAX_SHELL_FACTS);
+  const incompleteRaw = boundedArray(snapshot.headMovesIncompleteFor, SHADOW_CONFORMANCE_MAX_SHELL_FACTS);
+  if (events === null || results === null || entries === null || runsRaw === null || headMovesRaw === null || incompleteRaw === null) {
+    return INVALID;
+  }
+  const shellEvents = collectShellEvents(events);
+  if (shellEvents === null) return INVALID;
+  const unknownLines = shell.unknownLines;
+  if (!isCount(unknownLines)) return INVALID;
+  // An incomplete shell record is never evidence either way.
+  if (unknownLines > 0) return { ok: false, reason: 'shell-events-incomplete' };
+  const fleetResults = collectFleetResults(results);
+  const fleetEntries = collectFleetEntries(entries);
+  if (fleetResults === null || fleetEntries === null) return INVALID;
+  const headMoves: ShadowShellHeadMove[] = [];
+  for (let index = 0; index < headMovesRaw.length; index += 1) {
+    const move = readShadowHeadMove(headMovesRaw[index]);
+    if (move === null) return INVALID;
+    headMoves.push(move);
+  }
+  const headMovesIncompleteFor: number[] = [];
+  for (let index = 0; index < incompleteRaw.length; index += 1) {
+    const pullRequest = readPullRequest(incompleteRaw[index]);
+    if (pullRequest === null) return INVALID;
+    headMovesIncompleteFor.push(pullRequest);
+  }
+  const runs: ShadowConformanceRun[] = [];
+  for (let index = 0; index < runsRaw.length; index += 1) {
+    const parsedRun = readShadowConformanceRunDetailed(runsRaw[index]);
+    if (!parsedRun.ok) return { ok: false, reason: parsedRun.reason };
+    runs.push(parsedRun.run);
+  }
+  const deduped = dedupeRunsByRunId(runs);
+  if (deduped.kind === 'unknown') return { ok: false, reason: deduped.reason };
+  const dedupedRuns = deduped.runs;
+
+  const dayStart = new Date(`${day}T00:00:00.000Z`).getTime();
+  const start = dayStart - SHADOW_DAY_BOUNDARY_GRACE_MS;
+  const end = dayStart + DAY_MS + SHADOW_DAY_BOUNDARY_GRACE_MS;
+
+  // A merged shell event without a head or without a pull request can never
+  // pair with a conducted run; refuse before the set walk runs.
+  for (const event of shellEvents) {
+    if (
+      event.kind === 'result' && event.outcome === 'merged' && inWindow(event.atIso, start, end)
+      && (event.headOid === null || event.pullRequest === null)
+    ) {
+      return { ok: false, reason: 'unpaired-log' };
+    }
+  }
+
+  const shellItems = shellSet(shellEvents, day, start, end, true);
+  if (hasLiveActionInShadow(fleetResults, repoDigest, day)) return { ok: false, reason: 'live-action-in-shadow' };
+  // Batches neither count nor break: drop the fleet rows of every
+  // batch-excluded pull request (by number, since update-branch can move a
+  // head) before the fleet resolution runs, so an unresolved or ambiguous
+  // head on an excluded batch merge cannot refuse the day.
+  const excludedPullRequests = shellItems.excludedPullRequests;
+  const keptFleetResults = excludedPullRequests.size === 0
+    ? fleetResults
+    : fleetResults.filter((result) => {
+        const parsed = parseLaneRunKey(result.key as string);
+        return parsed === null || parsed.kind !== 'merge' || !excludedPullRequests.has(parsed.pullRequest);
+      });
+  const keptFleetEntries = excludedPullRequests.size === 0
+    ? fleetEntries
+    : fleetEntries.filter((entry) => !excludedPullRequests.has(entry.pullRequest));
+  const fleetSet = resolveFleetSet(keptFleetResults, keptFleetEntries, repoDigest, day, start, end);
+  if ('refusal' in fleetSet) {
+    const reason = fleetSet.refusal.reason;
+    if (reason !== 'fleet-head-unresolved' && reason !== 'fleet-head-ambiguous') return INVALID;
+    return { ok: false, reason };
+  }
+  const fleetItems = fleetSet.items;
+
+  // Tier 2 is never batched: a batch-marked Tier 2 merge is a blocking refusal.
+  for (const run of dedupedRuns) {
+    if (run.tier === 2 && shellItems.excludedPullRequests.has(run.pullRequest)) {
+      return { ok: false, reason: 'tier2-batch-merge' };
+    }
+  }
+
+  // The same earliest-per-pair reduction the S1 comparator uses: a fleet
+  // would-merge counts for a shell merge only when its whole-second instant
+  // is at or before the merge's own instant.
+  const earliestFleetRows = new Map<string, FleetMergeItem>();
+  for (const item of fleetItems) {
+    const key = `${item.pullRequest}@${item.headOid}`;
+    const previous = earliestFleetRows.get(key);
+    if (previous === undefined || exactOrMillis(item.recordedAtIso) < exactOrMillis(previous.recordedAtIso)) {
+      earliestFleetRows.set(key, item);
+    }
+  }
+  for (const item of shellItems.items) {
+    if (!inDay(item.atIso, day)) continue;
+    const earliest = earliestFleetRows.get(`${item.pullRequest}@${item.headOid}`);
+    if (earliest === undefined || floorToSecond(exactOrMillis(earliest.recordedAtIso)) > exactOrMillis(item.atIso)) {
+      return { ok: false, reason: 'unmatched-record' };
+    }
+  }
+
+  // One conducted run per merged pull request on the day.
+  const runsByRunId = new Map<string, ShadowConformanceRun>();
+  const runIdsByPullRequest = new Map<number, Set<string>>();
+  for (const run of dedupedRuns) {
+    runsByRunId.set(run.runId, run);
+    let ids = runIdsByPullRequest.get(run.pullRequest);
+    if (ids === undefined) {
+      ids = new Set([run.runId]);
+      runIdsByPullRequest.set(run.pullRequest, ids);
+    } else {
+      ids.add(run.runId);
+    }
+  }
+  const matched: { readonly run: ShadowConformanceRun; readonly merge: ShadowShellMerge }[] = [];
+  const seenPairings = new Set<string>();
+  const pairingCounts = new Map<string, number>();
+  // Every same-day shell merge pairs with the day's single conducted run for
+  // its pull request, and every pair is evaluated below: a later merge can
+  // still yield an unknown verdict (for example an unlinked head with
+  // incomplete head-move data), which must refuse the day rather than be
+  // silently skipped by an earlier conforming pairing.
+  for (const item of shellItems.items) {
+    if (!inDay(item.atIso, day)) continue;
+    const ids = runIdsByPullRequest.get(item.pullRequest);
+    if (ids === undefined) return { ok: false, reason: 'unpaired-log' };
+    if (ids.size > 1) return { ok: false, reason: 'pull-request-has-several-runs' };
+    const [only] = ids;
+    const run = runsByRunId.get(only);
+    if (run === undefined) return { ok: false, reason: 'unpaired-log' };
+    // An exact repeat of a pairing already queued has the same verdict, so it
+    // is evaluated once; the number of distinct pairings per run is bounded,
+    // so the evaluation work stays linear in the capped input.
+    const pairingKey = `${run.runId}|${item.headOid}|${item.atIso}`;
+    if (seenPairings.has(pairingKey)) continue;
+    seenPairings.add(pairingKey);
+    const pairingsForRun = (pairingCounts.get(run.runId) ?? 0) + 1;
+    if (pairingsForRun > COUNTED_RUNS_MAX_PAIRINGS_PER_RUN) return INVALID;
+    pairingCounts.set(run.runId, pairingsForRun);
+    matched.push({ run, merge: item });
+  }
+
+  // The context groups `headMoves` exactly once; every run then evaluates
+  // against its one merge without rescanning the list.
+  const context = createShadowRunConformanceContext(day, headMoves, headMovesIncompleteFor);
+  if (context === null) return INVALID;
+  let countedRuns = 0;
+  let countedTier2 = 0;
+  // A conducted run counts at most once: several same-day merges may pair
+  // with the same single run, but only the first conforming verdict for that
+  // run increments the totals; every pairing is still evaluated so an
+  // unknown verdict on any pairing refuses the day.
+  const countedRunIds = new Set<string>();
+  for (const { run, merge } of matched) {
+    const verdict = evaluateRunS6WithContext(run, merge, context);
+    if (verdict.kind === 'unknown') {
+      return { ok: false, reason: verdict.reason === 'head-moves-incomplete' ? 'head-moves-incomplete' : 'invalid-input' };
+    }
+    if (verdict.kind === 'conforming' && !countedRunIds.has(run.runId)) {
+      countedRunIds.add(run.runId);
+      countedRuns += 1;
+      if (run.tier === 2) countedTier2 += 1;
+    }
+  }
+  return Object.freeze({ ok: true, countedRuns, countedTier2 });
 }

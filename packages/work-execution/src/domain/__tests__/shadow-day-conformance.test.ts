@@ -11,7 +11,11 @@ import {
   SHADOW_CONFORMANCE_MIN_TIER2,
   SHADOW_NONCONFORMANCE_CODES,
   SHADOW_ONE_WAY_STEP_STATES,
+  breaksForDay,
+  createShadowRunConformanceContext,
+  evaluateRunS6WithContext,
   evaluateShadowConductedConformance,
+  readShadowConformanceRunDetailed,
 } from '../shadow-day-conformance.js';
 import type { ShadowNonconformanceCode } from '../shadow-day-conformance.js';
 import { LANE_RUN_STATES } from '../value-objects/LaneRunState.vo.js';
@@ -260,7 +264,14 @@ function scored(
   reason: string,
   counts: ScoreCounts = {},
   codes: Partial<Record<ShadowNonconformanceCode, number>> = {},
+  diagnostics?: readonly { readonly n: number; readonly code: ShadowNonconformanceCode }[],
 ) {
+  const nonconformingOnDay = counts.nonconformingOnDay ?? 0;
+  // When a single broken run exists the fixtures almost always break run 6
+  // (`dayBroken`, `added`, `onTop`); only tests with a different broken run
+  // pass `diagnostics` explicitly. One nonconforming run on D with exactly
+  // one non-zero code therefore pins the run-6 diagnostic by default.
+  const resolved = diagnostics ?? (nonconformingOnDay === 1 ? brokenRun6FromCodes(codes) : []);
   return {
     status,
     reason,
@@ -268,9 +279,27 @@ function scored(
     conforming: counts.conforming ?? 0,
     conformingTier1: counts.conformingTier1 ?? 0,
     conformingTier2: counts.conformingTier2 ?? 0,
-    nonconformingOnDay: counts.nonconformingOnDay ?? 0,
+    nonconformingOnDay,
     byCode: zeroCodes(codes),
+    ...(nonconformingOnDay === 0
+      ? {}
+      : {
+          divergenceDetails: {
+            totalCount: nonconformingOnDay,
+            items: resolved
+              .map(({ n, code }) => ({ pr: pullFor(n), head12: head12(headFor(n)), side: 'fleet' as const, code }))
+              .sort((a, b) => a.pr - b.pr),
+          },
+        }),
   };
+}
+
+/** The one broken run 6 when `codes` names exactly one non-zero code, else nothing. */
+function brokenRun6FromCodes(
+  codes: Partial<Record<ShadowNonconformanceCode, number>>,
+): readonly { readonly n: number; readonly code: ShadowNonconformanceCode }[] {
+  const nonZero = SHADOW_NONCONFORMANCE_CODES.filter((code) => (codes[code] ?? 0) > 0);
+  return nonZero.length === 1 ? [{ n: 6, code: nonZero[0]! }] : [];
 }
 
 function refused() {
@@ -418,9 +447,63 @@ describe('S6\' conformance evaluator (SH12a)', () => {
   });
 
   it('no gate result on a run merged on D yields fail/gate-not-passed', () => {
-    expect(evaluate(onTop(dayBroken(1, withoutGate)))).toEqual(
+    const result = evaluate(onTop(dayBroken(1, withoutGate)));
+    expect(result).toEqual(
       scored('fail', 'gate-not-passed', { ...PASSING_COUNTS, mergedRuns: 6, nonconformingOnDay: 1 }, { 'gate-not-passed': 1 }),
     );
+    // The broken run's own diagnostic: the run's pull request and 12-hex head
+    // prefix, on the fleet side, with the day's earliest code.
+    expect(result.divergenceDetails).toEqual({
+      totalCount: 1,
+      items: [{ pr: pullFor(6), head12: head12(headFor(6)), side: 'fleet', code: 'gate-not-passed' }],
+    });
+  });
+
+  it('caps S6 divergenceDetails at 20 sorted items while preserving totalCount', () => {
+    // Twenty-five runs merged on D each break rule 2 (no gate result), so
+    // all twenty-five are nonconforming on D while only twenty items ride.
+    const broken = Array.from({ length: 25 }, (_, index) => withoutGate(conforming(6 + index, 1, iso(DAY, 16))));
+    const result = evaluate(inputFrom([...passing(), ...broken]));
+    expect(result.status).toBe('fail');
+    expect(result.reason).toBe('gate-not-passed');
+    expect(result.nonconformingOnDay).toBe(25);
+    expect(result.divergenceDetails?.totalCount).toBe(25);
+    expect(result.divergenceDetails?.items).toHaveLength(20);
+    expect(result.divergenceDetails?.items.map((item) => item.pr)).toEqual(Array.from({ length: 20 }, (_, index) => pullFor(6 + index)));
+    expect(result.divergenceDetails?.items.every((item) => item.side === 'fleet' && item.code === 'gate-not-passed')).toBe(true);
+  });
+
+  it('returns invalid-input without divergenceDetails on a malformed S6 record', () => {
+    const input = inputFrom(passing());
+    (input.runs as unknown[]).push({ runId: 7 });
+    const result = evaluate(input);
+    expect(result.status).toBe('unknown');
+    expect(result.reason).toBe('invalid-input');
+    expect(result).not.toHaveProperty('divergenceDetails');
+  });
+
+  it('never invokes a throwing getter on S6 runs and returns invalid-input without divergenceDetails', () => {
+    let calls = 0;
+    const runs: unknown[] = [];
+    // An accessor element on the runs list is refused in O(1) without the
+    // getter ever running — the same read-through-descriptors rule the
+    // evaluator applies to every list.
+    Object.defineProperty(runs, '0', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        calls += 1;
+        return (inputFrom(passing()).runs as unknown[])[0];
+      },
+    });
+    runs.length = 1;
+    const input = inputFrom(passing());
+    (input as Record<string, unknown>).runs = runs;
+    const result = evaluate(input);
+    expect(result.status).toBe('unknown');
+    expect(result.reason).toBe('invalid-input');
+    expect(calls).toBe(0);
+    expect(result).not.toHaveProperty('divergenceDetails');
   });
 
   it('a gate-failed gate result only yields fail/gate-not-passed', () => {
@@ -531,13 +614,14 @@ describe('S6\' conformance evaluator (SH12a)', () => {
         'gate-not-passed',
         { ...PASSING_COUNTS, mergedRuns: 7, nonconformingOnDay: 2 },
         { 'gate-not-passed': 1, 'code-review-missing': 1 },
+        [{ n: 6, code: 'code-review-missing' }, { n: 7, code: 'gate-not-passed' }],
       ),
     );
   });
 
   it('a nonconforming run on D fails with its code before the floor is considered', () => {
     expect(evaluate(inputFrom([withoutGate(conforming(1, 1, iso(DAY, 12)))]))).toEqual(
-      scored('fail', 'gate-not-passed', { mergedRuns: 1, nonconformingOnDay: 1 }, { 'gate-not-passed': 1 }),
+      scored('fail', 'gate-not-passed', { mergedRuns: 1, nonconformingOnDay: 1 }, { 'gate-not-passed': 1 }, [{ n: 1, code: 'gate-not-passed' }]),
     );
   });
 
@@ -1309,7 +1393,6 @@ describe('duplicate runId dedupe and superseded attempts (S6d)', () => {
       superseded.run.headOid,
       olderHead,
       head12(olderHead),
-      String(superseded.run.pullRequest),
     );
   });
 
@@ -1388,7 +1471,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     ];
     const result = evaluate(withMoves(linked, moves));
     expect(result).toEqual(scored('fail', 'merged-head-unlinked', SIX_FAIL, { 'merged-head-unlinked': 1 }));
-    expectCodesOnly(result, base.run.runId, base.run.headOid, headFor(60), headFor(61), String(base.run.pullRequest));
+    expectCodesOnly(result, base.run.runId, base.run.headOid, headFor(60), headFor(61));
   });
 
   it('a broken chain whose pull request is in headMovesIncompleteFor yields unknown/head-moves-incomplete', () => {
@@ -1444,7 +1527,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     expect(evaluate(onTop(once))).toEqual(scored('pass', 'conducted-runs-conform', SIX_PASS));
     const result = evaluate(onTop(twice));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, key, String(base.run.pullRequest));
+    expectCodesOnly(result, base.run.runId, key);
   });
 
   it('an open-pr intent while the state is gating yields fail/stray-one-way-action', () => {
@@ -1570,7 +1653,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     for (const broken of cases) {
       const result = evaluate(onTop(broken));
       expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-      expectCodesOnly(result, base.run.runId, key, resumed, String(base.run.pullRequest), 'park-escalated');
+      expectCodesOnly(result, base.run.runId, key, resumed, 'park-escalated');
     }
   });
 
@@ -1599,7 +1682,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     ]);
     const result = evaluate(onTop(twice));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, firstKey, secondKey, String(base.run.pullRequest));
+    expectCodesOnly(result, base.run.runId, firstKey, secondKey);
   });
 
   it('a second park-from-parked intent with a repeated key returns fail/stray-one-way-action', () => {
@@ -1611,7 +1694,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     const twice = extendJournal(base, [conductAt('parked', at), intentAt(key, at), intentAt(key, at), marker]);
     const result = evaluate(onTop(twice));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, key, String(base.run.pullRequest));
+    expectCodesOnly(result, base.run.runId, key);
   });
 
   it('a park-escalated result placed before the park-from-parked intent returns fail/stray-one-way-action', () => {
@@ -1621,7 +1704,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     const broken = extendJournal(base, [marker, conductAt('parked', at), intentAt(key, at)]);
     const result = evaluate(onTop(broken));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, key, String(base.run.pullRequest), 'park-escalated');
+    expectCodesOnly(result, base.run.runId, key, 'park-escalated');
   });
 
   it('a repeated park key issued before parked does not make the one parked escalation stray', () => {
@@ -1652,7 +1735,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     const markers = [resumeMarker, advanceMarker];
     const result = evaluate(onTop(extendJournal(base, markers)));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, resume, advance, String(base.run.pullRequest), 'park-escalated');
+    expectCodesOnly(result, base.run.runId, resume, advance, 'park-escalated');
     for (const dropped of [0, 1]) {
       const one = markers.filter((_, index) => index !== dropped);
       expect(evaluate(onTop(extendJournal(base, one)))).toEqual(
@@ -1671,7 +1754,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
     const markers = [webMarker, cliMarker];
     const result = evaluate(onTop(extendJournal(base, markers)));
     expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-    expectCodesOnly(result, base.run.runId, web, cli, String(base.run.pullRequest), 'park-escalated');
+    expectCodesOnly(result, base.run.runId, web, cli, 'park-escalated');
     for (const dropped of [0, 1]) {
       const one = markers.filter((_, index) => index !== dropped);
       expect(evaluate(onTop(extendJournal(base, one)))).toEqual(
@@ -1798,7 +1881,7 @@ describe('rule 1 head linkage and rule 6 one-way discipline (SH12b)', () => {
       );
       const result = evaluate(onTop(run));
       expect(result).toEqual(scored('fail', 'stray-one-way-action', SIX_FAIL, { 'stray-one-way-action': 1 }));
-      expectCodesOnly(result, base.run.runId, ordinalOne, ordinalTwo, String(base.run.pullRequest), 'park-escalated');
+      expectCodesOnly(result, base.run.runId, ordinalOne, ordinalTwo, 'park-escalated');
     }
     // Dropping either real marker (null one alone, or with the other)
     // leaves at most one real ordinal and conforms again.
@@ -2302,3 +2385,255 @@ function overCap(cap: number): { readonly list: unknown[]; readonly calls: () =>
   list.length = cap + 1;
   return { list, calls: () => calls };
 }
+
+// --- SR3: cut-over streak primitives ---
+
+function breaksInput(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    s1: { status: 'fail', divergences: 2 },
+    s6: { status: 'fail', nonconformingOnDay: 1 },
+    s4: { status: 'pass', truncated: false, falsePasses: 0 },
+    ...overrides,
+  };
+}
+
+function polluted(key: string, target: Record<string, unknown>): Record<string, unknown> {
+  Object.defineProperty(target, key, { value: { polluted: true }, enumerable: true, writable: true, configurable: true });
+  return target;
+}
+
+function throwsOnOwnKeys(target: object): unknown {
+  return new Proxy(target, {
+    ownKeys() {
+      throw new Error('ownKeys trap');
+    },
+  });
+}
+
+describe('breaksForDay (cut-over break tally)', () => {
+  it('sums s1Divergences, s6Nonconforming and s4FalsePasses into total', () => {
+    expect(breaksForDay(breaksInput())).toEqual({ ok: true, s1Divergences: 2, s6Nonconforming: 1, s4FalsePasses: 0, total: 3 });
+  });
+
+  it('sums an all-pass day to a zero total', () => {
+    const allPass = breaksInput({
+      s1: { status: 'pass', divergences: 0 },
+      s6: { status: 'pass', nonconformingOnDay: 0 },
+      s4: { status: 'pass', truncated: false, falsePasses: 0 },
+    });
+    expect(breaksForDay(allPass)).toEqual({ ok: true, s1Divergences: 0, s6Nonconforming: 0, s4FalsePasses: 0, total: 0 });
+  });
+
+  it('refuses truncated s4 evaluation with s4-truncated', () => {
+    expect(breaksForDay(breaksInput({ s4: { status: 'fail', truncated: true, falsePasses: 3 } }))).toEqual({ ok: false, reason: 's4-truncated' });
+  });
+
+  it('refuses non-boolean s4.truncated with invalid-input', () => {
+    expect(breaksForDay(breaksInput({ s4: { status: 'fail', truncated: 'no', falsePasses: 1 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s4: { status: 'fail', truncated: 0, falsePasses: 1 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s4: { status: 'fail', truncated: null, falsePasses: 1 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('refuses unknown s1 status with s1-unknown', () => {
+    expect(breaksForDay(breaksInput({ s1: { status: 'unknown', divergences: 0 } }))).toEqual({ ok: false, reason: 's1-unknown' });
+  });
+
+  it('refuses unknown s6 status with s6-unknown', () => {
+    expect(breaksForDay(breaksInput({ s6: { status: 'unknown', nonconformingOnDay: 0 } }))).toEqual({ ok: false, reason: 's6-unknown' });
+  });
+
+  it('refuses unknown s4 status with s4-unknown', () => {
+    expect(breaksForDay(breaksInput({ s4: { status: 'unknown', truncated: false, falsePasses: 0 } }))).toEqual({ ok: false, reason: 's4-unknown' });
+  });
+
+  it('refuses a missing part, an extra key and malformed counts with invalid-input', () => {
+    const missingS4: Record<string, unknown> = breaksInput();
+    delete missingS4.s4;
+    expect(breaksForDay(missingS4)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay({ ...breaksInput(), extra: 1 })).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s1: { status: 'fail', divergences: -1 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s6: { status: 'fail', nonconformingOnDay: 1.5 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s4: { status: 'fail', truncated: false } }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(breaksInput({ s1: { status: 'diverged', divergences: 1 } }))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('refuses hostile inputs and never runs a getter with invalid-input', () => {
+    for (const hostile of [null, undefined, 5, 'day', true, [], { length: 3, 0: {}, 1: {}, 2: {} }]) {
+      expect(breaksForDay(hostile)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+    let calls = 0;
+    const getterInput: Record<string, unknown> = {};
+    Object.defineProperty(getterInput, 's1', {
+      enumerable: true,
+      get() {
+        calls += 1;
+        return { status: 'pass', divergences: 0 };
+      },
+    });
+    getterInput.s6 = { status: 'pass', nonconformingOnDay: 0 };
+    getterInput.s4 = { status: 'pass', truncated: false, falsePasses: 0 };
+    expect(breaksForDay(getterInput)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(calls).toBe(0);
+  });
+
+  it('refuses revoked and throwing-trap Proxies with invalid-input', () => {
+    const { proxy, revoke } = Proxy.revocable(breaksInput(), {});
+    revoke();
+    expect(breaksForDay(proxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(throwsOnOwnKeys(breaksInput()))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('refuses __proto__, constructor and prototype own keys with invalid-input', () => {
+    expect(breaksForDay(polluted('__proto__', breaksInput()))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(polluted('constructor', breaksInput()))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(breaksForDay(polluted('prototype', breaksInput()))).toEqual({ ok: false, reason: 'invalid-input' });
+    const parsed: Record<string, unknown> = JSON.parse(JSON.stringify(breaksInput()));
+    expect(breaksForDay(polluted('constructor', parsed.s1 as Record<string, unknown>))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+});
+
+describe('createShadowRunConformanceContext + evaluateRunS6WithContext (per-run S6)', () => {
+  const AT = iso(DAY, 12);
+
+  function context(input: {
+    readonly day?: string;
+    readonly headMoves?: readonly MoveRecord[];
+    readonly headMovesIncompleteFor?: readonly number[];
+  }): ReturnType<typeof createShadowRunConformanceContext> {
+    return createShadowRunConformanceContext(input.day ?? DAY, input.headMoves ?? [], input.headMovesIncompleteFor ?? []);
+  }
+
+  it('judges a single conforming Tier 1 and a single conforming Tier 2 run as conforming with no aggregate floor', () => {
+    const ready = context({});
+    const tier1 = conforming(1, 1, AT);
+    const tier2 = conforming(2, 2, AT);
+    expect(ready).not.toBeNull();
+    if (ready === null) return;
+    expect(evaluateRunS6WithContext(tier1.run, tier1.merge as MergeRecord, ready)).toEqual({ kind: 'conforming' });
+    expect(evaluateRunS6WithContext(tier2.run, tier2.merge as MergeRecord, ready)).toEqual({ kind: 'conforming' });
+  });
+
+  it('judges a single run nonconforming with each S6 code, never the too-few-conforming-runs floor', () => {
+    const ready = context({});
+    if (ready === null) return;
+    const mergeOf = (fixture: Fixture): MergeRecord => fixture.merge as MergeRecord;
+    const gateBroken = dayBroken(1, (f) => f);
+    const reviewBroken = dayBroken(1, (f) => f);
+    const preMergeBroken = dayBroken(2, (f) => f);
+    const postedLate = dayBroken(1, (f) => f);
+    const cases: readonly [Fixture, ShadowNonconformanceCode][] = [
+      [withoutGate(gateBroken), 'gate-not-passed'],
+      [noCodeReview(reviewBroken), 'code-review-missing'],
+      [noPreMergeReceipt(preMergeBroken), 'pre-merge-missing'],
+      [premergeAt(postedLate, shifted(postedLate.merge?.atIso ?? AT, 1000)), 'premerge-not-posted-before-merge'],
+    ];
+    for (const [fixture, code] of cases) {
+      expect(evaluateRunS6WithContext(fixture.run, mergeOf(fixture), ready)).toEqual({ kind: 'nonconforming', code });
+    }
+    // merged-head-unlinked: the merge head is not the run head and no head move links them.
+    const unlinked = retarget(dayBroken(1, (f) => f), headFor(61));
+    expect(evaluateRunS6WithContext(unlinked.run, mergeOf(unlinked), ready)).toEqual({ kind: 'nonconforming', code: 'merged-head-unlinked' });
+    // stray-one-way-action: an open-pr intent while the state is gating, on a run whose head is linked.
+    const strayKey = oneWayKey(gateBroken.run.runId, 'open-pr', gateBroken.run.headOid, null);
+    const stray = extendJournal(dayBroken(1, (f) => f), [conductAt('gating', iso(DAY, 11)), intentAt(strayKey, iso(DAY, 11))]);
+    expect(evaluateRunS6WithContext(stray.run, mergeOf(stray), ready)).toEqual({ kind: 'nonconforming', code: 'stray-one-way-action' });
+  });
+
+  it('returns unknown with reason head-moves-incomplete for a run whose PR has no linkage path and is listed incomplete', () => {
+    const fixture = retarget(dayBroken(1, (f) => f), headFor(61));
+    const ready = context({ headMovesIncompleteFor: [fixture.run.pullRequest] });
+    if (ready === null) return;
+    expect(evaluateRunS6WithContext(fixture.run, fixture.merge as MergeRecord, ready)).toEqual({
+      kind: 'unknown',
+      reason: 'head-moves-incomplete',
+    });
+  });
+
+  it('links a run to its merge through a same-PR head-move chain under the pre-grouped context', () => {
+    const chain = hopChain(dayBroken(1, (f) => f).run.pullRequest, 3, iso(DAY, 15));
+    const base = retarget(dayBroken(1, (f) => f), chain.end);
+    const ready = context({ headMoves: chain.moves });
+    if (ready === null) return;
+    expect(evaluateRunS6WithContext(base.run, base.merge as MergeRecord, ready)).toEqual({ kind: 'conforming' });
+  });
+
+  it('returns null for a day that is not a real UTC calendar day', () => {
+    expect(createShadowRunConformanceContext('2026-02-30', [], [])).toBeNull();
+    expect(createShadowRunConformanceContext('not-a-day', [], [])).toBeNull();
+  });
+});
+
+describe('readShadowConformanceRunDetailed', () => {
+  const base = conforming(1, 1, iso(DAY, 12)).run;
+
+  function without(key: keyof RunRecord): Record<string, unknown> {
+    const copy: Record<string, unknown> = { ...base };
+    delete copy[key];
+    return copy;
+  }
+
+  function withField(key: string, value: unknown): Record<string, unknown> {
+    return { ...base, [key]: value };
+  }
+
+  it('reads a valid run back with its tier, receipts and journal', () => {
+    expect(readShadowConformanceRunDetailed(base)).toEqual({ ok: true, run: base });
+  });
+
+  it('distinguishes an absent or unknown tier as invalid-tier', () => {
+    expect(readShadowConformanceRunDetailed(without('tier'))).toEqual({ ok: false, reason: 'invalid-tier' });
+    expect(readShadowConformanceRunDetailed(withField('tier', 3))).toEqual({ ok: false, reason: 'invalid-tier' });
+    expect(readShadowConformanceRunDetailed(withField('tier', '1'))).toEqual({ ok: false, reason: 'invalid-tier' });
+    // tier is diagnosed before journal even when both are broken.
+    const both = without('tier');
+    delete both.journal;
+    expect(readShadowConformanceRunDetailed(both)).toEqual({ ok: false, reason: 'invalid-tier' });
+  });
+
+  it('distinguishes a missing or unreadable journal as unreadable-journal', () => {
+    expect(readShadowConformanceRunDetailed(without('journal'))).toEqual({ ok: false, reason: 'unreadable-journal' });
+    expect(readShadowConformanceRunDetailed(withField('journal', [{ kind: 'intent' }]))).toEqual({ ok: false, reason: 'unreadable-journal' });
+    expect(readShadowConformanceRunDetailed(withField('journal', 'not-a-list'))).toEqual({ ok: false, reason: 'unreadable-journal' });
+  });
+
+  it('distinguishes missing or malformed reviewReceipts as missing-review-receipts', () => {
+    expect(readShadowConformanceRunDetailed(without('reviewReceipts'))).toEqual({ ok: false, reason: 'missing-review-receipts' });
+    expect(readShadowConformanceRunDetailed(withField('reviewReceipts', [{ kind: 'code-review' }]))).toEqual({ ok: false, reason: 'missing-review-receipts' });
+  });
+
+  it('refuses a missing identity key and an extra key as invalid-input', () => {
+    expect(readShadowConformanceRunDetailed(without('runId'))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readShadowConformanceRunDetailed(withField('extra', 1))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('refuses hostile inputs without ever running a getter', () => {
+    for (const hostile of [null, undefined, 7, 'run', [], [base]]) {
+      expect(readShadowConformanceRunDetailed(hostile)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+    let calls = 0;
+    const getterRun: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(base)) {
+      if (key === 'tier') continue;
+      getterRun[key] = value;
+    }
+    Object.defineProperty(getterRun, 'tier', {
+      enumerable: true,
+      get() {
+        calls += 1;
+        return 1;
+      },
+    });
+    expect(readShadowConformanceRunDetailed(getterRun)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(calls).toBe(0);
+    const { proxy, revoke } = Proxy.revocable(base, {});
+    revoke();
+    expect(readShadowConformanceRunDetailed(proxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readShadowConformanceRunDetailed(throwsOnOwnKeys(base))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
+  it('refuses __proto__, constructor and prototype own keys as invalid-input', () => {
+    expect(readShadowConformanceRunDetailed(polluted('__proto__', { ...base } as Record<string, unknown>))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readShadowConformanceRunDetailed(polluted('constructor', { ...base } as Record<string, unknown>))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readShadowConformanceRunDetailed(polluted('prototype', { ...base } as Record<string, unknown>))).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+});
