@@ -273,6 +273,25 @@ describe('deriveFeatureProgress', () => {
     expect(reasonOf(derive(facts(), { options: { sinceIso: 'yesterday' } }))).toBe('invalid-since');
   });
 
+  it('refuses a scalar, array or null options value with hostile-facts', () => {
+    expect(reasonOf(derive(facts(), { options: 'x' as never }))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts(), { options: [] as never }))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts(), { options: null as never }))).toBe('hostile-facts');
+  });
+
+  it('refuses a non-string sinceIso and a scalar policy with hostile-facts', () => {
+    expect(reasonOf(derive(facts(), { options: { sinceIso: 5 } as never }))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts(), { policy: 'x' as never }))).toBe('hostile-facts');
+  });
+
+  it('refuses a plan whose featureSet is a string or lacks a string id and title with hostile-facts', () => {
+    const base = plan();
+    expect(reasonOf(derive(facts({ plans: [{ ...base, featureSet: 'web' } as never] })))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts({ plans: [{ ...base, featureSet: { id: 'web' } } as never] })))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts({ plans: [{ ...base, featureSet: { id: 1, title: 'Web' } } as never] })))).toBe('hostile-facts');
+    expect(reasonOf(derive(facts({ plans: [{ ...base, projectId: 7 } as never] })))).toBe('hostile-facts');
+  });
+
   // --- Honesty fields ------------------------------------------------------
 
   it('marks feature sets not-read with null percentage when any required source is unread', () => {

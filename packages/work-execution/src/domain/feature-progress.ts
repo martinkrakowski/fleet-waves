@@ -122,7 +122,34 @@ function factsShapeIsPlain(facts: unknown): facts is BoardFacts {
     if (!Array.isArray(record[key])) return false;
   }
   if (typeof record['slotBudget'] !== 'number' && record['slotBudget'] !== null) return false;
+  for (const plan of record['plans'] as readonly unknown[]) {
+    if (!planShapeIsPlain(plan)) return false;
+  }
   return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A plan's grouping fields must be the declared primitives: a runtime string
+ * `featureSet` or a non-string id/title is refused instead of grouping a row
+ * from undefined values. O(plans).
+ */
+function planShapeIsPlain(plan: unknown): boolean {
+  if (!isPlainRecord(plan)) return false;
+  if (typeof plan['projectId'] !== 'string' || typeof plan['planId'] !== 'string') return false;
+  const set = plan['featureSet'];
+  if (set === undefined || set === null) return true;
+  return isPlainRecord(set) && typeof set['id'] === 'string' && typeof set['title'] === 'string';
+}
+
+/** Policy and options must be plain records; `sinceIso` a string, null or absent. O(1). */
+function optionsShapeIsPlain(policy: unknown, options: unknown): boolean {
+  if (!isPlainRecord(policy) || !isPlainRecord(options)) return false;
+  const since = options['sinceIso'];
+  return since === undefined || since === null || typeof since === 'string';
 }
 
 /**
@@ -233,6 +260,9 @@ export function deriveFeatureProgress(
     snapshotHasPollutingKey(safePolicyValue, new Set<object>()) ||
     snapshotHasPollutingKey(safeOptionsValue, new Set<object>())
   ) {
+    return { ok: false, reason: 'hostile-facts' };
+  }
+  if (!optionsShapeIsPlain(safePolicyValue, safeOptionsValue)) {
     return { ok: false, reason: 'hostile-facts' };
   }
   if (!factsShapeIsPlain(snapshotValue)) {
