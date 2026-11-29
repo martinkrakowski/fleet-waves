@@ -13,7 +13,7 @@
  * paths, hosts, journal detail or error messages.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, type IsProxy } from '@fleet/shared';
 
 import {
   OrchestratorRequest,
@@ -47,6 +47,9 @@ import type {
   ReconcileOrchestratorRequestPort,
   ReconcileOrchestratorRequestResult,
 } from '../ports/in/ReconcileOrchestratorRequestPort.in-port.js';
+import type { OwnerNotificationPort } from '../ports/in/OwnerNotificationPort.in-port.js';
+import type { RecordAttentionItemPort } from '../ports/in/RecordAttentionItemPort.in-port.js';
+import { emitSavedRequestTransitionNotices } from './orchestrator-request-notices.js';
 
 export interface ReconcileOrchestratorRequestDependencies {
   readonly requestRepo: OrchestratorRequestRepositoryPort;
@@ -56,6 +59,12 @@ export interface ReconcileOrchestratorRequestDependencies {
   readonly clock: { readonly nowIso: () => string };
   readonly hashDigest: (canonical: string) => string;
   readonly mintEntryId: () => string;
+  /** Optional owner notification on a saved transition; its failure is never reconciliation's. */
+  readonly ownerNotification?: Pick<OwnerNotificationPort, 'notifyOwner'>;
+  /** The proxy detector the notice emitter reads saved records through; without it no notice is sent. */
+  readonly isProxy?: IsProxy;
+  /** Optional AM3b attention-item recording on a saved `stalled` transition; likewise best-effort. */
+  readonly recordAttentionItem?: Pick<RecordAttentionItemPort, 'recordAttentionItem'>;
 }
 
 /** The four kinds this use case enables (plan §3.6, O2c). */
@@ -753,6 +762,7 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
     });
     switch (saved.outcome) {
       case 'saved':
+        await this.emitTransitionNotices(saved.request);
         return { ok: true, record: saved.request };
       case 'unchanged':
         return { ok: true, record: saved.request };
@@ -766,6 +776,27 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
         return { ok: false, result: unknown(saved.code, requestId) };
       case 'unknown':
         return { ok: false, result: unknown(saved.code, requestId) };
+    }
+  }
+
+  /**
+   * Best-effort owner notification (and, on `stalled`, the AM3b attention
+   * item) after a request was actually saved. It never blocks or fails the
+   * reconciliation: a missing, suppressed, refused or throwing optional port
+   * is swallowed here, because persistence already succeeded.
+   */
+  private async emitTransitionNotices(request: OrchestratorRequestRecord): Promise<void> {
+    try {
+      const isProxy = this.deps?.isProxy;
+      if (isProxy === undefined) {
+        return;
+      }
+      await emitSavedRequestTransitionNotices(request, isProxy, {
+        ownerNotification: this.deps?.ownerNotification,
+        recordAttentionItem: this.deps?.recordAttentionItem,
+      });
+    } catch {
+      // A notice is never a reconciliation result.
     }
   }
 
