@@ -445,6 +445,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
       { read: async () => ({ state: 'halted', extra: true }) },
       { read: async () => 'clear' },
       { read: async () => null },
+      { read: async () => ['clear'] },
     ];
     for (const killallHalt of hostile) {
       const fx = stores();
