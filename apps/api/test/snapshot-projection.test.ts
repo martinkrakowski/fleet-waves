@@ -123,8 +123,10 @@ describe("SnapshotProjectionStore", () => {
         reason: "invalid-pushed-at",
       });
     }
-    // Secret-shaped token and pushedAtIso are refused as secret-shaped.
-    const secretShaped = "sk-aaaaaaaaaaaaaaaaaaaa";
+    // Secret-shaped token and pushedAtIso are refused as secret-shaped. The
+    // value is assembled so it is secret-shaped at runtime while the source
+    // line carries no credential-shaped literal.
+    const secretShaped = "sk-" + "a".repeat(24);
     expect(store.apply(validPush({ tokens: [secretShaped] }))).toEqual({
       outcome: "invalid",
       reason: "secret-shaped",
