@@ -164,10 +164,17 @@ describe("respondRunRead helper", () => {
     }
   });
 
-  it("actually-asserts: every response carries a fresh UUID-shaped operationId", async () => {
+  it("actually-asserts: every response carries a UUID-shaped operationId that is freshly generated per response", async () => {
     read = async () => ({ outcome: "listed" });
-    const res = await fetch(`${baseUrl}/v1/runs`);
-    const body = (await res.json()) as { operationId: string };
-    expect(body.operationId).toMatch(UUID_PATTERN);
+    const first = await fetch(`${baseUrl}/v1/runs`);
+    const second = await fetch(`${baseUrl}/v1/runs`);
+    const firstId = ((await first.json()) as { operationId: string }).operationId;
+    const secondId = ((await second.json()) as { operationId: string }).operationId;
+
+    expect(firstId).toMatch(UUID_PATTERN);
+    expect(secondId).toMatch(UUID_PATTERN);
+    // Separate responses must not share an operation id, proving the id is
+    // generated per response rather than returned from a constant.
+    expect(firstId, "responses must carry distinct operation ids").not.toBe(secondId);
   });
 });

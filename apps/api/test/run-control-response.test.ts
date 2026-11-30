@@ -105,6 +105,41 @@ describe("run-control response helpers", () => {
       }
     });
 
+    it("actually-asserts: accepts header and body ids at exactly 128 characters, the upper boundary, and rejects 129", async () => {
+      const boundary = "a".repeat(128);
+      const oneOver = `a${boundary}`.slice(0, 129);
+
+      // A 128-character header is accepted and takes precedence over the body.
+      const headerAtBoundary = await post(
+        "/probe/operation-id",
+        { operationId: "body-value" },
+        { "idempotency-key": boundary },
+      );
+      expect(headerAtBoundary.status).toBe(200);
+      expect(await headerAtBoundary.text()).toBe(boundary);
+
+      // A 129-character header is rejected and falls back to a valid body id.
+      const headerOver = await post(
+        "/probe/operation-id",
+        { operationId: "body-value" },
+        { "idempotency-key": oneOver },
+      );
+      expect(headerOver.status).toBe(200);
+      expect(await headerOver.text()).toBe("body-value");
+
+      // A 128-character body value is accepted as-is (header absent).
+      const bodyAtBoundary = await post("/probe/operation-id", { operationId: boundary });
+      expect(bodyAtBoundary.status).toBe(200);
+      expect(await bodyAtBoundary.text()).toBe(boundary);
+
+      // A 129-character body value is rejected and resolves to a fresh UUID.
+      const bodyOver = await post("/probe/operation-id", { operationId: oneOver });
+      expect(bodyOver.status).toBe(200);
+      const bodyOverId = await bodyOver.text();
+      expect(bodyOverId).toMatch(UUID_PATTERN);
+      expect(bodyOverId).not.toBe(oneOver);
+    });
+
     it("actually-asserts: falls back to a fresh UUID when header and body operationId are missing, blank, or over 128 characters", async () => {
       const overLongBody = `x${"y".repeat(128)}`;
       const overLongHeader = `x${"y".repeat(128)}`;
