@@ -204,13 +204,76 @@ describe("withRunActiveRefusal", () => {
         { listForRun: async () => [] } as never,
       );
       await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
-      const guard2 = withRunActiveRefusal(
+    }
+
+    // runJournal gets its own fixtures: each one is a valid runRepo shape, so
+    // a failure here can only come from runJournal's own `listForRun` check.
+    const accessorJournal: Record<string, unknown> = {};
+    Object.defineProperty(accessorJournal, "listForRun", {
+      get() {
+        throw new Error("port accessor getter must never be invoked");
+      },
+      enumerable: true,
+    });
+    const journalTail = { listForRun: async () => [] };
+    let deepJournal: object = journalTail;
+    for (let depth = 0; depth < 20; depth += 1) {
+      deepJournal = Object.create(deepJournal);
+    }
+    const invalidJournals: unknown[] = [null, "journal", 42, {}, accessorJournal, deepJournal];
+    for (const runJournal of invalidJournals) {
+      const guard = withRunActiveRefusal(
         stubUseCase({ outcome: "refused", reason: "not-prepared" }, calls),
         { list: async () => [] } as never,
-        runRepo as never,
+        runJournal as never,
       );
-      await expect(guard2.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
+      await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
     }
+    expect(calls).toEqual([]);
+  });
+
+  it("throws TypeError or RangeError for malformed runJournal.listForRun() results without invoking element getters", async () => {
+    const calls: string[] = [];
+    // Cost bound: MAX_LIVE_RUN_JOURNAL_ENTRIES = 100_000 bounds one run's
+    // journal (cancel-prepared-run-active.ts). MAX_RUN_ATTEMPT_IDS = 1_000
+    // bounds one run's attemptIds.
+    let elementGetterRan = false;
+    const withGetter = [conductEntry(RUN_A, "running")];
+    Object.defineProperty(withGetter, 0, {
+      get() {
+        elementGetterRan = true;
+        return conductEntry(RUN_A, "running");
+      },
+      enumerable: true,
+    });
+    const sparse = new Array(2);
+    sparse[1] = conductEntry(RUN_A, "running");
+    const badEntryLists: unknown[] = [
+      null,
+      "not-an-array",
+      42,
+      { length: 1, 0: conductEntry(RUN_A, "running") },
+      sparse,
+      withGetter,
+    ];
+    for (const entries of badEntryLists) {
+      const guard = makeGuard({
+        runs: [runRecord(RUN_A, [ATTEMPT_ID])],
+        listForRun: async () => entries,
+        calls,
+      });
+      await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
+    }
+    // MAX_LIVE_RUN_JOURNAL_ENTRIES (100_000) bounds one run's journal; the
+    // length check runs before any entry is read, so filler entries suffice.
+    const oversized = Array.from({ length: MAX_LIVE_RUN_JOURNAL_ENTRIES + 1 }, () => null);
+    const oversizedGuard = makeGuard({
+      runs: [runRecord(RUN_A, [ATTEMPT_ID])],
+      listForRun: async () => oversized,
+      calls,
+    });
+    await expect(oversizedGuard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(RangeError);
+    expect(elementGetterRan).toBe(false);
     expect(calls).toEqual([]);
   });
 
@@ -312,6 +375,12 @@ describe("withRunActiveRefusal", () => {
         record.attemptIds = [ATTEMPT_ID];
         return record;
       })(),
+      (() => {
+        // The own `attemptIds` accessor is refused without being read.
+        const record: Record<string, unknown> = { runId: RUN_A };
+        Object.defineProperty(record, "attemptIds", { get: getterThatMustNotRun, enumerable: true });
+        return record;
+      })(),
       runRecord(RUN_A, { length: 1, 0: ATTEMPT_ID }),
       runRecord(RUN_A, [ATTEMPT_ID, ""]),
     ];
@@ -320,19 +389,24 @@ describe("withRunActiveRefusal", () => {
       await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
     }
 
+    // Journal entries are copied getter-free. Each getter below is
+    // instrumented with a flag so the assertions prove it was never invoked,
+    // and the exact error type is asserted rather than any thrown error.
+    let kindGetterRan = false;
+    const accessorEntry: Record<string, unknown> = {};
+    Object.defineProperty(accessorEntry, "kind", {
+      get() {
+        kindGetterRan = true;
+        return "conduct";
+      },
+      enumerable: true,
+    });
     const badEntryLists: unknown[] = [
       [null],
       [[conductEntry(RUN_A, "running")]],
-      [
-        (() => {
-          const entry: Record<string, unknown> = {};
-          Object.defineProperty(entry, "kind", { get: getterThatMustNotRun, enumerable: true });
-          return entry;
-        })(),
-      ],
+      [accessorEntry],
       // An own reserved key (as JSON.parse produces) is refused.
       [JSON.parse('{"kind":"conduct","__proto__":{"polluted":true}}') as Record<string, unknown>],
-      [new Proxy({ kind: "conduct" }, { getOwnPropertyDescriptor() { throw new Error("trap"); } })],
     ];
     for (const entries of badEntryLists) {
       const guard = makeGuard({
@@ -340,8 +414,18 @@ describe("withRunActiveRefusal", () => {
         entriesFor: () => entries,
         calls,
       });
-      await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow();
+      await expect(guard.cancelPreparedAttempt(REQUEST)).rejects.toThrow(TypeError);
     }
+    // The Proxy's getOwnPropertyDescriptor trap error propagates exactly, which
+    // both asserts the named error and proves the trap was the failure point.
+    const trapError = new Error("getOwnPropertyDescriptor trap");
+    const trapGuard = makeGuard({
+      runs: [runRecord(RUN_A, [ATTEMPT_ID])],
+      entriesFor: () => [new Proxy({ kind: "conduct" }, { getOwnPropertyDescriptor() { throw trapError; } })],
+      calls,
+    });
+    await expect(trapGuard.cancelPreparedAttempt(REQUEST)).rejects.toBe(trapError);
+    expect(kindGetterRan).toBe(false);
     expect(calls).toEqual([]);
     // Known gap (not fixed in this tests-only lane): a run record may still
     // carry unrelated own accessors or own reserved keys; only 'runId' and
