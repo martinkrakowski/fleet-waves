@@ -124,6 +124,30 @@ const PARK_CLASSES: readonly string[] = [
   "step-refused",
   "other",
 ];
+/** The park reasons a parked record can carry (mirrors LANE_RUN_PARK_REASONS). */
+const PARK_REASONS: readonly string[] = [
+  "one-way-door",
+  "seat-plan-exhausted",
+  "blocker-after-round-2",
+  "ambiguous",
+  "artifacts-unsealed",
+  "cost-ceiling",
+  "ci-failed-no-rounds",
+  "branch-behind",
+  "review-seat-unavailable",
+  "halted",
+  "stop-unconfirmed",
+  "stop-refused",
+  "acceptance-rejected",
+  "step-refused",
+  "owner-merge",
+  "fix-no-progress",
+  "gate-infrastructure",
+];
+/** A base branch is `main` or `chain/<name>` of lowercase-dash segments. */
+const BASE_BRANCH_MAIN = /^main$/;
+const BASE_BRANCH_CHAIN = /^chain\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const BASE_BRANCH_MAX_LENGTH = 200;
 const KEY_KINDS: readonly string[] = [
   "step",
   "stop",
@@ -383,6 +407,21 @@ function parseSeatsByRole(value: unknown): RunSeatsByRoleView | undefined {
   return { "first-pass": firstPass, fix, review };
 }
 
+/**
+ * A declared base branch: the string `main`, or `chain/<name>` where name is
+ * one or more `[a-z0-9]+` segments separated by single dashes, at most 200
+ * characters. Anything else is `undefined`, never a default.
+ */
+function parseBaseBranchValue(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > BASE_BRANCH_MAX_LENGTH) {
+    return undefined;
+  }
+  if (BASE_BRANCH_MAIN.test(value) || BASE_BRANCH_CHAIN.test(value)) {
+    return value;
+  }
+  return undefined;
+}
+
 function parseParked(value: unknown): RunParkedView | null | undefined {
   if (value === null) {
     return null;
@@ -390,7 +429,7 @@ function parseParked(value: unknown): RunParkedView | null | undefined {
   if (!isRecord(value)) {
     return undefined;
   }
-  const reason = parseString(value.reason);
+  const reason = enumOf(value.reason, PARK_REASONS);
   const qualifier = parseNullableString(value.qualifier);
   const parkedFrom = enumOf(value.parkedFrom, RUN_STATES) as
     | RunState
@@ -515,7 +554,7 @@ function parseCardScalars(
   | null {
   const runId = parseString(value.runId);
   const workOrderId = parseString(value.workOrderId);
-  const baseBranch = parseString(value.baseBranch);
+  const baseBranch = parseBaseBranchValue(value.baseBranch);
   const seatPlanRef = parseString(value.seatPlanRef);
   if (
     runId === undefined ||

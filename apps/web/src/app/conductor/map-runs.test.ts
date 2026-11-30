@@ -75,6 +75,13 @@ function detailEnvelope(): unknown {
   };
 }
 
+function detailEnvelopeWithRun(run: unknown): unknown {
+  const envelope = detailEnvelope() as Record<string, unknown>;
+  const result = envelope.result as Record<string, unknown>;
+  result.run = run;
+  return envelope;
+}
+
 describe("parseRunsBoardEnvelope", () => {
   it("lists a well-formed board", () => {
     const parsed = parseRunsBoardEnvelope(boardEnvelope());
@@ -161,6 +168,32 @@ describe("parseRunsBoardEnvelope", () => {
     const extra = { ...CARD, brandNewField: 42 };
     const parsed = parseRunsBoardEnvelope(boardEnvelope([extra]));
     expect(parsed?.kind).toBe("listed");
+  });
+
+  it("refuses an unknown park reason", () => {
+    const badReason = {
+      ...CARD,
+      parked: {
+        reason: "weather",
+        qualifier: null,
+        parkedFrom: "running",
+        questionId: null,
+        findingCount: null,
+        class: "blocker",
+      },
+    };
+    expect(parseRunsBoardEnvelope(boardEnvelope([badReason]))).toBeNull();
+    expect(parseRunDetailEnvelope(detailEnvelopeWithRun(badReason))).toBeNull();
+  });
+
+  it("refuses an invalid baseBranch", () => {
+    for (const baseBranch of ["", "MAIN", "feature/x", "chain//", "chain/A-B", "main ", "chain/a--b"]) {
+      const bad = { ...CARD, baseBranch };
+      expect(parseRunsBoardEnvelope(boardEnvelope([bad]))).toBeNull();
+      expect(parseRunDetailEnvelope(detailEnvelopeWithRun(bad))).toBeNull();
+    }
+    const chain = { ...CARD, baseBranch: "chain/alpha-beta" };
+    expect(parseRunsBoardEnvelope(boardEnvelope([chain]))?.kind).toBe("listed");
   });
 
   it("refuses a malformed halt marker", () => {

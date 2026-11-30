@@ -42,6 +42,8 @@ export function RunBoard({
   const grouped = groupRunsByColumn(runs);
   const shown = columnRuns(grouped, columnFilter);
   const emptyMessage = formatEmptyBoardMessage(runs.length, shown.length);
+  const visibleColumns: readonly BoardColumn[] =
+    columnFilter === "all" ? BOARD_COLUMNS : [columnFilter];
 
   return (
     <section className={styles.runBoardSection} aria-label="Run board">
@@ -71,7 +73,7 @@ export function RunBoard({
         <EmptyState title={emptyMessage} />
       ) : (
         <div className={styles.runBoard}>
-          {BOARD_COLUMNS.map((column) => (
+          {visibleColumns.map((column) => (
             <div key={column} className={styles.runBoardColumn}>
               <h3 className={styles.runBoardColumnTitle}>
                 {columnTitle(column)}
