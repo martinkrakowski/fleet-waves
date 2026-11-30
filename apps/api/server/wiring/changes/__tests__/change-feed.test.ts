@@ -4,7 +4,6 @@ import {
   type ChangeSignalLike,
   type FileStamp,
 } from '../change-feed.js';
-import { OwnerItem, OwnerItemRepositoryAdapter } from '@fleet/operator-coordination';
 
 function stamp(overrides: Partial<FileStamp> = {}): FileStamp {
   return {
@@ -242,6 +241,7 @@ describe('ChangeFeed', () => {
 
 describe('ChangeFeed owner-item signals', () => {
   it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', async () => {
+    const { OwnerItem, OwnerItemRepositoryAdapter } = await import('@fleet/operator-coordination');
     const feed = new ChangeFeed({ streamId: 'stream' });
     const adapter = new OwnerItemRepositoryAdapter({ changeSignal: feed });
     const opened = OwnerItem.open(
