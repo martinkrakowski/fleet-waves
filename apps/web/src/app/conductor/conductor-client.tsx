@@ -14,6 +14,7 @@ import { useAutoRefresh } from "../lanes/use-auto-refresh";
 import { CapGauge } from "./components/cap-gauge";
 import { ConcurrencyStrip } from "./components/concurrency-strip";
 import { PassList } from "./components/pass-list";
+import { RunBoard } from "./components/run-board";
 import { ScheduleBoard } from "./components/schedule-board";
 import { SessionStrip } from "./components/session-strip";
 import styles from "./conductor.module.css";
@@ -36,6 +37,9 @@ function actions(data: ConductorData, liveCount: number): ReactNode {
   if (data.view === "error") {
     return <RouteChip variant="gap">error · not read</RouteChip>;
   }
+  if (data.view === "unknown") {
+    return <RouteChip variant="gap">unknown · not read</RouteChip>;
+  }
   return <RouteChip variant="gap">not configured · not read</RouteChip>;
 }
 
@@ -43,6 +47,13 @@ function unreadBanner(data: ConductorData): ReactNode {
   if (data.view === "error") {
     return (
       <Banner tone="danger" title="Read failed">
+        <p>{data.reason}</p>
+      </Banner>
+    );
+  }
+  if (data.view === "unknown") {
+    return (
+      <Banner tone="warn" title="Run store unreadable">
         <p>{data.reason}</p>
       </Banner>
     );
@@ -92,6 +103,14 @@ export function ConductorClient({ data }: { data: ConductorData }) {
             <p>The run list below is still shown, read-only.</p>
           </Banner>
         ) : null}
+        {schedule.driverLeaseLapsed === true ? (
+          <Banner tone="warn" title="Driver lease lapsed">
+            <p>
+              The driver lease has lapsed: the lists below were not refreshed
+              by the driver, read-only.
+            </p>
+          </Banner>
+        ) : null}
         <CapGauge admission={schedule.admission} />
         <div className={styles.tools}>
           <Select
@@ -111,6 +130,7 @@ export function ConductorClient({ data }: { data: ConductorData }) {
           </Select>
         </div>
         {scheduleList(schedule, rows)}
+        <RunBoard runs={data.runs} runsTruncated={data.runsTruncated} />
         <SessionStrip
           marks={schedule.sessionStarts}
           truncated={schedule.truncated}
