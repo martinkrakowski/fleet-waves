@@ -278,18 +278,14 @@ describe("withRunActiveRefusal", () => {
     const { runRepo } = makeRepos([]);
 
     // Invalid attemptId: empty or a polluting key.
-    await expect(
-      withRunActiveRefusal(useCase, runRepo, validJournal).cancelPreparedAttempt({
-        attemptId: "",
-        nowIso: NOW_ISO,
-      }),
-    ).rejects.toThrow(TypeError);
-    await expect(
-      withRunActiveRefusal(useCase, runRepo, validJournal).cancelPreparedAttempt({
-        attemptId: "__proto__",
-        nowIso: NOW_ISO,
-      }),
-    ).rejects.toThrow(TypeError);
+    for (const badAttemptId of ["", "__proto__", "constructor", "prototype"]) {
+      await expect(
+        withRunActiveRefusal(useCase, runRepo, validJournal).cancelPreparedAttempt({
+          attemptId: badAttemptId,
+          nowIso: NOW_ISO,
+        }),
+      ).rejects.toThrow(TypeError);
+    }
 
     // runRepo.list() results that are not plain dense arrays.
     const sparse: unknown[] = [makeRun(RUN_ID, [ATTEMPT_ID])];
@@ -333,12 +329,51 @@ describe("withRunActiveRefusal", () => {
       sparseAttemptIds,
       [""],
       ["__proto__"],
+      ["constructor"],
+      ["prototype"],
     ]) {
       const { runRepo: badRepo } = makeRepos([makeRun(RUN_ID, badAttemptIds)]);
       await expect(
         withRunActiveRefusal(useCase, badRepo, validJournal).cancelPreparedAttempt(REQUEST),
       ).rejects.toThrow(TypeError);
     }
+
+    // An accessor-valued run.attemptIds is refused and its getter is never run.
+    let attemptIdsGetterRuns = 0;
+    const accessorAttemptIdsRun: Record<string, unknown> = { runId: RUN_ID };
+    Object.defineProperty(accessorAttemptIdsRun, "attemptIds", {
+      enumerable: true,
+      get() {
+        attemptIdsGetterRuns += 1;
+        return [ATTEMPT_ID];
+      },
+    });
+    const { runRepo: accessorAttemptIdsRepo } = makeRepos([accessorAttemptIdsRun]);
+    await expect(
+      withRunActiveRefusal(useCase, accessorAttemptIdsRepo, validJournal).cancelPreparedAttempt(
+        REQUEST,
+      ),
+    ).rejects.toThrow(TypeError);
+    expect(attemptIdsGetterRuns).toBe(0);
+
+    // An attemptIds element accessor is refused and never invoked.
+    let attemptElementGetterRuns = 0;
+    const getterAttemptIds: unknown[] = [];
+    getterAttemptIds.length = 1;
+    Object.defineProperty(getterAttemptIds, 0, {
+      enumerable: true,
+      get() {
+        attemptElementGetterRuns += 1;
+        return ATTEMPT_ID;
+      },
+    });
+    const { runRepo: getterAttemptIdsRepo } = makeRepos([makeRun(RUN_ID, getterAttemptIds)]);
+    await expect(
+      withRunActiveRefusal(useCase, getterAttemptIdsRepo, validJournal).cancelPreparedAttempt(
+        REQUEST,
+      ),
+    ).rejects.toThrow(TypeError);
+    expect(attemptElementGetterRuns).toBe(0);
 
     // Oversized attemptIds: 1001 entries exceeds MAX_RUN_ATTEMPT_IDS (1_000),
     // a RangeError rather than a TypeError. (The other scan bounds,
@@ -355,6 +390,38 @@ describe("withRunActiveRefusal", () => {
     expect(MAX_RUN_ATTEMPT_IDS).toBe(1_000);
     expect(MAX_LIVE_RUN_SCAN_RUNS).toBe(10_000);
     expect(MAX_LIVE_RUN_JOURNAL_ENTRIES).toBe(100_000);
+
+    // Malformed runJournal.listForRun() results: non-array, array-like,
+    // a hole, or an element accessor (never invoked) — TypeError each.
+    const sparseJournal: unknown[] = [conductEntry(RUN_ID, "running")];
+    sparseJournal.length = 2; // a hole at index 1
+    let journalElementGetterRuns = 0;
+    const getterJournal: unknown[] = [];
+    getterJournal.length = 1;
+    Object.defineProperty(getterJournal, 0, {
+      enumerable: true,
+      get() {
+        journalElementGetterRuns += 1;
+        return conductEntry(RUN_ID, "running");
+      },
+    });
+    const { runRepo: matchingRepo, runJournal: validJournalForMalformed } = makeRepos(
+      [makeRun(RUN_ID, [ATTEMPT_ID])],
+    );
+    for (const badJournal of [
+      undefined,
+      null,
+      "nope",
+      { length: 1, 0: conductEntry(RUN_ID, "running") }, // array-like
+      sparseJournal,
+      getterJournal,
+    ]) {
+      const journal = asJournal({ listForRun: async () => badJournal });
+      await expect(
+        withRunActiveRefusal(useCase, matchingRepo, journal).cancelPreparedAttempt(REQUEST),
+      ).rejects.toThrow(TypeError);
+    }
+    expect(journalElementGetterRuns).toBe(0);
   });
 
   it("refuses malformed required fields and journal entries without invoking getters", async () => {
