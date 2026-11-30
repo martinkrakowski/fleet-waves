@@ -107,6 +107,7 @@ describe("run-control response helpers", () => {
 
     it("actually-asserts: falls back to a fresh UUID when header and body operationId are missing, blank, or over 128 characters", async () => {
       const overLongBody = `x${"y".repeat(128)}`;
+      const overLongHeader = `x${"y".repeat(128)}`;
       const supplied = [overLongBody, 42, true, null, "   ", undefined];
 
       for (const bodyValue of supplied) {
@@ -119,6 +120,26 @@ describe("run-control response helpers", () => {
           overLongBody,
         );
       }
+
+      // Combined fallback: an invalid header together with an invalid body
+      // value still resolves to a fresh UUID, never to either invalid input.
+      const combined = await post("/probe/operation-id", { operationId: "   " }, {
+        "idempotency-key": overLongHeader,
+      });
+      expect(combined.status).toBe(200);
+      const combinedId = await combined.text();
+      expect(combinedId).toMatch(UUID_PATTERN);
+      expect(combinedId).not.toBe(overLongHeader);
+
+      // Two calls with the same fully-invalid inputs each produce a distinct
+      // freshly generated id, proving the id is generated rather than reused.
+      const first = await post("/probe/operation-id", { operationId: 42 });
+      const second = await post("/probe/operation-id", { operationId: 42 });
+      const firstId = await first.text();
+      const secondId = await second.text();
+      expect(firstId).toMatch(UUID_PATTERN);
+      expect(secondId).toMatch(UUID_PATTERN);
+      expect(firstId, "two fallback resolutions must not share an id").not.toBe(secondId);
 
       // A valid body value is used as-is, never replaced by a fresh UUID.
       const valid = await post("/probe/operation-id", { operationId: "body-op" });
