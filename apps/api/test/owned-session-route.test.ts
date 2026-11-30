@@ -175,6 +175,12 @@ describe("ownedSessionRoute", () => {
     const consoleError = vi
       .spyOn(console, "error")
       .mockImplementation(() => {});
+    const getterInvocations = {
+      statusCode: 0,
+      message: 0,
+      name: 0,
+      getPrototypeOf: 0,
+    };
     const cases: unknown[] = [
       new Error("secret /private/path"),
       null,
@@ -182,12 +188,15 @@ describe("ownedSessionRoute", () => {
       {
         // Getters must never run: the envelope reads own data descriptors only.
         get statusCode(): number {
+          getterInvocations.statusCode += 1;
           throw new Error("statusCode getter ran");
         },
         get message(): string {
+          getterInvocations.message += 1;
           throw new Error("message getter ran");
         },
         get name(): string {
+          getterInvocations.name += 1;
           throw new Error("name getter ran");
         },
       },
@@ -195,6 +204,7 @@ describe("ownedSessionRoute", () => {
         {},
         {
           getPrototypeOf(): object {
+            getterInvocations.getPrototypeOf += 1;
             throw new Error("getPrototypeOf trap ran");
           },
         },
@@ -210,11 +220,19 @@ describe("ownedSessionRoute", () => {
         code: "INTERNAL_ERROR",
         result: null,
       });
+      expect(getterInvocations.statusCode).toBe(0);
+      expect(getterInvocations.message).toBe(0);
+      expect(getterInvocations.name).toBe(0);
       for (const call of consoleError.mock.calls) {
         expect(call.join(" ")).not.toContain("secret");
         expect(call.join(" ")).not.toContain("/private/path");
       }
     }
+    // Unlike the own-property getters, a `getPrototypeOf` trap is allowed to
+    // run: the envelope invokes it only inside try/catch (isErrorInstance and
+    // safeErrorName) and tolerates the throw. Prove both halves: the trap ran
+    // and the request still completed with the safe 500 envelope above.
+    expect(getterInvocations.getPrototypeOf).toBeGreaterThan(0);
     consoleError.mockRestore();
   });
 
