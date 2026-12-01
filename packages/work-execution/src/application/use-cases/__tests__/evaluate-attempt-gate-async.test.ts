@@ -238,6 +238,30 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(gate.requests[0]?.knownJobs).toEqual([JOB]);
   });
 
+  it('journalled jobs accumulate: a job that finished while another is pending is still passed back as known', async () => {
+    const journal = new Journal();
+    const second: GateJobRecord = { ...JOB, jobRef: 'a'.repeat(24) + '-c1', key: 'd'.repeat(64) };
+    const requests: EvaluateGatePredicatesRequest[] = [];
+    const answers: EvaluateGatePredicatesResult[] = [
+      { outcome: 'pending', jobs: [JOB] },
+      // The first job has ended; only the second is still running, so only it is reported.
+      { outcome: 'pending', jobs: [second] },
+      { outcome: 'evaluated', results: PASS },
+    ];
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        requests.push(request);
+        return answers[requests.length - 1] as EvaluateGatePredicatesResult;
+      },
+    };
+    const useCase = useCaseOver(journal, gate);
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+    // The third call polls both: the ended job's authenticated result is read again from its directory, never re-run.
+    expect(requests[2]?.knownJobs).toEqual([JOB, second]);
+  });
+
   it('never opts a caller in that did not ask: no jobKey is sent and the gate runs to a decided verdict', async () => {
     const journal = new Journal();
     const gate = new ScriptedGate(5);
