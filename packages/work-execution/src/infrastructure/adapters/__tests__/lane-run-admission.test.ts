@@ -1774,6 +1774,7 @@ describe('LaneRunAdmissionAdapter admission serialization (B3)', () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
       const reservation = reservationFixture(request.attemptId, {
         slotIndex: Number(request.attemptId.split('-').pop()),
+        workOrderId: request.workOrderId,
         worktreePath: WORKTREE_ROOT + '/' + request.attemptId,
       });
       await harness.executionJournal.saveCapacityReservation(reservation);
