@@ -182,7 +182,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(journal.entries.filter(isResult)).toHaveLength(3);
   });
 
-  it('keeps an unfinished intent without journalled jobs unknown, as before', async () => {
+  it('a restart between starting a job and journalling it resumes under the same key (the start is idempotent)', async () => {
     const journal = new Journal();
     await journal.appendJournalEntry({
       id: `attempt-1:accept:${HEAD}:0`,
@@ -197,6 +197,28 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     });
     const gate = new ScriptedGate(0);
     const result = await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST);
+    expect(result.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(1);
+    expect(gate.requests[0]?.knownJobs).toEqual([]);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter(isResult)).toHaveLength(3);
+  });
+
+  it('a caller that did not opt in still reads an unfinished intent as unknown, as before', async () => {
+    const journal = new Journal();
+    await journal.appendJournalEntry({
+      id: `attempt-1:accept:${HEAD}:0`,
+      attemptId: 'attempt-1',
+      workOrderId: 'wo-1',
+      action: 'accept',
+      baseCommit: BASE,
+      recordedAtIso: NOW,
+      sessionId: 'session-1',
+      status: 'intent-recorded',
+      detail: 'gate: 3 predicates for head ' + HEAD,
+    });
+    const gate = new ScriptedGate(0);
+    const result = await useCaseOver(journal, gate).evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: HEAD });
     expect(result.verdict).toBe('unknown');
     expect(gate.requests).toHaveLength(0);
   });

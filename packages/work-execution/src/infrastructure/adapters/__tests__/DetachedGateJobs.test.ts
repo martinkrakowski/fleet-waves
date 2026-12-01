@@ -94,6 +94,26 @@ describe('DetachedGateJobs', () => {
     }
   }, 15_000);
 
+  it('two concurrent starters run the job once, and neither reports an error while the record is written', async () => {
+    const counter = join(root, 'starts');
+    const argv = ['sh', '-c', `echo x >> "${counter}"; sleep 2`];
+    const [one, two, three] = await Promise.all([jobs.poll(request(argv)), jobs.poll(request(argv)), jobs.poll(request(argv))]);
+    expect([one.state, two.state, three.state]).toEqual(['running', 'running', 'running']);
+    await sleep(200);
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 15_000);
+
+  it('the job ends itself at its deadline even when nobody polls again', async () => {
+    const sentinel = join(root, 'survived');
+    const argv = ['sh', '-c', `sleep 4; touch "${sentinel}"`];
+    expect((await jobs.poll(request(argv, { timeoutMs: 1000 }))).state).toBe('running');
+    await sleep(5500);
+    expect(readdirSync(root)).not.toContain('survived');
+    // The next poll reports the typed timeout, not a pass.
+    const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs: 1000 }));
+    expect(done.state === 'done' && done.run.errorCode).toBe('timeout');
+  }, 20_000);
+
   it('treats a journalled job whose directory is gone as lost and starts nothing', async () => {
     const done = await jobs.poll(request(['sh', '-c', 'touch "' + join(root, 'ran') + '"'], { mode: 'read' }));
     expect(done.state).toBe('done');

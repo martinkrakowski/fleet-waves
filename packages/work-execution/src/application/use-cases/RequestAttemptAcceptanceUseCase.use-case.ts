@@ -161,20 +161,17 @@ function gatePassed(results: readonly GatePredicateResult[]): GateVerdict {
 
 /**
  * The detached gate jobs a run journalled (`<prefix>job:<ref>`), parsed from
- * untrusted stored detail. `recorded` is true once any job entry exists, even
- * one that carries no usable record (the `queued` marker).
+ * untrusted stored detail; a malformed entry carries no job to poll.
  */
 function readJournalledGateJobs(
   entries: readonly ActionJournalEntryRecord[],
   prefix: string,
-): { readonly recorded: boolean; readonly jobs: readonly GateJobRecord[] } {
+): readonly GateJobRecord[] {
   const jobs: GateJobRecord[] = [];
-  let recorded = false;
   for (const entry of entries) {
     if (typeof entry.id !== 'string' || !entry.id.startsWith(prefix + 'job:')) {
       continue;
     }
-    recorded = true;
     try {
       const parsed: unknown = JSON.parse(String(entry.detail));
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -194,10 +191,10 @@ function readJournalledGateJobs(
         }
       }
     } catch {
-      // A malformed record is still a recorded job entry; it carries no job to poll.
+      // A malformed record carries no job to poll.
     }
   }
-  return { recorded, jobs };
+  return jobs;
 }
 
 function gateUnknown(reason: string): GateVerdict {
@@ -1220,10 +1217,13 @@ export class RequestAttemptAcceptanceUseCase
     if (storedBefore.kind === 'completed') {
       return storedBefore.verdict;
     }
-    // ASYNC-GATE: an intent whose detached jobs were journalled is a gate still
-    // running, not an unfinished one: the same call polls those jobs again.
+    // ASYNC-GATE: a caller that accepts `pending` resumes an unfinished intent
+    // by asking the gate again under the same key. The adapter's job start is
+    // idempotent (an existing job is polled, never started twice), so this is
+    // safe whether or not the jobs were journalled before a restart; the
+    // journalled records only add the lost-job and unreachable-host handling.
     const knownJobs = allowPending ? readJournalledGateJobs(priorEntries, gateRunPrefix(id, candidateHeadSha, effectiveRun)) : null;
-    const resuming = storedBefore.kind === 'incomplete' && knownJobs !== null && knownJobs.recorded;
+    const resuming = storedBefore.kind === 'incomplete' && allowPending;
     if (storedBefore.kind === 'incomplete' && !resuming) {
       return gateUnknown(storedBefore.reason);
     }
@@ -1284,7 +1284,7 @@ export class RequestAttemptAcceptanceUseCase
 
       const gateResult = await gatePort.evaluateGatePredicates({
         ...(allowPending
-          ? { jobKey: gateKey, knownJobs: knownJobs === null ? [] : knownJobs.jobs }
+          ? { jobKey: gateKey, knownJobs: knownJobs ?? [] }
           : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
@@ -1298,9 +1298,7 @@ export class RequestAttemptAcceptanceUseCase
         // The jobs are journalled once each (a repeat collides and is ignored);
         // no predicate result and no verdict is journalled until they end.
         const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
-        const records = gateResult.jobs.length === 0
-          ? [{ ref: 'queued', detail: '[]' }]
-          : gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: JSON.stringify(job) }));
+        const records = gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: JSON.stringify(job) }));
         for (const record of records) {
           try {
             await journal.appendJournalEntry({
