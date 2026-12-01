@@ -57,6 +57,73 @@ describe.each(['memory', 'file'] as const)('LaneRunRepositoryAdapter (%s)', (mod
     }
   });
 
+  describe('verifyFence', () => {
+    const RUN = validRun().runId;
+    const TOKEN = { holderId: ACQUIRE.holderId, fence: 1 };
+    async function withLease(): Promise<void> {
+      await adapter.create(validRun());
+      expect((await adapter.acquireLease(RUN, ACQUIRE)).outcome).toBe('saved');
+    }
+
+    it('accepts the current token and verifies in-memory or on-disk runs alike', async () => {
+      await withLease();
+      expect(await adapter.verifyFence(RUN, TOKEN, NOW)).toBeNull();
+    });
+
+    it('refuses malformed and throwing tokens as invalid-token', async () => {
+      await withLease();
+      const throwing = new Proxy({}, { ownKeys: () => { throw new Error('boom'); } });
+      const accessor = Object.defineProperty({ holderId: TOKEN.holderId }, 'fence', {
+        enumerable: true,
+        get: () => 1,
+      });
+      for (const bad of [null, undefined, 'x', 7, [], {}, { holderId: 'a', fence: 0 }, accessor, throwing]) {
+        expect(await adapter.verifyFence(RUN, bad, NOW)).toBe('invalid-token');
+      }
+    });
+
+    it('refuses stale fence after takeover', async () => {
+      await withLease();
+      await adapter.releaseLease(RUN, { ...HOLD, nowIso: NOW });
+      const taken = await adapter.acquireLease(RUN, {
+        holderId: 'driver-other', observedFence: 1, leaseUntilIso: IN_2_MIN, nowIso: IN_2_MIN.replace(':02:', ':01:'),
+      });
+      expect(taken.outcome).toBe('saved');
+      expect(await adapter.verifyFence(RUN, TOKEN, '2026-10-27T10:01:30.000Z')).toBe('stale-fence');
+    });
+
+    it('refuses fence-ahead token', async () => {
+      await withLease();
+      expect(await adapter.verifyFence(RUN, { ...TOKEN, fence: 2 }, NOW)).toBe('fence-ahead');
+    });
+
+    it('refuses holder-mismatch', async () => {
+      await withLease();
+      expect(await adapter.verifyFence(RUN, { holderId: 'driver-other', fence: 1 }, NOW)).toBe('holder-mismatch');
+    });
+
+    it('refuses expired lease and malformed nowIso', async () => {
+      await withLease();
+      expect(await adapter.verifyFence(RUN, TOKEN, IN_2_MIN)).toBe('lease-expired');
+      expect(await adapter.verifyFence(RUN, TOKEN, 'not-a-time')).toBe('lease-expired');
+    });
+
+    it('refuses missing run, missing store file, or null lease as no-lease', async () => {
+      expect(await adapter.verifyFence(RUN, TOKEN, NOW)).toBe('no-lease');
+      await adapter.create(validRun());
+      expect(await adapter.verifyFence(RUN, TOKEN, NOW)).toBe('no-lease');
+      for (const bad of ['', '   ', null, 5]) {
+        expect(await adapter.verifyFence(bad as never, TOKEN, NOW)).toBe('no-lease');
+      }
+    });
+
+    it('does not read a run through another adapter instance in memory mode', async () => {
+      await withLease();
+      const other = new LaneRunRepositoryAdapter(isFile ? { stateDir: path.join(tempDir, 'missing') } : {});
+      expect(await other.verifyFence(RUN, TOKEN, NOW)).toBe('no-lease');
+    });
+  });
+
   it('create stores VALID and refuses duplicates, bad revisions, leases and unknown keys', async () => {
     expect(await adapter.create(validRun())).toEqual({ outcome: 'saved', record: validRun() });
     expect(await adapter.create(validRun())).toEqual({ outcome: 'refused', reason: 'run-exists' });
@@ -559,5 +626,46 @@ describe('LaneRunRepositoryAdapter file read-back, quarantine and file name', ()
     expect(() => new LaneRunRepositoryAdapter({ stateDir: tempDir, fileName: '../x.json' })).toThrow(
       /unsafe state file name/,
     );
+  });
+});
+
+describe('LaneRunRepositoryAdapter verifyFence on an unreadable store', () => {
+  let tempDir: string;
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-lane-run-repo-verify-'));
+  });
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+  const TOKEN = { holderId: ACQUIRE.holderId, fence: 1 };
+
+  it('returns no-lease-readable on unreadable store without quarantining', async () => {
+    const target = path.join(tempDir, 'lane-runs.json');
+    const bad = [
+      'not json at all',
+      JSON.stringify([{ ...validRun(), schemaVersion: 99 }]),
+    ];
+    for (const body of bad) {
+      await fs.writeFile(target, body, 'utf8');
+      const adapter = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+      expect(await adapter.verifyFence(validRun().runId, TOKEN, NOW)).toBe('no-lease-readable');
+      expect(await fs.readFile(target, 'utf8')).toBe(body);
+      expect(await fs.readdir(tempDir)).toEqual(['lane-runs.json']);
+    }
+    // A malformed token is refused first, even on an unreadable store.
+    expect(await new LaneRunRepositoryAdapter({ stateDir: tempDir }).verifyFence(validRun().runId, null, NOW))
+      .toBe('invalid-token');
+  });
+
+  it('returns no-lease-readable for a symlink or a non-regular store file', async () => {
+    const target = path.join(tempDir, 'lane-runs.json');
+    const real = path.join(tempDir, 'real.json');
+    await fs.writeFile(real, '[]', 'utf8');
+    await fs.symlink(real, target);
+    const adapter = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    expect(await adapter.verifyFence(validRun().runId, TOKEN, NOW)).toBe('no-lease-readable');
+    await fs.rm(target);
+    await fs.mkdir(target);
+    expect(await adapter.verifyFence(validRun().runId, TOKEN, NOW)).toBe('no-lease-readable');
   });
 });
