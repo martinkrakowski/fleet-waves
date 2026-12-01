@@ -314,8 +314,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Global cap first, then owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
-   * that lists `excludeAttemptId` is excluded. A parked run whose PR has
-   * merged stays in the cap count but is dropped from the overlap candidates.
+   * that lists `excludeAttemptId` is excluded. A parked run counts against
+   * neither the global nor the project cap; it stays an overlap candidate (it
+   * still holds its files) unless its PR has merged.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
    */
