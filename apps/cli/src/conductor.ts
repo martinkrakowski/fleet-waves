@@ -1743,7 +1743,7 @@ async function runCommand(
         // records, so the root is emitted whenever the run is already terminal).
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
-        await maybeSweepWorktrees('live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+        await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
         return { stop: false };
       },
     });
