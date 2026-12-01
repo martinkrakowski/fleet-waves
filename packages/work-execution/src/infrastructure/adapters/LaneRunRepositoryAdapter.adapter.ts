@@ -55,6 +55,7 @@ import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
   inspectVersionedRecordListBytes,
+  readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
   StateFileUnknownVersionError,
@@ -395,23 +396,30 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
     const records = new Map<string, LaneRunRecord>();
     const noWrite = mode === 'peek' || this.options.readOnly === true;
     let buffer: Buffer;
-    try {
-      if (noWrite) {
-        const info = await fs.lstat(target);
-        if (!info.isFile()) {
-          throw new StateFileUnreadableReadOnlyError(target, 'not a regular file');
-        }
-      }
-      buffer = await fs.readFile(target);
-    } catch (error: unknown) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { code?: string }).code === 'ENOENT'
-      ) {
+    if (noWrite) {
+      // One bounded, no-follow read: a symlink, a non-regular file or an
+      // oversized file is unreadable, and nothing is ever quarantined.
+      const bounded = await readBoundedStoreBytes(target);
+      if (bounded.status === 'missing') {
         return records;
       }
-      throw error;
+      if (bounded.status !== 'ok') {
+        throw new StateFileUnreadableReadOnlyError(target, bounded.status);
+      }
+      buffer = bounded.bytes;
+    } else {
+      try {
+        buffer = await fs.readFile(target);
+      } catch (error: unknown) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          (error as { code?: string }).code === 'ENOENT'
+        ) {
+          return records;
+        }
+        throw error;
+      }
     }
     const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
     if (inspection.status === 'unknown-version') {

@@ -286,10 +286,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     // entry recorded under a mark that did not rise.
     // A v1 sidecar migrates to v2 on any accepted append.
     if (mark.version === 1 || token.fence > mark.currentMark) {
-      await writeJsonAtomically(`${target}.fence.json`, {
+      const next = {
         version: 2,
         runs: { ...mark.runs, [runId]: Math.max(token.fence, mark.currentMark) },
-      });
+      };
+      // Never write a sidecar the reader would refuse for size.
+      if (Buffer.byteLength(JSON.stringify(next), 'utf8') + 1 > FENCE_MARK_MAX_BYTES) {
+        return fenceRefusal('fence-mark-full');
+      }
+      await writeJsonAtomically(`${target}.fence.json`, next);
     }
     entries.push(stamped);
     await writeJsonAtomically(target, entries);

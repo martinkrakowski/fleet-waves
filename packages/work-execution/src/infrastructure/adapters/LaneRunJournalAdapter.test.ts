@@ -781,6 +781,24 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     expect(under.outcome).toBe('appended');
   });
 
+  it('refuses an append whose updated sidecar would exceed the size bound and writes nothing', async () => {
+    await writeJournalFile([]);
+    const adapter = fenceAdapter(okVerifier());
+    const runs: Record<string, number> = {};
+    let size = 0;
+    for (let index = 0; size < 65500; index += 1) {
+      runs[`run-pad-${String(index).padStart(6, '0')}`] = 1;
+      size = JSON.stringify({ version: 2, runs }).length;
+    }
+    const body = JSON.stringify({ version: 2, runs });
+    await fs.writeFile(`${journalPath()}.fence.json`, body, 'utf8');
+    const before = await journalBytes();
+    const result = await adapter.append(stepIntent('dispatch'), token(1));
+    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'fence-mark-full' });
+    expect(await fs.readFile(`${journalPath()}.fence.json`, 'utf8')).toBe(body);
+    expect(await journalBytes()).toBe(before);
+  });
+
   it('migrates a v1 sidecar to v2 on valid append with matching run lease', async () => {
     await writeJournalFile([]);
     const adapter = fenceAdapter(okVerifier());
