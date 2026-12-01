@@ -71,7 +71,7 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
       if (!key.ok) {
         throw new Error('key');
       }
-      const appended = await journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ8W' + String(n).padStart(2, '0'), run.id, key.key, null, PARKED_AT));
+      const appended = await journal.append({ ...laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ8W' + String(n).padStart(2, '0'), run.id, key.key, null, PARKED_AT), expectedRevision: 1 });
       if (appended.outcome !== 'appended') {
         throw new Error('fixture journal append refused: ' + JSON.stringify(appended));
       }
