@@ -662,7 +662,6 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const haltedNow = isConductorHalted(await this.deps.halt.read()) || stepKillallHalted;
         ctx.control.noteHalt(haltedNow);
         ctx.control.noteKillallHalt(stepKillallHalted);
-        ctx.control.noteHalt(haltedNow);
         if (ctx.control.isStopped()) {
           break;
         }

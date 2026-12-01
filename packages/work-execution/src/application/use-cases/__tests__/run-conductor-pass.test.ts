@@ -303,6 +303,7 @@ describe('RunConductorPassUseCase halt', () => {
     const result = await runPass(fx, HOLDER, NOW, advance);
     expect(result).toMatchObject({ outcome: 'completed', halted: true });
     expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 
@@ -322,6 +323,7 @@ describe('RunConductorPassUseCase halt', () => {
     });
     const result = await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
     expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 });
@@ -399,6 +401,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     const result = await killallPass(fx, advance, { killallHalt: killall });
     expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
     expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
     // The pass never writes or removes the marker.
     expect(killall.sets).toBe(0);
@@ -410,6 +413,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
     const result = await killallPass(fx, advance, { killallHalt: killallFake(['unreadable']) });
     expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 
@@ -436,6 +440,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
     const result = await killallPass(fx, advance, { killallHalt: null });
     expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 
@@ -456,6 +461,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
       const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
       const result = await killallPass(fx, advance, { killallHalt: killallHalt as KillallRead });
       expect(result, JSON.stringify(killallHalt)).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+      expect(advance.calls.length).toBeGreaterThan(0);
       expect(advance.calls.every((call) => call.request.halted === true), JSON.stringify(killallHalt)).toBe(true);
     }
   });
@@ -474,6 +480,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     ) as unknown as KillallRead;
     const result = await killallPass(fx, advance, { killallHalt, isProxy: types.isProxy });
     expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 
