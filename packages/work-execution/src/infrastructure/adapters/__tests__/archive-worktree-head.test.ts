@@ -13,6 +13,15 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 
 const execFileAsync = promisify(execFile);
+const HOST = {
+  kind: 'opencode' as const,
+  remotePort: 4166,
+  host: 'lane-host',
+  hostName: 'lane-host',
+  agent: 'ex',
+  model: 'm',
+  variant: null,
+};
 const dirs: string[] = [];
 afterAll(async () => {
   await Promise.all(dirs.map((d) => fs.rm(d, { recursive: true, force: true })));
@@ -37,7 +46,7 @@ async function repo() {
   await git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
   const adapter = new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) });
   const archive = (head: string, writeRef: boolean, runId = 'run-01TEST') =>
-    adapter.archiveWorktreeHead({ repositoryRoot: clone, runId, head, defaultRef: 'origin/main', writeRef, recordedHost: null });
+    adapter.archiveWorktreeHead({ repositoryRoot: clone, runId, head, defaultRef: 'origin/main', writeRef, recordedHost: HOST });
   return { clone, git, archive };
 }
 
