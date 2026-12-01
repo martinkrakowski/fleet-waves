@@ -86,7 +86,6 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
   });
   let ulid = 0;
   let currentNow = PARKED_AT;
-  let escalateOn = true;
   const useCase = new RunConductorPassUseCase({
     driverLease,
     runRepo: repo,
@@ -100,9 +99,6 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
       newUlid: () => '01M64PT1PX2MAZVQDYAYM' + String(10000 + ulid++),
       resume: {
         requestResume: async (request: RequestResumeRequest) => {
-          if (!escalateOn) {
-            throw new Error('autoEscalate must not be consulted');
-          }
           calls.push(request);
           return answer(request);
         },
