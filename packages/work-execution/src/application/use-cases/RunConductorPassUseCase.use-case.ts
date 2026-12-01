@@ -46,12 +46,23 @@ import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPo
 import { stalledRunsOf } from '../../domain/stall-attention.js';
 import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
+import { isKillallHalted } from './chain-pass-halt.js';
+import type { IsProxy } from '@fleet/shared';
+import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 
 export interface RunConductorPassDependencies {
   readonly driverLease: ConductorDriverLeasePort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'>;
   readonly runJournal: RunJournalRunReads;
   readonly halt: Pick<ConductorHaltPort, 'read'>;
+  /** LCY4: the killall halt marker; absent reads as not killall-halted. */
+  readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
+  /**
+   * LCY4: the trusted Proxy detector (`types.isProxy`, bound in
+   * infrastructure). Required: there is no default, so a composition cannot
+   * silently omit the guard.
+   */
+  readonly isProxy: IsProxy;
   readonly resume: Pick<ResumeLaneRunPort, 'applyPendingResume'>;
   readonly advance: AdvanceLaneRunPort;
   /**
@@ -137,10 +148,29 @@ interface PassControl {
   readonly noteHalt: (halted: boolean) => void;
   /** True when any per-step halt read in this pass saw the marker set. */
   readonly sawHalted: () => boolean;
+  /** LCY4: record a per-step killall halt read. */
+  readonly noteKillallHalt: (halted: boolean) => void;
+  /** LCY4: true when this pass's pass-start or any per-step read saw the killall marker. */
+  readonly sawKillallHalted: () => boolean;
 }
 
 export class RunConductorPassUseCase implements RunConductorPassPort {
   constructor(private readonly deps: RunConductorPassDependencies) {}
+
+  /** LCY4: the injected Proxy detector; a non-function or throwing detector refuses (reports a Proxy). */
+  private proxyDetector(): IsProxy {
+    const injected = this.deps.isProxy;
+    if (typeof injected !== 'function') {
+      return () => true;
+    }
+    return (value: unknown): boolean => {
+      try {
+        return injected(value) !== false;
+      } catch {
+        return true;
+      }
+    };
+  }
 
   async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult> {
     if (!isValidHolderId(request.holderId)) {
@@ -162,7 +192,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
     const passNowIso = initial.nowIso;
 
-    const halted = isConductorHalted(await this.deps.halt.read());
+    // LCY4: the killall halt marker is read at pass start; an absent port
+    // reads as not halted, everything else fails closed.
+    const conductorHalted = isConductorHalted(await this.deps.halt.read());
+    const killallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
+    const halted = conductorHalted || killallHalted;
 
     const runs = await this.deps.runRepo.list();
     // One grouped journal read for the whole pass (EX-3a): the filtering reads
@@ -220,6 +254,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
     let stopped = false;
     let haltedSeen = halted;
+    let killallHaltedSeen = killallHalted;
     const control: PassControl = {
       stop: (): void => {
         stopped = true;
@@ -231,6 +266,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         }
       },
       sawHalted: (): boolean => haltedSeen,
+      noteKillallHalt: (stepKillallHalted: boolean): void => {
+        if (stepKillallHalted) {
+          killallHaltedSeen = true;
+        }
+      },
+      sawKillallHalted: (): boolean => killallHaltedSeen,
     };
     const ctx: AdvanceRunContext = { request, halted, startGate, driverKeeper, passNowIso, control };
 
@@ -310,7 +351,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     );
     await this.reconcileStallAttention();
     await this.resolveTerminalRunAttention();
-    return { outcome: 'completed', halted: control.sawHalted(), progressed, runs: reports, attention };
+    return {
+      outcome: 'completed',
+      halted: control.sawHalted(),
+      progressed,
+      runs: reports,
+      attention,
+      ...(control.sawKillallHalted() ? { reason: 'killall-halted' as const } : {}),
+    };
   }
 
   /**
@@ -606,10 +654,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         lease = runRenewed.lease;
 
         // KF-34b: the halt marker is re-read at action admission, so a halt
-        // recorded mid-pass stops new actions. Already started operations are
-        // not cancelled; they finish and their results are reported.
-        const haltedNow = isConductorHalted(await this.deps.halt.read());
+        // recorded mid-pass stops new actions. LCY4: the killall halt marker
+        // is read alongside it at every admission and fails closed. Already
+        // started operations are not cancelled; they finish and their results
+        // are reported.
+        const stepKillallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
+        const haltedNow = isConductorHalted(await this.deps.halt.read()) || stepKillallHalted;
         ctx.control.noteHalt(haltedNow);
+        ctx.control.noteKillallHalt(stepKillallHalted);
         if (ctx.control.isStopped()) {
           break;
         }

@@ -128,6 +128,7 @@ describe('EX-3a: scans read the run journal once', () => {
         await repo.create(runRecord(runId));
       }
       const groupedPass = new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: counting,
@@ -149,6 +150,7 @@ describe('EX-3a: scans read the run journal once', () => {
       }
 
       const fallbackPass = new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: fallbackJournal(entries),
