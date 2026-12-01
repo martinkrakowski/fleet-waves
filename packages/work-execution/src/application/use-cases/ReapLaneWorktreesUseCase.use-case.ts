@@ -78,7 +78,7 @@ export interface ReapLaneWorktreesDependencies {
    * C2'. Absent (or without `inspectWorktreeForRemoval` / `removeWorktree`):
    * a removal is refused `not-configured`.
    */
-  readonly workspace?: Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree'>;
+  readonly workspace?: Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree' | 'archiveWorktreeHead'>;
   /** C2': the fail-closed artifact-manifest check for `--force-unsealed`. */
   readonly attemptArtifact?: Pick<AttemptArtifactPort, 'checkArtifactManifestForRemoval'>;
   /** C2': the scoped owner approval for `--force-unsealed`. */
@@ -98,6 +98,9 @@ export interface ReapLaneWorktreesDependencies {
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
+
+/** A stopped run's unpublished work is archived and removed only after this much idleness (seven days). */
+const STOPPED_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The largest number of runs one reap pass scans; more is a refusal. */
 const MAX_RUNS_PER_REAP = 4_096;
@@ -916,6 +919,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     deps,
     run,
     latestAttempt,
+    workOrder,
     clone,
     recordedHost,
     dryRun,
@@ -1056,6 +1060,47 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     return;
   }
 
+  // The archive rule: a merged run, or a stopped run idle for seven days, may
+  // be removed with its unpublished work archived under refs/archive/<runId>;
+  // work already on the default branch (or patch-equivalent to it) needs no
+  // ref; any other stopped run is kept. The ref is written and read back
+  // BEFORE any approval is consumed or any removal runs.
+  const activityMs = Date.parse(facts.lastActivity.iso);
+  const idleLongEnough = Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
+  const mayArchive = workOrder.state === 'merged' || idleLongEnough;
+  let archiveNote = '';
+  if (workspace.archiveWorktreeHead === undefined) {
+    refused.push({ runId: run.runId, reason: 'not-configured' });
+    return;
+  }
+  let rawArchive: unknown;
+  try {
+    rawArchive = await withBudget(
+      workspace.archiveWorktreeHead.call(workspace, {
+        repositoryRoot: clone.path,
+        runId: run.runId,
+        head: facts.head,
+        defaultRef: 'origin/main',
+        writeRef: mayArchive,
+        recordedHost,
+      }),
+      budget,
+    );
+  } catch {
+    refused.push({ runId: run.runId, reason: 'archive-unknown' });
+    return;
+  }
+  const archiveOutcome = readOutcomeOf(rawArchive);
+  if (archiveOutcome === 'archived') {
+    archiveNote = `; archived refs/archive/${run.runId}`;
+  } else if (archiveOutcome === 'unpublished') {
+    refused.push({ runId: run.runId, reason: 'unpublished-work-recent' });
+    return;
+  } else if (archiveOutcome !== 'published' && archiveOutcome !== 'patch-equivalent') {
+    refused.push({ runId: run.runId, reason: archiveOutcome === 'refused' ? 'archive-refused' : 'archive-unknown' });
+    return;
+  }
+
   // C2': where the sealed manifest lives, read from the attempt's record.
   const coords = attemptManifestCoordinates(latestAttempt.artifacts);
   let manifest: RemoveWorktreeManifestInput;
@@ -1157,6 +1202,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       result.branchTip,
       budget,
       approvalReference,
+      archiveNote,
     );
     if (failureReason !== null) {
       journalFailed.push({
@@ -1491,11 +1537,13 @@ async function recordRemovalJournalEntry(
   branchTip: string,
   budget: number,
   approvalReference?: string,
+  archiveNote = '',
 ): Promise<string | null> {
   const detail =
     `Removed the lane worktree for attempt ${attempt.id}; ` +
     `branch ${branchForRun(runId)} kept at ${branchTip}` +
-    (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '');
+    (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '') +
+    archiveNote;
   try {
     const rawEntries: unknown = await withBudget(
       deps.executionJournal.listJournalEntriesForAttempt(attempt.id),

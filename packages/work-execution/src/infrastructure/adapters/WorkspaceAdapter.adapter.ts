@@ -53,6 +53,8 @@ import type {
   CommitLaneOutputResult,
   InspectWorktreeForRemovalRequest,
   InspectWorktreeForRemovalResult,
+  ArchiveWorktreeHeadRequest,
+  ArchiveWorktreeHeadResult,
   ListWorktreesRequest,
   ListWorktreesResult,
   PrepareLaneWorktreeRequest,
@@ -2754,6 +2756,86 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'locked' };
     }
     return null;
+  }
+
+  /**
+   * Archive a worktree's HEAD ahead of its removal. Reads are hardened
+   * (no network, no hooks); the one write is `update-ref refs/archive/<runId>
+   * <head>`, which is read back and must equal HEAD before the answer is
+   * `archived`. A HEAD reachable from the default branch, or whose commits
+   * all have patch-equivalents there (`git cherry` prints no `+`), needs no ref.
+   */
+  async archiveWorktreeHead(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const repositoryRoot = snap?.['repositoryRoot'];
+    const runId = snap?.['runId'];
+    const head = snap?.['head'];
+    const defaultRef = snap?.['defaultRef'];
+    const writeRef = snap?.['writeRef'];
+    if (
+      snap === null ||
+      !isBoundedAbsolutePath(repositoryRoot) ||
+      typeof runId !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) ||
+      runId.includes('..') ||
+      runId.endsWith('.lock') ||
+      !isCommitSha(head) ||
+      typeof defaultRef !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(defaultRef) ||
+      typeof writeRef !== 'boolean'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the archive' };
+    }
+    const exists = await runRemovalGitRead(executor, repositoryRoot, ['cat-file', '-e', `${head}^{commit}`]);
+    if (exists.exitCode === null || exists.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git cat-file never answered' };
+    }
+    if (exists.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'unknown-commit' };
+    }
+    const ancestor = await runRemovalGitRead(executor, repositoryRoot, ['merge-base', '--is-ancestor', head, defaultRef]);
+    if (ancestor.exitCode === null || ancestor.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git merge-base never answered' };
+    }
+    if (ancestor.exitCode === 0) {
+      return { outcome: 'published' };
+    }
+    if (ancestor.exitCode !== 1) {
+      return { outcome: 'unknown', reason: 'git merge-base failed' };
+    }
+    const cherry = await runRemovalGitRead(executor, repositoryRoot, ['cherry', defaultRef, head]);
+    if (cherry.exitCode === null || cherry.error !== undefined || cherry.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git cherry failed' };
+    }
+    if (!cherry.stdout.split('\n').some((line) => line.startsWith('+'))) {
+      return { outcome: 'patch-equivalent' };
+    }
+    if (!writeRef) {
+      return { outcome: 'unpublished' };
+    }
+    const ref = `refs/archive/${runId}`;
+    const write = await runRemovalGitRead(executor, repositoryRoot, [
+      'update-ref', '-m', 'fleet archive before worktree removal', ref, head,
+    ]);
+    if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git update-ref failed' };
+    }
+    const back = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
+    if (back.exitCode !== 0 || back.stdout.trim() !== head) {
+      return { outcome: 'unknown', reason: 'archive ref did not read back' };
+    }
+    return { outcome: 'archived', ref };
   }
 
   /**
