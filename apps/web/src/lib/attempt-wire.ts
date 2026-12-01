@@ -76,6 +76,44 @@ export function parseRecordedRunner(
   };
 }
 
+function isUsageSource(value: unknown): value is RecordedUsage["source"] {
+  return value === "opencode-db" || value === "unavailable";
+}
+
+/** True when the field is absent (undefined or null) or a finite number. */
+function isOptionalFiniteNumber(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+/** True when the field is absent (undefined or null) or a string. */
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+/** Reads an optional number, absent fields become null. */
+function asNullableNumber(value: unknown): number | null {
+  return typeof value === "number" ? value : null;
+}
+
+/** Reads an optional string, absent fields become null. */
+function asNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+const USAGE_NUMERIC_FIELDS = [
+  "steps",
+  "wallSeconds",
+  "tokensInput",
+  "tokensOutput",
+  "costUsd",
+] as const;
+
+const USAGE_STRING_FIELDS = ["model", "reason"] as const;
+
 export function parseRecordedUsage(
   value: unknown,
 ): RecordedUsage | null | undefined {
@@ -85,38 +123,32 @@ export function parseRecordedUsage(
   if (!isRecord(value)) {
     return undefined;
   }
-  if (value.source !== "opencode-db" && value.source !== "unavailable") {
+  if (!isUsageSource(value.source)) {
     return undefined;
   }
   if (typeof value.readAtIso !== "string") {
     return undefined;
   }
-  for (const field of ["steps", "wallSeconds", "tokensInput", "tokensOutput", "costUsd"] as const) {
-    const v = value[field];
-    if (
-      v !== undefined &&
-      v !== null &&
-      (typeof v !== "number" || !Number.isFinite(v))
-    ) {
-      return undefined;
-    }
+  if (
+    !USAGE_NUMERIC_FIELDS.every((field) =>
+      isOptionalFiniteNumber(value[field]),
+    )
+  ) {
+    return undefined;
   }
-  for (const field of ["model", "reason"] as const) {
-    const v = value[field];
-    if (v !== undefined && v !== null && typeof v !== "string") {
-      return undefined;
-    }
+  if (!USAGE_STRING_FIELDS.every((field) => isOptionalString(value[field]))) {
+    return undefined;
   }
   return {
     source: value.source,
     readAtIso: value.readAtIso,
-    steps: typeof value.steps === "number" ? value.steps : null,
-    wallSeconds: typeof value.wallSeconds === "number" ? value.wallSeconds : null,
-    tokensInput: typeof value.tokensInput === "number" ? value.tokensInput : null,
-    tokensOutput: typeof value.tokensOutput === "number" ? value.tokensOutput : null,
-    costUsd: typeof value.costUsd === "number" ? value.costUsd : null,
-    model: typeof value.model === "string" ? value.model : null,
-    reason: typeof value.reason === "string" ? value.reason : null,
+    steps: asNullableNumber(value.steps),
+    wallSeconds: asNullableNumber(value.wallSeconds),
+    tokensInput: asNullableNumber(value.tokensInput),
+    tokensOutput: asNullableNumber(value.tokensOutput),
+    costUsd: asNullableNumber(value.costUsd),
+    model: asNullableString(value.model),
+    reason: asNullableString(value.reason),
   };
 }
 
@@ -148,29 +180,79 @@ export function parseRecordedArtifacts(
   };
 }
 
-export function parseRecordedAttempt(value: unknown): RecordedAttemptWire | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  if (typeof value.id !== "string") return null;
-  if (typeof value.workOrderId !== "string") return null;
-  if (typeof value.state !== "string") return null;
-  if (typeof value.createdAtIso !== "string") return null;
-  if (typeof value.updatedAtIso !== "string") return null;
-  if (value.kind !== "initial" && value.kind !== "fix") return null;
-  if (
-    typeof value.fixNumber !== "number" ||
-    !Number.isInteger(value.fixNumber) ||
-    value.fixNumber < 0
-  ) {
-    return null;
-  }
-  if (value.priorAttemptId !== null && typeof value.priorAttemptId !== "string") {
-    return null;
-  }
-  if (value.outcome !== null && typeof value.outcome !== "string") return null;
-  if (value.sessionId !== null && typeof value.sessionId !== "string") return null;
+function isAttemptKind(value: unknown): value is RecordedAttemptWire["kind"] {
+  return value === "initial" || value === "fix";
+}
 
+/** True only for a number that is an integer of at least zero. */
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** True only for exactly null or a string; undefined is refused. */
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+interface RecordedAttemptBaseFields {
+  readonly id: string;
+  readonly workOrderId: string;
+  readonly kind: "initial" | "fix";
+  readonly fixNumber: number;
+  readonly priorAttemptId: string | null;
+  readonly state: string;
+  readonly outcome: string | null;
+  readonly sessionId: string | null;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+function parseAttemptBaseFields(
+  value: Record<string, unknown>,
+): RecordedAttemptBaseFields | null {
+  const id = value.id;
+  if (typeof id !== "string") return null;
+  const workOrderId = value.workOrderId;
+  if (typeof workOrderId !== "string") return null;
+  const state = value.state;
+  if (typeof state !== "string") return null;
+  const createdAtIso = value.createdAtIso;
+  if (typeof createdAtIso !== "string") return null;
+  const updatedAtIso = value.updatedAtIso;
+  if (typeof updatedAtIso !== "string") return null;
+  const kind = value.kind;
+  if (!isAttemptKind(kind)) return null;
+  const fixNumber = value.fixNumber;
+  if (!isNonNegativeInteger(fixNumber)) return null;
+  const priorAttemptId = value.priorAttemptId;
+  if (!isNullableString(priorAttemptId)) return null;
+  const outcome = value.outcome;
+  if (!isNullableString(outcome)) return null;
+  const sessionId = value.sessionId;
+  if (!isNullableString(sessionId)) return null;
+  return {
+    id,
+    workOrderId,
+    kind,
+    fixNumber,
+    priorAttemptId,
+    state,
+    outcome,
+    sessionId,
+    createdAtIso,
+    updatedAtIso,
+  };
+}
+
+interface RecordedAttemptSubRecords {
+  readonly runner: RecordedRunner | null;
+  readonly usage: RecordedUsage | null;
+  readonly artifacts: RecordedArtifacts | null;
+}
+
+function parseAttemptSubRecords(
+  value: Record<string, unknown>,
+): RecordedAttemptSubRecords | null {
   const runner = parseRecordedRunner(value.runner);
   if (runner === undefined) {
     return null;
@@ -183,22 +265,24 @@ export function parseRecordedAttempt(value: unknown): RecordedAttemptWire | null
   if (artifacts === undefined) {
     return null;
   }
+  return { runner, usage, artifacts };
+}
 
-  return {
-    id: value.id,
-    workOrderId: value.workOrderId,
-    kind: value.kind,
-    fixNumber: value.fixNumber,
-    priorAttemptId: value.priorAttemptId,
-    state: value.state,
-    outcome: value.outcome,
-    sessionId: value.sessionId,
-    createdAtIso: value.createdAtIso,
-    updatedAtIso: value.updatedAtIso,
-    runner,
-    usage,
-    artifacts,
-  };
+export function parseRecordedAttempt(
+  value: unknown,
+): RecordedAttemptWire | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const base = parseAttemptBaseFields(value);
+  if (base === null) {
+    return null;
+  }
+  const subRecords = parseAttemptSubRecords(value);
+  if (subRecords === null) {
+    return null;
+  }
+  return { ...base, ...subRecords };
 }
 
 export function usageCost(
