@@ -17,6 +17,7 @@ import {
   CancelPreparedAttemptUseCase,
   ConductorPassTraceAdapter,
   LaneRunAdmissionAdapter,
+  createAdmissionSerializer,
   PrepareFixAttemptUseCase,
   ResumeLaneRunUseCase,
   RunConductorPassUseCase,
@@ -291,6 +292,8 @@ export function buildLiveConductorDriver(
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
     forgeRead: execution.forgeRead,
+    // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
+    admissionSerializer: createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
     newReservationId: () => 'res-' + conductor.newUlid(),
   });
   // One cancel use case serves the advance's G4e cancel and start's abandon.

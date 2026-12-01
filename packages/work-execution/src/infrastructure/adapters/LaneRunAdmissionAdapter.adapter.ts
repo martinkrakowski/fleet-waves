@@ -51,6 +51,7 @@ import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJour
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
+import type { AdmissionSerializer } from './admission-lock.js';
 
 export interface LaneRunAdmissionAdapterOptions {
   readonly reserve: ReserveExecutionCapacityPort;
@@ -76,6 +77,14 @@ export interface LaneRunAdmissionAdapterOptions {
    * attempt is pinned to the run's own host regardless of tunnel state.
    */
   readonly isHostUp?: (hostName: string) => boolean;
+  /**
+   * B3: serializes the whole check, reserve and re-check sequence of one
+   * admission (`createAdmissionSerializer`), so parallel starts do not race it.
+   * Absent: no serialization (the pre-B3 behaviour; both racers may refuse).
+   * A `busy` answer (the cross-process lock was not free in time) is
+   * `no-capacity`: a wait, never a park.
+   */
+  readonly admissionSerializer?: AdmissionSerializer;
   readonly newReservationId: () => string;
 }
 
@@ -98,6 +107,17 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   constructor(private readonly options: LaneRunAdmissionAdapterOptions) {}
 
   async reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult> {
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.reserveFirstUnserialized(request);
+    }
+    const serialized = await serialize(() => this.reserveFirstUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async reserveFirstUnserialized(
+    request: LaneRunFirstReservationRequest,
+  ): Promise<LaneRunFirstReservationResult> {
     const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
     if (verdict.blocked) {
       return { outcome: 'no-capacity', blockedBy: verdict.blockers };
@@ -165,6 +185,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   async admit(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult> {
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.admitUnserialized(request);
+    }
+    const serialized = await serialize(() => this.admitUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async admitUnserialized(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult> {
     const runs = await this.options.runRepo.list();
     const run = runs.find((candidate) => candidate.attemptIds.includes(request.attemptId));
     if (run === undefined) {
