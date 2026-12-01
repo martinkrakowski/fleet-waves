@@ -2,7 +2,7 @@
 // started once (atomic mkdir), polls are cheap and idempotent, a deadline
 // kills the process group, and a journalled-but-missing job is lost.
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -112,6 +112,16 @@ describe('DetachedGateJobs', () => {
     // The next poll reports the typed timeout, not a pass.
     const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs: 1000 }));
     expect(done.state === 'done' && done.run.errorCode).toBe('timeout');
+  }, 20_000);
+
+  it('rebuilds a job directory whose starter died before writing the record, and starts the job once', async () => {
+    const counter = join(root, 'starts');
+    mkdirSync(join(root, 'jobs', 'j1'), { recursive: true });
+    const argv = ['sh', '-c', `echo x >> "${counter}"; sleep 2`];
+    const polled = await jobs.poll(request(argv));
+    expect(polled.state).toBe('running');
+    await sleep(300);
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
 
   it('treats a journalled job whose directory is gone as lost and starts nothing', async () => {

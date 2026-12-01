@@ -42,22 +42,34 @@ const POLL_SCRIPT = [
   '  if [ -r "/proc/$pid/cmdline" ]; then tr "\\000" "\\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi',
   '  return 0',
   '}',
+  // Starts the job in a fresh directory. The directory is the start-once token: `mkdir` fails for a second starter.
+  'start_job() {',
+  '  mkdir -- "$dir" 2>/dev/null || return 1',
+  '  deadline=$((now + secs))',
+  '  printf "%s %s\\n" "$now" "$deadline" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"',
+  // The job enforces its own deadline (coreutils timeout, kill of its whole group) so a hung command ends
+  // even when nobody polls again; the poll's deadline branch below is the fallback for a host without it.
+  '  setsid sh -c \'d=$1; secs=$2; dl=$3; shift 3; t=; if command -v timeout >/dev/null 2>&1; then t="timeout -s KILL $secs"; fi; $t "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?; if [ "$rc" -eq 137 ] && [ -n "$t" ] && [ "$(date +%s)" -ge "$dl" ]; then : > "$d/timed-out"; fi; echo "$rc $(date +%s)" >"$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"\' fleet-gate-job "$dir" "$secs" "$deadline" "$@" >/dev/null 2>&1 </dev/null &',
+  '  echo $! > "$dir/pid"',
+  '  echo "RUNNING $now $deadline"',
+  '  exit 0',
+  '}',
   'if [ ! -d "$dir" ]; then',
   '  if [ "$mode" != start ]; then echo "LOST"; exit 0; fi',
   '  mkdir -p -- "$(dirname -- "$dir")" || { echo "ERROR"; exit 0; }',
-  '  if mkdir -- "$dir" 2>/dev/null; then',
-  '    deadline=$((now + secs))',
-  '    printf "%s %s\\n" "$now" "$deadline" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"',
-  // The job enforces its own deadline (coreutils timeout, kill of its whole group) so a hung command ends
-  // even when nobody polls again; the poll's deadline branch below is the fallback for a host without it.
-  '    setsid sh -c \'d=$1; secs=$2; dl=$3; shift 3; t=; if command -v timeout >/dev/null 2>&1; then t="timeout -s KILL $secs"; fi; $t "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?; if [ "$rc" -eq 137 ] && [ -n "$t" ] && [ "$(date +%s)" -ge "$dl" ]; then : > "$d/timed-out"; fi; echo "$rc $(date +%s)" >"$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"\' fleet-gate-job "$dir" "$secs" "$deadline" "$@" >/dev/null 2>&1 </dev/null &',
-  '    echo $! > "$dir/pid"',
-  '    echo "RUNNING $now $deadline"',
-  '    exit 0',
-  '  fi',
+  '  start_job',
   'fi',
   // A concurrent starter may still be writing the record: wait for it (up to 5 s) rather than call it an error.
   'i=0; while [ ! -s "$dir/meta" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done',
+  // No record and no process after the wait: the starter died before launching anything (the command starts only
+  // after the record is written), so the directory is safe to rebuild. One recoverer at a time, under a lock.
+  'if [ ! -s "$dir/meta" ]; then',
+  '  if [ "$mode" = start ] && [ ! -e "$dir/pid" ] && mkdir -- "$dir.recover" 2>/dev/null; then',
+  '    if [ ! -s "$dir/meta" ] && [ ! -e "$dir/pid" ]; then rm -rf -- "$dir"; start_job; fi',
+  '    rmdir -- "$dir.recover" 2>/dev/null',
+  '  fi',
+  '  echo "ERROR"; exit 0',
+  'fi',
   'read start deadline < "$dir/meta" || { echo "ERROR"; exit 0; }',
   'pid=$(cat "$dir/pid" 2>/dev/null)',
   'if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi',
