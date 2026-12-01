@@ -57,7 +57,7 @@ const POLL_SCRIPT = [
   'if [ ! -d "$dir" ]; then',
   '  if [ "$mode" != start ]; then echo "LOST"; exit 0; fi',
   '  mkdir -p -- "$(dirname -- "$dir")" || { echo "ERROR"; exit 0; }',
-  '  start_job',
+  '  start_job "$@"',
   'fi',
   // A concurrent starter may still be writing the record: wait for it (up to 5 s) rather than call it an error.
   'i=0; while [ ! -s "$dir/meta" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done',
@@ -65,7 +65,7 @@ const POLL_SCRIPT = [
   // after the record is written), so the directory is safe to rebuild. One recoverer at a time, under a lock.
   'if [ ! -s "$dir/meta" ]; then',
   '  if [ "$mode" = start ] && [ ! -e "$dir/pid" ] && mkdir -- "$dir.recover" 2>/dev/null; then',
-  '    if [ ! -s "$dir/meta" ] && [ ! -e "$dir/pid" ]; then rm -rf -- "$dir"; start_job; fi',
+  '    if [ ! -s "$dir/meta" ] && [ ! -e "$dir/pid" ]; then rm -rf -- "$dir"; start_job "$@"; fi',
   '    rmdir -- "$dir.recover" 2>/dev/null',
   '  fi',
   '  echo "ERROR"; exit 0',
