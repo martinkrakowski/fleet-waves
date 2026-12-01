@@ -201,6 +201,11 @@ describe('global bound and terminal detection', () => {
     expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, deadlineAtMs: 123 });
   });
 
+  it('a sweep that ran into its deadline asks for an early retry', async () => {
+    const s = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() - 1 });
+    expect(s.retrySoon).toBe(true);
+  });
+
   it('starts no project after the deadline', async () => {
     const zombies = vi.fn();
     const s = await sweepWorktrees({ runtime: fakeRuntime({ zombies }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() - 1 });

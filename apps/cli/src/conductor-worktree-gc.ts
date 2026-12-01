@@ -149,6 +149,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   }
   const retrySoon =
     capped ||
+    (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) ||
     runWorktrees.outcome !== 'reaped' ||
     runWorktrees.journalFailed > 0 ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0);
