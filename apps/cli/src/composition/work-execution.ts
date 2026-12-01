@@ -22,6 +22,7 @@ import {
   CancelPreparedAttemptUseCase,
   CollectAttemptArtifactsUseCase,
   CommitEditOnlyAttemptUseCase,
+  CommitSeatSelectionUseCase,
   ConductorHaltAdapter,
   CutoverJournalAdapter,
   DispatchAttemptUseCase,
@@ -67,6 +68,9 @@ import {
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
+  SeatCatalogAdapter,
+  SeatObservationRepositoryAdapter,
+  SeatTicketRepositoryAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -102,6 +106,8 @@ import {
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
+  isSameModelFamily,
+  underlyingModelFamily,
   type AttemptOwnerDecisionAdapter,
   type OwnerDecisionAdapter,
 } from '@fleet/evidence-and-acceptance';
@@ -112,6 +118,7 @@ import {
 import {
   type FleetInstallationModel,
   type LoadResult,
+  resolveSeatsPolicy,
 } from '@fleet/installation';
 
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
@@ -686,6 +693,40 @@ export function composeExecution(input: ComposeExecutionInput) {
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });
   const listHeldWorkOrders = new ListHeldWorkOrdersUseCase({ heldRepo: heldWorkOrderRepository });
 
+  // SR5a: the seat commit for `brief prepare --firstPassSeat auto`. The
+  // ticket store and the observation store persist beside the other
+  // work-execution stores (in memory without a state directory); the
+  // catalogue is the installation's structural read.
+  const seatTicketRepository = new SeatTicketRepositoryAdapter({ stateDir });
+  const commitSeatObservationRepository = new SeatObservationRepositoryAdapter({ stateDir });
+  const commitSeatSelection = new CommitSeatSelectionUseCase({
+    seatTicketRepo: seatTicketRepository,
+    seatObservationRepo: commitSeatObservationRepository,
+    seatCatalog: new SeatCatalogAdapter(installationModel),
+    workOrderRepo: workOrderRepository,
+    attemptRepo: attemptRepository,
+    // The review and pre-merge selection needs the installation's model-family
+    // comparator; without it those paths would always answer exhausted with
+    // same-model-family-required even when eligible seats exist.
+    sameModelFamily: (left, right) =>
+      isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
+    seatsPolicy: resolveSeatsPolicy(installationModel?.policy),
+    nowIso: () => new Date().toISOString(),
+    // The corrupt-ticket-store attention item goes through the coordination
+    // root's recorder; a failed raise never changes the refusal.
+    recordAttentionItem: (body, actor) =>
+      coordination.recordAttentionItem.recordAttentionItem(
+        {
+          projectId: body.projectId,
+          kind: body.kind,
+          subject: { kind: 'seat-ticket-store', ref: body.key },
+          workOrderId: null,
+          summary: body.subject,
+        },
+        actor,
+      ),
+  });
+
   const execution = {
     lanePlanRepository,
     declarationRepository,
@@ -698,6 +739,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     listHeldWorkOrders,
     workOrderRepository,
     attemptRepository,
+    commitSeatSelection,
     executionJournal,
     mergeRecordRepository,
     workspace,
@@ -770,6 +812,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       briefKnowledge,
       computeDigest: sha256HexDigest,
+      // SR5a: `firstPassSeat auto` commits the first-pass seat and its ticket
+      // through the installation's seat policy before the brief is placed.
+      commitSeatSelection,
     }),
     reserveExecutionCapacity: new ReserveExecutionCapacityUseCase({
       journal: executionJournal,

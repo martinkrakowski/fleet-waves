@@ -159,9 +159,10 @@ describe('composeDaemon killall marker wiring (KA3-1)', () => {
     expect(await fs.readFile(path.join(stateDir, 'killall-train-pause.json'), 'utf8')).toBe(pausedMarkerBytes);
   });
 
-  it('composeDaemon durable wiring reads the train-pause marker alone: with no halt marker the pass still reasons halted and the pause file is untouched', async () => {
+  it('composeDaemon durable wiring reads the train-pause marker alone: with no halt marker the pass is blocked as killall-train-paused and the pause file is untouched', async () => {
     // Guard: the `killallTrainPause` wiring. The halt marker is absent here, so
-    // only a composed pause read can explain the blocked pass.
+    // only a composed pause read can explain the blocked pass (LCY4: the pause
+    // reasons `killall-train-paused`, never a plain `halted`).
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-daemon-ka31-pause-'));
     await fs.writeFile(path.join(stateDir, 'killall-train-pause.json'), pausedMarkerBytes, 'utf8');
     const mergeQueueRepository = new MergeQueueRepositoryAdapter({ stateDir });
@@ -188,7 +189,8 @@ describe('composeDaemon killall marker wiring (KA3-1)', () => {
       deadlineIso: FRESH_DEADLINE,
     });
     expect(pass.outcome).toBe('completed');
-    expect(pass.entries[0]?.reasonCode).toBe('halted');
+    expect(pass.entries[0]?.decision).toBe('no-action');
+    expect(pass.entries[0]?.reasonCode).toBe('killall-train-paused');
     expect(await fs.readFile(path.join(stateDir, 'killall-train-pause.json'), 'utf8')).toBe(pausedMarkerBytes);
   });
 

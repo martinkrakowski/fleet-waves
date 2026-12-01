@@ -404,6 +404,7 @@ bounded_contexts:
           - ExportLegacyTrainStateUseCase
           - InspectMergeReadinessUseCase
           - ManageDaemonSchedulerUseCase
+          - ManageConductorSupervisorUseCase
           - InventoryRelaunchUseCase
           - BuildFactPackUseCase
           - RefreshChainsUseCase
@@ -428,6 +429,7 @@ bounded_contexts:
           - RecordSeatObservationUseCase
           - DeclareLaneActivityUseCase
           - PreviewSeatSelectionUseCase
+          - CommitSeatSelectionUseCase
           - ReadSeatCatalogUseCase
           - ReadOwnerTodoUseCase
           - WakeConductorFromWebhookUseCase
@@ -477,6 +479,7 @@ bounded_contexts:
             - ExportLegacyTrainStatePort
             - InspectMergeReadinessPort
             - ManageDaemonSchedulerPort
+            - ManageConductorSupervisorPort
             - InventoryRelaunchPort
             - BuildFactPackPort
             - RefreshChainsPort
@@ -501,6 +504,7 @@ bounded_contexts:
             - RecordSeatObservationPort
             - DeclareLaneActivityPort
             - PreviewSeatSelectionPort
+            - CommitSeatSelectionPort
             - ReadSeatCatalogPort
             - ReadOwnerTodoPort
             - WakeConductorFromWebhookPort
@@ -538,6 +542,7 @@ bounded_contexts:
             - LaneDiffCheckPort
             - AllowedSeatPort
             - UsagePort
+            - LaneSessionEventPort
             - GatePredicatePort
             - ProjectProbePort
             - ProjectProfileReadPort
@@ -580,6 +585,7 @@ bounded_contexts:
             - LegacyTrainStateReadPort
             - DeclarationRepositoryPort
             - DaemonSchedulerPort
+            - ConductorSupervisorPort
             - RepositoryFactsPort
             - GateReceiptReusePort
             - WorktreePoolPort
@@ -614,7 +620,7 @@ bounded_contexts:
             - WakeOrganizationPort
             - WakeDeliveryLedgerPort
       infrastructure:
-        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, ContainerDiskQuotaAdapter, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, GitMirrorReceiptCarryEvidenceAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, KillallDrillRecordAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, InMemoryRunClaimAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, SpendLedgerFileAdapter, SpendBudgetAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, DeclarationRepositoryAdapter, TrainHealthAttentionAdapter, AuthorityEventJournalAdapter, OwnerItemsReadAdapter, InMemoryWakeDeliveryLedgerAdapter]
+        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, OpencodeSessionEventAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, ContainerDiskQuotaAdapter, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, GitMirrorReceiptCarryEvidenceAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, KillallDrillRecordAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, SystemdUserConductorSupervisorAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, InMemoryRunClaimAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, SpendLedgerFileAdapter, SpendBudgetAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, DeclarationRepositoryAdapter, TrainHealthAttentionAdapter, AuthorityEventJournalAdapter, OwnerItemsReadAdapter, InMemoryWakeDeliveryLedgerAdapter]
     contracts:
       ReadOwnerTodoPort: "Read the owner's to-do list: open owner items and unreferenced open owner questions gathered through the consumer-side read port, lane sources reported as not read; an unread source gives an incomplete list, never an empty one; it writes nothing."
       ReadSeatAssignmentsPort: "Read, read-only, one work order's implementer seat assignments and review seats: every attempt as a first-pass or fix row with its seat, tool, model, variant, agent, billing (mismatched cost class surfaced per §3.5.8, never a guessed figure) and active cooling, and a review row only where a receipt or request exists at the attempt's candidate head; the reviewer-never-implementer model-family check is reported as pass, conflict or unknown and never treated as a pass on an unknown; an unreadable store or unknown work order is a typed refusal and nothing is ever written or invoked."
@@ -705,6 +711,7 @@ bounded_contexts:
       ProjectProbeRecordPort: "Record a probe receipt on a profile at the revision the probe started from; a changed profile is a typed rejection, never an overwrite."
       ProjectProbePort: "Read-only check of a project before registration or after an edit: the repository answers, and on each named host the clone is a git work tree whose origin matches, the worktree root exists, .lane/ is ignored and an agent instruction file is tracked; an unreachable host is unknown, a failing check carries the command that would fix it and nothing is ever run to fix it."
       UsagePort: "Read what an attempt's recorded opencode session cost from the opencode server that ran it, through the same route and auth a dispatch uses (ocm-run --usage); an attempt with no session id or no route is unavailable with a named reason, and a failed read never changes collection."
+      LaneSessionEventPort: "Read, read-only, a bounded cursor-resumable page of one attempt's runner session events as L0 LaneSessionEvent records (summary by default, full only on request with per-line redaction): every emitted string is screened against the shared secret-pattern registry and a match is withheld by pattern name, never echoed; a cursor past the tail, a page overflow and every unreadable or refused source are reported as a gap event or a named unavailable result, never a guess, and the adapter never throws."
       ChangeSignalPort: "Announce, after a successful save, that a record of a kind changed; carries no record state; never fails or delays the save."
       WakeConductorFromWebhookPort: "Accept FC7C's accepted webhook wake record by value, refuse hostile or payload-carrying input with a typed reason that never echoes a value, verify the organisation is known, deduplicate one wake per (organizationId, deliveryId) so one organisation cannot suppress another's wake, and post exactly one work-order change signal through the existing ChangeSignalPort; every failure path is a typed outcome (woken, already-woken, wake-failed, refused) that never throws or blocks, and polling stays the fallback."
       WakeOrganizationPort: "Answer read-only whether one validated organisation id is known to the installation; unknown is false, never a guess."
@@ -740,6 +747,8 @@ bounded_contexts:
       ManageDaemonSchedulerPort: "Render, show and uninstall the user-scope scheduler units that run one daemon tick at a fixed interval (systemd service and timer, oneshot, no resident process); writing the unit files happens only on explicit apply, show and uninstall print keys only, and enabling the timer and lingering are printed for the operator, never run."
       LegacyTrainStateReadPort: "Read the shell merge train's state directory read-only (queue lines, parked list, in-progress head, chain records, batch state, the enabled-batch bases and, on request, the bounded events log) and return the raw lines with their source kind; an absent file is known absence, an unreadable or oversized one is reported; it never writes, locks or deletes, and no path or other file content crosses the port."
       DaemonSchedulerPort: "Write, read and remove one scheduler unit pair for the daemon tick under the operator's user scope from rendered text the caller supplies; it never enables a unit, starts a process, runs a command or reads a credential, and reports written, unchanged, absent or unreadable."
+      ManageConductorSupervisorPort: "Render, show and uninstall the user-scope systemd service unit that keeps one resident `conductor run --live` process supervised (restart always, a stop timeout above the pass window, a recovery-required refusal at start); writing the unit file happens only on explicit apply, show may print the rendered text, and facts that are not plain bounded values, or that carry a credential shape, are a typed refusal before anything is rendered, printed or passed to a port; an unknown port answer is unreadable, never success."
+      ConductorSupervisorPort: "Write, read and remove the one conductor supervisor service unit under the operator's user scope, or under a caller-chosen directory with the same fixed file name, from rendered text the caller supplies; it never enables a unit, starts a process, runs a command or reads a credential, and refuses a symlinked directory or target, a missing directory and an unreadable target as unreadable, never creating a directory."
       InventoryRelaunchPort: "Report, read-only, what a relaunch would find on each lane host: runner worktree state by directory, the registered clone's worktree listing, the conductor status, and each lane's population (conducted, attempt-recorded, unrecorded); risk flags as counts only and worktree paths only in the local CLI output; it writes nothing, journals nothing and mutates no worktree."
       BuildFactPackPort: "Build the fact pack a brief writer reads for one lane: read-only repository facts at a pinned commit, rendered into the authoring prompt with every repository-sourced text wrapped as untrusted input; a secret-shaped fact refuses the pack; it writes nothing and runs no command outside the read-only fact reads."
       RepositoryFactsPort: "Read repository facts at one pinned commit, read-only, through the command executor: file listings, file ranges, the manifest and plan rows a lane names; bounded sizes; an unreadable or oversized read is reported, never truncated silently; no write, no network, no credential path."
@@ -788,6 +797,7 @@ bounded_contexts:
       SeatCatalogPort: "Read the installation's seat catalogue and the seat plan it builds, as a structural subset of the installation: the seats with their tool, model, variant, agent and health, and the implementer, fix and reviewer chains; an absent catalogue is absent and an unreadable one is unknown, never an empty catalogue; it writes nothing and returns ids, models and codes only."
       ReadSeatCatalogPort: "Read the installation's seat catalogue, the seat plan it builds and the seats rotation policy in one read-only answer: an absent catalogue is absent and an unreadable or unbuildable one is unknown, never an empty catalogue or a default plan; absent or invalid policy fields default to rotate [], cooldownMinutes 60 and observationCooldownMinutes 0; it writes nothing and returns ids, models, tools and codes only."
       PreviewSeatSelectionPort: "Preview one seat selection read-only (plan §3.5.7): gather the lane's seat plan, history, rotation ticket, cooling, busy capacity and per-(reviewer, kind) receipt facts through the shared gather, then answer the seat the next commit would take as selected, pinned (recorded-fail or retry-once), exhausted or refused, each a typed result never a throw; the ticket answer is advisory, it writes no store and commits nothing."
+      CommitSeatSelectionPort: "Commit one seat selection for a (project, role): validate the request, gather the shared seat facts, refuse a corrupt ticket store (an attempt record whose ticket is at or above the stored counter) with one attention item and a never-rewound counter, take the next rotation ticket through one compare-and-swap with bounded retries, then select through the domain's pure selectors; a selection or an exhausted refusal is typed and the ticket stays consumed, and a request that is not plain, an absent catalogue, an unreadable store or a persistent CAS conflict is a typed refusal, never a throw."
       WatchTrainHealthPort: "One bounded pass reads the train state, evaluates the pure CO-WD1 rules and raises one attention item per finding; an unreadable or unevaluable state is reported as blind and never as healthy, nothing is cleared on unknown, and a cut finding list or a queue over 500 entries raises its own item."
       TrainHealthStateReadPort: "Read-only; live entries only, oldest first, never unavailable only because the queue is long."
       TrainHealthAttentionPort: "Raise, clear or list the seven train-health item codes keyed by project, repository, rule and pull request; every request carries the pass deadline and the caller bounds each await with the remaining call budget."
@@ -825,6 +835,7 @@ bounded_contexts:
       - { adapter: LaneDiffCheckAdapter, implements: LaneDiffCheckPort, integration: injected-command-executor-git-collection }
       - { adapter: GatePredicateAdapter, implements: GatePredicatePort, integration: injected-command-executor-gate-predicates }
       - { adapter: OpencodeApiUsageAdapter, implements: UsagePort, integration: ocm-run-usage-read-over-the-dispatch-route }
+      - { adapter: OpencodeSessionEventAdapter, implements: LaneSessionEventPort, integration: ocm-run-usage-read-over-the-dispatch-route-summary-first-redacted }
       - { adapter: ProjectProbeAdapter, implements: ProjectProbePort, integration: injected-command-executor-read-only-git-probe }
       - adapter: ProjectProfileReadAdapter
         implements: ProjectProfileReadPort
@@ -926,6 +937,7 @@ bounded_contexts:
       - { adapter: KillallDrillRecordAdapter, implements: KillallDrillRecordPort, integration: local-transactional-store }
       - { adapter: LegacyTrainStateReadAdapter, implements: LegacyTrainStateReadPort, integration: read-only-shell-train-state-files }
       - { adapter: SystemdUserSchedulerAdapter, implements: DaemonSchedulerPort, integration: systemd-user-unit-files-no-activation }
+      - { adapter: SystemdUserConductorSupervisorAdapter, implements: ConductorSupervisorPort, integration: systemd-user-unit-file-no-activation }
       - { adapter: RepositoryFactsAdapter, implements: RepositoryFactsPort, integration: injected-command-executor-read-only-git }
       - { adapter: GateReceiptReuseAdapter, implements: GateReceiptReusePort, integration: local-transactional-store }
       - { adapter: WorktreePoolAdapter, implements: WorktreePoolPort, integration: injected-command-executor-recorded-host-git }

@@ -368,16 +368,16 @@ describe('external-merge reconciliation (live pass)', () => {
   });
 
   it('writes nothing while the pass is halted or paused', async () => {
-    for (const guards of [
-      { halt: haltBlocked, killallTrainPause: pauseClear },
-      { halt: haltFake, killallTrainPause: { read: async () => ({ status: 'paused' }) } as unknown as Pick<KillallTrainPausePort, 'read'> },
-    ]) {
+    for (const [guards, reasonCode] of [
+      [{ halt: haltBlocked, killallTrainPause: pauseClear }, 'halted'],
+      [{ halt: haltFake, killallTrainPause: { read: async () => ({ status: 'paused' }) } as unknown as Pick<KillallTrainPausePort, 'read'> }, 'killall-train-paused'],
+    ] as const) {
       const entry = makeParkedEntry();
       const fixture = makeFixture([entry], mergedForge(), guards);
       const result = await fixture.useCase.runMergePass(fixture.request);
 
       expect(result.outcome).toBe('completed');
-      expect(result.entries[0]).toMatchObject({ entryId: entry.entryId, decision: 'no-action', reasonCode: 'halted' });
+      expect(result.entries[0]).toMatchObject({ entryId: entry.entryId, decision: 'no-action', reasonCode });
       expect(fixture.queue.writes).toBe(0);
       expect(fixture.notifier.keys).toEqual([]);
       expect(fixture.queue.records().find((record) => record.entryId === entry.entryId)).toMatchObject({ state: 'parked' });

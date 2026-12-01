@@ -11,6 +11,9 @@ RUN yarn install --immutable
 RUN yarn turbo build --filter=@fleet/web --filter=@fleet/api
 
 FROM node:22-bookworm-slim
+# The runtime runs `node` only. npm/npx (and their bundled dependencies) are not needed and are removed so the
+# image scan covers only what the service ships.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /app /app

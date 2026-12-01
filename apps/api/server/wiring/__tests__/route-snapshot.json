@@ -599,6 +599,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/todo",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/verifications",
     "envelope": [

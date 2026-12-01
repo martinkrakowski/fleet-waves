@@ -82,6 +82,14 @@ const RUNTIME_ONLY = new Set([
   "FLEET_PR_TITLE",
   "FLEET_PR_BODY",
   "FLEET_PR_DELETE_BRANCH",
+  // The setup-mode API's runtime switches and listener address: read by the API
+  // composition root at runtime only; no task's result depends on the ambient
+  // value, because setup mode is started by an operator, never by a task.
+  "FLEET_SETUP_MODE",
+  "FLEET_DEPLOYMENT",
+  "NITRO_PORT",
+  "PORT",
+  "NITRO_UNIX_SOCKET",
   // The runner tunnel, read by the runner adapters and bin/ocm-run at runtime.
   "OCM_HOST",
   "OCM_REMOTE_PORT",
@@ -129,6 +137,9 @@ const CREDENTIAL = new Set([
   "OPENROUTER_API_KEY",
   "OPENCODE_AUTH_FILE",
   "FLEET_API_TOKEN_FILE",
+  // The setup-mode token file: read once by the API bootstrap at runtime and
+  // scrubbed from the environment; never passed into a task.
+  "FLEET_SETUP_TOKEN_FILE",
   "FLEET_TELEMETRY_TOKEN_FILE",
   "FLEET_CONDUCTOR_WAKE_TOKEN_FILE",
   "FLEET_TEST_SECRET",

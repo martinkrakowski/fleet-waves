@@ -17,6 +17,7 @@ import {
   CancelPreparedAttemptUseCase,
   ConductorPassTraceAdapter,
   LaneRunAdmissionAdapter,
+  createAdmissionSerializer,
   PrepareFixAttemptUseCase,
   ResumeLaneRunUseCase,
   RunConductorPassUseCase,
@@ -31,6 +32,7 @@ import {
   type ExecutionJournalAdapter,
   type LaneRunJournalAdapter,
   type LaneRunRepositoryAdapter,
+  type KillallHaltMarkerPort,
   type ReserveExecutionCapacityCandidateHost,
   type RunConductorPassPort,
   type StartLaneRunPort,
@@ -152,6 +154,8 @@ function buildConductorDriver(parts: {
   readonly runRepo: LaneRunRepositoryAdapter;
   readonly runJournal: LaneRunJournalAdapter;
   readonly halt: ConductorHaltAdapter;
+  /** LCY4: the killall halt marker the pass reads at start and each admission; absent reads as not halted. */
+  readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'>;
   readonly resume: ResumeLaneRunUseCase;
   readonly advance: AdvanceLaneRunUseCase;
   readonly start: StartLaneRunPort | null;
@@ -172,11 +176,18 @@ function buildConductorDriver(parts: {
     runRepo: parts.runRepo,
     runJournal: parts.runJournal,
     halt: parts.halt,
+    ...(parts.killallHalt === undefined ? {} : { killallHalt: parts.killallHalt }),
+    isProxy: types.isProxy,
     resume: parts.resume,
     advance: parts.advance,
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
+    // B2: one automatic resume per run for an old eligible park, live driver only (the
+    // dry-run driver wires no stall port and resumes nothing).
+    ...(parts.stall?.stallAfterMinutes === undefined
+      ? {}
+      : { autoEscalate: { resume: parts.resume, newUlid, afterMinutes: parts.stall.stallAfterMinutes } }),
   });
   return {
     pass,
@@ -281,6 +292,8 @@ export function buildLiveConductorDriver(
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
     forgeRead: execution.forgeRead,
+    // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
+    admissionSerializer: createAdmissionSerializer(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
     newReservationId: () => 'res-' + conductor.newUlid(),
   });
   // One cancel use case serves the advance's G4e cancel and start's abandon.
@@ -373,6 +386,7 @@ export function buildLiveConductorDriver(
       runRepo: conductor.laneRunRepository,
       runJournal: conductor.laneRunJournal,
       halt: conductor.halt,
+      killallHalt: conductor.killallHalt,
       resume: conductor.resumeLaneRun,
       advance,
       start,

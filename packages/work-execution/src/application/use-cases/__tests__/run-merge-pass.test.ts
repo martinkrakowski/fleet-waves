@@ -1341,21 +1341,170 @@ describe('RunMergePassUseCase killall halt and train-pause guards (KA3-1)', () =
     expect(result.entries[0].reasonCode).toBe('halted');
   });
 
-  it('treats pass as halted when killallTrainPause is paused even if conductor halt is clear', async () => {
-    // Guard: the killall train-pause arm blocks the pass like a halt.
+  it('treats pass as halted when killallTrainPause is paused even if conductor halt is clear (killall-train-paused, LCY4)', async () => {
+    // Guard: the pause refuses the entry without any merge, enqueue, forge
+    // read, queue write, notification or journal append.
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: { read: async () => ({ status: 'paused' }) } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      queueWriter: writer.adapter,
+      notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+    expect(deps.forgeRead.calls).toBe(0);
+    expect(writer.calls).toBe(0);
+    expect(notifier.calls).toBe(0);
+    expect(await journalOf(deps.journal)).toHaveLength(0);
+  });
+
+  it('treats pass as paused when killallTrainPause is unreadable even if conductor halt is clear', async () => {
+    // Guard: `isKillallTrainPaused` fails closed on an 'unreadable' pause.
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: { read: async () => ({ status: 'unreadable' }) } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      queueWriter: writer.adapter,
+      notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+    expect(deps.forgeRead.calls).toBe(0);
+    expect(writer.calls).toBe(0);
+    expect(notifier.calls).toBe(0);
+    expect(await journalOf(deps.journal)).toHaveLength(0);
+  });
+
+  it('an absent killallTrainPause is not paused: the pass proceeds normally', async () => {
+    // Guard: only an explicit pause blocks; absent keeps today's behaviour.
     const { useCase, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
       killallHalt: killallClear,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.outcome).toBe('completed');
+    expect(result.entries[0].reasonCode).toBe('would-merge');
+  });
+
+  it('a clear killallTrainPause is not paused: the pass proceeds normally', async () => {
+    const { useCase, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: pauseClear,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.outcome).toBe('completed');
+    expect(result.entries[0].reasonCode).toBe('would-merge');
+  });
+
+  it('a null killallTrainPause fails closed: killall-train-paused, no merge, enqueue, forge, journal', async () => {
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: null,
+      queueWriter: writer.adapter,
+      notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+    expect(deps.forgeRead.calls).toBe(0);
+    expect(writer.calls).toBe(0);
+    expect(notifier.calls).toBe(0);
+    expect(await journalOf(deps.journal)).toHaveLength(0);
+  });
+
+  it('a throwing killallTrainPause.read fails closed as paused', async () => {
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: {
+        read: async () => {
+          throw new Error('store down');
+        },
+      } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      queueWriter: writer.adapter,
+      notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+    expect(deps.forgeRead.calls).toBe(0);
+    expect(writer.calls).toBe(0);
+    expect(notifier.calls).toBe(0);
+    expect(await journalOf(deps.journal)).toHaveLength(0);
+  });
+
+  it('a killallTrainPause whose read is missing, non-callable, or a throwing getter fails closed as paused', async () => {
+    for (const pause of [
+      {} as unknown as Pick<KillallTrainPausePort, 'read'>,
+      { read: 'nope' } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      Object.defineProperty({}, 'read', { get() { throw new Error('getter'); } }) as unknown as Pick<
+        KillallTrainPausePort,
+        'read'
+      >,
+      { read: async () => ({ status: 'paused', extra: true }) } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      { read: async () => 'clear' } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      { read: async () => ['clear'] } as unknown as Pick<KillallTrainPausePort, 'read'>,
+    ]) {
+      const writer = queueWriterSpy();
+      const notifier = notifierSpy();
+      const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+        killallHalt: killallClear,
+        killallTrainPause: pause,
+        queueWriter: writer.adapter,
+        notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+      });
+      const result = await useCase.runMergePass(request);
+      expect(result.entries[0], JSON.stringify(pause)).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+      expect(deps.forgeRead.calls, JSON.stringify(pause)).toBe(0);
+      expect(writer.calls, JSON.stringify(pause)).toBe(0);
+      expect(notifier.calls, JSON.stringify(pause)).toBe(0);
+      expect(await journalOf(deps.journal), JSON.stringify(pause)).toHaveLength(0);
+    }
+  });
+
+  it('a Proxy killallTrainPause fails closed as paused before any trap runs', async () => {
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const { useCase, deps, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: killallClear,
+      killallTrainPause: new Proxy(
+        {},
+        {
+          get(): never {
+            throw new Error('trap must never run');
+          },
+        },
+      ) as unknown as Pick<KillallTrainPausePort, 'read'>,
+      queueWriter: writer.adapter,
+      notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+    });
+    const result = await useCase.runMergePass(request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'killall-train-paused' });
+    expect(deps.forgeRead.calls).toBe(0);
+    expect(writer.calls).toBe(0);
+    expect(notifier.calls).toBe(0);
+    expect(await journalOf(deps.journal)).toHaveLength(0);
+  });
+
+  it('halt wins over pause: a halted killallHalt keeps reasonCode halted', async () => {
+    const { useCase, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+      killallHalt: { read: async () => ({ state: 'halted' }) } as unknown as Pick<KillallHaltMarkerPort, 'read'>,
       killallTrainPause: { read: async () => ({ status: 'paused' }) } as unknown as Pick<KillallTrainPausePort, 'read'>,
     });
     const result = await useCase.runMergePass(request);
     expect(result.entries[0].reasonCode).toBe('halted');
   });
 
-  it('treats pass as halted when killallTrainPause is unreadable even if conductor halt is clear', async () => {
-    // Guard: `isKillallTrainPaused` fails closed on an 'unreadable' pause.
-    const { useCase, request } = makeUseCase([makeEntry()], greenForge, {}, haltFake, {
+  it('existing ConductorHaltPort halt behaviour is unchanged (halted, no pause code)', async () => {
+    const haltedHalt: Pick<ConductorHaltPort, 'read'> = {
+      read: async () => ({ state: 'halted', record: { version: 1, halted: true, changedAtIso: NOW } }),
+    };
+    const { useCase, request } = makeUseCase([makeEntry()], greenForge, {}, haltedHalt, {
       killallHalt: killallClear,
-      killallTrainPause: { read: async () => ({ status: 'unreadable' }) } as unknown as Pick<KillallTrainPausePort, 'read'>,
+      killallTrainPause: pauseClear,
     });
     const result = await useCase.runMergePass(request);
     expect(result.entries[0].reasonCode).toBe('halted');
