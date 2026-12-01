@@ -405,3 +405,19 @@ export class WorktreeGcGate {
     }
   }
 }
+
+/** True when a sweep removed, repaired, refused or failed something (worth one log line). */
+export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
+  const r = summary.runWorktrees;
+  if (r.outcome !== 'reaped') {
+    return true;
+  }
+  const idle = summary.idleWorktrees;
+  return (
+    r.removed > 0 ||
+    r.refused > 0 ||
+    r.journalFailed > 0 ||
+    summary.retrySoon ||
+    (idle !== null && (idle.repaired > 0 || idle.unknown > 0))
+  );
+}
