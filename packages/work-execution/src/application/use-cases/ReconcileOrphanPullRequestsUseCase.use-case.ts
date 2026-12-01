@@ -71,8 +71,10 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
     this.lastStartedMs = startedMs;
     const deadlineMs = this.deps.deadlineMs ?? DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS;
     // Every store and forge call inside the pass can hang, so the whole body races one deadline:
-    // at the deadline the guard is released (a later pass can run) and the abandoned body writes
-    // nothing more, because every write step checks `cancelled` first.
+    // at the deadline the caller stops waiting and the body is cancelled: it starts no further
+    // write (every write step checks `cancelled` immediately before it). The in-flight guard is
+    // NOT released at the deadline but when the body actually settles, so a slow write still
+    // pending can never overlap a later pass.
     const token = { cancelled: false };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<ReconcileOrphanPullRequestsResult>((resolve) => {
@@ -81,13 +83,15 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
         resolve({ outcome: 'unavailable', reason: 'deadline' });
       }, deadlineMs);
     });
+    const body = this.pass(list, startedMs, deadlineMs, token).finally(() => {
+      this.inFlight = false;
+    });
     try {
-      return await Promise.race([this.pass(list, startedMs, deadlineMs, token), deadline]);
+      return await Promise.race([body, deadline]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-      this.inFlight = false;
     }
   }
 
@@ -137,6 +141,9 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
         orphanNumbers.add(finding.number);
         let noticeOutcome: OrphanPullRequestReportEntry['notice'] = 'not-wired';
         if (this.deps.notice !== undefined) {
+          if (token.cancelled) {
+            return { outcome: 'unavailable', reason: 'deadline' };
+          }
           const raised = await this.deps.notice.raiseOrphanPullRequestNotice({
             number: finding.number,
             cause: finding.cause,
@@ -198,6 +205,9 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
               return { outcome: 'unavailable', reason: 'deadline' };
             }
             if (!orphanNumbers.has(number)) {
+              if (token.cancelled) {
+                return { outcome: 'unavailable', reason: 'deadline' };
+              }
               const cleared = await this.deps.notice.clearOrphanPullRequestNotice(number);
               if (cleared.outcome === 'cleared') {
                 clearedNotices += 1;

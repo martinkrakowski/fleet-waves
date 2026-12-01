@@ -261,7 +261,7 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     expect(s.mark.requests).toHaveLength(MAX_MARKS_PER_PASS);
   });
 
-  it('a hung store read is abandoned at the deadline, releases the guard and writes nothing late', async () => {
+  it('a hung store read is abandoned at the deadline, holds the guard until it settles and writes nothing late', async () => {
     let release: () => void = () => undefined;
     let hang = true;
     const notice = new FakeNotice();
@@ -284,11 +284,12 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     });
     expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'unavailable', reason: 'deadline' });
     hang = false;
-    // The guard is free again: the next pass is not stuck behind the abandoned one.
-    expect(await uc.reconcileOrphanPullRequests({ force: true })).toMatchObject({ outcome: 'completed' });
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'skipped', reason: 'in-flight' });
     release();
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(mark.requests).toEqual([]);
+    // Settled: the guard is free and the next pass completes.
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toMatchObject({ outcome: 'completed' });
   });
 
   it('an item call still pending at the deadline cannot lead to a late mark', async () => {
@@ -315,6 +316,43 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     releaseNotice();
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(mark.requests).toEqual([]);
+  });
+
+  it('keeps the guard until a slow write settles: no overlap, no write after the deadline', async () => {
+    let releaseRaise: () => void = () => undefined;
+    let now = 0;
+    const mark = new FakeMark();
+    const raises: number[] = [];
+    const uc = new ReconcileOrphanPullRequestsUseCase({
+      runRepo: { list: async () => [rec(RUN_STOPPED, 'wo-solo', 1428), rec(RUN_OLD, 'wo-old', 1405)] },
+      runJournal: { listForRun: async (id: string) => entries(id, 'stopped') },
+      forgeRead: {
+        listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [pr(1428, RUN_STOPPED), pr(1405, RUN_OLD)] }),
+      },
+      notice: {
+        raiseOrphanPullRequestNotice: (c) =>
+          new Promise((resolve) => {
+            raises.push(c.number);
+            releaseRaise = () => resolve({ outcome: 'raised' });
+          }),
+        clearOrphanPullRequestNotice: async () => ({ outcome: 'not-found' }),
+        listOpenOrphanPullRequestNotices: async () => ({ outcome: 'found', numbers: [] }),
+      },
+      mark,
+      nowMs: () => now,
+      deadlineMs: 20,
+    });
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'unavailable', reason: 'deadline' });
+    // The slow write is still pending: a second pass must not overlap it.
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'skipped', reason: 'in-flight' });
+    releaseRaise();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Nothing further was written after the deadline: one raise, no mark, no second item.
+    expect(raises).toEqual([1428]);
+    expect(mark.requests).toEqual([]);
+    now += 1;
+    // Settled: the guard is free again.
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).not.toEqual({ outcome: 'skipped', reason: 'in-flight' });
   });
 
   it('hands the mark the absolute deadline of the pass', async () => {
