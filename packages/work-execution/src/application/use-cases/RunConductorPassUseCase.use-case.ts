@@ -59,9 +59,10 @@ export interface RunConductorPassDependencies {
   readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
   /**
    * LCY4: the trusted Proxy detector (`types.isProxy`, bound in
-   * infrastructure); absent in unit tests the default never reports a Proxy.
+   * infrastructure). Required: there is no default, so a composition cannot
+   * silently omit the guard.
    */
-  readonly isProxy?: IsProxy;
+  readonly isProxy: IsProxy;
   readonly resume: Pick<ResumeLaneRunPort, 'applyPendingResume'>;
   readonly advance: AdvanceLaneRunPort;
   /**
@@ -156,9 +157,19 @@ interface PassControl {
 export class RunConductorPassUseCase implements RunConductorPassPort {
   constructor(private readonly deps: RunConductorPassDependencies) {}
 
-  /** LCY4: the Proxy detector, defaulted in unit tests that omit it. */
+  /** LCY4: the injected Proxy detector; a non-function or throwing detector refuses (reports a Proxy). */
   private proxyDetector(): IsProxy {
-    return this.deps.isProxy ?? ((_value: unknown) => false);
+    const injected = this.deps.isProxy;
+    if (typeof injected !== 'function') {
+      return () => true;
+    }
+    return (value: unknown): boolean => {
+      try {
+        return injected(value) === true;
+      } catch {
+        return true;
+      }
+    };
   }
 
   async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult> {

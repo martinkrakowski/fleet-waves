@@ -134,6 +134,7 @@ async function createRun(repo: LaneRunRepositoryAdapter, overrides: Partial<Lane
 
 function useCase(fx: Stores, advance: ScriptedAdvance, resume?: ResumeLaneRunUseCase, now: () => string = () => NOW): RunConductorPassUseCase {
   return new RunConductorPassUseCase({
+    isProxy: () => false,
     driverLease: fx.driverLease,
     runRepo: fx.repo,
     runJournal: fx.journal,
@@ -310,6 +311,7 @@ describe('RunConductorPassUseCase halt', () => {
     await createRun(fx.repo);
     const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
     const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -347,12 +349,13 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
 
   function killallUseCase(fx: Stores, advance: ScriptedAdvance, deps: { killallHalt?: KillallRead | null; isProxy?: (value: unknown) => boolean }): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
       halt: fx.halt,
       ...(deps.killallHalt === undefined ? {} : { killallHalt: deps.killallHalt }),
-      ...(deps.isProxy === undefined ? {} : { isProxy: deps.isProxy }),
+      ...('isProxy' in deps ? { isProxy: deps.isProxy as (value: unknown) => boolean } : {}),
       resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
       advance,
       now: () => NOW,
@@ -472,6 +475,20 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     const result = await killallPass(fx, advance, { killallHalt, isProxy: types.isProxy });
     expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+  });
+
+  it('a missing, non-function or throwing Proxy detector fails closed as killall-halted instead of passing the guard', async () => {
+    const detectors: readonly unknown[] = [undefined, null, 'not-a-function', () => { throw new Error('detector failed'); }];
+    for (const detector of detectors) {
+      const fx = stores();
+      await createRun(fx.repo);
+      const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+      const result = await killallPass(fx, advance, {
+        killallHalt: killallFake(['clear']),
+        isProxy: detector as (value: unknown) => boolean,
+      });
+      expect(result, String(detector)).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    }
   });
 
   it('the existing halt marker behaviour is unchanged: a halted ConductorHaltPort with a clear killallHalt reports no killall reason', async () => {
@@ -657,6 +674,7 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
     let index = 0;
     const clock = () => times[Math.min(index++, times.length - 1)];
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -707,6 +725,7 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
     };
 
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: wrappedDriver,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -748,6 +767,7 @@ describe('RunConductorPassUseCase run lease lost mid-pass', () => {
       new Map([[RUN_ID, [{ outcome: 'entered', state: 'dispatching' }, { outcome: 'entered', state: 'running' }] as AdvanceLaneRunResult[]]]),
     );
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: refusingRepo(fx, 2),
       runJournal: fx.journal,
@@ -768,6 +788,7 @@ describe('RunConductorPassUseCase run lease lost mid-pass', () => {
     await createRun(fx.repo);
     const advance = new ScriptedAdvance(new Map());
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: refusingRepo(fx, 1),
       runJournal: fx.journal,
@@ -798,6 +819,7 @@ describe('RunConductorPassUseCase stops from inside a run (KF-34a2)', () => {
     let index = 0;
     const clock = () => times[Math.min(index++, times.length - 1)];
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -838,6 +860,7 @@ describe('RunConductorPassUseCase stops from inside a run (KF-34a2)', () => {
       },
     };
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -944,6 +967,7 @@ describe('RunConductorPassUseCase session-start gate (KF-34a1)', () => {
     dispatchStaggerMs?: number,
   ): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -1276,6 +1300,7 @@ describe('RunConductorPassUseCase session-start gate (KF-34a1)', () => {
     );
     const clock = steppingClock(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: {
@@ -1440,6 +1465,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
     ]);
     const clock = steppingClockRealAdvance(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.runJournal,
@@ -1495,6 +1521,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
     };
     const clock = steppingClockRealAdvance(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.runJournal,
@@ -1712,6 +1739,7 @@ describe('RunConductorPassUseCase ambiguous intent stop and resume (PT1b3a / HN1
 
   function passOf(h: Hn1, journals: { advance?: LaneRunJournalPort; resume?: LaneRunJournalPort } = {}): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.journal,
@@ -1936,6 +1964,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
     extra: Partial<RunConductorPassDependencies> = {},
   ): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -2114,6 +2143,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
       return admission;
     });
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -2402,6 +2432,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
       return call < 2 ? entered(call === 0 ? 'dispatching' : 'running') : admission;
     });
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -2528,6 +2559,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
     };
     const staggerMs = 500;
     const result = await new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,

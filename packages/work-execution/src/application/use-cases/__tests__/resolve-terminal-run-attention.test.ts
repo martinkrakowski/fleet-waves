@@ -219,6 +219,7 @@ async function fixture(runs: readonly SeedRun[], options: { workOrderRepo?: bool
     adapter,
     pass: (nowIso) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,
