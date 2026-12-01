@@ -11,6 +11,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ADMISSION_LOCK_FILE, createAdmissionSerializer } from '../admission-lock.js';
+import { FileLockTimeoutError } from '../file-store.js';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -103,6 +104,16 @@ describe('createAdmissionSerializer (B3)', () => {
     await expect(serialize(async () => { throw new Error('boom'); })).rejects.toThrow('boom');
     expect(await serialize(async () => 7)).toEqual({ outcome: 'ran', value: 7 });
     expect(await readdir(dir)).not.toContain(ADMISSION_LOCK_FILE);
+  });
+
+  it('a lock timeout raised by the work itself (another store lock) propagates and is not read as busy', async () => {
+    const serialize = createAdmissionSerializer({ stateDir: dir });
+    await expect(
+      serialize(async () => {
+        throw new FileLockTimeoutError(path.join(dir, 'reservations.json.lock'), 123, 10_000);
+      }),
+    ).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(await serialize(async () => 1)).toEqual({ outcome: 'ran', value: 1 });
   });
 
   it('uses a lock file distinct from the reservations lock', () => {

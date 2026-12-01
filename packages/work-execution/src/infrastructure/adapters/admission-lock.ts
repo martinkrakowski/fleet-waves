@@ -62,14 +62,20 @@ export function createAdmissionSerializer(options: AdmissionSerializerOptions = 
       if (lockPath === undefined) {
         return { outcome: 'ran', value: await run() };
       }
+      // Only a timeout while ACQUIRING admission.lock is contention. A FileLockTimeoutError thrown by the work itself
+      // (it takes the reservations lock and others) is a store error and must propagate, not read as "busy".
+      let entered = false;
       try {
         return await withFileLock(
           lockPath,
-          async (): Promise<AdmissionSerialized<T>> => ({ outcome: 'ran', value: await run() }),
+          async (): Promise<AdmissionSerialized<T>> => {
+            entered = true;
+            return { outcome: 'ran', value: await run() };
+          },
           { timeoutMs },
         );
       } catch (error) {
-        if (error instanceof FileLockTimeoutError) {
+        if (!entered && error instanceof FileLockTimeoutError && error.lockPath === lockPath) {
           return { outcome: 'busy' };
         }
         throw error;
