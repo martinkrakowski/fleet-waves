@@ -727,6 +727,122 @@ function reachableDetail(
   return isRefusedAlias(probeHost) ? UNSAFE_ALIAS_DETAIL : `not reachable via ${probeHost}`;
 }
 
+async function hostReachableLine(
+  name: string,
+  probeHost: string,
+  roles: string,
+  probes: DoctorProbes,
+): Promise<DoctorLine> {
+  const reachable = await safely(() => probes.hostReachable(probeHost));
+  const detail = reachableDetail(reachable, probeHost, roles);
+  if (reachable === undefined) {
+    return line('host', name, 'reachable', 'UNKNOWN', detail);
+  }
+  if (reachable) {
+    return line('host', name, 'reachable', 'PASS', detail);
+  }
+  return line('host', name, 'reachable', 'FAIL', detail);
+}
+
+async function commandAvailabilityLine(
+  name: string,
+  probeHost: string,
+  toolName: string,
+  probes: DoctorProbes,
+): Promise<DoctorLine> {
+  const available = await safely(() =>
+    probes.commandAvailable(probeHost, toolName),
+  );
+  const subject = `command-${toolName}`;
+  if (available === undefined) {
+    return line('host', name, subject, 'UNKNOWN', `availability probe for ${toolName} failed`);
+  }
+  if (available) {
+    return line('host', name, subject, 'PASS', `${toolName} available`);
+  }
+  return line('host', name, subject, 'FAIL', `${toolName} not available`);
+}
+
+async function hostToolLines(
+  name: string,
+  host: FleetInstallationModel['hosts'][string],
+  probeHost: string,
+  probes: DoctorProbes,
+): Promise<DoctorLine[]> {
+  const toolNames: string[] = [...PLATFORM_TOOLS];
+  if (host.transport === 'ssh') {
+    toolNames.push('ssh');
+  }
+  const lines: DoctorLine[] = [];
+  for (const toolName of toolNames) {
+    lines.push(await commandAvailabilityLine(name, probeHost, toolName, probes));
+  }
+  return lines;
+}
+
+async function worktreeWritableLine(
+  name: string,
+  host: FleetInstallationModel['hosts'][string],
+  probeHost: string,
+  probes: DoctorProbes,
+): Promise<DoctorLine | undefined> {
+  if (host.worktreeRoot === undefined) {
+    return undefined;
+  }
+  const writable = await safely(() => probes.worktreeRootWritable(probeHost));
+  if (writable === undefined) {
+    return line(
+      'host',
+      name,
+      'worktree-root-writable',
+      'UNKNOWN',
+      `writability probe for ${host.worktreeRoot} failed`,
+    );
+  }
+  if (writable) {
+    return line('host', name, 'worktree-root-writable', 'PASS', `${host.worktreeRoot} writable`);
+  }
+  return line('host', name, 'worktree-root-writable', 'FAIL', `${host.worktreeRoot} not writable`);
+}
+
+async function singleHostLines(
+  name: string,
+  host: FleetInstallationModel['hosts'][string],
+  probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
+): Promise<DoctorLine[]> {
+  const probeHost = probeHostOf(name, host);
+  const roles = host.roles.join(', ');
+  const lines: DoctorLine[] = [];
+
+  if (shells.has(name)) {
+    const shell = shells.get(name);
+    const [status, detail] = loginShellVerdict(shell, probeHost);
+    lines.push(line('host', name, 'login-shell', status, detail));
+    if (shell === 'mangled') {
+      return [...lines, ...skippedHostLines(name, host)];
+    }
+  }
+
+  lines.push(await hostReachableLine(name, probeHost, roles, probes));
+  lines.push(...(await hostToolLines(name, host, probeHost, probes)));
+  const worktree = await worktreeWritableLine(name, host, probeHost, probes);
+  if (worktree !== undefined) {
+    lines.push(worktree);
+  }
+  lines.push(...runnerConfigLines(name, host));
+  lines.push(...(await ciRunnerSlotLines(name, host, probeHost, probes)));
+  const diskQuota = await diskQuotaLine(name, host, probeHost, probes);
+  if (diskQuota !== undefined) {
+    lines.push(diskQuota);
+  }
+  const gateToolchain = await gateToolchainLine(name, host, probeHost, probes);
+  if (gateToolchain !== undefined) {
+    lines.push(gateToolchain);
+  }
+  return lines;
+}
+
 /** Per-host and role lines: reachability, platform tools, worktree root, runner capabilities. */
 async function hostLines(
   model: FleetInstallationModel,
@@ -735,82 +851,7 @@ async function hostLines(
 ): Promise<DoctorLine[]> {
   const lines: DoctorLine[] = [];
   for (const [name, host] of Object.entries(model.hosts)) {
-    const probeHost = probeHostOf(name, host);
-    const roles = host.roles.join(', ');
-
-    if (shells.has(name)) {
-      const shell = shells.get(name);
-      const [status, detail] = loginShellVerdict(shell, probeHost);
-      lines.push(line('host', name, 'login-shell', status, detail));
-      if (shell === 'mangled') {
-        lines.push(...skippedHostLines(name, host));
-        continue;
-      }
-    }
-
-    const reachable = await safely(() => probes.hostReachable(probeHost));
-    lines.push(
-      line(
-        'host',
-        name,
-        'reachable',
-        reachable === undefined ? 'UNKNOWN' : reachable ? 'PASS' : 'FAIL',
-        reachableDetail(reachable, probeHost, roles),
-      ),
-    );
-
-    const toolNames: string[] = [...PLATFORM_TOOLS];
-    if (host.transport === 'ssh') {
-      toolNames.push('ssh');
-    }
-    for (const toolName of toolNames) {
-      const available = await safely(() =>
-        probes.commandAvailable(probeHost, toolName),
-      );
-      lines.push(
-        line(
-          'host',
-          name,
-          `command-${toolName}`,
-          available === undefined ? 'UNKNOWN' : available ? 'PASS' : 'FAIL',
-          available === undefined
-            ? `availability probe for ${toolName} failed`
-            : available
-              ? `${toolName} available`
-              : `${toolName} not available`,
-        ),
-      );
-    }
-
-    if (host.worktreeRoot !== undefined) {
-      const writable = await safely(() =>
-        probes.worktreeRootWritable(probeHost),
-      );
-      lines.push(
-        line(
-          'host',
-          name,
-          'worktree-root-writable',
-          writable === undefined ? 'UNKNOWN' : writable ? 'PASS' : 'FAIL',
-          writable === undefined
-            ? `writability probe for ${host.worktreeRoot} failed`
-            : writable
-              ? `${host.worktreeRoot} writable`
-              : `${host.worktreeRoot} not writable`,
-        ),
-      );
-    }
-
-    lines.push(...runnerConfigLines(name, host));
-    lines.push(...(await ciRunnerSlotLines(name, host, probeHost, probes)));
-    const diskQuota = await diskQuotaLine(name, host, probeHost, probes);
-    if (diskQuota !== undefined) {
-      lines.push(diskQuota);
-    }
-    const gateToolchain = await gateToolchainLine(name, host, probeHost, probes);
-    if (gateToolchain !== undefined) {
-      lines.push(gateToolchain);
-    }
+    lines.push(...(await singleHostLines(name, host, probes, shells)));
   }
   return lines;
 }
@@ -847,12 +888,9 @@ async function toolLines(
   return lines;
 }
 
-/** Credential files: mode only, never contents. Group/world-readable or missing is FAIL. */
-async function credentialLines(
+function collectCredentialPaths(
   model: FleetInstallationModel,
-  probes: DoctorProbes,
-): Promise<DoctorLine[]> {
-  const lines: DoctorLine[] = [];
+): Array<{ host: string; path: string }> {
   const credentialPaths: Array<{ host: string; path: string }> = [];
   for (const host of Object.values(model.hosts)) {
     const authFile = host.runner?.authFile;
@@ -868,50 +906,60 @@ async function credentialLines(
   if (decisions !== undefined && decisions.provider === 'jev') {
     credentialPaths.push({ host: 'local', path: decisions.keyFile });
   }
-  for (const credential of credentialPaths) {
-    let mode: number | undefined;
-    let probeFailed = false;
-    try {
-      mode = await probes.fileMode(credential.host, credential.path);
-    } catch {
-      probeFailed = true;
-    }
-    if (probeFailed) {
-      lines.push(
-        line(
-          'credential',
-          credential.path,
-          'file-mode',
-          'UNKNOWN',
-          `${credential.path}: mode probe failed`,
-        ),
-      );
-      continue;
-    }
-    if (mode === undefined) {
-      lines.push(
-        line(
-          'credential',
-          credential.path,
-          'file-mode',
-          'FAIL',
-          `${credential.path}: missing`,
-        ),
-      );
-      continue;
-    }
-    const groupOrWorldReadable = (mode & 0o077) !== 0;
-    lines.push(
-      line(
-        'credential',
-        credential.path,
-        'file-mode',
-        groupOrWorldReadable ? 'FAIL' : 'PASS',
-        groupOrWorldReadable
-          ? `${credential.path}: mode ${formatMode(mode)} is group- or world-readable`
-          : `${credential.path}: mode ${formatMode(mode)}`,
-      ),
+  return credentialPaths;
+}
+
+async function credentialFileLine(
+  credential: { host: string; path: string },
+  probes: DoctorProbes,
+): Promise<DoctorLine> {
+  let mode: number | undefined;
+  try {
+    mode = await probes.fileMode(credential.host, credential.path);
+  } catch {
+    return line(
+      'credential',
+      credential.path,
+      'file-mode',
+      'UNKNOWN',
+      `${credential.path}: mode probe failed`,
     );
+  }
+  if (mode === undefined) {
+    return line(
+      'credential',
+      credential.path,
+      'file-mode',
+      'FAIL',
+      `${credential.path}: missing`,
+    );
+  }
+  if ((mode & 0o077) !== 0) {
+    return line(
+      'credential',
+      credential.path,
+      'file-mode',
+      'FAIL',
+      `${credential.path}: mode ${formatMode(mode)} is group- or world-readable`,
+    );
+  }
+  return line(
+    'credential',
+    credential.path,
+    'file-mode',
+    'PASS',
+    `${credential.path}: mode ${formatMode(mode)}`,
+  );
+}
+
+/** Credential files: mode only, never contents. Group/world-readable or missing is FAIL. */
+async function credentialLines(
+  model: FleetInstallationModel,
+  probes: DoctorProbes,
+): Promise<DoctorLine[]> {
+  const lines: DoctorLine[] = [];
+  for (const credential of collectCredentialPaths(model)) {
+    lines.push(await credentialFileLine(credential, probes));
   }
   return lines;
 }
@@ -1119,6 +1167,71 @@ function seatModelLine(
   );
 }
 
+function isPaidNvidiaSeat(seat: SeatModel, freeOff: boolean): boolean {
+  return (
+    freeOff &&
+    seat.model.toLowerCase().startsWith('nvidia/') &&
+    seat.costClass !== 'free'
+  );
+}
+
+function seatOutcomeStatus(outcome: string): DoctorLine['status'] {
+  if (outcome === 'pass') {
+    return 'PASS';
+  }
+  if (outcome === 'fail') {
+    return 'FAIL';
+  }
+  return 'UNKNOWN';
+}
+
+async function singleSeatLines(
+  seat: SeatModel,
+  freeOff: boolean,
+  probes: DoctorProbes,
+  options: RunDoctorOptions,
+): Promise<DoctorLine[]> {
+  const lines: DoctorLine[] = [];
+  if (isPaidNvidiaSeat(seat, freeOff)) {
+    lines.push(
+      line(
+        'seat',
+        seat.id,
+        'nvidia-cost-class',
+        'PASS',
+        `warning: an nvidia/ model declared ${seat.costClass}; NVIDIA also serves free routes, so confirm this seat is the paid route`,
+      ),
+    );
+  }
+  if (freeOff && seat.costClass === 'free') {
+    lines.push(
+      line(
+        'seat',
+        seat.id,
+        'free-tier',
+        'PASS',
+        'disabled: costClass free and policy.useFreeSeats is false; not probed',
+      ),
+    );
+    return lines;
+  }
+  if (!options.probeSeats) {
+    lines.push(
+      line('seat', seat.id, 'probe', 'UNKNOWN', 'not probed (--probe-seats)'),
+    );
+    return lines;
+  }
+  const outcome = await safely(() => probes.seatProbe(seat as SeatModel));
+  if (outcome === undefined) {
+    lines.push(line('seat', seat.id, 'probe', 'UNKNOWN', 'seat probe failed'));
+    return lines;
+  }
+  lines.push(
+    line('seat', seat.id, 'probe', seatOutcomeStatus(outcome.outcome), outcome.reason),
+  );
+  return lines;
+}
+
 /** Seat lines: probed, or explicitly not probed. */
 async function seatLines(
   model: FleetInstallationModel,
@@ -1128,61 +1241,25 @@ async function seatLines(
   const lines: DoctorLine[] = [];
   const freeOff = model.policy?.useFreeSeats === false;
   for (const seat of model.seats ?? []) {
-    if (
-      freeOff &&
-      seat.model.toLowerCase().startsWith('nvidia/') &&
-      seat.costClass !== 'free'
-    ) {
-      lines.push(
-        line(
-          'seat',
-          seat.id,
-          'nvidia-cost-class',
-          'PASS',
-          `warning: an nvidia/ model declared ${seat.costClass}; NVIDIA also serves free routes, so confirm this seat is the paid route`,
-        ),
-      );
-    }
-    if (freeOff && seat.costClass === 'free') {
-      lines.push(
-        line(
-          'seat',
-          seat.id,
-          'free-tier',
-          'PASS',
-          'disabled: costClass free and policy.useFreeSeats is false; not probed',
-        ),
-      );
-      continue;
-    }
-    if (!options.probeSeats) {
-      lines.push(
-        line('seat', seat.id, 'probe', 'UNKNOWN', 'not probed (--probe-seats)'),
-      );
-      continue;
-    }
-    const outcome = await safely(() => probes.seatProbe(seat as SeatModel));
-    if (outcome === undefined) {
-      lines.push(
-        line('seat', seat.id, 'probe', 'UNKNOWN', 'seat probe failed'),
-      );
-      continue;
-    }
-    lines.push(
-      line(
-        'seat',
-        seat.id,
-        'probe',
-        outcome.outcome === 'pass'
-          ? 'PASS'
-          : outcome.outcome === 'fail'
-            ? 'FAIL'
-            : 'UNKNOWN',
-        outcome.reason,
-      ),
-    );
+    lines.push(...(await singleSeatLines(seat, freeOff, probes, options)));
   }
   return lines;
+}
+
+async function resolveServerChecks(
+  model: FleetInstallationModel,
+  probes: DoctorProbes,
+  probeServers: boolean,
+): Promise<{
+  serverAnswers: Awaited<ReturnType<typeof serverLines>> | undefined;
+  seatModelCheck: DoctorLine | undefined;
+}> {
+  if (!probeServers) {
+    return { serverAnswers: undefined, seatModelCheck: undefined };
+  }
+  const serverAnswers = await serverLines(model, probes);
+  const seatModelCheck = seatModelLine(model, serverAnswers.models);
+  return { serverAnswers, seatModelCheck };
 }
 
 /**
@@ -1206,47 +1283,28 @@ export async function* runDoctor(
 ): AsyncGenerator<DoctorLine> {
   const shells = await loginShellStates(result.model, probes);
   const probeServers = options.probeServers ?? true;
-  const serverAnswers = probeServers
-    ? await serverLines(result.model, probes)
-    : undefined;
-  const seatModelCheck =
-    probeServers && serverAnswers !== undefined
-      ? seatModelLine(result.model, serverAnswers.models)
-      : undefined;
-  for (const doctorLine of await installationLines(result, options.platform)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of routingEnvLines(result, options.env)) {
-    yield doctorLine;
-  }
-  if (seatModelCheck !== undefined) {
-    yield seatModelCheck;
-  }
-  for (const doctorLine of await hostLines(result.model, probes, shells)) {
-    yield doctorLine;
-  }
-  if (serverAnswers !== undefined) {
-    for (const doctorLine of serverAnswers.lines) {
+  const { serverAnswers, seatModelCheck } = await resolveServerChecks(
+    result.model,
+    probes,
+    probeServers,
+  );
+  const stages: Array<() => DoctorLine[] | Promise<DoctorLine[]>> = [
+    () => installationLines(result, options.platform),
+    () => routingEnvLines(result, options.env),
+    () => (seatModelCheck !== undefined ? [seatModelCheck] : []),
+    () => hostLines(result.model, probes, shells),
+    () => (serverAnswers !== undefined ? serverAnswers.lines : []),
+    () => toolLines(result.model, probes),
+    () => credentialLines(result.model, probes),
+    () => runnerBinaryLines(probes),
+    () => ghBinaryLines(probes),
+    () => pinnedBuildLines(probes),
+    () => seatLines(result.model, probes, options),
+  ];
+  for (const stage of stages) {
+    for (const doctorLine of await stage()) {
       yield doctorLine;
     }
-  }
-  for (const doctorLine of await toolLines(result.model, probes)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of await credentialLines(result.model, probes)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of await runnerBinaryLines(probes)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of await ghBinaryLines(probes)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of await pinnedBuildLines(probes)) {
-    yield doctorLine;
-  }
-  for (const doctorLine of await seatLines(result.model, probes, options)) {
-    yield doctorLine;
   }
 }
 
@@ -1291,6 +1349,91 @@ function snapshotPinnedBuild(
   }
 }
 
+type PinnedBuildProbeRead =
+  | { readonly ok: true; readonly probeFn: NonNullable<DoctorProbes['pinnedBuild']> }
+  | { readonly ok: false; readonly lines: DoctorLine[] };
+
+function pinnedBuildUnknown(detail: string): DoctorLine[] {
+  return [line('installation', 'build', 'pinned-build', 'UNKNOWN', detail)];
+}
+
+function readPinnedBuildProbe(probes: DoctorProbes): PinnedBuildProbeRead {
+  let probeFn: DoctorProbes['pinnedBuild'];
+  try {
+    probeFn = probes.pinnedBuild;
+  } catch {
+    // Even reading the port can throw (a hostile getter); that is a probe
+    // failure, never a crash.
+    return { ok: false, lines: pinnedBuildUnknown('pinned build probe failed') };
+  }
+  if (probeFn === undefined || typeof probeFn !== 'function') {
+    return { ok: false, lines: pinnedBuildUnknown('pinned build probe not available') };
+  }
+  return { ok: true, probeFn };
+}
+
+/** `''` when absent, `undefined` when unreadable, else the printable suffix. */
+function resolveInstallRootSuffix(installRootName: unknown): string | undefined {
+  if (installRootName === undefined) {
+    return '';
+  }
+  const rootName =
+    typeof installRootName === 'string'
+      ? installRootBasename(installRootName)
+      : undefined;
+  if (rootName === undefined || UNPRINTABLE.test(rootName)) {
+    return undefined;
+  }
+  return rootName === '' ? '' : ` (install root ${rootName})`;
+}
+
+function isValidBehindCount(behind: unknown): behind is number {
+  return typeof behind === 'number' && Number.isSafeInteger(behind) && behind >= 0;
+}
+
+function pinnedBuildVerdictLine(
+  pinnedCommit: string,
+  baseTipCommit: string,
+  behind: unknown,
+  rootSuffix: string,
+): DoctorLine {
+  if (pinnedCommit === baseTipCommit) {
+    return line(
+      'installation',
+      'build',
+      'pinned-build',
+      'PASS',
+      `pinned build matches base branch tip ${shortCommit(pinnedCommit)}${rootSuffix}`,
+    );
+  }
+  if (!isValidBehindCount(behind)) {
+    return line(
+      'installation',
+      'build',
+      'pinned-build',
+      'UNKNOWN',
+      'commit distance between pinned build and base tip could not be determined',
+    );
+  }
+  if (behind === 0) {
+    // Not equal and not behind: the builds have diverged. Never a pass.
+    return line(
+      'installation',
+      'build',
+      'pinned-build',
+      'UNKNOWN',
+      `pinned build ${shortCommit(pinnedCommit)} and base tip ${shortCommit(baseTipCommit)} have diverged${rootSuffix}`,
+    );
+  }
+  return line(
+    'installation',
+    'build',
+    'pinned-build',
+    'FAIL',
+    `pinned build is ${behind} commit${behind === 1 ? '' : 's'} behind base branch tip ${shortCommit(baseTipCommit)}${rootSuffix}`,
+  );
+}
+
 /**
  * The pinned-build freshness check: the installed build's commit against the
  * base branch tip. Pure: it consumes only the injected probe result — no
@@ -1299,137 +1442,34 @@ function snapshotPinnedBuild(
  * `FAIL` with the commit distance.
  */
 export async function pinnedBuildLines(probes: DoctorProbes): Promise<DoctorLine[]> {
-  let probeFn: DoctorProbes['pinnedBuild'];
-  try {
-    probeFn = probes.pinnedBuild;
-  } catch {
-    // Even reading the port can throw (a hostile getter); that is a probe
-    // failure, never a crash.
-    return [
-      line('installation', 'build', 'pinned-build', 'UNKNOWN', 'pinned build probe failed'),
-    ];
+  const read = readPinnedBuildProbe(probes);
+  if (!read.ok) {
+    return read.lines;
   }
-  if (probeFn === undefined || typeof probeFn !== 'function') {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        'pinned build probe not available',
-      ),
-    ];
-  }
+  const { probeFn } = read;
   // The probe result is untrusted: every field is read inside `safely`, so a
   // throwing accessor (or a hostile `then`) is a probe failure, never a crash.
-  const probe = await safely(async () => snapshotPinnedBuild(await probeFn!()));
+  const probe = await safely(async () => snapshotPinnedBuild(await probeFn()));
   if (probe === undefined || probe === null) {
-    return [
-      line('installation', 'build', 'pinned-build', 'UNKNOWN', 'pinned build probe failed'),
-    ];
+    return pinnedBuildUnknown('pinned build probe failed');
   }
   if (probe === UNREADABLE_RESULT) {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        'pinned build probe result could not be read',
-      ),
-    ];
+    return pinnedBuildUnknown('pinned build probe result could not be read');
   }
   const pinnedCommit = normaliseCommit(probe.pinnedCommit);
   if (pinnedCommit === undefined) {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        'pinned build commit could not be read',
-      ),
-    ];
+    return pinnedBuildUnknown('pinned build commit could not be read');
   }
   const baseTipCommit = normaliseCommit(probe.baseTipCommit);
   if (baseTipCommit === undefined) {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        'base branch tip commit could not be read',
-      ),
-    ];
+    return pinnedBuildUnknown('base branch tip commit could not be read');
   }
-  let root = '';
-  if (probe.installRootName !== undefined) {
-    const rootName =
-      typeof probe.installRootName === 'string'
-        ? installRootBasename(probe.installRootName)
-        : undefined;
-    if (rootName === undefined || UNPRINTABLE.test(rootName)) {
-      return [
-        line(
-          'installation',
-          'build',
-          'pinned-build',
-          'UNKNOWN',
-          'pinned build install root name could not be read',
-        ),
-      ];
-    }
-    root = rootName;
-  }
-  const rootSuffix = root === '' ? '' : ` (install root ${root})`;
-  if (pinnedCommit === baseTipCommit) {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'PASS',
-        `pinned build matches base branch tip ${shortCommit(pinnedCommit)}${rootSuffix}`,
-      ),
-    ];
-  }
-  const behind = probe.behindCount;
-  if (
-    typeof behind !== 'number' ||
-    !Number.isSafeInteger(behind) ||
-    behind < 0
-  ) {
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        'commit distance between pinned build and base tip could not be determined',
-      ),
-    ];
-  }
-  if (behind === 0) {
-    // Not equal and not behind: the builds have diverged. Never a pass.
-    return [
-      line(
-        'installation',
-        'build',
-        'pinned-build',
-        'UNKNOWN',
-        `pinned build ${shortCommit(pinnedCommit)} and base tip ${shortCommit(baseTipCommit)} have diverged${rootSuffix}`,
-      ),
-    ];
+  const rootSuffix = resolveInstallRootSuffix(probe.installRootName);
+  if (rootSuffix === undefined) {
+    return pinnedBuildUnknown('pinned build install root name could not be read');
   }
   return [
-    line(
-      'installation',
-      'build',
-      'pinned-build',
-      'FAIL',
-      `pinned build is ${behind} commit${behind === 1 ? '' : 's'} behind base branch tip ${shortCommit(baseTipCommit)}${rootSuffix}`,
-    ),
+    pinnedBuildVerdictLine(pinnedCommit, baseTipCommit, probe.behindCount, rootSuffix),
   ];
 }
 
