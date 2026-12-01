@@ -86,6 +86,8 @@ export interface WorktreeGcInput {
   readonly maxRemovals?: number;
   /** Runs the previous sweep refused: skipped so they cannot starve the backlog. */
   readonly skipRunIds?: readonly string[];
+  /** Registers an outbound call that may outlive its timeout, so the gate waits for it. */
+  readonly hold?: (underlying: Promise<unknown>) => void;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
 }
@@ -115,7 +117,14 @@ export const WORKTREE_GC_CALL_TIMEOUT_MS = 15_000;
 export const WORKTREE_GC_REFUSED_MEMO_MS = 6 * 60 * 60 * 1000;
 
 /** The call's answer, or a rejection when it runs past `ms` (the call itself is not cancelled). */
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  hold?: (underlying: Promise<unknown>) => void,
+): Promise<T> {
+  // The timeout stops WAITING only; the caller's gate keeps its in-flight
+  // guard until the underlying call really settles.
+  hold?.(promise);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error('worktree gc call timed out')), ms);
@@ -146,6 +155,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       input.deadlineAtMs === undefined
         ? WORKTREE_GC_CALL_TIMEOUT_MS * 20
         : Math.max(1_000, input.deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS),
+      input.hold,
     );
     if (result.outcome === 'reaped') {
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
@@ -171,7 +181,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   const remaining =
     input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
   if (reaper.enabled && (remaining === undefined || remaining > 0)) {
-    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs);
+    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold);
     if (remaining !== undefined && (idleWorktrees.repaired + (dryRun ? idleWorktrees.reported : 0)) >= remaining) {
       capped = true;
     }
@@ -195,6 +205,7 @@ async function sweepIdleWorktrees(
   dryRun: boolean,
   remaining: number | undefined,
   deadlineAtMs: number | undefined,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
 ): Promise<NonNullable<WorktreeGcSummary['idleWorktrees']>> {
   const totals = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
   let profiles: readonly { readonly projectId: string }[] = [];
@@ -202,6 +213,7 @@ async function sweepIdleWorktrees(
     const listed = await withTimeout(
       runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' }),
       WORKTREE_GC_CALL_TIMEOUT_MS,
+      hold,
     );
     if (listed.outcome === 'listed') {
       profiles = listed.profiles;
@@ -246,6 +258,7 @@ async function sweepIdleWorktrees(
           policy,
         }),
         Math.max(1_000, (policy.passBudgetSeconds ?? 120) * 1000 + WORKTREE_GC_CALL_TIMEOUT_MS),
+        hold,
       );
       if (result.outcome !== 'completed') {
         totals.unknown += 1;
@@ -311,14 +324,18 @@ export class WorktreeGcGate {
   start(
     nowMs: number,
     deadlineMs: number,
-    sweep: (deadlineAtMs: number, skipRunIds: readonly string[]) => Promise<WorktreeGcSummary>,
+    sweep: (
+      deadlineAtMs: number,
+      skipRunIds: readonly string[],
+      hold: (underlying: Promise<unknown>) => void,
+    ) => Promise<WorktreeGcSummary>,
     onDone: (summary: WorktreeGcSummary | null) => void,
   ): void {
     if (this.inFlight) {
       return;
     }
     const skip = this.skipList(nowMs);
-    void this.run(nowMs, deadlineMs, (deadlineAtMs) => sweep(deadlineAtMs, skip)).then(
+    void this.run(nowMs, deadlineMs, (deadlineAtMs, hold) => sweep(deadlineAtMs, skip, hold)).then(
       (summary) => {
         try {
           if (summary !== null) {
@@ -342,7 +359,7 @@ export class WorktreeGcGate {
   async run(
     nowMs: number,
     deadlineMs: number,
-    sweep: (deadlineAtMs: number) => Promise<WorktreeGcSummary>,
+    sweep: (deadlineAtMs: number, hold: (underlying: Promise<unknown>) => void) => Promise<WorktreeGcSummary>,
   ): Promise<WorktreeGcSummary | null> {
     if (this.inFlight) {
       return null;
@@ -350,7 +367,8 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
-    const work = sweep(Date.now() + deadlineMs).then(
+    const held: Promise<unknown>[] = [];
+    const work = sweep(Date.now() + deadlineMs, (p) => held.push(p)).then(
       (summary) => {
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
@@ -363,9 +381,15 @@ export class WorktreeGcGate {
       },
     );
     // The sweep keeps its own flag until it ends: a timeout only frees the pass.
-    const settled = work.finally(() => {
-      this.inFlight = false;
-    });
+    // The in-flight guard is released only when the sweep AND every call it
+    // registered with `hold` has settled, so a timed-out reap cannot overlap
+    // the next sweep.
+    const settled = work;
+    void work
+      .then(() => Promise.allSettled(held))
+      .then(() => {
+        this.inFlight = false;
+      });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), deadlineMs);

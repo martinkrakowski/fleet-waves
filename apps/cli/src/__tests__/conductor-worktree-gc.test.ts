@@ -315,6 +315,33 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     expect(zombies).toHaveBeenCalledTimes(1);
   });
 
+  it('a hung reap that timed out keeps the gate in flight until it settles', async () => {
+    vi.useFakeTimers();
+    try {
+      let settle: () => void = () => undefined;
+      const hung = new Promise((resolve) => {
+        settle = () => resolve(reaped([]));
+      });
+      const reap = vi.fn(() => hung);
+      const runtime = fakeRuntime({ reap });
+      const gate = new WorktreeGcGate();
+      const onDone = vi.fn();
+      const sweep = (deadlineAtMs: number, _skip: readonly string[], hold: (p: Promise<unknown>) => void) =>
+        sweepWorktrees({ runtime, reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, deadlineAtMs, hold });
+      gate.start(0, 1_000, sweep, onDone);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(onDone).toHaveBeenCalled(); // the sweep gave up waiting
+      expect(gate.due(WORKTREE_GC_INTERVAL_MS * 5, false)).toBe(false); // but the reap still runs
+      gate.start(WORKTREE_GC_INTERVAL_MS * 5, 1_000, sweep, onDone);
+      expect(reap).toHaveBeenCalledTimes(1); // no second sweep overlapped it
+      settle();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(gate.due(WORKTREE_GC_INTERVAL_MS * 5, false)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('forwards skipRunIds to the terminal-run reap and reports its refusals', async () => {
     const reap = vi.fn(async () => reaped([], ['run-dirty']));
     const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });

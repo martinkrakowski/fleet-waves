@@ -1797,9 +1797,10 @@ async function maybeSweepWorktrees(
     gate.start(
       nowMs,
       WORKTREE_GC_DEADLINE_MS,
-      (deadlineAtMs, skipRunIds) =>
+      (deadlineAtMs, skipRunIds, hold) =>
         sweepWorktrees({
           deadlineAtMs,
+          hold,
           skipRunIds,
           runtime,
           reaper,
