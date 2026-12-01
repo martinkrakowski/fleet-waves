@@ -115,6 +115,9 @@ import {
   ProbeProjectUseCase,
   PullRequestFindingsReadAdapter,
   ReconcileAttemptUseCase,
+  ReconcileOrphanPullRequestsUseCase,
+  OrphanPullRequestNoticeAdapter,
+  PullRequestOrphanMarkAdapter,
   RecordSeatObservationUseCase,
   SeatObservationRepositoryAdapter,
   RegisterWorkOrderUseCase,
@@ -182,6 +185,7 @@ import {
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
   type StallAttentionAdapter,
+  type ReconcileOrphanPullRequestsUseCase as ReconcileOrphanPullRequestsUseCaseType,
   type ExportRunTelemetryUseCase,
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
@@ -1194,6 +1198,8 @@ export interface FleetCliRuntime {
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
     readonly stallAttention: StallAttentionAdapter;
+    /** H21: flags and labels the open `fleet/run-*` pull requests no live run conducts; absent without a GitHub forge. */
+    readonly orphanPullRequests?: ReconcileOrphanPullRequestsUseCaseType;
     /** PT1a: the failing gate file a verification receipt recorded, read to class a gate park. */
     readonly gateFailingFile: GateFailingFileAdapter;
     /** PT1a: `policy.daemon.stallAfterMinutes` as resolved at composition. */
@@ -1663,6 +1669,40 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     mergeRecordRepository: execution.mergeRecordRepository,
     runner,
   });
+
+  // H21: the orphan pull request reconciliation. Only with forge mode github, over the same
+  // reviewed gh subprocess as the other forge reads; the pass bounds it (interval, deadline).
+  const orphanGhRunner =
+    options?.forgeGhRunner ??
+    ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+      runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs));
+  const orphanPullRequests =
+    forgeMode === 'github' && forgeGithubSection !== undefined
+      ? new ReconcileOrphanPullRequestsUseCase({
+          runRepo: conductor.laneRunRepository,
+          runJournal: conductor.laneRunJournal,
+          forgeRead,
+          notice: new OrphanPullRequestNoticeAdapter(
+            { projectId: 'fleet-v2', owner: forgeGithubSection.owner, repo: forgeGithubSection.repo },
+            {
+              recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+              clearAttentionItem: (request, via, actor) =>
+                coordination.clearAttentionItem.clearAttentionItem(
+                  request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
+                  via as 'cli' | 'web' | 'machine',
+                  actor,
+                ),
+              listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
+            },
+          ),
+          mark: new PullRequestOrphanMarkAdapter({
+            owner: forgeGithubSection.owner,
+            repo: forgeGithubSection.repo,
+            runGh: orphanGhRunner,
+          }),
+          nowMs: () => Date.now(),
+        })
+      : undefined;
 
   // PT1ca: registration checks the open pull requests of the base branch, so it
   // is built here, after the conductor composes its lane-run stores (a pull
@@ -2356,7 +2396,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
         nowIso: () => new Date().toISOString(),
       }),
     },
-    conductor,
+    conductor: orphanPullRequests === undefined ? conductor : { ...conductor, orphanPullRequests },
     runnerTunnel,
     telemetry,
   };

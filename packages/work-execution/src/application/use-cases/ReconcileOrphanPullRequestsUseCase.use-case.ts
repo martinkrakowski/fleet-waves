@@ -1,0 +1,181 @@
+/**
+ * ReconcileOrphanPullRequestsUseCase (H21): one bounded, never-throwing pass
+ * that finds the open `fleet/<runId>` pull requests no live run conducts and
+ * marks them. Reads the open pull requests, the run records and their keyed
+ * journals; classifies by the pure `classifyOpenPullRequests`; raises an
+ * attention item per orphan (the owner-visible record) and, when a mark port
+ * is wired, comments and labels it. Closes nothing: closing a pull request
+ * loses the branch's review context, so it stays a person's decision. Pull
+ * requests on other branches are reported only.
+ *
+ * Bounds: at most `intervalMs` between passes (`force` overrides), one pass at
+ * a time, at most `MAX_MARKS_PER_PASS` forge writes per pass, and every forge
+ * call carries the remaining share of `deadlineMs`. A refused or unreadable
+ * call is reported and the next pass converges; the pass never blocks the
+ * conductor pass that calls it past its deadline.
+ */
+
+import type {
+  OrphanPullRequestReportEntry,
+  ReconcileOrphanPullRequestsPort,
+  ReconcileOrphanPullRequestsRequest,
+  ReconcileOrphanPullRequestsResult,
+} from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
+import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { OrphanPullRequestNoticePort } from '../ports/out/OrphanPullRequestNoticePort.out-port.js';
+import type { PullRequestOrphanMarkPort } from '../ports/out/PullRequestOrphanMarkPort.out-port.js';
+import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { classifyOpenPullRequests } from '../../domain/orphan-pull-requests.js';
+import type { OrphanRunFact } from '../../domain/orphan-pull-requests.js';
+import { journalsForRuns } from './run-journal-reads.js';
+
+export const DEFAULT_ORPHAN_RECONCILE_INTERVAL_MS = 15 * 60_000;
+export const DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS = 30_000;
+export const MAX_MARKS_PER_PASS = 10;
+
+export interface ReconcileOrphanPullRequestsDependencies {
+  readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
+  readonly forgeRead: Pick<ForgeReadPort, 'listOpenPullRequestHeads'>;
+  readonly notice?: OrphanPullRequestNoticePort;
+  readonly mark?: PullRequestOrphanMarkPort;
+  readonly nowMs: () => number;
+  readonly intervalMs?: number;
+  readonly deadlineMs?: number;
+}
+
+export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRequestsPort {
+  private lastStartedMs: number | null = null;
+  private inFlight = false;
+
+  constructor(private readonly deps: ReconcileOrphanPullRequestsDependencies) {}
+
+  async reconcileOrphanPullRequests(
+    request?: ReconcileOrphanPullRequestsRequest,
+  ): Promise<ReconcileOrphanPullRequestsResult> {
+    const list = this.deps.forgeRead.listOpenPullRequestHeads;
+    if (list === undefined) {
+      return { outcome: 'skipped', reason: 'not-wired' };
+    }
+    if (this.inFlight) {
+      return { outcome: 'skipped', reason: 'in-flight' };
+    }
+    const startedMs = this.deps.nowMs();
+    const intervalMs = this.deps.intervalMs ?? DEFAULT_ORPHAN_RECONCILE_INTERVAL_MS;
+    if (request?.force !== true && this.lastStartedMs !== null && startedMs - this.lastStartedMs < intervalMs) {
+      return { outcome: 'skipped', reason: 'not-due' };
+    }
+    this.inFlight = true;
+    this.lastStartedMs = startedMs;
+    const deadlineMs = this.deps.deadlineMs ?? DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS;
+    const remaining = (): number => Math.max(1, deadlineMs - (this.deps.nowMs() - startedMs));
+    try {
+      const listed = await list.call(this.deps.forgeRead, { timeoutMs: remaining() });
+      if (listed.outcome !== 'listed') {
+        return { outcome: 'unavailable', reason: listed.reason };
+      }
+      const records = await this.deps.runRepo.list();
+      const journals = await journalsForRuns(
+        this.deps.runJournal,
+        records.map((record) => record.runId),
+      );
+      const runs: OrphanRunFact[] = records.map((record) => ({
+        runId: record.runId,
+        workOrderId: record.workOrderId,
+        state: laneRunJournalState(journals.get(record.runId) ?? [], record.runId),
+        prNumber: record.prNumber,
+      }));
+      const findings = classifyOpenPullRequests(listed.pullRequests, runs);
+      const headOf = new Map(listed.pullRequests.map((pullRequest) => [pullRequest.number, pullRequest.headRef]));
+
+      const orphans: OrphanPullRequestReportEntry[] = [];
+      const notConducted: { number: number; headRef: string }[] = [];
+      let live = 0;
+      let marks = 0;
+      const orphanNumbers = new Set<number>();
+      for (const finding of findings) {
+        if (finding.kind === 'live') {
+          live += 1;
+          continue;
+        }
+        if (finding.kind === 'not-conducted') {
+          notConducted.push({ number: finding.number, headRef: finding.headRef });
+          continue;
+        }
+        orphanNumbers.add(finding.number);
+        let noticeOutcome: OrphanPullRequestReportEntry['notice'] = 'not-wired';
+        if (this.deps.notice !== undefined) {
+          const raised = await this.deps.notice.raiseOrphanPullRequestNotice({
+            number: finding.number,
+            cause: finding.cause,
+            runId: finding.runId,
+            workOrderId: finding.workOrderId,
+          });
+          noticeOutcome =
+            raised.outcome === 'raised' || raised.outcome === 'refreshed' || raised.outcome === 'reopened'
+              ? raised.outcome
+              : 'refused';
+        }
+        let markOutcome: OrphanPullRequestReportEntry['mark'] = 'not-wired';
+        if (this.deps.mark !== undefined) {
+          if (finding.cause === 'run-unknown') {
+            markOutcome = 'not-eligible';
+          } else if (marks >= MAX_MARKS_PER_PASS || this.deps.nowMs() - startedMs >= deadlineMs) {
+            markOutcome = 'capped';
+          } else {
+            const marked = await this.deps.mark.markOrphanPullRequest({
+              number: finding.number,
+              expectedHeadRef: headOf.get(finding.number) ?? '',
+              cause: finding.cause,
+              successorPrNumber: finding.successorPrNumber,
+              timeoutMs: remaining(),
+            });
+            markOutcome = marked.outcome;
+            if (marked.outcome === 'marked') {
+              marks += 1;
+            }
+          }
+        }
+        orphans.push({
+          number: finding.number,
+          cause: finding.cause,
+          runId: finding.runId,
+          successorPrNumber: finding.successorPrNumber,
+          notice: noticeOutcome,
+          mark: markOutcome,
+        });
+      }
+
+      // An item whose pull request is no longer an open orphan (merged, closed, relabelled
+      // and handed over) is resolved; an unreadable item listing leaves every item open.
+      let clearedNotices = 0;
+      if (this.deps.notice !== undefined) {
+        const open = await this.deps.notice.listOpenOrphanPullRequestNotices();
+        if (open.outcome === 'found') {
+          for (const number of open.numbers) {
+            if (!orphanNumbers.has(number)) {
+              const cleared = await this.deps.notice.clearOrphanPullRequestNotice(number);
+              if (cleared.outcome === 'cleared') {
+                clearedNotices += 1;
+              }
+            }
+          }
+        }
+      }
+      return {
+        outcome: 'completed',
+        openPullRequests: listed.pullRequests.length,
+        live,
+        orphans,
+        notConducted,
+        clearedNotices,
+      };
+    } catch {
+      return { outcome: 'unavailable', reason: 'reconciliation-failed' };
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
