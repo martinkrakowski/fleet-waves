@@ -478,7 +478,7 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
   });
 
   it('a missing, non-function or throwing Proxy detector fails closed as killall-halted instead of passing the guard', async () => {
-    const detectors: readonly unknown[] = [undefined, null, 'not-a-function', () => { throw new Error('detector failed'); }];
+    const detectors: readonly unknown[] = [undefined, null, 'not-a-function', () => undefined, () => 0, () => { throw new Error('detector failed'); }];
     for (const detector of detectors) {
       const fx = stores();
       await createRun(fx.repo);

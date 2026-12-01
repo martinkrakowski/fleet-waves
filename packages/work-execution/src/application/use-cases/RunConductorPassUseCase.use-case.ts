@@ -165,7 +165,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
     return (value: unknown): boolean => {
       try {
-        return injected(value) === true;
+        return injected(value) !== false;
       } catch {
         return true;
       }
