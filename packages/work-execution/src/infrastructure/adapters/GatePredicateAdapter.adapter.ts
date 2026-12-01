@@ -1180,9 +1180,19 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (polled.state === 'done') {
       return { run: polled.run, elapsedMs: polled.elapsedMs };
     }
-    // Transport failure. A job never started has nothing to wait for: the failed run is the answer, as for a synchronous run.
+    // Transport failure. The remote start may have happened with its answer lost, so a failed first poll is
+    // never a result: the job is reported pending under a synthesized record (deadline from now), and the next
+    // call reads it (the start is idempotent). If nothing was started, that read finds no record: lost, unknown.
     if (known === undefined) {
-      return { run: polled.run, elapsedMs: null };
+      const startedMs = this.nowMs();
+      detached.active += 1;
+      detached.running.push({
+        jobRef,
+        host: detached.host,
+        startedAtIso: new Date(startedMs).toISOString(),
+        deadlineIso: new Date(startedMs + options.timeoutMs).toISOString(),
+      });
+      return JOB_PENDING;
     }
     // A known job on an unreachable host is waited for until its deadline plus a grace, then it counts as lost.
     if (this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS) {

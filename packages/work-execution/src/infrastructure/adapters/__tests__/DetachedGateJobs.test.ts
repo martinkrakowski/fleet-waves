@@ -124,6 +124,22 @@ describe('DetachedGateJobs', () => {
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
 
+  it('never runs the command when its pid cannot be recorded', async () => {
+    const ran = join(root, 'ran');
+    const broken = new DetachedGateJobs({
+      run: (argv, options) =>
+        new LocalExecutor().run(
+          argv.map((part) => part.split('"$d/pid.tmp"').join('"/nonexistent-dir/pid.tmp"')),
+          options,
+        ),
+    });
+    expect((await broken.poll(request(['sh', '-c', `touch "${ran}"`]))).state).toBe('running');
+    await sleep(800);
+    expect(readdirSync(root)).not.toContain('ran');
+    const done = await broken.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
+    expect(done.state === 'done' && done.run.exitCode).toBe(126);
+  }, 15_000);
+
   it('treats a journalled job whose directory is gone as lost and starts nothing', async () => {
     const done = await jobs.poll(request(['sh', '-c', 'touch "' + join(root, 'ran') + '"'], { mode: 'read' }));
     expect(done.state).toBe('done');

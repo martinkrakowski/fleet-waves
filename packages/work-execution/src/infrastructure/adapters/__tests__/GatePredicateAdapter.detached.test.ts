@@ -166,6 +166,51 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     }
   }, 20_000);
 
+  it('a failed first poll is pending, never a result; the next call finds the job (start was idempotent) or reports it lost', async () => {
+    const real = new HybridExecutor();
+    let failNext = true;
+    executor = Object.assign(real, {
+      run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+        const out = await HybridExecutor.prototype.run.call(real, argv, options);
+        if (failNext && argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
+          failNext = false;
+          // The remote start ran; only its answer is lost.
+          return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: timeout' };
+        }
+        return out;
+      },
+    });
+    const counter = join(worktree, 'starts');
+    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const subject = adapter();
+    const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8' })));
+    expect(jobs).toHaveLength(1);
+    await sleep(1500);
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8', knownJobs: jobs }));
+    expect(done.outcome).toBe('evaluated');
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
+  it('a failed first poll where nothing started reads as lost (unknown), never as a pass', async () => {
+    const real = new HybridExecutor();
+    executor = Object.assign(real, {
+      run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+        if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll' && argv[5] === 'start') {
+          return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: refused' };
+        }
+        return HybridExecutor.prototype.run.call(real, argv, options);
+      },
+    });
+    const subject = adapter();
+    const command = ['sh', '-c', 'exit 0'];
+    const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-9' })));
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-9', knownJobs: jobs }));
+    expect(done.outcome).toBe('evaluated');
+    if (done.outcome === 'evaluated') {
+      expect(done.results[2]?.verdict).toBe('unknown');
+    }
+  }, 20_000);
+
   it('without a jobKey, or with the option off, the command runs synchronously exactly as before', async () => {
     const command = ['sh', '-c', 'exit 0'];
     const plain = await adapter().evaluateGatePredicates(request([command]));
