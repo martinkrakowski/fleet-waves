@@ -203,7 +203,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const real = new HybridExecutor();
     executor = Object.assign(real, {
       run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
-        if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll' && argv[5] === 'start') {
+        if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll' && argv[6] === 'start') {
           return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: refused' };
         }
         return HybridExecutor.prototype.run.call(real, argv, options);
