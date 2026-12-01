@@ -248,6 +248,49 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     expect(result.orphans.filter((o) => o.mark === 'capped')).toHaveLength(2);
   });
 
+  it('counts refused attempts toward the cap too', async () => {
+    const s = setup();
+    s.mark.next = { outcome: 'refused', reason: 'comment-failed' };
+    for (let i = 0; i < MAX_MARKS_PER_PASS + 3; i += 1) {
+      const runId = `run-01M8SBQQ43V73EZHRAKZM9DB${'ABCDEFGHJKMNP'[i]}Z`;
+      s.records.push(rec(runId, `wo-${i}`, 100 + i));
+      s.states[runId] = 'stopped';
+      s.open.push(pr(100 + i, runId));
+    }
+    await s.uc.reconcileOrphanPullRequests();
+    expect(s.mark.requests).toHaveLength(MAX_MARKS_PER_PASS);
+  });
+
+  it('a hung store read is abandoned at the deadline, releases the guard and writes nothing late', async () => {
+    let release: () => void = () => undefined;
+    let hang = true;
+    const notice = new FakeNotice();
+    const mark = new FakeMark();
+    const uc = new ReconcileOrphanPullRequestsUseCase({
+      runRepo: {
+        list: async () =>
+          hang
+            ? new Promise<LaneRunRecord[]>((resolve) => {
+                release = () => resolve([]);
+              })
+            : [],
+      },
+      runJournal: { listForRun: async () => [] },
+      forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [pr(9, RUN_UNKNOWN)] }) },
+      notice,
+      mark,
+      nowMs: () => 0,
+      deadlineMs: 20,
+    });
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'unavailable', reason: 'deadline' });
+    hang = false;
+    // The guard is free again: the next pass is not stuck behind the abandoned one.
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toMatchObject({ outcome: 'completed' });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(mark.requests).toEqual([]);
+  });
+
   it('reports a forge that cannot list as unavailable and writes nothing', async () => {
     const s = setup();
     s.listAnswer = { outcome: 'unavailable', reason: 'gh api pulls failed (exit 1)' };

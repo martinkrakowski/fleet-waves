@@ -7,7 +7,7 @@ import { OPEN_PULL_REQUEST_HEADS_JQ, parseOpenPullRequestHeads } from '../ForgeR
 
 const HEAD = 'fleet/run-01M8FT9GBQHY1HS152SX1ETR8T';
 
-function harness(view: { state?: string; headRefName?: string; labels?: string[] } | 'fail', failOn: string | null = null) {
+function harness(view: { state?: string; headRefName?: string; labels?: string[]; comments?: string[] } | 'fail', failOn: string | null = null) {
   const calls: string[][] = [];
   const adapter = new PullRequestOrphanMarkAdapter({
     owner: 'o',
@@ -24,6 +24,7 @@ function harness(view: { state?: string; headRefName?: string; labels?: string[]
             state: view.state ?? 'OPEN',
             headRefName: view.headRefName ?? HEAD,
             labels: (view.labels ?? []).map((name) => ({ name })),
+            comments: (view.comments ?? []).map((body) => ({ body })),
           }),
           stderr: '',
         };
@@ -76,6 +77,17 @@ describe('PullRequestOrphanMarkAdapter', () => {
     const { adapter, calls } = harness({}, 'comment');
     expect(await adapter.markOrphanPullRequest(request)).toEqual({ outcome: 'refused', reason: 'comment-failed' });
     expect(calls.some((call) => call[1] === 'edit')).toBe(false);
+  });
+
+  it('a label failure after the comment does not repeat the comment on the next attempt', async () => {
+    const first = harness({}, 'edit');
+    expect(await first.adapter.markOrphanPullRequest(request)).toEqual({ outcome: 'refused', reason: 'label-failed' });
+    const posted = first.calls.find((call) => call[1] === 'comment')!;
+    const body = posted[posted.indexOf('--body') + 1]!;
+    const retry = harness({ comments: [body] });
+    expect(await retry.adapter.markOrphanPullRequest(request)).toEqual({ outcome: 'marked' });
+    expect(retry.calls.some((call) => call[1] === 'comment')).toBe(false);
+    expect(retry.calls.find((call) => call[1] === 'edit')).toContain('orphaned');
   });
 
   it('refuses an unconfigured forge and a bad number', async () => {

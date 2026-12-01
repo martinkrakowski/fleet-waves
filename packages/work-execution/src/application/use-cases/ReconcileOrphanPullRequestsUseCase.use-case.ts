@@ -70,6 +70,33 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
     this.inFlight = true;
     this.lastStartedMs = startedMs;
     const deadlineMs = this.deps.deadlineMs ?? DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS;
+    // Every store and forge call inside the pass can hang, so the whole body races one deadline:
+    // at the deadline the guard is released (a later pass can run) and the abandoned body writes
+    // nothing more, because every write step checks `cancelled` first.
+    const token = { cancelled: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<ReconcileOrphanPullRequestsResult>((resolve) => {
+      timer = setTimeout(() => {
+        token.cancelled = true;
+        resolve({ outcome: 'unavailable', reason: 'deadline' });
+      }, deadlineMs);
+    });
+    try {
+      return await Promise.race([this.pass(list, startedMs, deadlineMs, token), deadline]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      this.inFlight = false;
+    }
+  }
+
+  private async pass(
+    list: NonNullable<ForgeReadPort['listOpenPullRequestHeads']>,
+    startedMs: number,
+    deadlineMs: number,
+    token: { cancelled: boolean },
+  ): Promise<ReconcileOrphanPullRequestsResult> {
     const remaining = (): number => Math.max(1, deadlineMs - (this.deps.nowMs() - startedMs));
     try {
       const listed = await list.call(this.deps.forgeRead, { timeoutMs: remaining() });
@@ -96,6 +123,9 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
       let marks = 0;
       const orphanNumbers = new Set<number>();
       for (const finding of findings) {
+        if (token.cancelled) {
+          return { outcome: 'unavailable', reason: 'deadline' };
+        }
         if (finding.kind === 'live') {
           live += 1;
           continue;
@@ -133,9 +163,8 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
               timeoutMs: remaining(),
             });
             markOutcome = marked.outcome;
-            if (marked.outcome === 'marked') {
-              marks += 1;
-            }
+            // Every attempt counts, refused or not: an attempt is up to four forge calls.
+            marks += 1;
           }
         }
         orphans.push({
@@ -151,10 +180,16 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
       // An item whose pull request is no longer an open orphan (merged, closed, relabelled
       // and handed over) is resolved; an unreadable item listing leaves every item open.
       let clearedNotices = 0;
+      if (token.cancelled) {
+        return { outcome: 'unavailable', reason: 'deadline' };
+      }
       if (this.deps.notice !== undefined) {
         const open = await this.deps.notice.listOpenOrphanPullRequestNotices();
         if (open.outcome === 'found') {
           for (const number of open.numbers) {
+            if (token.cancelled) {
+              return { outcome: 'unavailable', reason: 'deadline' };
+            }
             if (!orphanNumbers.has(number)) {
               const cleared = await this.deps.notice.clearOrphanPullRequestNotice(number);
               if (cleared.outcome === 'cleared') {
@@ -174,8 +209,6 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
       };
     } catch {
       return { outcome: 'unavailable', reason: 'reconciliation-failed' };
-    } finally {
-      this.inFlight = false;
     }
   }
 }

@@ -107,7 +107,7 @@ export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
       const slug = `${owner}/${repo}`;
 
       const view = await this.gh(
-        ['pr', 'view', String(number), '-R', slug, '--json', 'state,headRefName,labels'],
+        ['pr', 'view', String(number), '-R', slug, '--json', 'state,headRefName,labels,comments'],
         timeoutMs,
       );
       if (view === null || view.exitCode !== 0 || Buffer.byteLength(view.stdout, 'utf8') > MAX_VIEW_BYTES) {
@@ -135,6 +135,12 @@ export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
       if (names.includes(label)) {
         return { outcome: 'already-marked' };
       }
+      // The comment is posted before the label, so a label failure must not repeat it on the
+      // next pass: an identical comment already on the pull request is never posted again.
+      const text = orphanCommentOf(request.cause, request.successorPrNumber);
+      const alreadyCommented =
+        Array.isArray(parsed.comments) &&
+        parsed.comments.some((entry) => isRecord(entry) && entry.body === text);
       const spec = LABEL_SPECS[label];
       if (spec !== undefined) {
         // Creates the label when missing and refreshes it otherwise; a failure surfaces at `--add-label`.
@@ -143,12 +149,11 @@ export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
           timeoutMs,
         );
       }
-      const comment = await this.gh(
-        ['pr', 'comment', String(number), '-R', slug, '--body', orphanCommentOf(request.cause, request.successorPrNumber)],
-        timeoutMs,
-      );
-      if (comment === null || comment.exitCode !== 0) {
-        return { outcome: 'refused', reason: 'comment-failed' };
+      if (!alreadyCommented) {
+        const comment = await this.gh(['pr', 'comment', String(number), '-R', slug, '--body', text], timeoutMs);
+        if (comment === null || comment.exitCode !== 0) {
+          return { outcome: 'refused', reason: 'comment-failed' };
+        }
       }
       const edit = await this.gh(['pr', 'edit', String(number), '-R', slug, '--add-label', label], timeoutMs);
       if (edit === null || edit.exitCode !== 0) {
