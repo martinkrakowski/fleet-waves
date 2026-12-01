@@ -319,6 +319,43 @@ describe('deriveConductorSchedule', () => {
     expect(schedule.rows[0]!.admissionWait).toBeNull();
   });
 
+  it('does not count a parked run against the cap wait', () => {
+    const parked = runRecord({
+      runId: RUN_A,
+      attemptIds: ['a1'],
+      workOrderId: 'wo-1',
+      parked: { reason: 'one-way-door', qualifier: null, parkedFrom: 'running', questionId: null },
+      parkCount: 1,
+    });
+    const waiting = runRecord({ runId: RUN_B, attemptIds: ['a2'], workOrderId: 'wo-2' });
+    const journals = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [RUN_A, [laneRunConductEntry('e1', RUN_A, 'parked', NOW)]],
+    ]);
+    const latestTrace = readConductorPassTrace({
+      passId: 'pass-1',
+      nowIso: '2026-10-27T09:59:00.000Z',
+      holderId: 'driver-x',
+      halted: false,
+      progressed: true,
+      maxActiveRuns: 1,
+      passConcurrency: 1,
+      dispatchStaggerMs: 1000,
+      runs: [],
+      attention: [],
+    });
+    const workOrders = new Map([
+      ['wo-1', { repository: 'acme/repo', ownedPaths: ['packages/a'] }],
+      ['wo-2', { repository: 'acme/repo', ownedPaths: ['packages/b'] }],
+    ]);
+    const schedule = deriveConductorSchedule(
+      facts({ runs: [parked, waiting], journals, reservations: [reservation({ attemptId: 'a1' })], latestTrace, workOrders }),
+      NOW,
+    );
+    expect(schedule.rows.find((row) => row.runId === RUN_A)?.placement).toBe('parked');
+    expect(schedule.admission).toEqual({ active: 0, inFlight: 0, maxActiveRuns: 1 });
+    expect(schedule.rows.find((row) => row.runId === RUN_B)?.admissionWait).toBeNull();
+  });
+
   it('reads caps from a recorded trace and applies the cap wait', () => {
     const active = runRecord({ runId: RUN_A, attemptIds: ['a1'], workOrderId: 'wo-1' });
     const waiting = runRecord({ runId: RUN_B, attemptIds: ['a2'], workOrderId: 'wo-2' });

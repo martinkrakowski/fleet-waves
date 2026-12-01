@@ -493,7 +493,9 @@ export function deriveConductorSchedule(facts: ConductorScheduleFacts, nowIso: s
   computeOverlaps(entries);
   const { caps, trace } = readCaps(latestTrace);
   const activeEntries = entries.filter(({ row }) => row.slot !== null);
-  const active = activeEntries.length;
+  // A parked run holds its slot (so it still counts for overlap) but not an
+  // admission cap place: the admission adapter does not count it either.
+  const active = activeEntries.filter(({ row }) => row.placement !== 'parked').length;
   const inFlight = inFlightReservations.length;
   const maxActiveRuns = caps?.maxActiveRuns ?? null;
   const capReached = maxActiveRuns !== null && active + inFlight >= maxActiveRuns;

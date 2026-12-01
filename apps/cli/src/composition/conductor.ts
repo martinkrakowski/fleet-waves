@@ -151,7 +151,10 @@ export function composeConductor(input: ComposeConductorInput) {
   const conductorDriverLease = new ConductorDriverLeaseAdapter({ stateDir });
   const laneRunJournal = new LaneRunJournalAdapter({
     stateDir,
-    verifyFence: (token, nowIso) => conductorDriverLease.verifyFence(token, nowIso),
+    // Journal writes carry the run's own lease token, so they verify against
+    // the run's lease, not the driver lease.
+    verifyFence: (token, nowIso, runId) =>
+      runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
   });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
   // LCY4: the killall halt marker the conductor pass reads at pass start and
