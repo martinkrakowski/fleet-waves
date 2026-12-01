@@ -262,7 +262,12 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     await new Promise((resolve) => setTimeout(resolve, 5));
     gate.start(WORKTREE_GC_INTERVAL_MS, 1_000, sweep, () => undefined);
     await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(seen).toEqual([[], ['run-dirty']]);
+    gate.start(2 * WORKTREE_GC_INTERVAL_MS, 1_000, async (_d, skip) => {
+      seen.push(skip);
+      return done([]);
+    }, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(seen).toEqual([[], ['run-dirty'], ['run-dirty']]);
   });
 
   it('passes only the merged-worktree repair, never the other kinds', () => {
@@ -286,6 +291,28 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('a hanging terminal-run reap times out instead of holding the sweep', async () => {
+    vi.useFakeTimers();
+    try {
+      const reap = vi.fn(() => new Promise(() => undefined));
+      const pending = sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() + 1_000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      const s = await pending;
+      expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a bounded dry run counts reported candidates against the global bound', async () => {
+    const zombies = vi.fn(async () => ({
+      outcome: 'completed', findings: [], attention: [], repairs: [], unknown: [],
+      worktrees: [{ subject: 's', report: 'merged-worktree', evidence: 'merged-pr', sizeBytes: null }, { subject: 't', report: 'merged-worktree', evidence: 'merged-pr', sizeBytes: null }],
+    }));
+    await sweepWorktrees({ runtime: fakeRuntime({ reap: vi.fn(async () => ({ ...reaped([]), dryRun: true })), zombies }), reaper: REAPER, nowIso: NOW, dryRun: true, maxRemovals: 2 });
+    expect(zombies).toHaveBeenCalledTimes(1);
   });
 
   it('forwards skipRunIds to the terminal-run reap and reports its refusals', async () => {

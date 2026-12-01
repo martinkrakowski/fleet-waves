@@ -136,13 +136,17 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   let capped = false;
   let refusedRunIds: readonly string[] = [];
   try {
-    const result = await runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
+    const result = await withTimeout(runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
       dryRun,
       nowIso,
       ...(input.maxRemovals !== undefined ? { maxRemovals: input.maxRemovals } : {}),
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
       ...(input.skipRunIds !== undefined && input.skipRunIds.length > 0 ? { skipRunIds: input.skipRunIds } : {}),
-    });
+    }),
+      input.deadlineAtMs === undefined
+        ? WORKTREE_GC_CALL_TIMEOUT_MS * 20
+        : Math.max(1_000, input.deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS),
+    );
     if (result.outcome === 'reaped') {
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
       refusedRunIds = result.refused.map((entry) => entry.runId);
@@ -168,7 +172,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
   if (reaper.enabled && (remaining === undefined || remaining > 0)) {
     idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs);
-    if (remaining !== undefined && idleWorktrees.repaired >= remaining) {
+    if (remaining !== undefined && (idleWorktrees.repaired + (dryRun ? idleWorktrees.reported : 0)) >= remaining) {
       capped = true;
     }
   } else if (reaper.enabled) {
@@ -209,7 +213,7 @@ async function sweepIdleWorktrees(
   }
   const basePolicy = reaperPolicyForSweep(reaper, dryRun);
   for (const profile of profiles) {
-    let left = remaining === undefined ? undefined : remaining - totals.repaired;
+    let left = remaining === undefined ? undefined : remaining - totals.repaired - (dryRun ? totals.reported : 0);
     if (left !== undefined && left <= 0) {
       break;
     }
@@ -318,8 +322,12 @@ export class WorktreeGcGate {
       (summary) => {
         try {
           if (summary !== null) {
-            this.skipIds = new Set(summary.refusedRunIds);
-            this.skipUntilMs = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
+            // Skipped ids stay skipped until the memo expires; new refusals join it.
+            const fresh = nowMs < this.skipUntilMs;
+            this.skipIds = new Set([...(fresh ? this.skipIds : []), ...summary.refusedRunIds]);
+            if (!fresh) {
+              this.skipUntilMs = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
+            }
           }
           onDone(summary);
         } catch {
