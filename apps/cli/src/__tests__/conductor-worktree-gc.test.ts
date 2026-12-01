@@ -246,6 +246,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     expect(onDone).not.toHaveBeenCalled();
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false);
     gate.start(1, 120_000, sweep, onDone);
+    await Promise.resolve();
     expect(sweep).toHaveBeenCalledTimes(1);
     finish();
     await new Promise((resolve) => setTimeout(resolve, 5));
