@@ -15,7 +15,14 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
-import { LaneRun, laneRunConductEntry, type LaneRunRecord } from '@fleet/work-execution';
+import {
+  LaneRun,
+  laneRunConductEntry,
+  laneRunIntentEntry,
+  laneRunResultEntry,
+  laneRunResumeKey,
+  type LaneRunRecord,
+} from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { buildLiveConductorDriver } from '../conductor-wiring.js';
@@ -121,6 +128,7 @@ async function seedParkedRun(
   parkClass: string | undefined,
   entryId: string,
   prNumber: number | null = null,
+  retried = false,
 ): Promise<void> {
   await seedWorkOrder(runtime, workOrderId);
   const parked = {
@@ -134,6 +142,26 @@ async function seedParkedRun(
   expect(
     await runtime.conductor.laneRunJournal.append(laneRunConductEntry(entryId, runId, 'parked', minutesAgo(parkedMinutesAgo))),
   ).toMatchObject({ outcome: 'appended' });
+  if (retried) {
+    // B2: the one automatic resume is already spent (a `web` resume intent), so
+    // the park is the one a human must act on and the stall item is due.
+    const key = laneRunResumeKey(runId, 1, 'web');
+    if (!key.ok) {
+      throw new Error('fixture resume key');
+    }
+    expect(
+      await runtime.conductor.laneRunJournal.append({
+        ...laneRunIntentEntry(entryId.slice(0, -2) + 'R' + entryId.slice(-1), runId, key.key, null, minutesAgo(parkedMinutesAgo - 1)),
+        expectedRevision: 1,
+      }),
+    ).toMatchObject({ outcome: 'appended' });
+    // The resume was applied and refused: a final result, so it is not pending.
+    expect(
+      await runtime.conductor.laneRunJournal.append(
+        laneRunResultEntry(entryId.slice(0, -2) + 'S' + entryId.slice(-1), runId, key.key, 'refused', 'fix-no-progress', minutesAgo(parkedMinutesAgo - 2), null),
+      ),
+    ).toMatchObject({ outcome: 'appended' });
+  }
 }
 
 async function seedIdleGatingRun(
@@ -268,7 +296,7 @@ describe('stall attention through the live conductor driver (PT1a, SN2)', () => 
   it('raises one stall:<runId> item per stalled run, refreshes it in place and clears it when the run leaves parked', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-pt1a-pass-'));
     const runtime = runtimeOf(stateDir);
-    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1');
+    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1', null, true);
     const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
 
     const first = await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
@@ -312,13 +340,30 @@ describe('stall attention through the live conductor driver (PT1a, SN2)', () => 
   it('a run parked past the threshold with an open PR raises exactly one stall item through the live driver', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-pt1a-prpass-'));
     const runtime = runtimeOf(stateDir);
-    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1', 819);
+    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1', 819, true);
     const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
     await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
     await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
     const stall = (await items(runtime)).filter((entry) => entry.item.kind === 'conductor-stall');
     expect(stall).toHaveLength(1);
     expect(stall[0]!.item).toMatchObject({ state: 'open', subject: { kind: 'run', ref: RUN_OLD } });
+  });
+
+  it('an old park whose automatic resume is not yet spent is resumed once, and the stall item waits for it to park again', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-b2-stall-'));
+    const runtime = runtimeOf(stateDir);
+    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1');
+    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
+    await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
+    const key = laneRunResumeKey(RUN_OLD, 1, 'web');
+    if (!key.ok) {
+      throw new Error('key');
+    }
+    const resumes = await runtime.conductor.laneRunJournal.listForKey(key.key);
+    expect(resumes.filter((entry) => entry.kind === 'intent')).toHaveLength(1);
+    // Never a second automatic resume on a later pass.
+    await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
+    expect((await runtime.conductor.laneRunJournal.listForKey(key.key)).filter((entry) => entry.kind === 'intent')).toHaveLength(1);
   });
 
   it('a run under the policy threshold raises nothing', async () => {
