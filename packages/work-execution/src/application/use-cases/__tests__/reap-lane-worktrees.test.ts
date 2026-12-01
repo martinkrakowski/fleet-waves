@@ -722,6 +722,9 @@ describe('ReapLaneWorktreesUseCase', () => {
     // A second pass finishes the rest: the bound defers, it never skips.
     const dry = await reap(build(), { dryRun: true, maxRemovals: 1 });
     expect(dry.removed).toHaveLength(1);
+    // Runs a previous sweep refused are passed over, so they cannot starve the rest.
+    const skipped = await reap(build(), { dryRun: true, skipRunIds: [RUN_1, RUN_2] });
+    expect(skipped.removed.map((e) => e.runId)).toEqual([runC]);
     // A deadline already past starts no run; a bad deadline is refused.
     const late = await reap(build(), { dryRun: true, deadlineAtMs: Date.now() - 1 });
     expect(late.removed).toHaveLength(0);

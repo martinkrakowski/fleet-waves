@@ -225,6 +225,77 @@ describe('global bound and terminal detection', () => {
   });
 });
 
+describe('detached start, repairs scope, call timeout, refused memo', () => {
+  const done = (refusedRunIds: string[] = []) =>
+    ({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'x' }, idleWorktrees: null, retrySoon: false, refusedRunIds }) as never;
+
+  it('start returns at once while the sweep is still running, and keeps one in flight', async () => {
+    const gate = new WorktreeGcGate();
+    let finish: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const onDone = vi.fn();
+    const sweep = vi.fn(async () => {
+      await slow;
+      return done(['run-x']);
+    });
+    gate.start(0, 120_000, sweep, onDone);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false);
+    gate.start(1, 120_000, sweep, onDone);
+    expect(sweep).toHaveBeenCalledTimes(1);
+    finish();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
+  });
+
+  it('the next sweep is told to skip what the last one refused', async () => {
+    const gate = new WorktreeGcGate();
+    const seen: (readonly string[])[] = [];
+    const sweep = async (_d: number, skip: readonly string[]) => {
+      seen.push(skip);
+      return done(['run-dirty']);
+    };
+    gate.start(0, 1_000, sweep, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gate.start(WORKTREE_GC_INTERVAL_MS, 1_000, sweep, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(seen).toEqual([[], ['run-dirty']]);
+  });
+
+  it('passes only the merged-worktree repair, never the other kinds', () => {
+    const all = { ...REAPER, repairs: { ...REAPER.repairs, 'dead-attempt': true, 'stale-attention': true, 'orphan-session': true } };
+    expect(reaperPolicyForSweep(all, false).repairs).toEqual({ 'merged-worktree': true });
+    expect(reaperPolicyForSweep({ ...all, repairs: { ...all.repairs, 'merged-worktree': false } }, false).repairs).toEqual({});
+  });
+
+  it('a hanging profile list times out into unknown instead of hanging the sweep', async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = fakeRuntime({});
+      (runtime.coordination as unknown as { listProjectProfiles: unknown }).listProjectProfiles = {
+        listProjectProfiles: () => new Promise(() => undefined),
+      };
+      const pending = sweepWorktrees({ runtime, reaper: REAPER, nowIso: NOW, dryRun: false });
+      await vi.advanceTimersByTimeAsync(16_000);
+      const summary = await pending;
+      expect(summary.idleWorktrees).toMatchObject({ projects: 0, unknown: 1 });
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('forwards skipRunIds to the terminal-run reap and reports its refusals', async () => {
+    const reap = vi.fn(async () => reaped([], ['run-dirty']));
+    const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, skipRunIds: ['run-old'] });
+    expect(s.refusedRunIds).toEqual(['run-dirty']);
+  });
+});
+
 describe('reaperPolicyForSweep', () => {
   it('carries the retention and bounds and drops repairs on a dry run', () => {
     expect(reaperPolicyForSweep(REAPER, false).repairs).toEqual(REAPER.repairs);
@@ -235,7 +306,7 @@ describe('reaperPolicyForSweep', () => {
 
 describe('WorktreeGcGate', () => {
   const summary = (retrySoon: boolean) =>
-    ({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'x' }, idleWorktrees: null, retrySoon }) as never;
+    ({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'x' }, idleWorktrees: null, retrySoon, refusedRunIds: [] }) as never;
 
   it('runs at most once an hour', async () => {
     const gate = new WorktreeGcGate();

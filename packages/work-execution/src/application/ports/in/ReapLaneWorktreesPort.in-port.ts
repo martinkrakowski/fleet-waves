@@ -27,6 +27,8 @@ export interface ReapLaneWorktreesRequest {
   readonly maxRemovals?: number;
   /** Epoch ms after which the scan starts no further run; absent means no limit. */
   readonly deadlineAtMs?: number;
+  /** Run ids to pass over without evaluating (a previous sweep refused them); at most 4096. */
+  readonly skipRunIds?: readonly string[];
 }
 
 /** One removed worktree: the run id and the kept branch's tip (null on a dry run). */

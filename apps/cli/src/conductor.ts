@@ -1773,7 +1773,7 @@ async function runCommand(
 }
 
 /**
- * H18: the driver's worktree garbage collection. At most one sweep an hour
+ * H18: the driver's worktree garbage collection, started detached so a pass never waits on it. At most one sweep an hour
  * (ten minutes after a pass saw a run reach a terminal state), bounded to
  * `WORKTREE_GC_MAX_REMOVALS` removals and a deadline, never overlapping, and
  * never allowed to fail the pass: the outcome is one stderr line and a failed
@@ -1793,17 +1793,24 @@ async function maybeSweepWorktrees(
     if (!gate.due(nowMs, terminal)) {
       return;
     }
-    const summary = await gate.run(nowMs, WORKTREE_GC_DEADLINE_MS, (deadlineAtMs) =>
-      sweepWorktrees({
-        deadlineAtMs,
-        runtime,
-        reaper,
-        nowIso: nowIsoOf(options),
-        dryRun: false,
-        maxRemovals: WORKTREE_GC_MAX_REMOVALS,
-      }),
+    // Detached: the pass never waits for the sweep (4a).
+    gate.start(
+      nowMs,
+      WORKTREE_GC_DEADLINE_MS,
+      (deadlineAtMs, skipRunIds) =>
+        sweepWorktrees({
+          deadlineAtMs,
+          skipRunIds,
+          runtime,
+          reaper,
+          nowIso: nowIsoOf(options),
+          dryRun: false,
+          maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+        }),
+      (summary) => {
+        io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
+      },
     );
-    io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
   } catch {
     io.stderr(`${JSON.stringify({ worktreeGc: 'failed' })}\n`);
   }

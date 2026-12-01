@@ -391,9 +391,13 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     };
 
     const maxRemovals = request.maxRemovals ?? Number.POSITIVE_INFINITY;
+    const skipRunIds = new Set<string>(request.skipRunIds ?? []);
     for (const run of runs) {
       if (removed.length >= maxRemovals || (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs)) {
         break;
+      }
+      if (skipRunIds.has(run.runId)) {
+        continue;
       }
       try {
         const evaluation = await evaluateRunCandidate({
@@ -676,6 +680,13 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
   if (
     maxRemovals !== undefined &&
     (typeof maxRemovals !== 'number' || !Number.isSafeInteger(maxRemovals) || maxRemovals < 1 || maxRemovals > 1000)
+  ) {
+    return 'invalid-request';
+  }
+  const skipRunIds = snap['skipRunIds'];
+  if (
+    skipRunIds !== undefined &&
+    (!Array.isArray(skipRunIds) || skipRunIds.length > 4096 || skipRunIds.some((id) => typeof id !== 'string'))
   ) {
     return 'invalid-request';
   }

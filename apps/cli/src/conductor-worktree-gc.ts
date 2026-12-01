@@ -55,6 +55,8 @@ export interface WorktreeGcSummary {
   } | null;
   /** True when this sweep wants an early retry (capped, refused or failed). */
   readonly retrySoon: boolean;
+  /** The runs this sweep's terminal pass refused (kept), for the next sweep to skip. */
+  readonly refusedRunIds: readonly string[];
 }
 
 /** The reaper policy the sweep hands `reapZombies`; a dry run turns every repair off. */
@@ -65,7 +67,8 @@ export function reaperPolicyForSweep(
   return {
     graceMinutes: policy.graceMinutes,
     staleStopMinutes: policy.staleStopMinutes,
-    repairs: dryRun ? {} : policy.repairs,
+    // Only the worktree repair belongs to a worktree sweep; no other repair kind runs from here.
+    repairs: dryRun || !policy.repairs['merged-worktree'] ? {} : { 'merged-worktree': true },
     minFreePercent: policy.disk.minFreePercent,
     clearFreePercent: policy.disk.clearFreePercent,
     retentionHours: policy.worktrees.retentionHours,
@@ -81,6 +84,8 @@ export interface WorktreeGcInput {
   readonly dryRun: boolean;
   /** Absent: unbounded (the operator command). Global across both passes. */
   readonly maxRemovals?: number;
+  /** Runs the previous sweep refused: skipped so they cannot starve the backlog. */
+  readonly skipRunIds?: readonly string[];
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
 }
@@ -104,20 +109,43 @@ export function passReachedTerminal(
   );
 }
 
+/** The longest one outbound store call may take before the sweep treats it as unknown. */
+export const WORKTREE_GC_CALL_TIMEOUT_MS = 15_000;
+/** How long a refused run is skipped by later sweeps before it is looked at again. */
+export const WORKTREE_GC_REFUSED_MEMO_MS = 6 * 60 * 60 * 1000;
+
+/** The call's answer, or a rejection when it runs past `ms` (the call itself is not cancelled). */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('worktree gc call timed out')), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 /** One sweep: terminal runs first, then the idle-worktree report/repair. Never throws. */
 export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGcSummary> {
   const { runtime, reaper, nowIso, dryRun } = input;
   let runWorktrees: WorktreeGcSummary['runWorktrees'];
   let capped = false;
+  let refusedRunIds: readonly string[] = [];
   try {
     const result = await runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
       dryRun,
       nowIso,
       ...(input.maxRemovals !== undefined ? { maxRemovals: input.maxRemovals } : {}),
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+      ...(input.skipRunIds !== undefined && input.skipRunIds.length > 0 ? { skipRunIds: input.skipRunIds } : {}),
     });
     if (result.outcome === 'reaped') {
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
+      refusedRunIds = result.refused.map((entry) => entry.runId);
       runWorktrees = {
         outcome: 'reaped',
         removed: result.removed.length,
@@ -153,7 +181,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     runWorktrees.outcome !== 'reaped' ||
     runWorktrees.journalFailed > 0 ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0);
-  return { dryRun, runWorktrees, idleWorktrees, retrySoon };
+  return { dryRun, runWorktrees, idleWorktrees, retrySoon, refusedRunIds };
 }
 
 async function sweepIdleWorktrees(
@@ -167,7 +195,10 @@ async function sweepIdleWorktrees(
   const totals = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
   let profiles: readonly { readonly projectId: string }[] = [];
   try {
-    const listed = await runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
+    const listed = await withTimeout(
+      runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' }),
+      WORKTREE_GC_CALL_TIMEOUT_MS,
+    );
     if (listed.outcome === 'listed') {
       profiles = listed.profiles;
     } else {
@@ -204,11 +235,14 @@ async function sweepIdleWorktrees(
     left = undefined;
     totals.projects += 1;
     try {
-      const result = await runtime.conductor.reapZombies.reapZombies({
-        projectId: profile.projectId,
-        nowIso,
-        policy,
-      });
+      const result = await withTimeout(
+        runtime.conductor.reapZombies.reapZombies({
+          projectId: profile.projectId,
+          nowIso,
+          policy,
+        }),
+        Math.max(1_000, (policy.passBudgetSeconds ?? 120) * 1000 + WORKTREE_GC_CALL_TIMEOUT_MS),
+      );
       if (result.outcome !== 'completed') {
         totals.unknown += 1;
         continue;
@@ -255,6 +289,43 @@ export class WorktreeGcGate {
   }
 
   private lastRunMs = Number.NEGATIVE_INFINITY;
+
+  private skipIds: ReadonlySet<string> = new Set();
+  private skipUntilMs = 0;
+
+  /** The runs the last sweep refused, while the memo is fresh. */
+  skipList(nowMs: number): readonly string[] {
+    return nowMs < this.skipUntilMs ? [...this.skipIds] : [];
+  }
+
+  /**
+   * Start `sweep` WITHOUT making the caller wait: the driver pass goes on at
+   * once (so no run transition is delayed and no lease goes unrenewed). The
+   * gate's own guard keeps one sweep in flight; `onDone` gets the outcome and
+   * never throws into the caller.
+   */
+  start(
+    nowMs: number,
+    deadlineMs: number,
+    sweep: (deadlineAtMs: number, skipRunIds: readonly string[]) => Promise<WorktreeGcSummary>,
+    onDone: (summary: WorktreeGcSummary | null) => void,
+  ): void {
+    const skip = this.skipList(nowMs);
+    void this.run(nowMs, deadlineMs, (deadlineAtMs) => sweep(deadlineAtMs, skip)).then(
+      (summary) => {
+        try {
+          if (summary !== null) {
+            this.skipIds = new Set(summary.refusedRunIds);
+            this.skipUntilMs = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
+          }
+          onDone(summary);
+        } catch {
+          // a reporting failure never reaches the driver
+        }
+      },
+      () => undefined,
+    );
+  }
 
   /** Run `sweep` under the gate: never overlaps, never throws, gives up waiting at `deadlineMs`. */
   async run(
