@@ -159,20 +159,22 @@ function draftForQuestion(
   };
 }
 
-function buildEntries(
-  ownerItems: readonly BoardOwnerItemFact[],
-  questions: readonly BoardQuestionFact[],
-  cardsByKey: Map<string, boolean>,
-  resolveLaneKey: OwnerLaneKeyResolver,
-): EntryDraft[] {
+function collectReferencedQuestionIds(ownerItems: readonly BoardOwnerItemFact[]): Set<string> {
   const referenced = new Set<string>();
   for (const item of ownerItems) {
     for (const ref of item.refs) {
       if (ref.kind === 'question') referenced.add(ref.id);
     }
   }
+  return referenced;
+}
 
-  const drafts: EntryDraft[] = [];
+function appendOpenItemDrafts(
+  drafts: EntryDraft[],
+  ownerItems: readonly BoardOwnerItemFact[],
+  cardsByKey: Map<string, boolean>,
+  resolveLaneKey: OwnerLaneKeyResolver,
+): void {
   const seen = new Set<string>();
   for (const item of ownerItems) {
     if (seen.has(item.itemId)) continue;
@@ -180,11 +182,32 @@ function buildEntries(
     if (item.state !== 'open') continue;
     drafts.push(draftForItem(item, cardsByKey, resolveLaneKey));
   }
+}
+
+function appendOpenQuestionDrafts(
+  drafts: EntryDraft[],
+  questions: readonly BoardQuestionFact[],
+  referenced: ReadonlySet<string>,
+  cardsByKey: Map<string, boolean>,
+  resolveLaneKey: OwnerLaneKeyResolver,
+): void {
   for (const question of questions) {
     if (referenced.has(question.questionId)) continue;
     if (isClosedQuestion(question)) continue;
     drafts.push(draftForQuestion(question, cardsByKey, resolveLaneKey));
   }
+}
+
+function buildEntries(
+  ownerItems: readonly BoardOwnerItemFact[],
+  questions: readonly BoardQuestionFact[],
+  cardsByKey: Map<string, boolean>,
+  resolveLaneKey: OwnerLaneKeyResolver,
+): EntryDraft[] {
+  const referenced = collectReferencedQuestionIds(ownerItems);
+  const drafts: EntryDraft[] = [];
+  appendOpenItemDrafts(drafts, ownerItems, cardsByKey, resolveLaneKey);
+  appendOpenQuestionDrafts(drafts, questions, referenced, cardsByKey, resolveLaneKey);
   return drafts;
 }
 
