@@ -33,6 +33,7 @@ export * from "./DaemonPauseAdapter.adapter.js";
 export * from "./DaemonSingleRecordFile.helper.js";
 export * from "./DaemonStatusFileAdapter.adapter.js";
 export * from "./DeclarationRepositoryAdapter.adapter.js";
+export * from "./DetachedGateJobs.helper.js";
 export * from "./ExecutionJournalAdapter.adapter.js";
 export * from "./ExecutionObservationAdapter.adapter.js";
 export * from "./ExecutionRunnerAdapter.adapter.js";
