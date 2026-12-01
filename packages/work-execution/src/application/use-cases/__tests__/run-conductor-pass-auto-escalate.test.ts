@@ -140,9 +140,9 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
   });
 
-  it('requests nothing while the conductor is halted, and resumes once it is not', async () => {
+  it('requests nothing while the conductor is halted', async () => {
     const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
-    await f.halt.write?.({ haltedAtIso: OLD, reason: 'test' } as never);
+    await f.halt.set({ halted: true, nowIso: OLD });
     const halted = await f.pass(OLD);
     expect(halted).toMatchObject({ outcome: 'completed', halted: true });
     expect(f.calls).toHaveLength(0);
