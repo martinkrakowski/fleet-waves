@@ -207,40 +207,44 @@ interface RecordedAttemptBaseFields {
   readonly updatedAtIso: string;
 }
 
-function parseAttemptBaseFields(
+/**
+ * Validates the attempt's base fields in the wire's own order. Properties are
+ * read once here for validation only; they are read again when the parsed
+ * attempt is assembled, after the sub-records have been parsed, so that
+ * getter-backed inputs see the same access ordering as before.
+ */
+function attemptBaseFieldsAreValid(value: Record<string, unknown>): boolean {
+  if (typeof value.id !== "string") return false;
+  if (typeof value.workOrderId !== "string") return false;
+  if (typeof value.state !== "string") return false;
+  if (typeof value.createdAtIso !== "string") return false;
+  if (typeof value.updatedAtIso !== "string") return false;
+  if (!isAttemptKind(value.kind)) return false;
+  if (!isNonNegativeInteger(value.fixNumber)) return false;
+  if (!isNullableString(value.priorAttemptId)) return false;
+  if (!isNullableString(value.outcome)) return false;
+  if (!isNullableString(value.sessionId)) return false;
+  return true;
+}
+
+/**
+ * Re-reads the validated base fields from the record. Called only after the
+ * sub-records have been parsed, mirroring the original access ordering.
+ */
+function readAttemptBaseFields(
   value: Record<string, unknown>,
-): RecordedAttemptBaseFields | null {
-  const id = value.id;
-  if (typeof id !== "string") return null;
-  const workOrderId = value.workOrderId;
-  if (typeof workOrderId !== "string") return null;
-  const state = value.state;
-  if (typeof state !== "string") return null;
-  const createdAtIso = value.createdAtIso;
-  if (typeof createdAtIso !== "string") return null;
-  const updatedAtIso = value.updatedAtIso;
-  if (typeof updatedAtIso !== "string") return null;
-  const kind = value.kind;
-  if (!isAttemptKind(kind)) return null;
-  const fixNumber = value.fixNumber;
-  if (!isNonNegativeInteger(fixNumber)) return null;
-  const priorAttemptId = value.priorAttemptId;
-  if (!isNullableString(priorAttemptId)) return null;
-  const outcome = value.outcome;
-  if (!isNullableString(outcome)) return null;
-  const sessionId = value.sessionId;
-  if (!isNullableString(sessionId)) return null;
+): RecordedAttemptBaseFields {
   return {
-    id,
-    workOrderId,
-    kind,
-    fixNumber,
-    priorAttemptId,
-    state,
-    outcome,
-    sessionId,
-    createdAtIso,
-    updatedAtIso,
+    id: value.id as string,
+    workOrderId: value.workOrderId as string,
+    state: value.state as string,
+    createdAtIso: value.createdAtIso as string,
+    updatedAtIso: value.updatedAtIso as string,
+    kind: value.kind as RecordedAttemptWire["kind"],
+    fixNumber: value.fixNumber as number,
+    priorAttemptId: value.priorAttemptId as string | null,
+    outcome: value.outcome as string | null,
+    sessionId: value.sessionId as string | null,
   };
 }
 
@@ -274,15 +278,14 @@ export function parseRecordedAttempt(
   if (!isRecord(value)) {
     return null;
   }
-  const base = parseAttemptBaseFields(value);
-  if (base === null) {
+  if (!attemptBaseFieldsAreValid(value)) {
     return null;
   }
   const subRecords = parseAttemptSubRecords(value);
   if (subRecords === null) {
     return null;
   }
-  return { ...base, ...subRecords };
+  return { ...readAttemptBaseFields(value), ...subRecords };
 }
 
 export function usageCost(
