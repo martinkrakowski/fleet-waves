@@ -864,8 +864,32 @@ describe('AdvanceLaneRunUseCase conductor deadline (SEC-5c-2)', () => {
     expect(harness.artifactPort.reads).toBe(2);
   });
 
-  it('e: regression guard — with no dispatch intent in the journal the run still parks ambiguous stop', async () => {
+  it('e: RM-D1 — with no dispatch intent the attempt creation time anchors the deadline and the run waits before it', async () => {
     const running = attemptFixture({ state: 'running', sessionId: 'session-example-1' });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
+  it('f: RM-D2 — with no dispatch intent the run stops once the creation-time deadline has passed', async () => {
+    const running = attemptFixture({
+      state: 'running',
+      sessionId: 'session-example-1',
+      createdAtIso: '2026-10-27T08:59:00.000Z',
+    });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    // createdAtIso 08:59 + 3600 s fallback = 09:59, already past at LATER (10:01).
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'not-wired', step: 'stop' });
+  });
+
+  it.each(['not-a-date', ''])('g: RM-D3 — an unusable creation time (%j) still parks ambiguous stop', async (bad) => {
+    const running = attemptFixture({ state: 'running', sessionId: 'session-example-1', createdAtIso: bad });
     const harness = await makeHarness(runRecord(), [running]);
     await conduct(harness, 'running', NOW);
     harness.setReconcileAnswer(activeAnswer(running));
@@ -879,6 +903,33 @@ describe('AdvanceLaneRunUseCase conductor deadline (SEC-5c-2)', () => {
       questionId: null,
       class: 'other',
     });
+  });
+
+  it('h: RM-D4 — a recorded dispatch intent wins over the creation time', async () => {
+    const running = attemptFixture({
+      state: 'running',
+      sessionId: 'session-example-1',
+      dispatchedTimeLimitSeconds: 2700,
+    });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    await dispatchIntentAndResult(harness, 0, 0, 1, '2026-10-27T09:10:00.000Z');
+    harness.setReconcileAnswer(activeAnswer(running));
+    // Intent 09:10 + 2700 s = 09:55 is past; createdAtIso 10:00 + 2700 s would not be.
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'not-wired', step: 'stop' });
+  });
+
+  it('i: RM-D5 — replaying the same facts never re-parks the run', async () => {
+    const running = attemptFixture({ state: 'running', sessionId: 'session-example-1' });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    const after = await harness.runRepo.get(RUN_ID);
+    expect(after?.parked).toBeNull();
+    expect(after?.parkCount).toBe(0);
   });
 });
 
