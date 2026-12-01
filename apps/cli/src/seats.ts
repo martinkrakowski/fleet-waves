@@ -174,12 +174,15 @@ function setObserveValue(
   flag: string,
   value: string,
 ): string | null {
-  const key = OBSERVE_VALUE_KEYS[flag];
-  if (key === undefined) {
-    return flag;
-  }
+  // The lookup must be own-property only: a plain object would resolve an
+  // inherited name such as `toString` instead of leaving the flag unmapped,
+  // and an unmapped flag falls through to `observedAt` exactly as `set`
+  // always did.
+  const key = Object.hasOwn(OBSERVE_VALUE_KEYS, flag)
+    ? OBSERVE_VALUE_KEYS[flag]
+    : "observedAt";
   if (values[key] !== undefined) {
-    return flag;
+    return key === "observedAt" ? "observed-at" : flag;
   }
   values[key] = value;
   return null;
