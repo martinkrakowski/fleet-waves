@@ -114,6 +114,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       dryRun,
       nowIso,
       ...(input.maxRemovals !== undefined ? { maxRemovals: input.maxRemovals } : {}),
+      ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     });
     if (result.outcome === 'reaped') {
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;

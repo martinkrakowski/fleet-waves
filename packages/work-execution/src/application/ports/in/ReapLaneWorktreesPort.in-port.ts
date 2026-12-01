@@ -25,6 +25,8 @@ export interface ReapLaneWorktreesRequest {
    * whole backlog. An integer from 1 to 1000; absent means unbounded.
    */
   readonly maxRemovals?: number;
+  /** Epoch ms after which the scan starts no further run; absent means no limit. */
+  readonly deadlineAtMs?: number;
 }
 
 /** One removed worktree: the run id and the kept branch's tip (null on a dry run). */

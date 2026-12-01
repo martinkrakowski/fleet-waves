@@ -2566,6 +2566,7 @@ async function worktreesCommand(
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&
+    summary.runWorktrees.journalFailed === 0 &&
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
     ? 0
     : 1;

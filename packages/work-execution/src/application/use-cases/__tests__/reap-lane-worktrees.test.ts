@@ -722,6 +722,12 @@ describe('ReapLaneWorktreesUseCase', () => {
     // A second pass finishes the rest: the bound defers, it never skips.
     const dry = await reap(build(), { dryRun: true, maxRemovals: 1 });
     expect(dry.removed).toHaveLength(1);
+    // A deadline already past starts no run; a bad deadline is refused.
+    const late = await reap(build(), { dryRun: true, deadlineAtMs: Date.now() - 1 });
+    expect(late.removed).toHaveLength(0);
+    await expect(
+      build().useCase.reapLaneWorktrees({ dryRun: true, deadlineAtMs: 'x' as never }),
+    ).resolves.toEqual({ outcome: 'refused', reason: 'invalid-request' });
     for (const bad of [0, -1, 1.5, 1001, '2']) {
       await expect(
         build().useCase.reapLaneWorktrees({ dryRun: true, maxRemovals: bad as never }),
