@@ -134,6 +134,10 @@ describe("readLifecycleOperationRecord", () => {
       ["startedAtIso", validRecord({ startedAtIso: "2026-02-31T10:00:00Z" })],
       ["deadlineAtIso", validRecord({ deadlineAtIso: "2026-02-31T10:00:00Z" })],
       ["blank reason", validRecord({ reason: "   " })],
+      // The reason must already be trimmed: padding is refused, never trimmed off.
+      ["padded reason", validRecord({ reason: " reason " })],
+      ["leading reason", validRecord({ reason: " reason" })],
+      ["trailing reason", validRecord({ reason: "reason " })],
       ["control reason", validRecord({ reason: "bad\u0000secret-EV1L" })],
       ["long reason", validRecord({ reason: "x".repeat(257) })],
       ["status", validRecord({ status: "running" })],
@@ -403,6 +407,54 @@ describe("lifecycle operation transitions", () => {
     expect(getTraps).toBe(0);
     // The stored step is untouched: the Proxy never became the result.
     expect(started.steps[0]?.result).toBeUndefined();
+  });
+
+  it("refuses a result with a throwing getter on the input with invalid-input, never reading the getter", () => {
+    const started = readOk(validRecord());
+    let getterRuns = 0;
+    const getter = (): string => {
+      getterRuns += 1;
+      throw new Error("must not run");
+    };
+    const withGetter: Record<string, unknown> = { outcome: "ok", recordedAtIso: TS };
+    Object.defineProperty(withGetter, "outcome", { enumerable: true, get: getter });
+    // The snapshot reads the field through its descriptor, so the accessor is
+    // refused without ever running the getter.
+    expect(recordResult(started, "quiesce-writers", withGetter, types.isProxy)).toEqual({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(getterRuns).toBe(0);
+    // A throwing getter on any other field of the result is refused the same way.
+    const reasonGetter: Record<string, unknown> = { outcome: "ok", recordedAtIso: TS };
+    Object.defineProperty(reasonGetter, "reason", { enumerable: true, get: getter });
+    expect(recordResult(started, "quiesce-writers", reasonGetter, types.isProxy)).toEqual({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(getterRuns).toBe(0);
+  });
+
+  it("refuses a result that carries an own __proto__ key with invalid-input", () => {
+    const started = readOk(validRecord());
+    const polluted: Record<string, unknown> = { outcome: "ok", recordedAtIso: TS };
+    Object.defineProperty(polluted, "__proto__", {
+      value: "proto-sentinel-EV1L",
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(recordResult(started, "quiesce-writers", polluted, types.isProxy)).toEqual({
+      ok: false,
+      reason: "invalid-input",
+    });
+    // The stored step is untouched and the refusal never echoes the key's value.
+    expect(started.steps[0]?.result).toBeUndefined();
+    // The same result without that key is accepted: the own key is the only defect.
+    expect(
+      recordResult(started, "quiesce-writers", { outcome: "ok", recordedAtIso: TS }, types.isProxy)
+        .ok,
+    ).toBe(true);
   });
 
   it("refuses an invalid result with invalid-input", () => {

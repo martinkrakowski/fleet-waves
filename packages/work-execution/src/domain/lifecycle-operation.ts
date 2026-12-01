@@ -104,6 +104,9 @@ export function isLifecycleReason(value: unknown): value is string {
   if (value.trim().length === 0) {
     return false;
   }
+  if (value !== value.trim()) {
+    return false;
+  }
   return !hasControlCharacters(value);
 }
 

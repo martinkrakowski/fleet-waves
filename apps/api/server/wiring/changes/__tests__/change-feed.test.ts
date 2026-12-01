@@ -240,7 +240,10 @@ describe('ChangeFeed', () => {
 });
 
 describe('ChangeFeed owner-item signals', () => {
-  it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', async () => {
+  // `@fleet/operator-coordination` is imported lazily here and its first
+  // module init is expensive; under a fully loaded host the default 5s test
+  // timeout is not enough, so this test carries an explicit one.
+  it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', { timeout: 30_000 }, async () => {
     const { OwnerItem, OwnerItemRepositoryAdapter } = await import('@fleet/operator-coordination');
     const feed = new ChangeFeed({ streamId: 'stream' });
     const adapter = new OwnerItemRepositoryAdapter({ changeSignal: feed });
