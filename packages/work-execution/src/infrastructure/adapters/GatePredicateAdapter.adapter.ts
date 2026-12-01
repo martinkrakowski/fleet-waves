@@ -74,6 +74,9 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { createHash } from 'node:crypto';
+import { DetachedGateJobs, GATE_JOBS_DIR } from './DetachedGateJobs.helper.js';
+import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
 export interface GatePredicateAdapterOptions {
   /** The composition root passes ExecutorForHost.executorForRecordedHost. */
@@ -96,6 +99,12 @@ export interface GatePredicateAdapterOptions {
   readonly maxOutputBytes?: number;
   /** KS2 receipt reuse; absent means every command runs, exactly as before. */
   readonly receiptReuse?: GateReceiptReuseWiring;
+  /**
+   * ASYNC-GATE: a request carrying a `jobKey` runs its commands (and the
+   * dependency install) as detached host jobs and answers `pending` while
+   * they run. Off (default): every request runs synchronously, as before.
+   */
+  readonly detachedGateJobs?: boolean;
 }
 
 /**
@@ -171,7 +180,28 @@ function ciEnvPrefix(command: GateCommand): readonly string[] {
 /** Per-gate-run state of the CI-parity time budgets: what `yarn build` spent. */
 interface CiGateRunState {
   buildDurationMs: number;
+  /** Present only for a request that opted into detached jobs. */
+  detached?: DetachedGateContext;
 }
+
+/** Per-evaluation state of the detached jobs of one gate run. */
+interface DetachedGateContext {
+  readonly jobs: DetachedGateJobs;
+  readonly keyHash: string;
+  readonly host: string;
+  readonly known: ReadonlyMap<string, GateJobRecord>;
+  /** Jobs reported running by this call; a non-empty list or `queued` makes the answer `pending`. */
+  readonly running: GateJobRecord[];
+  queued: boolean;
+  /** Jobs read or started by this call that have not ended; bounded by the host's slot budget. */
+  active: number;
+  readonly capacity: number;
+}
+
+/** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
+const JOB_PENDING = Symbol('gate-job-pending');
+/** How long past a journalled deadline an unreachable host is waited for before the job counts as lost. */
+const UNREACHABLE_GRACE_MS = 5 * 60 * 1000;
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -819,6 +849,26 @@ function unknownResult(
  * `spec.commands` array, each command's `argv` array and the allowed path
  * prefixes. Never throws: a hostile value can only end in `false`.
  */
+/** One journalled job record of untrusted input: own data properties only, bounded strings; anything else is dropped. */
+function readKnownJob(entry: unknown): GateJobRecord | null {
+  if (entry === null || typeof entry !== 'object') {
+    return null;
+  }
+  const jobRef = stringField(entry, 'jobRef');
+  const host = stringField(entry, 'host');
+  const startedAtIso = stringField(entry, 'startedAtIso');
+  const deadlineIso = stringField(entry, 'deadlineIso');
+  if (
+    jobRef === undefined || !/^[0-9a-f]{24}-(c\d{1,3}|install)$/.test(jobRef) ||
+    host === undefined || host.length === 0 || host.length > 256 ||
+    startedAtIso === undefined || Number.isNaN(Date.parse(startedAtIso)) ||
+    deadlineIso === undefined || Number.isNaN(Date.parse(deadlineIso))
+  ) {
+    return null;
+  }
+  return { jobRef, host, startedAtIso, deadlineIso };
+}
+
 function isUsableRequest(request: unknown): boolean {
   if (request === null || typeof request !== 'object') {
     return false;
@@ -879,6 +929,7 @@ interface ReceiptContext {
  */
 type EnvironmentReadiness =
   | { readonly ready: true }
+  | { readonly ready: false; readonly pending: true }
   | {
       readonly ready: false;
       readonly exitCode: number | null;
@@ -898,6 +949,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly maxConcurrentPredicates: number | undefined;
   private readonly maxOutputBytes: number;
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
+  private readonly detachedGateJobs: boolean;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** Passing runs in flight by receipt key, so an identical predicate on another lane waits instead of running twice. */
@@ -921,6 +973,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ? Math.min(options.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES)
         : DEFAULT_MAX_OUTPUT_BYTES;
     this.receiptReuse = options.receiptReuse;
+    this.detachedGateJobs = options.detachedGateJobs === true;
   }
 
   async evaluateGatePredicates(
@@ -1008,7 +1061,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Per-gate-run environment readiness, memoized: the worktree's dependency
     // state is probed once and at most one bounded install runs, even when
     // several command predicates start concurrently under the slot budget.
-    const environmentReady = this.environmentInstaller(executor, request.worktreePath, gateSlot, budget);
+    const detached = this.detachedContextFor(executor, request, budget);
+    const environmentReady = this.environmentInstaller(executor, request.worktreePath, gateSlot, budget, detached);
     // Every command starts at once; the budget decides how many really run. Each
     // predicateForCommand call settles on its own and never throws, so one
     // command's failure or timeout cannot cancel or relabel another's result.
@@ -1020,12 +1074,126 @@ export class GatePredicateAdapter implements GatePredicatePort {
       budget,
       contextOnce,
       environmentReady,
-      { buildDurationMs: 0 },
+      detached === undefined ? { buildDurationMs: 0 } : { buildDurationMs: 0, detached },
     );
+
+    // ASYNC-GATE: a detached job still running (or waiting for a start slot)
+    // decides nothing yet; the caller journals the jobs and asks again later.
+    if (detached !== undefined && (detached.running.length > 0 || detached.queued)) {
+      return { outcome: 'pending', jobs: [...detached.running] };
+    }
 
     return {
       outcome: 'evaluated',
       results: [commit, diff, ...commandResults].map(withBoundedDetail),
+    };
+  }
+
+  /** The detached-job context of one evaluation, or undefined when the request or the adapter did not opt in. */
+  private detachedContextFor(
+    executor: CommandExecutorPort,
+    request: EvaluateGatePredicatesRequest,
+    budget: GateSlotBudget,
+  ): DetachedGateContext | undefined {
+    if (!this.detachedGateJobs) {
+      return undefined;
+    }
+    const key = ownDataProperty(request, 'jobKey');
+    if (!key.present || typeof key.value !== 'string' || key.value.length === 0 || key.value.length > 512) {
+      return undefined;
+    }
+    const known = new Map<string, GateJobRecord>();
+    const knownField = ownDataProperty(request, 'knownJobs');
+    if (knownField.present && isDenseDataArray(knownField.value, 64)) {
+      for (const entry of knownField.value) {
+        const record = readKnownJob(entry);
+        if (record !== null) {
+          known.set(record.jobRef, record);
+        }
+      }
+    }
+    const runner = request.runner;
+    const host =
+      typeof runner?.host === 'string' && runner.host.length > 0
+        ? runner.host
+        : typeof runner?.hostName === 'string' && runner.hostName.length > 0
+          ? runner.hostName
+          : 'local';
+    return {
+      jobs: new DetachedGateJobs(executor),
+      keyHash: createHash('sha256').update(key.value).digest('hex').slice(0, 24),
+      host,
+      known,
+      running: [],
+      queued: false,
+      active: 0,
+      capacity: budget.capacity,
+    };
+  }
+
+  /**
+   * One command run, either synchronously through the executor or (ASYNC-GATE)
+   * as a detached host job that is started once and polled thereafter.
+   * `JOB_PENDING` means the job still runs, or waits for a start slot; the
+   * job is recorded in the context and the caller decides nothing yet.
+   */
+  private async runMaybeDetached(
+    executor: CommandExecutorPort,
+    detached: DetachedGateContext | undefined,
+    role: string,
+    worktreePath: string,
+    argv: readonly string[],
+    options: { readonly timeoutMs: number; readonly maxBufferBytes: number },
+  ): Promise<{ readonly run: CommandRunResult; readonly elapsedMs: number | null } | typeof JOB_PENDING> {
+    if (detached === undefined) {
+      return {
+        run: await executor.run(argv, { cwd: worktreePath, ...options }),
+        elapsedMs: null,
+      };
+    }
+    const jobRef = detached.keyHash + '-' + role;
+    const known = detached.known.get(jobRef);
+    if (known === undefined && detached.active >= detached.capacity) {
+      // The host's slot budget bounds how many of this gate's jobs run at once.
+      detached.queued = true;
+      return JOB_PENDING;
+    }
+    detached.active += 1;
+    const polled = await detached.jobs.poll({
+      dir: join(worktreePath, GATE_JOBS_DIR, jobRef),
+      mode: known === undefined ? 'start' : 'read',
+      timeoutMs: options.timeoutMs,
+      argv,
+      maxOutputBytes: options.maxBufferBytes,
+    });
+    if (polled.state === 'running') {
+      detached.running.push(
+        known ?? {
+          jobRef,
+          host: detached.host,
+          startedAtIso: new Date(polled.startedAtMs).toISOString(),
+          deadlineIso: new Date(polled.deadlineMs).toISOString(),
+        },
+      );
+      return JOB_PENDING;
+    }
+    detached.active -= 1;
+    if (polled.state === 'done') {
+      return { run: polled.run, elapsedMs: polled.elapsedMs };
+    }
+    // Transport failure. A job never started has nothing to wait for: the failed run is the answer, as for a synchronous run.
+    if (known === undefined) {
+      return { run: polled.run, elapsedMs: null };
+    }
+    // A known job on an unreachable host is waited for until its deadline plus a grace, then it counts as lost.
+    if (this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS) {
+      detached.active += 1;
+      detached.running.push(known);
+      return JOB_PENDING;
+    }
+    return {
+      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job host unreachable past its deadline', errorCode: 'spawn-error' },
+      elapsedMs: null,
     };
   }
 
@@ -1143,6 +1311,16 @@ export class GatePredicateAdapter implements GatePredicatePort {
         // so a cached passing receipt never installs. When the worktree cannot
         // be made ready, the command does not run.
         const environment = await environmentReady();
+        if ('pending' in environment) {
+          return {
+            name,
+            kind: 'command',
+            verdict: 'unknown',
+            exitCode: null,
+            durationMs: this.nowMs() - started,
+            detail: 'gate job still running',
+          };
+        }
         if (!environment.ready) {
           return environmentNotInstalledResult(
             name,
@@ -1391,10 +1569,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
     worktreePath: string,
     gateSlot: GateSlotConfiguration | undefined,
     budget: GateSlotBudget,
+    detached?: DetachedGateContext,
   ): () => Promise<EnvironmentReadiness> {
     let flight: Promise<EnvironmentReadiness> | null = null;
     return () => {
-      flight ??= this.ensureEnvironment(executor, worktreePath, gateSlot, budget);
+      flight ??= this.ensureEnvironment(executor, worktreePath, gateSlot, budget, detached);
       return flight;
     };
   }
@@ -1404,6 +1583,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     worktreePath: string,
     gateSlot: GateSlotConfiguration | undefined,
     budget: GateSlotBudget,
+    detached?: DetachedGateContext,
   ): Promise<EnvironmentReadiness> {
     if (await this.stateFilePresent(executor, worktreePath)) {
       return { ready: true };
@@ -1430,16 +1610,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // bounded, secret-screened tail so a later persistent failure can
       // archive it; a pass discards it.
       const install = await budget.run(() =>
-        executor.run(worktreeCommandArgv(worktreePath, gateSlot, YARN_INSTALL_ARGV, waitSeconds), {
-          cwd: worktreePath,
-          timeoutMs: this.commandTimeoutMs,
-          maxBufferBytes: this.maxOutputBytes,
-        }),
+        this.runMaybeDetached(
+          executor,
+          detached,
+          'install',
+          worktreePath,
+          worktreeCommandArgv(worktreePath, gateSlot, YARN_INSTALL_ARGV, waitSeconds),
+          { timeoutMs: this.commandTimeoutMs, maxBufferBytes: this.maxOutputBytes },
+        ),
       );
-      if (install.ok) {
-        installRun = install.value;
-        if (isUsableRun(install.value) && install.value.error === undefined && install.value.exitCode !== null) {
-          installExitCode = install.value.exitCode;
+      if (install.ok && install.value === JOB_PENDING) {
+        return { ready: false, pending: true };
+      }
+      if (install.ok && install.value !== JOB_PENDING) {
+        const ran: unknown = install.value.run;
+        installRun = ran;
+        if (isUsableRun(ran) && ran.error === undefined && ran.exitCode !== null) {
+          installExitCode = ran.exitCode;
         }
       }
     } catch {
@@ -1622,7 +1809,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     gateSlot: GateSlotConfiguration | undefined,
     ciRunState: CiGateRunState,
   ): Promise<GatePredicateResult> {
-    const started = this.nowMs();
+    let started = this.nowMs();
     const name = commandName(command, index);
     // Unit GATE1: `test:e2e` fails closed before it runs when the host lacks
     // the e2e fixture's prerequisites (sshd and nc, as CI's e2e job installs
@@ -1675,11 +1862,29 @@ export class GatePredicateAdapter implements GatePredicatePort {
     );
     let run: CommandRunResult;
     try {
-      run = await executor.run(argv, {
-        cwd: worktreePath,
-        timeoutMs: effectiveTimeoutMs,
-        maxBufferBytes: this.maxOutputBytes,
-      });
+      const ran = await this.runMaybeDetached(
+        executor,
+        ciRunState.detached,
+        'c' + String(index),
+        worktreePath,
+        argv,
+        { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
+      );
+      if (ran === JOB_PENDING) {
+        return {
+          name,
+          kind: 'command',
+          verdict: 'unknown',
+          exitCode: null,
+          durationMs: this.nowMs() - started,
+          detail: 'gate job still running',
+        };
+      }
+      run = ran.run;
+      if (ran.elapsedMs !== null) {
+        // A detached job's own wall time, from the host clock, not this poll's.
+        started = this.nowMs() - ran.elapsedMs;
+      }
     } catch {
       return {
         name,

@@ -61,6 +61,7 @@ import type {
   GatePredicateCause,
   GatePredicateKind,
   GatePredicatePort,
+  GateJobRecord,
   GatePredicateResult,
   GatePredicateVerdict,
 } from '../ports/out/GatePredicatePort.out-port.js';
@@ -156,6 +157,47 @@ type GateVerdict = EvaluateAttemptGateResult;
 
 function gatePassed(results: readonly GatePredicateResult[]): GateVerdict {
   return { verdict: 'passed', results };
+}
+
+/**
+ * The detached gate jobs a run journalled (`<prefix>job:<ref>`), parsed from
+ * untrusted stored detail. `recorded` is true once any job entry exists, even
+ * one that carries no usable record (the `queued` marker).
+ */
+function readJournalledGateJobs(
+  entries: readonly ActionJournalEntryRecord[],
+  prefix: string,
+): { readonly recorded: boolean; readonly jobs: readonly GateJobRecord[] } {
+  const jobs: GateJobRecord[] = [];
+  let recorded = false;
+  for (const entry of entries) {
+    if (typeof entry.id !== 'string' || !entry.id.startsWith(prefix + 'job:')) {
+      continue;
+    }
+    recorded = true;
+    try {
+      const parsed: unknown = JSON.parse(String(entry.detail));
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (
+          typeof record.jobRef === 'string' &&
+          typeof record.host === 'string' &&
+          typeof record.startedAtIso === 'string' &&
+          typeof record.deadlineIso === 'string'
+        ) {
+          jobs.push({
+            jobRef: record.jobRef,
+            host: record.host,
+            startedAtIso: record.startedAtIso,
+            deadlineIso: record.deadlineIso,
+          });
+        }
+      }
+    } catch {
+      // A malformed record is still a recorded job entry; it carries no job to poll.
+    }
+  }
+  return { recorded, jobs };
 }
 
 function gateUnknown(reason: string): GateVerdict {
@@ -991,7 +1033,14 @@ export class RequestAttemptAcceptanceUseCase
     if (attempt.artifacts.headCommit !== request.candidateHeadSha) {
       return gateUnknown('Candidate head is not the collected head');
     }
-    return this.runGate(deps, deps.gatePredicates, attempt, request.candidateHeadSha, gateRun);
+    return this.runGate(
+      deps,
+      deps.gatePredicates,
+      attempt,
+      request.candidateHeadSha,
+      gateRun,
+      request.allowPending === true,
+    );
   }
 
   /** Accepted heads may move a non-terminal work order to 'ready-to-merge'. */
@@ -1031,6 +1080,7 @@ export class RequestAttemptAcceptanceUseCase
     attempt: AttemptRecord,
     candidateHeadSha: string,
     requestedRun: number | 'latest',
+    allowPending = false,
   ): Promise<GateVerdict> {
     const id = attempt.id;
     if (deps.journal === undefined) {
@@ -1170,7 +1220,11 @@ export class RequestAttemptAcceptanceUseCase
     if (storedBefore.kind === 'completed') {
       return storedBefore.verdict;
     }
-    if (storedBefore.kind === 'incomplete') {
+    // ASYNC-GATE: an intent whose detached jobs were journalled is a gate still
+    // running, not an unfinished one: the same call polls those jobs again.
+    const knownJobs = allowPending ? readJournalledGateJobs(priorEntries, gateRunPrefix(id, candidateHeadSha, effectiveRun)) : null;
+    const resuming = storedBefore.kind === 'incomplete' && knownJobs !== null && knownJobs.recorded;
+    if (storedBefore.kind === 'incomplete' && !resuming) {
       return gateUnknown(storedBefore.reason);
     }
 
@@ -1185,21 +1239,23 @@ export class RequestAttemptAcceptanceUseCase
 
     try {
       try {
-        await journal.appendJournalEntry({
-          id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '0',
-          attemptId: id,
-          workOrderId: attempt.workOrderId,
-          action: 'accept',
-          baseCommit: attempt.baseCommit,
-          recordedAtIso: deps.now?.() ?? new Date().toISOString(),
-          sessionId: attempt.sessionId,
-          status: 'intent-recorded',
-          detail:
-            'gate: ' +
-            String(expected.length) +
-            ' predicates for head ' +
-            candidateHeadSha,
-        });
+        if (!resuming) {
+          await journal.appendJournalEntry({
+            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '0',
+            attemptId: id,
+            workOrderId: attempt.workOrderId,
+            action: 'accept',
+            baseCommit: attempt.baseCommit,
+            recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+            sessionId: attempt.sessionId,
+            status: 'intent-recorded',
+            detail:
+              'gate: ' +
+              String(expected.length) +
+              ' predicates for head ' +
+              candidateHeadSha,
+          });
+        }
       } catch {
         return await this.readAfterCollision(
           journal,
@@ -1227,6 +1283,9 @@ export class RequestAttemptAcceptanceUseCase
       }
 
       const gateResult = await gatePort.evaluateGatePredicates({
+        ...(allowPending
+          ? { jobKey: gateKey, knownJobs: knownJobs === null ? [] : knownJobs.jobs }
+          : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
         runner: attempt.runner ?? null,
@@ -1235,6 +1294,32 @@ export class RequestAttemptAcceptanceUseCase
         allowedPathPrefixes,
         spec: spec.toJSON(),
       });
+      if (gateResult.outcome === 'pending') {
+        // The jobs are journalled once each (a repeat collides and is ignored);
+        // no predicate result and no verdict is journalled until they end.
+        const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
+        const records = gateResult.jobs.length === 0
+          ? [{ ref: 'queued', detail: '[]' }]
+          : gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: JSON.stringify(job) }));
+        for (const record of records) {
+          try {
+            await journal.appendJournalEntry({
+              id: prefix + 'job:' + record.ref,
+              attemptId: id,
+              workOrderId: attempt.workOrderId,
+              action: 'accept',
+              baseCommit: attempt.baseCommit,
+              recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+              sessionId: attempt.sessionId,
+              status: 'intent-recorded',
+              detail: record.detail,
+            });
+          } catch {
+            // Already journalled by an earlier poll of the same job.
+          }
+        }
+        return { verdict: 'pending', reason: 'gate jobs are running for head ' + candidateHeadSha };
+      }
       if (gateResult.outcome === 'unavailable') {
         try {
           await journal.appendJournalEntry({
