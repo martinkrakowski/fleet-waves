@@ -148,6 +148,9 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
               ? raised.outcome
               : 'refused';
         }
+        if (token.cancelled) {
+          return { outcome: 'unavailable', reason: 'deadline' };
+        }
         let markOutcome: OrphanPullRequestReportEntry['mark'] = 'not-wired';
         if (this.deps.mark !== undefined) {
           if (finding.cause === 'run-unknown') {
@@ -161,7 +164,11 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
               cause: finding.cause,
               successorPrNumber: finding.successorPrNumber,
               timeoutMs: remaining(),
+              deadlineAtMs: startedMs + deadlineMs,
             });
+            if (token.cancelled) {
+              return { outcome: 'unavailable', reason: 'deadline' };
+            }
             markOutcome = marked.outcome;
             // Every attempt counts, refused or not: an attempt is up to four forge calls.
             marks += 1;

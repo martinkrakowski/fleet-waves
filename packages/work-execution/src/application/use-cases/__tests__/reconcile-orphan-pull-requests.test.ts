@@ -291,6 +291,39 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     expect(mark.requests).toEqual([]);
   });
 
+  it('an item call still pending at the deadline cannot lead to a late mark', async () => {
+    let releaseNotice: () => void = () => undefined;
+    const mark = new FakeMark();
+    const uc = new ReconcileOrphanPullRequestsUseCase({
+      runRepo: { list: async () => [rec(RUN_STOPPED, 'wo-solo', 1428)] },
+      runJournal: { listForRun: async () => entries(RUN_STOPPED, 'stopped') },
+      forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [pr(1428, RUN_STOPPED)] }) },
+      notice: {
+        ...new FakeNotice(),
+        raiseOrphanPullRequestNotice: () =>
+          new Promise((resolve) => {
+            releaseNotice = () => resolve({ outcome: 'raised' });
+          }),
+        clearOrphanPullRequestNotice: async () => ({ outcome: 'not-found' }),
+        listOpenOrphanPullRequestNotices: async () => ({ outcome: 'found', numbers: [] }),
+      },
+      mark,
+      nowMs: () => 0,
+      deadlineMs: 20,
+    });
+    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'unavailable', reason: 'deadline' });
+    releaseNotice();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(mark.requests).toEqual([]);
+  });
+
+  it('hands the mark the absolute deadline of the pass', async () => {
+    const s = setup();
+    s.open.push(pr(1428, RUN_STOPPED));
+    await s.uc.reconcileOrphanPullRequests();
+    expect(s.mark.requests[0]?.deadlineAtMs).toBe(1_000_000 + 30_000);
+  });
+
   it('reports a forge that cannot list as unavailable and writes nothing', async () => {
     const s = setup();
     s.listAnswer = { outcome: 'unavailable', reason: 'gh api pulls failed (exit 1)' };

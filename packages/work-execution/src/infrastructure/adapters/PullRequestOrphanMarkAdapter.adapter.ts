@@ -28,6 +28,8 @@ export interface PullRequestOrphanMarkAdapterOptions {
   readonly owner?: string;
   readonly repo?: string;
   readonly runGh?: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>;
+  /** Test hook: the clock the absolute deadline is read against; default `Date.now`. */
+  readonly nowMs?: () => number;
 }
 
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
@@ -63,13 +65,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
   constructor(private readonly options: PullRequestOrphanMarkAdapterOptions) {}
 
-  private async gh(args: readonly string[], timeoutMs: number): Promise<GhInvocationResult | null> {
+  /** Runs one call, or answers null (a failure) when the absolute deadline has passed; the call is bounded by the time left. */
+  private async gh(args: readonly string[], timeoutMs: number, deadlineAtMs: number | undefined): Promise<GhInvocationResult | null> {
     const runGh = this.options.runGh;
     if (runGh === undefined) {
       return null;
     }
+    let boundMs = timeoutMs;
+    if (deadlineAtMs !== undefined) {
+      const left = deadlineAtMs - (this.options.nowMs ?? Date.now)();
+      if (!(left > 0)) {
+        return null;
+      }
+      boundMs = Math.min(timeoutMs, left);
+    }
     try {
-      return await runGh(args, timeoutMs);
+      return await runGh(args, boundMs);
     } catch {
       return null;
     }
@@ -103,12 +114,15 @@ export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
         request.timeoutMs !== undefined && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
           ? Math.min(request.timeoutMs, DEFAULT_TIMEOUT_MS)
           : DEFAULT_TIMEOUT_MS;
+      const deadlineAtMs =
+        request.deadlineAtMs !== undefined && Number.isFinite(request.deadlineAtMs) ? request.deadlineAtMs : undefined;
       const label = labelOfCause(request.cause);
       const slug = `${owner}/${repo}`;
 
       const view = await this.gh(
         ['pr', 'view', String(number), '-R', slug, '--json', 'state,headRefName,labels,comments'],
         timeoutMs,
+        deadlineAtMs,
       );
       if (view === null || view.exitCode !== 0 || Buffer.byteLength(view.stdout, 'utf8') > MAX_VIEW_BYTES) {
         return { outcome: 'refused', reason: 'view-failed' };
@@ -147,15 +161,16 @@ export class PullRequestOrphanMarkAdapter implements PullRequestOrphanMarkPort {
         await this.gh(
           ['label', 'create', label, '-R', slug, '--force', '--color', spec.color, '--description', spec.description],
           timeoutMs,
+          deadlineAtMs,
         );
       }
       if (!alreadyCommented) {
-        const comment = await this.gh(['pr', 'comment', String(number), '-R', slug, '--body', text], timeoutMs);
+        const comment = await this.gh(['pr', 'comment', String(number), '-R', slug, '--body', text], timeoutMs, deadlineAtMs);
         if (comment === null || comment.exitCode !== 0) {
           return { outcome: 'refused', reason: 'comment-failed' };
         }
       }
-      const edit = await this.gh(['pr', 'edit', String(number), '-R', slug, '--add-label', label], timeoutMs);
+      const edit = await this.gh(['pr', 'edit', String(number), '-R', slug, '--add-label', label], timeoutMs, deadlineAtMs);
       if (edit === null || edit.exitCode !== 0) {
         return { outcome: 'refused', reason: 'label-failed' };
       }

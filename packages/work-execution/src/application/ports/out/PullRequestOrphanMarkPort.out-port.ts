@@ -17,6 +17,12 @@ export interface MarkOrphanPullRequestRequest {
   /** The pull request of the run that now conducts the work order, when it has one. */
   readonly successorPrNumber: number | null;
   readonly timeoutMs?: number;
+  /**
+   * An absolute deadline (epoch ms): the adapter starts no further forge call once it has
+   * passed and bounds each call by the time left, so a late mark never writes after the
+   * pass that asked for it was abandoned.
+   */
+  readonly deadlineAtMs?: number;
 }
 
 export type MarkOrphanPullRequestResult =

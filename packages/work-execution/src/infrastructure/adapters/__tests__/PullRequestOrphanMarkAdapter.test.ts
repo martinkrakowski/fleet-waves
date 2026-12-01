@@ -90,6 +90,26 @@ describe('PullRequestOrphanMarkAdapter', () => {
     expect(retry.calls.find((call) => call[1] === 'edit')).toContain('orphaned');
   });
 
+  it('starts no further forge call once the absolute deadline has passed', async () => {
+    const calls: string[][] = [];
+    let now = 0;
+    const adapter = new PullRequestOrphanMarkAdapter({
+      owner: 'o',
+      repo: 'r',
+      nowMs: () => now,
+      runGh: async (args) => {
+        calls.push([...args]);
+        if (args[1] === 'view') {
+          now = 500;
+          return { exitCode: 0, stdout: JSON.stringify({ state: 'OPEN', headRefName: HEAD, labels: [], comments: [] }), stderr: '' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(await adapter.markOrphanPullRequest({ ...request, deadlineAtMs: 400 })).toEqual({ outcome: 'refused', reason: 'comment-failed' });
+    expect(calls.map((call) => call[1])).toEqual(['view']);
+  });
+
   it('refuses an unconfigured forge and a bad number', async () => {
     expect(await new PullRequestOrphanMarkAdapter({}).markOrphanPullRequest(request)).toEqual({ outcome: 'refused', reason: 'forge-not-configured' });
     const { adapter } = harness({});
