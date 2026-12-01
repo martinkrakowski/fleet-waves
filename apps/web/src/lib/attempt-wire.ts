@@ -76,8 +76,12 @@ export function parseRecordedRunner(
   };
 }
 
-function isUsageSource(value: unknown): value is RecordedUsage["source"] {
-  return value === "opencode-db" || value === "unavailable";
+/**
+ * Refusal predicate for `source`. Reads the property twice, once per
+ * comparison, matching the original condition chain exactly.
+ */
+function sourceIsInvalid(value: Record<string, unknown>): boolean {
+  return value.source !== "opencode-db" && value.source !== "unavailable";
 }
 
 /** True when the field is absent (undefined or null) or a finite number. */
@@ -123,7 +127,7 @@ export function parseRecordedUsage(
   if (!isRecord(value)) {
     return undefined;
   }
-  if (!isUsageSource(value.source)) {
+  if (sourceIsInvalid(value)) {
     return undefined;
   }
   if (typeof value.readAtIso !== "string") {
@@ -140,7 +144,7 @@ export function parseRecordedUsage(
     return undefined;
   }
   return {
-    source: value.source,
+    source: value.source as RecordedUsage["source"],
     readAtIso: value.readAtIso,
     steps: asNullableNumber(value.steps),
     wallSeconds: asNullableNumber(value.wallSeconds),
@@ -180,18 +184,35 @@ export function parseRecordedArtifacts(
   };
 }
 
-function isAttemptKind(value: unknown): value is RecordedAttemptWire["kind"] {
-  return value === "initial" || value === "fix";
+/**
+ * Refusal predicate for `kind`. Reads the property twice, once per
+ * comparison, matching the original condition chain exactly.
+ */
+function kindIsInvalid(value: Record<string, unknown>): boolean {
+  return value.kind !== "initial" && value.kind !== "fix";
 }
 
-/** True only for a number that is an integer of at least zero. */
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+/**
+ * Refusal predicate for `fixNumber`. Reads the property up to three times,
+ * once per condition, matching the original condition chain exactly.
+ */
+function fixNumberIsInvalid(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.fixNumber !== "number" ||
+    !Number.isInteger(value.fixNumber) ||
+    value.fixNumber < 0
+  );
 }
 
-/** True only for exactly null or a string; undefined is refused. */
-function isNullableString(value: unknown): value is string | null {
-  return value === null || typeof value === "string";
+/**
+ * Refusal predicate for a nullable string field. Reads the property twice,
+ * once per condition, matching the original condition chain exactly.
+ */
+function nullableStringFieldIsInvalid(
+  value: Record<string, unknown>,
+  field: "priorAttemptId" | "outcome" | "sessionId",
+): boolean {
+  return value[field] !== null && typeof value[field] !== "string";
 }
 
 interface RecordedAttemptBaseFields {
@@ -208,10 +229,12 @@ interface RecordedAttemptBaseFields {
 }
 
 /**
- * Validates the attempt's base fields in the wire's own order. Properties are
- * read once here for validation only; they are read again when the parsed
- * attempt is assembled, after the sub-records have been parsed, so that
- * getter-backed inputs see the same access ordering as before.
+ * Validates the attempt's base fields in the wire's own order. Each property
+ * is read exactly as many times as the original condition chain read it
+ * (strings and nullable strings via their refusal predicates); they are read
+ * again when the parsed attempt is assembled, after the sub-records have been
+ * parsed, so that getter-backed inputs see the same access ordering as
+ * before.
  */
 function attemptBaseFieldsAreValid(value: Record<string, unknown>): boolean {
   if (typeof value.id !== "string") return false;
@@ -219,32 +242,31 @@ function attemptBaseFieldsAreValid(value: Record<string, unknown>): boolean {
   if (typeof value.state !== "string") return false;
   if (typeof value.createdAtIso !== "string") return false;
   if (typeof value.updatedAtIso !== "string") return false;
-  if (!isAttemptKind(value.kind)) return false;
-  if (!isNonNegativeInteger(value.fixNumber)) return false;
-  if (!isNullableString(value.priorAttemptId)) return false;
-  if (!isNullableString(value.outcome)) return false;
-  if (!isNullableString(value.sessionId)) return false;
+  if (kindIsInvalid(value)) return false;
+  if (fixNumberIsInvalid(value)) return false;
+  if (nullableStringFieldIsInvalid(value, "priorAttemptId")) return false;
+  if (nullableStringFieldIsInvalid(value, "outcome")) return false;
+  if (nullableStringFieldIsInvalid(value, "sessionId")) return false;
   return true;
 }
 
 /**
  * Re-reads the validated base fields from the record. Called only after the
  * sub-records have been parsed, mirroring the original access ordering.
- */
-function readAttemptBaseFields(
+ */function readAttemptBaseFields(
   value: Record<string, unknown>,
 ): RecordedAttemptBaseFields {
   return {
     id: value.id as string,
     workOrderId: value.workOrderId as string,
-    state: value.state as string,
-    createdAtIso: value.createdAtIso as string,
-    updatedAtIso: value.updatedAtIso as string,
     kind: value.kind as RecordedAttemptWire["kind"],
     fixNumber: value.fixNumber as number,
     priorAttemptId: value.priorAttemptId as string | null,
+    state: value.state as string,
     outcome: value.outcome as string | null,
     sessionId: value.sessionId as string | null,
+    createdAtIso: value.createdAtIso as string,
+    updatedAtIso: value.updatedAtIso as string,
   };
 }
 
