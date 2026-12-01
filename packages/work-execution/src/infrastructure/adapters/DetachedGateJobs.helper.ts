@@ -60,7 +60,7 @@ const POLL_SCRIPT = [
   'if [ -f "$dir/exit" ]; then read code ended < "$dir/exit"; echo "FINISHED $start $deadline $code $ended"; exit 0; fi',
   'if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi',
   'if [ "$now" -ge "$deadline" ]; then',
-  '  if alive; then kill -KILL -- "-$pid" 2>/dev/null; fi',
+  '  if alive; then kill -s KILL -- "-$pid" 2>/dev/null; fi',
   '  : > "$dir/timed-out"',
   '  echo "TIMEOUT $start $deadline"; exit 0',
   'fi',

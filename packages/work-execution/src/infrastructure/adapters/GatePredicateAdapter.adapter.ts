@@ -74,7 +74,6 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { createHash } from 'node:crypto';
 import { DetachedGateJobs, GATE_JOBS_DIR } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
