@@ -107,7 +107,7 @@ describe('conductor composition: run-lease journal fence', () => {
     expect(result.outcome).toBe('appended');
   });
 
-  it('refuses a token that is not the run lease, and keeps fences independent per run', async () => {
+  it('verifies each run against its own lease and refuses a fence-ahead token', async () => {
     const { conductor } = createFleetCliRuntime({ stateDir });
     const leaseA = await leasedRun(conductor, RUN_A);
     const leaseB = await leasedRun(conductor, RUN_B);
@@ -121,6 +121,6 @@ describe('conductor composition: run-lease journal fence', () => {
       dispatchIntent(RUN_B, '01JB0000000000000000000013'),
       { holderId: 'driver-1', fence: 9 },
     );
-    expect(ahead).toMatchObject({ outcome: 'refused', reason: 'stale-fence' });
+    expect(ahead).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'fence-ahead' });
   });
 });

@@ -117,7 +117,7 @@ describe.each(['memory', 'file'] as const)('LaneRunRepositoryAdapter (%s)', (mod
       }
     });
 
-    it('does not read a run through another adapter instance in memory mode', async () => {
+    it('does not see a run held by another adapter on a different store', async () => {
       await withLease();
       const other = new LaneRunRepositoryAdapter(isFile ? { stateDir: path.join(tempDir, 'missing') } : {});
       expect(await other.verifyFence(RUN, TOKEN, NOW)).toBe('no-lease');

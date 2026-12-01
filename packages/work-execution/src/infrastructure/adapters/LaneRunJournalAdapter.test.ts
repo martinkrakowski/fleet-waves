@@ -801,7 +801,7 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     expect(await journalBytes()).toBe(before);
   });
 
-  it('migrates a v1 sidecar to v2 on valid append with matching run lease', async () => {
+  it('migrates a v1 sidecar to v2 on an accepted append', async () => {
     await writeJournalFile([]);
     const adapter = fenceAdapter(okVerifier());
     await fs.writeFile(`${journalPath()}.fence.json`, JSON.stringify({ version: 1, highWaterFence: 1 }), 'utf8');
@@ -905,6 +905,7 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     const result = await adapter.append(entry, token(1));
     expect(result.outcome).toBe('appended');
     expect(await appendedCount(adapter)).toBe(1);
+    expect((await adapter.listForRun(RUN_ID)).map((stored) => stored.runId)).toEqual([RUN_ID]);
     const mark = JSON.parse(await fs.readFile(`${journalPath()}.fence.json`, 'utf8')) as unknown;
     expect(mark).toEqual({ version: 2, runs: { [RUN_ID]: 1 } });
   });
