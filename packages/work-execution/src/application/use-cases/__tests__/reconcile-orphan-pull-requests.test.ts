@@ -355,6 +355,18 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     expect(await uc.reconcileOrphanPullRequests({ force: true })).not.toEqual({ outcome: 'skipped', reason: 'in-flight' });
   });
 
+  it('reads the runs before it lists the pull requests', async () => {
+    const order: string[] = [];
+    const uc = new ReconcileOrphanPullRequestsUseCase({
+      runRepo: { list: async () => (order.push('runs'), []) },
+      runJournal: { listForRun: async () => [] },
+      forgeRead: { listOpenPullRequestHeads: async () => (order.push('forge'), { outcome: 'listed', pullRequests: [] }) },
+      nowMs: () => 0,
+    });
+    await uc.reconcileOrphanPullRequests();
+    expect(order).toEqual(['runs', 'forge']);
+  });
+
   it('hands the mark the absolute deadline of the pass', async () => {
     const s = setup();
     s.open.push(pr(1428, RUN_STOPPED));

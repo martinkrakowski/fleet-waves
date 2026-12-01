@@ -103,15 +103,18 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
   ): Promise<ReconcileOrphanPullRequestsResult> {
     const remaining = (): number => Math.max(1, deadlineMs - (this.deps.nowMs() - startedMs));
     try {
-      const listed = await list.call(this.deps.forgeRead, { timeoutMs: remaining() });
-      if (listed.outcome !== 'listed') {
-        return { outcome: 'unavailable', reason: listed.reason };
-      }
       const records = await this.deps.runRepo.list();
       const journals = await journalsForRuns(
         this.deps.runJournal,
         records.map((record) => record.runId),
       );
+      // Runs are read BEFORE the forge listing: a merge that lands between the two reads can
+      // only make a run look older than its pull request (live), never a merged run with an
+      // open pull request.
+      const listed = await list.call(this.deps.forgeRead, { timeoutMs: remaining() });
+      if (listed.outcome !== 'listed') {
+        return { outcome: 'unavailable', reason: listed.reason };
+      }
       const runs: OrphanRunFact[] = records.map((record) => ({
         runId: record.runId,
         workOrderId: record.workOrderId,

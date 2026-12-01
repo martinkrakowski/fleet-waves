@@ -60,6 +60,14 @@ describe('classifyOpenPullRequests', () => {
     expect(findings[0]).toMatchObject({ cause: 'run-stopped' });
   });
 
+  it('an older live run of the same work order is not a successor: the stopped pull request stays run-stopped', () => {
+    const findings = classifyOpenPullRequests(
+      [head(10, RUN_B)],
+      [run({ runId: RUN_A, state: 'watching-ci', prNumber: 11 }), run({ runId: RUN_B, prNumber: 10 })],
+    );
+    expect(findings[0]).toMatchObject({ cause: 'run-stopped', successorRunId: null });
+  });
+
   it('a successor carrying the very same pull request is a hand-over, not an orphan', () => {
     const findings = classifyOpenPullRequests(
       [head(10, RUN_A)],

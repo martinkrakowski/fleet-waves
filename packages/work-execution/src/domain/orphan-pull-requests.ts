@@ -66,11 +66,11 @@ export function labelOfCause(cause: OrphanCause): string {
   return cause === 'run-superseded' ? SUPERSEDED_PULL_REQUEST_LABEL : ORPHAN_PULL_REQUEST_LABEL;
 }
 
-/** The newest other run (ULIDs sort by time) of the work order that has not stopped, or null. */
+/** The newest run of the work order that is NEWER than `run` (ULIDs sort by time) and has not stopped, or null. */
 function successorOf(run: OrphanRunFact, runs: readonly OrphanRunFact[]): OrphanRunFact | null {
   let best: OrphanRunFact | null = null;
   for (const other of runs) {
-    if (other.runId === run.runId || other.workOrderId !== run.workOrderId || other.state === 'stopped') {
+    if (other.runId <= run.runId || other.workOrderId !== run.workOrderId || other.state === 'stopped') {
       continue;
     }
     if (best === null || other.runId > best.runId) {
