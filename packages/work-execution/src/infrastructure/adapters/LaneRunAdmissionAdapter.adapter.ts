@@ -335,11 +335,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
-    if (active.length + inFlight.length >= this.options.maxActiveRuns) {
+    // A parked run is waiting on something else and runs nothing: it does not
+    // count against either cap. It still holds its worktree and work order, so
+    // it stays in `active` for the overlap check below.
+    const counting = active.filter((entry) => entry.state !== 'parked');
+    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
       return {
         blocked: true,
         blockers: {
-          runIds: [...new Set(active.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
+          runIds: [...new Set(counting.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
           attemptIds: [...new Set(inFlight.map((entry) => entry.attemptId))].sort((left, right) => left.localeCompare(right)),
         },
       };
@@ -348,7 +352,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
     }
-    const capVerdict = await this.projectCapVerdict(thisOrder, active, inFlight);
+    const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
       return capVerdict;
     }
