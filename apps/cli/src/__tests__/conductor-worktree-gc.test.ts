@@ -437,6 +437,12 @@ describe('WorktreeGcGate', () => {
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
   });
 
+  it('a synchronously throwing sweep callback frees the gate', async () => {
+    const gate = new WorktreeGcGate();
+    await expect(gate.run(0, 1_000, (() => { throw new Error('sync'); }) as never)).resolves.toBeNull();
+    expect(gate.due(10 * 60_000, false)).toBe(true);
+  });
+
   it('a throwing sweep does not throw out of the gate', async () => {
     const gate = new WorktreeGcGate();
     await expect(

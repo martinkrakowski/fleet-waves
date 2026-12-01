@@ -371,7 +371,9 @@ export class WorktreeGcGate {
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
     const held: Promise<unknown>[] = [];
-    const work = sweep(Date.now() + deadlineMs, (p) => held.push(p)).then(
+    const work = Promise.resolve()
+      .then(() => sweep(Date.now() + deadlineMs, (p) => held.push(p)))
+      .then(
       (summary) => {
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
