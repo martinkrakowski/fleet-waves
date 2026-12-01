@@ -579,8 +579,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         'brief',
         briefRejectionResult(request, briefResult.reason, briefResult.reasonClass).reason,
       );
-      // RM-C: a rejection is deterministic for this brief and nothing retries
-      // it with the same attempt id, so holding the slot only leaks capacity.
+      // RM-C: a rejection is deterministic for this brief and the driver does not
+      // retry it by itself, so holding the slot only leaks capacity; a manual
+      // retry with the same ids simply re-reserves.
       // The fact is recorded first; the worktree stays. A failing release
       // never alters the incomplete result.
       try {

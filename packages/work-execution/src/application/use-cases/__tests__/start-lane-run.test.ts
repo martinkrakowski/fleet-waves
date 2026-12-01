@@ -1221,6 +1221,8 @@ describe('StartLaneRunUseCase', () => {
     expect(harness.briefCalls).toHaveLength(1);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
     expect(harness.worktreeCalls).toHaveLength(1);
+    const listed = await harness.executionJournal.listStartIncompleteForAttempt(ATTEMPT_ID);
+    expect(JSON.stringify(listed)).toContain('brief-rejected');
   });
 
   it('test RM-C1: a brief-rejected start frees the slot and records the fact (class and step)', async () => {
@@ -1238,7 +1240,7 @@ describe('StartLaneRunUseCase', () => {
   it('test RM-C6: without an append method the reservation is still released', async () => {
     const harness = makeHarness();
     harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
-    delete (harness.executionJournal as unknown as Record<string, unknown>).appendStartIncomplete;
+    (harness.executionJournal as unknown as Record<string, unknown>).appendStartIncomplete = undefined;
     const result = await harness.useCase.startLaneRun(requestFixture());
     expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);

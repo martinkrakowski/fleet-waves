@@ -49,7 +49,7 @@ export type StartLaneRunResult =
   | { readonly outcome: 'no-capacity'; readonly blockedBy?: LaneRunAdmissionBlockers }
   /**
    * A step after the reserve did not finish: the reservation stays held;
-   * retry with the same ids, or abandon. A rejected brief (`step: 'brief'`,
+   * retry with the same ids, or abandon. A brief rejected after the reserve (`step: 'brief'`,
    * reason class `brief-rejected` or `brief-acceptance-spec-shell`) is the
    * exception: it releases the reservation and keeps the worktree.
    */
