@@ -227,7 +227,11 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(spendLedger.rows[0]).toEqual({
       ...expectedRow(repo.attempts.get('attempt-1') as AttemptRecord),
       recordedAtIso: spendLedger.rows[0]?.recordedAtIso,
+      // The ledger month is the collect clock's UTC month, the same clock as recordedAtIso; a fixed
+      // fixture month broke this test at the first month boundary after it was written (2026-12-01).
+      month: spendLedger.rows[0]?.recordedAtIso.slice(0, 7),
     });
+    expect(spendLedger.rows[0]?.month).toBe(spendLedger.rows[0]?.recordedAtIso.slice(0, 7));
     expect(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(spendLedger.rows[0]?.recordedAtIso ?? '')).toBe(true);
     // The row was appended only after the attempt was saved.
     expect(order).toEqual(['save', 'spend']);
