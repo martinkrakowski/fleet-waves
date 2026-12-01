@@ -297,10 +297,11 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     vi.useFakeTimers();
     try {
       const reap = vi.fn(() => new Promise(() => undefined));
-      const pending = sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() + 1_000 });
+      const pending = sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() + 1_000 });
       await vi.advanceTimersByTimeAsync(20_000);
       const s = await pending;
       expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+      expect(s.idleWorktrees).toBeNull(); // no idle pass beside a reap that may still run
     } finally {
       vi.useRealTimers();
     }

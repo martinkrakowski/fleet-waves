@@ -180,7 +180,10 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   const removedSoFar = runWorktrees.outcome === 'reaped' ? runWorktrees.removed : 0;
   const remaining =
     input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
-  if (reaper.enabled && (remaining === undefined || remaining > 0)) {
+  if (reaper.enabled && runWorktrees.outcome === 'unknown' && runWorktrees.reason === 'sweep-threw') {
+    // The terminal reap may still be running (timed out): the idle pass could touch the same worktree.
+    idleWorktrees = null;
+  } else if (reaper.enabled && (remaining === undefined || remaining > 0)) {
     idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold);
     if (remaining !== undefined && (idleWorktrees.repaired + (dryRun ? idleWorktrees.reported : 0)) >= remaining) {
       capped = true;
@@ -341,7 +344,7 @@ export class WorktreeGcGate {
           if (summary !== null) {
             // Skipped ids stay skipped until the memo expires; new refusals join it.
             const fresh = nowMs < this.skipUntilMs;
-            this.skipIds = new Set([...(fresh ? this.skipIds : []), ...summary.refusedRunIds]);
+            this.skipIds = new Set([...(fresh ? this.skipIds : []), ...summary.refusedRunIds].slice(0, 4096));
             if (!fresh) {
               this.skipUntilMs = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
             }
@@ -384,12 +387,11 @@ export class WorktreeGcGate {
     // The in-flight guard is released only when the sweep AND every call it
     // registered with `hold` has settled, so a timed-out reap cannot overlap
     // the next sweep.
-    const settled = work;
-    void work
-      .then(() => Promise.allSettled(held))
-      .then(() => {
-        this.inFlight = false;
-      });
+    const settled = work.then(async (summary) => {
+      await Promise.allSettled(held);
+      this.inFlight = false;
+      return summary;
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), deadlineMs);
