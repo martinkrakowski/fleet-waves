@@ -1770,8 +1770,20 @@ describe('LaneRunAdmissionAdapter admission serialization (B3)', () => {
       );
     }
     // Each reservation takes its own slot and worktree, with a yield in the middle so the sequence interleaves.
+    // A rendezvous inside the reserve: when the admissions are NOT serialized every racer has passed its first check
+    // and waits here for the others, so they all write before any re-check (the worst interleaving). When they are
+    // serialized only one racer is ever here, and the rendezvous gives up after 30 ms.
+    let arrived = 0;
+    let everyoneArrived: () => void = () => undefined;
+    const allArrived = new Promise<void>((resolve) => {
+      everyoneArrived = resolve;
+    });
     harness.setReserveAnswer(async (request) => {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      arrived += 1;
+      if (arrived >= count) {
+        everyoneArrived();
+      }
+      await Promise.race([allArrived, new Promise((resolve) => setTimeout(resolve, 30))]);
       const reservation = reservationFixture(request.attemptId, {
         slotIndex: Number(request.attemptId.split('-').pop()),
         workOrderId: request.workOrderId,
