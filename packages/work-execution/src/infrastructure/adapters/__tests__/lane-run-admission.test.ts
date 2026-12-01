@@ -1292,24 +1292,59 @@ describe('LaneRunAdmissionAdapter parked exclusion (KS5)', () => {
     expect(harness.reserveCalls).toHaveLength(0);
   });
 
-  it('new: the cap still counts a parked run whose PR has merged', async () => {
+  it('new: a parked run does not count against the global cap, with its PR merged or open', async () => {
+    for (const prState of ['merged', 'open'] as const) {
+      const harness = makeHarness({ maxActiveRuns: 1, wireForgeRead: true });
+      await harness.createRun(parkedMergedRun());
+      harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
+      // The new order's files are disjoint; only the cap could block.
+      harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
+      await harness.parkRun(RUN_A_ID);
+      await harness.holdReservation(PARKED_ATTEMPT);
+      harness.setForgeReadAnswer(foundPullRequest(prState));
+
+      const result = await harness.adapter.reserveFirst(
+        firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
+      );
+      expect(result.outcome, prState).toBe('reserved');
+      expect(harness.reserveCalls, prState).toHaveLength(1);
+    }
+  });
+
+  it('new: a running run still counts against the global cap while a parked one does not', async () => {
     const harness = makeHarness({ maxActiveRuns: 1, wireForgeRead: true });
     await harness.createRun(parkedMergedRun());
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
     harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
-    // The new order's files are disjoint; only the cap can block.
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/third'] }));
     harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
     await harness.parkRun(RUN_A_ID);
     await harness.holdReservation(PARKED_ATTEMPT);
-    harness.setForgeReadAnswer(foundPullRequest('merged'));
+    await harness.holdReservation('attempt-example-3');
 
     const result = await harness.adapter.reserveFirst(
       firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
     );
     expect(result).toStrictEqual({
       outcome: 'no-capacity',
-      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+      blockedBy: { runIds: [RUN_B_ID], attemptIds: [] },
     });
     expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('new: a parked run does not count against the project lane cap', async () => {
+    const harness = makeHarness({ maxActiveRuns: 5, wireForgeRead: true, profileRead: { maxConcurrentLanes: 1 } });
+    await harness.createRun(parkedMergedRun());
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
+    harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
+    await harness.parkRun(RUN_A_ID);
+    await harness.holdReservation(PARKED_ATTEMPT);
+    harness.setForgeReadAnswer(foundPullRequest('open'));
+
+    const result = await harness.adapter.reserveFirst(
+      firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
+    );
+    expect(result.outcome).toBe('reserved');
   });
 });
 

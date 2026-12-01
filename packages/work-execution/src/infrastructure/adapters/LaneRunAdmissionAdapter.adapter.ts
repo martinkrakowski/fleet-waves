@@ -314,8 +314,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Global cap first, then owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
-   * that lists `excludeAttemptId` is excluded. A parked run whose PR has
-   * merged stays in the cap count but is dropped from the overlap candidates.
+   * that lists `excludeAttemptId` is excluded. A parked run counts against
+   * neither the global nor the project cap; it stays an overlap candidate (it
+   * still holds its files) unless its PR has merged.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
    */
@@ -335,11 +336,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
-    if (active.length + inFlight.length >= this.options.maxActiveRuns) {
+    // A parked run is waiting on something else and runs nothing: it does not
+    // count against either cap. It still holds its worktree and work order, so
+    // it stays in `active` for the overlap check below.
+    const counting = active.filter((entry) => entry.state !== 'parked');
+    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
       return {
         blocked: true,
         blockers: {
-          runIds: [...new Set(active.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
+          runIds: [...new Set(counting.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
           attemptIds: [...new Set(inFlight.map((entry) => entry.attemptId))].sort((left, right) => left.localeCompare(right)),
         },
       };
@@ -348,7 +353,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
     }
-    const capVerdict = await this.projectCapVerdict(thisOrder, active, inFlight);
+    const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
       return capVerdict;
     }
