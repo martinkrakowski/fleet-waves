@@ -1061,7 +1061,6 @@ describe('StartLaneRunUseCase', () => {
 
   it.each([
     ['worktree-unknown', 'worktree', 'worktree-unknown'],
-    ['brief-rejected', 'brief', 'brief-rejected: example brief rejection'],
     ['attempt-save-failed', 'attempt', 'attempt-save-failed'],
     ['run-exists', 'run', 'run-exists'],
   ])('test 4 (%s): a crash at that step keeps the reservation; the retry with the same ids completes', async (
@@ -1119,7 +1118,7 @@ describe('StartLaneRunUseCase', () => {
       step: 'brief',
       reason: 'brief-acceptance-spec-shell: <redacted>',
     });
-    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
   it('test 4d: a brief rejection without reasonClass still maps to brief-rejected', async () => {
@@ -1133,7 +1132,7 @@ describe('StartLaneRunUseCase', () => {
       step: 'brief',
       reason: 'brief-rejected: example brief rejection',
     });
-    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
   it('test 4e: the brief rejection detail is carried, so an operator need not reconstruct the request', async () => {
@@ -1213,14 +1212,117 @@ describe('StartLaneRunUseCase', () => {
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
   });
 
-  it('test 4l: a worktree-dependent brief refusal still holds the reservation with one capacity call', async () => {
+  it('test 4l: a rejected brief releases the reservation, keeps the worktree and records the start-incomplete fact', async () => {
     const harness = makeHarness();
     harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
     const result = await harness.useCase.startLaneRun(requestFixture());
     expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
     expect(harness.capacityCalls).toHaveLength(1);
     expect(harness.briefCalls).toHaveLength(1);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    expect(harness.worktreeCalls).toHaveLength(1);
+    const listed = await harness.executionJournal.listStartIncompleteForAttempt(ATTEMPT_ID);
+    expect(JSON.stringify(listed)).toContain('brief-rejected');
+  });
+
+  it('test RM-C1: a brief-rejected start frees the slot and records the fact (class and step)', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    await harness.useCase.startLaneRun(requestFixture());
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    const listed = await harness.executionJournal.listStartIncompleteForAttempt(ATTEMPT_ID);
+    expect(listed).toMatchObject({ outcome: 'listed' });
+    const text = JSON.stringify(listed);
+    expect(text).toContain('brief-rejected');
+    expect(text).toContain('"brief"');
+  });
+
+  it('test RM-C7: a release for a rejected start leaves another attempt\'s held reservation held', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    await harness.executionJournal.saveCapacityReservation({
+      id: 'res-other-1',
+      attemptId: 'attempt-other-1',
+      hostId: HOST_NAME,
+      slotIndex: 1,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST_NAME,
+      hostKind: 'opencode',
+      transport: 'local',
+      sshAlias: null,
+      port: 41002,
+      worktreePath: '/tmp/fleet-example/other',
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    } as never);
+    await harness.useCase.startLaneRun(requestFixture());
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    expect(await heldFor(harness.executionJournal, 'attempt-other-1')).toBe(true);
+  });
+
+  it('test RM-C8: with no reservation held for the attempt at release time, no release is attempted', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    const spy = vi.spyOn(harness.executionJournal, 'releaseCapacityReservation');
+    const original = harness.executionJournal.listActiveReservations.bind(harness.executionJournal);
+    let calls = 0;
+    vi.spyOn(harness.executionJournal, 'listActiveReservations').mockImplementation(async () => {
+      calls += 1;
+      // The start's own reserve lookup (first call) sees the real state; the
+      // fence lookup after the rejection sees nothing held.
+      return calls === 1 ? original() : [];
+    });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('test RM-C6: without an append method the reservation is still released', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    (harness.executionJournal as unknown as Record<string, unknown>).appendStartIncomplete = undefined;
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  it('test RM-C3: a retry after a rejected brief re-reserves and completes once the brief is accepted', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers(['rejected']);
+    await harness.useCase.startLaneRun(requestFixture());
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    const retry = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+    expect(retry).toMatchObject({ outcome: 'started' });
+    expect(harness.capacityCalls).toHaveLength(2);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+  });
+
+  it('test RM-C4: a worktree-step failure still holds the reservation', async () => {
+    const harness = makeHarness();
+    harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'worktree' });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+  });
+
+  it.each([
+    ['throws', () => { throw new Error('release failed'); }],
+    ['returns false', async () => false],
+  ])('test RM-C5: a release that %s is attempted once and never alters the result', async (_n, impl) => {
+    const baseline = makeHarness();
+    baseline.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    const expected = await baseline.useCase.startLaneRun(requestFixture());
+
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    const spy = vi
+      .spyOn(harness.executionJournal, 'releaseCapacityReservation')
+      .mockImplementation(impl as never);
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[0]).toBe(ATTEMPT_ID);
+    expect(result).toEqual(expected);
   });
 
   it('test 4g: a rejection with no reason string keeps the bare class', async () => {
@@ -1242,7 +1344,7 @@ describe('StartLaneRunUseCase', () => {
         step: 'brief',
         reason: 'brief-rejected',
       });
-      expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+      expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
     }
   });
 

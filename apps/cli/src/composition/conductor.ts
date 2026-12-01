@@ -19,6 +19,7 @@ import {
   GateFailingFileAdapter,
   GateReceiptAdapter,
   InspectLaneRunsUseCase,
+  KillallHaltMarkerAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
@@ -156,6 +157,14 @@ export function composeConductor(input: ComposeConductorInput) {
       runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
   });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
+  // LCY4: the killall halt marker the conductor pass reads at pass start and
+  // every action admission; read-only whenever the state directory is durable,
+  // mirroring the daemon's marker stores (the pass never writes or removes a
+  // marker); without a durable state directory it stays in-memory.
+  const killallHalt =
+    stateDir === undefined
+      ? new KillallHaltMarkerAdapter()
+      : new KillallHaltMarkerAdapter({ stateDir, readOnly: true });
   // The pass-trace ring: the live driver appends to it (with limits) and the
   // read side here has no limits — listing and the schedule's cap read it.
   const conductorPassTraces = new ConductorPassTraceAdapter({ stateDir });
@@ -384,6 +393,7 @@ export function composeConductor(input: ComposeConductorInput) {
     laneRunJournal,
     driverLease: conductorDriverLease,
     halt: conductorHalt,
+    killallHalt,
     // FC12B fix round 2: the CLI's real stop requests emit their authority
     // audit event through the state-dir journal sink; the audited wrapper's
     // `auditGap` flag is surfaced by the stop command's own boundary.

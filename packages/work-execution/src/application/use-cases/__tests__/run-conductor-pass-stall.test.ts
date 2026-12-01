@@ -122,6 +122,7 @@ async function fixture(overrides: Partial<LaneRunRecord> = {}): Promise<Fixture>
     attention,
     pass: async (nowIso, options = {}) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease,
         runRepo: repo,
         runJournal: journal,
@@ -254,6 +255,7 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,
@@ -286,6 +288,7 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN5', RUN_ID_2, 'gating', '2026-11-06T18:45:00.000Z'));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,
@@ -314,6 +317,7 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN6', RUN_ID_2, 'watching-ci', '2026-11-06T18:45:00.000Z'));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,

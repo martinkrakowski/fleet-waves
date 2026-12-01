@@ -40,6 +40,8 @@ export type RunConductorPassResult =
       readonly progressed: boolean;
       readonly runs: readonly ConductorRunReport[];
       readonly attention: readonly ConductorAttentionItem[];
+      /** LCY4: set only when a killall halt was observed; never set for the halt marker alone. */
+      readonly reason?: 'killall-halted';
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'driver-lease-held' | 'driver-lease-refused' };
 
