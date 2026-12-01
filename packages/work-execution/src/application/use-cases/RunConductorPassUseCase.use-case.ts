@@ -407,6 +407,8 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
       try {
         const entries = journals.get(record.runId) ?? [];
+        // The bound is per RUN, by design (owner: one automatic retry per run): any
+        // `web` resume intent in the run journal, for any park ordinal, spends it.
         const spent = entries.some((entry) => {
           if (entry.kind !== 'intent' || entry.key === null) {
             return false;

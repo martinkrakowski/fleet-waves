@@ -28,7 +28,7 @@ function park(reason: string): LaneRunParkRecord {
   return { reason, qualifier: reason === 'ambiguous' || reason === 'step-refused' ? 'dispatch' : null, parkedFrom: 'gating', questionId: null, class: 'other' } as LaneRunParkRecord;
 }
 
-function record(id: string, reason: string): LaneRunRecord {
+function record(id: string, reason: string, parkCount = 1): LaneRunRecord {
   const created = LaneRun.create({
     version: 1,
     runId: id,
@@ -40,7 +40,7 @@ function record(id: string, reason: string): LaneRunRecord {
     attemptIds: ['attempt-01M64PT1PX2MAZVQDYAYMZ7WNB'],
     prNumber: null,
     parked: park(reason),
-    parkCount: 1,
+    parkCount,
     lease: null,
     revision: 1,
     runPolicyRevision: 'policy:conductor@7844746b0277',
@@ -56,14 +56,14 @@ const idleAdvance: AdvanceLaneRunPort = {
   advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'parked' }),
 };
 
-async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean }>) {
+async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean; parkCount?: number }>) {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const driverLease = new ConductorDriverLeaseAdapter();
   const halt = new ConductorHaltAdapter();
   let n = 0;
   for (const run of runs) {
-    await repo.create(record(run.id, run.reason));
+    await repo.create(record(run.id, run.reason, run.parkCount ?? 1));
     n += 1;
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7W' + String(n).padStart(2, '0'), run.id, 'parked', PARKED_AT));
     if (run.spent === true) {
@@ -128,6 +128,16 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     const f = await setup([
       { id: runId(0), reason: 'ambiguous', spent: true },
       { id: runId(1), reason: 'ambiguous' },
+    ]);
+    await f.pass(OLD);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
+  });
+
+  it('spends the automatic resume per run: a later park of a run that was already auto-resumed is not resumed again', async () => {
+    // The intent is the one a first park's automatic resume wrote (park ordinal 1); the run has since parked again (parkCount 2).
+    const f = await setup([
+      { id: runId(0), reason: 'ambiguous', spent: true, parkCount: 2 },
+      { id: runId(1), reason: 'ambiguous', parkCount: 2 },
     ]);
     await f.pass(OLD);
     expect(f.calls.map((c) => c.runId)).toEqual([runId(1)]);
