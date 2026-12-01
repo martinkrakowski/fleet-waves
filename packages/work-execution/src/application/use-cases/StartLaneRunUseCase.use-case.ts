@@ -584,8 +584,15 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // retry with the same ids simply re-reserves.
       // The fact is recorded first; the worktree stays. A failing release
       // never alters the incomplete result.
+      // The release is fenced on the attempt: it runs only when a reservation
+      // is still held for exactly this attempt, and it is keyed by that id, so
+      // another attempt's reservation is never touched. With none held it is a
+      // no-op (a concurrent release or abandon got there first).
       try {
-        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        const held = await this.heldReservationFor(request.attemptId);
+        if (held !== null && held.attemptId === request.attemptId && held.held) {
+          await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        }
       } catch {
         // best-effort
       }

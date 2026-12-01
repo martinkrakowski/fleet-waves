@@ -1237,6 +1237,47 @@ describe('StartLaneRunUseCase', () => {
     expect(text).toContain('"brief"');
   });
 
+  it('test RM-C7: a release for a rejected start leaves another attempt\'s held reservation held', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    await harness.executionJournal.saveCapacityReservation({
+      id: 'res-other-1',
+      attemptId: 'attempt-other-1',
+      hostId: HOST_NAME,
+      slotIndex: 1,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST_NAME,
+      hostKind: 'opencode',
+      transport: 'local',
+      sshAlias: null,
+      port: 41002,
+      worktreePath: '/tmp/fleet-example/other',
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    } as never);
+    await harness.useCase.startLaneRun(requestFixture());
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+    expect(await heldFor(harness.executionJournal, 'attempt-other-1')).toBe(true);
+  });
+
+  it('test RM-C8: with no reservation held for the attempt at release time, no release is attempted', async () => {
+    const harness = makeHarness();
+    harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
+    const spy = vi.spyOn(harness.executionJournal, 'releaseCapacityReservation');
+    const original = harness.executionJournal.listActiveReservations.bind(harness.executionJournal);
+    let calls = 0;
+    vi.spyOn(harness.executionJournal, 'listActiveReservations').mockImplementation(async () => {
+      calls += 1;
+      // The start's own reserve lookup (first call) sees the real state; the
+      // fence lookup after the rejection sees nothing held.
+      return calls === 1 ? original() : [];
+    });
+    const result = await harness.useCase.startLaneRun(requestFixture());
+    expect(result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it('test RM-C6: without an append method the reservation is still released', async () => {
     const harness = makeHarness();
     harness.setBriefAnswers([{ outcome: 'rejected', reason: 'example brief rejection' }]);
