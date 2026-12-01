@@ -172,31 +172,37 @@ function readJournalledGateJobs(
     if (typeof entry.id !== 'string' || !entry.id.startsWith(prefix + 'job:')) {
       continue;
     }
-    try {
-      const parsed: unknown = JSON.parse(String(entry.detail));
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const record = parsed as Record<string, unknown>;
-        if (
-          typeof record.jobRef === 'string' &&
-          typeof record.host === 'string' &&
-          typeof record.startedAtIso === 'string' &&
-          typeof record.deadlineIso === 'string' &&
-          typeof record.key === 'string'
-        ) {
-          jobs.push({
-            jobRef: record.jobRef,
-            host: record.host,
-            startedAtIso: record.startedAtIso,
-            deadlineIso: record.deadlineIso,
-            key: record.key,
-          });
-        }
-      }
-    } catch {
-      // A malformed record carries no job to poll.
+    const record = decodeGateJobRecord(entry.detail);
+    if (record !== null) {
+      jobs.push(record);
     }
   }
   return jobs;
+}
+
+/**
+ * A gate job record is journalled as five percent-encoded fields joined by
+ * spaces (a plain field list, so no JSON is parsed in this layer). Decoding
+ * is total: anything that is not exactly five well-formed fields is null.
+ */
+function encodeGateJobRecord(job: GateJobRecord): string {
+  return [job.jobRef, job.host, job.startedAtIso, job.deadlineIso, job.key].map(encodeURIComponent).join(' ');
+}
+
+function decodeGateJobRecord(detail: unknown): GateJobRecord | null {
+  if (typeof detail !== 'string' || detail.length > 4096) {
+    return null;
+  }
+  const fields = detail.split(' ');
+  if (fields.length !== 5) {
+    return null;
+  }
+  try {
+    const [jobRef, host, startedAtIso, deadlineIso, key] = fields.map(decodeURIComponent) as [string, string, string, string, string];
+    return { jobRef, host, startedAtIso, deadlineIso, key };
+  } catch {
+    return null;
+  }
 }
 
 function gateUnknown(reason: string): GateVerdict {
@@ -1300,7 +1306,7 @@ export class RequestAttemptAcceptanceUseCase
         // The jobs are journalled once each (a repeat collides and is ignored);
         // no predicate result and no verdict is journalled until they end.
         const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
-        const records = gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: JSON.stringify(job) }));
+        const records = gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: encodeGateJobRecord(job) }));
         for (const record of records) {
           try {
             await journal.appendJournalEntry({

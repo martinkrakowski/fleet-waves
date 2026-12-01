@@ -224,6 +224,20 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(gate.requests).toHaveLength(0);
   });
 
+  it('a malformed job record is skipped: the gate resumes with the well-formed jobs only', async () => {
+    const journal = new Journal();
+    const first = useCaseOver(journal, new ScriptedGate(1));
+    expect((await first.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    const good = journal.entries.find((entry) => entry.id.includes(':job:'));
+    expect(good).toBeDefined();
+    for (const [n, detail] of ['{"jobRef":1}', 'only three fields', 'a b c d %E0%A4%A', '', 'a b c d e f'].entries()) {
+      await journal.appendJournalEntry({ ...(good as ActionJournalEntryRecord), id: (good as ActionJournalEntryRecord).id + 'bad' + String(n), detail });
+    }
+    const gate = new ScriptedGate(0);
+    expect((await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+    expect(gate.requests[0]?.knownJobs).toEqual([JOB]);
+  });
+
   it('never opts a caller in that did not ask: no jobKey is sent and the gate runs to a decided verdict', async () => {
     const journal = new Journal();
     const gate = new ScriptedGate(5);
