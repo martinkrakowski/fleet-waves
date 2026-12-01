@@ -79,6 +79,9 @@ describe('archiveWorktreeHead against real git', () => {
     await r.git(['commit', '-qm', 'work']);
     const head = await r.git(['rev-parse', 'HEAD']);
     await r.git(['checkout', '-q', 'main']);
+    await fs.writeFile(path.join(r.clone, 'c.txt'), 'c\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'diverge']);
     await r.git(['cherry-pick', head]);
     await r.git(['update-ref', 'refs/remotes/origin/main', 'main']);
     expect(await r.archive(head, true)).toEqual({ outcome: 'patch-equivalent' });
