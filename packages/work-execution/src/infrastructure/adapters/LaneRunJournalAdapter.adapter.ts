@@ -290,8 +290,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
         version: 2,
         runs: { ...mark.runs, [runId]: Math.max(token.fence, mark.currentMark) },
       };
-      // Never write a sidecar the reader would refuse for size.
-      if (Buffer.byteLength(JSON.stringify(next), 'utf8') + 1 > FENCE_MARK_MAX_BYTES) {
+      // Never write a sidecar the reader would refuse for size (measured as written: pretty-printed).
+      if (Buffer.byteLength(`${JSON.stringify(next, null, 2)}\n`, 'utf8') > FENCE_MARK_MAX_BYTES) {
         return fenceRefusal('fence-mark-full');
       }
       await writeJsonAtomically(`${target}.fence.json`, next);

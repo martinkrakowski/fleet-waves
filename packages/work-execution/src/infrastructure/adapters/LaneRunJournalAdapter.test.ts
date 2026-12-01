@@ -786,9 +786,11 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     const adapter = fenceAdapter(okVerifier());
     const runs: Record<string, number> = {};
     let size = 0;
+    // Pad on the compact form until the pretty-printed form the adapter writes
+    // would pass the cap by only a few bytes once one more run is added.
     for (let index = 0; size < 65500; index += 1) {
       runs[`run-pad-${String(index).padStart(6, '0')}`] = 1;
-      size = JSON.stringify({ version: 2, runs }).length;
+      size = JSON.stringify({ version: 2, runs }, null, 2).length;
     }
     const body = JSON.stringify({ version: 2, runs });
     await fs.writeFile(`${journalPath()}.fence.json`, body, 'utf8');
