@@ -44,7 +44,7 @@ import { isMergeHex40 } from '../../domain/merge-queue-records.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
 import type { IsProxy } from '@fleet/shared';
-import { isTrainStepBlocked } from './chain-pass-halt.js';
+import { isKillallHalted, isKillallTrainPaused, isRequiredPassHalted } from './chain-pass-halt.js';
 import { readJournaledWouldAlreadyMerged, withoutJournaledAlreadyMerged } from './shadow-merge-skip.js';
 import {
   findMergeQueueHead,
@@ -526,10 +526,18 @@ export class RunMergePassUseCase implements RunMergePassPort {
       if (!callAllowed(this.deps.nowIso(), request.deadlineIso)) {
         return { outcome: 'budget-exhausted', reasonCode: null, entries };
       }
-      // The kill switches, re-read before every entry: the conductor halt,
-      // the killall halt marker and the killall train pause; an unreadable
-      // read is a halt (fail closed).
-      const halted = await isTrainStepBlocked(this.deps, true, this.deps.isProxy);
+      // LCY4: the halt arms — the conductor halt and the killall halt marker,
+      // re-read before every entry — keep the existing halt path, whose
+      // decider answers `reasonCode: 'halted'`; an unreadable read is a halt
+      // (fail closed). Separately, the killall train pause refuses the entry
+      // without any forge read, queue write, notification or journal append.
+      const halted =
+        (await isRequiredPassHalted(this.deps.halt, this.deps.isProxy)) ||
+        (await isKillallHalted(this.deps.killallHalt, this.deps.isProxy));
+      if (!halted && (await isKillallTrainPaused(this.deps.killallTrainPause, this.deps.isProxy))) {
+        entries.push(this.report(entry, 'no-action', 'killall-train-paused', null));
+        continue;
+      }
       try {
         entries.push(await this.actOnEntry(request, entry, head, halted, repoRecords));
       } catch (error) {
