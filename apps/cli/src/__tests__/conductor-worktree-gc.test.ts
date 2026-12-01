@@ -10,6 +10,7 @@ import type { FleetCliRuntime } from '../composition.js';
 import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
+  passReachedTerminal,
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
@@ -87,7 +88,7 @@ describe('sweepWorktrees', () => {
     });
     expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped', removed: 2, refused: 1, skipped: 1, capped: false });
-    // A refused (dirty / unpushed-risk) worktree is kept and reported, and asks for a retry.
+    // A refused (dirty) worktree is kept and reported; it waits for the next hourly sweep.
     expect(summary.retrySoon).toBe(false);
   });
 
@@ -164,6 +165,52 @@ describe('sweepWorktrees', () => {
     });
     expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
     expect(summary.retrySoon).toBe(true);
+  });
+});
+
+describe('global bound and terminal detection', () => {
+  it('the idle pass gets only what the terminal pass left of the cap, and is skipped at zero', async () => {
+    const zombies = vi.fn(async () => ({
+      outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [],
+    }));
+    const reap = vi.fn(async () => reaped(['a', 'b', 'c']));
+    const s1 = await sweepWorktrees({ runtime: fakeRuntime({ reap, zombies }), reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 5 });
+    const given = (zombies.mock.calls as unknown as [{ policy: { maxRemovalsPerPass: number } }][]).map((c) => c[0].policy.maxRemovalsPerPass);
+    expect(given).toEqual([2, 2]);
+    expect(s1.retrySoon).toBe(false);
+    zombies.mockClear();
+    const s2 = await sweepWorktrees({ runtime: fakeRuntime({ reap, zombies }), reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 3 });
+    expect(zombies).not.toHaveBeenCalled();
+    expect(s2.retrySoon).toBe(true);
+  });
+
+  it('repairs in one project reduce what the next project may remove', async () => {
+    const zombies = vi.fn(async () => ({
+      outcome: 'completed', findings: [], attention: [],
+      repairs: [{ key: 'k', kind: 'merged-worktree', subject: 's', outcome: 'completed' }, { key: 'k2', kind: 'merged-worktree', subject: 't', outcome: 'completed' }],
+      worktrees: [], unknown: [],
+    }));
+    const reap = vi.fn(async () => reaped([]));
+    await sweepWorktrees({ runtime: fakeRuntime({ reap, zombies }), reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 2 });
+    expect(zombies).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts no project after the deadline', async () => {
+    const zombies = vi.fn();
+    const s = await sweepWorktrees({ runtime: fakeRuntime({ zombies }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() - 1 });
+    expect(zombies).not.toHaveBeenCalled();
+    expect(s.retrySoon).toBe(true);
+  });
+
+  it('every terminal lane-run state schedules a sweep; non-terminal states do not', async () => {
+    const { LANE_RUN_TERMINAL_STATES } = await import('@fleet/work-execution');
+    for (const state of LANE_RUN_TERMINAL_STATES) {
+      for (const outcome of ['entered', 'repaired']) {
+        expect(passReachedTerminal([{ outcome: 'advanced', steps: [{ outcome, state }] }])).toBe(true);
+      }
+    }
+    expect(passReachedTerminal([{ outcome: 'advanced', steps: [{ outcome: 'entered', state: 'watching-ci' }] }])).toBe(false);
+    expect(passReachedTerminal([{ outcome: 'skipped' }])).toBe(false);
   });
 });
 

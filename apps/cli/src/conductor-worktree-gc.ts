@@ -17,7 +17,7 @@
  */
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
-import type { ReaperPolicy } from '@fleet/work-execution';
+import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
@@ -28,7 +28,7 @@ export const WORKTREE_GC_TERMINAL_SPACING_MS = 10 * 60 * 1000;
 export const WORKTREE_GC_RETRY_MS = 10 * 60 * 1000;
 /** Most removals one driver-scheduled sweep performs; the rest wait for the next. */
 export const WORKTREE_GC_MAX_REMOVALS = 20;
-/** The longest the driver waits for one sweep before the pass goes on without it. */
+/** The longest a sweep may run: past it no new project or removal batch starts, and the driver stops waiting. */
 export const WORKTREE_GC_DEADLINE_MS = 120_000;
 
 /** The summary of one sweep: counts and codes only, never a path. */
@@ -79,8 +79,29 @@ export interface WorktreeGcInput {
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly nowIso: string;
   readonly dryRun: boolean;
-  /** Absent: unbounded (the operator command). */
+  /** Absent: unbounded (the operator command). Global across both passes. */
   readonly maxRemovals?: number;
+  /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
+  readonly deadlineAtMs?: number;
+}
+
+/** True when a pass result shows any run entering or repairing into a terminal state. */
+export function passReachedTerminal(
+  runs: readonly {
+    readonly outcome: string;
+    readonly steps?: readonly { readonly outcome: string; readonly state?: string }[];
+  }[],
+): boolean {
+  return runs.some(
+    (run) =>
+      run.outcome === 'advanced' &&
+      (run.steps ?? []).some(
+        (step) =>
+          (step.outcome === 'entered' || step.outcome === 'repaired') &&
+          step.state !== undefined &&
+          (LANE_RUN_TERMINAL_STATES as readonly string[]).includes(step.state),
+      ),
+  );
 }
 
 /** One sweep: terminal runs first, then the idle-worktree report/repair. Never throws. */
@@ -113,8 +134,17 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   }
 
   let idleWorktrees: WorktreeGcSummary['idleWorktrees'] = null;
-  if (reaper.enabled) {
-    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun);
+  const removedSoFar = runWorktrees.outcome === 'reaped' ? runWorktrees.removed : 0;
+  const remaining =
+    input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
+  if (reaper.enabled && (remaining === undefined || remaining > 0)) {
+    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs);
+    if (remaining !== undefined && idleWorktrees.repaired >= remaining) {
+      capped = true;
+    }
+  } else if (reaper.enabled) {
+    // The bound was spent by the terminal-run pass: the idle pass waits for the next sweep.
+    capped = true;
   }
   const retrySoon =
     capped ||
@@ -129,6 +159,8 @@ async function sweepIdleWorktrees(
   reaper: ResolvedConductorReaperPolicy,
   nowIso: string,
   dryRun: boolean,
+  remaining: number | undefined,
+  deadlineAtMs: number | undefined,
 ): Promise<NonNullable<WorktreeGcSummary['idleWorktrees']>> {
   const totals = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
   let profiles: readonly { readonly projectId: string }[] = [];
@@ -142,8 +174,32 @@ async function sweepIdleWorktrees(
   } catch {
     totals.unknown += 1;
   }
-  const policy = reaperPolicyForSweep(reaper, dryRun);
+  const basePolicy = reaperPolicyForSweep(reaper, dryRun);
   for (const profile of profiles) {
+    let left = remaining === undefined ? undefined : remaining - totals.repaired;
+    if (left !== undefined && left <= 0) {
+      break;
+    }
+    if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+      totals.unknown += 1;
+      break;
+    }
+    // The global bound and the remaining time cap this project's reaper pass.
+    const policy: ReaperPolicy = {
+      ...basePolicy,
+      ...(left !== undefined
+        ? { maxRemovalsPerPass: Math.min(reaper.worktrees.maxRemovalsPerPass, left) }
+        : {}),
+      ...(deadlineAtMs !== undefined
+        ? {
+            passBudgetSeconds: Math.max(
+              1,
+              Math.min(reaper.worktrees.passBudgetSeconds, Math.floor((deadlineAtMs - Date.now()) / 1000)),
+            ),
+          }
+        : {}),
+    };
+    left = undefined;
     totals.projects += 1;
     try {
       const result = await runtime.conductor.reapZombies.reapZombies({
@@ -171,7 +227,10 @@ async function sweepIdleWorktrees(
  * The driver's time gate. `due` answers whether a sweep should start now;
  * `run` performs it at most once at a time, bounded by a deadline, and notes
  * when to ask again. A pass that sees a run reach a terminal state asks with
- * `terminal: true`, which shortens the wait to the terminal spacing.
+ * `terminal: true`, which allows a sweep as soon as the terminal spacing has
+ * passed since the last one (not sooner). A refused (dirty, unsealed) worktree
+ * waits for the next hourly sweep; only a cap, an unreadable store or a failed
+ * journal append retries early.
  */
 export class WorktreeGcGate {
   private nextDueMs = 0;
@@ -199,7 +258,7 @@ export class WorktreeGcGate {
   async run(
     nowMs: number,
     deadlineMs: number,
-    sweep: () => Promise<WorktreeGcSummary>,
+    sweep: (deadlineAtMs: number) => Promise<WorktreeGcSummary>,
   ): Promise<WorktreeGcSummary | null> {
     if (this.inFlight) {
       return null;
@@ -207,7 +266,7 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
-    const work = sweep().then(
+    const work = sweep(Date.now() + deadlineMs).then(
       (summary) => {
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;

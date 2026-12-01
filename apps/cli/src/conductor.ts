@@ -46,7 +46,6 @@ import {
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   isLeaseLapsed,
-  LANE_RUN_TERMINAL_STATES,
   type LaneRunJournalEntryRecord,
   type ConductorDriverLeaseRecord,
   type RunConductorPassResult,
@@ -83,6 +82,7 @@ import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
+  passReachedTerminal,
   sweepWorktrees,
 } from './conductor-worktree-gc.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
@@ -1788,21 +1788,14 @@ async function maybeSweepWorktrees(
   result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
 ): Promise<void> {
   try {
-    const terminal = result.runs.some(
-      (run) =>
-        run.outcome === 'advanced' &&
-        run.steps.some(
-          (step) =>
-            (step.outcome === 'entered' || step.outcome === 'repaired') &&
-            (LANE_RUN_TERMINAL_STATES as readonly string[]).includes(step.state),
-        ),
-    );
+    const terminal = passReachedTerminal(result.runs);
     const nowMs = Date.parse(nowIsoOf(options));
     if (!gate.due(nowMs, terminal)) {
       return;
     }
-    const summary = await gate.run(nowMs, WORKTREE_GC_DEADLINE_MS, () =>
+    const summary = await gate.run(nowMs, WORKTREE_GC_DEADLINE_MS, (deadlineAtMs) =>
       sweepWorktrees({
+        deadlineAtMs,
         runtime,
         reaper,
         nowIso: nowIsoOf(options),
