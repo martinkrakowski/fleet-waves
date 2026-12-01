@@ -44,11 +44,33 @@ function isParseableIsoDate(value: unknown): value is string {
   return typeof value === 'string' && !Number.isNaN(Date.parse(value));
 }
 
+/** Own keys that can only exist to attack `Object.prototype` or method dispatch. */
+const PROTOTYPE_POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+function hasPrototypePollutingKey(record: Record<string, unknown>): boolean {
+  return Object.getOwnPropertyNames(record).some((name) => PROTOTYPE_POLLUTING_KEYS.includes(name));
+}
+
+/**
+ * Reads one own data property without ever invoking a getter: an accessor
+ * (or a symbol-keyed trap proxy exotic) reads as absent, so a stateful getter
+ * can neither throw out of the parser nor answer twice. Cost: O(1).
+ */
+function ownDataProperty(record: Record<string, unknown>, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined || !('value' in descriptor)) {
+    return undefined;
+  }
+  return descriptor.value;
+}
+
 /**
  * The versioned reader's record parser, shared with `fleet-v2 state check`:
  * the `schemaVersion` check runs first, then the body validation (identity,
- * outcome, subject, `via`). Pure and never throws. The returned record
- * carries no `schemaVersion` key.
+ * outcome, subject, `via`). Pure and never throws. Every body field is read
+ * through its own property descriptor, so a getter anywhere in the record is
+ * never invoked, and a record carrying a prototype-polluting own key is
+ * refused outright. The returned record carries no `schemaVersion` key.
  */
 export function parseVersionedSeatObservationStateRecord(
   raw: unknown,
@@ -59,28 +81,52 @@ export function parseVersionedSeatObservationStateRecord(
       return versionCheck;
     }
     const candidate = raw as Record<string, unknown>;
-    if (
-      candidate.version !== 1
-    ) {
+    if (hasPrototypePollutingKey(candidate)) {
+      return { status: 'invalid' };
+    }
+    const version = ownDataProperty(candidate, 'version');
+    if (version === undefined) {
+      // An object with no own data properties at all is corrupt, not merely
+      // an unknown version — this is also where a lying Proxy with a
+      // throwing `get` trap surfaces, since its descriptor reads are
+      // forwarded and its absence is real. An object that does own other
+      // keys but no `version` reads as an unknown version (D6's body rule).
+      if (Object.getOwnPropertyNames(candidate).length === 0) {
+        return { status: 'invalid' };
+      }
       return { status: 'unknown-version' };
     }
+    if (version !== 1) {
+      return { status: 'unknown-version' };
+    }
+    const subjectValue = ownDataProperty(candidate, 'subject');
     const subject =
-      typeof candidate.subject === 'object' && candidate.subject !== null
-        ? (candidate.subject as Record<string, unknown>)
+      typeof subjectValue === 'object' && subjectValue !== null && !Array.isArray(subjectValue)
+        ? (subjectValue as Record<string, unknown>)
         : undefined;
+    if (subject !== undefined && hasPrototypePollutingKey(subject)) {
+      return { status: 'invalid' };
+    }
     const subjectKeys = subject === undefined ? [] : Object.keys(subject);
+    const subjectId =
+      subject !== undefined && subjectKeys.length === 1 ? ownDataProperty(subject, subjectKeys[0]) : undefined;
     const subjectValid =
       subject !== undefined &&
       subjectKeys.length === 1 &&
-      ((subjectKeys[0] === 'attemptId' && isNonEmptyString(subject.attemptId)) ||
-        (subjectKeys[0] === 'reviewRequestId' && isNonEmptyString(subject.reviewRequestId)));
+      ((subjectKeys[0] === 'attemptId' && isNonEmptyString(subjectId)) ||
+        (subjectKeys[0] === 'reviewRequestId' && isNonEmptyString(subjectId)));
+    const observationId = ownDataProperty(candidate, 'observationId');
+    const seatId = ownDataProperty(candidate, 'seatId');
+    const outcome = ownDataProperty(candidate, 'outcome');
+    const observedAtIso = ownDataProperty(candidate, 'observedAtIso');
+    const via = ownDataProperty(candidate, 'via');
     if (
-      !isNonEmptyString(candidate.observationId) ||
-      !isNonEmptyString(candidate.seatId) ||
-      !SEAT_OBSERVATION_OUTCOMES.includes(candidate.outcome as never) ||
-      !isParseableIsoDate(candidate.observedAtIso) ||
+      !isNonEmptyString(observationId) ||
+      !isNonEmptyString(seatId) ||
+      !SEAT_OBSERVATION_OUTCOMES.includes(outcome as never) ||
+      !isParseableIsoDate(observedAtIso) ||
       !subjectValid ||
-      (candidate.via !== 'cli' && candidate.via !== 'mcp')
+      (via !== 'cli' && via !== 'mcp')
     ) {
       return { status: 'invalid' };
     }
@@ -88,14 +134,14 @@ export function parseVersionedSeatObservationStateRecord(
       status: 'ok',
       record: {
         version: 1,
-        observationId: candidate.observationId,
-        seatId: candidate.seatId,
-        outcome: candidate.outcome as SeatObservationRecord['outcome'],
-        observedAtIso: candidate.observedAtIso,
+        observationId,
+        seatId,
+        outcome: outcome as SeatObservationRecord['outcome'],
+        observedAtIso,
         // A fresh object, never the caller's: a later mutation of the nested
         // subject cannot change what the adapter validated and writes.
-        subject: { ...(candidate.subject as Record<string, unknown>) } as SeatObservationRecord['subject'],
-        via: candidate.via,
+        subject: { ...(subject as Record<string, unknown>) } as SeatObservationRecord['subject'],
+        via,
       },
       schemaVersion: versionCheck.schemaVersion,
     };
