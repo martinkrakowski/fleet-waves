@@ -223,11 +223,16 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(appendCalls).toBe(1);
     expect(spendLedger.rows).toHaveLength(1);
     // The use case stamps the row with its own collect clock; every other
-    // field must be exactly the domain-built row.
+    // field must be exactly the domain-built row. Both `recordedAtIso` and the
+    // `month` key derived from it (`monthKeyOf(nowIso)` in buildSpendLedgerRow)
+    // come from that stamp, so the clock-owned fields are taken from the
+    // observed row and everything else is pinned to the built row.
     expect(spendLedger.rows[0]).toEqual({
       ...expectedRow(repo.attempts.get('attempt-1') as AttemptRecord),
       recordedAtIso: spendLedger.rows[0]?.recordedAtIso,
+      month: spendLedger.rows[0]?.month,
     });
+    expect(spendLedger.rows[0]?.month).toMatch(/^\d{4}-\d{2}$/);
     expect(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(spendLedger.rows[0]?.recordedAtIso ?? '')).toBe(true);
     // The row was appended only after the attempt was saved.
     expect(order).toEqual(['save', 'spend']);
