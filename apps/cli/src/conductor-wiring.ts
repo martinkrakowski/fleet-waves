@@ -183,6 +183,11 @@ function buildConductorDriver(parts: {
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
+    // B2: one automatic resume per run for an old eligible park, live driver only (the
+    // dry-run driver wires no stall port and resumes nothing).
+    ...(parts.stall?.stallAfterMinutes === undefined
+      ? {}
+      : { autoEscalate: { resume: parts.resume, newUlid, afterMinutes: parts.stall.stallAfterMinutes } }),
   });
   return {
     pass,

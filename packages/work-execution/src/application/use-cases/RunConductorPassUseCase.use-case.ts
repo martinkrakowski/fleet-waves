@@ -18,6 +18,8 @@
 
 import { isConductorHalted, isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { parkAutoEscalationDue } from '../../domain/park-auto-escalation.js';
+import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import type { LeaseAcquireRequest, LeaseRenewRequest } from '../../domain/lane-run-lease.js';
 import type { LaneRunLeaseRecord, LaneRunRecord } from '../../domain/lane-run-records.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -26,6 +28,7 @@ import type { AdvanceLaneRunPort, AdvanceLaneRunResult } from '../ports/in/Advan
 import type { ResumeLaneRunPort } from '../ports/in/ResumeLaneRunPort.in-port.js';
 import { SessionStartSpacing } from './advance-lane-run/session-start-gate.js';
 import { journalsForRuns, type RunJournalRunReads } from './run-journal-reads.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import {
   CONDUCTOR_LEASE_MS,
@@ -95,7 +98,19 @@ export interface RunConductorPassDependencies {
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
   readonly stallAfterMinutes?: number;
+  /**
+   * B2: one automatic resume per run for a park of an eligible reason older
+   * than `afterMinutes`. Absent: the pass resumes nothing.
+   */
+  readonly autoEscalate?: {
+    readonly resume: Pick<ResumeLaneRunPort, 'requestResume'>;
+    readonly newUlid: () => string;
+    readonly afterMinutes: number;
+  };
 }
+
+/** B2: most automatic resumes one pass requests. */
+const AUTO_ESCALATE_MAX_PER_PASS = 10;
 
 const DEFAULT_DISPATCH_STAGGER_MS = 20_000;
 
@@ -172,6 +187,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     };
   }
 
+  /** B2: `<runId>#<parkCount>` already requested by this process, so a refusal is tried once per park. */
+  private readonly autoEscalateTried = new Set<string>();
+
   async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult> {
     if (!isValidHolderId(request.holderId)) {
       return { outcome: 'refused', reason: 'invalid-request' };
@@ -212,6 +230,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return !(LANE_RUN_TERMINAL_STATES as readonly LaneRunStateValue[]).includes(state);
     });
 
+    const attention: ConductorAttentionItem[] = [];
+    if (!halted) {
+      await this.autoEscalateParks(liveRuns, journalEntriesByRun, passNowIso, attention);
+    }
+
     // One gate per pass, seeded with the latest recorded session start among the
     // dispatch, brief-check and code-review intents the filtering reads already
     // carried: a start is spaced from one the previous pass or process made.
@@ -250,7 +273,6 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     );
 
     const reports: ConductorRunReport[] = [];
-    const attention: ConductorAttentionItem[] = [];
 
     let stopped = false;
     let haltedSeen = halted;
@@ -359,6 +381,71 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       attention,
       ...(control.sawKillallHalted() ? { reason: 'killall-halted' as const } : {}),
     };
+  }
+
+  /**
+   * B2: request one automatic resume (the `web` key, so a human's `cli` resume
+   * key is never burned) for each parked run of an eligible reason that has
+   * been parked past the threshold and whose journal holds no `web` resume
+   * intent. The existing apply step resumes it in this same pass. Every
+   * failure is swallowed: the pass never fails because of it.
+   */
+  private async autoEscalateParks(
+    liveRuns: readonly LaneRunRecord[],
+    journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
+    passNowIso: string,
+    attention: ConductorAttentionItem[],
+  ): Promise<void> {
+    const config = this.deps.autoEscalate;
+    if (config === undefined) {
+      return;
+    }
+    let requested = 0;
+    for (const record of liveRuns) {
+      if (requested >= AUTO_ESCALATE_MAX_PER_PASS) {
+        return;
+      }
+      try {
+        const entries = journals.get(record.runId) ?? [];
+        // The bound is per RUN, by design (owner: one automatic retry per run): any
+        // `web` resume intent in the run journal, for any park ordinal, spends it.
+        const spent = entries.some((entry) => {
+          if (entry.kind !== 'intent' || entry.key === null) {
+            return false;
+          }
+          const parsed = parseLaneRunKey(entry.key);
+          return parsed !== null && parsed.kind === 'resume' && parsed.via === 'web';
+        });
+        if (
+          !parkAutoEscalationDue({
+            record,
+            parkedAtIso: parkedAtIsoOf(entries, record.runId),
+            nowIso: passNowIso,
+            afterMinutes: config.afterMinutes,
+            webResumeRecorded: spent,
+          })
+        ) {
+          continue;
+        }
+        const tried = record.runId + '#' + String(record.parkCount);
+        if (this.autoEscalateTried.has(tried)) {
+          continue;
+        }
+        this.autoEscalateTried.add(tried);
+        requested += 1;
+        const result = await config.resume.requestResume({
+          runId: record.runId,
+          via: 'web',
+          entryId: config.newUlid(),
+          nowIso: passNowIso,
+        });
+        if (result.outcome === 'resume-recorded') {
+          attention.push({ runId: record.runId, kind: 'park-auto-escalated' });
+        }
+      } catch {
+        // Swallowed on purpose: the retry is advisory and never fails a pass.
+      }
+    }
   }
 
   /**
