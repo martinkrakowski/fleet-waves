@@ -298,7 +298,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
 
 describe('reaperPolicyForSweep', () => {
   it('carries the retention and bounds and drops repairs on a dry run', () => {
-    expect(reaperPolicyForSweep(REAPER, false).repairs).toEqual(REAPER.repairs);
+    expect(reaperPolicyForSweep(REAPER, false).repairs).toEqual({ 'merged-worktree': true });
     expect(reaperPolicyForSweep(REAPER, true).repairs).toEqual({});
     expect(reaperPolicyForSweep(REAPER, false)).toMatchObject({ retentionHours: 168, maxRemovalsPerPass: 10 });
   });

@@ -310,6 +310,9 @@ export class WorktreeGcGate {
     sweep: (deadlineAtMs: number, skipRunIds: readonly string[]) => Promise<WorktreeGcSummary>,
     onDone: (summary: WorktreeGcSummary | null) => void,
   ): void {
+    if (this.inFlight) {
+      return;
+    }
     const skip = this.skipList(nowMs);
     void this.run(nowMs, deadlineMs, (deadlineAtMs) => sweep(deadlineAtMs, skip)).then(
       (summary) => {
