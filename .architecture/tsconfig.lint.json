@@ -1,0 +1,114 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@fleet/billing": [
+        "../packages/billing/src/index.ts"
+      ],
+      "@fleet/brief-knowledge": [
+        "../packages/brief-knowledge/src/index.ts"
+      ],
+      "@fleet/brief-knowledge/use-cases": [
+        "../packages/brief-knowledge/src/application/use-cases/index.ts"
+      ],
+      "@fleet/cloud-runtime": [
+        "../packages/cloud-runtime/src/index.ts"
+      ],
+      "@fleet/evidence-and-acceptance": [
+        "../packages/evidence-and-acceptance/src/index.ts"
+      ],
+      "@fleet/evidence-and-acceptance/use-cases": [
+        "../packages/evidence-and-acceptance/src/application/use-cases/index.ts"
+      ],
+      "@fleet/installation": [
+        "../packages/installation/src/index.ts"
+      ],
+      "@fleet/merge-coordination": [
+        "../packages/merge-coordination/src/index.ts"
+      ],
+      "@fleet/onboarding": [
+        "../packages/onboarding/src/index.ts"
+      ],
+      "@fleet/operator-coordination": [
+        "../packages/operator-coordination/src/index.ts"
+      ],
+      "@fleet/operator-coordination/use-cases": [
+        "../packages/operator-coordination/src/application/use-cases/index.ts"
+      ],
+      "@fleet/shared": [
+        "../packages/shared/src/index.ts"
+      ],
+      "@fleet/tenancy": [
+        "../packages/tenancy/src/index.ts"
+      ],
+      "@fleet/tooling": [
+        "../packages/tooling/src/index.ts"
+      ],
+      "@fleet/ui": [
+        "../packages/ui/src/index.ts"
+      ],
+      "@fleet/work-execution": [
+        "../packages/work-execution/src/index.ts"
+      ],
+      "@fleet/work-execution/use-cases": [
+        "../packages/work-execution/src/application/use-cases/index.ts"
+      ],
+      "@fleet/billing/*": [
+        "../packages/billing/src/*"
+      ],
+      "@fleet/brief-knowledge/*": [
+        "../packages/brief-knowledge/src/application/src/*"
+      ],
+      "@fleet/cloud-runtime/*": [
+        "../packages/cloud-runtime/src/*"
+      ],
+      "@fleet/evidence-and-acceptance/*": [
+        "../packages/evidence-and-acceptance/src/application/src/*"
+      ],
+      "@fleet/installation/*": [
+        "../packages/installation/src/*"
+      ],
+      "@fleet/merge-coordination/*": [
+        "../packages/merge-coordination/src/*"
+      ],
+      "@fleet/onboarding/*": [
+        "../packages/onboarding/src/*"
+      ],
+      "@fleet/operator-coordination/*": [
+        "../packages/operator-coordination/src/application/src/*"
+      ],
+      "@fleet/shared/*": [
+        "../packages/shared/src/*"
+      ],
+      "@fleet/tenancy/*": [
+        "../packages/tenancy/src/*"
+      ],
+      "@fleet/tooling/*": [
+        "../packages/tooling/src/*"
+      ],
+      "@fleet/ui/*": [
+        "../packages/ui/src/*"
+      ],
+      "@fleet/work-execution/*": [
+        "../packages/work-execution/src/application/src/*"
+      ]
+    },
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "emitDeclarationOnly": false
+  },
+  "include": [
+    "../apps/*/src/**/*.ts",
+    "../apps/*/src/**/*.tsx",
+    "../packages/*/src/**/*.ts",
+    "../packages/*/src/**/*.tsx"
+  ],
+  "exclude": [
+    "../**/node_modules/**",
+    "../**/dist/**",
+    "../**/__tests__/**",
+    "../**/*.test.ts",
+    "../**/*.test.tsx"
+  ]
+}
