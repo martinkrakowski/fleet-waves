@@ -101,6 +101,70 @@ describe('acceptUsageRow', () => {
     }
   });
 
+  it('refuses enormous-length, sparse, and holey array inputs with invalid-input', () => {
+    // An enormous array length is refused by the O(1) length pre-gate,
+    // before any key enumeration or allocation of its elements.
+    expect(acceptUsageRow(new Array(2 ** 24))).toEqual({ ok: false, reason: 'invalid-input' });
+    // An enormous-length array-like object survives the snapshot (it is a
+    // plain record) and is refused by the exact-key read, still O(keys).
+    expect(acceptUsageRow({ length: Number.MAX_SAFE_INTEGER, 0: 'a' })).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    // A sparse array is refused for its length bound here (maxArrayLength 0),
+    // without walking its holes.
+    const sparse = new Array(4);
+    sparse[0] = 1;
+    sparse[3] = 1;
+    expect(acceptUsageRow(sparse)).toEqual({ ok: false, reason: 'invalid-input' });
+    // A sparse array in the row half is refused as the row.
+    const sparseRow = new Array(4);
+    sparseRow[0] = 1;
+    expect(acceptUsageRow({ row: sparseRow, source: 'host' })).toEqual({
+      ok: false,
+      reason: 'invalid-row',
+    });
+  });
+
+  it('refuses non-enumerable keys on the wrapper and inside the row with typed refusals', () => {
+    // A non-enumerable `source` key is wrapper malformation, not a posted value.
+    const hiddenSource = { row: validRow() };
+    Object.defineProperty(hiddenSource, 'source', {
+      value: 'host',
+      enumerable: false,
+      configurable: true,
+    });
+    expect(acceptUsageRow(hiddenSource)).toEqual({ ok: false, reason: 'invalid-input' });
+    // A non-enumerable `row` key is refused as the row half.
+    const hiddenRow = { source: 'host' } as Record<string, unknown>;
+    Object.defineProperty(hiddenRow, 'row', {
+      value: validRow(),
+      enumerable: false,
+      configurable: true,
+    });
+    expect(acceptUsageRow(hiddenRow)).toEqual({ ok: false, reason: 'invalid-row' });
+    // A non-enumerable extra key on the wrapper is an unexpected key.
+    const hiddenExtra = hostWrapper();
+    Object.defineProperty(hiddenExtra, 'extra', {
+      value: 1,
+      enumerable: false,
+      configurable: true,
+    });
+    expect(acceptUsageRow(hiddenExtra)).toEqual({ ok: false, reason: 'invalid-input' });
+    // A non-enumerable field inside the row is refused as the row half, and
+    // its getter-bearing sibling case is covered by the descriptor reads.
+    const hiddenField = validRow();
+    Object.defineProperty(hiddenField, 'attemptId', {
+      value: 'att-1',
+      enumerable: false,
+      configurable: true,
+    });
+    expect(acceptUsageRow({ row: hiddenField, source: 'host' })).toEqual({
+      ok: false,
+      reason: 'invalid-row',
+    });
+  });
+
   it('refuses getter-bearing, Proxy-detected, and revoked-Proxy input without invoking getters', () => {
     let getterRuns = 0;
     const getterWrapper = Object.defineProperty(hostWrapper(), 'source', {
