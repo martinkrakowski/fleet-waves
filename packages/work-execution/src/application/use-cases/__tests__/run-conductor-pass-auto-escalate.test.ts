@@ -86,6 +86,7 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
   });
   let ulid = 0;
   let currentNow = PARKED_AT;
+  let killall: 'clear' | 'halted' = 'clear';
   const useCase = new RunConductorPassUseCase({
     driverLease,
     runRepo: repo,
@@ -95,6 +96,7 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
     resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
     advance: idleAdvance,
     now: () => currentNow,
+    killallHalt: { read: async () => ({ state: killall }) },
     autoEscalate: {
       afterMinutes: 30,
       newUlid: () => '01M64PT1PX2MAZVQDYAYM' + String(10000 + ulid++),
@@ -110,7 +112,7 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
     currentNow = nowIso;
     return useCase.runPass({ holderId: HOLDER, nowIso });
   };
-  return { repo, journal, pass, calls, setAnswer: (fn: typeof answer) => (answer = fn), halt };
+  return { repo, journal, pass, calls, setKillall: (state: 'clear' | 'halted') => { killall = state; }, setAnswer: (fn: typeof answer) => (answer = fn), halt };
 }
 
 describe('RunConductorPassUseCase automatic park resume (B2)', () => {
@@ -148,6 +150,16 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     const halted = await f.pass(OLD);
     expect(halted).toMatchObject({ outcome: 'completed', halted: true });
     expect(f.calls).toHaveLength(0);
+  });
+
+  it('requests nothing while the killall marker is halted, and resumes once it clears', async () => {
+    const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
+    f.setKillall('halted');
+    await f.pass(OLD);
+    expect(f.calls).toHaveLength(0);
+    f.setKillall('clear');
+    await f.pass(OLD);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(0)]);
   });
 
   it.each([
