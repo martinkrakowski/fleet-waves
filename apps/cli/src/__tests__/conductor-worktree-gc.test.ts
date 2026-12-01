@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from '../composition.js';
+import { maybeSweepWorktrees } from '../conductor.js';
 import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
@@ -348,6 +349,29 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });
     expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, skipRunIds: ['run-old'] });
     expect(s.refusedRunIds).toEqual(['run-dirty']);
+  });
+});
+
+describe('maybeSweepWorktrees driver mode', () => {
+  const completed = { outcome: 'completed', halted: false, progressed: true, runs: [{ runId: 'r', outcome: 'advanced', steps: [{ outcome: 'entered', state: 'merged' }] }], attention: [] } as never;
+  const io = { stdout: () => undefined, stderr: () => undefined };
+
+  it('a dry-run driver never schedules a sweep, so no worktree is removed', async () => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    const zombies = vi.fn();
+    const gate = new WorktreeGcGate();
+    await maybeSweepWorktrees('dry-run', io, fakeRuntime({ reap, zombies }), {} as never, REAPER, gate, completed);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(reap).not.toHaveBeenCalled();
+    expect(zombies).not.toHaveBeenCalled();
+    expect(gate.due(0, false)).toBe(true); // the gate was never started
+  });
+
+  it('a live driver starts the sweep detached after a terminal transition', async () => {
+    const reap = vi.fn(async () => reaped([]));
+    await maybeSweepWorktrees('live', io, fakeRuntime({ reap }), {} as never, { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(reap).toHaveBeenCalledTimes(1);
   });
 });
 

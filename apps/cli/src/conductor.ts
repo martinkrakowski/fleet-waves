@@ -1743,7 +1743,7 @@ async function runCommand(
         // records, so the root is emitted whenever the run is already terminal).
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
-        await maybeSweepWorktrees(io, runtime, options, driver.policy.reaper, worktreeGate, result);
+        await maybeSweepWorktrees('live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
         return { stop: false };
       },
     });
@@ -1779,7 +1779,8 @@ async function runCommand(
  * never allowed to fail the pass: the outcome is one stderr line and a failed
  * or capped sweep is retried by the gate.
  */
-async function maybeSweepWorktrees(
+export async function maybeSweepWorktrees(
+  mode: 'live' | 'dry-run',
   io: CliIo,
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
@@ -1787,6 +1788,11 @@ async function maybeSweepWorktrees(
   gate: WorktreeGcGate,
   result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
 ): Promise<void> {
+  // A dry-run driver mutates nothing: it never schedules a sweep (the operator
+  // command `worktrees gc --dry-run` is the report-only path).
+  if (mode !== 'live') {
+    return;
+  }
   try {
     const terminal = passReachedTerminal(result.runs);
     const nowMs = Date.parse(nowIsoOf(options));
