@@ -71,7 +71,10 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
       if (!key.ok) {
         throw new Error('key');
       }
-      await journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ8W' + String(n).padStart(2, '0'), run.id, key.key, null, PARKED_AT));
+      const appended = await journal.append(laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ8W' + String(n).padStart(2, '0'), run.id, key.key, null, PARKED_AT));
+      if (appended.outcome !== 'appended') {
+        throw new Error('fixture journal append refused: ' + JSON.stringify(appended));
+      }
     }
   }
   const calls: RequestResumeRequest[] = [];
@@ -82,33 +85,35 @@ async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: b
     key: 'k',
   });
   let ulid = 0;
-  const pass = async (nowIso: string, options: { autoEscalate?: boolean; halted?: boolean } = {}) => {
-    const result = await new RunConductorPassUseCase({
-      driverLease,
-      runRepo: repo,
-      runJournal: journal,
-      halt,
-      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
-      advance: idleAdvance,
-      now: () => nowIso,
-      ...(options.autoEscalate === false
-        ? {}
-        : {
-            autoEscalate: {
-              afterMinutes: 30,
-              newUlid: () => '01M64PT1PX2MAZVQDYAYM' + String(10000 + ulid++),
-              resume: {
-                requestResume: async (request: RequestResumeRequest) => {
-                  calls.push(request);
-                  return answer(request);
-                },
-              },
-            },
-          }),
-    }).runPass({ holderId: HOLDER, nowIso });
-    return result;
+  let currentNow = PARKED_AT;
+  let escalateOn = true;
+  const useCase = new RunConductorPassUseCase({
+    driverLease,
+    runRepo: repo,
+    runJournal: journal,
+    halt,
+    resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+    advance: idleAdvance,
+    now: () => currentNow,
+    autoEscalate: {
+      afterMinutes: 30,
+      newUlid: () => '01M64PT1PX2MAZVQDYAYM' + String(10000 + ulid++),
+      resume: {
+        requestResume: async (request: RequestResumeRequest) => {
+          if (!escalateOn) {
+            throw new Error('autoEscalate must not be consulted');
+          }
+          calls.push(request);
+          return answer(request);
+        },
+      },
+    },
+  });
+  const pass = async (nowIso: string) => {
+    currentNow = nowIso;
+    return useCase.runPass({ holderId: HOLDER, nowIso });
   };
-  return { pass, calls, setAnswer: (fn: typeof answer) => (answer = fn), halt };
+  return { repo, journal, pass, calls, setAnswer: (fn: typeof answer) => (answer = fn), halt };
 }
 
 describe('RunConductorPassUseCase automatic park resume (B2)', () => {
@@ -162,8 +167,20 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
 
   it('requests nothing when autoEscalate is not wired', async () => {
     const f = await setup([{ id: runId(0), reason: 'ambiguous' }]);
-    await f.pass(OLD, { autoEscalate: false });
+    const bare = new RunConductorPassUseCase({
+      driverLease: new ConductorDriverLeaseAdapter(),
+      runRepo: f.repo,
+      runJournal: f.journal,
+      halt: new ConductorHaltAdapter(),
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: idleAdvance,
+      now: () => OLD,
+    });
+    await bare.runPass({ holderId: HOLDER, nowIso: OLD });
     expect(f.calls).toHaveLength(0);
+    // Positive control: the wired use case over the same stores does request.
+    await f.pass(OLD);
+    expect(f.calls).toHaveLength(1);
   });
 
   it('requests exactly 10 in the first pass, the other 2 in the second, and never retries a refused run', async () => {
