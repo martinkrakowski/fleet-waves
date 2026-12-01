@@ -127,6 +127,8 @@ export interface GateJobRecord {
   readonly host: string;
   readonly startedAtIso: string;
   readonly deadlineIso: string;
+  /** Per-job secret that authenticates the job's result; kept in conductor state only, never put on the host's disk. */
+  readonly key: string;
 }
 
 export type EvaluateGatePredicatesResult =

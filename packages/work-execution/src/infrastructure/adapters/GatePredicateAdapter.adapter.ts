@@ -51,7 +51,7 @@ import type {
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFile } from './GateFailingFile.helper.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
 import type { PlainRecordSchema } from '@fleet/shared';
@@ -74,7 +74,8 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, GATE_JOBS_DIR } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs } from './DetachedGateJobs.helper.js';
+import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
 export interface GatePredicateAdapterOptions {
@@ -104,6 +105,8 @@ export interface GatePredicateAdapterOptions {
    * they run. Off (default): every request runs synchronously, as before.
    */
   readonly detachedGateJobs?: boolean;
+  /** Host state root and ptrace-scope file for the detached jobs; tests only. */
+  readonly detachedGateJobOptions?: DetachedGateJobsOptions;
 }
 
 /**
@@ -857,7 +860,9 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   const host = stringField(entry, 'host');
   const startedAtIso = stringField(entry, 'startedAtIso');
   const deadlineIso = stringField(entry, 'deadlineIso');
+  const key = stringField(entry, 'key');
   if (
+    key === undefined || !/^[0-9a-f]{64}$/.test(key) ||
     jobRef === undefined || !/^[0-9a-f]{24}-(c\d{1,3}|install)$/.test(jobRef) ||
     host === undefined || host.length === 0 || host.length > 256 ||
     startedAtIso === undefined || Number.isNaN(Date.parse(startedAtIso)) ||
@@ -865,7 +870,7 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   ) {
     return null;
   }
-  return { jobRef, host, startedAtIso, deadlineIso };
+  return { jobRef, host, startedAtIso, deadlineIso, key };
 }
 
 function isUsableRequest(request: unknown): boolean {
@@ -949,6 +954,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly maxOutputBytes: number;
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
   private readonly detachedGateJobs: boolean;
+  private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** Passing runs in flight by receipt key, so an identical predicate on another lane waits instead of running twice. */
@@ -973,6 +979,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         : DEFAULT_MAX_OUTPUT_BYTES;
     this.receiptReuse = options.receiptReuse;
     this.detachedGateJobs = options.detachedGateJobs === true;
+    this.detachedGateJobOptions = options.detachedGateJobOptions ?? {};
   }
 
   async evaluateGatePredicates(
@@ -1065,6 +1072,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Every command starts at once; the budget decides how many really run. Each
     // predicateForCommand call settles on its own and never throws, so one
     // command's failure or timeout cannot cancel or relabel another's result.
+    // ASYNC-GATE: while a journalled job still runs, a commit or diff predicate that does not pass (a transient
+    // ssh failure, files a running build left behind) decides nothing; the gate stays pending until its jobs end.
+    if (detached !== undefined && detached.known.size > 0 && (commit.verdict !== 'pass' || diff.verdict !== 'pass')) {
+      await this.holdWhileKnownJobsRun(detached);
+    }
     const commandResults = await this.runCommands(
       executor,
       request,
@@ -1086,6 +1098,26 @@ export class GatePredicateAdapter implements GatePredicatePort {
       outcome: 'evaluated',
       results: [commit, diff, ...commandResults].map(withBoundedDetail),
     };
+  }
+
+  /** Marks every journalled job that is still running (or unreachable inside its deadline plus grace) as pending. */
+  private async holdWhileKnownJobsRun(detached: DetachedGateContext): Promise<void> {
+    for (const known of detached.known.values()) {
+      const polled = await detached.jobs.poll({
+        jobRef: known.jobRef,
+        key: known.key,
+        mode: 'read',
+        timeoutMs: this.commandTimeoutMs,
+        argv: [],
+        maxOutputBytes: 1,
+      });
+      const waiting =
+        polled.state === 'running' ||
+        (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
+      if (waiting) {
+        detached.running.push(known);
+      }
+    }
   }
 
   /** The detached-job context of one evaluation, or undefined when the request or the adapter did not opt in. */
@@ -1119,7 +1151,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           ? runner.hostName
           : 'local';
     return {
-      jobs: new DetachedGateJobs(executor),
+      jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
       keyHash: createHash('sha256').update(key.value).digest('hex').slice(0, 24),
       host,
       known,
@@ -1158,8 +1190,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return JOB_PENDING;
     }
     detached.active += 1;
+    const key = known?.key ?? randomBytes(32).toString('hex');
     const polled = await detached.jobs.poll({
-      dir: join(worktreePath, GATE_JOBS_DIR, jobRef),
+      jobRef,
+      key,
       mode: known === undefined ? 'start' : 'read',
       timeoutMs: options.timeoutMs,
       argv,
@@ -1172,6 +1206,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           host: detached.host,
           startedAtIso: new Date(polled.startedAtMs).toISOString(),
           deadlineIso: new Date(polled.deadlineMs).toISOString(),
+          key,
         },
       );
       return JOB_PENDING;
@@ -1191,6 +1226,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         host: detached.host,
         startedAtIso: new Date(startedMs).toISOString(),
         deadlineIso: new Date(startedMs + options.timeoutMs).toISOString(),
+        key,
       });
       return JOB_PENDING;
     }

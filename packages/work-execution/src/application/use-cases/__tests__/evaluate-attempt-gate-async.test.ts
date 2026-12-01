@@ -83,6 +83,7 @@ const JOB: GateJobRecord = {
   host: 'sol',
   startedAtIso: NOW,
   deadlineIso: '2026-12-01T08:30:00.000Z',
+  key: 'e'.repeat(64),
 };
 
 /** Answers pending a set number of times, then the evaluated results. */

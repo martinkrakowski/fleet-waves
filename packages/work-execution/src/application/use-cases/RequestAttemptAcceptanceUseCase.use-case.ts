@@ -180,13 +180,15 @@ function readJournalledGateJobs(
           typeof record.jobRef === 'string' &&
           typeof record.host === 'string' &&
           typeof record.startedAtIso === 'string' &&
-          typeof record.deadlineIso === 'string'
+          typeof record.deadlineIso === 'string' &&
+          typeof record.key === 'string'
         ) {
           jobs.push({
             jobRef: record.jobRef,
             host: record.host,
             startedAtIso: record.startedAtIso,
             deadlineIso: record.deadlineIso,
+            key: record.key,
           });
         }
       }

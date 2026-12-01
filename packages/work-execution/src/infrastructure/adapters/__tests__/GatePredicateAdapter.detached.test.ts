@@ -3,7 +3,7 @@
 // started once, reported `pending` while it runs, and decided from its exit
 // code afterwards. The poll and tail calls reach a real local shell.
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -52,13 +52,19 @@ class CleanDiff implements LaneDiffCheckPort {
 
 describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
   let worktree: string;
+  let stateRoot: string;
+  let ptraceFile: string;
   let executor: HybridExecutor;
   beforeEach(() => {
     worktree = mkdtempSync(join(tmpdir(), 'gate-wt-'));
+    stateRoot = mkdtempSync(join(tmpdir(), 'gate-state-'));
+    ptraceFile = join(stateRoot, 'ptrace_scope');
+    writeFileSync(ptraceFile, '1\n');
     executor = new HybridExecutor();
   });
   afterEach(() => {
     rmSync(worktree, { recursive: true, force: true });
+    rmSync(stateRoot, { recursive: true, force: true });
   });
 
   const adapter = (over: { commandTimeoutMs?: number; detached?: boolean } = {}) =>
@@ -66,6 +72,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
       laneDiffCheckFor: () => new CleanDiff(),
       detachedGateJobs: over.detached ?? true,
+      detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       ...(over.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: over.commandTimeoutMs }),
     });
 
@@ -148,6 +155,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       host: 'sol',
       startedAtIso: new Date().toISOString(),
       deadlineIso: new Date(Date.now() + 60_000).toISOString(),
+      key: 'f'.repeat(64),
     };
     // The key hashes to a different job ref, so give the adapter the ref its own key produces.
     const probe = await subject.evaluateGatePredicates(request([['sh', '-c', 'sleep 1']], { jobKey: 'run-4' }));
@@ -158,7 +166,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const first = jobsOf(await subject.evaluateGatePredicates(request([['sh', '-c', 'sleep 1']], { jobKey: key })));
     await sleep(1500);
     // Remove the job record from the host, then ask again with the journalled record.
-    rmSync(join(worktree, '.lane', 'gate-jobs', first[0]!.jobRef), { recursive: true, force: true });
+    rmSync(join(stateRoot, 'jobs', first[0]!.jobRef), { recursive: true, force: true });
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: key, knownJobs: first }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
@@ -209,6 +217,29 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     if (done.outcome === 'evaluated') {
       expect(done.results[2]?.verdict).toBe('unknown');
     }
+  }, 20_000);
+
+  it('a transient commit failure while a journalled job still runs is pending, not a verdict', async () => {
+    const real = new HybridExecutor();
+    let failGit = false;
+    executor = Object.assign(real, {
+      run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+        if (failGit && argv[0] === 'git') {
+          return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
+        }
+        return HybridExecutor.prototype.run.call(real, argv, options);
+      },
+    });
+    const subject = adapter();
+    const command = ['sh', '-c', 'sleep 2; exit 0'];
+    const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10' })));
+    failGit = true;
+    const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10', knownJobs: jobs }));
+    expect(during.outcome).toBe('pending');
+    failGit = false;
+    await sleep(2500);
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10', knownJobs: jobs }));
+    expect(done.outcome).toBe('evaluated');
   }, 20_000);
 
   it('without a jobKey, or with the option off, the command runs synchronously exactly as before', async () => {
