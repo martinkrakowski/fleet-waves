@@ -46,6 +46,7 @@ import {
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   isLeaseLapsed,
+  LANE_RUN_TERMINAL_STATES,
   type LaneRunJournalEntryRecord,
   type ConductorDriverLeaseRecord,
   type RunConductorPassResult,
@@ -65,6 +66,8 @@ import {
   startIncompleteReasonCode,
 } from '@fleet/work-execution';
 
+import { resolveConductorPolicy, type ResolvedConductorReaperPolicy } from '@fleet/installation';
+
 import type { FleetCliRuntime } from './composition.js';
 import {
   CONDUCTOR_HEARTBEAT_GAP_CAP_MS,
@@ -76,6 +79,12 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
+import {
+  WORKTREE_GC_DEADLINE_MS,
+  WORKTREE_GC_MAX_REMOVALS,
+  WorktreeGcGate,
+  sweepWorktrees,
+} from './conductor-worktree-gc.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { withFileLock } from './file-store.js';
 import type { CliIo } from './index.js';
@@ -120,6 +129,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
+       fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 
 conductor status --stalled lists the runs held longer than
@@ -1670,6 +1680,7 @@ async function runCommand(
     wake = opened;
     const holderId = 'driver-' + runtime.conductor.newUlid();
     const seenAttention = new Set<string>();
+    const worktreeGate = new WorktreeGcGate();
     // O9: once a session is registered, cap the poll sleep to the heartbeat
     // gap so the 90 s lease never lapses across the sleep.
     const baseSleep = options.sleep ?? defaultSleep;
@@ -1732,6 +1743,7 @@ async function runCommand(
         // records, so the root is emitted whenever the run is already terminal).
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
+        await maybeSweepWorktrees(io, runtime, options, driver.policy.reaper, worktreeGate, result);
         return { stop: false };
       },
     });
@@ -1757,6 +1769,50 @@ async function runCommand(
       );
       io.stderr(`${JSON.stringify({ orchestrator: retirement.code })}\n`);
     }
+  }
+}
+
+/**
+ * H18: the driver's worktree garbage collection. At most one sweep an hour
+ * (ten minutes after a pass saw a run reach a terminal state), bounded to
+ * `WORKTREE_GC_MAX_REMOVALS` removals and a deadline, never overlapping, and
+ * never allowed to fail the pass: the outcome is one stderr line and a failed
+ * or capped sweep is retried by the gate.
+ */
+async function maybeSweepWorktrees(
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  reaper: ResolvedConductorReaperPolicy,
+  gate: WorktreeGcGate,
+  result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
+): Promise<void> {
+  try {
+    const terminal = result.runs.some(
+      (run) =>
+        run.outcome === 'advanced' &&
+        run.steps.some(
+          (step) =>
+            (step.outcome === 'entered' || step.outcome === 'repaired') &&
+            (LANE_RUN_TERMINAL_STATES as readonly string[]).includes(step.state),
+        ),
+    );
+    const nowMs = Date.parse(nowIsoOf(options));
+    if (!gate.due(nowMs, terminal)) {
+      return;
+    }
+    const summary = await gate.run(nowMs, WORKTREE_GC_DEADLINE_MS, () =>
+      sweepWorktrees({
+        runtime,
+        reaper,
+        nowIso: nowIsoOf(options),
+        dryRun: false,
+        maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+      }),
+    );
+    io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
+  } catch {
+    io.stderr(`${JSON.stringify({ worktreeGc: 'failed' })}\n`);
   }
 }
 
@@ -2483,6 +2539,46 @@ async function reapCommand(
 }
 
 /**
+ * `conductor worktrees gc [--dry-run]` (H18): one worktree sweep, the same one
+ * the driver schedules hourly. It removes the clean worktree of every terminal
+ * run (branches kept) and runs the reaper's idle-worktree pass when
+ * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
+ * nothing. Prints one JSON summary of counts. Exit 0 unless the sweep refused,
+ * could not read a store or hit an unknown; 2 on a usage error.
+ */
+async function worktreesCommand(
+  argv: readonly string[],
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  const usage = `conductor worktrees takes exactly: gc [--dry-run]\n${CONDUCTOR_HELP}\n`;
+  const [action, ...rest] = argv;
+  if (action !== 'gc' || rest.some((arg) => arg !== '--dry-run') || rest.length > 1) {
+    io.stderr(usage);
+    return 2;
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees gc needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const summary = await sweepWorktrees({
+    runtime,
+    reaper: resolveConductorPolicy(runtime.installation?.policy).reaper,
+    nowIso: nowIsoOf(options),
+    dryRun: rest.length === 1,
+  });
+  io.stdout(`${JSON.stringify(summary)}\n`);
+  return summary.runWorktrees.outcome === 'reaped' &&
+    summary.runWorktrees.refused === 0 &&
+    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
+    ? 0
+    : 1;
+}
+
+/**
  * The text rows of a listed schedule: one line per row, space-separated,
  * with no padding. Exported for the tests; the CLI prints them with a
  * trailing newline each.
@@ -2857,6 +2953,9 @@ export async function conductorCommand(
   }
   if (subcommand === 'reap') {
     return await reapCommand(argv.slice(1), io, runtime, options);
+  }
+  if (subcommand === 'worktrees') {
+    return await worktreesCommand(argv.slice(1), io, runtime, options);
   }
   const parsed = readControlOptions(argv.slice(1), io);
   if (parsed === null) {
