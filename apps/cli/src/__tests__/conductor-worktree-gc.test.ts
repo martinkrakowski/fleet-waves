@@ -12,6 +12,7 @@ import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
   passReachedTerminal,
+  worktreeSweepIsNotable,
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
@@ -349,6 +350,15 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });
     expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, skipRunIds: ['run-old'] });
     expect(s.refusedRunIds).toEqual(['run-dirty']);
+  });
+});
+
+describe('driver log line', () => {
+  it('stays quiet for an idle sweep and speaks for work or trouble', async () => {
+    const quiet = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(worktreeSweepIsNotable(quiet)).toBe(false);
+    const worked = await sweepWorktrees({ runtime: fakeRuntime({ reap: vi.fn(async () => reaped(['a'])) }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(worktreeSweepIsNotable(worked)).toBe(true);
   });
 });
 

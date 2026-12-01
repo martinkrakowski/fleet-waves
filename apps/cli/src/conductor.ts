@@ -84,6 +84,7 @@ import {
   WorktreeGcGate,
   passReachedTerminal,
   sweepWorktrees,
+  worktreeSweepIsNotable,
 } from './conductor-worktree-gc.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { withFileLock } from './file-store.js';
@@ -1815,7 +1816,10 @@ export async function maybeSweepWorktrees(
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
         }),
       (summary) => {
-        io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
+        // Quiet when the sweep found nothing to do: one line only for work, a refusal or a problem.
+        if (summary === null || worktreeSweepIsNotable(summary)) {
+          io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
+        }
       },
     );
   } catch {
