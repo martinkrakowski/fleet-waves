@@ -25,7 +25,7 @@ function runId(n: number): string {
 }
 
 function park(reason: string): LaneRunParkRecord {
-  return { reason, qualifier: null, parkedFrom: 'gating', questionId: null, class: 'other' } as LaneRunParkRecord;
+  return { reason, qualifier: reason === 'ambiguous' || reason === 'step-refused' ? 'dispatch' : null, parkedFrom: 'gating', questionId: null, class: 'other' } as LaneRunParkRecord;
 }
 
 function record(id: string, reason: string): LaneRunRecord {
