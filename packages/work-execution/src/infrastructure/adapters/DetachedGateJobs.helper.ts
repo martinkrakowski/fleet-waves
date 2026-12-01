@@ -46,11 +46,10 @@ const POLL_SCRIPT = [
   'start_job() {',
   '  mkdir -- "$dir" 2>/dev/null || return 1',
   '  deadline=$((now + secs))',
-  '  printf "%s %s\\n" "$now" "$deadline" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"',
+  '  if ! { printf "%s %s\\n" "$now" "$deadline" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then rm -rf -- "$dir"; echo "ERROR"; exit 0; fi',
   // The job enforces its own deadline (coreutils timeout, kill of its whole group) so a hung command ends
   // even when nobody polls again; the poll's deadline branch below is the fallback for a host without it.
-  '  setsid sh -c \'d=$1; secs=$2; dl=$3; shift 3; t=; if command -v timeout >/dev/null 2>&1; then t="timeout -s KILL $secs"; fi; $t "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?; if [ "$rc" -eq 137 ] && [ -n "$t" ] && [ "$(date +%s)" -ge "$dl" ]; then : > "$d/timed-out"; fi; echo "$rc $(date +%s)" >"$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"\' fleet-gate-job "$dir" "$secs" "$deadline" "$@" >/dev/null 2>&1 </dev/null &',
-  '  echo $! > "$dir/pid"',
+  '  setsid sh -c \'d=$1; secs=$2; dl=$3; shift 3; echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; t=; if command -v timeout >/dev/null 2>&1; then t="timeout -s KILL $secs"; fi; $t "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?; if [ "$rc" -eq 137 ] && [ -n "$t" ] && [ "$(date +%s)" -ge "$dl" ]; then : > "$d/timed-out"; fi; echo "$rc $(date +%s)" >"$d/exit.tmp"; mv "$d/exit.tmp" "$d/exit"\' fleet-gate-job "$dir" "$secs" "$deadline" "$@" >/dev/null 2>&1 </dev/null &',
   '  echo "RUNNING $now $deadline"',
   '  exit 0',
   '}',
