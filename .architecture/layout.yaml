@@ -1,0 +1,18 @@
+# Directory map for @hexagen-monaco/arch-linter (hexagen-lint).
+#
+# Only `tsconfig` is pinned here: the manifest already names every bounded
+# context, so context roots keep their packages/<name> defaults and the
+# lint scope is unchanged. Without this file the linter falls back to the
+# first tsconfig it finds and parses the whole repository, and `hexagen
+# arch validate` (the `lint:arch` gate) budgets the linter a hard-coded 30
+# seconds — the full-tree project (sources, every test corpus, app trees,
+# generated build output) does not finish inside that budget, so the gate
+# reported "hexagen-lint did not exit on its own" and nothing was checked.
+#
+# tsconfig.lint.json parses each bounded context's production sources
+# (packages/*/src) plus the declaration files the cross-package imports
+# resolve to, and excludes test corpora, app drivers and build output:
+# they never fit the gate budget. Test and app code keep their own gates
+# (tsc/eslint in `yarn typecheck` and `yarn lint`); this file exists so
+# the architecture rules over context sources are actually enforced.
+tsconfig: tsconfig.lint.json

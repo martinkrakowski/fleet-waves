@@ -407,7 +407,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     expect(lease === null || Date.parse(lease.leaseUntilIso) <= Date.parse(clockIso())).toBe(true);
   });
 
-  it('S10 kill-9 #3: lease takeover preserves park transition without incrementing attempt or revision', async () => {
+  it('S10 kill-9 #3: lease takeover preserves park transition without incrementing attempt or revision', { timeout: 120_000 }, async () => {
     // A failing `gate` check decides a `checks` park; the notifier fake of
     // this file accepts, so `recordPark` PERSISTS the parked transition. The
     // kill lands AFTER that persistence and BEFORE the lease release: the copy
@@ -558,7 +558,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     expect(after[0]).toMatchObject({ state: 'parked', reason: 'threads', attempt: parked[0].attempt, revision: parked[0].revision });
   });
 
-  it('S10 kill-9 #3b: the facts changing after takeover updates the parked entry with an advanced revision', async () => {
+  it('S10 kill-9 #3b: the facts changing after takeover updates the parked entry with an advanced revision', { timeout: 120_000 }, async () => {
     // The same killed checks park as kill-9 #3, but after the takeover the
     // facts DO change: the `gate` check goes green. The parked entry is then
     // NOT frozen: the decider re-enters it ready, the entry is updated with

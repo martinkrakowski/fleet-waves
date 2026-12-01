@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { types } from 'node:util';
 
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
-import { buildSpendLedgerRow, type SpendLedgerRow } from '../../../domain/spend-ledger.js';
+import { buildSpendLedgerRow, monthKeyOf, type SpendLedgerRow } from '../../../domain/spend-ledger.js';
 import type {
   ActionJournalEntryRecord,
   AttemptRecord,
@@ -227,6 +227,9 @@ describe('CollectAttemptArtifactsUseCase spend ledger (CL2)', () => {
     expect(spendLedger.rows[0]).toEqual({
       ...expectedRow(repo.attempts.get('attempt-1') as AttemptRecord),
       recordedAtIso: spendLedger.rows[0]?.recordedAtIso,
+      // The collect clock rolls over UTC months: the booked month is always
+      // the month of the row's own recordedAtIso (CL1), never the fixture's.
+      month: monthKeyOf(spendLedger.rows[0]?.recordedAtIso),
     });
     expect(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(spendLedger.rows[0]?.recordedAtIso ?? '')).toBe(true);
     // The row was appended only after the attempt was saved.

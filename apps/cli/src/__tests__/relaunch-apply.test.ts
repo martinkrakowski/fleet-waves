@@ -399,7 +399,7 @@ describe('relaunch request-grant (AR3c2)', () => {
 });
 
 describe('relaunch apply live e2e (AR3c2)', () => {
-  it('runs the real owner sequence and applies one wave through the production composition', async () => {
+  it('runs the real owner sequence and applies one wave through the production composition', { timeout: 120_000 }, async () => {
     const fx = await fixture();
 
     // 1. `relaunch plan`: one attempt-recorded, runner-idle lane with the

@@ -1,0 +1,13 @@
+{
+  "//": "Project source of truth for hexagen-lint (see .architecture/layout.yaml). paths:{} honours the composite-safety generator invariant: cross-package @fleet/* imports resolve to each package's built declarations, never to another package's sources.",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "emitDeclarationOnly": false,
+    "paths": {}
+  },
+  "include": ["packages/*/src/**/*.ts"],
+  "exclude": ["**/node_modules/**", "**/dist/**", "**/.next/**", "**/__tests__/**", "**/test/**", "**/*.test.ts", "**/*.test.tsx"]
+}

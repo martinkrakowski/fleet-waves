@@ -240,7 +240,10 @@ describe('ChangeFeed', () => {
 });
 
 describe('ChangeFeed owner-item signals', () => {
-  it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', async () => {
+  it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', { timeout: 30_000 }, async () => {
+    // The cold barrel import of @fleet/operator-coordination is paid inside
+    // this test; under a fully parallel suite run it can exceed the 5s
+    // default test timeout on a loaded host, so it is granted its own budget.
     const { OwnerItem, OwnerItemRepositoryAdapter } = await import('@fleet/operator-coordination');
     const feed = new ChangeFeed({ streamId: 'stream' });
     const adapter = new OwnerItemRepositoryAdapter({ changeSignal: feed });
