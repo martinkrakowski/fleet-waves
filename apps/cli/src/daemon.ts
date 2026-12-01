@@ -103,51 +103,92 @@ function parseBudgetSecondsValue(value: string): number | null {
   return parsed;
 }
 
+/** Splits `--flag=value` into `{ name, value }`; any other token keeps its whole text as the name. */
+function splitLongFlag(token: string): { readonly name: string; readonly value: string | undefined } {
+  const equals = token.indexOf('=');
+  if (token.startsWith('--') && equals > 0) {
+    return { name: token.slice(0, equals), value: token.slice(equals + 1) };
+  }
+  return { name: token, value: undefined };
+}
+
+/** The flag's value: its inline text, else the next argv token; null when that next token is missing. */
+function readFlagValue(
+  args: readonly string[],
+  index: number,
+  inlineValue: string | undefined,
+): { readonly value: string; readonly nextIndex: number } | null {
+  if (inlineValue !== undefined) {
+    return { value: inlineValue, nextIndex: index };
+  }
+  if (index + 1 >= args.length) {
+    return null;
+  }
+  return { value: args[index + 1], nextIndex: index + 1 };
+}
+
+/** Parses one `--budget-seconds` occurrence: null for a duplicate, a missing value or an out-of-bounds budget. */
+function parseNextBudgetFlag(
+  args: readonly string[],
+  index: number,
+  inlineValue: string | undefined,
+  currentBudget: number | undefined,
+): { readonly budgetSeconds: number; readonly nextIndex: number } | null {
+  if (currentBudget !== undefined) {
+    return null;
+  }
+  const read = readFlagValue(args, index, inlineValue);
+  if (read === null) {
+    return null;
+  }
+  const parsed = parseBudgetSecondsValue(read.value);
+  if (parsed === null) {
+    return null;
+  }
+  return { budgetSeconds: parsed, nextIndex: read.nextIndex };
+}
+
+/** Records one `--job` occurrence: null past the filter bound or for an invalid job id, else the new seen count. */
+function appendUniqueJobFilter(jobs: string[], value: string, seenJobs: number): number | null {
+  const seen = seenJobs + 1;
+  if (seen > MAX_JOB_FILTER || parseDaemonJobId(value) === null) {
+    return null;
+  }
+  if (!jobs.includes(value)) {
+    jobs.push(value);
+  }
+  return seen;
+}
+
 /** Strict `tick` flags; null for any usage error. */
 function parseTickArgs(args: readonly string[]): ParsedTickArgs | null {
   let budgetSeconds: number | undefined;
   const jobs: string[] = [];
   let seenJobs = 0;
   for (let index = 0; index < args.length; index += 1) {
-    const token = args[index];
-    let name: string;
-    let value: string | undefined;
-    const equals = token.indexOf('=');
-    if (token.startsWith('--') && equals > 0) {
-      name = token.slice(0, equals);
-      value = token.slice(equals + 1);
-    } else {
-      name = token;
-      value = undefined;
-    }
+    const { name, value } = splitLongFlag(args[index]);
     if (name !== '--budget-seconds' && name !== '--job') {
       return null;
     }
-    if (value === undefined) {
-      index += 1;
-      if (index >= args.length) {
-        return null;
-      }
-      value = args[index];
-    }
     if (name === '--budget-seconds') {
-      if (budgetSeconds !== undefined) {
+      const budget = parseNextBudgetFlag(args, index, value, budgetSeconds);
+      if (budget === null) {
         return null;
       }
-      const parsed = parseBudgetSecondsValue(value);
-      if (parsed === null) {
-        return null;
-      }
-      budgetSeconds = parsed;
-    } else {
-      seenJobs += 1;
-      if (seenJobs > MAX_JOB_FILTER || parseDaemonJobId(value) === null) {
-        return null;
-      }
-      if (!jobs.includes(value)) {
-        jobs.push(value);
-      }
+      budgetSeconds = budget.budgetSeconds;
+      index = budget.nextIndex;
+      continue;
     }
+    const read = readFlagValue(args, index, value);
+    if (read === null) {
+      return null;
+    }
+    const seen = appendUniqueJobFilter(jobs, read.value, seenJobs);
+    if (seen === null) {
+      return null;
+    }
+    seenJobs = seen;
+    index = read.nextIndex;
   }
   return { budgetSeconds, jobs };
 }
@@ -160,6 +201,11 @@ function parseStatusArgs(args: readonly string[]): { readonly json: boolean } | 
   return args.length === 1 && args[0] === '--json' ? { json: true } : null;
 }
 
+/** `--json` must carry no inline value and appear at most once. */
+function rejectsJsonFlag(value: string | undefined, json: boolean): boolean {
+  return value !== undefined || json;
+}
+
 /** Strict `watchdog` flags; null for any usage error. */
 function parseWatchdogArgs(
   args: readonly string[],
@@ -167,40 +213,23 @@ function parseWatchdogArgs(
   let budgetSeconds: number | undefined;
   let json = false;
   for (let index = 0; index < args.length; index += 1) {
-    const token = args[index];
-    const equals = token.indexOf('=');
-    const name = token.startsWith('--') && equals > 0 ? token.slice(0, equals) : token;
-    const value: string | undefined = name === token ? undefined : token.slice(equals + 1);
+    const { name, value } = splitLongFlag(args[index]);
     if (name !== '--budget-seconds' && name !== '--json') {
       return null;
     }
     if (name === '--json') {
-      if (value !== undefined || json) {
+      if (rejectsJsonFlag(value, json)) {
         return null;
       }
       json = true;
       continue;
     }
-    if (budgetSeconds !== undefined) {
+    const budget = parseNextBudgetFlag(args, index, value, budgetSeconds);
+    if (budget === null) {
       return null;
     }
-    if (value === undefined) {
-      index += 1;
-      if (index >= args.length) {
-        return null;
-      }
-      const parsed = parseBudgetSecondsValue(args[index]);
-      if (parsed === null) {
-        return null;
-      }
-      budgetSeconds = parsed;
-      continue;
-    }
-    const parsed = parseBudgetSecondsValue(value);
-    if (parsed === null) {
-      return null;
-    }
-    budgetSeconds = parsed;
+    budgetSeconds = budget.budgetSeconds;
+    index = budget.nextIndex;
   }
   return { budgetSeconds, json };
 }
