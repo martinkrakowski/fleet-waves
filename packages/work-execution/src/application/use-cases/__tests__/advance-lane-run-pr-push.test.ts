@@ -941,12 +941,16 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     });
     expect(harness.forgeRequests).toHaveLength(1);
     harness.setForgeReadAnswer(openPullRequestAtHead(7));
+    // UN2: the push reconcile observes the forge instead of re-pushing; a PR
+    // found at the exact head proves the push landed, so the reason code is
+    // the typed `observed-done`, and the forge action port is never called
+    // again (one request from the act, none from the reconcile).
     expect(await advance(harness)).toEqual({
       outcome: 'acted',
       step: 'push',
       key: pushKey(),
       result: 'reconciled',
-      reasonCode: 'pushed',
+      reasonCode: 'observed-done',
     });
     expect(harness.forgeRequests).toHaveLength(1);
   });
@@ -1022,6 +1026,18 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     expect(harness.forgeRequests).toEqual([]);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
+  });
+
+  it('test 13b: a push key whose latest result is uncertain parks ambiguous with no new intent, grant or forge call', async () => {
+    const harness = await pushingHarness();
+    await appendIntent(harness, pushKey(), null, NOW);
+    await appendResult(harness, pushKey(), 'uncertain', 'unobservable', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'push' });
+    expect(harness.grantRequests).toEqual([]);
+    expect(harness.forgeRequests).toEqual([]);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.filter((entry) => entry.kind === 'intent' && entry.key === pushKey())).toHaveLength(1);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.key === pushKey())).toHaveLength(1);
   });
 
   it('test 14: a crash between the intent and the grant reconciles by the forge read, never a second grant', async () => {

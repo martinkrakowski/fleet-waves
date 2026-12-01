@@ -194,11 +194,19 @@ export async function gatherFacts(ctx: AdvanceStepContext,
         ? null
         : await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
     const { seconds } = conductorTimeLimitSeconds(recorded, manifestTimeLimitSeconds(manifest));
-    if (dispatchedAt !== null) {
-      deadlineIso = new Date(Date.parse(dispatchedAt) + seconds * 1000).toISOString();
+    // RM-D: no recorded dispatch intent (or one that does not parse) falls
+    // back to the attempt's own creation time. `createdAtIso` is fixed, so the
+    // fallback can only stop a lane earlier than the true limit, never later;
+    // `updatedAtIso` is never used because reconcile refreshes it. Only a
+    // missing or unparseable anchor leaves the deadline unknown, and the
+    // `ambiguous` park remains for that case alone.
+    const primary =
+      dispatchedAt !== null && Number.isFinite(Date.parse(dispatchedAt)) ? dispatchedAt : null;
+    const anchor = primary ?? latest.createdAtIso;
+    const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
+    if (Number.isFinite(anchorMs)) {
+      deadlineIso = new Date(anchorMs + seconds * 1000).toISOString();
     } else {
-      // Only a running attempt with no dispatch intent time leaves the
-      // deadline unknown (the park remains for that case alone).
       deadlineUnknown = true;
     }
   }

@@ -1048,15 +1048,20 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         state: 'reconciling',
         updatedAtIso: nowIso,
       };
-      // Journal the ambiguous start first: a session may exist on the runner,
-      // and the evidence must survive a conflicting save.
+      // Journal the uncertain start first: a session may exist on the runner,
+      // and the evidence must survive a conflicting save. UN2: an unknown
+      // start is `uncertain`, not `ambiguous` — the runner call was made and
+      // its outcome is unknown, so the step is never retried blindly.
+      // (UN2) The unknown start result carries no session id, so `sessionId`
+      // stays null; reconciliation adopts the id when the worktree is seen
+      // running.
       await appendJournalEntry(this.deps.journal, {
         attemptId: request.attemptId,
         workOrderId: request.workOrderId,
         action: 'dispatch',
         baseCommit: request.baseCommit,
         recordedAtIso: nowIso,
-        status: 'ambiguous',
+        status: 'uncertain',
         sessionId: null,
         detail: startResult.reason,
       });
@@ -1397,13 +1402,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         );
       }
       const reason = `second revision conflict; started session ${sessionId} stopped (${stopResult.outcome})`;
+      // UN2: the session ran before it was stopped, so what it did is unknown:
+      // the post-start conflict entry is `uncertain`, never retried blindly.
       await appendJournalEntry(deps.journal, {
         attemptId: runningAttempt.id,
         workOrderId: runningAttempt.workOrderId,
         action: 'dispatch',
         baseCommit: runningAttempt.baseCommit,
         recordedAtIso: nowIso,
-        status: 'ambiguous',
+        status: 'uncertain',
         sessionId,
         detail: reason,
       });
@@ -1494,13 +1501,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           `Attempt ${runningAttempt.id} is in state ${fresh.state}` +
           (fresh.sessionId !== null ? ` with session ${fresh.sessionId}` : '') +
           `; started session ${sessionId} was not recorded and its stop was ${stopResult.outcome}`;
+        // UN2: the session ran before it was stopped, so what it did is
+        // unknown: the post-start conflict entry is `uncertain`.
         await appendJournalEntry(deps.journal, {
           attemptId: runningAttempt.id,
           workOrderId: runningAttempt.workOrderId,
           action: 'dispatch',
           baseCommit: runningAttempt.baseCommit,
           recordedAtIso: nowIso,
-          status: 'ambiguous',
+          status: 'uncertain',
           sessionId,
           detail: reason,
         });

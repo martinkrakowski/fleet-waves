@@ -66,6 +66,7 @@ import {
   GateReceiptAdapter,
   CollectAttemptArtifactsUseCase,
   CommitEditOnlyAttemptUseCase,
+  CommitSeatSelectionUseCase,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
   ConductorForgeGrantAdapter,
@@ -139,6 +140,7 @@ import {
   sha256HexDigest,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
+  KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
@@ -1114,6 +1116,8 @@ export interface FleetCliRuntime {
     readonly inspectAttempt: InspectAttemptUseCase;
     readonly explainAttempt: ExplainAttemptUseCase;
     readonly prepareBriefPackage: PrepareBriefPackageUseCase;
+    /** SR5a: the seat commit behind `brief prepare --firstPassSeat auto`. */
+    readonly commitSeatSelection: CommitSeatSelectionUseCase;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
@@ -1181,6 +1185,8 @@ export interface FleetCliRuntime {
     readonly laneRunJournal: LaneRunJournalAdapter;
     readonly driverLease: ConductorDriverLeaseAdapter;
     readonly halt: ConductorHaltAdapter;
+    /** LCY4: the killall halt marker the pass reads at start and each admission (read-only when durable). */
+    readonly killallHalt: KillallHaltMarkerAdapter;
     /** FC12B: the audited stop port; its `auditGap` flags a missed sink write. */
     readonly requestLaneRunStop: AuditedRequestLaneRunStopPort;
     readonly inspectLaneRuns: InspectLaneRunsUseCase;

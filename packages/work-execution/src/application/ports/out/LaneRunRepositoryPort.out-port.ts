@@ -17,6 +17,7 @@ import type {
   LeaseRefusal,
   LeaseRenewRequest,
 } from '../../../domain/lane-run-lease.js';
+import type { FenceRefusal } from '../../../domain/fence-token.js';
 
 export type LaneRunRepositoryRefusal =
   | 'invalid-record' | 'run-exists' | 'run-not-found' | 'stale-revision' | 'lease-changed'
@@ -38,4 +39,10 @@ export interface LaneRunRepositoryPort {
   acquireLease(runId: string, request: LeaseAcquireRequest): Promise<LaneRunRepositoryResult>;
   renewLease(runId: string, request: LeaseRenewRequest): Promise<LaneRunRepositoryResult>;
   releaseLease(runId: string, request: LeaseHoldRequest): Promise<LaneRunRepositoryResult>;
+  /**
+   * Non-mutating: verifies one fence token against the run's own lease. Never
+   * writes, never quarantines, never throws; null means the token names the
+   * run's current, unexpired lease.
+   */
+  verifyFence?(runId: string, token: unknown, nowIso: string): Promise<FenceRefusal | null>;
 }

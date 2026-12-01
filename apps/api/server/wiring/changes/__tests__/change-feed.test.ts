@@ -238,3 +238,55 @@ describe('ChangeFeed', () => {
     expect(feed.isRecentLocalWrite(file, null)).toBe(false);
   });
 });
+
+describe('ChangeFeed owner-item signals', () => {
+  it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', async () => {
+    const { OwnerItem, OwnerItemRepositoryAdapter } = await import('@fleet/operator-coordination');
+    const feed = new ChangeFeed({ streamId: 'stream' });
+    const adapter = new OwnerItemRepositoryAdapter({ changeSignal: feed });
+    const opened = OwnerItem.open(
+      {
+        itemId: 'oi-feed-fixture',
+        createdBy: 'fixture-owner',
+        projectId: 'fixture-project',
+        kind: 'other',
+        subject: 'fixture feed todo',
+        refs: [],
+        blocks: [],
+      },
+      new Date().toISOString(),
+    );
+    expect(opened.success).toBe(true);
+    if (!opened.success) {
+      return;
+    }
+    await adapter.save(opened.value.toRecord(), 0);
+    const read = feed.read('stream:0');
+    expect(read.kind).toBe('entries');
+    if (read.kind === 'entries') {
+      expect(read.entries).toHaveLength(1);
+      expect(read.entries[0]?.kind).toBe('owner-item');
+      expect(read.entries[0]?.id).toBe('oi-feed-fixture');
+    }
+  });
+
+  it('turns a throwing signal getter into resync and counts the failure', () => {
+    const feed = new ChangeFeed({ streamId: 'stream' });
+    const signal: ChangeSignalLike = {
+      get kind(): string {
+        throw new Error('fixture hostile signal getter');
+      },
+      id: 'oi-hostile',
+      stateFile: null,
+      before: null,
+      written: null,
+    };
+    expect(() => feed.emit(signal)).not.toThrow();
+    expect(feed.emitFailures).toBe(1);
+    const read = feed.read('stream:0');
+    expect(read.kind).toBe('entries');
+    if (read.kind === 'entries') {
+      expect(read.entries.map((entry) => entry.kind)).toEqual(['resync']);
+    }
+  });
+});

@@ -481,3 +481,29 @@ describe('fleet-v2 state', () => {
     await expect(fs.stat(path.join(dir, 'quarantine'))).rejects.toThrow();
   });
 });
+
+describe('fleet-v2 state seat tickets (SR5a)', () => {
+  it('reports a ticket-first crash seat-tickets store as ok', async () => {
+    const dir = makeTempDir();
+    // A ticket-first crash: the counter persisted (ticket 1) while no attempt
+    // record yet carries it. That is a legal state, never an error.
+    await fs.writeFile(
+      path.join(dir, 'seat-tickets.json'),
+      JSON.stringify([
+        {
+          schemaVersion: 1,
+          version: 1,
+          projectId: 'proj-sr5a',
+          role: 'first-pass',
+          ticket: 1,
+          revision: 1,
+          updatedAtIso: '2026-10-27T10:00:00.000Z',
+        },
+      ]),
+    );
+    const { io, stdout } = mockIo();
+    const code = await runCli(['--state-dir', dir, 'state', 'check'], io);
+    expect(code).toBe(0);
+    expect(stdout.join('')).toContain('seat-tickets.json: ok (1 record, schemaVersion 1)\n');
+  });
+});
