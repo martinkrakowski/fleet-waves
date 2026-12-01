@@ -235,10 +235,7 @@ type AttestStep<T> = { ok: true; value: T } | { ok: false; refuse: Record<string
 /** The pull request reference a run resolves to: by number, else by branch. */
 type RunPullRequestRef = Extract<PullRequestRef, { readonly kind: 'number' | 'branch' }>;
 
-/**
- * The PR fact reference for the run: by `prNumber` when numeric, else by the
- * run's/attempt's branch name; `null` when neither is usable.
- */
+/** The PR fact at the run's pull request reference. */
 function pullRequestRefOf(run: Record<string, unknown>, attempt: Record<string, unknown>): RunPullRequestRef | null {
   const prNumber = fieldOf(run, 'prNumber');
   if (typeof prNumber === 'number') {
@@ -248,25 +245,18 @@ function pullRequestRefOf(run: Record<string, unknown>, attempt: Record<string, 
   return branchName === null ? null : { kind: 'branch', branchName };
 }
 
-/**
- * The lane run, snapshotted before any field is read, with its latest
- * attempt id. A hostile run record (getter, Proxy, non-plain) is an invalid
- * record, not a tier answer; a genuinely absent run reads as not a Tier 2
- * run. The attempt list is read through `readBoundedDenseArray`, never
- * indexed directly: an accessor at the last index, a throwing Proxy, an
- * array hole, a foreign own key or an enormous length is refused as an
- * `invalid-record` in O(1) (the length/prototype pre-gate) without ever
- * invoking a getter, and the last element is read from the fresh dense copy
- * the helper returns.
- */
+/** The lane run step: the Tier 2 run record and its latest attempt id. */
 async function loadTier2Run(
   conductor: FleetCliRuntime['conductor'],
   runId: string,
 ): Promise<AttestStep<{ run: Record<string, unknown>; attemptId: string }>> {
   const invalidRecord = { outcome: 'refused', reason: 'invalid-record', runId } as const;
+  // The lane run, snapshotted before any field is read.
   const runRecord = await readPortSafely(() => conductor.laneRunRepository.get(runId));
   const run = safePlainSnapshot(runRecord);
   if (run === null) {
+    // A hostile run record (getter, Proxy, non-plain) is an invalid record,
+    // not a tier answer; a genuinely absent run reads as not a Tier 2 run.
     const refuse =
       runRecord === null || runRecord === undefined
         ? { outcome: 'refused', reason: 'not-tier-2', runId }
@@ -276,6 +266,12 @@ async function loadTier2Run(
   if (fieldOf(run, 'tier') !== 2) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'not-tier-2', runId } };
   }
+  // The attempt list is read through `readBoundedDenseArray`, never indexed
+  // directly: an accessor at the last index, a throwing Proxy, an array
+  // hole, a foreign own key or an enormous length is refused as an
+  // `invalid-record` in O(1) (the length/prototype pre-gate) without ever
+  // invoking a getter, and the last element is read from the fresh dense
+  // copy the helper returns.
   const attemptIds = readBoundedDenseArray(fieldOf(run, 'attemptIds'), MAX_RUN_ATTEMPT_IDS);
   const attemptIdValue = attemptIds === null || attemptIds.length === 0 ? undefined : attemptIds.array[attemptIds.length - 1];
   if (typeof attemptIdValue !== 'string' || attemptIdValue.trim() === '') {
@@ -284,22 +280,21 @@ async function loadTier2Run(
   return { ok: true, value: { run, attemptId: attemptIdValue } };
 }
 
-/**
- * The latest attempt and its collected artifacts. Only a collected attempt
- * has artifacts the conductor accepted: a running or ended-but-uncollected
- * attempt may carry a stale head, and attesting it would record a receipt
- * for a head that was never collected.
- */
+/** The attempt step: the latest attempt record and its collected head. */
 async function loadCollectedAttempt(
   execution: FleetCliRuntime['execution'],
   attemptId: string,
   runId: string,
 ): Promise<AttestStep<{ attempt: Record<string, unknown>; headSha: string }>> {
+  // The latest attempt and its collected artifacts.
   const attemptRecord = await readPortSafely(() => execution.attemptRepository.findAttemptById(attemptId));
   const attemptSnapshot = safePlainSnapshot(attemptRecord);
   if (attemptSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
+  // Only a collected attempt has artifacts the conductor accepted: a running
+  // or ended-but-uncollected attempt may carry a stale head, and attesting it
+  // would record a receipt for a head that was never collected.
   if (fieldOf(attemptSnapshot, 'state') !== 'collected') {
     return { ok: false, refuse: { outcome: 'refused', reason: 'attempt-not-collected', runId } };
   }
@@ -315,9 +310,7 @@ async function loadCollectedAttempt(
 }
 
 /**
- * The PR head must be the collected head. A null snapshot (getter, Proxy,
- * non-plain) is an invalid record, not a head answer; only a valid,
- * genuinely-not-found or head-differing record is a head mismatch.
+ * The PR head must be the collected head, as one attestation step.
  */
 async function verifyPullRequestHead(
   execution: FleetCliRuntime['execution'],
@@ -327,6 +320,9 @@ async function verifyPullRequestHead(
 ): Promise<AttestStep<undefined>> {
   const pullRequestRead = await readPortSafely(() => execution.forgeRead.readPullRequest({ ref }));
   const readSnapshot = safePlainSnapshot(pullRequestRead);
+  // A null snapshot (getter, Proxy, non-plain) is an invalid record, not a
+  // head answer; only a valid, genuinely-not-found or head-differing record
+  // is a head mismatch.
   if (readSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
@@ -344,17 +340,14 @@ async function verifyPullRequestHead(
   return { ok: true, value: undefined };
 }
 
-/**
- * The latest pre-merge review receipt at the exact head, returned for the
- * reviewer identity check. A null snapshot is an invalid record, not a
- * review verdict.
- */
+/** The pre-merge review step: the latest pre-merge receipt at the exact head. */
 async function loadPassedPreMergeReview(
   conductor: FleetCliRuntime['conductor'],
   attemptId: string,
   headSha: string,
   runId: string,
 ): Promise<AttestStep<{ receipt: Record<string, unknown> }>> {
+  // The latest pre-merge review receipt at the exact head.
   const reviewRead = await readPortSafely(() =>
     conductor.reviewRequest.findLatestReceiptOfKind({
       attemptId,
@@ -363,6 +356,7 @@ async function loadPassedPreMergeReview(
     }),
   );
   const reviewSnapshot = safePlainSnapshot(reviewRead);
+  // A null snapshot is an invalid record, not a review verdict.
   if (reviewSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
@@ -382,14 +376,16 @@ async function loadPassedPreMergeReview(
   return { ok: true, value: { receipt: receiptField.value } };
 }
 
-/** CI passed at the exact head. A null snapshot is an invalid record, not a CI verdict. */
+/** The CI step: CI must be green at the exact head. */
 async function verifyCiGreen(
   conductor: FleetCliRuntime['conductor'],
   headSha: string,
   runId: string,
 ): Promise<AttestStep<undefined>> {
+  // CI passed at the exact head.
   const ciRead = await readPortSafely(() => conductor.ciState.readHeadCiState({ headSha }));
   const ciSnapshot = safePlainSnapshot(ciRead);
+  // A null snapshot is an invalid record, not a CI verdict.
   if (ciSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
@@ -399,16 +395,13 @@ async function verifyCiGreen(
   return { ok: true, value: undefined };
 }
 
-/**
- * The acceptance assessment bound to the attempt, snapshotted before any
- * field is read. A hostile assessment or a not-found inspection is an
- * invalid record, never a receipt source.
- */
+/** The assessment step: the acceptance assessment bound to the attempt. */
 async function loadAcceptanceAssessment(
   evidence: FleetCliRuntime['evidence'],
   attemptId: string,
   runId: string,
 ): Promise<AttestStep<{ assessment: Record<string, unknown> }>> {
+  // The acceptance assessment bound to the attempt.
   const assessmentId = assessmentIdForAttempt(attemptId);
   const inspected = await readPortSafely(() => evidence.inspectAcceptanceEvidence.inspectAcceptanceEvidence({ assessmentId }));
   const inspectedSnapshot = safePlainSnapshot(inspected);
@@ -424,20 +417,14 @@ function reviewerUnavailable(runId: string): AttestStep<never> {
   return { ok: false, refuse: { outcome: 'refused', reason: 'reviewer-unavailable', runId } };
 }
 
-/**
- * The reviewer identity, with no fallback: a requested reviewer is named
- * exactly, and every reviewer must differ from the implementer's model
- * family. The use case compares the receipt's model with the assessment's
- * value exactly, so a value with surrounding whitespace can never be
- * recorded: it is refused here rather than rewritten and rejected
- * downstream. The recorded identity must be the one that performed the
- * passed pre-merge review.
- */
+/** The reviewer step: the receipt's reviewer identity, as one attestation step. */
 function resolveReviewerModel(
   assessment: Record<string, unknown>,
   receipt: Record<string, unknown>,
   runId: string,
 ): AttestStep<{ reviewerModel: string; implementerModel: string }> {
+  // The reviewer identity, with no fallback: a requested reviewer is named
+  // exactly, and every reviewer must differ from the implementer's model family.
   const implementerModel = fieldOf(assessment, 'implementerModel');
   if (typeof implementerModel !== 'string' || implementerModel.trim() === '') {
     return reviewerUnavailable(runId);
@@ -445,6 +432,9 @@ function resolveReviewerModel(
   const implementerFamily = underlyingModelFamily(implementerModel);
   const requestedReviewerModel = fieldOf(assessment, 'requestedReviewerModel');
   if (requestedReviewerModel !== undefined) {
+    // The use case compares the receipt's model with the assessment's value
+    // exactly, so a value with surrounding whitespace can never be recorded:
+    // it is refused here rather than rewritten and rejected downstream.
     if (
       typeof requestedReviewerModel !== 'string' ||
       requestedReviewerModel === '' ||
@@ -455,6 +445,7 @@ function resolveReviewerModel(
     if (isSameModelFamily(underlyingModelFamily(requestedReviewerModel), implementerFamily)) {
       return reviewerUnavailable(runId);
     }
+    // The recorded identity must be the one that performed the passed pre-merge review.
     if (fieldOf(receipt, 'reviewerModel') !== requestedReviewerModel) {
       return reviewerUnavailable(runId);
     }
@@ -471,10 +462,7 @@ function resolveReviewerModel(
   return { ok: true, value: { reviewerModel: preMergeReviewer, implementerModel } };
 }
 
-/**
- * The manual receipt written through the evidence use case. The use case's
- * own rejection reason is never echoed: fixed token only.
- */
+/** The record step: the manual receipt written through the evidence use case. */
 async function recordOwnerReceipt(
   evidence: FleetCliRuntime['evidence'],
   receipt: ReviewReceiptRecord,
@@ -490,6 +478,7 @@ async function recordOwnerReceipt(
   );
   const recordedSnapshot = safePlainSnapshot(recorded);
   if (recordedSnapshot === null || fieldOf(recordedSnapshot, 'outcome') !== 'recorded') {
+    // The use case's own rejection reason is never echoed: fixed token only.
     return { ok: false, refuse: { outcome: 'refused', reason: 'rejected', runId } };
   }
   return { ok: true, value: undefined };
