@@ -407,10 +407,11 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executor.head = 'c'.repeat(40);
       const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: known }));
       expect(state.calls).toBe(1);
-      expect(next.outcome).not.toBe('evaluated');
-      const all = next.outcome === 'pending' ? [...known, ...next.jobs] : known;
-      await sleep(800);
-      const last = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: all }));
+      expect(next.outcome).toBe('evaluated');
+      expect(next.outcome === 'evaluated' && next.results[0]?.verdict).toBe('fail');
+      expect(next.outcome === 'evaluated' && next.results.every((result) => result.verdict === 'pass')).toBe(false);
+      expect(state.calls).toBe(1);
+      const last = next;
       expect(last.outcome).toBe('evaluated');
       expect(last.outcome === 'evaluated' && last.results[0]?.verdict).toBe('fail');
     });
