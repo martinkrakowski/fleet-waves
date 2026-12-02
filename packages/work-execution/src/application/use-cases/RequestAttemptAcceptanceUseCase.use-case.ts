@@ -1178,7 +1178,10 @@ export class RequestAttemptAcceptanceUseCase
       // nothing was stored for them) would otherwise ask for a run whose
       // predecessor does not exist and be refused again on every resume.
       let grantedRun = requestedRun;
-      if (requestedRun >= 1) {
+      if (
+        requestedRun >= 1 &&
+        readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun).kind === 'none'
+      ) {
         let highestStored = -1;
         for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
           if (readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run).kind !== 'none') {
