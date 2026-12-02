@@ -18,6 +18,7 @@ export * from "./CommitSeatSelectionPort.in-port.js";
 export * from "./CompareScorecardPort.in-port.js";
 export * from "./DecideShadowMergePort.in-port.js";
 export * from "./DeclareLaneActivityPort.in-port.js";
+export * from "./DiagnoseInvariantFailurePort.in-port.js";
 export * from "./DispatchAttemptPort.in-port.js";
 export * from "./EnqueueMergePort.in-port.js";
 export * from "./EvaluateAttemptGatePort.in-port.js";

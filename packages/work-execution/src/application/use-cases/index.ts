@@ -24,6 +24,7 @@ export * from "./CompareScorecardUseCase.use-case.js";
 export * from "./conductor-driver-lease-keeper.js";
 export * from "./DecideShadowMergeUseCase.use-case.js";
 export * from "./DeclareLaneActivityUseCase.use-case.js";
+export * from "./DiagnoseInvariantFailureUseCase.use-case.js";
 export * from "./DispatchAttemptUseCase.use-case.js";
 export * from "./EnqueueMergeUseCase.use-case.js";
 export * from "./ExecuteAuthorizedForgeActionUseCase.use-case.js";
