@@ -683,6 +683,61 @@ describe('ReapLaneWorktreesUseCase', () => {
     expect(result.skipped).toEqual([]);
   });
 
+  it('stops after maxRemovals so a scheduled sweep stays bounded, and refuses an invalid bound', async () => {
+    const runC = 'run-01JB000000000000000000000C';
+    const attempts = [
+      attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts() }),
+      attemptFixture('wo-a', 'attempt-2', { worktreePath: '/tmp/wt-b', artifacts: sealedArtifacts() }),
+      attemptFixture('wo-a', 'attempt-3', { worktreePath: '/tmp/wt-c', artifacts: sealedArtifacts() }),
+    ];
+    const branchByPath = new Map<string, string>([
+      ['/tmp/wt-a', `fleet/${RUN_1}`],
+      ['/tmp/wt-b', `fleet/${RUN_2}`],
+      ['/tmp/wt-c', `fleet/${runC}`],
+    ]);
+    const build = () => {
+      const h = harness({
+        workOrders: [makeWorkOrder('wo-a')],
+        attempts,
+        runs: [
+          runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] }),
+          runRecord(RUN_2, 'wo-a', { attemptIds: ['attempt-2'] }),
+          runRecord(runC, 'wo-a', { attemptIds: ['attempt-3'] }),
+        ],
+        journalStates: new Map([
+          [RUN_1, 'merged'],
+          [RUN_2, 'merged'],
+          [runC, 'merged'],
+        ]),
+      });
+      h.workspace!.removeWorktree = async () => ({ outcome: 'removed', branchTip: COMMIT });
+      h.workspace!.inspectWorktreeForRemoval = async (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({ branch: branchByPath.get(request.worktreePath) ?? null }),
+      });
+      return h;
+    };
+    const bounded = await reap(build(), { dryRun: false, maxRemovals: 2 });
+    expect(bounded.removed).toHaveLength(2);
+    // A second pass finishes the rest: the bound defers, it never skips.
+    const dry = await reap(build(), { dryRun: true, maxRemovals: 1 });
+    expect(dry.removed).toHaveLength(1);
+    // Runs a previous sweep refused are passed over, so they cannot starve the rest.
+    const skipped = await reap(build(), { dryRun: true, skipRunIds: [RUN_1, RUN_2] });
+    expect(skipped.removed.map((e) => e.runId)).toEqual([runC]);
+    // A deadline already past starts no run; a bad deadline is refused.
+    const late = await reap(build(), { dryRun: true, deadlineAtMs: Date.now() - 1 });
+    expect(late.removed).toHaveLength(0);
+    await expect(
+      build().useCase.reapLaneWorktrees({ dryRun: true, deadlineAtMs: 'x' as never }),
+    ).resolves.toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    for (const bad of [0, -1, 1.5, 1001, '2']) {
+      await expect(
+        build().useCase.reapLaneWorktrees({ dryRun: true, maxRemovals: bad as never }),
+      ).resolves.toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+  });
+
   it('reports a failed post-removal journal append per removal and continues the scan', async () => {
     const h = harness({
       workOrders: [makeWorkOrder('wo-a')],

@@ -390,7 +390,15 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       return records;
     };
 
+    const maxRemovals = request.maxRemovals ?? Number.POSITIVE_INFINITY;
+    const skipRunIds = new Set<string>(request.skipRunIds ?? []);
     for (const run of runs) {
+      if (removed.length >= maxRemovals || (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs)) {
+        break;
+      }
+      if (skipRunIds.has(run.runId)) {
+        continue;
+      }
       try {
         const evaluation = await evaluateRunCandidate({
           deps,
@@ -666,6 +674,24 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
   }
   const forceUnsealed = snap['forceUnsealed'];
   if (forceUnsealed !== undefined && typeof forceUnsealed !== 'boolean') {
+    return 'invalid-request';
+  }
+  const maxRemovals = snap['maxRemovals'];
+  if (
+    maxRemovals !== undefined &&
+    (typeof maxRemovals !== 'number' || !Number.isSafeInteger(maxRemovals) || maxRemovals < 1 || maxRemovals > 1000)
+  ) {
+    return 'invalid-request';
+  }
+  const skipRunIds = snap['skipRunIds'];
+  if (
+    skipRunIds !== undefined &&
+    (!Array.isArray(skipRunIds) || skipRunIds.length > 4096 || skipRunIds.some((id) => typeof id !== 'string'))
+  ) {
+    return 'invalid-request';
+  }
+  const deadlineAtMs = snap['deadlineAtMs'];
+  if (deadlineAtMs !== undefined && (typeof deadlineAtMs !== 'number' || !Number.isFinite(deadlineAtMs))) {
     return 'invalid-request';
   }
   const nowIso = snap['nowIso'];
