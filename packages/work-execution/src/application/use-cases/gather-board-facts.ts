@@ -40,6 +40,8 @@ import type {
   BoardForgeObservationFact,
   BoardFacts,
   BoardLinkConflictFact,
+  BoardPullRequestLinkFact,
+  LaneRef,
   BoardOwnerItemFact,
   BoardProjectFact,
   BoardQuestionFact,
@@ -144,6 +146,42 @@ function refusalReason(outcome: unknown): SourceReadingReason {
     // fall through to unavailable
   }
   return 'unavailable';
+}
+
+/**
+ * A planless link or conflict names the work order's own laneId in its project;
+ * the board resolves by work-order id, so map it to the real id, and leave the
+ * record unlinked (dropped) when no readable work order has that lane.
+ */
+function resolveLane(lane: LaneRef, workOrders: readonly BoardWorkOrderFact[]): LaneRef | null {
+  if (lane.kind !== 'work-order') return lane;
+  const match = workOrders.find((wo) => wo.projectId === lane.projectId && wo.laneId === lane.workOrderId);
+  return match === undefined ? null : { kind: 'work-order', projectId: lane.projectId, workOrderId: match.id };
+}
+
+function resolveLinks(
+  links: readonly BoardPullRequestLinkFact[],
+  workOrders: readonly BoardWorkOrderFact[],
+): BoardPullRequestLinkFact[] {
+  const out: BoardPullRequestLinkFact[] = [];
+  for (const link of links) {
+    const lane = resolveLane(link.lane, workOrders);
+    if (lane !== null) out.push({ ...link, lane });
+  }
+  return out;
+}
+
+function resolveConflicts(
+  conflicts: readonly BoardLinkConflictFact[],
+  workOrders: readonly BoardWorkOrderFact[],
+): BoardLinkConflictFact[] {
+  const out: BoardLinkConflictFact[] = [];
+  for (const conflict of conflicts) {
+    const linkedLane = resolveLane(conflict.linkedLane, workOrders);
+    const refusedLane = resolveLane(conflict.refusedLane, workOrders);
+    if (linkedLane !== null && refusedLane !== null) out.push({ ...conflict, linkedLane, refusedLane });
+  }
+  return out;
 }
 
 function readingOf(source: BoardSource, nowIso: string): SourceReading {
@@ -296,8 +334,8 @@ export async function gatherBoardFacts(
     attempts: attemptsOutcome.facts,
     runs: runsOutcome.facts,
     declarations: declarationsOutcome.facts,
-    links: prLinksOutcome.facts,
-    linkConflicts: linkConflictsOutcome.facts,
+    links: resolveLinks(prLinksOutcome.facts, workOrdersOutcome.facts),
+    linkConflicts: resolveConflicts(linkConflictsOutcome.facts, workOrdersOutcome.facts),
     merges: mergeRecordsOutcome.facts,
     // No merge-integrity store exists yet; the board receives none until one does.
     mergeIntegrity: [],
@@ -330,8 +368,20 @@ async function readRuns(
     // The latest attempt per work order (the gather pass' own attempt facts)
     // is each run's seat and model, oldest last in record order.
     const latestByWorkOrder = new Map<string, { seatRole: SeatPlanRole | null; model: string | null }>();
+    // Explicitly the newest by creation instant, then fix number, never by list order.
+    const newest = new Map<string, BoardAttemptFact>();
     for (const attempt of attemptFacts) {
-      latestByWorkOrder.set(attempt.workOrderId, { seatRole: attempt.seatRole, model: attempt.model });
+      const held = newest.get(attempt.workOrderId);
+      if (
+        held === undefined ||
+        attempt.createdAtIso > held.createdAtIso ||
+        (attempt.createdAtIso === held.createdAtIso && attempt.fixNumber > held.fixNumber)
+      ) {
+        newest.set(attempt.workOrderId, attempt);
+      }
+    }
+    for (const [workOrderId, attempt] of newest) {
+      latestByWorkOrder.set(workOrderId, { seatRole: attempt.seatRole, model: attempt.model });
     }
     const facts: BoardRunFact[] = [];
     for (const record of records) {
@@ -447,18 +497,19 @@ async function readQuestions(
   }
 }
 
-/** The attention stub: present and answering is a read; throwing is unavailable. */
+/** The attention stub: it has no contract yet, so it is never a read; throwing is typed. */
 async function readAttention(
   deps: GatherBoardFactsDependencies,
-  nowIso: string,
+  _nowIso: string,
 ): Promise<SourceOutcome<never>> {
   const attention = deps.attention;
   if (attention === undefined) {
     return { reading: notRead('attention', 'not-configured'), facts: [] };
   }
   try {
+    // No attention contract exists yet: an answer is never a read. The reader still runs so a throw is typed.
     await attention();
-    return { reading: readingOf('attention', nowIso), facts: [] };
+    return { reading: notRead('attention', 'not-configured'), facts: [] };
   } catch (error: unknown) {
     return { reading: notRead('attention', errorReason(error)), facts: [] };
   }

@@ -188,7 +188,7 @@ const CONFLICT_RECORD: PullRequestLinkConflictRecord = {
   repository: 'example-repo',
   number: 7,
   linkedLane: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
-  refusedLane: { projectId: PROJECT_ID, planId: null, laneId: 'wo-2' },
+  refusedLane: { projectId: PROJECT_ID, planId: null, laneId: 'A1' },
   recordedAtIso: NOW,
 };
 
@@ -526,7 +526,8 @@ describe('ReadWorkBoardUseCase', () => {
     expect(result.outcome).toBe('read');
     if (result.outcome !== 'read') return;
     expectCompleteSources(result.board.sources);
-    expect(result.board.complete).toBe(true);
+    // attention has no contract yet, so it is never a read and the board is never complete.
+    expect(result.board.complete).toBe(false);
     expect(result.board.readAtIso).toBe(NOW);
     expect(result.board.lanes.some((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`)).toBe(true);
     expect(result.board.ownerItems.some((entry) => entry.id === 'item-example-1')).toBe(true);
@@ -610,8 +611,10 @@ describe('ReadWorkBoardUseCase', () => {
     const result = await useCase.readWorkBoard({ slotBudget: 4 });
     expect(result.outcome).toBe('read');
     if (result.outcome !== 'read') return;
-    // every source is wired, including the stubbed attention and forge-observation readers.
-    expect(result.board.complete).toBe(true);
+    // every other source is wired; attention has no contract yet and stays not-read.
+    expect(result.board.complete).toBe(false);
+    expect(readingOf(result.board.sources, 'attention')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+    expect(result.board.lanes.some((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`)).toBe(true);
     const minimal = new ReadWorkBoardUseCase({
       plans: completeDeps().plans,
       workOrders: completeDeps().workOrders,
@@ -631,8 +634,36 @@ describe('ReadWorkBoardUseCase', () => {
     const deps = completeDeps() as Record<string, unknown>;
     expect('forgeRead' in deps).toBe(false);
     expect('forge' in deps).toBe(false);
-    const useCase = new ReadWorkBoardUseCase(completeDeps());
-    expect(useCase).toBeDefined();
+    // Without the injected observation reader the board has no forge facts and says so.
+    const withoutForge: ReturnType<typeof completeDeps> = { ...completeDeps(), forgeObservations: undefined as never };
+    delete (withoutForge as { forgeObservations?: unknown }).forgeObservations;
+    const facts = await gatherBoardFacts(withoutForge, { nowIso: NOW, slotBudget: 4 });
+    expect(facts.forgeObservations).toEqual([]);
+    expect(readingOf(facts.sources, 'forge-observation')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+  });
+
+  it('takes the run seat and model from the newest attempt whatever the list order', async () => {
+    const older = { ...ATTEMPT_RECORD, id: 'att-old', createdAtIso: '2026-10-26T09:00:00.000Z', seatSelection: { ...ATTEMPT_RECORD.seatSelection, model: 'model-old' } } as AttemptRecord;
+    const newer = { ...ATTEMPT_RECORD, id: 'att-new', kind: 'fix' as const, fixNumber: 1, createdAtIso: '2026-10-27T09:00:00.000Z', seatSelection: { ...ATTEMPT_RECORD.seatSelection, model: 'model-new' } } as AttemptRecord;
+    for (const order of [[newer, older], [older, newer]]) {
+      const facts = await gatherBoardFacts(
+        { ...completeDeps(), attempts: { listAllAttempts: async () => order } },
+        { nowIso: NOW, slotBudget: 4 },
+      );
+      expect(facts.runs[0]?.model).toBe('model-new');
+    }
+  });
+
+  it('maps a planless link and conflict to the real work-order id and drops one with no work order', async () => {
+    const planless = { ...LINK_RECORD, planId: null, laneId: 'A1' } as PullRequestLinkRecord;
+    const orphan = { ...LINK_RECORD, number: 8, planId: null, laneId: 'no-such-lane' } as PullRequestLinkRecord;
+    const facts = await gatherBoardFacts(
+      { ...completeDeps(), plans: { ...completeDeps().plans, listPullRequestLinks: async () => [planless, orphan] } },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(facts.links).toEqual([
+      { repository: 'example-repo', number: 7, lane: { kind: 'work-order', projectId: PROJECT_ID, workOrderId: 'wo-1' }, linkedAtIso: NOW },
+    ]);
   });
 });
 

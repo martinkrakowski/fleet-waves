@@ -220,7 +220,12 @@ describe('mapProjectProfileToFact', () => {
     expect(mapProjectProfileToFact(null).ok).toBe(false);
     expect(mapProjectProfileToFact([]).ok).toBe(false);
     expect(mapProjectProfileToFact('profile').ok).toBe(false);
-    expect(mapProjectProfileToFact({ projectId: 'p', repository: 'r', status: 'active' }).ok).toBe(false);
+    expect(mapProjectProfileToFact({ projectId: 'p', repository: 'r', maxConcurrentLanes: 2 }).ok).toBe(false);
+    // An absent or null cap is an uncapped project, not a read failure.
+    expect(mapProjectProfileToFact({ projectId: 'p', repository: 'r', status: 'active' })).toEqual({
+      ok: true, fact: { projectId: 'p', repository: 'r', maxConcurrentLanes: null, status: 'active' },
+    });
+    expect(mapProjectProfileToFact({ projectId: 'p', repository: 'r', maxConcurrentLanes: null, status: 'active' }).ok).toBe(true);
   });
 
   it('skips an invalid maxConcurrentLanes, an unknown status and a throwing getter', () => {
@@ -428,7 +433,7 @@ describe('mapPullRequestLinkToFact', () => {
     });
   });
 
-  it('maps a work-order lane when planId is null', () => {
+  it('maps a planless link to a provisional work-order lane keyed by its laneId (the gatherer resolves the real id)', () => {
     const result = mapPullRequestLinkToFact({ ...LINK_RECORD, planId: null });
     expect(result.ok).toBe(true);
     if (result.ok) {

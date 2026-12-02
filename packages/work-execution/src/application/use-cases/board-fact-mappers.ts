@@ -234,8 +234,10 @@ export function mapProjectProfileToFact(record: unknown): FactMapping<BoardProje
     if (!repository.present || !isNonEmptyString(repository.value)) {
       return fail(repository.present ? 'invalid-field-type' : 'missing-required-field');
     }
-    if (!maxConcurrentLanes.present || !isFiniteInteger(maxConcurrentLanes.value) || (maxConcurrentLanes.value as number) < 1) {
-      return fail(maxConcurrentLanes.present ? 'invalid-field-type' : 'missing-required-field');
+    // Absent, undefined or null means the profile declares no cap (uncapped); a present value must be a positive integer.
+    const capDeclared = maxConcurrentLanes.present && maxConcurrentLanes.value !== undefined && maxConcurrentLanes.value !== null;
+    if (capDeclared && (!isFiniteInteger(maxConcurrentLanes.value) || (maxConcurrentLanes.value as number) < 1)) {
+      return fail('invalid-field-type');
     }
     if (!status.present || (status.value !== 'active' && status.value !== 'retired')) {
       return fail(status.present ? 'invalid-field-type' : 'missing-required-field');
@@ -245,7 +247,7 @@ export function mapProjectProfileToFact(record: unknown): FactMapping<BoardProje
       fact: {
         projectId: projectId.value,
         repository: repository.value,
-        maxConcurrentLanes: maxConcurrentLanes.value as number,
+        maxConcurrentLanes: capDeclared ? (maxConcurrentLanes.value as number) : null,
         status: status.value as 'active' | 'retired',
       },
     };
