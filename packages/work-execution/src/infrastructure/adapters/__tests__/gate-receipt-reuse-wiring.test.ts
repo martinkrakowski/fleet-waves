@@ -1,5 +1,6 @@
 // KS2c: the gate reuses a recorded receipt when every key component is equal, with the real store and the real readers.
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 import {
@@ -9,6 +10,7 @@ import {
 } from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import { GateReceiptReuseAdapter } from '../GateReceiptReuseAdapter.adapter.js';
+import { WORKTREE_ROUND_SCRIPT } from '../WorktreeProbeBatch.helper.js';
 import type {
   FindGateReceiptResult,
   GateReceiptReusePort,
@@ -42,6 +44,10 @@ interface Call {
   readonly options: CommandRunOptions | undefined;
 }
 
+const LOCK_DIGEST = 'e'.repeat(64);
+const record = (tag: string, rc: number, text: string): string =>
+  `${tag} ${rc} ${Buffer.byteLength(text, 'utf8')} ${Buffer.from(text, 'utf8').toString('base64')}\n`;
+
 /** Answers git, the four version probes, `cat turbo.json`, `printenv` and the gate command itself. */
 class ScriptedExecutor implements CommandExecutorPort {
   readonly calls: Call[] = [];
@@ -66,6 +72,9 @@ class ScriptedExecutor implements CommandExecutorPort {
       throw new Error('executor crashed');
     }
     this.calls.push({ argv, options });
+    if (argv[0] === 'sh' && argv[1] === '-c') {
+      return this.batchRound(argv);
+    }
     const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
     // A receipt-input probe runs inside the worktree through the `cd` wrapper:
     // its real command starts after the `--` that ends env's options.
@@ -116,6 +125,51 @@ class ScriptedExecutor implements CommandExecutorPort {
     const name = (rest[0] === '/usr/bin/env' ? rest[4] : rest[0]) ?? '';
     this.gateRuns.push(name);
     return { exitCode: this.gateExit[name] ?? 0, signal: null, stdout: '', stderr: '' };
+  }
+
+  /** The batched receipt-input rounds (PF1), answered from the same fixtures the per-call probes used. */
+  private batchRound(argv: readonly string[]): CommandRunResult {
+    const reply = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+    const failing = (probe: string): boolean => this.failingProbes.has(probe);
+    const args = argv.slice(4);
+    if (argv[2] === WORKTREE_ROUND_SCRIPT) {
+      const [, , expectedLock, expectedTurbo, , , candidate] = args;
+      let out = record('TR', candidate === '-' ? 1 : 0, this.treeHash + '\n');
+      out += record('HD', 0, HEAD + '\n');
+      out += record('LK', 0, LOCK_DIGEST);
+      if (expectedLock === LOCK_DIGEST) {
+        out += record('TH', 0, '');
+      } else {
+        const version = (tag: string, key: string, probe: string): string =>
+          failing(probe) ? record(tag, 1, '') : record(tag, 0, (this.versions[key] ?? '') + '\n');
+        out += version('YV', 'yarn', 'yarn --version');
+        out += version('HV', HEXAGEN_BIN, HEXAGEN_BIN + ' --version');
+        out += version('TV', TURBO_BIN, TURBO_BIN + ' --version');
+      }
+      const turbo = this.turboJson;
+      const turboProbe = 'cat ' + join(WORKTREE, 'turbo.json');
+      if (turbo === null || failing(turboProbe)) {
+        out += record('TD', 1, '') + record('TJ', 1, '');
+      } else {
+        const digest = createHash('sha256').update(turbo).digest('hex');
+        out += record('TD', 0, digest);
+        out += expectedTurbo === HEAD + ':' + digest ? record('TX', 0, '') : record('TJ', 0, turbo);
+      }
+      return reply(out + 'END\n');
+    }
+    const [want, ...names] = args;
+    let out = '';
+    if (want === 'node') {
+      out += failing('node --version') ? record('NV', 1, '') : record('NV', 0, (this.versions['node'] ?? '') + '\n');
+    }
+    for (const name of names) {
+      const value = this.hostValues[name];
+      out +=
+        failing('printenv ' + name) ? record('EV', 2, '')
+        : value === undefined ? record('EV', 1, '')
+        : record('EV', 0, value + '\n');
+    }
+    return reply(out + 'END\n');
   }
 }
 
@@ -385,9 +439,11 @@ describe('gate receipt reuse wiring (KS2c)', () => {
     await adapterOver(executor, new SpyStore()).evaluateGatePredicates(requestWith([GATE]));
     const probes = executor.calls.filter((call) => {
       const inner = call.argv[0] === '/usr/bin/env' && call.argv[1] === '-C' ? call.argv.slice(4) : call.argv;
-      return inner[1] === '--version' || inner[0] === 'cat' || inner[0] === 'printenv';
+      return call.argv[0] === 'sh' || inner[1] === '--version' || inner[0] === 'cat' || inner[0] === 'printenv';
     });
-    expect(probes).toHaveLength(6);
+    // PF1: one round for the worktree and one for the host, instead of six probes.
+    expect(probes).toHaveLength(2);
+    expect(probes.every((call) => call.argv[0] === 'sh')).toBe(true);
     for (const call of probes) {
       expect(typeof call.options?.timeoutMs).toBe('number');
       expect(typeof call.options?.maxBufferBytes).toBe('number');
@@ -401,6 +457,17 @@ describe('gate receipt reuse wiring (KS2c)', () => {
     const results = commandResults(await adapterOver(slow, store).evaluateGatePredicates(requestWith([GATE])));
     expect(slow.gateRuns).toEqual(['gate-a']);
     expect(results[0]?.detail).toBe('exit 0');
+  });
+
+  it('serves a second evaluation of the same worktree from one round and no host round (PF1)', async () => {
+    const executor = new ScriptedExecutor();
+    const adapter = adapterOver(executor, new SpyStore());
+    await adapter.evaluateGatePredicates(requestWith([GATE]));
+    const rounds = (): number => executor.calls.filter((call) => call.argv[0] === 'sh').length;
+    expect(rounds()).toBe(2);
+    await adapter.evaluateGatePredicates(requestWith([GATE]));
+    expect(rounds()).toBe(3);
+    expect(executor.calls.some((call) => call.argv[0] === '/usr/bin/env')).toBe(false);
   });
 
   it('records one receipt per key', async () => {
