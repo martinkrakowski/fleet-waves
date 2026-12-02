@@ -50,6 +50,39 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
+  it('sends the policy unchanged-debounce (default 360) and the verdict history to the doctor', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const withHistory = async (): Promise<RunInvariantChecksResult> => ({
+      outcome: 'ok',
+      exitCode: 1,
+      results: results({ INV3: 'fail' }),
+      verdictHistory: { INV3: ['ok', 'fail'] },
+    });
+    const doctor = async (request: DiagnoseInvariantFailureRequest) => {
+      seen.push(request);
+      return COMPLETED;
+    };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: withHistory, doctor });
+    expect(seen[0].unchangedDebounceMinutes).toBe(360);
+    expect(seen[0].verdictHistoryByInvariant).toEqual({ INV3: ['ok', 'fail'] });
+    const loaded = { status: 'loaded', installation: { policy: { sentinel: { invariants: { doctorUnchangedDebounceMinutes: 90 } } } } };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: withHistory, doctor, loadInstallation: () => loaded as never });
+    expect(seen[1].unchangedDebounceMinutes).toBe(90);
+  });
+
+  it('omits the history field when the run has none', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: run({ INV3: 'fail' }),
+      doctor: async (request) => {
+        seen.push(request);
+        return COMPLETED;
+      },
+    });
+    expect('verdictHistoryByInvariant' in seen[0]).toBe(false);
+  });
+
   it('asks the doctor about a failed check, prints its counts and keeps the invariant exit code', async () => {
     const seen: DiagnoseInvariantFailureRequest[] = [];
     const c = capture();

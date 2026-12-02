@@ -243,6 +243,7 @@ const fullV2File = {
         seatMinSample: 12,
         missingJobGraceMinutes: 3,
         blindAfterRuns: 8,
+        doctorUnchangedDebounceMinutes: 720,
       },
     },
     merge: {

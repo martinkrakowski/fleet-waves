@@ -209,13 +209,15 @@ describe('shouldTriggerDoctorDiagnosis', () => {
     expect(shouldTriggerDoctorDiagnosis(params([]), isProxy)).toEqual({ ok: true, trigger: true, reason: 'due' });
   });
 
-  it('debounces the same invariant and digest inside the default 30 minute window', () => {
+  it('debounces the same invariant and digest inside the window', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(10)]), isProxy)).toEqual({ ok: true, trigger: false, reason: 'debounced' });
   });
 
-  it('is due again at exactly the window edge and after it', () => {
-    expect(shouldTriggerDoctorDiagnosis(params([finding(30)]), isProxy)).toMatchObject({ trigger: true });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(31)]), isProxy)).toMatchObject({ trigger: true });
+  it('is due again at exactly the normal window edge and after it for a changed digest', () => {
+    const other = { evidenceDigest: '0000000000000000' };
+    expect(shouldTriggerDoctorDiagnosis(params([finding(29, other)]), isProxy)).toMatchObject({ trigger: false });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(30, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(31, other)]), isProxy)).toMatchObject({ trigger: true });
   });
 
   it('is not debounced by another invariant or a future-dated finding', () => {
@@ -246,8 +248,9 @@ describe('shouldTriggerDoctorDiagnosis', () => {
   });
 
   it('honours a configured window and a zero window', () => {
-    expect(shouldTriggerDoctorDiagnosis(params([finding(50)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: false });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(0)], { debounceMinutes: 0 }), isProxy)).toMatchObject({ trigger: true });
+    const other = { evidenceDigest: '0000000000000000' };
+    expect(shouldTriggerDoctorDiagnosis(params([finding(50, other)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: false });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(0, other)], { debounceMinutes: 0 }), isProxy)).toMatchObject({ trigger: true });
   });
 
   it('refuses a bad debounce window with invalid-debounce-window', () => {

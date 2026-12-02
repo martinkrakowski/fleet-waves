@@ -111,6 +111,15 @@ describe('policy.sentinel (invariant thresholds)', () => {
     });
   });
 
+  it('resolves a configured doctor unchanged-debounce and defaults it to 6 hours', () => {
+    const parsed = parseInstallation(withSentinel({ invariants: { doctorUnchangedDebounceMinutes: 720 } }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const policy = (parsed.installation as { policy?: unknown }).policy;
+    expect(resolveSentinelPolicy(policy).invariants.doctorUnchangedDebounceMinutes).toBe(720);
+    expect(resolveSentinelPolicy(undefined).invariants.doctorUnchangedDebounceMinutes).toBe(360);
+  });
+
   it('accepts an empty block and an empty invariants block', () => {
     expect(readSentinelPolicyBlock({})).toEqual({ ok: true, policy: {} });
     expect(readSentinelPolicyBlock({ invariants: {} })).toEqual({ ok: true, policy: { invariants: {} } });
