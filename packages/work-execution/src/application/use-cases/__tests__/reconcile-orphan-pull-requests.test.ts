@@ -261,7 +261,7 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     expect(s.mark.requests).toHaveLength(MAX_MARKS_PER_PASS);
   });
 
-  it('a hung store read is abandoned at the deadline, holds the guard until it settles and writes nothing late', async () => {
+  it('a hung store read is abandoned at the deadline, ends the body at the deadline, frees the guard and writes nothing late', async () => {
     let release: () => void = () => undefined;
     let hang = true;
     const notice = new FakeNotice();
@@ -284,11 +284,11 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     });
     expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'unavailable', reason: 'deadline' });
     hang = false;
-    expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'skipped', reason: 'in-flight' });
-    release();
+    // The read raced the cancellation, so the body ended at the deadline and the guard is free
+    // even though the hung read never answered.
     await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
     expect(mark.requests).toEqual([]);
-    // Settled: the guard is free and the next pass completes.
     expect(await uc.reconcileOrphanPullRequests({ force: true })).toMatchObject({ outcome: 'completed' });
   });
 

@@ -461,6 +461,8 @@ describe('conductor reap --worktrees against real git (C2\')', () => {
     const { stdout: headOut } = await execGit(['rev-parse', 'HEAD'], clonePath);
     const head = headOut.trim();
     await fs.mkdir(worktreeRoot);
+    // The clone's default ref, as a fetched clone has it: the archive step compares against it.
+    await execGit(['update-ref', 'refs/remotes/origin/main', head], clonePath);
     await execGit(['worktree', 'add', '-b', `fleet/${RUN_ID}`, worktreePath, head], clonePath);
     await fs.appendFile(path.join(clonePath, '.git', 'info', 'exclude'), '\n.lane/\n', 'utf8');
 
@@ -839,6 +841,8 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
     await execGit(['commit', '-m', 'initial commit'], clonePath);
     const head = (await execGit(['rev-parse', 'HEAD'], clonePath)).stdout.trim();
     await fs.mkdir(worktreeRoot);
+    // The clone's default ref, as a fetched clone has it: the archive step compares against it.
+    await execGit(['update-ref', 'refs/remotes/origin/main', head], clonePath);
     await execGit(['worktree', 'add', '-b', `fleet/${RUN_ID}`, worktreePath, head], clonePath);
     await fs.appendFile(path.join(clonePath, '.git', 'info', 'exclude'), '\n.lane/\n', 'utf8');
     await fs.mkdir(path.join(worktreePath, '.lane'));

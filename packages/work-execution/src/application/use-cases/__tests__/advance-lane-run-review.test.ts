@@ -2126,6 +2126,48 @@ describe('review cause codes reach the run journal (RV2)', () => {
     expect(runningHarness.reviewRequests).toHaveLength(0);
     expect(await runningHarness.runJournal.listForRun(RUN_ID)).toHaveLength(1);
   });
+
+  it('RV4: a running session whose id does not match the collected attempt is not aborted', async () => {
+    const collected = { ...collectedAttempt(), sessionId: 'session-recorded' };
+    const harness = await makeHarness(runRecord(), [collected]);
+    await conduct(harness, 'brief-check', NOW);
+
+    let inspectCalls = 0;
+    let abortCalls = 0;
+    const deps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      runnerForAttempt: {
+        runnerForAttempt: () => ({
+          ok: true,
+          runner: {
+            inspectWorktreeRun: async () => {
+              inspectCalls += 1;
+              return { state: 'running', sessionId: 'session-other' };
+            },
+            abortWorktreeRun: async () => {
+              abortCalls += 1;
+              return { outcome: 'aborted', endedAtIso: LATER };
+            },
+          } as never,
+        }),
+      },
+    };
+    harness.setJournalBaseline((await harness.runJournal.listForRun(RUN_ID)).length);
+    const useCase = new AdvanceLaneRunUseCase(deps);
+    const result = await useCase.advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+
+    // A mismatched session id on a running worktree session is a fact worth
+    // recording, not an abort trigger: the review proceeds instead.
+    expect(result).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+    expect(inspectCalls).toBe(1);
+    expect(abortCalls).toBe(0);
+    expect(harness.reviewRequests).toHaveLength(1);
+  });
 });
 
 describe('transport no-receipt budget exemption and unreachable bound (U3 / F189)', () => {

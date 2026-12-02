@@ -207,13 +207,16 @@ class FakeArtifactPort {
 class FakeGatePredicatePort implements GatePredicatePort {
   readonly requests: EvaluateGatePredicatesRequest[] = [];
 
-  constructor(private readonly result: EvaluateGatePredicatesResult) {}
+  constructor(
+    private readonly result: EvaluateGatePredicatesResult,
+    private readonly later: readonly EvaluateGatePredicatesResult[] = [],
+  ) {}
 
   async evaluateGatePredicates(
     request: EvaluateGatePredicatesRequest,
   ): Promise<EvaluateGatePredicatesResult> {
     this.requests.push(request);
-    return this.result;
+    return this.later[this.requests.length - 2] ?? this.result;
   }
 }
 
@@ -720,7 +723,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(refused).toEqual({
       verdict: 'unknown',
       reason:
-        'Unknown: gate run 1 requires a stored congested or failed gate run 0 for head ' + HEAD_SHA,
+        'Unknown: gate run 1 requires a stored congested, unknown or failed gate run 0 for head ' + HEAD_SHA,
     });
 
     // A passed run 0 is stored: run 2 is refused because run 1 is not stored,
@@ -747,10 +750,124 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(refused).toEqual({
       verdict: 'unknown',
       reason:
-        'Unknown: gate run 1 requires a stored congested or failed gate run 0 for head ' + HEAD_SHA,
+        'Unknown: gate run 1 requires a stored congested, unknown or failed gate run 0 for head ' + HEAD_SHA,
     });
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
+  });
+
+  // H30: a first non-pass that is `unknown` and not congestion (a diff-check
+  // I/O error, a no-exit-code timeout, an ssh failure) is transient
+  // infrastructure. It must not seal the head: an explicit run n grants a re-run.
+  const UNKNOWN_NOT_CONGESTED: EvaluateGatePredicatesResult = {
+    outcome: 'evaluated',
+    results: [
+      PASS_RESULTS[0],
+      { name: 'diff-check', kind: 'diff-check', verdict: 'unknown', exitCode: null, durationMs: 1, detail: 'I/O error' },
+      {
+        name: 'command 1: corepack yarn build',
+        kind: 'command',
+        verdict: 'skipped',
+        exitCode: null,
+        durationMs: 0,
+        detail: 'not run: an earlier predicate did not pass',
+      },
+    ],
+  };
+
+  it('re-runs the gate as run 1 after a stored non-congested UNKNOWN run 0 (H30)', async () => {
+    const gate = new FakeGatePredicatePort(UNKNOWN_NOT_CONGESTED, [EVALUATED_ALL_PASS]);
+    const { deps, journal } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    const run0 = await useCase.evaluateAttemptGate(gateRequest());
+    expect(run0.verdict).toBe('unknown');
+    expect(run0.verdict === 'unknown' && run0.congested).toBeUndefined();
+
+    const run1 = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
+    expect(run1.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(2);
+    expect(journal.entries.some((entry) => entry.id.includes('/g1'))).toBe(true);
+
+    // The omitted run now reads the highest stored run: the retry's pass.
+    const latest = await useCase.evaluateAttemptGate(gateRequest());
+    expect(latest.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(2);
+  });
+
+  it('does not re-run after a FAILED run 0 and a FAILED run 1 on the same head (H30)', async () => {
+    const failing: EvaluateGatePredicatesResult = {
+      outcome: 'evaluated',
+      results: [
+        PASS_RESULTS[0],
+        { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'bad diff' },
+        {
+          name: 'command 1: corepack yarn build',
+          kind: 'command',
+          verdict: 'skipped',
+          exitCode: null,
+          durationMs: 0,
+          detail: 'not run: an earlier predicate did not pass',
+        },
+      ],
+    };
+    const gate = new FakeGatePredicatePort(failing);
+    const { deps } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    expect((await useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('failed');
+    // The one failed-run retry of GD1 runs; a further run is refused.
+    expect((await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }))).verdict).toBe('failed');
+    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
+    expect(refused.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(2);
+  });
+
+  it('fail, then unknown, then fail on one head: no run is granted after the second failure (H30)', async () => {
+    const failing: EvaluateGatePredicatesResult = {
+      outcome: 'evaluated',
+      results: [
+        PASS_RESULTS[0],
+        { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'bad diff' },
+        {
+          name: 'command 1: corepack yarn build',
+          kind: 'command',
+          verdict: 'skipped',
+          exitCode: null,
+          durationMs: 0,
+          detail: 'not run: an earlier predicate did not pass',
+        },
+      ],
+    };
+    // run 0 fails; run 1 is unknown; run 2 fails again.
+    const gate = new FakeGatePredicatePort(failing, [UNKNOWN_NOT_CONGESTED, failing]);
+    const { deps } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    expect((await useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('failed');
+    expect((await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }))).verdict).toBe('unknown');
+    expect((await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }))).verdict).toBe('failed');
+    // Two failed runs now exist at this head: a third is refused, so unknowns in between
+    // never extend the failed-run allowance beyond GD1's one retry.
+    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 3 }));
+    expect(refused.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(3);
+  });
+
+  it('respects the run cap on repeated unknown runs and refuses run 10 (H30)', async () => {
+    const gate = new FakeGatePredicatePort(UNKNOWN_NOT_CONGESTED);
+    const { deps } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    expect((await useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('unknown');
+    for (let run = 1; run <= 9; run += 1) {
+      const verdict = await useCase.evaluateAttemptGate(gateRequest({ gateRun: run }));
+      expect(verdict.verdict).toBe('unknown');
+    }
+    expect(gate.requests).toHaveLength(10);
+    const beyond = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 10 }));
+    expect(beyond).toEqual({ verdict: 'unknown', reason: 'Unknown: gate run 10 is out of range' });
+    expect(gate.requests).toHaveLength(10);
   });
 
   // GD1: a stored FAILED run 0 grants its one retry run — the gate runs once
@@ -801,7 +918,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(refused2).toEqual({
       verdict: 'unknown',
       reason:
-        'Unknown: gate run 2 requires a stored congested or failed gate run 1 for head ' + HEAD_SHA,
+        'Unknown: gate run 2 requires a stored congested, unknown or failed gate run 1 for head ' + HEAD_SHA,
     });
     expect(gate.requests).toHaveLength(2);
     expect(journal.entries.some((entry) => entry.id.includes('/g2'))).toBe(false);
@@ -895,7 +1012,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(refused).toEqual({
       verdict: 'unknown',
       reason:
-        'Unknown: gate run 2 requires a stored congested or failed gate run 1 for head ' + HEAD_SHA,
+        'Unknown: gate run 2 requires a stored congested, unknown or failed gate run 1 for head ' + HEAD_SHA,
     });
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g2'))).toBe(true);

@@ -34,6 +34,8 @@ import { journalsForRuns } from './run-journal-reads.js';
 export const DEFAULT_ORPHAN_RECONCILE_INTERVAL_MS = 15 * 60_000;
 export const DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS = 30_000;
 export const MAX_MARKS_PER_PASS = 10;
+/** A body that has not settled this long after its deadline (a hung write) no longer holds the guard. */
+export const HARD_RELEASE_AFTER_DEADLINE_MS = 5 * 60_000;
 
 export interface ReconcileOrphanPullRequestsDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
@@ -75,16 +77,33 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
     // write (every write step checks `cancelled` immediately before it). The in-flight guard is
     // NOT released at the deadline but when the body actually settles, so a slow write still
     // pending can never overlap a later pass.
-    const token = { cancelled: false };
+    // Reads (forge listing, run and journal stores) race the same cancellation, so a hung read
+    // ends the body at the deadline. A write already started cannot be abandoned (it may still
+    // commit), so the guard waits for it; only a write hung past HARD_RELEASE_AFTER_DEADLINE_MS
+    // stops holding the guard, and the cancelled token still forbids every further write.
+    let rejectCancel: (reason: Error) => void = () => undefined;
+    const cancel = new Promise<never>((_, reject) => {
+      rejectCancel = reject;
+    });
+    cancel.catch(() => undefined);
+    const token = { cancelled: false, abortable: <T>(read: Promise<T>): Promise<T> => Promise.race([read, cancel]) };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<ReconcileOrphanPullRequestsResult>((resolve) => {
       timer = setTimeout(() => {
         token.cancelled = true;
+        rejectCancel(new Error('deadline'));
         resolve({ outcome: 'unavailable', reason: 'deadline' });
+        hardTimer = setTimeout(() => {
+          this.inFlight = false;
+        }, HARD_RELEASE_AFTER_DEADLINE_MS);
       }, deadlineMs);
     });
     const body = this.pass(list, startedMs, deadlineMs, token).finally(() => {
       this.inFlight = false;
+      if (hardTimer !== undefined) {
+        clearTimeout(hardTimer);
+      }
     });
     try {
       return await Promise.race([body, deadline]);
@@ -99,19 +118,21 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
     list: NonNullable<ForgeReadPort['listOpenPullRequestHeads']>,
     startedMs: number,
     deadlineMs: number,
-    token: { cancelled: boolean },
+    token: { cancelled: boolean; abortable: <T>(read: Promise<T>) => Promise<T> },
   ): Promise<ReconcileOrphanPullRequestsResult> {
     const remaining = (): number => Math.max(1, deadlineMs - (this.deps.nowMs() - startedMs));
     try {
-      const records = await this.deps.runRepo.list();
-      const journals = await journalsForRuns(
-        this.deps.runJournal,
-        records.map((record) => record.runId),
+      const records = await token.abortable(this.deps.runRepo.list());
+      const journals = await token.abortable(
+        journalsForRuns(
+          this.deps.runJournal,
+          records.map((record) => record.runId),
+        ),
       );
       // Runs are read BEFORE the forge listing: a merge that lands between the two reads can
       // only make a run look older than its pull request (live), never a merged run with an
       // open pull request.
-      const listed = await list.call(this.deps.forgeRead, { timeoutMs: remaining() });
+      const listed = await token.abortable(list.call(this.deps.forgeRead, { timeoutMs: remaining() }));
       if (listed.outcome !== 'listed') {
         return { outcome: 'unavailable', reason: listed.reason };
       }
@@ -201,7 +222,7 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
         return { outcome: 'unavailable', reason: 'deadline' };
       }
       if (this.deps.notice !== undefined) {
-        const open = await this.deps.notice.listOpenOrphanPullRequestNotices();
+        const open = await token.abortable(this.deps.notice.listOpenOrphanPullRequestNotices());
         if (open.outcome === 'found') {
           for (const number of open.numbers) {
             if (token.cancelled) {

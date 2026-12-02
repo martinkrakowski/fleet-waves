@@ -108,11 +108,34 @@ export interface EvaluateGatePredicatesRequest {
   readonly candidateHeadSha: string;
   readonly allowedPathPrefixes: readonly string[];
   readonly spec: AcceptanceSpecProps;
+  /**
+   * ASYNC-GATE opt-in: a stable key of this gate run (attempt, head, run). With it
+   * the adapter may start the long commands as detached host jobs and answer
+   * `pending` instead of waiting for them; every later call with the same key
+   * polls the same jobs and never starts a second one. Absent: the gate runs
+   * synchronously, exactly as before.
+   */
+  readonly jobKey?: string;
+  /** Jobs a previous call already reported (journalled). A reported job whose record is gone is lost, never re-run. */
+  readonly knownJobs?: readonly GateJobRecord[];
+}
+
+/** One detached gate job the host is (or was) running; durable on the host and in the journal. */
+export interface GateJobRecord {
+  readonly jobRef: string;
+  /** The ssh alias or host name the job runs on; never a credential. */
+  readonly host: string;
+  readonly startedAtIso: string;
+  readonly deadlineIso: string;
+  /** Per-job secret that authenticates the job's result; kept in conductor state only, never put on the host's disk. */
+  readonly key: string;
 }
 
 export type EvaluateGatePredicatesResult =
   | { readonly outcome: 'evaluated'; readonly results: readonly GatePredicateResult[] }
-  | { readonly outcome: 'unavailable'; readonly reason: string };
+  | { readonly outcome: 'unavailable'; readonly reason: string }
+  /** Only for a request carrying `jobKey`: at least one detached job is still running. Nothing is decided yet. */
+  | { readonly outcome: 'pending'; readonly jobs: readonly GateJobRecord[] };
 
 export interface GatePredicatePort {
   evaluateGatePredicates(request: EvaluateGatePredicatesRequest): Promise<EvaluateGatePredicatesResult>;

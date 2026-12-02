@@ -1017,7 +1017,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(hPass.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(hPass.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(await advance(hPass)).toEqual({ outcome: 'entered', state: 'brief-check' });
 
     const hFail = await makeHarness(runRecord(), [collected]);
@@ -1087,6 +1087,30 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     expect(await advance(hUnknown)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
   });
 
+  it('test 8f (ASYNC-GATE): a pending gate waits without a result, and each later advance reconciles the same key until the verdict', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'pending', reason: 'gate jobs are running' });
+
+    // The act and two reconciles wait; none journals a result or runs a second gate.
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(h.gateRequests.every((request) => request.allowPending === true)).toBe(true);
+
+    h.setGateAnswer({ verdict: 'passed' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-passed',
+    });
+    expect(await advance(h)).toEqual({ outcome: 'entered', state: 'brief-check' });
+  });
+
   it('test 8c: a congested gate run records gate-congested, waits the backoff, then retries under /retry1 and passes into brief-check', async () => {
     const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
     const harness = await makeHarness(runRecord(), [collected]);
@@ -1103,7 +1127,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-congested',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
 
     // Within the backoff the decider waits, never parks.
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-congested' });
@@ -1133,8 +1157,8 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
     // The retry's journal entries exist under /retry1: run 0 never sealed the head.
     const entries = await harness.runJournal.listForRun(RUN_ID);
@@ -1262,7 +1286,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-congested',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
 
     // Within the backoff the run waits.
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-congested' });
@@ -1290,8 +1314,8 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
 
     // The execution journal holds the /g1 predicate entries and run 0's are
@@ -2365,7 +2389,7 @@ describe('AdvanceLaneRunUseCase force stops release the work order (KF-36a-2)', 
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(harness.reviewRequests).toHaveLength(0);
     // No brief-check intent or result was appended: the review never started.
     const entries = await harness.runJournal.listForRun(RUN_ID);
@@ -2762,7 +2786,7 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'brief-check' });
     expect(harness.gateRequests).toHaveLength(1);
   });
@@ -2844,8 +2868,8 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'brief-check' });
   });

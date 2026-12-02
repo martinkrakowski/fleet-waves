@@ -208,6 +208,7 @@ const fullV2File = {
         },
         worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
         disk: { minFreePercent: 5, clearFreePercent: 30 },
+        archive: { destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 },
       },
     },
     board: {
