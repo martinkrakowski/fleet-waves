@@ -93,9 +93,10 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       return { projectId: String(projectId), status: 'failed', step: 'project-id' };
     }
     const destinationDir = request.destination!.replace('<project>', projectId).replace(/\/+$/, '') || '/';
-    const finalName = `${projectId}-archive-${today}.bundle`;
     const nonce = (this.deps.newNonce?.() ?? Math.random().toString(16).slice(2, 12)).replace(/[^0-9a-f]/g, '').slice(0, 16) || '0';
-    const partialName = `${finalName}.${nonce}.partial`;
+    // The nonce is in the final name too: two runs of one day never share a file, so none can replace another.
+    const finalName = `${projectId}-archive-${today}-${nonce}.bundle`;
+    const partialName = `${finalName}.partial`;
     const base = { recordedHost: project.recordedHost };
     const { bundles } = this.deps;
 
