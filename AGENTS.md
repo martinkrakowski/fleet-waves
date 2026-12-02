@@ -76,6 +76,17 @@ runner environment allowlist to smuggle a setting through.
   `unknown`, never `ok`. The provider credit read goes through the key proxy named by
   `FLEET_REVIEW_API_BASE_URL`.
 
+- `FLEET_DOCTOR_MODEL`, `FLEET_DOCTOR_IMPLEMENTER_MODELS` (comma separated, required), `FLEET_DOCTOR_PROJECT_ID`,
+  `FLEET_DOCTOR_DEBOUNCE_MINUTES`, `FLEET_DOCTOR_NTFY_ENDPOINT` and `FLEET_DOCTOR_NTFY_TOKEN_FILE` (the last
+  two together or not at all) — the operator-host configuration of the opt-in Lane Doctor step,
+  `fleet-v2 sentinel invariants --doctor`. The doctor is suggest-only: for a failed check it asks a
+  read-only model through the key proxy named by `FLEET_REVIEW_API_BASE_URL` and
+  `FLEET_REVIEW_API_SCHEMA`, records one finding under `<state dir>/sentinel/findings.jsonl`, raises one
+  attention item and sends one bland ntfy notice under the publisher id `fleet-v2-sentinel`. It changes
+  nothing else and never changes the command's exit code. The model may not be one of the implementer
+  models (an empty list skips the step, since nothing could be checked), a missing setting skips the step with a fixed code, and the token file is read per send and is
+  never placed on a command line.
+
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.

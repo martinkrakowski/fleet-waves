@@ -948,7 +948,7 @@ Commands:
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
-  sentinel invariants [--json]
+  sentinel invariants [--json] [--doctor]
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -1120,7 +1120,7 @@ export async function runCli(
         stateDir: killallOptions?.stateDir ?? stateDir,
       });
     }
-    // The sentinel group is read-only and never composes the runtime or takes the conductor driver lock.
+    // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {
       if (sentinelHelpRequested(restArgv.slice(1))) {
         io.stdout(`${SENTINEL_HELP}\n`);

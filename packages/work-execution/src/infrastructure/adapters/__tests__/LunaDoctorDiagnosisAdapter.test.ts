@@ -1,0 +1,300 @@
+/**
+ * DX2 tests for the diagnosis adapter: the implementer-model refusal happens before any call, the
+ * deadline bounds the call, only validated bundle fields reach the prompt, and every failure is a
+ * typed outcome that echoes nothing.
+ */
+
+import { types } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
+
+import { buildDoctorEvidenceBundle } from '../../../domain/invariant-doctor.js';
+import {
+  createFetchDoctorGenerate,
+  LunaDoctorDiagnosisAdapter,
+  type DoctorGenerate,
+  type DoctorGenerateInput,
+} from '../LunaDoctorDiagnosisAdapter.adapter.js';
+
+const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
+const DEADLINE = '2026-12-02T12:05:00.000Z';
+const ANSWER = { category: 'gate-jobs-missing', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+
+function bundle(excerpts: readonly string[] = ['3 runs gating']) {
+  const built = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: excerpts }, types.isProxy);
+  if (!built.ok) {
+    throw new Error('fixture');
+  }
+  return built.bundle;
+}
+
+const reply = (content: unknown, status = 200) =>
+  new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status });
+
+function adapter(generate: DoctorGenerate, over: Record<string, unknown> = {}) {
+  return new LunaDoctorDiagnosisAdapter({
+    generate,
+    model: 'openrouter/openai/gpt-6-luna',
+    implementerModels: ['openrouter/z-ai/glm-5.3-flash'],
+    nowMs: () => NOW_MS,
+    ...over,
+  });
+}
+
+describe('LunaDoctorDiagnosisAdapter', () => {
+  it('returns the unparsed answer object and sends only the validated bundle fields', async () => {
+    const seen: DoctorGenerateInput[] = [];
+    const out = await adapter(async (input) => {
+      seen.push(input);
+      return { object: ANSWER };
+    }).diagnose(bundle(), DEADLINE);
+    expect(out).toEqual({ outcome: 'answered', answer: ANSWER });
+    const prompt = JSON.parse(seen[0].prompt) as Record<string, unknown>;
+    expect(Object.keys(prompt).sort()).toEqual(['excerpts', 'invariantId', 'observedAt']);
+    expect(seen[0].system).toContain('DA-resume');
+  });
+
+  it('refuses a configured implementer model before making any call', async () => {
+    let called = false;
+    const out = await adapter(async () => {
+      called = true;
+      return { object: ANSWER };
+    }, { implementerModels: ['openrouter/z-ai/glm-5.3-flash', 'OPENROUTER/openai/gpt-6-luna'] }).diagnose(bundle(), DEADLINE);
+    expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'implementer-model-refused' });
+    expect(called).toBe(false);
+  });
+
+  it('matches implementer models by normalised id: case, provider prefix and variant suffix', async () => {
+    for (const listed of ['GPT-6-LUNA', 'openai/gpt-6-luna', 'opencode/gpt-6-luna:free', ' openrouter/openai/gpt-6-luna ']) {
+      let called = false;
+      const out = await adapter(async () => {
+        called = true;
+        return { object: ANSWER };
+      }, { implementerModels: [listed] }).diagnose(bundle(), DEADLINE);
+      expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'implementer-model-refused' });
+      expect(called).toBe(false);
+    }
+  });
+
+  it('does not follow redirects from the proxy', async () => {
+    let init: RequestInit | undefined;
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      fetchImpl: async (_url, i) => {
+        init = i as RequestInit;
+        return reply('{}');
+      },
+    });
+    await generate({ system: '', prompt: '', abortSignal: new AbortController().signal });
+    expect(init?.redirect).toBe('error');
+  });
+
+  it('refuses a bad configuration with invalid-config and makes no call', async () => {
+    let called = false;
+    const generate: DoctorGenerate = async () => {
+      called = true;
+      return { object: ANSWER };
+    };
+    for (const over of [{ model: '' }, { model: 'bad model' }, { timeoutMs: 0 }, { implementerModels: 'x' }, { implementerModels: [] }, { implementerModels: undefined }]) {
+      expect(await adapter(generate, over).diagnose(bundle(), DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-config' });
+    }
+    expect(called).toBe(false);
+  });
+
+  it('returns timeout without a call when the deadline has passed', async () => {
+    let called = false;
+    const out = await adapter(async () => {
+      called = true;
+      return { object: ANSWER };
+    }).diagnose(bundle(), '2026-12-02T11:00:00.000Z');
+    expect(out).toEqual({ outcome: 'timeout' });
+    expect(called).toBe(false);
+  });
+
+  it('returns timeout when the call outlives the deadline through the abort signal', async () => {
+    const out = await adapter(
+      (input) =>
+        new Promise((_resolve, reject) => {
+          input.abortSignal.addEventListener('abort', () => reject(input.abortSignal.reason));
+        }),
+      { timeoutMs: 20 },
+    ).diagnose(bundle(), DEADLINE);
+    expect(out).toEqual({ outcome: 'timeout' });
+  });
+
+  it('bounds the abort signal by the time left to the deadline', async () => {
+    let aborted = false;
+    await adapter(
+      async (input) => {
+        aborted = input.abortSignal.aborted;
+        return new Promise((resolve) => {
+          input.abortSignal.addEventListener('abort', () => resolve({ noObject: true }));
+        });
+      },
+      { nowMs: () => NOW_MS, timeoutMs: 60_000 },
+    ).diagnose(bundle(), '2026-12-02T12:00:00.050Z');
+    expect(aborted).toBe(false);
+  });
+
+  it('refuses transport errors, empty answers and unreadable replies without throwing', async () => {
+    expect(await adapter(async () => { throw new Error('boom'); }).diagnose(bundle(), DEADLINE)).toEqual({
+      outcome: 'unavailable',
+      reasonCode: 'transport-failed',
+    });
+    for (const generated of [{ noObject: true }, { object: undefined }, { object: null }, { object: {} }, null]) {
+      expect(await adapter(async () => generated as never).diagnose(bundle(), DEADLINE)).toEqual({
+        outcome: 'unavailable',
+        reasonCode: 'empty-answer',
+      });
+    }
+  });
+
+  it('refuses null, undefined, wrong primitives, a non-array excerpt list and a bad deadline', async () => {
+    const a = adapter(async () => ({ object: ANSWER }));
+    for (const bad of [null, undefined, 1, true, 'x', Symbol('s'), 5n, [], { ...bundle(), excerpts: 'x' }, { ...bundle(), extra: 1 }]) {
+      expect(await a.diagnose(bad as never, DEADLINE)).toMatchObject({ outcome: 'unavailable' });
+    }
+    expect(await a.diagnose(bundle(), 'later')).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-deadline' });
+  });
+
+  it('refuses a throwing getter, a Proxy, a sparse array, an array-like, an enormous length and polluting keys', async () => {
+    let called = false;
+    const a = adapter(async () => {
+      called = true;
+      return { object: ANSWER };
+    });
+    const getter: Record<string, unknown> = { ...bundle() };
+    Object.defineProperty(getter, 'invariantId', { enumerable: true, get() { throw new Error('boom'); } });
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = { ...bundle(), excerpts: [, 'x'] };
+    const arrayLike = { ...bundle(), excerpts: { length: 1, 0: 'x' } };
+    const huge = { ...bundle(), excerpts: { length: 1e9 } };
+    const polluted: Record<string, unknown> = { ...bundle() };
+    Object.defineProperty(polluted, '__proto__', { enumerable: true, value: {}, configurable: true });
+    for (const bad of [getter, new Proxy({ ...bundle() }, {}), sparse, arrayLike, huge, polluted]) {
+      expect(await a.diagnose(bad as never, DEADLINE)).toMatchObject({ outcome: 'unavailable' });
+    }
+    expect(called).toBe(false);
+    expect(await a.diagnose(getter as never, DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'hostile-input' });
+  });
+
+  it('never echoes the bundle in a refusal', async () => {
+    const out = await adapter(async () => ({ object: ANSWER })).diagnose({ ...bundle(), invariantId: 'secret-sk-aaaaaaaaaaaaaaaaaaaaaaaa' } as never, DEADLINE);
+    expect(JSON.stringify(out)).not.toContain('secret-sk');
+  });
+});
+
+describe('createFetchDoctorGenerate', () => {
+  const abortSignal = new AbortController().signal;
+
+  it('posts one chat completion with no Authorization header and the declared response format', async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:8787/v1/',
+      model: 'openrouter/openai/gpt-6-luna',
+      schemaEnforcement: 'native-json-schema',
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init: init as RequestInit });
+        return reply(JSON.stringify(ANSWER));
+      },
+    });
+    expect(await generate({ system: 's', prompt: 'p', abortSignal })).toEqual({ object: ANSWER });
+    expect(calls[0].url).toBe('http://127.0.0.1:8787/v1/chat/completions');
+    expect(JSON.stringify(calls[0].init.headers).toLowerCase()).not.toContain('authorization');
+    expect(JSON.parse(String(calls[0].init.body)).response_format.type).toBe('json_schema');
+  });
+
+  it('uses json-object mode when that is the declared enforcement', async () => {
+    let body = '';
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'https://proxy.example/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      fetchImpl: async (_url, init) => {
+        body = String((init as RequestInit).body);
+        return reply('{}');
+      },
+    });
+    await generate({ system: 's', prompt: 'p', abortSignal });
+    expect(JSON.parse(body).response_format).toEqual({ type: 'json_object' });
+  });
+
+  it('reports non-2xx as a failure and an unreadable or oversized reply as no object', async () => {
+    const make = (response: () => Response, maxReplyBytes?: number) =>
+      createFetchDoctorGenerate({
+        baseURL: 'http://127.0.0.1:1/v1',
+        model: 'm',
+        schemaEnforcement: 'json-object',
+        fetchImpl: async () => response(),
+        ...(maxReplyBytes === undefined ? {} : { maxReplyBytes }),
+      });
+    await expect(make(() => reply('{}', 500))({ system: '', prompt: '', abortSignal })).rejects.toThrow();
+    expect(await make(() => reply('not json'))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(await make(() => reply('[1]'))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(await make(() => reply(7))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(await make(() => reply('{}'), 5)({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+  });
+
+  it('stops reading an oversized reply at the byte cap instead of buffering it, and counts bytes not characters', async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new TextEncoder().encode('é'.repeat(64)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 1000,
+      fetchImpl: async () => new Response(stream, { status: 200 }),
+    });
+    expect(await generate({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(40);
+    const wide = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 100,
+      fetchImpl: async () => reply('é'.repeat(60)),
+    });
+    expect(await wide({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+  });
+
+  it('refuses a declared oversized reply and cancels its body without reading a chunk', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(10));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(stream, { status: 200, headers: { 'content-length': '5000' } });
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 10,
+      fetchImpl: async () => response,
+    });
+    expect(await generate({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(cancelled).toBe(true);
+  });
+
+  it('refuses a base URL that embeds credentials or is not http(s)', async () => {
+    for (const baseURL of ['http://user:pass@127.0.0.1/v1', 'file:///etc', 'nonsense']) {
+      const generate = createFetchDoctorGenerate({ baseURL, model: 'm', schemaEnforcement: 'json-object', fetchImpl: async () => reply('{}') });
+      await expect(generate({ system: '', prompt: '', abortSignal })).rejects.toThrow('invalid-config');
+    }
+  });
+});

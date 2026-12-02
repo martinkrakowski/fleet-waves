@@ -35,6 +35,7 @@ export * from "./held-work-order.js";
 export * from "./host-lifecycle.js";
 export * from "./host-placement.js";
 export * from "./invariant-checks.js";
+export * from "./invariant-doctor.js";
 export * from "./killall-drill.js";
 export * from "./killall-stop.js";
 export * from "./lane-activity-records.js";
