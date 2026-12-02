@@ -31,14 +31,14 @@ T=$(mktemp -d) || exit 3
 trap 'rm -rf "$T"' EXIT
 g() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@" </dev/null; }
 gi() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@"; }
-emit() { printf '%s %s ' "$1" "$2"; base64 < "$3" | tr -d '\n'; printf '\n'; }
+emit() { sz=$(wc -c < "$3") || exit 4; sz=$((sz + 0)); base64 < "$3" > "$T/e1" || exit 4; tr -d '\n' < "$T/e1" > "$T/e2" || exit 4; printf '%s %s %s ' "$1" "$2" "$sz" || exit 4; cat "$T/e2" || exit 4; printf '\n' || exit 4; }
 `;
 }
 
 /**
  * Round 1: `$1` worktree, `$2` mode (`trusted`|`off`), `$3` diff revision
  * (the base commit, or `HEAD`), `$4` the base commit (trusted mode only).
- * Records: `BT <tree id|->`, then `<TAG> <rc> - <b64>` for the status, the
+ * Records: `BT <tree id|->`, then `<TAG> <rc> - <bytes> <b64>` for the status, the
  * name-status against the revision, the cached name-status and the two
  * config key lists, then `END`.
  */
@@ -80,7 +80,7 @@ export function roundTwoScript(configArgs: readonly string[]): string {
   return (
     preamble(configArgs) +
     String.raw`BASE=$3; BT=$4
-cat > "$T/paths"
+cat > "$T/paths" || exit 4
 vtree() {
   tf="$T/t.$1"
   [ -e "$tf.ok" ] && return 0
@@ -89,7 +89,7 @@ vtree() {
     && [ "$(gi mktree -z --missing <"$tf.z" 2>/dev/null)" = "$1" ] \
     && iconv -f UTF-8 -t UTF-8 <"$tf.z" >/dev/null 2>&1 \
     && [ "$(tr -cd '\n' <"$tf.z" | wc -c)" -eq 0 ]; then
-    tr '\0' '\n' <"$tf.z" >"$tf.l"; : >"$tf.ok"; return 0
+    tr '\0' '\n' <"$tf.z" >"$tf.l" && : >"$tf.ok" && return 0
   fi
   : >"$tf.bad"; return 1
 }
@@ -128,8 +128,8 @@ while IFS="$(printf '\t')" read -r fl p <&3; do
     if [ -L "$f" ]; then
       lk=1; readlink -- "$f" >"$T/w" 2>/dev/null; rc=$?
     elif [ -f "$f" ]; then
-      lk=0; sz=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
-      if [ -n "$sz" ] && [ "$sz" -le ${MAX_FILE_BYTES} ]; then cat -- "$f" >"$T/w" 2>/dev/null; rc=$?; else rc=1; fi
+      lk=0; fsz=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
+      if [ -n "$fsz" ] && [ "$fsz" -le ${MAX_FILE_BYTES} ]; then cat -- "$f" >"$T/w" 2>/dev/null; rc=$?; else rc=1; fi
     else
       lk=0; rc=2
     fi
@@ -163,7 +163,7 @@ export interface BatchRecord {
 }
 
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
-const FIELD_PATTERN = /^(?:-|[0-9]{1,6})$/;
+const FIELD_PATTERN = /^(?:-|[0-9]{1,12})$/;
 const TREE_ID_PATTERN = /^[0-9a-f]{40,64}$/;
 
 /**
@@ -201,15 +201,19 @@ export function parseBatchOutput(
     const encoded = parts[1 + count];
     if (!fields.every((field) => FIELD_PATTERN.test(field))) return null;
     if (encoded.length % 4 !== 0 || !BASE64_PATTERN.test(encoded)) return null;
-    records.push({ tag, fields, payload: Buffer.from(encoded, 'base64') });
+    const payload = Buffer.from(encoded, 'base64');
+    // The last field is the raw byte count measured remotely: a short, empty
+    // or otherwise damaged payload (an encoder that died) never matches it.
+    if (fields[count - 1] === '-' || payload.length !== Number(fields[count - 1])) return null;
+    records.push({ tag, fields, payload });
   }
   return ended ? records : null;
 }
 
 export const ROUND_ONE_TAGS: ReadonlySet<string> = new Set(['BT', 'ST', 'NS', 'CN', 'CL', 'CW']);
-export const ROUND_ONE_FIELD_COUNTS: Readonly<Record<string, number>> = { ST: 2, NS: 2, CN: 2, CL: 2, CW: 2 };
+export const ROUND_ONE_FIELD_COUNTS: Readonly<Record<string, number>> = { ST: 3, NS: 3, CN: 3, CL: 3, CW: 3 };
 export const ROUND_TWO_TAGS: ReadonlySet<string> = new Set(['W', 'I', 'B']);
-export const ROUND_TWO_FIELD_COUNTS: Readonly<Record<string, number>> = { W: 3, I: 3, B: 3 };
+export const ROUND_TWO_FIELD_COUNTS: Readonly<Record<string, number>> = { W: 4, I: 4, B: 4 };
 
 /** The wall-clock budgets of the two rounds (a hard cap, never unbounded). */
 export const ROUND_ONE_TIMEOUT_MS = 120_000;

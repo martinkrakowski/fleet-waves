@@ -291,6 +291,88 @@ describe("executor calls per evaluation (H53)", { timeout: 120_000 }, () => {
   });
 });
 
+describe("a broken remote encoder never yields clean (H53)", () => {
+  const shadowDirs: string[] = [];
+  function withEncoder(body: string | null): CommandExecutorPort {
+    const dir = mkdtempSync(join(tmpdir(), "lane-diff-encoder-"));
+    shadowDirs.push(dir);
+    if (body !== null) {
+      writeFileSync(join(dir, "base64"), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(dir, "base64"), 0o755);
+    }
+    const real = new LocalExecutor();
+    const path = body === null ? "/usr/bin:/bin" : `${dir}:/usr/bin:/bin`;
+    return {
+      run: (argv, options) => real.run(argv, { ...options, env: { PATH: path, HOME: tmpdir() } }),
+    };
+  }
+  afterAll(() => {
+    for (const dir of shadowDirs) rmSync(dir, { recursive: true, force: true });
+  });
+  const encoders: [string, string | null][] = [
+    ["an encoder that fails at once", "exit 1"],
+    ["an encoder that dies with no output", "cat >/dev/null; exit 141"],
+    ["an encoder that truncates its payload but exits 0", "head -c 2"],
+    ["an encoder that prints garbage but exits 0", "cat >/dev/null; echo AAAA"],
+  ];
+  for (const [name, body] of encoders) {
+    it(`${name}: round 1 is an error, never clean`, async () => {
+      const repo = makeRepo();
+      put(repo, "packages/x/src/s.ts", `const t = "${tok}";\n`);
+      const result = await new LaneDiffCheckAdapter(withEncoder(body)).checkLaneDiff({
+        worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes: PREFIXES,
+      });
+      expect(result.outcome).toBe("error");
+    });
+    it(`${name}: round 2 is an error, never clean`, async () => {
+      const repo = makeRepo();
+      put(repo, "packages/x/src/s.ts", `const t = "${tok}";\n`);
+      const real = new LocalExecutor();
+      const broken = withEncoder(body);
+      let calls = 0;
+      const executor: CommandExecutorPort = {
+        run: (argv, options) => (++calls === 1 ? real.run(argv, options) : broken.run(argv, options)),
+      };
+      const result = await new LaneDiffCheckAdapter(executor).checkLaneDiff({
+        worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes: PREFIXES,
+      });
+      expect(result.outcome).toBe("error");
+    });
+  }
+
+  it("with the working encoder in the same minimal PATH the verdict is findings", async () => {
+    const repo = makeRepo();
+    put(repo, "packages/x/src/s.ts", `const t = "${tok}";\n`);
+    const result = await new LaneDiffCheckAdapter(withEncoder("exec /usr/bin/base64 \"$@\"")).checkLaneDiff({
+      worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes: PREFIXES,
+    });
+    expect(result.outcome).toBe("findings");
+  });
+
+  it("a missing encoder is an error, never clean", async () => {
+    const repo = makeRepo();
+    put(repo, "packages/x/src/s.ts", `const t = "${tok}";\n`);
+    const real = new LocalExecutor();
+    const noBase64: CommandExecutorPort = {
+      // a PATH holding only symlinks to the other tools the script needs
+      run: (argv, options) => {
+        const dir = mkdtempSync(join(tmpdir(), "lane-diff-nob64-"));
+        shadowDirs.push(dir);
+        for (const tool of ["git", "env", "sh", "awk", "iconv", "mktemp", "cut", "sed", "head", "tr", "wc", "cat", "rm", "readlink", "uname", "dirname"]) {
+          for (const base of ["/usr/bin", "/bin"]) {
+            try { symlinkSync(join(base, tool), join(dir, tool)); break; } catch { /* next */ }
+          }
+        }
+        return real.run(argv, { ...options, env: { PATH: dir, HOME: tmpdir() } });
+      },
+    };
+    const result = await new LaneDiffCheckAdapter(noBase64).checkLaneDiff({
+      worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes: PREFIXES,
+    });
+    expect(result.outcome).toBe("error");
+  });
+});
+
 describe("a failing or hostile batched round fails closed (H53)", () => {
   const request = (repo: string) => ({
     worktreePath: repo,
@@ -357,11 +439,15 @@ describe("a failing or hostile batched round fails closed (H53)", () => {
 
   it("the codec rejects malformed lines and accepts a well-formed stream", () => {
     const tags = new Set(["ST"]);
-    const counts = { ST: 2 };
-    expect(parseBatchOutput("ST 0 - aGk=\nEND\n", tags, counts)?.[0].payload.toString()).toBe("hi");
-    expect(parseBatchOutput("ST 0 - aGk\nEND\n", tags, counts)).toBeNull();
-    expect(parseBatchOutput("ST 0 aGk=\nEND\n", tags, counts)).toBeNull();
-    expect(parseBatchOutput("ST x - aGk=\nEND\n", tags, counts)).toBeNull();
-    expect(parseBatchOutput("ST 0 - aGk=\nEND", tags, counts)).toBeNull();
+    const counts = { ST: 3 };
+    expect(parseBatchOutput("ST 0 - 2 aGk=\nEND\n", tags, counts)?.[0].payload.toString()).toBe("hi");
+    expect(parseBatchOutput("ST 0 - 2 aGk\nEND\n", tags, counts)).toBeNull();
+    expect(parseBatchOutput("ST 0 - aGk=\nEND\n", tags, counts)).toBeNull();
+    expect(parseBatchOutput("ST x - 2 aGk=\nEND\n", tags, counts)).toBeNull();
+    expect(parseBatchOutput("ST 0 - 2 aGk=\nEND", tags, counts)).toBeNull();
+    // length mismatch: a payload shorter or longer than the remotely measured byte count
+    expect(parseBatchOutput("ST 0 - 5 aGk=\nEND\n", tags, counts)).toBeNull();
+    expect(parseBatchOutput("ST 0 - 0 aGk=\nEND\n", tags, counts)).toBeNull();
+    expect(parseBatchOutput("ST 0 - 2 \nEND\n", tags, counts)).toBeNull();
   });
 });
