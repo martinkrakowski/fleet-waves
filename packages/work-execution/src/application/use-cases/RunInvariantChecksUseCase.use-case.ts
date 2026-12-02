@@ -45,6 +45,8 @@ export interface RunInvariantChecksDependencies {
   readonly snapshotPort: InvariantSnapshotPort;
   readonly journalPort: InvariantJournalPort;
   readonly isProxy?: IsProxy;
+  /** The clock the one overall deadline is measured on; defaults to `Date.now`. */
+  readonly nowMs?: () => number;
 }
 
 export const INVARIANT_DEADLINE_MAX_MS = 3_600_000;
@@ -140,9 +142,11 @@ function validateResults(value: unknown): readonly InvariantResult[] | null {
 
 export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
   private readonly isProxy: IsProxy;
+  private readonly now: () => number;
 
   constructor(private readonly deps: RunInvariantChecksDependencies) {
     this.isProxy = typeof deps?.isProxy === 'function' ? deps.isProxy : () => false;
+    this.now = typeof deps?.nowMs === 'function' ? deps.nowMs : () => Date.now();
   }
 
   async runInvariantChecks(request: RunInvariantChecksRequest): Promise<RunInvariantChecksResult> {
@@ -177,6 +181,7 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse('invalid-request');
     }
 
+    const startedAt = this.now();
     const snapshot = await this.readSnapshot(deadlineMs);
     if (!('snapshot' in snapshot)) {
       return refuse(snapshot.reason);
@@ -194,7 +199,12 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse('evaluation-malformed');
     }
 
-    const appended = await this.append(results, deadlineMs);
+    // One overall deadline: the journal gets what the snapshot read left, and none left means not journalled.
+    const remaining = deadlineMs - (this.now() - startedAt);
+    if (!(remaining > 0)) {
+      return refuse('journal-unwritable', results);
+    }
+    const appended = await this.append(results, remaining);
     if (appended !== 'ok') {
       return refuse(appended, results);
     }

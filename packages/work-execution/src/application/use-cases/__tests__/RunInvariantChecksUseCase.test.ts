@@ -241,6 +241,27 @@ describe('RunInvariantChecksUseCase', () => {
     expect(r.results).toHaveLength(9);
   });
 
+  it('gives the journal only the budget the snapshot left, and skips it when none is left', async () => {
+    let clock = 0;
+    const budgets: number[] = [];
+    const snapshotPort = {
+      read: async (ms: number) => {
+        budgets.push(ms);
+        clock += 600;
+        return { ok: true, snapshot: healthySnapshot() as unknown as InvariantSnapshot } as InvariantSnapshotProbeResult;
+      },
+    };
+    const journal = new FakeJournalPort();
+    const useCase = new RunInvariantChecksUseCase({ snapshotPort, journalPort: journal, isProxy: types.isProxy, nowMs: () => clock });
+    expect(await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 1000 })).toMatchObject({ outcome: 'ok' });
+    expect(budgets).toEqual([1000]);
+    clock = 0;
+    const spent = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 500 });
+    expect(spent).toMatchObject({ outcome: 'refused', reason: 'journal-unwritable' });
+    expect(spent.results).toHaveLength(9);
+    expect(journal.appendCalls).toBe(1);
+  });
+
   it('refuses a port that throws or rejects', async () => {
     const throwing = build(() => {
       throw new Error('boom');
