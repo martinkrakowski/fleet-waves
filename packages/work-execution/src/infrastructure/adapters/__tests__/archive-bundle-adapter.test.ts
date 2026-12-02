@@ -89,6 +89,16 @@ describe('ArchiveBundleAdapter against real git', () => {
     expect(await s.adapter.writePartial({ ...base, partialName: 'x.bundle.partial' })).toEqual({ outcome: 'nothing-to-bundle' });
   });
 
+  it('publish never replaces an existing final bundle and does not report done', async () => {
+    const s = await setup();
+    await fs.mkdir(s.dest, { recursive: true });
+    await fs.writeFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle'), 'older');
+    await fs.writeFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle.partial'), 'newer');
+    const result = await s.adapter.publish({ recordedHost: HOST, destinationDir: s.dest, partialName: 'p-archive-2026-12-10-a1.bundle.partial', finalName: 'p-archive-2026-12-10-a1.bundle' });
+    expect(result).toEqual({ outcome: 'failed', reason: 'destination-exists' });
+    expect(await fs.readFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle'), 'utf8')).toBe('older');
+  });
+
   it('refuses file names and directories that could escape', async () => {
     const s = await setup();
     const base = { recordedHost: HOST, destinationDir: s.dest };

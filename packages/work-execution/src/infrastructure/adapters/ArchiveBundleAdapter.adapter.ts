@@ -161,7 +161,15 @@ export class ArchiveBundleAdapter implements ArchiveBundlePort {
     }
     const dir = request.destinationDir.replace(/\/+$/, '');
     const moved = await this.run(executor, ['mv', '-n', '--', `${dir}/${request.partialName}`, `${dir}/${request.finalName}`]);
-    return answered(moved) && moved.exitCode === 0 ? { outcome: 'done' } : { outcome: 'failed', reason: 'mv' };
+    if (!answered(moved) || moved.exitCode !== 0) {
+      return { outcome: 'failed', reason: 'mv' };
+    }
+    // `mv -n` skips an existing destination and still exits 0: the partial must be GONE.
+    const left = await this.run(executor, ['test', '-e', `${dir}/${request.partialName}`]);
+    if (!answered(left) || left.exitCode !== 1) {
+      return { outcome: 'failed', reason: 'destination-exists' };
+    }
+    return { outcome: 'done' };
   }
 
   async discardPartial(request: DiscardArchivePartialRequest): Promise<ArchiveBundleStepResult> {

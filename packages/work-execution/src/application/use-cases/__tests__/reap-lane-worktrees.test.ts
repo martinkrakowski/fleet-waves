@@ -488,6 +488,13 @@ describe('the archive rule', () => {
     return h;
   };
 
+  it('a dry run never calls the archive step, so it writes no ref', async () => {
+    const h = withState('merged', NOW);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: 'x' });
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(h.workspace!.archiveCalls).toEqual([]);
+  });
+
   it('a merged run with unpublished work is archived before it is removed, and the journal says so', async () => {
     const h = withState('merged', NOW);
     h.workspace!.archive = () => ({ outcome: 'archived', ref: `refs/archive/${RUN_1}` });

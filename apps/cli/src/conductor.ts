@@ -2616,7 +2616,10 @@ async function worktreesCommand(
     }
     const result = await runArchiveBundle({ runtime, archive, nowIso: nowIsoOf(options) });
     io.stdout(`${JSON.stringify(result)}\n`);
-    return result.outcome === 'completed' && result.projects.every((p) => p.status !== 'failed') ? 0 : 1;
+    return result.outcome === 'completed' &&
+      result.projects.every((p) => p.status !== 'failed' && p.status !== 'skipped' && !(p.status === 'written' && p.pruneFailed > 0))
+      ? 0
+      : 1;
   }
   if (action !== 'gc' || rest.some((arg) => arg !== '--dry-run') || rest.length > 1) {
     io.stderr(usage);
