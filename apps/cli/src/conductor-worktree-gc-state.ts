@@ -12,16 +12,25 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { withFileLock } from './file-store.js';
+
 /** The gate's persisted schedule. */
 export interface WorktreeGcSchedule {
   readonly nextDueMs: number;
   readonly lastRunMs: number;
+  /** While a sweep holds the schedule (a lease): another process's claim answers `lock` until then. */
+  readonly runningUntilMs: number;
 }
 
 /** Where a gate keeps its schedule. */
 export interface WorktreeGcScheduleStore {
   load(): WorktreeGcSchedule | null;
   save(schedule: WorktreeGcSchedule): void;
+  /**
+   * Read-modify-write under an exclusive lock, so two processes cannot both
+   * claim one due sweep. `decide` gets the stored schedule (null: never swept).
+   */
+  update<T>(decide: (current: WorktreeGcSchedule | null) => { readonly next: WorktreeGcSchedule | null; readonly result: T }): Promise<T>;
 }
 
 export const WORKTREE_GC_STATE_FILE = 'worktree-gc-state.json';
@@ -33,7 +42,7 @@ function finite(value: unknown): value is number {
 /** The schedule store backed by `<stateDir>/worktree-gc-state.json` (write is atomic, errors are swallowed). */
 export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcScheduleStore {
   const path = join(stateDir, WORKTREE_GC_STATE_FILE);
-  return {
+  const store: WorktreeGcScheduleStore = {
     load: () => {
       try {
         const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
@@ -41,7 +50,10 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
           return null;
         }
         const { nextDueMs, lastRunMs } = parsed as Record<string, unknown>;
-        return finite(nextDueMs) && finite(lastRunMs) ? { nextDueMs, lastRunMs } : null;
+        const { runningUntilMs } = parsed as Record<string, unknown>;
+        return finite(nextDueMs) && finite(lastRunMs)
+          ? { nextDueMs, lastRunMs, runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0 }
+          : null;
       } catch {
         return null;
       }
@@ -56,5 +68,16 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         // a schedule that cannot be saved only costs an early sweep
       }
     },
+    update: async (decide) => {
+      // A lock that cannot be taken in time is a thrown error: the caller treats it as `lock` and skips.
+      return await withFileLock(`${path}.lock`, () => {
+        const { next, result } = decide(store.load());
+        if (next !== null) {
+          store.save(next);
+        }
+        return result;
+      }, { timeoutMs: 2_000 });
+    },
   };
+  return store;
 }

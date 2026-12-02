@@ -30,7 +30,7 @@ export const WORKTREE_GC_RETRY_MS = 10 * 60 * 1000;
 /** Most removals one driver-scheduled sweep performs; the rest wait for the next. */
 export const WORKTREE_GC_MAX_REMOVALS = 20;
 /** The longest a sweep may run: past it no new project or removal batch starts, and the driver stops waiting. */
-export const WORKTREE_GC_DEADLINE_MS = 120_000;
+export const WORKTREE_GC_DEADLINE_MS = 45_000;
 
 /** The summary of one sweep: counts and codes only, never a path. */
 export interface WorktreeGcSummary {
@@ -313,7 +313,56 @@ export class WorktreeGcGate {
     if (saved !== null) {
       this.nextDueMs = saved.nextDueMs;
       this.lastRunMs = saved.lastRunMs;
+      this.runningUntilMs = saved.runningUntilMs;
     }
+  }
+
+  private runningUntilMs = 0;
+
+  /**
+   * Claim a due sweep ATOMICALLY across processes (the store's lock): the
+   * answer is why not (`lock`: another sweep holds the lease, or the lock
+   * could not be taken; `not-due`), or null with the lease taken. `force`
+   * skips the not-due check only, never the lease. Without a store this is
+   * the in-memory check.
+   */
+  async claim(nowMs: number, terminal: boolean, leaseMs: number, force = false): Promise<'lock' | 'not-due' | null> {
+    const store = this.store;
+    if (store === undefined) {
+      const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
+      if (reason === null) {
+        this.runningUntilMs = nowMs + leaseMs;
+      }
+      return reason;
+    }
+    try {
+      return await store.update((current) => {
+        if (current !== null) {
+          this.nextDueMs = current.nextDueMs;
+          this.lastRunMs = current.lastRunMs;
+          this.runningUntilMs = current.runningUntilMs;
+        }
+        if (this.inFlight || nowMs < this.runningUntilMs) {
+          return { next: null, result: 'lock' as const };
+        }
+        if (!force && this.notDueReason(nowMs, terminal) !== null) {
+          return { next: null, result: 'not-due' as const };
+        }
+        this.runningUntilMs = nowMs + leaseMs;
+        return {
+          next: { nextDueMs: nowMs + this.intervalMs, lastRunMs: nowMs, runningUntilMs: this.runningUntilMs },
+          result: null,
+        };
+      });
+    } catch {
+      return 'lock';
+    }
+  }
+
+  /** Ends the lease a `claim` took (the sweep is over). */
+  release(): void {
+    this.runningUntilMs = 0;
+    this.persist();
   }
 
   /** Why a sweep is not starting now, or null when one is due. */
@@ -333,7 +382,7 @@ export class WorktreeGcGate {
 
   private persist(): void {
     try {
-      this.store?.save({ nextDueMs: this.nextDueMs, lastRunMs: this.lastRunMs });
+      this.store?.save({ nextDueMs: this.nextDueMs, lastRunMs: this.lastRunMs, runningUntilMs: this.runningUntilMs });
     } catch {
       // a store failure never reaches the driver
     }
@@ -426,6 +475,8 @@ export class WorktreeGcGate {
     const settled = work.then(async (summary) => {
       await Promise.allSettled(held);
       this.inFlight = false;
+      this.runningUntilMs = 0;
+      this.persist();
       return summary;
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -474,19 +525,21 @@ export type WorktreeGcDecision =
       readonly skipped: number;
       readonly refused: number;
       readonly capped: boolean;
-      readonly idle: 'disabled' | { readonly repaired: number; readonly unknown: number };
+      readonly idle: 'disabled' | 'not-run' | { readonly repaired: number; readonly unknown: number };
       readonly problem?: string;
     };
 
 /** The decision record of a finished sweep (counts and codes only). */
-export function decisionOfSummary(summary: WorktreeGcSummary | null): WorktreeGcDecision {
+export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabled = true): WorktreeGcDecision {
   if (summary === null) {
     return { decision: 'deadline' };
   }
   const r = summary.runWorktrees;
   const idle =
     summary.idleWorktrees === null
-      ? ('disabled' as const)
+      ? reaperEnabled
+        ? ('not-run' as const)
+        : ('disabled' as const)
       : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
   if (r.outcome !== 'reaped') {
     return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, problem: r.reason };

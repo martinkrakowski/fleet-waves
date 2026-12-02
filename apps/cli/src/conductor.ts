@@ -81,6 +81,7 @@ import { premergeCommand } from './conductor-premerge-attest.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
+  WORKTREE_GC_CALL_TIMEOUT_MS,
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
   decisionOfSummary,
@@ -1812,7 +1813,7 @@ export async function maybeSweepWorktrees(
   try {
     const terminal = passReachedTerminal(result.runs);
     const nowMs = Date.parse(nowIsoOf(options));
-    const notDue = gate.notDueReason(nowMs, terminal);
+    const notDue = await gate.claim(nowMs, terminal, WORKTREE_GC_DEADLINE_MS + WORKTREE_GC_CALL_TIMEOUT_MS);
     if (notDue !== null) {
       log({ decision: 'skipped', reason: notDue });
       return;
@@ -1834,7 +1835,7 @@ export async function maybeSweepWorktrees(
         }),
       (summary) => {
         // Every sweep ends in exactly one line: counts when it finished, `deadline` when it did not.
-        log(decisionOfSummary(summary));
+        log(decisionOfSummary(summary, reaper.enabled));
       },
     );
   } catch {
@@ -2642,12 +2643,27 @@ async function worktreesCommand(
     );
     return 2;
   }
-  const summary = await sweepWorktrees({
-    runtime,
-    reaper: resolveConductorPolicy(runtime.installation?.policy).reaper,
-    nowIso: nowIsoOf(options),
-    dryRun: rest.length === 1,
-  });
+  const dryRun = rest.length === 1;
+  // GC1: a live manual sweep takes the same lease as the driver's, so the two never run together.
+  const manualGate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
+  if (manualGate !== null) {
+    const blocked = await manualGate.claim(Date.parse(nowIsoOf(options)), false, 60 * 60 * 1000, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees gc: another sweep holds the worktree schedule; try again later\n');
+      return 1;
+    }
+  }
+  let summary: Awaited<ReturnType<typeof sweepWorktrees>>;
+  try {
+    summary = await sweepWorktrees({
+      runtime,
+      reaper: resolveConductorPolicy(runtime.installation?.policy).reaper,
+      nowIso: nowIsoOf(options),
+      dryRun,
+    });
+  } finally {
+    manualGate?.release();
+  }
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&

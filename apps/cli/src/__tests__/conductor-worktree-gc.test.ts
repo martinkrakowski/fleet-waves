@@ -479,8 +479,19 @@ describe('GC1: the cause of a throw is surfaced', () => {
 describe('GC1: schedule persistence and one log line per decision', () => {
   const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
   const memoryStore = () => {
-    let saved: { nextDueMs: number; lastRunMs: number } | null = null;
-    return { load: () => saved, save: (s: { nextDueMs: number; lastRunMs: number }) => { saved = s; } };
+    type Sched = { nextDueMs: number; lastRunMs: number; runningUntilMs: number };
+    let saved: Sched | null = null;
+    let chain: Promise<unknown> = Promise.resolve();
+    return {
+      load: () => saved,
+      save: (s: Sched) => { saved = s; },
+      // serialised, like the file lock
+      update: <T,>(decide: (c: Sched | null) => { next: Sched | null; result: T }) => {
+        const run = chain.then(() => { const d = decide(saved); if (d.next !== null) { saved = d.next; } return d.result; });
+        chain = run.catch(() => undefined);
+        return run;
+      },
+    };
   };
   const lines = (): { io: { stdout: () => void; stderr: (t: string) => void }; out: string[] } => {
     const out: string[] = [];
@@ -537,7 +548,7 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     const store = memoryStore();
     const gate = new WorktreeGcGate(60_000, 10_000, 5_000, store);
     expect(await gate.run(1_000, 20, () => new Promise(() => undefined))).toBeNull();
-    expect(store.load()).toEqual({ nextDueMs: 6_000, lastRunMs: 1_000 });
+    expect(store.load()).toEqual({ nextDueMs: 6_000, lastRunMs: 1_000, runningUntilMs: 0 });
     expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(6_000, false)).toBe(true);
     expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(5_999, false)).toBe(false);
   });
@@ -547,12 +558,67 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     try {
       const store = fileWorktreeGcScheduleStore(dir);
       expect(store.load()).toBeNull();
-      store.save({ nextDueMs: 5, lastRunMs: 3 });
-      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual({ nextDueMs: 5, lastRunMs: 3 });
+      store.save({ nextDueMs: 5, lastRunMs: 3, runningUntilMs: 9 });
+      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual({ nextDueMs: 5, lastRunMs: 3, runningUntilMs: 9 });
       writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), '{nope');
       expect(store.load()).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('GC1: one claim across concurrent processes', () => {
+  it('two real processes racing for one due sweep: exactly one wins, the other sees the lease', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-race-'));
+    try {
+      const a = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const b = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const answers = await Promise.all([a.claim(1_000, false, 60_000), b.claim(1_000, false, 60_000)]);
+      expect(answers.filter((answer) => answer === null)).toHaveLength(1);
+      expect(answers.filter((answer) => answer === 'lock')).toHaveLength(1);
+      // after the lease ends and the interval passes, the schedule is claimable again
+      a.release();
+      b.release();
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir)).claim(1_000 + WORKTREE_GC_INTERVAL_MS, false, 1)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual (forced) claim ignores the hour but never a live lease', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-force-'));
+    try {
+      const driver = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const manual = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await driver.claim(1_000, false, 5_000)).toBeNull();
+      expect(await manual.claim(2_000, false, 5_000, true)).toBe('lock');
+      driver.release();
+      expect(await manual.claim(2_000, false, 5_000, true)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a pass with nothing due spends no sweep time and logs not-due', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-idle-'));
+    try {
+      const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
+      const reap = vi.fn(async () => reaped([]));
+      const store = fileWorktreeGcScheduleStore(dir);
+      await new WorktreeGcGate(undefined, undefined, undefined, store).claim(Date.parse('2026-12-02T00:00:00.000Z') - 1_000, false, 1_000);
+      const out: string[] = [];
+      await maybeSweepWorktrees('live', { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, fakeRuntime({ reap }), { now: () => '2026-12-02T00:00:00.000Z' } as never, REAPER, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+      expect(reap).not.toHaveBeenCalled();
+      expect(out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'not-due' } })]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says not-run, not disabled, when an enabled reaper left the idle pass out', () => {
+    const summary = { dryRun: false, runWorktrees: { outcome: 'reaped', removed: 20, alreadyRemoved: 0, refused: 0, skipped: 0, journalFailed: 0, capped: true }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] } as never;
+    expect(decisionOfSummary(summary, true)).toMatchObject({ idle: 'not-run' });
+    expect(decisionOfSummary(summary, false)).toMatchObject({ idle: 'disabled' });
   });
 });
