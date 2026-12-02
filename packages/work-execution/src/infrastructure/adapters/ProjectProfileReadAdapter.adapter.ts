@@ -10,6 +10,7 @@
  */
 
 import { isValidHostName } from '@fleet/shared';
+import type { ListProjectProfilesPort } from '@fleet/operator-coordination';
 
 import { isSafeWorkOrderBranchName } from '../../domain/base-branch.js';
 
@@ -20,6 +21,8 @@ import type {
 
 export interface ProjectProfileReadDelegate {
   readonly inspect?: (req: { projectId: string }) => Promise<unknown>;
+  /** The coordination context's profile list (WB6); optional. */
+  readonly list?: ListProjectProfilesPort['listProjectProfiles'];
 }
 
 function malformed(projectId: string): Error {
@@ -156,5 +159,40 @@ export class ProjectProfileReadAdapter implements ProjectProfileReadPort {
       default:
         throw malformed(projectId);
     }
+  }
+
+  /**
+   * Every active profile (WB6). The supplier's `listed` answer is mapped
+   * profile by profile through the same `mapProfile` validation as the
+   * single read; `rejected` throws with its reason and any other or
+   * malformed answer throws a malformed-profile error.
+   */
+  async listActiveProfiles(): Promise<readonly ProjectProfileView[]> {
+    const list = this.delegate?.list;
+    if (!list) {
+      throw new Error('Not implemented: ProjectProfileReadAdapter.listActiveProfiles');
+    }
+
+    const answer = await list({ status: 'active' });
+    if (answer === null || typeof answer !== 'object' || Array.isArray(answer)) {
+      throw malformed('active');
+    }
+    const record = answer as Record<string, unknown>;
+    if (record.outcome === 'rejected') {
+      throw new Error(String(record.reason ?? 'profile list rejected'));
+    }
+    if (record.outcome !== 'listed' || !Array.isArray(record.profiles)) {
+      throw malformed('active');
+    }
+    return record.profiles.map((entry) => {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw malformed('active');
+      }
+      const projectId = (entry as Record<string, unknown>).projectId;
+      if (typeof projectId !== 'string') {
+        throw malformed('active');
+      }
+      return mapProfile(projectId, entry as Record<string, unknown>);
+    });
   }
 }

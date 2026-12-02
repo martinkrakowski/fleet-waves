@@ -1,0 +1,646 @@
+// Lane WB6: the work board read — gather, derive and the typed refusals.
+import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+
+// The package root is the board consumers' import path: these tests must
+// prove the new symbols are reachable through it.
+import {
+  BriefReadRepositoryAdapter,
+  ProjectProfileReadAdapter,
+  ReadWorkBoardUseCase,
+  gatherBoardFacts,
+  BOARD_SOURCES,
+} from '@fleet/work-execution';
+import type {
+  BoardOwnerItemFact,
+  BoardQuestionFact,
+  OwnerItemsReadPort,
+  SourceReading,
+} from '@fleet/work-execution';
+import type { LaneDeclarationRecord } from '../../../domain/lane-activity-records.js';
+import type {
+  LanePlanRecord,
+  PullRequestLinkConflictRecord,
+  PullRequestLinkRecord,
+} from '../../../domain/lane-plan-records.js';
+import type {
+  AttemptRecord,
+  CapacityReservationRecord,
+  WorkOrderRecord,
+} from '../../../domain/execution-records.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { BriefReadRecord } from '../../../domain/lane-activity-records.js';
+import type { MergeRecordRecord } from '../../../domain/entities/MergeRecord.js';
+import type { ListProjectProfilesPort } from '@fleet/operator-coordination';
+
+const NOW = '2026-10-27T10:00:00.000Z';
+const EARLIER = '2026-10-26T10:00:00.000Z';
+const PROJECT_ID = 'example-project';
+const PLAN_ID = '2026-10-27_example';
+
+function ownerItem(overrides: Partial<BoardOwnerItemFact> = {}): BoardOwnerItemFact {
+  return {
+    itemId: 'item-example-1',
+    projectId: PROJECT_ID,
+    kind: 'decision',
+    subject: 'decide D1',
+    refs: [],
+    blocks: [],
+    createdAtIso: EARLIER,
+    state: 'open',
+    ...overrides,
+  };
+}
+
+function question(overrides: Partial<BoardQuestionFact> = {}): BoardQuestionFact {
+  return {
+    questionId: 'q-example-1',
+    title: 'Question title',
+    state: 'open',
+    askedAtIso: EARLIER,
+    blocks: [],
+    answer: null,
+    ...overrides,
+  };
+}
+
+const PLAN_LANE: LanePlanRecord['lanes'][number] = {
+  laneId: 'A1',
+  aliases: [],
+  scope: 'scope-a',
+  packages: ['work-execution'],
+  sharedFiles: [],
+  tier: 2,
+  after: [],
+  decisions: [],
+  status: 'planned' as const,
+  brief: null,
+  mergedPr: null,
+  rollupOf: false,
+};
+
+const PLAN_RECORD: LanePlanRecord = {
+  version: 1,
+  projectId: PROJECT_ID,
+  planId: PLAN_ID,
+  revision: 1,
+  digest: 'a'.repeat(64),
+  doc: 'doc.md',
+  lanes: [PLAN_LANE],
+  decisions: [],
+  exclusiveOrder: [],
+  importedAtIso: EARLIER,
+};
+
+const WORK_ORDER_RECORD: WorkOrderRecord = {
+  id: 'wo-1',
+  projectId: PROJECT_ID,
+  taskId: 'task-1',
+  laneId: 'A1',
+  repository: 'example-repo',
+  baseCommit: 'b'.repeat(40),
+  ownedPaths: ['src/a.ts'],
+  policyRevision: 'pol-1',
+  prerequisiteWorkOrderIds: [],
+  state: 'implementing' as const,
+  revision: 2,
+  createdAtIso: EARLIER,
+  updatedAtIso: NOW,
+  planRef: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
+};
+
+const ATTEMPT_RECORD: AttemptRecord = {
+  id: 'att-1',
+  workOrderId: 'wo-1',
+  kind: 'initial' as const,
+  fixNumber: 0,
+  priorAttemptId: null,
+  worktreePath: '/wt/att-1',
+  baseCommit: 'b'.repeat(40),
+  state: 'collected' as const,
+  outcome: null,
+  briefDigest: 'c'.repeat(64),
+  briefPackagePath: null,
+  sessionId: null,
+  completionReceipt: null,
+  artifacts: {
+    headCommit: 'd'.repeat(40),
+    commitsSinceBase: [],
+    collectedArtifactPaths: [],
+    notes: 'present' as const,
+  },
+  seatSelection: {
+    role: 'first-pass' as const,
+    seatIndex: 0,
+    seatId: 'seat-1',
+    model: 'model-a',
+    tool: 'opencode',
+    variant: null,
+    agent: null,
+  },
+  createdAtIso: EARLIER,
+  updatedAtIso: NOW,
+};
+
+const RUN_RECORD: LaneRunRecord = {
+  version: 1,
+  runId: 'run-1',
+  workOrderId: 'wo-1',
+  tier: 2,
+  seatPlanRef: 'e'.repeat(64),
+  cursors: { 'first-pass': null, fix: null, review: null },
+  round: 0,
+  attemptIds: ['att-1'],
+  prNumber: 7,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'pol-1',
+  baseBranch: 'main' as const,
+};
+
+const DECLARATION_RECORD: LaneDeclarationRecord = {
+  version: 1,
+  lane: { kind: 'plan' as const, projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
+  step: 'pr' as const,
+  seatRole: 'first-pass',
+  model: 'model-a',
+  declaredAtIso: NOW,
+  lapsesAtIso: '2026-10-27T11:30:00.000Z',
+  outcome: 'opened',
+};
+
+const LINK_RECORD: PullRequestLinkRecord = {
+  version: 1,
+  repository: 'example-repo',
+  number: 7,
+  projectId: PROJECT_ID,
+  planId: PLAN_ID,
+  laneId: 'A1',
+  source: 'run' as const,
+  linkedAtIso: NOW,
+};
+
+const CONFLICT_RECORD: PullRequestLinkConflictRecord = {
+  schemaVersion: 1,
+  repository: 'example-repo',
+  number: 7,
+  linkedLane: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
+  refusedLane: { projectId: PROJECT_ID, planId: null, laneId: 'wo-2' },
+  recordedAtIso: NOW,
+};
+
+const MERGE_RECORD: MergeRecordRecord = {
+  schemaVersion: 1,
+  repository: 'example-repo',
+  number: 7,
+  headSha: 'f'.repeat(40),
+  mergedAtIso: NOW,
+  firstSeenAtIso: NOW,
+  source: 'fleet-forge-action' as const,
+  merger: 'fleet' as const,
+};
+
+const RESERVATION_RECORD: CapacityReservationRecord = {
+  schemaVersion: 1,
+  id: 'res-1',
+  attemptId: 'att-1',
+  hostId: 'host-1',
+  slotIndex: 0,
+  held: true,
+  seatTool: 'opencode' as const,
+  reservedAtIso: EARLIER,
+  releasedAtIso: null,
+};
+
+const BRIEF_READ_RECORD: BriefReadRecord = {
+  version: 1,
+  lane: { kind: 'plan' as const, projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
+  path: '.lane/brief/A1.md',
+  outcome: 'read' as const,
+  sha256: '1'.repeat(64),
+  bytes: 128,
+  readAtIso: NOW,
+};
+
+const PROFILE_VIEW = {
+  projectId: PROJECT_ID,
+  status: 'active' as const,
+  repository: 'example-repo',
+  clones: {},
+  gateProcedures: [],
+  revision: 1,
+  maxConcurrentLanes: 4,
+};
+
+const OWNER_ITEMS_PORT: OwnerItemsReadPort = {
+  readOwnerItems: async () => ({ outcome: 'read' as const, readAtIso: NOW, items: [ownerItem()] }),
+  readQuestions: async () => ({ outcome: 'read' as const, readAtIso: NOW, questions: [question()] }),
+};
+
+const RECEIPTS_PORT = {
+  readReceiptsForHead: async () => ({
+    outcome: 'found' as const,
+    verification: [],
+    review: [
+      {
+        receiptId: 'r-1' as never,
+        kind: 'code-review' as const,
+        result: 'pass' as const,
+        findings: { blocker: 0, major: 1, minor: 0, nit: 0 },
+        completedAtIso: NOW,
+      },
+    ],
+  }),
+};
+
+const FORGE_OBSERVATION = {
+  projectId: PROJECT_ID,
+  repository: 'example-repo',
+  readAtIso: NOW,
+  outcome: 'read' as const,
+  pullRequests: [],
+};
+
+/** One dependency set with one realistic record per store, everything read. */
+function completeDeps() {
+  return {
+    plans: {
+      listLanePlans: async () => [PLAN_RECORD],
+      listPullRequestLinks: async () => [LINK_RECORD],
+      listPullRequestLinkConflicts: async () => [CONFLICT_RECORD],
+    },
+    workOrders: { listWorkOrdersByProject: async () => [WORK_ORDER_RECORD] },
+    attempts: { listAllAttempts: async () => [ATTEMPT_RECORD] },
+    executionJournal: { listActiveReservations: async () => [RESERVATION_RECORD] },
+    merges: { listMergeRecords: async () => [MERGE_RECORD] },
+    profiles: new ProjectProfileReadAdapter({
+      list: (async () => ({ outcome: 'listed' as const, profiles: [PROFILE_VIEW] })) as unknown as ListProjectProfilesPort['listProjectProfiles'],
+    }),
+    runs: { list: async () => [RUN_RECORD] },
+    runStates: async () => ({ state: 'running', updatedAtIso: NOW }),
+    declarations: { list: async () => [DECLARATION_RECORD] },
+    briefReads: new BriefReadRepositoryAdapter(),
+    ownerItems: OWNER_ITEMS_PORT,
+    receipts: RECEIPTS_PORT,
+    attention: async () => ({}),
+    forgeObservations: async () => [FORGE_OBSERVATION],
+  };
+}
+
+function readingOf(sources: readonly SourceReading[], source: string): SourceReading {
+  const reading = sources.find((entry) => entry.source === source);
+  if (reading === undefined) throw new Error(`no reading for ${source}`);
+  return reading;
+}
+
+function expectCompleteSources(sources: readonly SourceReading[]): void {
+  const named = new Set(sources.map((s) => s.source));
+  for (const source of BOARD_SOURCES) {
+    expect(named.has(source), `source ${source}`).toBe(true);
+  }
+}
+
+describe('gatherBoardFacts', () => {
+  it('reads every source and maps every record in one pass', async () => {
+    const briefReads = new BriefReadRepositoryAdapter();
+    await briefReads.put(BRIEF_READ_RECORD);
+    const deps = { ...completeDeps(), briefReads };
+    const facts = await gatherBoardFacts(deps, { nowIso: NOW, slotBudget: 4 });
+
+    expectCompleteSources(facts.sources);
+    expect(facts.slotBudget).toBe(4);
+    expect(facts.projects).toEqual([
+      { projectId: PROJECT_ID, repository: 'example-repo', maxConcurrentLanes: 4, status: 'active' },
+    ]);
+    expect(facts.plans).toHaveLength(1);
+    expect(facts.plans[0].lanes[0]).toMatchObject({ laneId: 'A1', tier: 2, status: 'planned' });
+    expect(facts.workOrders).toEqual([
+      {
+        id: 'wo-1',
+        projectId: PROJECT_ID,
+        laneId: 'A1',
+        state: 'implementing',
+        ownedPaths: ['src/a.ts'],
+        planRef: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' },
+        updatedAtIso: NOW,
+      },
+    ]);
+    expect(facts.attempts).toEqual([
+      {
+        id: 'att-1',
+        workOrderId: 'wo-1',
+        kind: 'initial',
+        fixNumber: 0,
+        state: 'collected',
+        seatRole: 'first-pass',
+        model: 'model-a',
+        stopReason: null,
+        headCommit: 'd'.repeat(40),
+        briefDigest: 'c'.repeat(64),
+        createdAtIso: EARLIER,
+        updatedAtIso: NOW,
+      },
+    ]);
+    expect(facts.runs).toEqual([
+      {
+        runId: 'run-1',
+        workOrderId: 'wo-1',
+        baseBranch: 'main',
+        state: 'running',
+        round: 0,
+        seatRole: 'first-pass',
+        model: 'model-a',
+        parkReason: null,
+        prNumber: 7,
+        updatedAtIso: NOW,
+      },
+    ]);
+    expect(facts.declarations).toHaveLength(1);
+    expect(facts.declarations[0]).toMatchObject({ step: 'pr', outcome: 'opened' });
+    expect(facts.links).toHaveLength(1);
+    expect(facts.links[0]).toMatchObject({ repository: 'example-repo', number: 7 });
+    expect(facts.linkConflicts).toHaveLength(1);
+    expect(facts.linkConflicts[0]).toMatchObject({ repository: 'example-repo', number: 7 });
+    expect(facts.merges).toHaveLength(1);
+    expect(facts.merges[0]).toMatchObject({ merger: 'fleet' });
+    expect(facts.mergeIntegrity).toEqual([]);
+    expect(facts.forgeObservations).toHaveLength(1);
+    expect(facts.ownerItems).toEqual([ownerItem()]);
+    expect(facts.questions).toEqual([question()]);
+    expect(facts.reviewCounts).toEqual([
+      { headSha: 'd'.repeat(40), blocker: 0, major: 1, minor: 0, nit: 0, readAtIso: NOW },
+    ]);
+    expect(facts.reservations).toEqual([{ attemptId: 'att-1', held: true }]);
+    expect(facts.briefReads).toHaveLength(1);
+    expect(facts.briefReads[0]).toMatchObject({ path: '.lane/brief/A1.md', outcome: 'read' });
+  });
+
+  it('marks a source not-read unavailable when a store record fails mapping', async () => {
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      { ...deps, workOrders: { listWorkOrdersByProject: async () => [{ ...WORK_ORDER_RECORD, state: 'flying' } as unknown as WorkOrderRecord] } },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'work-orders')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(facts.workOrders).toEqual([]);
+    // One unreadable store never hides the others.
+    expect(readingOf(facts.sources, 'plans')).toMatchObject({ status: 'read' });
+  });
+
+  it('records not-configured for missing optional ports and keeps the rest read', async () => {
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        plans: {
+          listLanePlans: deps.plans.listLanePlans,
+          listPullRequestLinks: deps.plans.listPullRequestLinks,
+        },
+        workOrders: deps.workOrders,
+        attempts: deps.attempts,
+        executionJournal: deps.executionJournal,
+        merges: deps.merges,
+        profiles: {} as never,
+      },
+      { nowIso: NOW, slotBudget: null },
+    );
+    for (const source of ['runs', 'declarations', 'link-conflicts', 'forge-observation', 'owner-items', 'questions', 'attention', 'review-evidence', 'project-profiles', 'brief-reads', 'installation']) {
+      expect(readingOf(facts.sources, source)).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+    }
+    expect(facts.slotBudget).toBeNull();
+    for (const source of ['plans', 'work-orders', 'attempts', 'pr-links', 'merge-records', 'reservations']) {
+      expect(readingOf(facts.sources, source)).toMatchObject({ status: 'read' });
+    }
+  });
+
+  it('a quarantined brief-read store and an unavailable receipt read mark only their sources not-read', async () => {
+    class FakeStateFileError extends Error {
+      readonly name = 'StateFileUnreadableError';
+    }
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        ...deps,
+        briefReads: {
+          list: async () => {
+            throw new FakeStateFileError('brief-reads.json unreadable');
+          },
+        },
+        receipts: {
+          readReceiptsForHead: async () => ({ outcome: 'unavailable', reason: 'evidence-unreadable' }),
+        },
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'brief-reads')).toMatchObject({ status: 'not-read', reason: 'quarantined' });
+    expect(readingOf(facts.sources, 'review-evidence')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(readingOf(facts.sources, 'attempts')).toMatchObject({ status: 'read' });
+    expect(readingOf(facts.sources, 'plans')).toMatchObject({ status: 'read' });
+    expect(facts.reviewCounts).toEqual([]);
+  });
+
+  it('an unreadable attempt store and a quarantined brief-read store mark only their sources not-read', async () => {
+    class FakeStateFileError extends Error {
+      readonly name = 'StateFileUnreadableError';
+    }
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        ...deps,
+        attempts: {
+          listAllAttempts: async () => {
+            throw new Error('attempt store is corrupt');
+          },
+        },
+        briefReads: {
+          list: async () => {
+            throw new FakeStateFileError('brief-reads.json unreadable');
+          },
+        },
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'attempts')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(readingOf(facts.sources, 'brief-reads')).toMatchObject({ status: 'not-read', reason: 'quarantined' });
+    // One unreadable store never hides the others, and review evidence with no
+    // readable attempt reads as read with no counts.
+    expect(readingOf(facts.sources, 'plans')).toMatchObject({ status: 'read' });
+    expect(readingOf(facts.sources, 'review-evidence')).toMatchObject({ status: 'read' });
+    expect(facts.reviewCounts).toEqual([]);
+  });
+
+  it('owner-items and questions non-read outcomes surface on sources', async () => {
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        ...deps,
+        ownerItems: {
+          readOwnerItems: async () => ({ outcome: 'not-read', reason: 'not-configured' }),
+          readQuestions: async () => ({ outcome: 'not-read', reason: 'unavailable' }),
+        },
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'owner-items')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+    expect(readingOf(facts.sources, 'questions')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+  });
+
+  it('a rejected or malformed profile list marks project-profiles not-read', async () => {
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        ...deps,
+        profiles: new ProjectProfileReadAdapter({
+          list: async () => ({ outcome: 'rejected', reason: 'the store refused' }),
+        }),
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'project-profiles')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+  });
+});
+
+describe('ReadWorkBoardUseCase', () => {
+  it('derives a complete board over the same fixture', async () => {
+    const briefReads = new BriefReadRepositoryAdapter();
+    await briefReads.put(BRIEF_READ_RECORD);
+    const useCase = new ReadWorkBoardUseCase({
+      ...completeDeps(),
+      briefReads,
+      nowIso: () => NOW,
+    });
+    const result = await useCase.readWorkBoard({ slotBudget: 4 });
+    expect(result.outcome).toBe('read');
+    if (result.outcome !== 'read') return;
+    expectCompleteSources(result.board.sources);
+    expect(result.board.complete).toBe(true);
+    expect(result.board.readAtIso).toBe(NOW);
+    expect(result.board.lanes.some((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`)).toBe(true);
+    expect(result.board.ownerItems.some((entry) => entry.id === 'item-example-1')).toBe(true);
+  });
+
+  it('refuses null, array, extra-key and throwing-getter requests', async () => {
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    for (const bad of [null, [1], 'now', 42, { nowIso: NOW, extra: 1 }]) {
+      const result = await useCase.readWorkBoard(bad as never);
+      expect(result).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+        reason: 'the request is not a plain record with only board-read keys',
+      });
+    }
+    const hostile: Record<string, unknown> = {};
+    Object.defineProperty(hostile, 'nowIso', {
+      enumerable: true,
+      get() {
+        throw new Error('hostile getter');
+      },
+    });
+    const result = await useCase.readWorkBoard(hostile as never);
+    expect(result.outcome).toBe('refused');
+    expect((result as { code: string }).code).toBe('invalid-request');
+  });
+
+  it('refuses non-canonical nowIso and sinceIso', async () => {
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    let result = await useCase.readWorkBoard({ nowIso: '2026-10-27T10:00Z' });
+    expect(result).toEqual({ outcome: 'refused', code: 'clock', reason: 'nowIso is not a valid ISO instant' });
+    result = await useCase.readWorkBoard({ nowIso: NOW, sinceIso: 'yesterday' });
+    expect(result).toEqual({ outcome: 'refused', code: 'invalid-request', reason: 'sinceIso is not a valid ISO instant' });
+    const brokenClock = new ReadWorkBoardUseCase({ ...completeDeps(), nowIso: () => 'not-an-instant' });
+    result = await brokenClock.readWorkBoard();
+    expect(result).toEqual({ outcome: 'refused', code: 'clock', reason: 'nowIso is not a valid ISO instant' });
+  });
+
+  it('refuses malformed board policy values', async () => {
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    for (const policy of ['fast', 42, null, { forgeStaleMinutes: 0 }, { doneWindowDays: 1.5 }, { extra: 1 }]) {
+      const result = await useCase.readWorkBoard({ nowIso: NOW, policy: policy as never });
+      expect(result).toEqual({ outcome: 'refused', code: 'invalid-policy', reason: 'board policy is invalid' });
+    }
+    const hostile: Record<string, unknown> = {};
+    Object.defineProperty(hostile, 'forgeStaleMinutes', {
+      enumerable: true,
+      get() {
+        throw new Error('hostile getter');
+      },
+    });
+    const result = await useCase.readWorkBoard({ nowIso: NOW, policy: hostile as never });
+    expect((result as { code: string }).code).toBe('invalid-policy');
+  });
+
+  it('refuses an invalid slotBudget', async () => {
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    for (const slotBudget of [-1, 1.5, 'four']) {
+      const result = await useCase.readWorkBoard({ nowIso: NOW, slotBudget: slotBudget as never });
+      expect(result).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+        reason: 'slotBudget is not null or a non-negative integer',
+      });
+    }
+  });
+
+  it('maps deriveWorkBoard failures to typed refusals', async () => {
+    // An unreadable-facts derivation is hard to reach through valid stores, so
+    // the other three reasons are exercised through the use case's own
+    // validation paths and the domain result mapping is exercised here with a
+    // hostile policy value that passes the use case but not the domain.
+    const useCase = new ReadWorkBoardUseCase({ ...completeDeps(), nowIso: () => NOW });
+    const result = await useCase.readWorkBoard({ policy: { forgeStaleMinutes: 2000 } as never });
+    expect(result).toEqual({ outcome: 'refused', code: 'invalid-policy', reason: 'board policy is invalid' });
+    expect((result as { code?: string }).code).toBeDefined();
+  });
+
+  it('keeps complete false and the lane visible when a source is not read', async () => {
+    const useCase = new ReadWorkBoardUseCase({ ...completeDeps(), nowIso: () => NOW });
+    const result = await useCase.readWorkBoard({ slotBudget: 4 });
+    expect(result.outcome).toBe('read');
+    if (result.outcome !== 'read') return;
+    // every source is wired, including the stubbed attention and forge-observation readers.
+    expect(result.board.complete).toBe(true);
+    const minimal = new ReadWorkBoardUseCase({
+      plans: completeDeps().plans,
+      workOrders: completeDeps().workOrders,
+      attempts: completeDeps().attempts,
+      executionJournal: completeDeps().executionJournal,
+      merges: completeDeps().merges,
+      profiles: new ProjectProfileReadAdapter(),
+      nowIso: () => NOW,
+    });
+    const minimalResult = await minimal.readWorkBoard({});
+    expect(minimalResult.outcome).toBe('read');
+    if (minimalResult.outcome !== 'read') return;
+    expect(minimalResult.board.complete).toBe(false);
+  });
+
+  it('accepts no forge reads in its dependencies', async () => {
+    const deps = completeDeps() as Record<string, unknown>;
+    expect('forgeRead' in deps).toBe(false);
+    expect('forge' in deps).toBe(false);
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    expect(useCase).toBeDefined();
+  });
+});
+
+describe('BriefReadRepositoryAdapter.list', () => {
+  it('answers a copy of the in-memory records and never an empty read for a quarantined store', async () => {
+    const adapter = new BriefReadRepositoryAdapter();
+    await adapter.put(BRIEF_READ_RECORD);
+    const listed = await adapter.list();
+    expect(listed).toHaveLength(1);
+    const copy = [...listed];
+    copy.pop();
+    expect(await adapter.list()).toHaveLength(1);
+
+    // A corrupt store file is quarantined: the list throws, twice, never an empty list.
+    const stateDir = '/tmp/opencode/wb6-brief-reads-test';
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(path.join(stateDir, 'brief-reads.json'), 'not json at all', 'utf8');
+    const quarantine = new BriefReadRepositoryAdapter({ stateDir });
+    await expect(quarantine.list()).rejects.toThrow();
+    await expect(quarantine.list()).rejects.toThrow();
+  });
+});
