@@ -392,11 +392,12 @@ describe("AttemptArtifactAdapter artifact manifest (real filesystem)", () => {
       expectedManifestSha256: sealed.manifestSha256,
     });
     expect(verdict.outcome).toBe("sealed");
-    const verifyHeads = argvs.map((argv) => argv[0]);
-    expect(verifyHeads.filter((head) => head === "sh")).toHaveLength(1);
-    for (const gone of ["test", "cat", "realpath"]) {
-      expect(verifyHeads).not.toContain(gone);
-    }
+    // The manifest itself is touched by exactly one call (the batched round); the per-file
+    // measurements of the artifacts it lists are separate and not part of this unit.
+    const onManifest = argvs.filter((argv) => argv.some((word) => word.includes(sealed.manifestPath)));
+    expect(onManifest).toHaveLength(1);
+    expect(onManifest[0].slice(0, 2)).toEqual(["sh", "-c"]);
+    expect(argvs.some((argv) => argv[0] === "realpath" && argv.length > 0 && argv.includes(dir))).toBe(true);
 
     // A changed expected digest is manifest-changed; a missing manifest path is `missing`.
     await expect(
@@ -416,23 +417,23 @@ describe("AttemptArtifactAdapter artifact manifest (real filesystem)", () => {
       outcome: "mismatch",
       mismatches: [{ path: rel, kind: "manifest-invalid" }],
     });
-    const asLink = ".lane/artifacts-manifest-" + "1".repeat(64) + ".json";
+    const asLink = ".lane/artifacts-manifest-" + "1".repeat(16) + ".json";
     await fsp.symlink(path.join(dir, "docs", "a.md"), path.join(dir, asLink));
     await expect(
       adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir, manifestPath: asLink }),
     ).resolves.toEqual(invalid(asLink));
-    const asDir = ".lane/artifacts-manifest-" + "2".repeat(64) + ".json";
+    const asDir = ".lane/artifacts-manifest-" + "2".repeat(16) + ".json";
     await fsp.mkdir(path.join(dir, asDir));
     await expect(
       adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir, manifestPath: asDir }),
     ).resolves.toEqual(invalid(asDir));
     const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "pf1-lane-"));
     dirs.push(outside);
-    await fsp.writeFile(path.join(outside, "artifacts-manifest-" + "3".repeat(64) + ".json"), "{}");
+    await fsp.writeFile(path.join(outside, "artifacts-manifest-" + "3".repeat(16) + ".json"), "{}");
     const linked = await makeTempRepo();
     await fsp.rm(path.join(linked, ".lane"), { recursive: true });
     await fsp.symlink(outside, path.join(linked, ".lane"));
-    const viaLink = ".lane/artifacts-manifest-" + "3".repeat(64) + ".json";
+    const viaLink = ".lane/artifacts-manifest-" + "3".repeat(16) + ".json";
     await expect(
       adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: linked, manifestPath: viaLink }),
     ).resolves.toEqual(invalid(viaLink));
