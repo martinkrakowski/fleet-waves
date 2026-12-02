@@ -146,3 +146,4 @@ export * from "./TrainHealthStateReadAdapter.adapter.js";
 export * from "./WorkOrderRepositoryAdapter.adapter.js";
 export * from "./WorkspaceAdapter.adapter.js";
 export * from "./WorktreePoolAdapter.adapter.js";
+export * from "./WorktreeProbeBatch.helper.js";
