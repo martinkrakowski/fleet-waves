@@ -948,6 +948,20 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         perPath.set(record.tag, record);
         byPath.set(key, perPath);
       }
+      // Exactly the records the request asked for, no more: an extra or
+      // misplaced record is malformed output, never ignored.
+      let expectedRecords = 0;
+      for (const entry of scanned) {
+        if (!worktreeDeleted.has(entry.path)) expectedRecords += 1;
+        if (entry.status !== "untracked") expectedRecords += trusted ? 2 : 1;
+      }
+      if (two.length !== expectedRecords) {
+        return {
+          outcome: "error",
+          reason:
+            "lane diff check: could not read a changed file's worktree content",
+        };
+      }
       for (const [offset, entry] of scanned.entries()) {
         const records = byPath.get(String(offset + 1));
         const wantWorktree = !worktreeDeleted.has(entry.path);

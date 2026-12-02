@@ -323,6 +323,22 @@ describe("a failing or hostile batched round fails closed (H53)", () => {
     expect((await new LaneDiffCheckAdapter(emptySecond).checkLaneDiff(request(repo))).outcome).toBe("error");
   });
 
+  it("a second round with an extra well-formed record is an error", async () => {
+    const repo = makeRepo();
+    put(repo, "packages/x/src/a.ts", "export const a = 2;\n");
+    const real = new LocalExecutor();
+    let calls = 0;
+    const extra: CommandExecutorPort = {
+      run: async (argv, options) => {
+        calls += 1;
+        const out = await real.run(argv, options);
+        if (calls === 1) return out;
+        return { ...out, stdout: out.stdout.replace(/END\n$/, "W 9 0 0 \nEND\n") };
+      },
+    };
+    expect((await new LaneDiffCheckAdapter(extra).checkLaneDiff(request(repo))).outcome).toBe("error");
+  });
+
   it("the codec rejects malformed lines and accepts a well-formed stream", () => {
     const tags = new Set(["ST"]);
     const counts = { ST: 2 };
