@@ -188,19 +188,73 @@ describe('createFetchDoctorGenerate', () => {
   });
 
   it('reports non-2xx as a failure and an unreadable or oversized reply as no object', async () => {
-    const make = (response: () => Response, maxReplyChars?: number) =>
+    const make = (response: () => Response, maxReplyBytes?: number) =>
       createFetchDoctorGenerate({
         baseURL: 'http://127.0.0.1:1/v1',
         model: 'm',
         schemaEnforcement: 'json-object',
         fetchImpl: async () => response(),
-        ...(maxReplyChars === undefined ? {} : { maxReplyChars }),
+        ...(maxReplyBytes === undefined ? {} : { maxReplyBytes }),
       });
     await expect(make(() => reply('{}', 500))({ system: '', prompt: '', abortSignal })).rejects.toThrow();
     expect(await make(() => reply('not json'))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
     expect(await make(() => reply('[1]'))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
     expect(await make(() => reply(7))({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
     expect(await make(() => reply('{}'), 5)({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+  });
+
+  it('stops reading an oversized reply at the byte cap instead of buffering it, and counts bytes not characters', async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new TextEncoder().encode('é'.repeat(64)));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 1000,
+      fetchImpl: async () => new Response(stream, { status: 200 }),
+    });
+    expect(await generate({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(40);
+    const wide = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 100,
+      fetchImpl: async () => reply('é'.repeat(60)),
+    });
+    expect(await wide({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+  });
+
+  it('refuses a declared oversized reply and cancels its body without reading a chunk', async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(10));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(stream, { status: 200, headers: { 'content-length': '5000' } });
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      maxReplyBytes: 10,
+      fetchImpl: async () => response,
+    });
+    expect(await generate({ system: '', prompt: '', abortSignal })).toEqual({ noObject: true });
+    expect(cancelled).toBe(true);
   });
 
   it('refuses a base URL that embeds credentials or is not http(s)', async () => {
