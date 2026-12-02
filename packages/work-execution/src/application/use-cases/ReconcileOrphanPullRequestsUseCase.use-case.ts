@@ -51,6 +51,8 @@ export interface ReconcileOrphanPullRequestsDependencies {
 export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRequestsPort {
   private lastStartedMs: number | null = null;
   private inFlight = false;
+  /** Which pass holds the guard; a late release by an abandoned pass never frees a newer pass's guard. */
+  private generation = 0;
 
   constructor(private readonly deps: ReconcileOrphanPullRequestsDependencies) {}
 
@@ -70,6 +72,13 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
       return { outcome: 'skipped', reason: 'not-due' };
     }
     this.inFlight = true;
+    this.generation += 1;
+    const mine = this.generation;
+    const release = (): void => {
+      if (this.generation === mine) {
+        this.inFlight = false;
+      }
+    };
     this.lastStartedMs = startedMs;
     const deadlineMs = this.deps.deadlineMs ?? DEFAULT_ORPHAN_RECONCILE_DEADLINE_MS;
     // Every store and forge call inside the pass can hang, so the whole body races one deadline:
@@ -94,13 +103,11 @@ export class ReconcileOrphanPullRequestsUseCase implements ReconcileOrphanPullRe
         token.cancelled = true;
         rejectCancel(new Error('deadline'));
         resolve({ outcome: 'unavailable', reason: 'deadline' });
-        hardTimer = setTimeout(() => {
-          this.inFlight = false;
-        }, HARD_RELEASE_AFTER_DEADLINE_MS);
+        hardTimer = setTimeout(release, HARD_RELEASE_AFTER_DEADLINE_MS);
       }, deadlineMs);
     });
     const body = this.pass(list, startedMs, deadlineMs, token).finally(() => {
-      this.inFlight = false;
+      release();
       if (hardTimer !== undefined) {
         clearTimeout(hardTimer);
       }

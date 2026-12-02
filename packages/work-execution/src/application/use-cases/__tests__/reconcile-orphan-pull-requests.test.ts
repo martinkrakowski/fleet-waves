@@ -1,5 +1,5 @@
 // H21: the periodic orphan pull request reconciliation, one test per terminal transition.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
@@ -15,7 +15,7 @@ import type {
   OrphanPullRequestNoticeResult,
   RaiseOrphanPullRequestNoticeCommand,
 } from '../../ports/out/OrphanPullRequestNoticePort.out-port.js';
-import { MAX_MARKS_PER_PASS, ReconcileOrphanPullRequestsUseCase } from '../ReconcileOrphanPullRequestsUseCase.use-case.js';
+import { HARD_RELEASE_AFTER_DEADLINE_MS, MAX_MARKS_PER_PASS, ReconcileOrphanPullRequestsUseCase } from '../ReconcileOrphanPullRequestsUseCase.use-case.js';
 
 const RUN_STOPPED = 'run-01M8FT9GBQHY1HS152SX1ETR8T';
 const RUN_OLD = 'run-01M8F8713KVVYHCANHHYA5HVTB';
@@ -365,6 +365,48 @@ describe('ReconcileOrphanPullRequestsUseCase', () => {
     });
     await uc.reconcileOrphanPullRequests();
     expect(order).toEqual(['runs', 'forge']);
+  });
+
+  it('a write hung past the hard release stops holding the guard, and its late settle never frees a newer pass', async () => {
+    vi.useFakeTimers();
+    try {
+      const releases: (() => void)[] = [];
+      let hangRaises = true;
+      const uc = new ReconcileOrphanPullRequestsUseCase({
+        runRepo: { list: async () => [rec(RUN_STOPPED, 'wo-solo', 1428)] },
+        runJournal: { listForRun: async () => entries(RUN_STOPPED, 'stopped') },
+        forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [pr(1428, RUN_STOPPED)] }) },
+        notice: {
+          raiseOrphanPullRequestNotice: () =>
+            hangRaises
+              ? new Promise((resolve) => {
+                  releases.push(() => resolve({ outcome: 'raised' }));
+                })
+              : Promise.resolve({ outcome: 'raised' as const }),
+          clearOrphanPullRequestNotice: async () => ({ outcome: 'not-found' }),
+          listOpenOrphanPullRequestNotices: () => new Promise(() => undefined),
+        },
+        nowMs: () => 0,
+        deadlineMs: 20,
+      });
+      const a = uc.reconcileOrphanPullRequests({ force: true });
+      await vi.advanceTimersByTimeAsync(25);
+      expect(await a).toEqual({ outcome: 'unavailable', reason: 'deadline' });
+      expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'skipped', reason: 'in-flight' });
+      await vi.advanceTimersByTimeAsync(HARD_RELEASE_AFTER_DEADLINE_MS);
+      // Pass B starts after the hard release and holds the guard.
+      const b = uc.reconcileOrphanPullRequests({ force: true });
+      await vi.advanceTimersByTimeAsync(0);
+      // Pass A's hung write finally settles: it must not free B's guard.
+      releases[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await uc.reconcileOrphanPullRequests({ force: true })).toEqual({ outcome: 'skipped', reason: 'in-flight' });
+      hangRaises = false;
+      await vi.advanceTimersByTimeAsync(25);
+      await b;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('hands the mark the absolute deadline of the pass', async () => {
