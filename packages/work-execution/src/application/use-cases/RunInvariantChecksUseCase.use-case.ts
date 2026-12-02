@@ -32,7 +32,7 @@ import {
   type InvariantVerdict,
 } from '../../domain/invariant-checks.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { DEFAULT_BLIND_AFTER_RUNS, findBlindChecks, isValidBlindAfterRuns } from '../../domain/invariant-blindness.js';
+import { DEFAULT_BLIND_AFTER_RUNS, MAX_BLIND_AFTER_RUNS, findBlindChecks, isValidBlindAfterRuns } from '../../domain/invariant-blindness.js';
 import type {
   RunInvariantChecksPort,
   RunInvariantChecksRefusalReason,
@@ -224,7 +224,7 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
     try {
       const port = this.deps.journalPort;
       if (typeof port?.readRecent !== 'function') return [];
-      const read = await port.readRecent(blindAfterRuns);
+      const read = await port.readRecent(MAX_BLIND_AFTER_RUNS);
       return read.ok ? findBlindChecks(read.runs, blindAfterRuns) : [];
     } catch {
       return [];

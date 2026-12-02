@@ -53,6 +53,14 @@ describe('RunInvariantChecksUseCase persistent unknown (sentinel blind)', () => 
     expect(((await useCase.runInvariantChecks(request)) as { blind?: unknown }).blind).toBeUndefined();
   });
 
+  it('reports the full streak, not just the threshold', async () => {
+    const useCase = build(() => true);
+    const request = { nowIso: NOW, deadlineMs: 5000, blindAfterRuns: 2 };
+    let last: unknown;
+    for (let i = 0; i < 5; i += 1) last = await useCase.runInvariantChecks(request);
+    expect((last as { blind?: unknown }).blind).toEqual([{ id: 'INV1', consecutive: 5 }]);
+  });
+
   it('refuses an invalid blindAfterRuns and treats an unreadable history as not blind', async () => {
     const useCase = build(() => true);
     for (const bad of [1, 65, 2.5, '6']) {
