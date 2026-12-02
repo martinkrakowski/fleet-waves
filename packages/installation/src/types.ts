@@ -359,6 +359,8 @@ export interface ConductorReaperDiskPolicy {
 export interface ConductorReaperArchivePolicy {
   readonly destination?: string;
   readonly retentionDays?: number;
+  /** Project ids (as the bundle names them) left out of the nightly bundle; default none. */
+  readonly excludeProjects?: readonly string[];
 }
 
 /** The v2 `policy.conductor.reaper` section as written; only `enabled` is required. */
@@ -443,6 +445,7 @@ export interface ResolvedConductorReaperDiskPolicy {
 export interface ResolvedConductorReaperArchivePolicy {
   readonly destination: string | null;
   readonly retentionDays: number;
+  readonly excludeProjects: readonly string[];
 }
 
 /** The effective reaper policy: every field present. */

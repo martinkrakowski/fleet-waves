@@ -83,6 +83,7 @@ import {
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
   isArchiveDestination,
+  isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
   MERGE_POLICY_BOUNDS,
@@ -2759,9 +2760,21 @@ function parseConductorArchive(
     CONDUCTOR_REAPER_ARCHIVE_BOUNDS.retentionDays,
     errors,
   );
+  let excludeProjects: readonly string[] | undefined;
+  if (Object.hasOwn(value, 'excludeProjects')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'excludeProjects');
+    if (isArchiveProjectIdList(raw)) {
+      excludeProjects = [...raw];
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates)',
+      );
+    }
+  }
   return {
     ...(destination !== undefined ? { destination } : {}),
     ...(retentionDays !== undefined ? { retentionDays } : {}),
+    ...(excludeProjects !== undefined ? { excludeProjects } : {}),
   };
 }
 

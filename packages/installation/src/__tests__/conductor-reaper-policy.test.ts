@@ -130,14 +130,18 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       resolveWith({ enabled: true, repairs: { 'merged-worktree': true } }).repairs['merged-worktree'],
     ).toBe(true);
     // The nightly archive bundle is off until a destination is configured; retention defaults to 30 days.
-    expect(resolveWith({ enabled: true }).archive).toEqual({ destination: null, retentionDays: 30 });
+    expect(resolveWith({ enabled: true }).archive).toEqual({ destination: null, retentionDays: 30, excludeProjects: [] });
     expect(
       resolveWith({ enabled: true, archive: { destination: '/mnt/tank/archive/git-archive/<project>' } }).archive,
-    ).toEqual({ destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 });
+    ).toEqual({ destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30, excludeProjects: [] });
     expect(resolveWith({ enabled: true, archive: { retentionDays: 7 } }).archive).toEqual({
       destination: null,
       retentionDays: 7,
+      excludeProjects: [],
     });
+    expect(
+      resolveWith({ enabled: true, archive: { excludeProjects: ['fleet-v2-midnight'] } }).archive.excludeProjects,
+    ).toEqual(['fleet-v2-midnight']);
     const all = resolveWith({
       enabled: true,
       worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
@@ -245,6 +249,9 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       [{ archive: { retentionDays: 0 } }, 'policy.conductor.reaper.archive.retentionDays: must be an integer 1..3650'],
       [{ archive: { destination: 'relative/dir' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
       [{ archive: { destination: '/a/../b' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
+      [{ archive: { excludeProjects: 'fleet-v2-midnight' } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates)'],
+      [{ archive: { excludeProjects: ['ok', '../x'] } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates)'],
+      [{ archive: { excludeProjects: ['a', 'a'] } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates)'],
       [{ disk: { minFreePercent: '15', clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: 15.5, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: -1, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],

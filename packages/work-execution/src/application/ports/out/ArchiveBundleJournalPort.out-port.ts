@@ -13,6 +13,8 @@ export interface ArchiveBundleJournalEntry {
   readonly pruneFailed?: number;
   /** The step that failed, when failed. */
   readonly step?: string;
+  /** The adapter's reason code for the failed step (never a path or output), when it gave one. */
+  readonly reason?: string;
 }
 
 export type ArchiveBundleJournalResult =
