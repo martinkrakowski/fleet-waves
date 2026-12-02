@@ -342,6 +342,10 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
   const names = await fs.readdir(dir, { recursive: true });
   const entries: Array<[string, string]> = [];
   for (const name of names) {
+    // GC1: the worktree sweep's schedule (and its lock) carries a per-process owner token mid-sweep; it is not run state.
+    if (name.startsWith('worktree-gc-state.json')) {
+      continue;
+    }
     const full = join(dir, name);
     const stat = await fs.lstat(full);
     if (stat.isFile()) {
