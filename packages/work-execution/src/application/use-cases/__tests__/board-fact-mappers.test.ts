@@ -658,4 +658,18 @@ describe('mapOwnerItemToFact, mapQuestionToFact and mapForgeObservationToFact', 
     expect(mapReviewReceiptsToFact(base, 'a'.repeat(40)).ok).toBe(false);
     expect(mapPullRequestLinkToFact({ repository: 'r', number: 1, projectId: 'p', planId: null, laneId: '', linkedAtIso: NOW, headSha: 'a'.repeat(40) }).ok).toBe(false);
   });
+
+  it('refuses a sparse string array, a missing conflict planId and negative brief bytes', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = ['a', , 'c'] as unknown as string[];
+    expect(mapLanePlanToFact({ ...PLAN_RECORD, lanes: [{ ...PLAN_LANE, aliases: sparse }] }).ok).toBe(false);
+    expect(mapLinkConflictToFact({
+      repository: 'r', number: 1, recordedAtIso: NOW,
+      linkedLane: { projectId: 'p', laneId: 'A1' }, refusedLane: { projectId: 'p', planId: null, laneId: 'w' },
+    }).ok).toBe(false);
+    expect(mapBriefReadToFact({
+      version: 1, lane: { kind: 'plan', projectId: 'p', planId: 'x', laneId: 'A1' }, path: '.lane/b.md',
+      outcome: 'read', sha256: null, bytes: -1, readAtIso: NOW,
+    }).ok).toBe(false);
+  });
 });

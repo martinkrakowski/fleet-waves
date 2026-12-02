@@ -50,7 +50,7 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
 
   async readWorkBoard(request?: ReadWorkBoardRequest): Promise<ReadWorkBoardResult> {
     if (!this.deps) {
-      throw new Error('Not implemented: ReadWorkBoardUseCase');
+      return refused('unreadable-facts', 'work board dependencies are not configured');
     }
 
     let nowIso: string | null = null;

@@ -50,6 +50,7 @@ import type {
   SourceReading,
   SourceReadingReason,
 } from '../../domain/work-board-facts.js';
+import { SOURCE_READING_REASONS } from '../../domain/work-board-facts.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import {
   mapAttemptToFact,
@@ -121,6 +122,23 @@ function errorReason(error: unknown): SourceReadingReason {
   try {
     if (error instanceof Error && (STATE_FILE_ERROR_NAMES as readonly string[]).includes(error.name)) {
       return 'quarantined';
+    }
+  } catch {
+    // fall through to unavailable
+  }
+  return 'unavailable';
+}
+
+/** A supplier's `not-read` reason, or `unavailable` when the answer is not a known not-read outcome. */
+function refusalReason(outcome: unknown): SourceReadingReason {
+  try {
+    const record = outcome as { readonly outcome?: unknown; readonly reason?: unknown };
+    if (
+      record.outcome === 'not-read' &&
+      typeof record.reason === 'string' &&
+      (SOURCE_READING_REASONS as readonly string[]).includes(record.reason)
+    ) {
+      return record.reason as SourceReadingReason;
     }
   } catch {
     // fall through to unavailable
@@ -383,7 +401,7 @@ async function readOwnerItems(
         facts,
       };
     }
-    return { reading: notRead('owner-items', outcome.reason), facts: [] };
+    return { reading: notRead('owner-items', refusalReason(outcome)), facts: [] };
   } catch (error: unknown) {
     return { reading: notRead('owner-items', errorReason(error)), facts: [] };
   }
@@ -419,7 +437,7 @@ async function readQuestions(
         facts,
       };
     }
-    return { reading: notRead('questions', outcome.reason), facts: [] };
+    return { reading: notRead('questions', refusalReason(outcome)), facts: [] };
   } catch (error: unknown) {
     return { reading: notRead('questions', errorReason(error)), facts: [] };
   }

@@ -676,4 +676,20 @@ describe('BriefReadRepositoryAdapter.list', () => {
     );
     expect(readingOf(facts.sources, 'project-profiles')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
   });
+
+  it('an unknown owner-item outcome or reason is unavailable, and no dependencies is a typed refusal', async () => {
+    const facts = await gatherBoardFacts(
+      {
+        ...completeDeps(),
+        ownerItems: {
+          readOwnerItems: async () => ({ outcome: 'bogus' }) as never,
+          readQuestions: async () => ({ outcome: 'not-read', reason: 'made-up' }) as never,
+        },
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'owner-items')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(readingOf(facts.sources, 'questions')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(await new ReadWorkBoardUseCase().readWorkBoard()).toMatchObject({ outcome: 'refused', code: 'unreadable-facts' });
+  });
 });

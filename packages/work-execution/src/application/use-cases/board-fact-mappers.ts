@@ -101,7 +101,8 @@ function isFiniteInteger(value: unknown): value is number {
 }
 
 function isStringArray(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+  const items = arrayItems(value);
+  return items !== null && items.every((item) => typeof item === 'string');
 }
 
 /** Reads `record[key]` through a try/catch so a throwing getter is a skip, never a throw. */
@@ -629,7 +630,8 @@ export function mapLinkConflictToFact(record: unknown): FactMapping<BoardLinkCon
       if (!isPlainObject(value)) return null;
       const projectId = field(value, 'projectId').value;
       const planIdRead = field(value, 'planId');
-      const planId = planIdRead.present ? planIdRead.value : null;
+      if (!planIdRead.present) return null;
+      const planId = planIdRead.value;
       const laneId = field(value, 'laneId').value;
       const lane = linkLaneOf(projectId, planId, laneId);
       return lane.ok ? lane.lane : null;
@@ -750,7 +752,7 @@ export function mapBriefReadToFact(record: unknown): FactMapping<BoardBriefReadF
     if (!isNonEmptyString(values.path)) return fail('invalid-field-type');
     if (values.outcome !== 'read' && values.outcome !== 'failed') return fail('invalid-field-type');
     if (values.sha256 !== null && typeof values.sha256 !== 'string') return fail('invalid-field-type');
-    if (values.bytes !== null && !isFiniteInteger(values.bytes)) return fail('invalid-field-type');
+    if (values.bytes !== null && (!isFiniteInteger(values.bytes) || values.bytes < 0)) return fail('invalid-field-type');
     if (!isCanonicalIso(values.readAtIso)) return fail('invalid-field-type');
     return {
       ok: true,
