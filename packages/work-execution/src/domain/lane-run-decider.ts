@@ -1621,8 +1621,12 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       // the operator never read): it falls through to G3d/G4a instead of
       // reconciling, so the run ends without waiting on the review. A graceful
       // stop keeps reconciling the premerge hold.
+      // The same holds for an unread `merge-enqueue` intent: its reconcile waits for ever
+      // when the queue's tip for the run is never final (a superseded entry whose
+      // successor belongs to no run), which left a merging run un-stoppable.
       const forceStopOverPremerge =
-        facts.pendingIntent.step === 'premerge' && facts.stopMode === 'force';
+        (facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue') &&
+        facts.stopMode === 'force';
       // U6: a pending `premerge` post whose PR head moved by something the carry
       // evidence refused parks `branch-behind` instead of reconciling forever.
       const refusedMove =

@@ -1942,6 +1942,28 @@ describe('merging state', () => {
     assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merged' });
   });
 
+  it('a force stop wins over an unread merge-enqueue intent whose queue tip is never final', () => {
+    const enqueuing = (stopMode: 'force' | 'graceful'): LaneRunFacts => baseFacts({
+      state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode,
+      stopRequestedAtIso: '2026-11-29T11:22:52.317Z',
+      pr: { state: 'closed', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true }, attempt: attemptFact(),
+      pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
+    });
+    const forced = enqueuing('force');
+    assertDecision(forced, record({}), decide(record({}), forced), { kind: 'enter', to: 'stopped' });
+    const graceful = enqueuing('graceful');
+    expect(decide(record({}), graceful)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
+  });
+
+  it('a force stop still ends merged when the PR landed under an unread merge-enqueue intent', () => {
+    const facts = baseFacts({
+      state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode: 'force',
+      pr: { state: 'merged', head12: HEAD, containsLaneHead: true }, attempt: attemptFact(),
+      pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
+    });
+    assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merged' });
+  });
+
   it('KS7b: a halt parks a pending enqueue hand-off instead of reconciling it', () => {
     const facts = baseFacts({
       state: 'merging', halted: true, head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, pr: { state: 'open', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true },
