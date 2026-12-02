@@ -135,6 +135,14 @@ describe('DetachedGateJobs', () => {
     expect(readdirSync(base)).not.toContain('ran');
   });
 
+  it('a same-run start that finds the directory before its meta is written waits for the meta and re-attaches (H30)', async () => {
+    mkdirSync(dirOf(), { recursive: true });
+    setTimeout(() => writeFileSync(join(dirOf(), 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 60} ${RUN}\n`), 500);
+    const result = await jobs.poll(request(['sh', '-c', 'true'], { runId: RUN }));
+    // Not refused as foreign: the job has no pid yet, so it reads as running.
+    expect(result.state).toBe('running');
+  }, 15_000);
+
   it('uses timeout and python3 at their trusted absolute paths, never a PATH lookalike (H30)', async () => {
     const shadow = join(base, 'shadow');
     mkdirSync(shadow);

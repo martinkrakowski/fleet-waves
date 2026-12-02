@@ -100,7 +100,10 @@ if [ "$mode" = start ]; then
     exit 0
   fi
   mrun=
-  if [ -f "$dir/meta" ] && [ -n "$runid" ]; then read mstart mdead mrun < "$dir/meta"; fi
+  if [ -n "$runid" ]; then
+    n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
+    if [ -f "$dir/meta" ]; then read mstart mdead mrun < "$dir/meta"; fi
+  fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
 [ -d "$dir" ] || { echo "LOST"; exit 0; }
