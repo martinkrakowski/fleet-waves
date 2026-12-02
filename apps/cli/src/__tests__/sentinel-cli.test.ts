@@ -94,6 +94,9 @@ describe('fleet-v2 sentinel invariants', () => {
       creditMinUsd: 5,
       seatErrorRateMax: 0.5,
       driverRestartWindow: { windowMinutes: 60, maxRestarts: 3 },
+      driverLeaseLapseMinutes: 15,
+      seatMinSample: 10,
+      missingJobGraceMinutes: 2,
     });
     expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); } })).toEqual(t);
   });

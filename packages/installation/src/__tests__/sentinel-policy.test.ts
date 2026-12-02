@@ -64,6 +64,9 @@ describe('policy.sentinel (invariant thresholds)', () => {
         creditMinUsd: 5,
         seatErrorRateMax: 0.5,
         driverRestartWindow: 60,
+        driverLeaseLapseMinutes: 15,
+        seatMinSample: 10,
+        missingJobGraceMinutes: 2,
         blindAfterRuns: 6,
       },
     });
@@ -99,6 +102,9 @@ describe('policy.sentinel (invariant thresholds)', () => {
       creditMinUsd: 7.5,
       seatErrorRateMax: 0,
       driverRestartWindow: 60,
+      driverLeaseLapseMinutes: 15,
+      seatMinSample: 10,
+      missingJobGraceMinutes: 2,
       blindAfterRuns: 6,
     });
   });
@@ -110,10 +116,10 @@ describe('policy.sentinel (invariant thresholds)', () => {
 
   it('accepts bounds inclusively', () => {
     const lo = readSentinelPolicyBlock({
-      invariants: { gatingStallMinutes: 1, gatingStallMinCount: 1, worktreeMargin: 0, creditMinUsd: 0, seatErrorRateMax: 0, driverRestartWindow: 1 },
+      invariants: { gatingStallMinutes: 1, gatingStallMinCount: 1, worktreeMargin: 0, creditMinUsd: 0, seatErrorRateMax: 0, driverRestartWindow: 1, driverLeaseLapseMinutes: 1, seatMinSample: 1, missingJobGraceMinutes: 0 },
     });
     const hi = readSentinelPolicyBlock({
-      invariants: { gatingStallMinutes: 1440, gatingStallMinCount: 1000, worktreeMargin: 1000, creditMinUsd: 1_000_000, seatErrorRateMax: 1, driverRestartWindow: 1440 },
+      invariants: { gatingStallMinutes: 1440, gatingStallMinCount: 1000, worktreeMargin: 1000, creditMinUsd: 1_000_000, seatErrorRateMax: 1, driverRestartWindow: 1440, driverLeaseLapseMinutes: 1440, seatMinSample: 1000, missingJobGraceMinutes: 60 },
     });
     expect(lo.ok).toBe(true);
     expect(hi.ok).toBe(true);

@@ -70,7 +70,7 @@ const okSnapshot = (over: Record<string, unknown> = {}) => () => ({
   snapshot: { ...healthySnapshot(), ...over } as unknown as InvariantSnapshot,
 });
 
-const REQUEST = { nowIso: NOW, deadlineMs: 5000 };
+const REQUEST = { nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } } };
 
 describe('RunInvariantChecksUseCase', () => {
   it('returns exit code 0 and journals nine facts when all checks are ok', async () => {
@@ -117,7 +117,7 @@ describe('RunInvariantChecksUseCase', () => {
 
   it('applies request thresholds to the evaluation', async () => {
     const { useCase } = build(okSnapshot({ creditBalance: { usd: 50 } }));
-    const r = await useCase.runInvariantChecks({ ...REQUEST, thresholds: { creditMinUsd: 100 } });
+    const r = await useCase.runInvariantChecks({ ...REQUEST, thresholds: { creditMinUsd: 100, minFreeDiskGiB: { '/a': 10 } } });
     expect(r.outcome === 'ok' && r.results[3]?.verdict).toBe('fail');
   });
 

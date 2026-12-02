@@ -35,7 +35,9 @@ function run(
   const snap = { ...healthy(), ...overrides } as unknown as InvariantSnapshot;
   return evaluateInvariants(
     snap,
-    thresholds as Partial<InvariantThresholds> | undefined,
+    (thresholds === undefined
+      ? { minFreeDiskGiB: { "/a": 10 } }
+      : thresholds) as Partial<InvariantThresholds> | undefined,
     now,
     types.isProxy,
   );
@@ -105,10 +107,13 @@ describe("INV1 gating stalls", () => {
     }));
     expect(verdictOf("INV1", { gatingStalls: young })).toBe("ok");
   });
-  it("counts a missing job as stalled regardless of age", () => {
-    expect(verdictOf("INV1", { gatingStalls: stalls(5, 0, false) })).toBe(
-      "fail",
-    );
+  it("counts a missing job as stalled only after the grace period", () => {
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 0, false) })).toBe("ok");
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 1, false) })).toBe("ok");
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 2, false) })).toBe("fail");
+    expect(
+      verdictOf("INV1", { gatingStalls: stalls(5, 1, false) }, { missingJobGraceMinutes: 0 }),
+    ).toBe("fail");
   });
   it("honours custom thresholds", () => {
     expect(
@@ -164,6 +169,16 @@ describe("INV2 worktree margin", () => {
 });
 
 describe("INV3 free disk", () => {
+  it("is unknown, not ok, when no minimum is configured", () => {
+    const r = evaluateInvariants(
+      { ...healthy(), diskFreeGiB: [{ root: "/a", freeGiB: 1000 }] } as unknown as InvariantSnapshot,
+      undefined,
+      NOW,
+      types.isProxy,
+    ).find((x) => x.id === "INV3")!;
+    expect(r.verdict).toBe("unknown");
+    expect(verdictOf("INV3", {}, { minFreeDiskGiB: {} })).toBe("unknown");
+  });
   const thr = { minFreeDiskGiB: { "/a": 20 } };
   it("is ok at exactly the minimum and fails just below", () => {
     expect(
@@ -222,10 +237,24 @@ describe("INV4 credit", () => {
 describe("INV5 seat error rate", () => {
   it("is ok at exactly the max rate and fails above it", () => {
     expect(
-      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 1, total: 4 }] }),
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 3, total: 12 }] }),
     ).toBe("ok");
     expect(
-      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 2, total: 7 }] }),
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 4, total: 12 }] }),
+    ).toBe("fail");
+  });
+  it("does not fail below the minimum sample", () => {
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 1, total: 1 }] }),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 9, total: 9 }] }),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 10, total: 10 }] }),
+    ).toBe("fail");
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 3, total: 3 }] }, { seatMinSample: 3 }),
     ).toBe("fail");
   });
   it("ignores seats with no traffic", () => {
@@ -301,11 +330,35 @@ describe("INV7 driver lease", () => {
         driverLease: { present: false, lapsed: false, activeRuns: 1 },
       }),
     ).toBe("fail");
-    expect(
-      verdictOf("INV7", {
-        driverLease: { present: true, lapsed: true, activeRuns: 1 },
-      }),
-    ).toBe("fail");
+  });
+  const lapsedFor = (m: number | undefined, extra: Record<string, unknown> = {}) => ({
+    driverLease: {
+      present: true,
+      lapsed: true,
+      activeRuns: 3,
+      ...(m === undefined ? {} : { leaseUntilIso: minutesAgo(m) }),
+      ...extra,
+    },
+  });
+  it("is ok when the lease lapsed 2 minutes ago", () => {
+    expect(verdictOf("INV7", lapsedFor(2))).toBe("ok");
+  });
+  it("fails when the lease lapsed 20 minutes ago", () => {
+    expect(verdictOf("INV7", lapsedFor(20))).toBe("fail");
+  });
+  it("fails at exactly the lapse threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(15))).toBe("fail");
+  });
+  it("honours a configured lapse threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(20), { driverLeaseLapseMinutes: 30 })).toBe("ok");
+    expect(verdictOf("INV7", lapsedFor(5), { driverLeaseLapseMinutes: 1 })).toBe("fail");
+  });
+  it("is unknown when lapsed with no expiry time", () => {
+    expect(verdictOf("INV7", lapsedFor(undefined))).toBe("unknown");
+  });
+  it("is malformed-unknown for an unparseable expiry and rejects a bad threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(2, { leaseUntilIso: "soon" }))).toBe("unknown");
+    expect(verdictOf("INV7", lapsedFor(2), { driverLeaseLapseMinutes: 0 })).toBe("unknown");
   });
   it("is ok with no active runs even when the lease is lapsed", () => {
     expect(

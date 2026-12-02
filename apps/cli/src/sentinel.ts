@@ -202,7 +202,7 @@ export function composeSentinelRun(
       const record = await lease.read();
       const present = record !== null;
       const lapsed = present && Date.parse(record.leaseUntilIso) <= nowMs();
-      return { present, lapsed, activeRuns: facts.activeRuns };
+      return { present, lapsed, activeRuns: facts.activeRuns, ...(present ? { leaseUntilIso: record.leaseUntilIso } : {}) };
     },
     haltMarker: async () => {
       if (halt === undefined) return unavailable;
@@ -282,6 +282,9 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
     creditMinUsd: p.creditMinUsd,
     seatErrorRateMax: p.seatErrorRateMax,
     driverRestartWindow: { windowMinutes: p.driverRestartWindow, maxRestarts: 3 },
+    driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
+    seatMinSample: p.seatMinSample,
+    missingJobGraceMinutes: p.missingJobGraceMinutes,
   };
 }
 
