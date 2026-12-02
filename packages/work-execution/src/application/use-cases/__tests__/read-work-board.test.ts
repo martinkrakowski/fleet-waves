@@ -441,6 +441,17 @@ describe('gatherBoardFacts', () => {
     expect(facts.reviewCounts).toEqual([]);
   });
 
+  it('an unreadable attempts source makes the derived board incomplete', async () => {
+    const useCase = new ReadWorkBoardUseCase({
+      ...completeDeps(),
+      attempts: { listAllAttempts: async () => { throw new Error('corrupt'); } },
+    });
+    const result = await useCase.readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe('read');
+    if (result.outcome !== 'read') return;
+    expect(result.board.complete).toBe(false);
+  });
+
   it('an unreadable attempt store and a quarantined brief-read store mark only their sources not-read', async () => {
     class FakeStateFileError extends Error {
       readonly name = 'StateFileUnreadableError';
@@ -464,10 +475,10 @@ describe('gatherBoardFacts', () => {
     );
     expect(readingOf(facts.sources, 'attempts')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
     expect(readingOf(facts.sources, 'brief-reads')).toMatchObject({ status: 'not-read', reason: 'quarantined' });
-    // One unreadable store never hides the others, and review evidence with no
-    // readable attempt reads as read with no counts.
+    // One unreadable store never hides the others, but review evidence needs the
+    // attempt inventory: unreadable attempts make it not-read, never an empty read.
     expect(readingOf(facts.sources, 'plans')).toMatchObject({ status: 'read' });
-    expect(readingOf(facts.sources, 'review-evidence')).toMatchObject({ status: 'read' });
+    expect(readingOf(facts.sources, 'review-evidence')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
     expect(facts.reviewCounts).toEqual([]);
   });
 

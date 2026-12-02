@@ -254,7 +254,11 @@ export async function gatherBoardFacts(
   const forgeObservationsOutcome = await readForgeObservations(deps, nowIso);
 
   // review evidence: receipts at every readable attempt's head.
-  const reviewOutcome = await readReviewEvidence(deps, nowIso, attemptsOutcome.facts, workOrdersOutcome.facts);
+  // Review evidence is keyed by attempt heads: with the attempt inventory unreadable it is unknown, never an empty read.
+  const reviewOutcome: SourceOutcome<BoardReviewCountsFact> =
+    attemptsOutcome.reading.status === 'read'
+      ? await readReviewEvidence(deps, nowIso, attemptsOutcome.facts, workOrdersOutcome.facts)
+      : { reading: notRead('review-evidence', 'unavailable'), facts: [] };
 
   // project profiles: the adapter's optional active list.
   const profilesOutcome = await readProjectProfiles(deps, nowIso);
