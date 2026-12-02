@@ -39,15 +39,19 @@ export interface LunaDoctorDiagnosisOptions {
   readonly generate: DoctorGenerate;
   /** The seat's model id, for the implementer check only. */
   readonly model: string;
-  /** Models that implement lanes; the diagnosis seat may never be one of them. */
-  readonly implementerModels?: readonly string[];
-  /** Upper bound of one call; the deadline can only shorten it. */
+  /**
+   * Models that implement lanes; the diagnosis seat may never be one of them. Required and
+   * non-empty: with no list there is nothing to check against, so the seat refuses to run.
+   */
+  readonly implementerModels: readonly string[];
+  /** Upper bound of one call (default 25 s, under the use case's 30 s cap); the deadline can only shorten it. */
   readonly timeoutMs?: number;
   readonly nowMs?: () => number;
   readonly isProxy?: IsProxy;
 }
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+// Below the use case's 30 s per-call cap, so this call aborts before the caller gives up on it.
+const DEFAULT_TIMEOUT_MS = 25_000;
 const BUNDLE_LIMITS = { maxDepth: 3, maxKeys: 8, maxArrayLength: 8, maxNodes: 64, maxStringLength: 2048 } as const;
 const BUNDLE_KEYS = ['invariantId', 'observedAt', 'excerpts', 'evidenceDigest'];
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -103,10 +107,11 @@ export class LunaDoctorDiagnosisAdapter implements DoctorDiagnosisPort {
       MODEL_PATTERN.test(options.model) &&
       Number.isSafeInteger(this.timeoutMs) &&
       this.timeoutMs >= 1 &&
-      (options.implementerModels === undefined ||
-        (Array.isArray(options.implementerModels) && options.implementerModels.every((m) => typeof m === 'string')));
+      Array.isArray(options.implementerModels) &&
+      options.implementerModels.length > 0 &&
+      options.implementerModels.every((m) => typeof m === 'string');
     this.implementer =
-      this.configured && (options.implementerModels ?? []).some((m) => m.trim().toLowerCase() === options.model.trim().toLowerCase());
+      this.configured && options.implementerModels.some((m) => m.trim().toLowerCase() === options.model.trim().toLowerCase());
   }
 
   async diagnose(bundle: unknown, deadlineIso: string): Promise<DoctorDiagnosisPortResult> {

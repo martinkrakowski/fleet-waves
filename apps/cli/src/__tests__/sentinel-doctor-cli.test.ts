@@ -184,6 +184,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
       FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
       FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
       FLEET_REVIEW_API_SCHEMA: 'json-object',
+      FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
     };
     const reason = (env: Record<string, string>, stateDir: string | undefined) => {
       const composed = composeSentinelDoctor({ stateDir, env });
@@ -191,10 +192,11 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     };
     expect(reason(base, undefined)).toBe('state-dir-missing');
     expect(reason({ ...base, FLEET_DOCTOR_MODEL: '' }, '/tmp/x')).toBe('doctor-model-missing');
-    expect(reason({ FLEET_DOCTOR_MODEL: 'm' }, '/tmp/x')).toBe('review-api-missing');
-    expect(reason({ FLEET_DOCTOR_MODEL: 'm', FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:1/v1' }, '/tmp/x')).toBe('review-api-misconfigured');
+    expect(reason({ FLEET_DOCTOR_MODEL: 'm', FLEET_DOCTOR_IMPLEMENTER_MODELS: 'x' }, '/tmp/x')).toBe('review-api-missing');
+    expect(reason({ FLEET_DOCTOR_MODEL: 'm', FLEET_DOCTOR_IMPLEMENTER_MODELS: 'x', FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:1/v1' }, '/tmp/x')).toBe('review-api-misconfigured');
     expect(reason({ ...base, FLEET_DOCTOR_NTFY_ENDPOINT: 'https://ntfy.example/t' }, '/tmp/x')).toBe('ntfy-half-configured');
     expect(reason({ ...base, FLEET_DOCTOR_NTFY_TOKEN_FILE: '/tmp/token' }, '/tmp/x')).toBe('ntfy-half-configured');
+    expect(reason({ ...base, FLEET_DOCTOR_IMPLEMENTER_MODELS: '' }, '/tmp/x')).toBe('implementer-models-missing');
     expect(reason(base, '/tmp/x')).toBe('ok');
   });
 
@@ -276,6 +278,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
         FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
         FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
         FLEET_REVIEW_API_SCHEMA: 'json-object',
+        FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
       },
     };
     const a = capture();
@@ -306,6 +309,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
         FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
         FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
         FLEET_REVIEW_API_SCHEMA: 'json-object',
+        FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
       },
     });
     expect(code).toBe(1);

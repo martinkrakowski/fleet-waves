@@ -263,7 +263,7 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
  * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
  * FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA (the key is added by the proxy, never read here);
  * FLEET_DOCTOR_MODEL names the seat and FLEET_DOCTOR_IMPLEMENTER_MODELS (comma separated) lists models it
- * may never be. FLEET_DOCTOR_NTFY_ENDPOINT and FLEET_DOCTOR_NTFY_TOKEN_FILE (both or neither) enable the
+ * may never be (required: without it the step is skipped). FLEET_DOCTOR_NTFY_ENDPOINT and FLEET_DOCTOR_NTFY_TOKEN_FILE (both or neither) enable the
  * notice. FLEET_DOCTOR_PROJECT_ID names the attention item's project. Nothing here changes run state.
  */
 export function composeSentinelDoctor(
@@ -286,6 +286,8 @@ export function composeSentinelDoctor(
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
+  // Fail closed: with no list there is nothing to prove the seat is not an implementer.
+  if (implementerModels.length === 0) return { ok: false, reason: 'implementer-models-missing' };
   const nowIso = options.now ?? (() => new Date().toISOString());
   const attentionClock = { nowIso: () => new Date().toISOString() };
   const recordAttention = new RecordAttentionItemUseCase({

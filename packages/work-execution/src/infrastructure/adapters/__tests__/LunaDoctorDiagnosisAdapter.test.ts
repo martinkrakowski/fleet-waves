@@ -29,7 +29,13 @@ function bundle(excerpts: readonly string[] = ['3 runs gating']) {
 }
 
 function adapter(generate: DoctorGenerate, over: Record<string, unknown> = {}) {
-  return new LunaDoctorDiagnosisAdapter({ generate, model: 'openrouter/openai/gpt-6-luna', nowMs: () => NOW_MS, ...over });
+  return new LunaDoctorDiagnosisAdapter({
+    generate,
+    model: 'openrouter/openai/gpt-6-luna',
+    implementerModels: ['openrouter/z-ai/glm-5.3-flash'],
+    nowMs: () => NOW_MS,
+    ...over,
+  });
 }
 
 describe('LunaDoctorDiagnosisAdapter', () => {
@@ -61,7 +67,7 @@ describe('LunaDoctorDiagnosisAdapter', () => {
       called = true;
       return { object: ANSWER };
     };
-    for (const over of [{ model: '' }, { model: 'bad model' }, { timeoutMs: 0 }, { implementerModels: 'x' }]) {
+    for (const over of [{ model: '' }, { model: 'bad model' }, { timeoutMs: 0 }, { implementerModels: 'x' }, { implementerModels: [] }, { implementerModels: undefined }]) {
       expect(await adapter(generate, over).diagnose(bundle(), DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-config' });
     }
     expect(called).toBe(false);
