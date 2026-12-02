@@ -63,6 +63,17 @@ export interface InvariantSnapshotAdapterOptions {
   /** The most worktrees the pool may hold: the capacity the margin is measured against. */
   readonly worktreeLimit: number;
   readonly worktreeFilesystemPath: string;
+  /**
+   * The host name (a key of `hostExecutors`) that owns the worktree clone and its filesystem, when
+   * they are not on the driver host. Absent means the driver host. A name with no executor is
+   * unavailable, never the driver host.
+   */
+  readonly worktreeHostName?: string;
+  /**
+   * The complete environment of the driver-unit probes (systemctl, journalctl) only, so a user
+   * manager can be reached (XDG_RUNTIME_DIR). Other probes keep the executor's default environment.
+   */
+  readonly driverUnitEnv?: Readonly<Record<string, string>>;
   /** Extra roots to measure; `hostName` absent means the driver host. */
   readonly laneHostRoots?: readonly { readonly hostName?: string; readonly path: string }[];
   /** The restart-count window in minutes. */
@@ -84,7 +95,7 @@ const UNIT_PATTERN = /^[A-Za-z0-9@._:-]{1,128}\.service$/;
 const SAFE_ABSOLUTE_PATH = /^\/[A-Za-z0-9_@%+=:,./-]{0,255}$/;
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const GATE_RUN_ID_PATTERN = /^[0-9a-f]{64}$/;
-const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2})(\d{2})\s/;
+const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2}):?(\d{2})\s/;
 const DEFAULT_PER_PROBE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_GATING_RUNS = 512;
@@ -123,6 +134,8 @@ interface ResolvedOptions {
   readonly worktreeClonePath: string;
   readonly worktreeLimit: number;
   readonly worktreeFilesystemPath: string;
+  readonly worktreeHostName: string | null;
+  readonly driverUnitEnv: Readonly<Record<string, string>> | null;
   readonly roots: readonly { readonly hostName: string | null; readonly path: string }[];
   readonly restartWindowMinutes: number;
   readonly perProbeTimeoutMs: number;
@@ -160,7 +173,25 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
       }
     }
 
-    const roots: { hostName: string | null; path: string }[] = [{ hostName: null, path: fsPath }];
+    const wtHost = own(raw, 'worktreeHostName');
+    if (wtHost !== undefined && (typeof wtHost !== 'string' || !HOST_NAME_PATTERN.test(wtHost))) return null;
+    const worktreeHostName = wtHost ?? null;
+
+    let driverUnitEnv: Record<string, string> | null = null;
+    const envRaw = own(raw, 'driverUnitEnv');
+    if (envRaw !== undefined) {
+      if (!isPlain(envRaw)) return null;
+      const keys = Object.keys(envRaw);
+      if (keys.length > 16) return null;
+      driverUnitEnv = {};
+      for (const key of keys) {
+        const value = own(envRaw, key);
+        if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(key) || typeof value !== 'string' || value.length > 4096 || value.includes('\0')) return null;
+        driverUnitEnv[key] = value;
+      }
+    }
+
+    const roots: { hostName: string | null; path: string }[] = [{ hostName: worktreeHostName, path: fsPath }];
     const laneRoots = own(raw, 'laneHostRoots');
     if (laneRoots !== undefined) {
       if (!Array.isArray(laneRoots) || laneRoots.length > MAX_ROOTS) return null;
@@ -220,6 +251,8 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
       worktreeClonePath: clone,
       worktreeLimit: limit,
       worktreeFilesystemPath: fsPath,
+      worktreeHostName,
+      driverUnitEnv,
       roots,
       restartWindowMinutes,
       perProbeTimeoutMs,
@@ -311,11 +344,13 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     o: ResolvedOptions,
     argv: readonly string[],
     remainingMs: number,
+    env?: Readonly<Record<string, string>>,
   ): Promise<string | null> {
     try {
       const result: unknown = await executor.run(argv, {
         timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, remainingMs)),
         maxBufferBytes: o.maxBufferBytes,
+        ...(env === undefined ? {} : { env }),
       });
       return commandOk(result) ? result.stdout : null;
     } catch {
@@ -350,8 +385,10 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
   }
 
   private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
+    const wtExecutor = o.worktreeHostName === null ? o.executor : o.hostExecutors.get(o.worktreeHostName);
+    if (wtExecutor === undefined) return UNAVAILABLE;
     const out = await this.run(
-      o.executor,
+      wtExecutor,
       o,
       ['git', '--no-optional-locks', '-C', o.worktreeClonePath, 'worktree', 'list', '--porcelain'],
       remainingMs,
@@ -398,6 +435,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       o,
       ['systemctl', '--user', 'show', o.driverUnitName, '--property=ActiveState,NRestarts'],
       remainingMs,
+      o.driverUnitEnv ?? undefined,
     );
     if (shown === null) return UNAVAILABLE;
     const props = new Map<string, string>();
@@ -415,6 +453,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       o,
       ['journalctl', '--user', '-u', o.driverUnitName, '--since', `@${sinceSec}`, '--no-pager', '-q', '-o', 'short-iso'],
       Math.max(1, remainingMs - 1),
+      o.driverUnitEnv ?? undefined,
     );
     if (journal === null) return UNAVAILABLE;
     const times: string[] = [];

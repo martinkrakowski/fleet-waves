@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { InvariantResult, RunInvariantChecksRequest, RunInvariantChecksResult } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9'] as const;
@@ -197,5 +197,14 @@ describe('fleet-v2 sentinel invariants', () => {
     const files = readdirSync(dir);
     expect(files.filter((f) => /lease|lock/i.test(f))).toEqual([]);
     expect(c.out.join('') + c.err.join('')).toMatch(/refused|unknown/);
+  });
+});
+
+describe('sentinel driver-unit probe environment', () => {
+  it('carries XDG_RUNTIME_DIR for the user manager and no credential-shaped variable', () => {
+    const env = driverUnitEnv({ PATH: '/bin', HOME: '/home/u', XDG_RUNTIME_DIR: '/run/user/1000', GH_TOKEN: 'secret', SSH_AUTH_SOCK: '/s' });
+    expect(env.XDG_RUNTIME_DIR).toBe('/run/user/1000');
+    expect(Object.keys(env)).not.toContain('GH_TOKEN');
+    expect(Object.keys(env)).not.toContain('SSH_AUTH_SOCK');
   });
 });

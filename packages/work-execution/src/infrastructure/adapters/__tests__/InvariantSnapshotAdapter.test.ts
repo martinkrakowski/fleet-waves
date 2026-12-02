@@ -179,6 +179,12 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(JSON.stringify(snap)).not.toContain('ordinary log line');
   });
 
+  it('reads a journal offset written with a colon (-05:00), as current journalctl prints it', async () => {
+    const journal = '2026-12-02T15:34:00-05:00 host systemd[1]: fleet-v2-driver.service: Scheduled restart job, restart counter is at 1.\n';
+    const { adapter } = build({}, driverScript({ show: 'ActiveState=active\nNRestarts=1\n', journal }));
+    expect((await read(adapter)).driverRestarts).toEqual(['2026-12-02T15:34:00-05:00']);
+  });
+
   it('uses injected readers for lease, halt, journal, credit and seats and passes the remaining budget', async () => {
     const seen: number[] = [];
     const reader = (value: unknown) => async (ms: number) => {
@@ -379,5 +385,46 @@ describe('InvariantSnapshotAdapter refusals', () => {
     expect((await read(adapter)).diskFreeGiB).toEqual(UNAVAILABLE);
     expect(lane.calls.filter((c) => c[0] === 'df' && c.at(-1) === '/lane/root')).toHaveLength(1);
     expect(executor.calls.some((c) => c.at(-1) === '/other')).toBe(false);
+  });
+});
+
+describe('InvariantSnapshotAdapter worktree host and driver-unit environment', () => {
+  it('runs the worktree listing and the filesystem root on the configured host executor', async () => {
+    const remote = new FakeExecutor(driverScript());
+    const { adapter, executor } = build({ worktreeHostName: 'sol', hostExecutors: { sol: remote } });
+    const snap = await read(adapter);
+    expect(snap.worktreeCapacity).toEqual({ available: 10, active: 2 });
+    expect(snap.diskFreeGiB).toEqual([{ root: '/pool', freeGiB: 96 }]);
+    expect(remote.calls.map((c) => c[0]).sort()).toEqual(['df', 'git']);
+    expect(executor.calls.map((c) => c[0])).not.toContain('git');
+    expect(executor.calls.map((c) => c[0])).not.toContain('df');
+  });
+
+  it('is unavailable, never the driver host, when the worktree host has no executor', async () => {
+    const { adapter, executor } = build({ worktreeHostName: 'sol' });
+    const snap = await read(adapter);
+    expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    expect(snap.diskFreeGiB).toEqual(UNAVAILABLE);
+    expect(executor.calls.map((c) => c[0])).not.toContain('git');
+  });
+
+  it('passes the driver-unit environment to systemctl and journalctl only', async () => {
+    const show = 'ActiveState=active\nNRestarts=1\n';
+    const { adapter, executor } = build(
+      { driverUnitEnv: { PATH: '/bin', XDG_RUNTIME_DIR: '/run/user/1000' } },
+      driverScript({ show }),
+    );
+    await read(adapter);
+    const envs = executor.calls.map((c, i) => [c[0], (executor.options[i] as { env?: unknown }).env] as const);
+    for (const [cmd, env] of envs) {
+      if (cmd === 'systemctl' || cmd === 'journalctl') expect(env).toEqual({ PATH: '/bin', XDG_RUNTIME_DIR: '/run/user/1000' });
+      else expect(env).toBeUndefined();
+    }
+    expect(envs.map(([c]) => c)).toContain('journalctl');
+  });
+
+  it('refuses a malformed driver-unit environment', async () => {
+    const { adapter } = build({ driverUnitEnv: { 'bad key': 'x' } as never });
+    expect((await adapter.read(30_000)).ok).toBe(false);
   });
 });
