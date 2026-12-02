@@ -11,6 +11,8 @@ import { describe, expect, it } from 'vitest';
 import { buildDoctorEvidenceBundle } from '../../../domain/invariant-doctor.js';
 import {
   createFetchDoctorGenerate,
+  DOCTOR_ANSWER_SCHEMA,
+  DOCTOR_PROMPT_VERSION,
   LunaDoctorDiagnosisAdapter,
   type DoctorGenerate,
   type DoctorGenerateInput,
@@ -18,7 +20,7 @@ import {
 
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
 const DEADLINE = '2026-12-02T12:05:00.000Z';
-const ANSWER = { category: 'gate-jobs-missing', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+const ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
 
 function bundle(excerpts: readonly string[] = ['3 runs gating']) {
   const built = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: excerpts }, types.isProxy);
@@ -50,7 +52,7 @@ describe('LunaDoctorDiagnosisAdapter', () => {
     }).diagnose(bundle(), DEADLINE);
     expect(out).toEqual({ outcome: 'answered', answer: ANSWER });
     const prompt = JSON.parse(seen[0].prompt) as Record<string, unknown>;
-    expect(Object.keys(prompt).sort()).toEqual(['excerpts', 'invariantId', 'observedAt']);
+    expect(Object.keys(prompt).sort()).toEqual(['allowedActions', 'blindDriven', 'excerpts', 'invariantId', 'observedAt', 'recentVerdicts']);
     expect(seen[0].system).toContain('DA-resume');
   });
 
@@ -296,5 +298,58 @@ describe('createFetchDoctorGenerate', () => {
       const generate = createFetchDoctorGenerate({ baseURL, model: 'm', schemaEnforcement: 'json-object', fetchImpl: async () => reply('{}') });
       await expect(generate({ system: '', prompt: '', abortSignal })).rejects.toThrow('invalid-config');
     }
+  });
+});
+
+describe('LunaDoctorDiagnosisAdapter prompt content', () => {
+  const seenPrompt = async (b: unknown) => {
+    const seen: DoctorGenerateInput[] = [];
+    await adapter(async (input) => {
+      seen.push(input);
+      return { object: ANSWER };
+    }).diagnose(b as never, DEADLINE);
+    return seen[0];
+  };
+
+  it('puts the code-numbered invariant glossary and every action definition in the system prompt', async () => {
+    const input = await seenPrompt(bundle());
+    for (const id of ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9']) {
+      expect(input.system).toContain(`${id}: `);
+    }
+    expect(input.system).toContain('INV7: Checks the driver lease');
+    for (const action of ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-dup-driver', 'none']) {
+      expect(input.system).toContain(`${action}: `);
+    }
+    expect(input.system).toContain('Preconditions:');
+    expect(input.system).toContain('stalled-gate');
+  });
+
+  it('tells the seat which actions this failure allows, and only none when blind-driven', async () => {
+    const normal = JSON.parse((await seenPrompt(bundle())).prompt) as { allowedActions: string[]; blindDriven: boolean };
+    expect(normal.blindDriven).toBe(false);
+    expect(normal.allowedActions).toEqual(['DA-resume', 'DA-orphan-label', 'none']);
+    const blind = JSON.parse((await seenPrompt(bundle(['kind:probe-unavailable', 'sentinel-blind']))).prompt) as { allowedActions: string[]; blindDriven: boolean };
+    expect(blind.blindDriven).toBe(true);
+    expect(blind.allowedActions).toEqual(['none']);
+  });
+
+  it('sends the verdict history as codes only and an empty list when there is none', async () => {
+    const built = buildDoctorEvidenceBundle(
+      { id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: ['x'], verdictHistory: ['ok', 'fail', 'fail'] },
+      types.isProxy,
+    );
+    if (!built.ok) throw new Error('fixture');
+    expect((JSON.parse((await seenPrompt(built.bundle)).prompt) as { recentVerdicts: string[] }).recentVerdicts).toEqual(['ok', 'fail', 'fail']);
+    expect((JSON.parse((await seenPrompt(bundle())).prompt) as { recentVerdicts: string[] }).recentVerdicts).toEqual([]);
+  });
+
+  it('refuses a bundle whose history holds anything but verdict codes', async () => {
+    const out = await adapter(async () => ({ object: ANSWER })).diagnose({ ...bundle(), verdictHistory: ['ok', 'sk-secret'] } as never, DEADLINE);
+    expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-input' });
+  });
+
+  it('exposes its model and a prompt version for the findings row, and constrains the category in the schema', () => {
+    expect(adapter(async () => ({ object: ANSWER })).identity).toEqual({ model: 'openrouter/openai/gpt-6-luna', promptVersion: DOCTOR_PROMPT_VERSION });
+    expect(DOCTOR_ANSWER_SCHEMA.properties.category.enum).toContain('probe-unavailable');
   });
 });

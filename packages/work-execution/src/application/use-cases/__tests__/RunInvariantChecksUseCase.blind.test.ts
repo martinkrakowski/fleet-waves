@@ -74,4 +74,32 @@ describe('RunInvariantChecksUseCase persistent unknown (sentinel blind)', () => 
     const r = await broken.runInvariantChecks({ nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } }, blindAfterRuns: 2 });
     expect(r.outcome === 'ok' && r.blind).toBeFalsy();
   });
+
+  it('returns each check\'s recent verdicts, oldest first and capped at 12, codes only', async () => {
+    let blind = true;
+    const useCase = build(() => blind);
+    const request = { nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } } };
+    await useCase.runInvariantChecks(request);
+    blind = false;
+    const second = await useCase.runInvariantChecks(request);
+    expect(second.outcome === 'ok' && second.verdictHistory?.INV1).toEqual(['unknown', 'ok']);
+    expect(second.outcome === 'ok' && second.verdictHistory?.INV2).toEqual(['ok', 'ok']);
+    let last: unknown;
+    for (let i = 0; i < 20; i += 1) last = await useCase.runInvariantChecks(request);
+    const history = (last as { verdictHistory?: Record<string, string[]> }).verdictHistory;
+    expect(history?.INV1).toHaveLength(12);
+    expect(new Set(history?.INV1)).toEqual(new Set(['ok']));
+  });
+
+  it('omits the history when the journal cannot be read', async () => {
+    const snapshotPort = { read: async () => ({ ok: true, snapshot: snapshot(false) }) } as unknown as InvariantSnapshotPort;
+    const journal = new InvariantJournalAdapter();
+    const useCase = new RunInvariantChecksUseCase({
+      snapshotPort,
+      journalPort: { append: journal.append.bind(journal), readRecent: async () => ({ ok: false }) } as never,
+      isProxy: types.isProxy,
+    });
+    const r = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } } });
+    expect(r.outcome === 'ok' && r.verdictHistory).toBeUndefined();
+  });
 });
