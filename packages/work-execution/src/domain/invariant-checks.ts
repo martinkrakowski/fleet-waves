@@ -1,0 +1,518 @@
+/**
+ * Pure sentinel invariant checks (INV1..INV9). One typed snapshot of probe
+ * readings goes in, nine typed results come out, always in INV1..INV9 order.
+ * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
+ * an exception. A reading that is missing, unavailable or malformed is never
+ * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
+ *
+ * Cost bound: the snapshot and thresholds are each copied once through
+ * `snapshotPlainData` with tight limits (at most 2048 nodes, 512 items per
+ * array), so every check below runs in time linear in at most 512 items.
+ */
+
+import { snapshotPlainData } from "@fleet/shared";
+import type { IsProxy, PlainDataLimits } from "@fleet/shared";
+import { isZonedIsoDateTime } from "./conductor-halt.js";
+
+export const INVARIANT_IDS = [
+  "INV1",
+  "INV2",
+  "INV3",
+  "INV4",
+  "INV5",
+  "INV6",
+  "INV7",
+  "INV8",
+  "INV9",
+] as const;
+export type InvariantId = (typeof INVARIANT_IDS)[number];
+
+export type InvariantVerdict = "ok" | "fail" | "unknown";
+
+export type InvariantRefusalReason =
+  | "invalid-clock"
+  | "invalid-thresholds"
+  | "invalid-snapshot"
+  | "probe-unavailable"
+  | "malformed-field"
+  | "hostile-input";
+
+export type InvariantProbe<T> =
+  T | { readonly unavailable: true; readonly reason?: string };
+
+export interface InvariantResult {
+  readonly id: InvariantId;
+  readonly verdict: InvariantVerdict;
+  /** At most 8 entries of at most 200 characters: ids, counts, codes, ISO times. */
+  readonly evidence: readonly string[];
+  readonly observedAt: string;
+}
+
+export interface InvariantThresholds {
+  readonly gatingStallMinutes: number;
+  readonly gatingStallMinCount: number;
+  readonly worktreeMargin: number;
+  readonly minFreeDiskGiB: Readonly<Record<string, number>>;
+  readonly creditMinUsd: number;
+  readonly seatErrorRateMax: number;
+  readonly driverRestartWindow: {
+    readonly windowMinutes: number;
+    readonly maxRestarts: number;
+  };
+}
+
+export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
+  gatingStallMinutes: 30,
+  gatingStallMinCount: 5,
+  worktreeMargin: 2,
+  minFreeDiskGiB: Object.freeze({}),
+  creditMinUsd: 5,
+  seatErrorRateMax: 0.25,
+  driverRestartWindow: Object.freeze({ windowMinutes: 60, maxRestarts: 3 }),
+});
+
+export interface InvariantSnapshot {
+  readonly gatingStalls: InvariantProbe<
+    readonly {
+      readonly runId: string;
+      readonly gatingSinceIso: string;
+      readonly jobPresent: boolean;
+    }[]
+  >;
+  readonly worktreeCapacity: InvariantProbe<{
+    readonly available: number;
+    readonly active: number;
+  }>;
+  readonly diskFreeGiB: InvariantProbe<
+    readonly { readonly root: string; readonly freeGiB: number }[]
+  >;
+  readonly creditBalance: InvariantProbe<{ readonly usd: number }>;
+  readonly seatStats: InvariantProbe<
+    readonly {
+      readonly seat: string;
+      readonly errors: number;
+      readonly total: number;
+    }[]
+  >;
+  readonly driverRestarts: InvariantProbe<readonly string[]>;
+  readonly driverLease: InvariantProbe<{
+    readonly present: boolean;
+    readonly lapsed: boolean;
+    readonly activeRuns: number;
+  }>;
+  readonly haltMarker: InvariantProbe<{
+    readonly state: "clear" | "halted" | "unreadable";
+  }>;
+  readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+}
+
+export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
+export const INVARIANT_EVIDENCE_MAX_CHARS = 200;
+
+const LIMITS: PlainDataLimits = {
+  maxDepth: 5,
+  maxKeys: 32,
+  maxArrayLength: 512,
+  maxNodes: 2048,
+  maxStringLength: 256,
+};
+
+const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
+  INV1: "gatingStalls",
+  INV2: "worktreeCapacity",
+  INV3: "diskFreeGiB",
+  INV4: "creditBalance",
+  INV5: "seatStats",
+  INV6: "driverRestarts",
+  INV7: "driverLease",
+  INV8: "haltMarker",
+  INV9: "journalIntegrity",
+};
+
+type Rec = Readonly<Record<string, unknown>>;
+type Outcome = {
+  readonly verdict: InvariantVerdict;
+  readonly evidence: readonly string[];
+};
+type Thresholds = InvariantThresholds;
+
+const MALFORMED: Outcome = {
+  verdict: "unknown",
+  evidence: ["refusal:malformed-field"],
+};
+const UNAVAILABLE: Outcome = {
+  verdict: "unknown",
+  evidence: ["refusal:probe-unavailable"],
+};
+
+/** Replaces control characters (code below 0x20, or 0x7f) with `?` so evidence is one printable line. */
+function printable(text: string): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    out += code < 0x20 || code === 0x7f ? '?' : char;
+  }
+  return out;
+}
+
+function bound(evidence: readonly string[]): readonly string[] {
+  return evidence
+    .slice(0, INVARIANT_EVIDENCE_MAX_ITEMS)
+    .map((entry) => printable(entry).slice(0, INVARIANT_EVIDENCE_MAX_CHARS));
+}
+
+function allUnknown(
+  reason: InvariantRefusalReason,
+  observedAt: string,
+): readonly InvariantResult[] {
+  return INVARIANT_IDS.map((id) => ({
+    id,
+    verdict: "unknown" as const,
+    evidence: [`refusal:${reason}`],
+    observedAt,
+  }));
+}
+
+function isRec(v: unknown): v is Rec {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function own(rec: Rec, key: string): unknown {
+  return Object.hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+function isNonNegFinite(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function safeLabel(s: string): string {
+  return s.slice(0, 60);
+}
+
+function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  let stalled = 0;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const since = own(raw, "gatingSinceIso");
+    const jobPresent = own(raw, "jobPresent");
+    if (
+      typeof own(raw, "runId") !== "string" ||
+      !isZonedIsoDateTime(since) ||
+      typeof jobPresent !== "boolean"
+    ) {
+      return MALFORMED;
+    }
+    if (
+      nowMs - Date.parse(since) >= t.gatingStallMinutes * 60_000 ||
+      !jobPresent
+    )
+      stalled += 1;
+  }
+  const fail = stalled >= t.gatingStallMinCount;
+  return {
+    verdict: fail ? "fail" : "ok",
+    evidence: [`stalled=${stalled}`, `min=${t.gatingStallMinCount}`],
+  };
+}
+
+function inv2(p: unknown, t: Thresholds): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const available = own(p, "available");
+  const active = own(p, "active");
+  if (!isNonNegFinite(available) || !isNonNegFinite(active)) return MALFORMED;
+  const margin = available - active;
+  return {
+    verdict: margin < t.worktreeMargin ? "fail" : "ok",
+    evidence: [`margin=${margin}`, `required=${t.worktreeMargin}`],
+  };
+}
+
+function inv3(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const seen = new Map<string, number>();
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const root = own(raw, "root");
+    const free = own(raw, "freeGiB");
+    if (
+      typeof root !== "string" ||
+      typeof free !== "number" ||
+      !Number.isFinite(free)
+    )
+      return MALFORMED;
+    seen.set(root, free);
+  }
+  const low: string[] = [];
+  for (const [root, free] of seen) {
+    const min = Object.hasOwn(t.minFreeDiskGiB, root)
+      ? t.minFreeDiskGiB[root]
+      : 0;
+    if (free < (min ?? 0)) low.push(`below-min=${low.length + 1}`);
+  }
+  // Evidence carries counts, never the root paths.
+  if (low.length > 0) {
+    return { verdict: "fail", evidence: [`roots-below-min=${low.length}`] };
+  }
+  const missing = Object.keys(t.minFreeDiskGiB).filter((r) => !seen.has(r));
+  if (missing.length > 0) {
+    return { verdict: "unknown", evidence: [`roots-missing=${missing.length}`] };
+  }
+  return { verdict: "ok", evidence: [`roots=${seen.size}`] };
+}
+
+function inv4(p: unknown, t: Thresholds): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const usd = own(p, "usd");
+  if (typeof usd !== "number" || !Number.isFinite(usd)) return MALFORMED;
+  return {
+    verdict: usd < t.creditMinUsd ? "fail" : "ok",
+    evidence: [`usd=${usd}`, `min=${t.creditMinUsd}`],
+  };
+}
+
+function inv5(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const high: string[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const seat = own(raw, "seat");
+    const errors = own(raw, "errors");
+    const total = own(raw, "total");
+    if (
+      typeof seat !== "string" ||
+      !isNonNegInt(errors) ||
+      !isNonNegInt(total) ||
+      errors > total
+    ) {
+      return MALFORMED;
+    }
+    if (total > 0 && errors / total > t.seatErrorRateMax) {
+      high.push(`seat=${safeLabel(seat)} errors=${errors} total=${total}`);
+    }
+  }
+  return high.length > 0
+    ? { verdict: "fail", evidence: high }
+    : { verdict: "ok", evidence: [`seats=${p.length}`] };
+}
+
+function inv6(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const from = nowMs - t.driverRestartWindow.windowMinutes * 60_000;
+  let count = 0;
+  for (const raw of p as unknown[]) {
+    if (!isZonedIsoDateTime(raw)) return MALFORMED;
+    const ms = Date.parse(raw);
+    if (ms >= from && ms <= nowMs) count += 1;
+  }
+  return {
+    verdict: count > t.driverRestartWindow.maxRestarts ? "fail" : "ok",
+    evidence: [`restarts=${count}`, `max=${t.driverRestartWindow.maxRestarts}`],
+  };
+}
+
+function inv7(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const present = own(p, "present");
+  const lapsed = own(p, "lapsed");
+  const activeRuns = own(p, "activeRuns");
+  if (
+    typeof present !== "boolean" ||
+    typeof lapsed !== "boolean" ||
+    !isNonNegInt(activeRuns)
+  ) {
+    return MALFORMED;
+  }
+  const fail = activeRuns > 0 && (!present || lapsed);
+  return {
+    verdict: fail ? "fail" : "ok",
+    evidence: [
+      `present=${present}`,
+      `lapsed=${lapsed}`,
+      `activeRuns=${activeRuns}`,
+    ],
+  };
+}
+
+function inv8(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const state = own(p, "state");
+  if (state !== "clear" && state !== "halted" && state !== "unreadable")
+    return MALFORMED;
+  return {
+    verdict: state === "unreadable" ? "fail" : "ok",
+    evidence: [`state=${state}`],
+  };
+}
+
+function inv9(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const n = own(p, "corruptCount");
+  if (!isNonNegInt(n)) return MALFORMED;
+  return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+}
+
+function readThresholds(raw: unknown): Thresholds | null {
+  if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
+  if (!isRec(raw)) return null;
+  const pick = (key: keyof Thresholds): unknown =>
+    Object.hasOwn(raw, key) ? raw[key] : undefined;
+  const int = (v: unknown, d: number, min: number): number | null =>
+    v === undefined
+      ? d
+      : typeof v === "number" && Number.isInteger(v) && v >= min
+        ? v
+        : null;
+  const fin = (v: unknown, d: number, max: number): number | null =>
+    v === undefined
+      ? d
+      : typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max
+        ? v
+        : null;
+
+  const gatingStallMinutes = int(pick("gatingStallMinutes"), 30, 1);
+  const gatingStallMinCount = int(pick("gatingStallMinCount"), 5, 1);
+  const worktreeMargin = int(pick("worktreeMargin"), 2, 0);
+  const creditMinUsd = fin(pick("creditMinUsd"), 5, Number.MAX_VALUE);
+  const seatErrorRateMax = fin(pick("seatErrorRateMax"), 0.25, 1);
+  if (
+    gatingStallMinutes === null ||
+    gatingStallMinCount === null ||
+    worktreeMargin === null ||
+    creditMinUsd === null ||
+    seatErrorRateMax === null
+  ) {
+    return null;
+  }
+  const disk = pick("minFreeDiskGiB");
+  const minFreeDiskGiB: Record<string, number> = {};
+  if (disk !== undefined) {
+    if (!isRec(disk)) return null;
+    for (const key of Object.keys(disk)) {
+      const v = disk[key];
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+      Object.defineProperty(minFreeDiskGiB, key, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  const win = pick("driverRestartWindow");
+  let windowMinutes = 60;
+  let maxRestarts = 3;
+  if (win !== undefined) {
+    if (!isRec(win)) return null;
+    const wm = own(win, "windowMinutes");
+    const mr = own(win, "maxRestarts");
+    const wmv =
+      wm === undefined
+        ? 60
+        : typeof wm === "number" && Number.isFinite(wm) && wm > 0
+          ? wm
+          : null;
+    const mrv = mr === undefined ? 3 : isNonNegInt(mr) ? mr : null;
+    if (wmv === null || mrv === null) return null;
+    windowMinutes = wmv;
+    maxRestarts = mrv;
+  }
+  return {
+    gatingStallMinutes,
+    gatingStallMinCount,
+    worktreeMargin,
+    minFreeDiskGiB,
+    creditMinUsd,
+    seatErrorRateMax,
+    driverRestartWindow: { windowMinutes, maxRestarts },
+  };
+}
+
+/**
+ * Evaluates INV1..INV9. Never throws; always returns nine results in order.
+ * `thresholds` may omit any key (defaults apply); a present-but-invalid value
+ * makes every result `unknown`.
+ */
+export function evaluateInvariants(
+  snapshot: InvariantSnapshot,
+  thresholds: Partial<InvariantThresholds> | undefined,
+  nowIso: string,
+  isProxy: IsProxy = () => false,
+): readonly InvariantResult[] {
+  try {
+    if (!isZonedIsoDateTime(nowIso)) return allUnknown("invalid-clock", "");
+    const nowMs = Date.parse(nowIso);
+
+    const snap = snapshotPlainData(snapshot, isProxy, LIMITS);
+    if (!snap.ok) return allUnknown("hostile-input", nowIso);
+    const tsnap = snapshotPlainData(
+      thresholds === undefined ? null : thresholds,
+      isProxy,
+      LIMITS,
+    );
+    if (!tsnap.ok) return allUnknown("hostile-input", nowIso);
+
+    if (!isRec(snap.value)) return allUnknown("invalid-snapshot", nowIso);
+    const t = readThresholds(tsnap.value === null ? undefined : tsnap.value);
+    if (t === null) return allUnknown("invalid-thresholds", nowIso);
+    const s = snap.value;
+
+    return INVARIANT_IDS.map((id): InvariantResult => {
+      const probe = own(s, PROBE_KEYS[id]);
+      let outcome: Outcome;
+      if (probe === undefined || probe === null) {
+        outcome = {
+          verdict: "unknown",
+          evidence: ["refusal:invalid-snapshot"],
+        };
+      } else if (isRec(probe) && own(probe, "unavailable") === true) {
+        outcome = UNAVAILABLE;
+      } else {
+        switch (id) {
+          case "INV1":
+            outcome = inv1(probe, t, nowMs);
+            break;
+          case "INV2":
+            outcome = inv2(probe, t);
+            break;
+          case "INV3":
+            outcome = inv3(probe, t);
+            break;
+          case "INV4":
+            outcome = inv4(probe, t);
+            break;
+          case "INV5":
+            outcome = inv5(probe, t);
+            break;
+          case "INV6":
+            outcome = inv6(probe, t, nowMs);
+            break;
+          case "INV7":
+            outcome = inv7(probe);
+            break;
+          case "INV8":
+            outcome = inv8(probe);
+            break;
+          default:
+            outcome = inv9(probe);
+            break;
+        }
+      }
+      return {
+        id,
+        verdict: outcome.verdict,
+        evidence: bound(outcome.evidence),
+        observedAt: nowIso,
+      };
+    });
+  } catch {
+    return allUnknown(
+      "hostile-input",
+      isZonedIsoDateTime(nowIso) ? nowIso : "",
+    );
+  }
+}

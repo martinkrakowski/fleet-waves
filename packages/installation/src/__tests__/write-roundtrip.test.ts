@@ -41,6 +41,8 @@ import {
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   SEATS_POLICY_KEYS,
+  SENTINEL_INVARIANTS_KEYS,
+  SENTINEL_POLICY_KEYS,
   TELEMETRY_POLICY_KEYS,
   V2_ROOT_KEYS,
   V2_SEAT_KEYS,
@@ -228,6 +230,17 @@ const fullV2File = {
       salt: '9f3a6c1e7b24d85a0c4e91f7623bd8a5e1c07f3a9d6b48250e7c1a93f4d6b82c',
     },
     seats: { rotate: ['fix', 'review'], cooldownMinutes: 30, observationCooldownMinutes: 10 },
+    sentinel: {
+      invariants: {
+        gatingStallMinutes: 20,
+        gatingStallMinCount: 4,
+        worktreeMargin: 3,
+        minFreeDiskGiB: { '/srv/example': 10 },
+        creditMinUsd: 6,
+        seatErrorRateMax: 0.4,
+        driverRestartWindow: 30,
+      },
+    },
     merge: {
       repos: {
         'example-owner/example-repo': {
@@ -454,6 +467,10 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, TELEMETRY_POLICY_KEYS, ['policy', 'telemetry']],
       [fixtureRoot, SEATS_POLICY_KEYS, ['policy', 'seats']],
       [fullWritten, SEATS_POLICY_KEYS, ['policy', 'seats']],
+      [fixtureRoot, SENTINEL_POLICY_KEYS, ['policy', 'sentinel']],
+      [fullWritten, SENTINEL_POLICY_KEYS, ['policy', 'sentinel']],
+      [fixtureRoot, SENTINEL_INVARIANTS_KEYS, ['policy', 'sentinel', 'invariants']],
+      [fullWritten, SENTINEL_INVARIANTS_KEYS, ['policy', 'sentinel', 'invariants']],
       [fixtureRoot, MERGE_KEYS, ['policy', 'merge']],
       [fullWritten, MERGE_KEYS, ['policy', 'merge']],
       [fixtureRoot, MERGE_REPO_KEYS, ['policy', 'merge', 'repos', 'example-owner/example-repo']],

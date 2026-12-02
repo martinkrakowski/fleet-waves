@@ -43,6 +43,8 @@ import {
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   SEATS_POLICY_KEYS,
+  SENTINEL_INVARIANTS_KEYS,
+  SENTINEL_POLICY_KEYS,
   TELEMETRY_POLICY_KEYS,
   V2_ROOT_KEYS,
   V2_SEAT_KEYS,
@@ -83,6 +85,8 @@ import type {
   RunnerCapabilityDeclaration,
   SeatSection,
   SeatsPolicy,
+  SentinelInvariantsPolicy,
+  SentinelPolicy,
   ShelfSectionV2,
   TelemetryPolicy,
   VerificationProcedure,
@@ -239,8 +243,16 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     telemetry: (telemetry) =>
       serializeByKeys(telemetry as TelemetryPolicy, TELEMETRY_POLICY_KEYS),
     seats: (seats) => serializeByKeys(seats as SeatsPolicy, SEATS_POLICY_KEYS),
+    sentinel: (sentinel) => serializeSentinelPolicy(sentinel as SentinelPolicy),
     merge: (merge) => serializeMergePolicy(merge as MergePolicySection),
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
+  });
+}
+
+function serializeSentinelPolicy(sentinel: SentinelPolicy): Record<string, unknown> {
+  return serializeByKeys(sentinel, SENTINEL_POLICY_KEYS, {
+    invariants: (invariants) =>
+      serializeByKeys(invariants as SentinelInvariantsPolicy, SENTINEL_INVARIANTS_KEYS),
   });
 }
 

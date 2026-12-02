@@ -490,6 +490,42 @@ export interface ResolvedSeatsPolicy {
   readonly observationCooldownMinutes: number;
 }
 
+/**
+ * The v2 `policy.sentinel.invariants` block as written. Every field is optional; absent means the default
+ * (`resolveSentinelPolicy`). `minFreeDiskGiB` maps absolute root paths to a minimum free GiB.
+ */
+export interface SentinelInvariantsPolicy {
+  readonly gatingStallMinutes?: number;
+  readonly gatingStallMinCount?: number;
+  readonly worktreeMargin?: number;
+  readonly minFreeDiskGiB?: Readonly<Record<string, number>>;
+  readonly creditMinUsd?: number;
+  readonly seatErrorRateMax?: number;
+  /** The restart-count window in minutes. */
+  readonly driverRestartWindow?: number;
+}
+
+/** The effective invariant thresholds: every field present. */
+export interface ResolvedSentinelInvariantsPolicy {
+  readonly gatingStallMinutes: number;
+  readonly gatingStallMinCount: number;
+  readonly worktreeMargin: number;
+  readonly minFreeDiskGiB: Readonly<Record<string, number>>;
+  readonly creditMinUsd: number;
+  readonly seatErrorRateMax: number;
+  readonly driverRestartWindow: number;
+}
+
+/** The v2 `policy.sentinel` section as written. */
+export interface SentinelPolicy {
+  readonly invariants?: SentinelInvariantsPolicy;
+}
+
+/** The effective sentinel policy (`resolveSentinelPolicy`). */
+export interface ResolvedSentinelPolicy {
+  readonly invariants: ResolvedSentinelInvariantsPolicy;
+}
+
 /** The v2 `policy.board` section (WB6p). Every field optional; absent or
  * malformed anywhere is the whole default (work-board plan D3, D6, §3.4). */
 export interface BoardPolicySection {
@@ -689,6 +725,8 @@ export interface PolicySection {
   readonly telemetry?: TelemetryPolicy;
   /** Absent means no rotation, 60-minute cooling, observations off (`DEFAULT_SEATS_POLICY`); read it through `resolveSeatsPolicy`. */
   readonly seats?: SeatsPolicy;
+  /** Absent means the invariant defaults (`DEFAULT_SENTINEL_POLICY`); read it through `resolveSentinelPolicy`. */
+  readonly sentinel?: SentinelPolicy;
   /** Absent means no merge repository is configured; read it through `resolveMergePolicy`. */
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */

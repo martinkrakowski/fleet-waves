@@ -1,0 +1,503 @@
+/**
+ * InvariantSnapshotAdapter implements InvariantSnapshotPort: one bounded,
+ * read-only reading of the sentinel invariant probes. Every command runs as an
+ * explicit argv array through a CommandExecutorPort (never a shell-interpolated
+ * string), is bounded by the time left of the overall budget, and never takes
+ * the conductor driver lock. A probe that cannot be read, in whole or part, is
+ * `{ unavailable: true }` — never `0`, never an empty list, never healthy.
+ *
+ * Probes it runs itself: gate jobs per gate host (INV1), worktree count
+ * (INV2), free disk per root (INV3), driver restarts (INV6). The remaining
+ * fields (gating runs, credit, seat error counts, lease, halt marker, journal
+ * integrity) are read through injected readers; an absent reader is
+ * `{ unavailable: true }`.
+ *
+ * Hostile-input rule: the options are read once, at construction, through own
+ * data properties only (a getter or a Proxy is never invoked), and every
+ * command result and reader answer is checked for shape before use. Nothing
+ * raw (stdout, stderr, paths of failed commands) is ever returned.
+ *
+ * Cost bound: at most 4 + (2 x gate hosts) + (disk roots) commands per read,
+ * each with a timeout of at most `perProbeTimeoutMs` and an output cap of
+ * `maxBufferBytes`; parsing is linear in that capped output.
+ */
+
+import { types } from 'node:util';
+import type { InvariantSnapshot } from '../../domain/invariant-checks.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type {
+  InvariantSnapshotPort,
+  InvariantSnapshotProbeResult,
+} from '../../application/ports/out/InvariantSnapshotPort.out-port.js';
+import { DetachedGateJobs, type DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
+
+const UNAVAILABLE = Object.freeze({ unavailable: true as const });
+type Unavailable = typeof UNAVAILABLE;
+
+/** One run currently in its gating stage, as the run probe reports it. */
+export interface InvariantGatingRun {
+  readonly runId: string;
+  readonly gatingSinceIso: string;
+  /** The gate host name the run's gate job lives on. */
+  readonly gateHost: string;
+  /**
+   * The 64-hex run id the gate job was started with, when known. Absent, presence can be established only
+   * for a host that lists no job at all (every such run is without a job); otherwise it is ambiguous and
+   * the whole reading is unavailable.
+   */
+  readonly gateRunId?: string;
+}
+
+/** An injected reader answers the probe's value, or `{ unavailable: true }`; a throw or a hang is unavailable. */
+export type InvariantProbeReader = (deadlineMs: number) => Promise<unknown>;
+
+export interface InvariantSnapshotAdapterOptions {
+  /** Runs the driver-host commands (systemctl, journalctl, git, df). */
+  readonly executor: CommandExecutorPort;
+  /** Executors by host name for gate hosts and lane-host roots; a host that is missing is unavailable, never another host. */
+  readonly hostExecutors?: Readonly<Record<string, CommandExecutorPort>>;
+  readonly gateJobs?: DetachedGateJobsOptions;
+  /** A user-unit name such as `fleet-v2-driver.service`. */
+  readonly driverUnitName: string;
+  readonly worktreeClonePath: string;
+  /** The most worktrees the pool may hold: the capacity the margin is measured against. */
+  readonly worktreeLimit: number;
+  readonly worktreeFilesystemPath: string;
+  /** Extra roots to measure; `hostName` absent means the driver host. */
+  readonly laneHostRoots?: readonly { readonly hostName?: string; readonly path: string }[];
+  /** The restart-count window in minutes. */
+  readonly restartWindowMinutes?: number;
+  readonly perProbeTimeoutMs?: number;
+  readonly maxBufferBytes?: number;
+  readonly nowMs?: () => number;
+  readonly readers?: {
+    readonly gatingRuns?: InvariantProbeReader;
+    readonly driverLease?: InvariantProbeReader;
+    readonly haltMarker?: InvariantProbeReader;
+    readonly journalIntegrity?: InvariantProbeReader;
+    readonly creditBalance?: InvariantProbeReader;
+    readonly seatStats?: InvariantProbeReader;
+  };
+}
+
+const UNIT_PATTERN = /^[A-Za-z0-9@._:-]{1,128}\.service$/;
+const SAFE_ABSOLUTE_PATH = /^\/[A-Za-z0-9_@%+=:,./-]{0,255}$/;
+const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const GATE_RUN_ID_PATTERN = /^[0-9a-f]{64}$/;
+const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2})(\d{2})\s/;
+const DEFAULT_PER_PROBE_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024;
+const MAX_GATING_RUNS = 512;
+const MAX_ROOTS = 32;
+const KIB_PER_GIB = 1024 * 1024;
+
+function own(record: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function isPlain(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || types.isProxy(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function commandOk(result: unknown): result is CommandRunResult {
+  return (
+    isPlain(result) &&
+    result.exitCode === 0 &&
+    result.signal === null &&
+    result.error === undefined &&
+    typeof result.stdout === 'string'
+  );
+}
+
+interface ResolvedOptions {
+  readonly executor: CommandExecutorPort;
+  readonly hostExecutors: ReadonlyMap<string, CommandExecutorPort>;
+  readonly gateJobs: DetachedGateJobsOptions;
+  readonly driverUnitName: string;
+  readonly worktreeClonePath: string;
+  readonly worktreeLimit: number;
+  readonly worktreeFilesystemPath: string;
+  readonly roots: readonly { readonly hostName: string | null; readonly path: string }[];
+  readonly restartWindowMinutes: number;
+  readonly perProbeTimeoutMs: number;
+  readonly maxBufferBytes: number;
+  readonly nowMs: () => number;
+  readonly readers: Readonly<Record<string, InvariantProbeReader | undefined>>;
+}
+
+function isExecutor(value: unknown): value is CommandExecutorPort {
+  return typeof value === 'object' && value !== null && typeof (value as { run?: unknown }).run === 'function';
+}
+
+/** Reads the options once through own data properties; null when anything is malformed. */
+function resolveOptions(raw: unknown): ResolvedOptions | null {
+  try {
+    if (!isPlain(raw)) return null;
+    const executor = own(raw, 'executor');
+    const unit = own(raw, 'driverUnitName');
+    const clone = own(raw, 'worktreeClonePath');
+    const limit = own(raw, 'worktreeLimit');
+    const fsPath = own(raw, 'worktreeFilesystemPath');
+    if (!isExecutor(executor) || typeof unit !== 'string' || !UNIT_PATTERN.test(unit)) return null;
+    if (typeof clone !== 'string' || !SAFE_ABSOLUTE_PATH.test(clone) || clone.split('/').includes('..')) return null;
+    if (typeof fsPath !== 'string' || !SAFE_ABSOLUTE_PATH.test(fsPath) || fsPath.split('/').includes('..')) return null;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0) return null;
+
+    const hostExecutors = new Map<string, CommandExecutorPort>();
+    const hosts = own(raw, 'hostExecutors');
+    if (hosts !== undefined) {
+      if (!isPlain(hosts)) return null;
+      for (const name of Object.keys(hosts)) {
+        const hostExecutor = own(hosts, name);
+        if (!HOST_NAME_PATTERN.test(name) || !isExecutor(hostExecutor)) return null;
+        hostExecutors.set(name, hostExecutor);
+      }
+    }
+
+    const roots: { hostName: string | null; path: string }[] = [{ hostName: null, path: fsPath }];
+    const laneRoots = own(raw, 'laneHostRoots');
+    if (laneRoots !== undefined) {
+      if (!Array.isArray(laneRoots) || laneRoots.length > MAX_ROOTS) return null;
+      for (let i = 0; i < laneRoots.length; i += 1) {
+        const entry: unknown = Object.getOwnPropertyDescriptor(laneRoots, i)?.value;
+        if (!isPlain(entry)) return null;
+        const path = own(entry, 'path');
+        const hostName = own(entry, 'hostName');
+        if (typeof path !== 'string' || !SAFE_ABSOLUTE_PATH.test(path) || path.split('/').includes('..')) return null;
+        if (hostName !== undefined && (typeof hostName !== 'string' || !HOST_NAME_PATTERN.test(hostName))) return null;
+        roots.push({ hostName: hostName ?? null, path });
+      }
+    }
+
+    const gateRaw = own(raw, 'gateJobs');
+    let gateJobs: DetachedGateJobsOptions = {};
+    if (gateRaw !== undefined) {
+      if (!isPlain(gateRaw)) return null;
+      const root = own(gateRaw, 'root');
+      const ptrace = own(gateRaw, 'ptraceScopeFile');
+      if ((root !== undefined && typeof root !== 'string') || (ptrace !== undefined && typeof ptrace !== 'string')) return null;
+      gateJobs = {
+        ...(root !== undefined ? { root } : {}),
+        ...(ptrace !== undefined ? { ptraceScopeFile: ptrace } : {}),
+      };
+    }
+
+    const numberOr = (key: string, fallback: number, min: number, max: number): number | null => {
+      const value = own(raw, key);
+      if (value === undefined) return fallback;
+      return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max ? value : null;
+    };
+    const restartWindowMinutes = numberOr('restartWindowMinutes', 60, 1, 1440);
+    const perProbeTimeoutMs = numberOr('perProbeTimeoutMs', DEFAULT_PER_PROBE_TIMEOUT_MS, 1, 600_000);
+    const maxBufferBytes = numberOr('maxBufferBytes', DEFAULT_MAX_BUFFER_BYTES, 1024, 4 * 1024 * 1024);
+    if (restartWindowMinutes === null || perProbeTimeoutMs === null || maxBufferBytes === null) return null;
+
+    const nowRaw = own(raw, 'nowMs');
+    if (nowRaw !== undefined && typeof nowRaw !== 'function') return null;
+
+    const readers: Record<string, InvariantProbeReader | undefined> = {};
+    const readersRaw = own(raw, 'readers');
+    if (readersRaw !== undefined) {
+      if (!isPlain(readersRaw)) return null;
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats']) {
+        const reader = own(readersRaw, key);
+        if (reader !== undefined && typeof reader !== 'function') return null;
+        readers[key] = reader as InvariantProbeReader | undefined;
+      }
+    }
+
+    return {
+      executor,
+      hostExecutors,
+      gateJobs,
+      driverUnitName: unit,
+      worktreeClonePath: clone,
+      worktreeLimit: limit,
+      worktreeFilesystemPath: fsPath,
+      roots,
+      restartWindowMinutes,
+      perProbeTimeoutMs,
+      maxBufferBytes,
+      nowMs: (nowRaw as (() => number) | undefined) ?? (() => Date.now()),
+      readers,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
+  private readonly options: ResolvedOptions | null;
+
+  constructor(options: InvariantSnapshotAdapterOptions) {
+    this.options = resolveOptions(options);
+  }
+
+  async read(deadlineMs: number): Promise<InvariantSnapshotProbeResult> {
+    try {
+      const o = this.options;
+      if (o === null) {
+        return { ok: false, reason: 'unavailable' };
+      }
+      if (typeof deadlineMs !== 'number' || !Number.isFinite(deadlineMs) || deadlineMs <= 0) {
+        return { ok: true, snapshot: allUnavailable() };
+      }
+      const startedAt = o.nowMs();
+      const remaining = (): number => {
+        const left = deadlineMs - (o.nowMs() - startedAt);
+        return Number.isFinite(left) ? left : 0;
+      };
+      const budgeted = async <T>(probe: (ms: number) => Promise<T | Unavailable>): Promise<T | Unavailable> => {
+        const ms = remaining();
+        if (!(ms > 0)) return UNAVAILABLE;
+        try {
+          return await probe(ms);
+        } catch {
+          return UNAVAILABLE;
+        }
+      };
+      const injected = async (key: string): Promise<unknown> =>
+        budgeted(async (ms) => {
+          const reader = o.readers[key];
+          return reader === undefined ? UNAVAILABLE : withDeadline(reader(ms), ms);
+        });
+
+      const [
+        gatingRuns,
+        worktreeCapacity,
+        diskFreeGiB,
+        driverRestarts,
+        driverLease,
+        haltMarker,
+        journalIntegrity,
+        creditBalance,
+        seatStats,
+      ] = await Promise.all([
+        budgeted((ms) => this.gatingStalls(o, ms, injected)),
+        budgeted((ms) => this.worktrees(o, ms)),
+        budgeted((ms) => this.disks(o, ms)),
+        budgeted((ms) => this.restarts(o, ms)),
+        injected('driverLease'),
+        injected('haltMarker'),
+        injected('journalIntegrity'),
+        injected('creditBalance'),
+        injected('seatStats'),
+      ]);
+      const snapshot = {
+        gatingStalls: gatingRuns,
+        worktreeCapacity,
+        diskFreeGiB,
+        creditBalance,
+        seatStats,
+        driverRestarts,
+        driverLease,
+        haltMarker,
+        journalIntegrity,
+      };
+      return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+  }
+
+  private async run(
+    executor: CommandExecutorPort,
+    o: ResolvedOptions,
+    argv: readonly string[],
+    remainingMs: number,
+  ): Promise<string | null> {
+    try {
+      const result: unknown = await executor.run(argv, {
+        timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, remainingMs)),
+        maxBufferBytes: o.maxBufferBytes,
+      });
+      return commandOk(result) ? result.stdout : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async gatingStalls(
+    o: ResolvedOptions,
+    remainingMs: number,
+    injected: (key: string) => Promise<unknown>,
+  ): Promise<unknown> {
+    const runs = parseGatingRuns(await injected('gatingRuns'));
+    if (runs === null) return UNAVAILABLE;
+    const jobsByHost = new Map<string, readonly (string | null)[]>();
+    for (const host of new Set(runs.map((run) => run.gateHost))) {
+      const executor = o.hostExecutors.get(host);
+      if (executor === undefined) return UNAVAILABLE;
+      const listed = await new DetachedGateJobs(executor, o.gateJobs).listJobs({
+        timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, remainingMs)),
+        maxBufferBytes: o.maxBufferBytes,
+      });
+      if (!listed.ok) return UNAVAILABLE;
+      jobsByHost.set(
+        host,
+        listed.jobs
+          .filter((job) => job.state === 'running' || job.state === 'finished')
+          .map((job) => job.runId),
+      );
+    }
+    return pairGatingRuns(runs, jobsByHost) ?? UNAVAILABLE;
+  }
+
+  private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
+    const out = await this.run(
+      o.executor,
+      o,
+      ['git', '--no-optional-locks', '-C', o.worktreeClonePath, 'worktree', 'list', '--porcelain'],
+      remainingMs,
+    );
+    if (out === null || !out.startsWith('worktree ') || !out.endsWith('\n')) return UNAVAILABLE;
+    let stanzas = 0;
+    let heads = 0;
+    for (const line of out.split('\n')) {
+      if (line === '') continue;
+      if (line.startsWith('worktree ')) stanzas += 1;
+      else if (line.startsWith('HEAD ')) heads += 1;
+      else if (line !== 'bare' && line !== 'detached' && !/^(branch|locked|prunable)( |$)/.test(line)) return UNAVAILABLE;
+    }
+    // Every non-bare stanza carries a HEAD line; a truncated listing is unavailable, not a smaller pool.
+    if (stanzas === 0 || heads > stanzas || heads < stanzas - (out.includes('\nbare') ? 1 : 0)) return UNAVAILABLE;
+    // The first stanza is the main clone; the rest are pool worktrees.
+    return { available: o.worktreeLimit, active: Math.max(0, stanzas - 1) };
+  }
+
+  private async disks(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
+    const readings: { root: string; freeGiB: number }[] = [];
+    for (const root of o.roots) {
+      const executor = root.hostName === null ? o.executor : o.hostExecutors.get(root.hostName);
+      if (executor === undefined) return UNAVAILABLE;
+      const out = await this.run(executor, o, ['df', '-P', '-k', root.path], remainingMs);
+      if (out === null) return UNAVAILABLE;
+      const lines = out.split('\n').filter((line) => line.trim() !== '');
+      const fields = (lines.at(-1) ?? '').trim().split(/\s+/);
+      if (lines.length < 2 || fields.length < 6) return UNAVAILABLE;
+      const total = Number(fields[1]);
+      const available = Number(fields[3]);
+      if (!Number.isSafeInteger(total) || !Number.isSafeInteger(available) || total <= 0 || available < 0 || available > total) {
+        return UNAVAILABLE;
+      }
+      readings.push({ root: root.path, freeGiB: available / KIB_PER_GIB });
+    }
+    return readings;
+  }
+
+  private async restarts(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
+    const shown = await this.run(
+      o.executor,
+      o,
+      ['systemctl', '--user', 'show', o.driverUnitName, '--property=ActiveState,NRestarts'],
+      remainingMs,
+    );
+    if (shown === null) return UNAVAILABLE;
+    const props = new Map<string, string>();
+    for (const line of shown.split('\n')) {
+      const at = line.indexOf('=');
+      if (at > 0) props.set(line.slice(0, at), line.slice(at + 1).trim());
+    }
+    const state = props.get('ActiveState');
+    const count = props.get('NRestarts');
+    if (state === undefined || state === '' || count === undefined || !/^\d{1,9}$/.test(count)) return UNAVAILABLE;
+    if (Number(count) === 0) return [];
+    const sinceSec = Math.floor((o.nowMs() - o.restartWindowMinutes * 60_000) / 1000);
+    const journal = await this.run(
+      o.executor,
+      o,
+      ['journalctl', '--user', '-u', o.driverUnitName, '--since', `@${sinceSec}`, '--no-pager', '-q', '-o', 'short-iso'],
+      Math.max(1, remainingMs - 1),
+    );
+    if (journal === null) return UNAVAILABLE;
+    const times: string[] = [];
+    for (const line of journal.split('\n')) {
+      if (!line.includes('Scheduled restart job')) continue;
+      const match = ISO_OFFSET_PATTERN.exec(line);
+      if (match === null) return UNAVAILABLE;
+      times.push(`${match[1]}${match[2]}${match[3]}:${match[4]}`);
+      if (times.length >= 512) break;
+    }
+    return times;
+  }
+}
+
+function allUnavailable(): InvariantSnapshot {
+  return {
+    gatingStalls: UNAVAILABLE,
+    worktreeCapacity: UNAVAILABLE,
+    diskFreeGiB: UNAVAILABLE,
+    creditBalance: UNAVAILABLE,
+    seatStats: UNAVAILABLE,
+    driverRestarts: UNAVAILABLE,
+    driverLease: UNAVAILABLE,
+    haltMarker: UNAVAILABLE,
+    journalIntegrity: UNAVAILABLE,
+  };
+}
+
+/** Races a promise against a deadline; a late answer is unavailable. */
+function withDeadline(pending: Promise<unknown>, ms: number): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  pending.catch(() => undefined);
+  const timeout = new Promise<Unavailable>((resolve) => {
+    timer = setTimeout(() => resolve(UNAVAILABLE), ms);
+  });
+  return Promise.race([pending, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/** The gating-run reading, validated; null when unavailable or malformed. */
+function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null {
+  if (!Array.isArray(reading) || reading.length > MAX_GATING_RUNS) return null;
+  const runs: InvariantGatingRun[] = [];
+  for (let i = 0; i < reading.length; i += 1) {
+    const entry: unknown = Object.getOwnPropertyDescriptor(reading, i)?.value;
+    if (!isPlain(entry)) return null;
+    const runId = own(entry, 'runId');
+    const since = own(entry, 'gatingSinceIso');
+    const gateHost = own(entry, 'gateHost');
+    const gateRunId = own(entry, 'gateRunId');
+    if (
+      typeof runId !== 'string' ||
+      typeof since !== 'string' ||
+      typeof gateHost !== 'string' ||
+      !HOST_NAME_PATTERN.test(gateHost) ||
+      (gateRunId !== undefined && (typeof gateRunId !== 'string' || !GATE_RUN_ID_PATTERN.test(gateRunId)))
+    ) {
+      return null;
+    }
+    runs.push({ runId, gatingSinceIso: since, gateHost, ...(gateRunId !== undefined ? { gateRunId } : {}) });
+  }
+  return runs;
+}
+
+/**
+ * The `{ runId, gatingSinceIso, jobPresent }` rows, or null when presence cannot be established. A run with a
+ * known gate run id is present when its host lists a job with that id. A run without one has no identity to
+ * match: it is certainly without a job when its host lists no job at all, and otherwise ambiguous, which makes
+ * the whole reading unavailable rather than letting an unrelated job stand in for it.
+ */
+function pairGatingRuns(
+  runs: readonly InvariantGatingRun[],
+  jobsByHost: ReadonlyMap<string, readonly (string | null)[]>,
+): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean }[] | null {
+  const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean }[] = [];
+  for (const run of runs) {
+    const jobs = jobsByHost.get(run.gateHost) ?? [];
+    if (run.gateRunId !== undefined) {
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: jobs.includes(run.gateRunId) });
+    } else if (jobs.length === 0) {
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
+    } else {
+      return null;
+    }
+  }
+  return rows;
+}
