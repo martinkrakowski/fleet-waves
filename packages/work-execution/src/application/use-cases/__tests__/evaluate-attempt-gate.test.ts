@@ -1008,13 +1008,12 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const run0 = await useCase.evaluateAttemptGate(gateRequest());
     expect(run0).toMatchObject({ verdict: 'unknown', congested: true });
 
-    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
-    expect(refused).toEqual({
-      verdict: 'unknown',
-      reason:
-        'Unknown: gate run 2 requires a stored congested, unknown or failed gate run 1 for head ' + HEAD_SHA,
-    });
-    expect(gate.requests).toHaveLength(1);
+    // GC2: run 2 is requested but only run 0 is stored, so the granted run is
+    // stored + 1 = run 1 (a congested run 0 grants it); run 2 never journals.
+    const granted = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
+    expect(granted).toMatchObject({ verdict: 'unknown', congested: true });
+    expect(gate.requests).toHaveLength(2);
+    expect(journal.entries.some((entry) => entry.id.includes('/g1'))).toBe(true);
     expect(journal.entries.every((entry) => !entry.id.includes('/g2'))).toBe(true);
   });
 
