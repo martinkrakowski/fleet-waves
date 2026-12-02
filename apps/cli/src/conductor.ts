@@ -132,6 +132,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
        fleet-v2 conductor worktrees gc [--dry-run]
+       fleet-v2 conductor worktrees bundle
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 
 conductor status --stalled lists the runs held longer than
@@ -2591,7 +2592,7 @@ async function reapCommand(
 }
 
 /**
- * `conductor worktrees gc [--dry-run]` (H18): one worktree sweep, the same one
+ * `conductor worktrees gc [--dry-run]` and `bundle` (H18): one worktree sweep, the same one
  * the driver schedules hourly. It removes the clean worktree of every terminal
  * run (branches kept) and runs the reaper's idle-worktree pass when
  * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
@@ -2604,8 +2605,19 @@ async function worktreesCommand(
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const usage = `conductor worktrees takes exactly: gc [--dry-run]\n${CONDUCTOR_HELP}\n`;
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle\n${CONDUCTOR_HELP}\n`;
   const [action, ...rest] = argv;
+  if (action === 'bundle' && rest.length === 0) {
+    // The nightly archive bundle, on demand: the same run the driver schedules.
+    const archive = resolveConductorPolicy(runtime.installation?.policy).reaper.archive;
+    if (archive.destination === null) {
+      io.stderr('conductor worktrees bundle: policy.conductor.reaper.archive.destination is not configured\n');
+      return 1;
+    }
+    const result = await runArchiveBundle({ runtime, archive, nowIso: nowIsoOf(options) });
+    io.stdout(`${JSON.stringify(result)}\n`);
+    return result.outcome === 'completed' && result.projects.every((p) => p.status !== 'failed') ? 0 : 1;
+  }
   if (action !== 'gc' || rest.some((arg) => arg !== '--dry-run') || rest.length > 1) {
     io.stderr(usage);
     return 2;
