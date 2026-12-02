@@ -49,6 +49,12 @@ export type EvaluateAttemptGateResult =
        * congestion and nothing failed (KF-30c); any other `unknown` omits it.
        */
       readonly congested?: true;
+      /**
+       * GC2: set when an explicit gate run was refused before anything ran
+       * (nothing journalled). `failures-exhausted`: two stored runs already
+       * failed; `prior-run-ineligible`: the stored predecessor grants no run.
+       */
+      readonly refused?: 'failures-exhausted' | 'prior-run-ineligible';
     };
 
 export interface EvaluateAttemptGatePort {

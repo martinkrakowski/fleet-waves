@@ -1173,13 +1173,28 @@ export class RequestAttemptAcceptanceUseCase
     if (requestedRun === 'latest') {
       effectiveRun = highestStoredGateRun(resolutionEntries, id, candidateHeadSha, expected);
     } else {
+      // GC2: the run granted is the highest STORED run + 1, never the caller's
+      // lane retry index. A lane retry whose earlier gate runs were refused (so
+      // nothing was stored for them) would otherwise ask for a run whose
+      // predecessor does not exist and be refused again on every resume.
+      let grantedRun = requestedRun;
       if (requestedRun >= 1) {
+        let highestStored = -1;
+        for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
+          if (readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run).kind !== 'none') {
+            highestStored = run;
+            break;
+          }
+        }
+        grantedRun = Math.min(requestedRun, highestStored + 1);
+      }
+      if (grantedRun >= 1) {
         const priorRun = readStoredGateOutcome(
           resolutionEntries,
           id,
           candidateHeadSha,
           expected,
-          requestedRun - 1,
+          grantedRun - 1,
         );
         // H30: an `unknown` prior run (congested or not: a diff-check I/O
         // error, a no-exit-code timeout, an ssh failure) is transient
@@ -1197,7 +1212,7 @@ export class RequestAttemptAcceptanceUseCase
         // pass, a non-congestion unknown, nothing stored) refuses without
         // running anything.
         let failedRuns = 0;
-        for (let run = 0; run < requestedRun; run += 1) {
+        for (let run = 0; run < grantedRun; run += 1) {
           const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
           if (stored.kind === 'completed' && stored.verdict.verdict === 'failed') {
             failedRuns += 1;
@@ -1208,14 +1223,20 @@ export class RequestAttemptAcceptanceUseCase
           (priorRun.verdict.verdict === 'unknown' ||
             (priorRun.verdict.verdict === 'failed' && failedRuns === 1));
         if (!priorEligible) {
-          return gateUnknown(
-            'Unknown: gate run ' + String(requestedRun) +
-              ' requires a stored congested, unknown or failed gate run ' + String(requestedRun - 1) +
+          // GC2: a refusal runs nothing and journals nothing; it carries a typed
+          // `refused` signal so the caller never mistakes it for an unknown
+          // gate read. Two stored failures route to the failure path.
+          return {
+            verdict: 'unknown',
+            reason:
+              'Unknown: gate run ' + String(grantedRun) +
+              ' requires a stored congested, unknown or failed gate run ' + String(grantedRun - 1) +
               ' for head ' + candidateHeadSha,
-          );
+            refused: failedRuns >= 2 ? 'failures-exhausted' : 'prior-run-ineligible',
+          };
         }
       }
-      effectiveRun = requestedRun;
+      effectiveRun = grantedRun;
     }
 
     const gateKey =

@@ -555,9 +555,37 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-congested' };
   }
-  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+  // GC2: a refused explicit run ran nothing. Two stored failures take the
+  // failure path (the stored runs are real failures); any other refusal gets its
+  // own reason code, which is no unknown retry and burns no retry budget.
+  if (verdict.verdict === 'unknown' && verdict.refused !== undefined) {
+    if (verdict.refused === 'failures-exhausted') {
+      const exhaustedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'gate-failures-exhausted');
+      if (exhaustedRefusal !== null) {
+        return refusedResult(exhaustedRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+    }
+    const refusedRefusal = await appendRunResult(ctx, request, key, 'refused', 'gate-run-refused', 'prior-run-ineligible');
+    if (refusedRefusal !== null) {
+      return refusedResult(refusedRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'gate-run-refused' };
+  }
+  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', gateDetailCode(verdict));
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+/**
+ * GC2: the verdict's reason as a journal detail, reduced to a code. The free
+ * text reason can carry paths, shas or values, so only its first four purely
+ * alphabetic words survive, joined by hyphens; digits and punctuation never do.
+ */
+export function gateDetailCode(verdict: { readonly verdict: string; readonly reason?: unknown }): string | null {
+  const reason = typeof verdict.reason === 'string' ? verdict.reason : '';
+  const words = (reason.toLowerCase().match(/(?<![a-z0-9/._-])[a-z]{2,12}(?![a-z0-9/._-])/g) ?? []).slice(0, 4);
+  return words.length === 0 ? null : words.join('-');
 }

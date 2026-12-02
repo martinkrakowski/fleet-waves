@@ -27,6 +27,7 @@ import {
   laneRunResultEntry,
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
+import { laneRunGateUnknown } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
@@ -1085,6 +1086,58 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-unknown',
     });
     expect(await advance(hUnknown)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
+  });
+
+  it('GC2: an unknown gate journals a code-only detail, never the free text reason', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: gate run 4 requires /home/x/secret-path for head abc123' });
+    await advance(h);
+    const results = (await h.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results).toHaveLength(1);
+    const detail = results[0]!.kind === 'result' ? results[0]!.detail : 'wrong-kind';
+    expect(detail).toBe('unknown-gate-run-requires');
+    expect(String(detail)).not.toMatch(/[0-9/]/);
+  });
+
+  it('GC2: a refused gate run with two stored failures is a gate-failed result and takes the fix path, not a retry', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: refused', refused: 'failures-exhausted' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-failed',
+    });
+    const results = (await h.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results[0]!.kind === 'result' ? results[0]!.detail : null).toBe('gate-failures-exhausted');
+  });
+
+  it('GC2: any other refused gate run gets gate-run-refused, which is no unknown retry and burns no budget', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: refused', refused: 'prior-run-ineligible' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'refused',
+      reasonCode: 'gate-run-refused',
+    });
+    const entries = await h.runJournal.listForRun(RUN_ID);
+    expect(laneRunGateUnknown(entries, RUN_ID, HEAD12)).toBeNull();
+    // The decider never mints a retry from a refusal: the next advance asks for
+    // no new gate run (no request beyond the first).
+    await advance(h);
+    expect(h.gateRequests).toHaveLength(1);
   });
 
   it('test 8f (ASYNC-GATE): a pending gate waits without a result, and each later advance reconciles the same key until the verdict', async () => {
