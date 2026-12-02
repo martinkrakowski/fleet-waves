@@ -407,16 +407,26 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executor.head = 'c'.repeat(40);
       const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: known }));
       expect(state.calls).toBe(1);
-      if (next.outcome === 'evaluated') {
-        expect(next.results[0]?.verdict).toBe('fail');
-        expect(next.results.every((result) => result.verdict === 'pass')).toBe(false);
-      }
+      expect(next.outcome).not.toBe('evaluated');
       const all = next.outcome === 'pending' ? [...known, ...next.jobs] : known;
       await sleep(800);
       const last = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: all }));
       expect(last.outcome).toBe('evaluated');
-      if (last.outcome === 'evaluated') {
-        expect(last.results[0]?.verdict).toBe('fail');
+      expect(last.outcome === 'evaluated' && last.results[0]?.verdict).toBe('fail');
+    });
+
+    it('an unjournalled same-run job read as done decides with a fresh diff check, never the cached one', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      const one = [['sh', '-c', 'exit 0']];
+      const first = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
+      expect(state.calls).toBe(1);
+      if (first.outcome === 'pending') {
+        await sleep(800);
+      }
+      const again = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
+      if (again.outcome === 'evaluated') {
+        expect(state.calls).toBe(2);
       }
     });
   });

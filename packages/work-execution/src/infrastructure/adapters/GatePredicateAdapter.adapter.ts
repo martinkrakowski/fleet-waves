@@ -184,6 +184,8 @@ function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
   return createHash('sha256')
     .update(
       [
+        String(request.runner?.host ?? ''),
+        String(request.runner?.hostName ?? ''),
         request.worktreePath,
         request.candidateHeadSha,
         request.baseCommit,
@@ -1106,6 +1108,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const cacheKey = predicateCacheKey(request);
     let commit: GatePredicateResult | undefined;
     let diff: GatePredicateResult | undefined;
+    let reused = false;
     const cached = mayReuse ? this.predicateCache.get(cacheKey) : undefined;
     if (cached !== undefined) {
       const headRun = await budget.run(() => this.runGit(executor, request.worktreePath, ['rev-parse', 'HEAD']));
@@ -1117,6 +1120,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       ) {
         commit = cached.commit;
         diff = cached.diff;
+        reused = true;
       } else {
         this.predicateCache.delete(cacheKey);
       }
@@ -1180,9 +1184,29 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { outcome: 'pending', jobs: [...detached.running] };
     }
 
+    // H52: a call that decides never rests on a reused predicate (a receipt hit or a job read as done can
+    // end the gate while commands looked unstarted): commit and diff run fresh and replace the cached ones.
+    let finalCommit = commit;
+    let finalDiff = diff;
+    if (reused) {
+      const freshCommit = await budget.run(() => this.commitPredicate(executor, request));
+      finalCommit = freshCommit.ok
+        ? freshCommit.value
+        : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
+      if (finalCommit.verdict === 'pass') {
+        const freshDiff = await budget.run(() => this.diffPredicate(executor, request));
+        finalDiff = freshDiff.ok
+          ? freshDiff.value
+          : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
+      } else {
+        finalDiff = skipped('diff-check', 'diff-check');
+      }
+      this.predicateCache.delete(cacheKey);
+    }
+
     return {
       outcome: 'evaluated',
-      results: [commit, diff, ...commandResults].map(withBoundedDetail),
+      results: [finalCommit, finalDiff, ...commandResults].map(withBoundedDetail),
     };
   }
 
