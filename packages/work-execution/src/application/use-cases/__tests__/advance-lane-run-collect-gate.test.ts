@@ -1140,11 +1140,33 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-run-refused',
     });
     const entries = await h.runJournal.listForRun(RUN_ID);
-    expect(laneRunGateUnknown(entries, RUN_ID, HEAD12)).toBeNull();
-    // The decider never mints a retry from a refusal: the next advance asks for
-    // no new gate run (no request beyond the first).
-    await advance(h);
+    expect(laneRunGateUnknown(entries, RUN_ID, HEAD12)).toMatchObject({ retry: 0, refused: true });
+    // The refusal parks (resumable, visible), never waits forever and never mints a retry.
+    expect(await advance(h)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
     expect(h.gateRequests).toHaveLength(1);
+
+    // A resume from that park grants one more gate run.
+    const saved = await h.runRepo.get(RUN_ID);
+    const resume = new ResumeLaneRunUseCase({ runRepo: h.runRepo, runJournal: h.runJournal, newUlid: h.deps.newUlid });
+    const requested = await resume.requestResume({
+      runId: RUN_ID, via: 'cli', expectedRevision: saved?.revision, entryId: h.deps.newUlid(),
+      nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(applied.outcome).toBe('resumed');
+    h.setGateAnswer({ verdict: 'passed' });
+    const retryBuilt = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1,
+    });
+    if (!retryBuilt.ok) {
+      throw new Error('fixture must build a retry gate key');
+    }
+    expect(await advance(h, { nowIso: '2026-10-27T10:03:00.000Z' })).toMatchObject({
+      outcome: 'acted', step: 'gate', key: retryBuilt.key, result: 'completed', reasonCode: 'gate-passed',
+    });
   });
 
   it('test 8f (ASYNC-GATE): a pending gate waits without a result, and each later advance reconciles the same key until the verdict', async () => {

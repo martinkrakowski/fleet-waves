@@ -295,7 +295,7 @@ export function laneRunGateCongestion(
  */
 export function laneRunGateUnknown(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, head12: string | null,
-): { readonly retry: number; readonly operatorAbandoned: boolean } | null {
+): { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null {
   if (head12 === null) {
     return null;
   }
@@ -309,9 +309,21 @@ export function laneRunGateUnknown(
   }
   if (
     result.reasonCode === 'gate-passed' || result.reasonCode === 'gate-failed' ||
-    result.reasonCode === 'gate-congested' || result.reasonCode === 'gate-run-refused'
+    result.reasonCode === 'gate-congested'
   ) {
     return null;
+  }
+  // GC2: a refused run (`gate-run-refused`) is flagged so the decider parks it
+  // instead of minting a retry (it never counts as an unknown read).
+  if (result.reasonCode === 'gate-run-refused') {
+    // An operator resume recorded after the refusal grants one more gate run
+    // (as an abandoned unknown does); until then the refusal parks the run.
+    const resumed = entries.slice(entries.indexOf(result) + 1).some(
+      (entry) => entry.kind === 'result' && entry.reasonCode === 'resumed',
+    );
+    return resumed
+      ? { retry: latest.retry, operatorAbandoned: true }
+      : { retry: latest.retry, operatorAbandoned: false, refused: true };
   }
   return { retry: latest.retry, operatorAbandoned: result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE };
 }
