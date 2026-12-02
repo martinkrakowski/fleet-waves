@@ -1,0 +1,333 @@
+/**
+ * DX1 tests for the suggest-only Lane Doctor pass: only failures are diagnosed, the debounce
+ * skips repeats, every unusable answer is an escalation with action none, and no port call is
+ * made past the deadline. Every refusal is typed and nothing echoes a rejected value.
+ */
+
+import { types } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
+
+import { computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
+import type { DoctorAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
+import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
+import type { DoctorFindingRecord, ListFindingsResult } from '../../ports/out/FindingsLogPort.out-port.js';
+import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseCase.use-case.js';
+
+const NOW = '2026-12-02T12:00:00.000Z';
+const DEADLINE = '2026-12-02T12:05:00.000Z';
+const FAKE_KEY = `sk-${'a1B2c3D4'.repeat(4)}`;
+const GOOD_ANSWER = { category: 'gate-jobs-missing', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+
+interface Harness {
+  readonly useCase: DiagnoseInvariantFailureUseCase;
+  readonly calls: string[];
+  readonly bundles: unknown[];
+  readonly attention: DoctorAttentionBody[];
+  readonly appended: DoctorFindingRecord[];
+  readonly notified: unknown[];
+}
+
+interface Options {
+  readonly answer?: DoctorDiagnosisPortResult | (() => Promise<DoctorDiagnosisPortResult>);
+  readonly list?: ListFindingsResult | (() => Promise<ListFindingsResult>);
+  readonly attentionOutcome?: 'raised' | 'refused';
+  readonly appendOutcome?: 'appended' | 'refused';
+  readonly notifier?: 'ok' | 'refused' | 'throws' | 'none' | 'no-method';
+  readonly clock?: () => string;
+}
+
+function harness(options: Options = {}): Harness {
+  const calls: string[] = [];
+  const bundles: unknown[] = [];
+  const attention: DoctorAttentionBody[] = [];
+  const appended: DoctorFindingRecord[] = [];
+  const notified: unknown[] = [];
+  const answer = options.answer ?? { outcome: 'answered', answer: GOOD_ANSWER };
+  const list = options.list ?? { outcome: 'listed', findings: [] };
+  const notifierKind = options.notifier ?? 'none';
+  const useCase = new DiagnoseInvariantFailureUseCase({
+    now: options.clock ?? (() => NOW),
+    isProxy: types.isProxy,
+    diagnosis: {
+      async diagnose(bundle) {
+        calls.push('diagnose');
+        bundles.push(bundle);
+        return typeof answer === 'function' ? answer() : answer;
+      },
+    },
+    attention: {
+      async recordAttention(body) {
+        calls.push('attention');
+        attention.push(body);
+        return options.attentionOutcome === 'refused' ? { outcome: 'refused', reasonCode: 'x' } : { outcome: 'raised' };
+      },
+    },
+    findingsLog: {
+      async listRecentFindings() {
+        calls.push('list');
+        return typeof list === 'function' ? list() : list;
+      },
+      async appendFinding(record) {
+        calls.push('append');
+        appended.push(record);
+        return options.appendOutcome === 'refused' ? { outcome: 'refused', reasonCode: 'x' } : { outcome: 'appended' };
+      },
+    },
+    ...(notifierKind === 'none'
+      ? {}
+      : notifierKind === 'no-method'
+        ? { notifier: {} }
+        : {
+            notifier: {
+              async notify(notification: unknown) {
+                calls.push('notify');
+                notified.push(notification);
+                if (notifierKind === 'throws') {
+                  throw new Error('boom');
+                }
+                return notifierKind === 'refused' ? { outcome: 'refused' as const, reasonCode: 'x' } : { outcome: 'sent' as const };
+              },
+            },
+          }),
+  });
+  return { useCase, calls, bundles, attention, appended, notified };
+}
+
+function result(id: string, verdict: string, evidence: readonly string[] = ['3 runs gating'], observedAt = NOW) {
+  return { id, verdict, evidence, observedAt };
+}
+
+function request(results: readonly unknown[], over: Record<string, unknown> = {}) {
+  return { projectId: 'fleet-v2', results, deadlineIso: DEADLINE, ...over };
+}
+
+describe('DiagnoseInvariantFailureUseCase', () => {
+  it('diagnoses a failed invariant, records the suggested action and raises one attention item', async () => {
+    const h = harness({ notifier: 'ok' });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0, debounced: 0 });
+    expect(h.calls).toEqual(['list', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
+    expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor', workOrderId: null, subject: { kind: 'project', ref: 'fleet-v2' } });
+    expect(h.attention[0].summary).toContain('DA-resume');
+    expect(h.notified[0]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false });
+  });
+
+  it('sends the seat only a redacted bundle, never a secret from the evidence or the excerpts', async () => {
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(
+      request([result('INV2', 'fail', [`key ${FAKE_KEY}`])], { excerptsByInvariant: { INV2: ['diff --git a/x b/x'] } }),
+    );
+    const sent = JSON.stringify(h.bundles[0]);
+    expect(sent).not.toContain(FAKE_KEY);
+    expect(sent).not.toContain('diff --git');
+    expect(sent).toContain('[withheld: secret-shaped');
+    expect(sent).toContain('[withheld: client-content]');
+  });
+
+  it('makes no diagnosis call for ok results and counts unknown without treating it as ok', async () => {
+    const h = harness();
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'ok'), result('INV2', 'unknown'), result('INV3', 'unknown')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 0, unknownCount: 2 });
+    expect(h.calls).toEqual([]);
+  });
+
+  it('skips a failure recorded with the same evidence inside the window and counts it debounced', async () => {
+    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const h = harness({
+      list: {
+        outcome: 'listed',
+        findings: [
+          {
+            invariantId: 'INV1',
+            evidenceDigest: digest,
+            recordedAtIso: '2026-12-02T11:50:00.000Z',
+            category: 'c',
+            confidence: 1,
+            action: 'none',
+            summary: 's',
+            escalated: false,
+            reasonCode: null,
+          },
+        ],
+      },
+    });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
+    expect(out).toMatchObject({ outcome: 'completed', debounced: 1, diagnosed: 0 });
+    expect(h.calls).toEqual(['list']);
+  });
+
+  it('diagnoses again when the recorded finding is outside the window', async () => {
+    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const h = harness({
+      list: {
+        outcome: 'listed',
+        findings: [
+          { invariantId: 'INV1', evidenceDigest: digest, recordedAtIso: '2026-12-02T10:00:00.000Z', category: 'c', confidence: 1, action: 'none', summary: 's', escalated: false, reasonCode: null },
+        ],
+      },
+    });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ diagnosed: 1, debounced: 0 });
+  });
+
+  it('escalates with action none on an out-of-menu action, bad confidence and a malformed answer', async () => {
+    for (const bad of [
+      { ...GOOD_ANSWER, action: 'DA-restart' },
+      { ...GOOD_ANSWER, confidence: 7 },
+      'not an object',
+      null,
+    ]) {
+      const h = harness({ answer: { outcome: 'answered', answer: bad } });
+      const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+      expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 0, escalated: 1 });
+      expect(h.appended[0]).toMatchObject({ action: 'none', escalated: true });
+      expect(h.attention[0].summary).toContain('suggested action none');
+    }
+  });
+
+  it('escalates when the seat is unavailable, returns an empty answer, times out or throws', async () => {
+    const cases: Options[] = [
+      { answer: { outcome: 'unavailable', reasonCode: 'transport-failed' } },
+      { answer: { outcome: 'timeout' } },
+      { answer: { outcome: 'answered', answer: undefined } },
+      { answer: async () => { throw new Error('boom'); } },
+    ];
+    for (const options of cases) {
+      const h = harness(options);
+      const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+      expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, escalated: 1, diagnosed: 0 });
+      expect(h.appended[0]).toMatchObject({ action: 'none', escalated: true });
+    }
+  });
+
+  it('escalates a secret-bearing answer and never records its text', async () => {
+    const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, summary: `use ${FAKE_KEY}` } } });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.appended[0].escalated).toBe(true);
+    expect(JSON.stringify([h.appended, h.attention])).not.toContain(FAKE_KEY);
+  });
+
+  it('reports an unreadable findings log without calling the seat or treating it as empty', async () => {
+    const h = harness({ list: { outcome: 'unreadable', reasonCode: 'store-unreadable' } });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, findingsLogUnavailable: true, escalated: 1, diagnosed: 0 });
+    expect(h.calls).toEqual(['list', 'attention']);
+  });
+
+  it('treats a throwing findings log as unreadable', async () => {
+    const h = harness({ list: async () => { throw new Error('boom'); } });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ findingsLogUnavailable: true, diagnosed: 0 });
+    expect(h.calls).not.toContain('diagnose');
+  });
+
+  it('counts failed appends, attention raises and notifications without failing the pass', async () => {
+    const h = harness({ appendOutcome: 'refused', attentionOutcome: 'refused', notifier: 'throws' });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 1, findingsFailures: 1, attentionFailures: 1, notifyFailures: 1 });
+  });
+
+  it('succeeds with no notifier and with a notifier that has no notify method', async () => {
+    for (const notifier of ['none', 'no-method'] as const) {
+      const h = harness({ notifier });
+      const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+      expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, notifyFailures: 0 });
+    }
+  });
+
+  it('counts a refused notification as a notify failure only', async () => {
+    const h = harness({ notifier: 'refused' });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ diagnosed: 1, notifyFailures: 1 });
+  });
+
+  it('stops before any port call when the deadline has already passed', async () => {
+    const h = harness();
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { deadlineIso: '2026-12-02T11:59:00.000Z' }));
+    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, diagnosed: 0 });
+    expect(h.calls).toEqual([]);
+  });
+
+  it('stops before the next port call when the clock passes the deadline mid-pass', async () => {
+    let late = false;
+    const h = harness({
+      clock: () => (late ? '2026-12-02T12:10:00.000Z' : NOW),
+      answer: async () => {
+        late = true;
+        return { outcome: 'answered', answer: GOOD_ANSWER };
+      },
+    });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail'), result('INV2', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1 });
+    expect(h.calls).toEqual(['list', 'diagnose']);
+  });
+
+  it('refuses an invalid clock and an invalid deadline with named reasons', async () => {
+    expect(await harness({ clock: () => 'noon' }).useCase.diagnoseInvariantFailures(request([]))).toEqual({
+      outcome: 'refused',
+      exitCode: 1,
+      reasonCode: 'invalid-clock',
+    });
+    expect(await harness().useCase.diagnoseInvariantFailures(request([], { deadlineIso: 'later' }))).toEqual({
+      outcome: 'refused',
+      exitCode: 1,
+      reasonCode: 'invalid-deadline',
+    });
+  });
+
+  it('refuses null, undefined, wrong primitives and bad fields without throwing', async () => {
+    const bad: unknown[] = [
+      null,
+      undefined,
+      1,
+      true,
+      'x',
+      Symbol('s'),
+      5n,
+      request([], { projectId: '../x' }),
+      request('not-an-array' as unknown as unknown[]),
+      request([result('INV1', 'maybe')]),
+      request([result('INV99', 'fail')]),
+      request([result('INV1', 'fail'), result('INV1', 'fail')]),
+      request([result('INV1', 'fail', ['x'], 'noon')]),
+      request([], { debounceMinutes: -1 }),
+      request([], { debounceMinutes: 1.5 }),
+      request([], { excerptsByInvariant: { INV1: 'not-a-list' } }),
+      request([], { excerptsByInvariant: { INV99: [] } }),
+      request([], { extra: 1 }),
+      { results: [], deadlineIso: DEADLINE },
+    ];
+    for (const value of bad) {
+      const h = harness();
+      const out = await h.useCase.diagnoseInvariantFailures(value);
+      expect(out).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-request' });
+      expect(h.calls).toEqual([]);
+    }
+  });
+
+  it('refuses a throwing getter, a Proxy, a hole, an array-like, an enormous length and polluting keys', async () => {
+    const getter: Record<string, unknown> = { results: [], deadlineIso: DEADLINE };
+    Object.defineProperty(getter, 'projectId', { enumerable: true, get() { throw new Error('boom'); } });
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = request([, result('INV1', 'fail')]);
+    const arrayLike = request({ length: 1, 0: result('INV1', 'fail') } as unknown as unknown[]);
+    const huge = request({ length: 1e9 } as unknown as unknown[]);
+    const polluted = request([]) as Record<string, unknown>;
+    Object.defineProperty(polluted, '__proto__', { enumerable: true, value: {}, configurable: true });
+    const polluted2 = request([]) as Record<string, unknown>;
+    Object.defineProperty(polluted2, 'constructor', { enumerable: true, value: 1, configurable: true });
+    for (const value of [getter, new Proxy(request([]), {}), sparse, arrayLike, huge, polluted, polluted2]) {
+      const h = harness();
+      expect(await h.useCase.diagnoseInvariantFailures(value)).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-request' });
+      expect(h.calls).toEqual([]);
+    }
+  });
+
+  it('suggests only: every port call is a read, a log append, an attention raise or a notice', async () => {
+    const h = harness({ notifier: 'ok' });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail'), result('INV4', 'fail', ['2 parks'])]));
+    expect(new Set(h.calls)).toEqual(new Set(['list', 'diagnose', 'append', 'attention', 'notify']));
+  });
+});

@@ -403,6 +403,7 @@ bounded_contexts:
           - InspectDaemonStatusUseCase
           - WatchTrainHealthUseCase
           - RunInvariantChecksUseCase
+          - DiagnoseInvariantFailureUseCase
           - ImportTrainStateUseCase
           - ExportLegacyTrainStateUseCase
           - InspectMergeReadinessUseCase
@@ -474,6 +475,7 @@ bounded_contexts:
             - InspectDaemonStatusPort
             - WatchTrainHealthPort
             - RunInvariantChecksPort
+            - DiagnoseInvariantFailurePort
             - SetDaemonPausePort
             - EnqueueMergePort
             - ReapZombiesPort
@@ -622,6 +624,10 @@ bounded_contexts:
             - InvariantSnapshotPort
             - InvariantJournalPort
             - TrainHealthAttentionPort
+            - DoctorDiagnosisPort
+            - AttentionRecordPort
+            - DoctorNotifierPort
+            - FindingsLogPort
             - PullRequestOrphanMarkPort
             - OrphanPullRequestNoticePort
             - HostAudibleAlertPort
@@ -820,11 +826,16 @@ bounded_contexts:
       PreviewSeatSelectionPort: "Preview one seat selection read-only (plan §3.5.7): gather the lane's seat plan, history, rotation ticket, cooling, busy capacity and per-(reviewer, kind) receipt facts through the shared gather, then answer the seat the next commit would take as selected, pinned (recorded-fail or retry-once), exhausted or refused, each a typed result never a throw; the ticket answer is advisory, it writes no store and commits nothing."
       CommitSeatSelectionPort: "Commit one seat selection for a (project, role): validate the request, gather the shared seat facts, refuse a corrupt ticket store (an attempt record whose ticket is at or above the stored counter) with one attention item and a never-rewound counter, take the next rotation ticket through one compare-and-swap with bounded retries, then select through the domain's pure selectors; a selection or an exhausted refusal is typed and the ticket stays consumed, and a request that is not plain, an absent catalogue, an unreadable store or a persistent CAS conflict is a typed refusal, never a throw."
       WatchTrainHealthPort: "One bounded pass reads the train state, evaluates the pure CO-WD1 rules and raises one attention item per finding; an unreadable or unevaluable state is reported as blind and never as healthy, nothing is cleared on unknown, and a cut finding list or a queue over 500 entries raises its own item."
+      DiagnoseInvariantFailurePort: "One bounded, suggest-only Lane Doctor pass: only fail verdicts are diagnosed, a debounced failure makes no diagnosis call, and an unreadable findings log, a failed diagnosis or an out-of-menu answer is an escalation with action none, never an action; no code path changes run state or a process."
       TrainHealthStateReadPort: "Read-only; live entries only, oldest first, never unavailable only because the queue is long."
       RunInvariantChecksPort: "One bounded read-only pass reads one snapshot of host and train probes through InvariantSnapshotPort, evaluates the pure INV1..INV9 checks and journals one fact per check; a probe that is unavailable or malformed is unknown and never ok, and exit code 0 means all nine checks are ok. The snapshot, request and every port answer are decoded once at the boundary and a refusal carries only a fixed reason."
       InvariantSnapshotPort: "Read-only; one bounded reading of every invariant probe within a deadline; a probe that cannot be read is reported unavailable for that field, never as a healthy value, and no reading takes the conductor driver lock."
       InvariantJournalPort: "Append one fact per invariant check per run and read back the last journalled results; append-only, ids, counts, codes and ISO times only, never log text or secrets."
       TrainHealthAttentionPort: "Raise, clear or list the seven train-health item codes keyed by project, repository, rule and pull request; every request carries the pass deadline and the caller bounds each await with the remaining call budget."
+      DoctorDiagnosisPort: "Asks the read-only diagnosis seat about one redacted, byte-capped evidence bundle; the answer is untrusted and returned unparsed, and an empty or failed call is unavailable, never an empty answer."
+      AttentionRecordPort: "Raises one invariant-doctor attention item per project through operator coordination; a repeat refreshes the open item, and the item grants and blocks nothing."
+      DoctorNotifierPort: "One optional bland status notification per finding (ids and codes only); a missing port or method is skipped and a failed notice never fails the pass."
+      FindingsLogPort: "The append-only log of Lane Doctor findings, read back for the debounce window; an unreadable log is unreadable, never an empty list."
       HostAudibleAlertPort: "Speak one sentence on the operator host; the sentence is fixed text chosen by the pure announcement rule from codes and a validated pull request number, so the adapter treats it as untrusted: it validates it (120 characters at most, a fixed character set) and passes it as one argv element through the injected command executor, never a shell; a missing speech program is reported as unavailable, a failed or killed program as failed, never thrown; no credential and no output of the program crosses the port."
       MicroVmDriverPort: "Create, load, seal and destroy one per-attempt isolated environment (a micro VM or a user-space kernel) identified by (attemptId, environmentId) with a declared isolation kind: an unsupported isolation kind is refused, never silently downgraded, a worktree reference is injected before sealing, and every outcome is a typed result with a fixed failure reason (unavailable, refused, unsupported-isolation), never a throw and never a guessed state; no path, host, credential or vendor type crosses the port."
       AuthorityEventSinkPort: "Record one consumer-side stop authority event of the audit trail (FC12B), idempotent on its event id: a repeat of a recorded event writes nothing and answers recorded again; a failed or refused transport answers refused with unavailable, an event the supplier's own validation rejects answers refused with invalid-event, and neither is ever thrown; the event carries exactly the supplier context's seven authority-event fields with kind stop and both revisions null, and nothing else crosses this port — no grant, dispatch or merge emission, no storage contract and no supplier import."
