@@ -1951,11 +1951,15 @@ describe('merging state', () => {
     });
     const forced = enqueuing('force');
     assertDecision(forced, record({}), decide(record({}), forced), { kind: 'enter', to: 'stopped' });
+    const open = { ...enqueuing('force'), pr: { state: 'open' as const, head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true } };
+    expect(decide(record({}), open)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
+    const noPr = { ...enqueuing('force'), pr: null };
+    assertDecision(noPr, record({}), decide(record({}), noPr), { kind: 'enter', to: 'stopped' });
     const graceful = enqueuing('graceful');
     expect(decide(record({}), graceful)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
   });
 
-  it('a force stop still ends merged when the PR landed under an unread merge-enqueue intent', () => {
+  it('a merged PR under a force stop and an unread merge-enqueue intent ends merged (via G3f, independent of the bypass)', () => {
     const facts = baseFacts({
       state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode: 'force',
       pr: { state: 'merged', head12: HEAD, containsLaneHead: true }, attempt: attemptFact({ phase: 'collected' }),
