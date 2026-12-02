@@ -44,6 +44,7 @@ import type {
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
 import type { StallAttentionPort } from '../ports/out/StallAttentionPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { stalledRunsOf } from '../../domain/stall-attention.js';
@@ -94,6 +95,14 @@ export interface RunConductorPassDependencies {
    * leaves `parked`. Absent: the pass raises and clears nothing.
    */
   readonly stallAttention?: StallAttentionPort;
+  /**
+   * H21: the orphan pull request reconciliation, run after the stall attention on
+   * every completed pass. It bounds itself (interval, one at a time, deadline), is
+   * awaited only up to `orphanReconcileDeadlineMs` and never fails the pass.
+   */
+  readonly orphanPullRequests?: ReconcileOrphanPullRequestsPort;
+  /** H21: how long a pass waits for the orphan reconciliation; default 30000. */
+  readonly orphanReconcileDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
@@ -373,6 +382,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     );
     await this.reconcileStallAttention();
     await this.resolveTerminalRunAttention();
+    await this.reconcileOrphanPullRequests();
     return {
       outcome: 'completed',
       halted: control.sawHalted(),
@@ -517,6 +527,33 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
     } catch {
       // Swallowed on purpose: stall attention is advisory and the next pass repeats it.
+    }
+  }
+
+  /**
+   * H21: flag (and label) the open conducted pull requests no live run
+   * conducts. The reconciliation is interval-bound and one-at-a-time inside
+   * the port; here the pass waits for it only up to the deadline, so a slow
+   * forge never holds the pass. A refusal, a throw or a timeout is swallowed
+   * and the next due pass repeats it.
+   */
+  private async reconcileOrphanPullRequests(): Promise<void> {
+    const port = this.deps.orphanPullRequests;
+    if (port === undefined) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.deps.orphanReconcileDeadlineMs ?? 30_000);
+      });
+      await Promise.race([port.reconcileOrphanPullRequests().then(() => undefined), deadline]);
+    } catch {
+      // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
