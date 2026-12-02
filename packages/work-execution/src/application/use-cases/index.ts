@@ -70,6 +70,7 @@ export * from "./ReapOrphanReservationsUseCase.use-case.js";
 export * from "./ReapOrphanSessionsUseCase.use-case.js";
 export * from "./ReapZombiesUseCase.use-case.js";
 export * from "./ReconcileAttemptUseCase.use-case.js";
+export * from "./ReconcileOrphanPullRequestsUseCase.use-case.js";
 export * from "./RecordBriefReadUseCase.use-case.js";
 export * from "./RecordSeatCallUseCase.use-case.js";
 export * from "./RecordSeatObservationUseCase.use-case.js";

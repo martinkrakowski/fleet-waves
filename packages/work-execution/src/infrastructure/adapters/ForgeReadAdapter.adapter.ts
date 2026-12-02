@@ -12,6 +12,9 @@ import type {
   ForgeReadPort,
   ListMergedPullRequestsRequest,
   ListMergedPullRequestsResult,
+  ListOpenPullRequestHeadsRequest,
+  ListOpenPullRequestHeadsResult,
+  OpenPullRequestHeadSummary,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
   MergedPullRequestSummary,
@@ -268,6 +271,64 @@ export function parseCompareStatus(stdout: string): ContainsCommitResult {
  * ever reaches this process.
  */
 export const OPEN_PULL_REQUESTS_JQ = '.[] | {number: .number, head: {sha: .head.sha}, base: {ref: .base.ref}}';
+
+/** Same-repository pull requests only: a fork's branch of the same name is never a conducted head. */
+export const OPEN_PULL_REQUEST_HEADS_JQ =
+  '.[] | select(.head.repo != null and .head.repo.full_name == .base.repo.full_name) | {number: .number, head: {ref: .head.ref}, base: {ref: .base.ref}}';
+
+const MAX_OPEN_PULL_REQUEST_HEADS = 1000;
+const HEAD_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+/**
+ * Pure parse of the `OPEN_PULL_REQUEST_HEADS_JQ` stdout: one JSON object per
+ * line. A line that is not exactly `{number, head: {ref}, base: {ref}}` with
+ * well-formed names makes the whole answer unavailable, never a shorter list.
+ */
+export function parseOpenPullRequestHeads(stdout: string): ListOpenPullRequestHeadsResult {
+  const unreadable: ListOpenPullRequestHeadsResult = {
+    outcome: 'unavailable',
+    reason: 'gh api pulls returned an unreadable answer',
+  };
+  const seen = new Set<number>();
+  const pullRequests: OpenPullRequestHeadSummary[] = [];
+  for (const line of stdout.split('\n')) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return unreadable;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return unreadable;
+    }
+    const record = parsed as Record<string, unknown>;
+    const head = record.head as Record<string, unknown> | null | undefined;
+    const base = record.base as Record<string, unknown> | null | undefined;
+    const number = parseSafeInteger(record.number);
+    const headRef = head !== null && typeof head === 'object' ? head.ref : undefined;
+    const baseRef = base !== null && typeof base === 'object' ? base.ref : undefined;
+    if (
+      number === null ||
+      typeof headRef !== 'string' ||
+      typeof baseRef !== 'string' ||
+      !HEAD_REF_PATTERN.test(headRef) ||
+      !HEAD_REF_PATTERN.test(baseRef)
+    ) {
+      return unreadable;
+    }
+    if (!seen.has(number)) {
+      seen.add(number);
+      pullRequests.push({ number, headRef, baseRef });
+    }
+    if (pullRequests.length > MAX_OPEN_PULL_REQUEST_HEADS) {
+      return { outcome: 'unavailable', reason: 'too many open pull requests' };
+    }
+  }
+  return { outcome: 'listed', pullRequests };
+}
 
 const UNAVAILABLE_UNREADABLE_LIST: ListOpenPullRequestsByBaseResult = {
   outcome: 'unavailable',
@@ -1571,6 +1632,42 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         return { outcome: 'unavailable', reason: 'gh api pulls output too large' };
       }
       return parseOpenPullRequests(gh.stdout, base);
+    } catch {
+      return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+    }
+  }
+
+  async listOpenPullRequestHeads(request: ListOpenPullRequestHeadsRequest): Promise<ListOpenPullRequestHeadsResult> {
+    try {
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge read is not configured' };
+      }
+      const repository = request.repository ?? { owner: this.owner, repo: this.repo };
+      if (!isValidRepository(repository)) {
+        return { outcome: 'unavailable', reason: 'forge repository is not configured or not valid' };
+      }
+      const args = [
+        'api',
+        '--paginate',
+        `repos/${repository.owner}/${repository.repo}/pulls?state=open&per_page=100`,
+        '--jq',
+        OPEN_PULL_REQUEST_HEADS_JQ,
+      ];
+      const raced = await this.runGhWithinDeadline(args, request.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: READ_TIMED_OUT };
+      }
+      if (raced.kind === 'failed') {
+        return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+      }
+      const gh = raced.gh;
+      if (gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: `gh api pulls failed (exit ${gh.exitCode})` };
+      }
+      if (typeof gh.stdout !== 'string' || Buffer.byteLength(gh.stdout, 'utf8') > READ_MAX_STDOUT_BYTES) {
+        return { outcome: 'unavailable', reason: 'gh api pulls output too large' };
+      }
+      return parseOpenPullRequestHeads(gh.stdout);
     } catch {
       return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
     }

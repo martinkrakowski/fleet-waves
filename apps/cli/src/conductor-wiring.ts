@@ -168,7 +168,7 @@ function buildConductorDriver(parts: {
   /** PT1a: the stall attention wiring; absent in the dry-run driver, which raises nothing. */
   readonly stall?: Pick<
     ConstructorParameters<typeof RunConductorPassUseCase>[0],
-    'stallAttention' | 'workOrderRepo' | 'stallAfterMinutes'
+    'stallAttention' | 'workOrderRepo' | 'stallAfterMinutes' | 'orphanPullRequests'
   >;
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
@@ -398,6 +398,7 @@ export function buildLiveConductorDriver(
         stallAttention: conductor.stallAttention,
         workOrderRepo: execution.workOrderRepository,
         stallAfterMinutes: conductor.stallAfterMinutes,
+        ...(conductor.orphanPullRequests === undefined ? {} : { orphanPullRequests: conductor.orphanPullRequests }),
       },
     }),
     passTrace,
