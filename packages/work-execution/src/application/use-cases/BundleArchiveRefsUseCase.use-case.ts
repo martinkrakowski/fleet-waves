@@ -105,9 +105,11 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       repositoryRoot: project.repositoryRoot,
       destinationDir,
       partialName,
-      defaultRef: request.defaultRef ?? 'origin/main',
+      defaultRef: request.defaultRef ?? 'refs/remotes/origin/main',
     });
     if (written.outcome === 'nothing-to-bundle') {
+      // Stale partials are swept even with nothing to bundle; bundle retention waits for a verified new bundle.
+      await this.prune(project, destinationDir, finalName, request.retentionDays, today, false);
       return { projectId, status: 'nothing-to-bundle' };
     }
     if (written.outcome !== 'written') {
@@ -131,7 +133,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
 
     // Prune only now: the new bundle verified and is in place.
-    const { pruned, pruneFailed } = await this.prune(project, destinationDir, finalName, request.retentionDays, today);
+    const { pruned, pruneFailed } = await this.prune(project, destinationDir, finalName, request.retentionDays, today, true);
     return { projectId, status: 'written', bundle: finalName, pruned, pruneFailed };
   }
 
@@ -146,6 +148,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     keepName: string,
     retentionDays: number,
     today: string,
+    pruneBundles: boolean,
   ): Promise<{ readonly pruned: number; readonly pruneFailed: number }> {
     const { projectId } = project;
     const base = { recordedHost: project.recordedHost };
@@ -163,7 +166,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       if (name === keepName) {
         continue;
       }
-      const bundle = bundlePattern.exec(name);
+      const bundle = pruneBundles ? bundlePattern.exec(name) : null;
       const partial = bundle === null ? partialPattern.exec(name) : null;
       const match = bundle ?? partial;
       if (match === null) {

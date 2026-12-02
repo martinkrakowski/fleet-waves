@@ -58,7 +58,7 @@ describe('BundleArchiveRefsUseCase', () => {
     expect(vi.mocked(port.writePartial).mock.calls[0]![0]).toMatchObject({
       destinationDir: '/mnt/tank/archive/git-archive/fleet-v2',
       partialName: 'fleet-v2-archive-2026-12-10-a1.bundle.partial',
-      defaultRef: 'origin/main',
+      defaultRef: 'refs/remotes/origin/main',
     });
   });
 
@@ -168,6 +168,17 @@ describe('BundleArchiveRefsUseCase', () => {
     expect(calls.filter((c) => c === 'discard')).toHaveLength(1);
     expect(vi.mocked(port.discardPartial).mock.calls.map((c) => c[0].partialName)).toEqual(['fleet-v2-archive-2026-12-08-ab.bundle.partial']);
     expect(result).toMatchObject({ projects: [{ status: 'written', pruned: 1 }] });
+  });
+
+  it('with nothing to bundle, stale partials are still swept but old bundles are kept', async () => {
+    const { port } = fake({ writePartial: vi.fn(async () => ({ outcome: 'nothing-to-bundle' as const })) }, [
+      'fleet-v2-archive-2026-12-01-ab.bundle.partial',
+      'fleet-v2-archive-2026-01-01.bundle',
+    ]);
+    const { useCase } = setup(port);
+    await useCase.bundleArchiveRefs(request());
+    expect(vi.mocked(port.discardPartial).mock.calls.map((c) => c[0].partialName)).toEqual(['fleet-v2-archive-2026-12-01-ab.bundle.partial']);
+    expect(port.deleteBundle).not.toHaveBeenCalled();
   });
 
   it('refuses an unsafe project id without touching the host', async () => {

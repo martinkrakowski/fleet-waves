@@ -68,6 +68,24 @@ describe('ArchiveBundleAdapter against real git', () => {
     expect(await s.adapter.listBundles(base)).toEqual({ outcome: 'listed', names: [] });
   });
 
+  it('a local branch shadowing origin/main cannot hide unpublished work from the bundle (qualified default ref)', async () => {
+    const s = await setup();
+    await s.git(['checkout', '-q', '-b', 'work']);
+    await fs.writeFile(path.join(s.clone, 'b.txt'), 'b\n');
+    await s.git(['add', '.']);
+    await s.git(['commit', '-qm', 'unpublished']);
+    const head = await s.git(['rev-parse', 'HEAD']);
+    await s.git(['update-ref', 'refs/archive/run-1', head]);
+    await s.git(['update-ref', 'refs/heads/origin/main', head]); // shadows the unqualified name
+    const base = { recordedHost: HOST, destinationDir: s.dest };
+    const written = await s.adapter.writePartial({
+      ...base, repositoryRoot: s.clone, partialName: 'x.bundle.partial', defaultRef: 'refs/remotes/origin/main',
+    });
+    expect(written).toEqual({ outcome: 'written' });
+    const heads = (await execFileAsync('git', ['bundle', 'list-heads', path.join(s.dest, 'x.bundle.partial')])).stdout;
+    expect(heads).toContain(`${head} refs/archive/run-1`);
+  });
+
   it('a corrupt bundle does not verify', async () => {
     const s = await setup();
     await s.git(['checkout', '-q', '-b', 'work']);
