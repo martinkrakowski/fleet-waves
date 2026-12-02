@@ -78,6 +78,7 @@ export * from "./ReviewChainPort.in-port.js";
 export * from "./RunAttemptEnvironmentPort.in-port.js";
 export * from "./RunConductorPassPort.in-port.js";
 export * from "./RunDaemonTickPort.in-port.js";
+export * from "./RunInvariantChecksPort.in-port.js";
 export * from "./RunMergePassPort.in-port.js";
 export * from "./SaveLaneEditsPort.in-port.js";
 export * from "./SetDaemonPausePort.in-port.js";

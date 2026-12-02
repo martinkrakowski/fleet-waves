@@ -558,10 +558,9 @@ describe("hostile input", () => {
     allUnknownHostile(nodes);
   });
   it("refuses an array hole, an array-like and an enormous length", () => {
-    // eslint-disable-next-line no-sparse-arrays
-    allUnknownHostile(
-      run({ driverRestarts: [minutesAgo(1), , minutesAgo(2)] }),
-    );
+    const holey: string[] = [minutesAgo(1)];
+    holey[2] = minutesAgo(2);
+    allUnknownHostile(run({ driverRestarts: holey }));
     const r = run({
       driverRestarts: { length: 2, 0: minutesAgo(1), 1: minutesAgo(2) },
     });

@@ -58,6 +58,8 @@ import type {
   RunnerSection,
   SeatSection,
   SeatsPolicy,
+  SentinelInvariantsPolicy,
+  SentinelPolicy,
   ShelfSection,
   TelemetryPolicy,
   VerificationProcedure,
@@ -355,6 +357,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'board',
   'telemetry',
   'seats',
+  'sentinel',
   'merge',
   'daemon',
 ]);
@@ -443,6 +446,18 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'rotate',
   'cooldownMinutes',
   'observationCooldownMinutes',
+]);
+
+export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);
+
+export const SENTINEL_INVARIANTS_KEYS: readonly string[] = freezeKeys<SentinelInvariantsPolicy>()([
+  'gatingStallMinutes',
+  'gatingStallMinCount',
+  'worktreeMargin',
+  'minFreeDiskGiB',
+  'creditMinUsd',
+  'seatErrorRateMax',
+  'driverRestartWindow',
 ]);
 
 export const MERGE_KEYS: readonly string[] = freezeKeys<MergePolicySection>()(['repos']);

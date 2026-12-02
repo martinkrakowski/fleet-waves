@@ -145,17 +145,20 @@ const UNAVAILABLE: Outcome = {
   evidence: ["refusal:probe-unavailable"],
 };
 
+/** Replaces control characters (code below 0x20, or 0x7f) with `?` so evidence is one printable line. */
+function printable(text: string): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    out += code < 0x20 || code === 0x7f ? '?' : char;
+  }
+  return out;
+}
+
 function bound(evidence: readonly string[]): readonly string[] {
-  return (
-    evidence
-      .slice(0, INVARIANT_EVIDENCE_MAX_ITEMS)
-      // eslint-disable-next-line no-control-regex -- evidence must carry no control characters
-      .map((e) =>
-        e
-          .replace(/[\u0000-\u001f\u007f]/g, "?")
-          .slice(0, INVARIANT_EVIDENCE_MAX_CHARS),
-      )
-  );
+  return evidence
+    .slice(0, INVARIANT_EVIDENCE_MAX_ITEMS)
+    .map((entry) => printable(entry).slice(0, INVARIANT_EVIDENCE_MAX_CHARS));
 }
 
 function allUnknown(

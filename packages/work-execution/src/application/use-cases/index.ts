@@ -87,6 +87,7 @@ export * from "./run-journal-reads.js";
 export * from "./RunAttemptEnvironmentUseCase.use-case.js";
 export * from "./RunConductorPassUseCase.use-case.js";
 export * from "./RunDaemonTickUseCase.use-case.js";
+export * from "./RunInvariantChecksUseCase.use-case.js";
 export * from "./RunMergePassUseCase.use-case.js";
 export * from "./SaveLaneEditsUseCase.use-case.js";
 export * from "./shadow-day/index.js";

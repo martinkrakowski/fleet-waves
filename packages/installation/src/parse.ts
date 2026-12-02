@@ -68,6 +68,7 @@ import type {
   SeatSection,
   SeatRole,
   SeatsPolicy,
+  SentinelPolicy,
   ShelfSection,
   ShelfSectionV2,
   VerificationProcedure,
@@ -91,6 +92,7 @@ import {
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
+  readSentinelPolicyBlock,
 } from './policy.js';
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
@@ -2354,6 +2356,7 @@ function parseV2Policy(
   const board = parseBoardPolicy(section, errors);
   const telemetry = parsePolicyBlock(section, 'telemetry', readTelemetryPolicyBlock, errors);
   const seats: SeatsPolicy | undefined = parsePolicyBlock(section, 'seats', readSeatsPolicyBlock, errors);
+  const sentinel: SentinelPolicy | undefined = parsePolicyBlock(section, 'sentinel', readSentinelPolicyBlock, errors);
   const merge = parseMergePolicy(section, errors);
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
   return {
@@ -2368,6 +2371,7 @@ function parseV2Policy(
     ...(board !== undefined ? { board } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     ...(seats !== undefined ? { seats } : {}),
+    ...(sentinel !== undefined ? { sentinel } : {}),
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
   };
