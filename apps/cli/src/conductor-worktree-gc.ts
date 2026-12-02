@@ -22,7 +22,7 @@ import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 import { FileLockTimeoutError } from './file-store.js';
-import { type WorktreeGcSchedule, type WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { WorktreeGcStateUnreadableError, type WorktreeGcSchedule, type WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
 export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
@@ -322,7 +322,12 @@ export class WorktreeGcGate {
     private readonly store?: WorktreeGcScheduleStore,
   ) {
     // GC1: every driver pass is a fresh process, so the schedule is read back from the store.
-    const saved = store?.load() ?? null;
+    let saved: WorktreeGcSchedule | null = null;
+    try {
+      saved = store?.load() ?? null;
+    } catch {
+      this.unreadable = true; // fail closed: no sweep until the state can be read
+    }
     if (saved !== null) {
       this.nextDueMs = saved.nextDueMs;
       this.lastRunMs = saved.lastRunMs;
@@ -330,6 +335,8 @@ export class WorktreeGcGate {
     }
   }
 
+  private unreadable = false;
+  private claimedEver = false;
   private runningUntilMs = 0;
   private readonly token = randomBytes(12).toString('hex');
   private owns = false;
@@ -347,7 +354,7 @@ export class WorktreeGcGate {
     terminal: boolean,
     leaseMs: number,
     force = false,
-  ): Promise<'lock' | 'not-due' | 'state-unwritable' | null> {
+  ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
     const store = this.store;
     if (store === undefined) {
       const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
@@ -356,8 +363,12 @@ export class WorktreeGcGate {
       }
       return reason;
     }
+    if (this.unreadable && !(await this.recheck(store))) {
+      return 'state-unreadable';
+    }
     try {
       return await store.update((current) => {
+        this.unreadable = false; // the store just read it successfully (an unreadable one threw before this)
         if (current !== null) {
           this.nextDueMs = current.nextDueMs;
           this.lastRunMs = current.lastRunMs;
@@ -376,7 +387,20 @@ export class WorktreeGcGate {
       });
     } catch (error) {
       this.owns = false;
+      if (error instanceof WorktreeGcStateUnreadableError) {
+        return 'state-unreadable';
+      }
       return error instanceof FileLockTimeoutError ? 'lock' : 'state-unwritable';
+    }
+  }
+
+  /** True once the stored schedule can be read again (the constructor's read failed). */
+  private async recheck(store: WorktreeGcScheduleStore): Promise<boolean> {
+    try {
+      store.load();
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -385,6 +409,7 @@ export class WorktreeGcGate {
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
     this.owns = true;
+    this.claimedEver = true;
   }
 
   private snapshot(): WorktreeGcSchedule {
@@ -443,7 +468,8 @@ export class WorktreeGcGate {
   private async persist(): Promise<void> {
     try {
       await this.store?.update((current) => {
-        if (current !== null && current.ownerToken !== '' && current.ownerToken !== this.token) {
+        // Only the current owner writes; a gate that has claimed before and no longer owns the schedule writes nothing.
+        if (current !== null && current.ownerToken !== this.token && (current.ownerToken !== '' || this.claimedEver)) {
           return { next: null, result: undefined };
         }
         return { next: this.snapshot(), result: undefined };
@@ -583,7 +609,7 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
 
 /** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
 export type WorktreeGcDecision =
-  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' }
+  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' | 'state-unreadable' }
   | { readonly decision: 'deadline' }
   | { readonly decision: 'failed' }
   | {
@@ -612,4 +638,74 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, problem: r.reason };
   }
   return { decision: 'ran', removed: r.removed, skipped: r.skipped, refused: r.refused, capped: r.capped, idle };
+}
+
+/** Merge the summaries of successive batches of one manual sweep (counts add; the last idle report and retry flag stand). */
+function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary): WorktreeGcSummary {
+  if (total === null) {
+    return next;
+  }
+  const a = total.runWorktrees;
+  const b = next.runWorktrees;
+  const runWorktrees: WorktreeGcSummary['runWorktrees'] =
+    a.outcome === 'reaped' && b.outcome === 'reaped'
+      ? {
+          outcome: 'reaped',
+          removed: a.removed + b.removed,
+          alreadyRemoved: a.alreadyRemoved + b.alreadyRemoved,
+          refused: a.refused + b.refused,
+          skipped: Math.max(a.skipped, b.skipped),
+          journalFailed: a.journalFailed + b.journalFailed,
+          capped: b.capped,
+        }
+      : b;
+  return {
+    dryRun: next.dryRun,
+    runWorktrees,
+    idleWorktrees: next.idleWorktrees,
+    retrySoon: next.retrySoon,
+    refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
+  };
+}
+
+/** The longest one manual batch runs, and the lease each batch is renewed for (batch budget plus one call timeout). */
+export const WORKTREE_GC_MANUAL_BATCH_MS = 120_000;
+
+/**
+ * A live manual sweep in bounded batches: the lease is renewed before every
+ * batch (and lasts only one batch plus a call timeout), and the loop stops
+ * the moment the lease is gone, so a long backlog never outlives its lease.
+ */
+export async function sweepInBatches(input: {
+  readonly runtime: FleetCliRuntime;
+  readonly reaper: ResolvedConductorReaperPolicy;
+  readonly nowIso: () => string;
+  readonly gate: WorktreeGcGate;
+  readonly maxBatches?: number;
+}): Promise<WorktreeGcSummary> {
+  const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
+  let total: WorktreeGcSummary | null = null;
+  let leaseLost = false;
+  for (let batch = 0; batch < (input.maxBatches ?? 1000); batch += 1) {
+    const summary: WorktreeGcSummary = await sweepWorktrees({
+      runtime: input.runtime,
+      reaper: input.reaper,
+      nowIso: input.nowIso(),
+      dryRun: false,
+      maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+      deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS,
+      skipRunIds: total?.refusedRunIds ?? [],
+      renew: async () => {
+        const ok = await input.gate.renew(Date.parse(input.nowIso()), leaseMs);
+        leaseLost = !ok;
+        return ok;
+      },
+    });
+    total = mergeBatches(total, summary);
+    const reaped = summary.runWorktrees;
+    if (leaseLost || reaped.outcome !== 'reaped' || !reaped.capped || reaped.removed === 0) {
+      break;
+    }
+  }
+  return total as WorktreeGcSummary;
 }

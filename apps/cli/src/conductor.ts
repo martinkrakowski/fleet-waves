@@ -82,6 +82,8 @@ import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.
 import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_CALL_TIMEOUT_MS,
+  WORKTREE_GC_MANUAL_BATCH_MS,
+  sweepInBatches,
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
   decisionOfSummary,
@@ -2649,20 +2651,19 @@ async function worktreesCommand(
   // GC1: a live manual sweep takes the same lease as the driver's, so the two never run together.
   const manualGate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
   if (manualGate !== null) {
-    const blocked = await manualGate.claim(Date.parse(nowIsoOf(options)), false, 60 * 60 * 1000, true);
+    const blocked = await manualGate.claim(Date.parse(nowIsoOf(options)), false, WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS, true);
     if (blocked !== null) {
-      io.stderr('conductor worktrees gc: another sweep holds the worktree schedule; try again later\n');
+      io.stderr('conductor worktrees gc: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
       return 1;
     }
   }
   let summary: Awaited<ReturnType<typeof sweepWorktrees>>;
   try {
-    summary = await sweepWorktrees({
-      runtime,
-      reaper: resolveConductorPolicy(runtime.installation?.policy).reaper,
-      nowIso: nowIsoOf(options),
-      dryRun,
-    });
+    const reaper = resolveConductorPolicy(runtime.installation?.policy).reaper;
+    summary =
+      manualGate === null
+        ? await sweepWorktrees({ runtime, reaper, nowIso: nowIsoOf(options), dryRun })
+        : await sweepInBatches({ runtime, reaper, nowIso: () => nowIsoOf(options), gate: manualGate });
   } finally {
     await manualGate?.release();
   }
