@@ -95,7 +95,7 @@ const UNIT_PATTERN = /^[A-Za-z0-9@._:-]{1,128}\.service$/;
 const SAFE_ABSOLUTE_PATH = /^\/[A-Za-z0-9_@%+=:,./-]{0,255}$/;
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const GATE_RUN_ID_PATTERN = /^[0-9a-f]{64}$/;
-const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2})(\d{2})\s/;
+const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2}):?(\d{2})\s/;
 const DEFAULT_PER_PROBE_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_GATING_RUNS = 512;

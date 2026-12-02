@@ -179,6 +179,12 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(JSON.stringify(snap)).not.toContain('ordinary log line');
   });
 
+  it('reads a journal offset written with a colon (-05:00), as current journalctl prints it', async () => {
+    const journal = '2026-12-02T15:34:00-05:00 host systemd[1]: fleet-v2-driver.service: Scheduled restart job, restart counter is at 1.\n';
+    const { adapter } = build({}, driverScript({ show: 'ActiveState=active\nNRestarts=1\n', journal }));
+    expect((await read(adapter)).driverRestarts).toEqual(['2026-12-02T15:34:00-05:00']);
+  });
+
   it('uses injected readers for lease, halt, journal, credit and seats and passes the remaining budget', async () => {
     const seen: number[] = [];
     const reader = (value: unknown) => async (ms: number) => {
