@@ -160,7 +160,7 @@ export class ArchiveBundleAdapter implements ArchiveBundlePort {
       return { outcome: 'failed', reason: 'no-executor' };
     }
     const dir = request.destinationDir.replace(/\/+$/, '');
-    const moved = await this.run(executor, ['mv', '-f', '--', `${dir}/${request.partialName}`, `${dir}/${request.finalName}`]);
+    const moved = await this.run(executor, ['mv', '-n', '--', `${dir}/${request.partialName}`, `${dir}/${request.finalName}`]);
     return answered(moved) && moved.exitCode === 0 ? { outcome: 'done' } : { outcome: 'failed', reason: 'mv' };
   }
 

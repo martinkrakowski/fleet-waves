@@ -2830,12 +2830,23 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (!writeRef) {
       return { outcome: 'unpublished' };
     }
-    const ref = `refs/archive/${runId}`;
-    const write = await runRemovalGitRead(executor, repositoryRoot, [
-      'update-ref', '-m', 'fleet archive before worktree removal', ref, head,
-    ]);
-    if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
-      return { outcome: 'unknown', reason: 'git update-ref failed' };
+    // Never overwrite: a ref already at this HEAD is reused; one at a different
+    // HEAD is kept as it is and this HEAD gets its own ref beside it.
+    let ref = `refs/archive/${runId}`;
+    const existing = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
+    if (existing.exitCode === null || existing.error !== undefined || existing.exitCode > 1) {
+      return { outcome: 'unknown', reason: 'git rev-parse failed' };
+    }
+    if (existing.exitCode === 0 && existing.stdout.trim() !== head) {
+      ref = `refs/archive/${runId}.${head.slice(0, 12)}`;
+    }
+    if (existing.exitCode !== 0 || existing.stdout.trim() !== head) {
+      const write = await runRemovalGitRead(executor, repositoryRoot, [
+        'update-ref', '-m', 'fleet archive before worktree removal', ref, head, '0'.repeat(head.length),
+      ]);
+      if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
+        return { outcome: 'unknown', reason: 'git update-ref failed' };
+      }
     }
     const back = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
     if (back.exitCode !== 0 || back.stdout.trim() !== head) {

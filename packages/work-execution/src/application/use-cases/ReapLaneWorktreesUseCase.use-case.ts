@@ -1066,7 +1066,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   // ref; any other stopped run is kept. The ref is written and read back
   // BEFORE any approval is consumed or any removal runs.
   const activityMs = Date.parse(facts.lastActivity.iso);
-  const idleLongEnough = Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
+  const idleLongEnough = !facts.lastActivity.unknown && Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
   const mayArchive = workOrder.state === 'merged' || idleLongEnough;
   let archiveNote = '';
   if (workspace.archiveWorktreeHead === undefined) {

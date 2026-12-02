@@ -109,6 +109,25 @@ describe('archiveWorktreeHead against real git', () => {
     expect(await r.archive(head, true)).toEqual({ outcome: 'archived', ref: 'refs/archive/run-01TEST' });
   });
 
+  it('never overwrites an existing archive ref: a different HEAD gets its own ref beside it', async () => {
+    const r = await repo();
+    await r.git(['checkout', '-q', '-b', 'fleet/run-01TEST']);
+    await fs.writeFile(path.join(r.clone, 'b.txt'), 'b\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'first']);
+    const first = await r.git(['rev-parse', 'HEAD']);
+    expect(await r.archive(first, true)).toEqual({ outcome: 'archived', ref: 'refs/archive/run-01TEST' });
+    expect(await r.archive(first, true)).toEqual({ outcome: 'archived', ref: 'refs/archive/run-01TEST' });
+    await fs.writeFile(path.join(r.clone, 'c.txt'), 'c\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'second']);
+    const second = await r.git(['rev-parse', 'HEAD']);
+    const result = await r.archive(second, true);
+    expect(result).toEqual({ outcome: 'archived', ref: `refs/archive/run-01TEST.${second.slice(0, 12)}` });
+    expect(await r.git(['rev-parse', 'refs/archive/run-01TEST'])).toBe(first);
+    expect(await r.git(['rev-parse', `refs/archive/run-01TEST.${second.slice(0, 12)}`])).toBe(second);
+  });
+
   it('refuses a bad run id and an unknown commit, and writes nothing', async () => {
     const r = await repo();
     const head = await r.git(['rev-parse', 'HEAD']);

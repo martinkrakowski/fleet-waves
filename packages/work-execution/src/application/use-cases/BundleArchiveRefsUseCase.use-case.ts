@@ -134,7 +134,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     let pruneFailed = 0;
     const listed = await bundles.listBundles({ ...base, destinationDir });
     if (listed.outcome === 'listed') {
-      const pattern = new RegExp(`^${escapeRegex(projectId)}-archive-(\\d{4}-\\d{2}-\\d{2})\\.bundle$`);
+      const pattern = new RegExp(`^${escapeRegex(projectId)}-archive-(\\d{4}-\\d{2}-\\d{2})(?:-[0-9a-f]+)?\\.bundle$`);
       const cutoffMs = Date.parse(`${today}T00:00:00.000Z`) - request.retentionDays * DAY_MS;
       for (const name of listed.names) {
         const match = pattern.exec(name);

@@ -25,13 +25,16 @@ function fake(overrides: Partial<ArchiveBundlePort> = {}, names: string[] = []) 
   return { port, calls };
 }
 
+let nonce = 1;
 function setup(port: ArchiveBundlePort) {
+  nonce = 1;
   const entries: ArchiveBundleJournalEntry[] = [];
   const attention = vi.fn(async () => ({ outcome: 'raised' }));
   const useCase = new BundleArchiveRefsUseCase({
     bundles: port,
     journal: { record: async (e) => (entries.push(e), { outcome: 'recorded' as const }), list: async () => entries },
     attention: { recordAttentionItem: attention },
+    newNonce: () => `a${nonce++}`,
   });
   return { useCase, entries, attention };
 }
@@ -47,14 +50,14 @@ describe('BundleArchiveRefsUseCase', () => {
     expect(calls).toEqual(['write', 'verify', 'publish', 'list', 'delete:fleet-v2-archive-2026-11-01.bundle']);
     expect(result).toEqual({
       outcome: 'completed',
-      projects: [{ projectId: 'fleet-v2', status: 'written', bundle: 'fleet-v2-archive-2026-12-10.bundle', pruned: 1, pruneFailed: 0 }],
+      projects: [{ projectId: 'fleet-v2', status: 'written', bundle: 'fleet-v2-archive-2026-12-10-a1.bundle', pruned: 1, pruneFailed: 0 }],
     });
     expect(entries).toEqual([
-      { recordedAtIso: NOW, projectId: 'fleet-v2', status: 'written', bundle: 'fleet-v2-archive-2026-12-10.bundle', pruned: 1, pruneFailed: 0 },
+      { recordedAtIso: NOW, projectId: 'fleet-v2', status: 'written', bundle: 'fleet-v2-archive-2026-12-10-a1.bundle', pruned: 1, pruneFailed: 0 },
     ]);
     expect(vi.mocked(port.writePartial).mock.calls[0]![0]).toMatchObject({
       destinationDir: '/mnt/tank/archive/git-archive/fleet-v2',
-      partialName: expect.stringMatching(/^fleet-v2-archive-2026-12-10\.bundle\.[0-9a-f]+\.partial$/),
+      partialName: 'fleet-v2-archive-2026-12-10-a1.bundle.partial',
       defaultRef: 'origin/main',
     });
   });
@@ -75,14 +78,15 @@ describe('BundleArchiveRefsUseCase', () => {
       'fleet-v2-archive-2026-11-10.bundle', // exactly 30 days: kept
       'fleet-v2-archive-2026-12-01.bundle',
       'campaign-foundry-archive-2026-01-01.bundle', // another project
-      'fleet-v2-archive-2026-12-10.bundle', // today's own
+      'fleet-v2-archive-2026-12-10-a1.bundle', // today's own
+      'fleet-v2-archive-2026-11-02-ab12.bundle', // old, with a run nonce: pruned
       'fleet-v2-notes.txt',
       'fleet-v2-archive-2026-11-09.bundle.partial',
     ];
     const { port, calls } = fake({}, names);
     const { useCase } = setup(port);
     await useCase.bundleArchiveRefs(request());
-    expect(calls.filter((c) => c.startsWith('delete:'))).toEqual(['delete:fleet-v2-archive-2026-11-09.bundle']);
+    expect(calls.filter((c) => c.startsWith('delete:'))).toEqual(['delete:fleet-v2-archive-2026-11-09.bundle', 'delete:fleet-v2-archive-2026-11-02-ab12.bundle']);
   });
 
   it('a project with no unpublished archive refs writes nothing and journals nothing-to-bundle', async () => {
