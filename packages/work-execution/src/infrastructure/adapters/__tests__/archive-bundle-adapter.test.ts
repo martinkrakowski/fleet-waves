@@ -95,7 +95,8 @@ describe('ArchiveBundleAdapter against real git', () => {
     await fs.writeFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle'), 'older');
     await fs.writeFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle.partial'), 'newer');
     const result = await s.adapter.publish({ recordedHost: HOST, destinationDir: s.dest, partialName: 'p-archive-2026-12-10-a1.bundle.partial', finalName: 'p-archive-2026-12-10-a1.bundle' });
-    expect(result).toEqual({ outcome: 'failed', reason: 'destination-exists' });
+    // Newer coreutils fail `mv -n` on an existing target; older ones exit 0 and the partial-still-there check catches it.
+    expect(result).toMatchObject({ outcome: 'failed' });
     expect(await fs.readFile(path.join(s.dest, 'p-archive-2026-12-10-a1.bundle'), 'utf8')).toBe('older');
   });
 
