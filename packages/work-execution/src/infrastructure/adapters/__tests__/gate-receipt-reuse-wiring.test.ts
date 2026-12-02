@@ -10,7 +10,7 @@ import {
 } from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import { GateReceiptReuseAdapter } from '../GateReceiptReuseAdapter.adapter.js';
-import { WORKTREE_ROUND_SCRIPT } from '../WorktreeProbeBatch.helper.js';
+import { HOST_ROUND_SCRIPT, WORKTREE_ROUND_SCRIPT } from '../WorktreeProbeBatch.helper.js';
 import type {
   FindGateReceiptResult,
   GateReceiptReusePort,
@@ -72,7 +72,7 @@ class ScriptedExecutor implements CommandExecutorPort {
       throw new Error('executor crashed');
     }
     this.calls.push({ argv, options });
-    if (argv[0] === 'sh' && argv[1] === '-c') {
+    if (argv[0] === 'sh' && argv[1] === '-c' && (argv[2] === WORKTREE_ROUND_SCRIPT || argv[2] === HOST_ROUND_SCRIPT)) {
       return this.batchRound(argv);
     }
     const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
@@ -439,11 +439,11 @@ describe('gate receipt reuse wiring (KS2c)', () => {
     await adapterOver(executor, new SpyStore()).evaluateGatePredicates(requestWith([GATE]));
     const probes = executor.calls.filter((call) => {
       const inner = call.argv[0] === '/usr/bin/env' && call.argv[1] === '-C' ? call.argv.slice(4) : call.argv;
-      return call.argv[0] === 'sh' || inner[1] === '--version' || inner[0] === 'cat' || inner[0] === 'printenv';
+      return call.argv[2] === WORKTREE_ROUND_SCRIPT || call.argv[2] === HOST_ROUND_SCRIPT || inner[1] === '--version' || inner[0] === 'cat' || inner[0] === 'printenv';
     });
     // PF1: one round for the worktree and one for the host, instead of six probes.
     expect(probes).toHaveLength(2);
-    expect(probes.every((call) => call.argv[0] === 'sh')).toBe(true);
+    expect(probes.every((call) => call.argv[2] === WORKTREE_ROUND_SCRIPT || call.argv[2] === HOST_ROUND_SCRIPT)).toBe(true);
     for (const call of probes) {
       expect(typeof call.options?.timeoutMs).toBe('number');
       expect(typeof call.options?.maxBufferBytes).toBe('number');
@@ -463,7 +463,7 @@ describe('gate receipt reuse wiring (KS2c)', () => {
     const executor = new ScriptedExecutor();
     const adapter = adapterOver(executor, new SpyStore());
     await adapter.evaluateGatePredicates(requestWith([GATE]));
-    const rounds = (): number => executor.calls.filter((call) => call.argv[0] === 'sh').length;
+    const rounds = (): number => executor.calls.filter((call) => call.argv[2] === WORKTREE_ROUND_SCRIPT || call.argv[2] === HOST_ROUND_SCRIPT).length;
     expect(rounds()).toBe(2);
     await adapter.evaluateGatePredicates(requestWith([GATE]));
     expect(rounds()).toBe(3);
