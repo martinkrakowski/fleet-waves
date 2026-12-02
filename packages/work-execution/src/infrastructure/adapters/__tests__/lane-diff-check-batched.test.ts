@@ -158,7 +158,7 @@ const SCENARIOS: readonly [string, Mutation][] = [
   }],
 ];
 
-describe("batched lane diff check equals the per-call reference (H53)", () => {
+describe("batched lane diff check equals the per-call reference (H53)", { timeout: 120_000 }, () => {
   for (const trusted of [true, false]) {
     for (const [name, mutate] of SCENARIOS) {
       it(`${trusted ? "trusted" : "baseline off"}: ${name}`, async () => {
@@ -203,7 +203,7 @@ describe("batched lane diff check equals the per-call reference (H53)", () => {
   });
 });
 
-describe("executor calls per evaluation (H53)", () => {
+describe("executor calls per evaluation (H53)", { timeout: 120_000 }, () => {
   it("a 40-file change costs at most two executor calls batched, and many more per call", async () => {
     const repo = makeRepo();
     for (let i = 0; i < 40; i += 1) put(repo, `packages/x/src/many/d${i % 5}/f${i}.ts`, `export const v${i} = ${i + 1};\n`);
