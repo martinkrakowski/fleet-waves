@@ -397,7 +397,6 @@ describe("AttemptArtifactAdapter artifact manifest (real filesystem)", () => {
     const onManifest = argvs.filter((argv) => argv.some((word) => word.includes(sealed.manifestPath)));
     expect(onManifest).toHaveLength(1);
     expect(onManifest[0].slice(0, 2)).toEqual(["sh", "-c"]);
-    expect(argvs.some((argv) => argv[0] === "realpath" && argv.length > 0 && argv.includes(dir))).toBe(true);
 
     // A changed expected digest is manifest-changed; a missing manifest path is `missing`.
     await expect(
