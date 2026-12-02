@@ -14,20 +14,30 @@
  * provider credit read. A probe without its configuration is `unknown`, never `ok`.
  */
 import { types } from 'node:util';
+import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
+import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
 import {
   AttemptRepositoryAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
+  DiagnoseInvariantFailureUseCase,
+  DoctorAttentionAdapter,
+  DoctorNtfyAdapter,
+  FindingsLogJsonlAdapter,
   InvariantJournalAdapter,
   InvariantSnapshotAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LocalExecutor,
+  LunaDoctorDiagnosisAdapter,
   RunInvariantChecksUseCase,
   SshExecutor,
+  createFetchDoctorGenerate,
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantSeatStats,
+  type DiagnoseInvariantFailureRequest,
+  type DiagnoseInvariantFailureResult,
   type InvariantProbeReader,
   type InvariantThresholds,
   type RunInvariantChecksRequest,
@@ -38,12 +48,19 @@ import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet
 
 import type { CliIo } from './index.js';
 
-export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] (state: --state-dir <dir> or FLEET_STATE_DIR)
-  sentinel invariants [--json]   run the nine invariant checks once, read-only
-Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error.`;
+export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
+  sentinel invariants [--json]            run the nine invariant checks once, read-only
+  sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
 /** The overall deadline of one pass, in milliseconds. */
 export const SENTINEL_DEADLINE_MS = 60_000;
+
+/** The deadline of the optional doctor pass that follows, in milliseconds. */
+export const SENTINEL_DOCTOR_DEADLINE_MS = 120_000;
+
+/** The Lane Doctor's project id when none is configured. */
+const DEFAULT_DOCTOR_PROJECT_ID = 'fleet-v2';
 
 const MAX_ARGV = 16;
 const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
@@ -58,6 +75,8 @@ export interface SentinelCliOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Replaces the composed pass (tests only). */
   readonly run?: (request: RunInvariantChecksRequest) => Promise<RunInvariantChecksResult>;
+  /** Replaces the composed doctor pass (tests only). */
+  readonly doctor?: (request: DiagnoseInvariantFailureRequest) => Promise<DiagnoseInvariantFailureResult>;
   /** The credit transport (tests only); production reads the key proxy named by FLEET_REVIEW_API_BASE_URL. */
   /** Replaces the installation loader (tests only). */
   readonly loadInstallation?: () => LoadResult;
@@ -232,6 +251,115 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
   };
 }
 
+/**
+ * Composes the suggest-only Lane Doctor pass from the operator environment, or returns a fixed reason
+ * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
+ * FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA (the key is added by the proxy, never read here);
+ * FLEET_DOCTOR_MODEL names the seat and FLEET_DOCTOR_IMPLEMENTER_MODELS (comma separated) lists models it
+ * may never be. FLEET_DOCTOR_NTFY_ENDPOINT and FLEET_DOCTOR_NTFY_TOKEN_FILE (both or neither) enable the
+ * notice. FLEET_DOCTOR_PROJECT_ID names the attention item's project. Nothing here changes run state.
+ */
+export function composeSentinelDoctor(
+  options: SentinelCliOptions,
+):
+  | { readonly ok: true; readonly run: (request: DiagnoseInvariantFailureRequest) => Promise<DiagnoseInvariantFailureResult> }
+  | { readonly ok: false; readonly reason: string } {
+  const env = options.env ?? process.env;
+  const stateDir = options.stateDir;
+  if (stateDir === undefined) return { ok: false, reason: 'state-dir-missing' };
+  const model = envValue(env, 'FLEET_DOCTOR_MODEL');
+  if (model === undefined) return { ok: false, reason: 'doctor-model-missing' };
+  const api = resolveApiReviewSettings(env);
+  if (api.problemCode !== undefined) return { ok: false, reason: 'review-api-misconfigured' };
+  if (api.apiBaseURL === undefined || api.apiSchemaEnforcement === undefined) return { ok: false, reason: 'review-api-missing' };
+  const ntfyEndpoint = envValue(env, 'FLEET_DOCTOR_NTFY_ENDPOINT');
+  const ntfyTokenFile = envValue(env, 'FLEET_DOCTOR_NTFY_TOKEN_FILE');
+  if ((ntfyEndpoint === undefined) !== (ntfyTokenFile === undefined)) return { ok: false, reason: 'ntfy-half-configured' };
+  const implementerModels = (envValue(env, 'FLEET_DOCTOR_IMPLEMENTER_MODELS') ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const nowIso = options.now ?? (() => new Date().toISOString());
+  const attentionClock = { nowIso: () => new Date().toISOString() };
+  const recordAttention = new RecordAttentionItemUseCase({
+    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
+    clock: attentionClock,
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
+  });
+  const useCase = new DiagnoseInvariantFailureUseCase({
+    diagnosis: new LunaDoctorDiagnosisAdapter({
+      generate: createFetchDoctorGenerate({ baseURL: api.apiBaseURL, model, schemaEnforcement: api.apiSchemaEnforcement }),
+      model,
+      implementerModels,
+      nowMs: () => Date.parse(nowIso()),
+    }),
+    attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
+    findingsLog: new FindingsLogJsonlAdapter({ stateDir }),
+    now: nowIso,
+    isProxy: types.isProxy,
+    ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
+      ? {}
+      : { notifier: new DoctorNtfyAdapter({ endpoint: ntfyEndpoint, tokenFile: ntfyTokenFile }) }),
+  });
+  return { ok: true, run: (request) => useCase.diagnoseInvariantFailures(request) };
+}
+
+function doctorProjectId(options: SentinelCliOptions): string {
+  const configured = envValue(options.env ?? process.env, 'FLEET_DOCTOR_PROJECT_ID');
+  return configured !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(configured) ? configured : DEFAULT_DOCTOR_PROJECT_ID;
+}
+
+function doctorDebounce(options: SentinelCliOptions): { readonly debounceMinutes?: number } {
+  const raw = envValue(options.env ?? process.env, 'FLEET_DOCTOR_DEBOUNCE_MINUTES');
+  if (raw === undefined || !/^[0-9]{1,5}$/.test(raw)) return {};
+  return { debounceMinutes: Number(raw) };
+}
+
+/** The doctor's counts and fixed codes as one summary object; ids, codes and counts only. */
+type DoctorSummary =
+  | { readonly status: 'skipped'; readonly reason: string }
+  | { readonly status: 'refused'; readonly reason: string }
+  | { readonly status: 'ran'; readonly outcome: string; readonly counts: Readonly<Record<string, number | boolean>> };
+
+function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary {
+  if (result.outcome === 'refused') return { status: 'refused', reason: safeText(result.reasonCode, SAFE_CODE, 'unknown') };
+  const { outcome, exitCode, ...counts } = result;
+  void exitCode;
+  return { status: 'ran', outcome, counts };
+}
+
+function doctorText(summary: DoctorSummary): string {
+  if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
+  const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
+  return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
+}
+
+async function runDoctor(
+  options: SentinelCliOptions,
+  results: RunInvariantChecksResult['results'],
+  nowIso: string,
+): Promise<DoctorSummary> {
+  try {
+    const failed = (results ?? []).some((r) => r.verdict === 'fail');
+    if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
+    let run = options.doctor;
+    if (run === undefined) {
+      const composed = composeSentinelDoctor(options);
+      if (!composed.ok) return { status: 'skipped', reason: composed.reason };
+      run = composed.run;
+    }
+    const request: DiagnoseInvariantFailureRequest = {
+      projectId: doctorProjectId(options),
+      results: results ?? [],
+      deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
+      ...doctorDebounce(options),
+    };
+    return summarizeDoctor(await run(request));
+  } catch {
+    return { status: 'refused', reason: 'doctor-failed' };
+  }
+}
+
 function formatText(result: RunInvariantChecksResult): string {
   if (result.outcome === 'refused') {
     const lines = [`refused ${safeText(result.reason, SAFE_CODE, 'unknown')}`];
@@ -245,7 +373,7 @@ function formatText(result: RunInvariantChecksResult): string {
     .join('\n')}\n`;
 }
 
-function formatJson(result: RunInvariantChecksResult, observedAt: string): string {
+function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
   const results = (result.results ?? []).map((r) => ({
     id: r.id,
     verdict: r.verdict,
@@ -258,6 +386,7 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string): strin
     ...(result.outcome === 'refused' ? { reason: safeText(result.reason, SAFE_CODE, 'unknown') } : {}),
     results,
     observedAt,
+    ...(doctor === undefined ? {} : { doctor }),
   })}\n`;
 }
 
@@ -274,13 +403,17 @@ export async function sentinelCommand(
     }
     if (argv[0] !== 'invariants') return usage(io);
     const rest = argv.slice(1);
-    if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--json')) return usage(io);
-    const json = rest.length === 1;
+    if (rest.length > 2 || rest.some((arg) => arg !== '--json' && arg !== '--doctor') || new Set(rest).size !== rest.length) {
+      return usage(io);
+    }
+    const json = rest.includes('--json');
+    const withDoctor = rest.includes('--doctor');
 
     const nowIso = (options.now ?? (() => new Date().toISOString()))();
     const run = options.run ?? composeSentinelRun(options);
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options) });
-    io.stdout(json ? formatJson(result, nowIso) : formatText(result));
+    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso) : undefined;
+    io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
     io.stderr('sentinel invariants could not complete\n');
