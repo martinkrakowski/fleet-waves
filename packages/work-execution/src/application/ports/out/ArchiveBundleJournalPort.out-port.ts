@@ -6,7 +6,7 @@
 export interface ArchiveBundleJournalEntry {
   readonly recordedAtIso: string;
   readonly projectId: string;
-  readonly status: 'written' | 'nothing-to-bundle' | 'failed';
+  readonly status: 'written' | 'nothing-to-bundle' | 'failed' | 'skipped';
   /** The bundle's file name when written. */
   readonly bundle?: string;
   readonly pruned?: number;

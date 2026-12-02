@@ -27,6 +27,8 @@ export interface BundleArchiveRefsDependencies {
   readonly bundles: ArchiveBundlePort;
   readonly journal: ArchiveBundleJournalPort;
   readonly attention?: ArchiveBundleAttentionPort;
+  /** A short unique token (hex) per run, so two overlapping runs never share a partial file. */
+  readonly newNonce?: () => string;
 }
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -64,7 +66,9 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     const projects: BundleArchiveProjectOutcome[] = [];
     for (const project of request.projects) {
       if (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs) {
-        projects.push({ projectId: String(project?.projectId), status: 'skipped', reason: 'deadline' });
+        const skipped: BundleArchiveProjectOutcome = { projectId: String(project?.projectId), status: 'skipped', reason: 'deadline' };
+        projects.push(skipped);
+        await this.record(skipped, request.nowIso);
         continue;
       }
       let outcome: BundleArchiveProjectOutcome;
@@ -90,7 +94,8 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
     const destinationDir = request.destination!.replace('<project>', projectId).replace(/\/+$/, '') || '/';
     const finalName = `${projectId}-archive-${today}.bundle`;
-    const partialName = `${finalName}.partial`;
+    const nonce = (this.deps.newNonce?.() ?? Math.random().toString(16).slice(2, 12)).replace(/[^0-9a-f]/g, '').slice(0, 16) || '0';
+    const partialName = `${finalName}.${nonce}.partial`;
     const base = { recordedHost: project.recordedHost };
     const { bundles } = this.deps;
 
@@ -155,9 +160,6 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
 
   /** Journal the run and, on a failure, raise one attention item. Neither may throw. */
   private async record(outcome: BundleArchiveProjectOutcome, nowIso: string): Promise<void> {
-    if (outcome.status === 'skipped') {
-      return;
-    }
     try {
       await this.deps.journal.record({
         recordedAtIso: nowIso,

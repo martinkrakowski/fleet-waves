@@ -73,11 +73,25 @@ describe('ArchiveBundleGate', () => {
 });
 
 describe('archive bundle wiring', () => {
-  it('covers each active project with its first clone by host name, skipping one with no clone', async () => {
+  it('covers EVERY clone of an active project, named by host when there are several, and skips a project with no clone', async () => {
     const projects = await archiveBundleProjects(runtimeWith(vi.fn()));
     expect(projects).toEqual([
-      expect.objectContaining({ projectId: 'p1', repositoryRoot: '/srv/p1-alpha', recordedHost: expect.objectContaining({ hostName: 'alpha' }) }),
+      expect.objectContaining({ projectId: 'p1-alpha', repositoryRoot: '/srv/p1-alpha', recordedHost: expect.objectContaining({ hostName: 'alpha' }) }),
+      expect.objectContaining({ projectId: 'p1-solstice', repositoryRoot: '/srv/p1', recordedHost: expect.objectContaining({ hostName: 'solstice' }) }),
     ]);
+  });
+
+  it('an unreadable profile list is an unknown run that retries, never an empty success', async () => {
+    const runtime = runtimeWith(vi.fn());
+    (runtime.coordination as unknown as { listProjectProfiles: unknown }).listProjectProfiles = {
+      listProjectProfiles: async () => ({ outcome: 'rejected', reason: 'x' }),
+    };
+    const bundle = vi.fn();
+    (runtime.conductor as unknown as { bundleArchiveRefs: unknown }).bundleArchiveRefs = { bundleArchiveRefs: bundle };
+    const result = await runArchiveBundle({ runtime, archive: { destination: '/d', retentionDays: 30 }, nowIso: '2026-12-10T08:00:00.000Z' });
+    expect(result).toEqual({ outcome: 'unknown' });
+    expect(bundle).not.toHaveBeenCalled();
+    expect(archiveBundleNeedsRetry(result)).toBe(true);
   });
 
   it('hands the policy destination and retention to the use case', async () => {

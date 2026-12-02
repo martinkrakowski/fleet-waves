@@ -2818,7 +2818,13 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (cherry.exitCode === null || cherry.error !== undefined || cherry.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git cherry failed' };
     }
-    if (!cherry.stdout.split('\n').some((line) => line.startsWith('+'))) {
+    // `git cherry` ignores merge commits (a conflict resolution lives in one),
+    // so a HEAD carrying any merge the default branch lacks is never patch-equivalent.
+    const merges = await runRemovalGitRead(executor, repositoryRoot, ['rev-list', '--merges', '--max-count=1', head, `^${defaultRef}`]);
+    if (merges.exitCode === null || merges.error !== undefined || merges.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git rev-list failed' };
+    }
+    if (merges.stdout.trim() === '' && !cherry.stdout.split('\n').some((line) => line.startsWith('+'))) {
       return { outcome: 'patch-equivalent' };
     }
     if (!writeRef) {

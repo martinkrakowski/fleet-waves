@@ -21,29 +21,33 @@ export const ARCHIVE_BUNDLE_DEADLINE_MS = 30 * 60 * 1000;
 /** A failed run is retried after this long. */
 export const ARCHIVE_BUNDLE_RETRY_MS = 60 * 60 * 1000;
 
-/** One entry per active project: its first registered clone (sorted by host name). */
+/**
+ * One entry per registered clone of every active project, so no clone's
+ * archive refs go uncopied. A project with one clone is named by its id; a
+ * project with several names each entry `<project>-<host>`. Null when the
+ * profile list could not be read (the run is unknown, never an empty success).
+ */
 export async function archiveBundleProjects(
   runtime: FleetCliRuntime,
-): Promise<readonly BundleArchiveProject[]> {
+): Promise<readonly BundleArchiveProject[] | null> {
   const listed = await runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
   if (listed.outcome !== 'listed') {
-    return [];
+    return null;
   }
   const projects: BundleArchiveProject[] = [];
   for (const profile of listed.profiles) {
-    const hostName = Object.keys(profile.clones).sort()[0];
-    if (hostName === undefined) {
-      continue;
+    const hosts = Object.keys(profile.clones).sort();
+    for (const hostName of hosts) {
+      const clone = profile.clones[hostName];
+      if (clone === undefined || typeof clone.path !== 'string' || clone.path === '') {
+        continue;
+      }
+      projects.push({
+        projectId: hosts.length === 1 ? profile.projectId : `${profile.projectId}-${hostName}`,
+        repositoryRoot: clone.path,
+        recordedHost: { kind: 'opencode', remotePort: null, host: null, hostName, agent: null, model: null, variant: null },
+      });
     }
-    const clone = profile.clones[hostName];
-    if (clone === undefined || typeof clone.path !== 'string' || clone.path === '') {
-      continue;
-    }
-    projects.push({
-      projectId: profile.projectId,
-      repositoryRoot: clone.path,
-      recordedHost: { kind: 'opencode', remotePort: null, host: null, hostName, agent: null, model: null, variant: null },
-    });
   }
   return projects;
 }
@@ -59,6 +63,9 @@ export interface ArchiveBundleRunInput {
 export async function runArchiveBundle(input: ArchiveBundleRunInput): Promise<BundleArchiveRefsResult | { readonly outcome: 'unknown' }> {
   try {
     const projects = await archiveBundleProjects(input.runtime);
+    if (projects === null) {
+      return { outcome: 'unknown' };
+    }
     return await input.runtime.conductor.bundleArchiveRefs.bundleArchiveRefs({
       projects,
       destination: input.archive.destination,

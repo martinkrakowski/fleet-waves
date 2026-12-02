@@ -88,6 +88,27 @@ describe('archiveWorktreeHead against real git', () => {
     expect(await r.git(['for-each-ref', 'refs/archive'])).toBe('');
   });
 
+  it('a merge commit the default branch lacks is never patch-equivalent, so its content is archived', async () => {
+    const r = await repo();
+    await r.git(['checkout', '-q', '-b', 'side']);
+    await fs.writeFile(path.join(r.clone, 's.txt'), 's\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'side']);
+    await r.git(['checkout', '-q', 'main']);
+    await fs.writeFile(path.join(r.clone, 'm.txt'), 'm\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'main work']);
+    await r.git(['update-ref', 'refs/remotes/origin/main', 'main']);
+    await r.git(['checkout', '-q', '-b', 'merged', 'side']);
+    await r.git(['merge', '-q', '--no-ff', '-m', 'merge', 'main']);
+    // Land the side commit's patch on main by cherry-pick, so cherry sees nothing unique.
+    await r.git(['checkout', '-q', 'main']);
+    await r.git(['cherry-pick', 'side']);
+    await r.git(['update-ref', 'refs/remotes/origin/main', 'main']);
+    const head = await r.git(['rev-parse', 'merged']);
+    expect(await r.archive(head, true)).toEqual({ outcome: 'archived', ref: 'refs/archive/run-01TEST' });
+  });
+
   it('refuses a bad run id and an unknown commit, and writes nothing', async () => {
     const r = await repo();
     const head = await r.git(['rev-parse', 'HEAD']);

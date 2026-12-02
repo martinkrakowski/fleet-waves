@@ -54,7 +54,7 @@ describe('BundleArchiveRefsUseCase', () => {
     ]);
     expect(vi.mocked(port.writePartial).mock.calls[0]![0]).toMatchObject({
       destinationDir: '/mnt/tank/archive/git-archive/fleet-v2',
-      partialName: 'fleet-v2-archive-2026-12-10.bundle.partial',
+      partialName: expect.stringMatching(/^fleet-v2-archive-2026-12-10\.bundle\.[0-9a-f]+\.partial$/),
       defaultRef: 'origin/main',
     });
   });
@@ -131,13 +131,23 @@ describe('BundleArchiveRefsUseCase', () => {
 
   it('is off with no destination, refuses a bad request, and starts no project past the deadline', async () => {
     const { port } = fake();
-    const { useCase } = setup(port);
+    const { useCase, entries } = setup(port);
     expect(await useCase.bundleArchiveRefs(request({ destination: null }))).toEqual({ outcome: 'off', reason: 'no-destination' });
     expect(await useCase.bundleArchiveRefs(request({ nowIso: 'nope' }))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     expect(await useCase.bundleArchiveRefs(request({ destination: '/a/../b' }))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     const late = await useCase.bundleArchiveRefs(request({ deadlineAtMs: Date.now() - 1 }));
     expect(late).toEqual({ outcome: 'completed', projects: [{ projectId: 'fleet-v2', status: 'skipped', reason: 'deadline' }] });
+    expect(entries).toEqual([expect.objectContaining({ projectId: 'fleet-v2', status: 'skipped' })]);
     expect(port.writePartial).not.toHaveBeenCalled();
+  });
+
+  it('two runs the same day use different partial files', async () => {
+    const { port } = fake();
+    const { useCase } = setup(port);
+    await useCase.bundleArchiveRefs(request());
+    await useCase.bundleArchiveRefs(request());
+    const names = vi.mocked(port.writePartial).mock.calls.map((c) => c[0].partialName);
+    expect(new Set(names).size).toBe(2);
   });
 
   it('refuses an unsafe project id without touching the host', async () => {
