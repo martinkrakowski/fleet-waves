@@ -18,7 +18,12 @@ export interface DiagnoseInvariantFailureRequest {
   readonly excerptsByInvariant?: Readonly<Record<string, readonly string[]>>;
 }
 
-export type DiagnoseInvariantFailureRefusalReason = 'invalid-request' | 'invalid-clock' | 'invalid-deadline';
+export type DiagnoseInvariantFailureRefusalReason =
+  | 'invalid-request'
+  | 'invalid-clock'
+  | 'invalid-deadline'
+  /** Another pass holds the doctor's lock; the caller serialises passes so the debounce holds. */
+  | 'doctor-busy';
 
 export interface DiagnoseInvariantFailureCounts {
   /** Diagnoses that parsed and were recorded with their suggested action. */

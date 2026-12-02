@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -256,5 +256,60 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(JSON.parse(c.out.join('')).doctor.counts).toMatchObject({ diagnosed: 0, escalated: 1 });
+  });
+
+  it('serialises concurrent passes so the second is debounced and the model is called once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
+    dirs.push(dir);
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const answer = { category: 'gate-jobs-missing', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
+    });
+    const options = {
+      stateDir: dir,
+      now: () => NOW,
+      run: run({ INV1: 'fail' }),
+      env: {
+        FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
+        FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+        FLEET_REVIEW_API_SCHEMA: 'json-object',
+      },
+    };
+    const a = capture();
+    const b = capture();
+    await Promise.all([
+      sentinelCommand(['invariants', '--doctor', '--json'], a.io, options),
+      sentinelCommand(['invariants', '--doctor', '--json'], b.io, options),
+    ]);
+    expect(calls).toBe(1);
+    const counts = [JSON.parse(a.out.join('')), JSON.parse(b.out.join(''))].map((o) => o.doctor.counts);
+    expect(counts.map((c) => c.diagnosed).sort()).toEqual([0, 1]);
+    expect(counts.map((c) => c.debounced).sort()).toEqual([0, 1]);
+  });
+
+  it('reports doctor-busy and makes no proxy call while another pass holds the lock', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'sentinel'));
+    writeFileSync(join(dir, 'sentinel', 'doctor.lock'), 'held');
+    const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--doctor'], c.io, {
+      stateDir: dir,
+      now: () => NOW,
+      run: run({ INV1: 'fail' }),
+      env: {
+        FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
+        FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+        FLEET_REVIEW_API_SCHEMA: 'json-object',
+      },
+    });
+    expect(code).toBe(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(c.out.join('')).toContain('doctor refused doctor-busy');
   });
 });

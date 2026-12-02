@@ -13,6 +13,8 @@
  * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
  * provider credit read. A probe without its configuration is `unknown`, never `ok`.
  */
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
 import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
@@ -23,6 +25,7 @@ import {
   DiagnoseInvariantFailureUseCase,
   DoctorAttentionAdapter,
   DoctorNtfyAdapter,
+  FileLockTimeoutError,
   FindingsLogJsonlAdapter,
   InvariantJournalAdapter,
   InvariantSnapshotAdapter,
@@ -36,6 +39,7 @@ import {
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantSeatStats,
+  withFileLock,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
   type InvariantProbeReader,
@@ -58,6 +62,9 @@ export const SENTINEL_DEADLINE_MS = 60_000;
 
 /** The deadline of the optional doctor pass that follows, in milliseconds. */
 export const SENTINEL_DOCTOR_DEADLINE_MS = 120_000;
+
+/** How long a doctor pass waits for another pass's lock, in milliseconds. */
+const DOCTOR_LOCK_WAIT_MS = 2000;
 
 /** The Lane Doctor's project id when none is configured. */
 const DEFAULT_DOCTOR_PROJECT_ID = 'fleet-v2';
@@ -301,7 +308,25 @@ export function composeSentinelDoctor(
       ? {}
       : { notifier: new DoctorNtfyAdapter({ endpoint: ntfyEndpoint, tokenFile: ntfyTokenFile }) }),
   });
-  return { ok: true, run: (request) => useCase.diagnoseInvariantFailures(request) };
+  // Two passes must not read the findings, both find nothing recent and both call the model: the
+  // whole pass runs under one lock, so the second reads the first's finding and is debounced. A lock
+  // held past the wait is reported as busy; one left by a killed run names its holder and needs the
+  // operator to remove it once that process is gone.
+  const lockPath = join(stateDir, 'sentinel', 'doctor.lock');
+  return {
+    ok: true,
+    run: async (request) => {
+      try {
+        await mkdir(join(stateDir, 'sentinel'), { recursive: true, mode: 0o700 });
+        return await withFileLock(lockPath, () => useCase.diagnoseInvariantFailures(request), { timeoutMs: DOCTOR_LOCK_WAIT_MS });
+      } catch (error) {
+        if (error instanceof FileLockTimeoutError) {
+          return { outcome: 'refused', exitCode: 1, reasonCode: 'doctor-busy' };
+        }
+        throw error;
+      }
+    },
+  };
 }
 
 function doctorProjectId(options: SentinelCliOptions): string {
