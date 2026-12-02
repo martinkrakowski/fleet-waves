@@ -1093,13 +1093,20 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     const h = await makeHarness(runRecord(), [collected]);
     h.setManifestVerdict('sealed');
     await conduct(h, 'gating', NOW);
-    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: gate run 4 requires /home/x/secret-path for head abc123' });
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: gate run 4 requires a stored run /home/x/secret-path alice' });
     await advance(h);
     const results = (await h.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
     expect(results).toHaveLength(1);
     const detail = results[0]!.kind === 'result' ? results[0]!.detail : 'wrong-kind';
-    expect(detail).toBe('unknown-gate-run-requires');
-    expect(String(detail)).not.toMatch(/[0-9/]/);
+    expect(detail).toBe('prior-run-ineligible');
+    // Free text that matches no known code is never copied into the journal.
+    const h2 = await makeHarness(runRecord(), [collected]);
+    h2.setManifestVerdict('sealed');
+    await conduct(h2, 'gating', NOW);
+    h2.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: alice secret phrase' });
+    await advance(h2);
+    const results2 = (await h2.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results2[0]!.kind === 'result' ? results2[0]!.detail : null).toBe('gate-reason-unclassified');
   });
 
   it('GC2: a refused gate run with two stored failures is a gate-failed result and takes the fix path, not a retry', async () => {

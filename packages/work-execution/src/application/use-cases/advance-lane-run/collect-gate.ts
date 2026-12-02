@@ -579,13 +579,28 @@ export async function runGateBody(ctx: AdvanceStepContext,
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
 }
 
+const GATE_DETAIL_CODES: readonly (readonly [RegExp, string])[] = [
+  [/requires a stored/i, 'prior-run-ineligible'],
+  [/out of range/i, 'run-out-of-range'],
+  [/slot wait|congest/i, 'gate-slot-wait'],
+  [/time(?:d)? ?out/i, 'gate-timeout'],
+  [/diff-check/i, 'diff-check'],
+  [/\bssh\b/i, 'ssh'],
+  [/exit code/i, 'command-exit'],
+  [/receipt|assessment/i, 'receipt-unavailable'],
+];
+
 /**
- * GC2: the verdict's reason as a journal detail, reduced to a code. The free
- * text reason can carry paths, shas or values, so only its first four purely
- * alphabetic words survive, joined by hyphens; digits and punctuation never do.
+ * GC2: the journal detail for an unknown gate verdict. The free text reason can
+ * carry paths or values, so it is never copied: it is mapped to a fixed code
+ * from this allow-list, and anything unrecognised is `gate-reason-unclassified`.
  */
-export function gateDetailCode(verdict: { readonly verdict: string; readonly reason?: unknown }): string | null {
+export function gateDetailCode(verdict: { readonly verdict: string; readonly reason?: unknown }): string {
   const reason = typeof verdict.reason === 'string' ? verdict.reason : '';
-  const words = (reason.toLowerCase().match(/(?<![a-z0-9/._-])[a-z]{2,12}(?![a-z0-9/._-])/g) ?? []).slice(0, 4);
-  return words.length === 0 ? null : words.join('-');
+  for (const [pattern, code] of GATE_DETAIL_CODES) {
+    if (pattern.test(reason)) {
+      return code;
+    }
+  }
+  return 'gate-reason-unclassified';
 }
