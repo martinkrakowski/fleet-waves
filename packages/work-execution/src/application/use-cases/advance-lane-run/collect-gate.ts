@@ -460,6 +460,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     attemptId: latest.id,
     candidateHeadSha: latest.artifacts.headCommit,
     ...(gateRun === undefined ? {} : { gateRun }),
+    // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
+    // answers `pending` instead of holding the pass while they run.
+    allowPending: true,
   }).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
@@ -475,6 +478,11 @@ export async function runGateBody(ctx: AdvanceStepContext,
     throw settled.error;
   }
   const verdict = settled.value;
+  if (verdict.verdict === 'pending') {
+    // Nothing is journalled: the intent stays pending, so the next pass
+    // reconciles this gate by polling the same jobs (never a second run).
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
   // AB-CB17B (fix round 2): the infrastructure classifier runs BEFORE any
   // receipt is recorded. The receipts inspect `verdict.results` as given,
   // so a malformed results array (a throwing Proxy above all) used to make
