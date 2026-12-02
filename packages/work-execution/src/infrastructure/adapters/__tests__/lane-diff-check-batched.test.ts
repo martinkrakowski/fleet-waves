@@ -129,6 +129,14 @@ const SCENARIOS: readonly [string, Mutation][] = [
     put(r, "packages/x/src/deep/er/b.ts", `// new\nexport const fixture = "${tok}";\nexport const b = 1;\n`)],
   ["base fixture line copied a second time", (r) =>
     put(r, "packages/x/src/deep/er/b.ts", `export const fixture = "${tok}";\nexport const f2 = "${tok}";\nexport const b = 1;\n`)],
+  ["untracked secret file whose name ends in a space, with a clean sibling", (r) => {
+    put(r, "packages/x/src/sib.ts", "export const s = 1;\n");
+    put(r, "packages/x/src/sib.ts ", `const t = "${tok}";\n`);
+  }],
+  ["untracked secret file whose name starts with a space", (r) => {
+    put(r, "packages/x/src/b1.ts", "export const s = 1;\n");
+    put(r, "packages/x/src/ b1.ts", `const t = "${tok}";\n`);
+  }],
   ["file with a space in its name", (r) => put(r, "packages/x/src/with space.ts", `const t = "${tok}";\n`)],
   ["non-utf8 base file edited", (r) => put(r, "packages/x/src/latin1.txt", Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x78, 0x0a]))],
   ["NUL byte in a changed file", (r) => put(r, "packages/x/src/nul.bin", Buffer.from(`a\u0000${tok}\n`))],
@@ -179,6 +187,14 @@ describe("batched lane diff check equals the per-call reference (H53)", { timeou
     }
     expect([...outcomes].sort()).toEqual(["clean", "error", "findings"]);
   }, 120_000);
+
+  it("a secret in a file named with a trailing space is found, not read as its clean sibling", async () => {
+    const repo = makeRepo();
+    put(repo, "packages/x/src/sib.ts", "export const s = 1;\n");
+    put(repo, "packages/x/src/sib.ts ", `const t = "${tok}";\n`);
+    const { batched } = await both(repo);
+    expect(batched.outcome).toBe("findings");
+  });
 
   it("a base that is not a commit or not an ancestor excuses nothing, as per-call", async () => {
     const repo = makeRepo();
