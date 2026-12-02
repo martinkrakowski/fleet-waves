@@ -151,12 +151,15 @@ function refusalReason(outcome: unknown): SourceReadingReason {
 /**
  * A planless link or conflict names the work order's own laneId in its project;
  * the board resolves by work-order id, so map it to the real id, and leave the
- * record unlinked (dropped) when no readable work order has that lane.
+ * record unlinked (dropped) when no readable work order has that lane or when
+ * more than one does (ambiguous: attaching by list order would guess).
  */
 function resolveLane(lane: LaneRef, workOrders: readonly BoardWorkOrderFact[]): LaneRef | null {
   if (lane.kind !== 'work-order') return lane;
-  const match = workOrders.find((wo) => wo.projectId === lane.projectId && wo.laneId === lane.workOrderId);
-  return match === undefined ? null : { kind: 'work-order', projectId: lane.projectId, workOrderId: match.id };
+  const matches = workOrders.filter((wo) => wo.projectId === lane.projectId && wo.laneId === lane.workOrderId);
+  // Fail closed: no work order, or several sharing the lane (never pick by list order), leaves the record unlinked.
+  const only = matches.length === 1 ? matches[0] : undefined;
+  return only === undefined ? null : { kind: 'work-order', projectId: lane.projectId, workOrderId: only.id };
 }
 
 function resolveLinks(

@@ -665,6 +665,30 @@ describe('ReadWorkBoardUseCase', () => {
       { repository: 'example-repo', number: 7, lane: { kind: 'work-order', projectId: PROJECT_ID, workOrderId: 'wo-1' }, linkedAtIso: NOW },
     ]);
   });
+
+  it('leaves a planless link unlinked when two work orders share its laneId', async () => {
+    const planless = { ...LINK_RECORD, planId: null, laneId: 'A1' } as PullRequestLinkRecord;
+    const second = { ...WORK_ORDER_RECORD, id: 'wo-1b' } as WorkOrderRecord;
+    for (const order of [[WORK_ORDER_RECORD, second], [second, WORK_ORDER_RECORD]]) {
+      const facts = await gatherBoardFacts(
+        {
+          ...completeDeps(),
+          workOrders: { listWorkOrdersByProject: async () => order },
+          plans: { ...completeDeps().plans, listPullRequestLinks: async () => [planless], listPullRequestLinkConflicts: async () => [] },
+        },
+        { nowIso: NOW, slotBudget: 4 },
+      );
+      expect(facts.links).toEqual([]);
+    }
+  });
+
+  it('a throwing attention reader is not-read unavailable', async () => {
+    const facts = await gatherBoardFacts(
+      { ...completeDeps(), attention: async () => { throw new Error('boom'); } },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'attention')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+  });
 });
 
 describe('BriefReadRepositoryAdapter.list', () => {
