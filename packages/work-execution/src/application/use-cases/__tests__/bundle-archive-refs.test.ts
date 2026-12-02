@@ -101,13 +101,13 @@ describe('BundleArchiveRefsUseCase', () => {
 
   it('a write failure or a publish failure discards the partial, raises attention and does not throw', async () => {
     for (const [override, step] of [
-      [{ writePartial: vi.fn(async () => ({ outcome: 'failed' as const, reason: 'x' })) }, 'write'],
+      [{ writePartial: vi.fn(async () => ({ outcome: 'failed' as const, reason: 'no-executor' })) }, 'write'],
       [{ publish: vi.fn(async () => ({ outcome: 'failed' as const, reason: 'x' })) }, 'publish'],
     ] as const) {
       const { port } = fake(override);
       const { useCase, attention } = setup(port);
       const result = await useCase.bundleArchiveRefs(request());
-      expect(result).toMatchObject({ projects: [{ status: 'failed', step }] });
+      expect(result).toMatchObject({ projects: [{ status: 'failed', step, reason: step === 'write' ? 'no-executor' : 'unspecified' }] });
       expect(port.discardPartial).toHaveBeenCalled();
       expect(attention).toHaveBeenCalledWith(expect.objectContaining({ kind: 'archive-bundle-failed', projectId: 'fleet-v2' }), 'archive-bundle');
     }

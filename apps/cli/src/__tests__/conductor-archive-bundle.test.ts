@@ -81,6 +81,22 @@ describe('archive bundle wiring', () => {
     ]);
   });
 
+  it('fills the clone host block from the installation so an ssh host confirms (alias and runner port)', async () => {
+    const runtime = runtimeWith(vi.fn());
+    (runtime as unknown as { installation: unknown }).installation = {
+      schemaVersion: 2,
+      hosts: {
+        solstice: { transport: 'ssh', sshAlias: 'sol', runner: { kind: 'opencode', port: 4166 } },
+        alpha: { transport: 'local' },
+      },
+    };
+    const projects = await archiveBundleProjects(runtime);
+    expect(projects).toEqual([
+      expect.objectContaining({ recordedHost: expect.objectContaining({ hostName: 'alpha', host: null, kind: 'opencode', remotePort: null }) }),
+      expect.objectContaining({ recordedHost: expect.objectContaining({ hostName: 'solstice', host: 'sol', kind: 'opencode', remotePort: 4166 }) }),
+    ]);
+  });
+
   it('an unreadable profile list is an unknown run that retries, never an empty success', async () => {
     const runtime = runtimeWith(vi.fn());
     (runtime.coordination as unknown as { listProjectProfiles: unknown }).listProjectProfiles = {
