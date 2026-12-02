@@ -332,6 +332,8 @@ export class WorktreeGcGate {
       const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
       if (reason === null) {
         this.runningUntilMs = nowMs + leaseMs;
+        this.lastRunMs = nowMs;
+        this.nextDueMs = nowMs + this.intervalMs;
       }
       return reason;
     }
@@ -341,6 +343,8 @@ export class WorktreeGcGate {
           this.nextDueMs = current.nextDueMs;
           this.lastRunMs = current.lastRunMs;
           this.runningUntilMs = current.runningUntilMs;
+        } else {
+          this.runningUntilMs = 0;
         }
         if (this.inFlight || nowMs < this.runningUntilMs) {
           return { next: null, result: 'lock' as const };
@@ -349,6 +353,8 @@ export class WorktreeGcGate {
           return { next: null, result: 'not-due' as const };
         }
         this.runningUntilMs = nowMs + leaseMs;
+        this.lastRunMs = nowMs;
+        this.nextDueMs = nowMs + this.intervalMs;
         return {
           next: { nextDueMs: nowMs + this.intervalMs, lastRunMs: nowMs, runningUntilMs: this.runningUntilMs },
           result: null,
