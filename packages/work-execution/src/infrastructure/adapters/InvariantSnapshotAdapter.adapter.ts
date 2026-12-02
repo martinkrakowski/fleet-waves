@@ -110,6 +110,7 @@ function commandOk(result: unknown): result is CommandRunResult {
     result.exitCode === 0 &&
     result.signal === null &&
     result.error === undefined &&
+    result.errorCode === undefined &&
     typeof result.stdout === 'string'
   );
 }
@@ -355,7 +356,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       ['git', '--no-optional-locks', '-C', o.worktreeClonePath, 'worktree', 'list', '--porcelain'],
       remainingMs,
     );
-    if (out === null || !out.startsWith('worktree ') || !out.endsWith('\n')) return UNAVAILABLE;
+    if (out === null || !out.startsWith('worktree ') || !out.endsWith('\n\n')) return UNAVAILABLE;
     let stanzas = 0;
     let heads = 0;
     for (const line of out.split('\n')) {
@@ -364,6 +365,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       else if (line.startsWith('HEAD ')) heads += 1;
       else if (line !== 'bare' && line !== 'detached' && !/^(branch|locked|prunable)( |$)/.test(line)) return UNAVAILABLE;
     }
+    // A complete porcelain listing ends each stanza, the last included, with a blank line.
     // Every non-bare stanza carries a HEAD line; a truncated listing is unavailable, not a smaller pool.
     if (stanzas === 0 || heads > stanzas || heads < stanzas - (out.includes('\nbare') ? 1 : 0)) return UNAVAILABLE;
     // The first stanza is the main clone; the rest are pool worktrees.

@@ -240,6 +240,12 @@ describe("INV5 seat error rate", () => {
     ];
     expect(verdictOf("INV5", { seatStats: stats })).toBe("fail");
   });
+  it("puts counts in the evidence and never a seat id", () => {
+    const r = run({ seatStats: [{ seat: "client-acme-secret-seat", errors: 9, total: 10 }] }).find((x) => x.id === "INV5")!;
+    expect(r.verdict).toBe("fail");
+    expect(JSON.stringify(r.evidence)).not.toContain("acme");
+    expect(r.evidence[0]).toBe("seatsHigh=1 seats=1");
+  });
   it("is unknown when unavailable", () => {
     expect(verdictOf("INV5", { seatStats: UNAVAILABLE })).toBe("unknown");
   });
@@ -450,6 +456,13 @@ describe("refusals", () => {
   it("returns unknown for invalid thresholds", () => {
     for (const bad of [
       { gatingStallMinutes: 0 },
+      { gatingStallMinutes: 1441 },
+      { gatingStallMinCount: 1_000_000_000 },
+      { worktreeMargin: 1001 },
+      { creditMinUsd: 1_000_001 },
+      { minFreeDiskGiB: { "/a": 1_000_001 } },
+      { driverRestartWindow: { windowMinutes: 1441, maxRestarts: 1 } },
+      { driverRestartWindow: { windowMinutes: 5, maxRestarts: 1001 } },
       { gatingStallMinCount: 1.5 },
       { worktreeMargin: -1 },
       { creditMinUsd: -1 },

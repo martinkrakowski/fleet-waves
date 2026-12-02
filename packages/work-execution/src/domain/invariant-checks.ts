@@ -189,10 +189,6 @@ function isNonNegFinite(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
-function safeLabel(s: string): string {
-  return s.slice(0, 60);
-}
-
 function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
   let stalled = 0;
@@ -292,11 +288,12 @@ function inv5(p: unknown, t: Thresholds): Outcome {
       return MALFORMED;
     }
     if (total > 0 && errors / total > t.seatErrorRateMax) {
-      high.push(`seat=${safeLabel(seat)} errors=${errors} total=${total}`);
+      high.push(`errors=${errors} total=${total}`);
     }
   }
+  // Counts only: a seat id is operator-chosen text and evidence is model input.
   return high.length > 0
-    ? { verdict: "fail", evidence: high }
+    ? { verdict: "fail", evidence: [`seatsHigh=${high.length} seats=${p.length}`, ...high.slice(0, 5)] }
     : { verdict: "ok", evidence: [`seats=${p.length}`] };
 }
 
@@ -361,10 +358,10 @@ function readThresholds(raw: unknown): Thresholds | null {
   if (!isRec(raw)) return null;
   const pick = (key: keyof Thresholds): unknown =>
     Object.hasOwn(raw, key) ? raw[key] : undefined;
-  const int = (v: unknown, d: number, min: number): number | null =>
+  const int = (v: unknown, d: number, min: number, max: number): number | null =>
     v === undefined
       ? d
-      : typeof v === "number" && Number.isInteger(v) && v >= min
+      : typeof v === "number" && Number.isInteger(v) && v >= min && v <= max
         ? v
         : null;
   const fin = (v: unknown, d: number, max: number): number | null =>
@@ -374,10 +371,10 @@ function readThresholds(raw: unknown): Thresholds | null {
         ? v
         : null;
 
-  const gatingStallMinutes = int(pick("gatingStallMinutes"), 30, 1);
-  const gatingStallMinCount = int(pick("gatingStallMinCount"), 5, 1);
-  const worktreeMargin = int(pick("worktreeMargin"), 2, 0);
-  const creditMinUsd = fin(pick("creditMinUsd"), 5, Number.MAX_VALUE);
+  const gatingStallMinutes = int(pick("gatingStallMinutes"), 30, 1, 1440);
+  const gatingStallMinCount = int(pick("gatingStallMinCount"), 5, 1, 1000);
+  const worktreeMargin = int(pick("worktreeMargin"), 2, 0, 1000);
+  const creditMinUsd = fin(pick("creditMinUsd"), 5, 1_000_000);
   const seatErrorRateMax = fin(pick("seatErrorRateMax"), 0.25, 1);
   if (
     gatingStallMinutes === null ||
@@ -394,7 +391,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     if (!isRec(disk)) return null;
     for (const key of Object.keys(disk)) {
       const v = disk[key];
-      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1_000_000) return null;
       Object.defineProperty(minFreeDiskGiB, key, {
         value: v,
         enumerable: true,
@@ -413,10 +410,10 @@ function readThresholds(raw: unknown): Thresholds | null {
     const wmv =
       wm === undefined
         ? 60
-        : typeof wm === "number" && Number.isFinite(wm) && wm > 0
+        : typeof wm === "number" && Number.isFinite(wm) && wm > 0 && wm <= 1440
           ? wm
           : null;
-    const mrv = mr === undefined ? 3 : isNonNegInt(mr) ? mr : null;
+    const mrv = mr === undefined ? 3 : isNonNegInt(mr) && mr <= 1000 ? mr : null;
     if (wmv === null || mrv === null) return null;
     windowMinutes = wmv;
     maxRestarts = mrv;

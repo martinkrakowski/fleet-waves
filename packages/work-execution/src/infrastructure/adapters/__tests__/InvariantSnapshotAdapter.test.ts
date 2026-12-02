@@ -21,7 +21,7 @@ class FakeExecutor implements CommandExecutorPort {
 }
 
 const DF = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 104857600 4194304 100663296 4% /pool\n';
-const WORKTREES = 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\nHEAD def\n\nworktree /clone/wt2\nHEAD ghi\n';
+const WORKTREES = 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\nHEAD def\n\nworktree /clone/wt2\nHEAD ghi\n\n';
 
 function driverScript(overrides: { df?: string; worktrees?: string; show?: string; journal?: string } = {}): Script {
   return (argv) => {
@@ -138,8 +138,19 @@ describe('InvariantSnapshotAdapter probes', () => {
       const snap = await read(build({}, driverScript({ worktrees })).adapter);
       expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
     }
-    const complete = await read(build({}, driverScript({ worktrees: 'worktree /clone\nHEAD abc\nbranch refs/heads/main\n' })).adapter);
+    const complete = await read(build({}, driverScript({ worktrees: 'worktree /clone\nHEAD abc\nbranch refs/heads/main\n\n' })).adapter);
     expect(complete.worktreeCapacity).toEqual({ available: 10, active: 0 });
+  });
+
+  it('treats a listing without its closing blank line, or one cut by the output cap, as unavailable and never as a smaller pool', async () => {
+    const withoutClose = 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\nHEAD def\n';
+    const snap = await read(build({}, driverScript({ worktrees: withoutClose })).adapter);
+    expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    const capped: Script = (argv) =>
+      argv[0] === 'git'
+        ? { exitCode: 0, signal: null, stdout: 'worktree /clone\nHEAD abc\n\n', stderr: '', errorCode: 'max-buffer' }
+        : driverScript()(argv);
+    expect((await read(build({}, capped).adapter)).worktreeCapacity).toEqual(UNAVAILABLE);
   });
 
   it('queries the journal over the configured restart window, not a fixed hour', async () => {
