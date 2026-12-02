@@ -14,6 +14,10 @@ export interface DiagnoseInvariantFailureRequest {
   readonly deadlineIso: string;
   /** Default 30; a whole number of minutes from 0 to 10080. */
   readonly debounceMinutes?: number;
+  /** Quiet period for a check whose evidence digest is unchanged: 30 to 1440 minutes, default 360. */
+  readonly unchangedDebounceMinutes?: number;
+  /** Each check's recent verdicts, oldest first, codes only (at most 12 each). */
+  readonly verdictHistoryByInvariant?: Readonly<Record<string, readonly string[]>>;
   /** Extra bounded excerpts per invariant id (journal tail, gate meta); redacted before use. */
   readonly excerptsByInvariant?: Readonly<Record<string, readonly string[]>>;
 }

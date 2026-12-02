@@ -32,6 +32,7 @@ import {
   type InvariantVerdict,
 } from '../../domain/invariant-checks.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { MAX_VERDICT_HISTORY } from '../../domain/invariant-doctor.js';
 import { DEFAULT_BLIND_AFTER_RUNS, MAX_BLIND_AFTER_RUNS, findBlindChecks, isValidBlindAfterRuns } from '../../domain/invariant-blindness.js';
 import type {
   RunInvariantChecksPort,
@@ -82,6 +83,24 @@ const SNAPSHOT_FAILURES: Readonly<Record<string, RunInvariantChecksRefusalReason
   unreadable: 'snapshot-unreadable',
   malformed: 'snapshot-malformed',
 };
+
+/** Each check's last `MAX_VERDICT_HISTORY` verdicts, oldest first, codes only. */
+function verdictHistoryOf(runs: readonly (readonly InvariantResult[])[]): Partial<Record<InvariantId, readonly InvariantVerdict[]>> {
+  const out: Partial<Record<InvariantId, InvariantVerdict[]>> = {};
+  try {
+    for (const run of runs.slice(-MAX_VERDICT_HISTORY)) {
+      if (!Array.isArray(run)) continue;
+      for (const result of run) {
+        if (result === undefined || result === null || !INVARIANT_IDS.includes(result.id)) continue;
+        if (result.verdict !== 'ok' && result.verdict !== 'fail' && result.verdict !== 'unknown') continue;
+        (out[result.id] ??= []).push(result.verdict);
+      }
+    }
+  } catch {
+    return {};
+  }
+  return out;
+}
 
 function refuse(
   reason: RunInvariantChecksRefusalReason,
@@ -215,17 +234,25 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse(appended, results);
     }
     const allOk = results.every((result) => result.verdict === 'ok');
-    const blind = await this.blindChecks(typeof blindAfterRuns === 'number' ? blindAfterRuns : DEFAULT_BLIND_AFTER_RUNS);
-    return { outcome: 'ok', exitCode: allOk ? 0 : 1, results, ...(blind.length === 0 ? {} : { blind }) };
+    const recent = await this.recentRuns();
+    const blind = findBlindChecks(recent, typeof blindAfterRuns === 'number' ? blindAfterRuns : DEFAULT_BLIND_AFTER_RUNS);
+    const verdictHistory = verdictHistoryOf(recent);
+    return {
+      outcome: 'ok',
+      exitCode: allOk ? 0 : 1,
+      results,
+      ...(blind.length === 0 ? {} : { blind }),
+      ...(Object.keys(verdictHistory).length === 0 ? {} : { verdictHistory }),
+    };
   }
 
-  /** The checks unknown for `blindAfterRuns` runs in a row, latest run included. Unreadable history is none. */
-  private async blindChecks(blindAfterRuns: number): Promise<ReturnType<typeof findBlindChecks>> {
+  /** The most recent journalled runs, oldest first, latest included. Unreadable history is none. */
+  private async recentRuns(): Promise<readonly (readonly InvariantResult[])[]> {
     try {
       const port = this.deps.journalPort;
       if (typeof port?.readRecent !== 'function') return [];
       const read = await port.readRecent(MAX_BLIND_AFTER_RUNS);
-      return read.ok ? findBlindChecks(read.runs, blindAfterRuns) : [];
+      return read.ok ? read.runs : [];
     } catch {
       return [];
     }

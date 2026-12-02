@@ -7,7 +7,7 @@
  */
 
 import type { BlindCheck } from '../../../domain/invariant-blindness.js';
-import type { InvariantResult, InvariantThresholds } from '../../../domain/invariant-checks.js';
+import type { InvariantId, InvariantResult, InvariantThresholds, InvariantVerdict } from '../../../domain/invariant-checks.js';
 
 export interface RunInvariantChecksRequest {
   readonly nowIso: string;
@@ -36,6 +36,8 @@ export type RunInvariantChecksResult =
       readonly results: readonly InvariantResult[];
       /** Checks unknown for `blindAfterRuns` consecutive runs; absent when none. */
       readonly blind?: readonly BlindCheck[];
+      /** Each check's last verdicts, oldest first (latest run included), codes only; absent when the journal could not be read. */
+      readonly verdictHistory?: Readonly<Partial<Record<InvariantId, readonly InvariantVerdict[]>>>;
     }
   | {
       readonly outcome: 'refused';

@@ -511,6 +511,8 @@ export interface SentinelInvariantsPolicy {
   readonly missingJobGraceMinutes?: number;
   /** Consecutive sentinel runs one check may stay `unknown` before it is reported as blind (default 6). */
   readonly blindAfterRuns?: number;
+  /** Minutes the Lane Doctor stays quiet about a check whose evidence digest is unchanged (default 360, 30 to 1440). */
+  readonly doctorUnchangedDebounceMinutes?: number;
 }
 
 /** The effective invariant thresholds: every field present. */
@@ -526,6 +528,7 @@ export interface ResolvedSentinelInvariantsPolicy {
   readonly seatMinSample: number;
   readonly missingJobGraceMinutes: number;
   readonly blindAfterRuns: number;
+  readonly doctorUnchangedDebounceMinutes: number;
 }
 
 /** The v2 `policy.sentinel` section as written. */
