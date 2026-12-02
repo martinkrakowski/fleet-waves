@@ -122,6 +122,54 @@ if [ -n "$pid" ] && ! alive; then
 fi
 echo "RUNNING $start $deadline"`;
 
+/**
+ * The remote read-only listing script. Arguments: state root (empty: default). Prints one
+ * `JOB <jobRef> <state> <startedAtSec> <deadlineSec> <runId>` line per job directory (`-` when the job
+ * carries no run id), and nothing when the root does not exist. It writes, signals and reads nothing but
+ * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
+ */
+const LIST_SCRIPT = String.raw`root=$1
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+[ -d "$root" ] || exit 0
+n=0
+for dir in "$root"/*/; do
+  [ -d "$dir" ] || continue
+  n=$((n + 1)); [ "$n" -le 512 ] || break
+  id=$(basename -- "$dir")
+  start=; deadline=; run=
+  read start deadline run < "$dir/meta" 2>/dev/null || { echo "JOB $id lost 0 0 -"; continue; }
+  [ -n "$run" ] || run=-
+  if [ -f "$dir/timed-out" ]; then state=timed-out
+  elif [ -f "$dir/exit" ]; then state=finished
+  else
+    pid=$(cat "$dir/pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then state=running; else state=died; fi
+  fi
+  echo "JOB $id $state $start $deadline $run"
+done`;
+
+export type GateJobListState = 'running' | 'finished' | 'timed-out' | 'died' | 'lost';
+
+/** One job as listed: references and times only, never output or the key. */
+export interface GateJobListing {
+  readonly jobRef: string;
+  readonly state: GateJobListState;
+  readonly startedAtSec: number;
+  readonly deadlineSec: number;
+  readonly runId: string | null;
+}
+
+export type GateJobListResult =
+  | { readonly ok: true; readonly jobs: readonly GateJobListing[] }
+  | { readonly ok: false };
+
+const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
+const LIST_MAX_JOBS = 512;
+const LIST_MAX_BYTES = 256 * 1024;
+
 export interface DetachedGateJobsOptions {
   /** State root on the host; default `$XDG_STATE_HOME` or `~/.local/state`, then `fleet-v2/gate-jobs`. */
   readonly root?: string;
@@ -219,6 +267,55 @@ export class DetachedGateJobs {
     private readonly executor: CommandExecutorPort,
     private readonly options: DetachedGateJobsOptions = {},
   ) {}
+
+  /**
+   * Every job on the host, read-only: one bounded script run. A root that does not exist is a host with no
+   * jobs (`ok`, empty). A failed run, a signal, a spawn error, an over-long listing or any malformed line is
+   * `{ ok: false }`, never a partial list. Never throws.
+   */
+  async listJobs(options: { readonly timeoutMs?: number; readonly maxBufferBytes?: number } = {}): Promise<GateJobListResult> {
+    try {
+      const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs as number) > 0 ? (options.timeoutMs as number) : 30_000;
+      const maxBufferBytes =
+        Number.isFinite(options.maxBufferBytes) && (options.maxBufferBytes as number) > 0
+          ? Math.min(options.maxBufferBytes as number, LIST_MAX_BYTES)
+          : LIST_MAX_BYTES;
+      const result = await this.executor.run(['sh', '-c', LIST_SCRIPT, 'fleet-gate-list', this.options.root ?? ''], {
+        timeoutMs,
+        maxBufferBytes,
+      });
+      if (
+        result === null ||
+        typeof result !== 'object' ||
+        result.exitCode !== 0 ||
+        result.signal !== null ||
+        result.error !== undefined ||
+        typeof result.stdout !== 'string'
+      ) {
+        return { ok: false };
+      }
+      const jobs: GateJobListing[] = [];
+      for (const line of result.stdout.split('\n')) {
+        if (line === '') {
+          continue;
+        }
+        const match = LIST_LINE.exec(line);
+        if (match === null || jobs.length >= LIST_MAX_JOBS) {
+          return { ok: false };
+        }
+        jobs.push({
+          jobRef: match[1] as string,
+          state: match[2] as GateJobListState,
+          startedAtSec: Number(match[3]),
+          deadlineSec: Number(match[4]),
+          runId: match[5] === '-' ? null : (match[5] as string),
+        });
+      }
+      return { ok: true, jobs };
+    } catch {
+      return { ok: false };
+    }
+  }
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */
   async poll(request: DetachedPollRequest): Promise<DetachedPollResult> {
