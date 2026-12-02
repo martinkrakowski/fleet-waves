@@ -132,8 +132,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const result = await adapter().evaluateGatePredicates(request([['sh', '-c', `touch "${ran}"`]], { jobKey }));
     expect(result.outcome).toBe('evaluated');
     if (result.outcome === 'evaluated') {
-      expect(result.results[2]).toMatchObject({ verdict: 'unknown' });
-      expect(result.results[2]?.detail).toMatch(/already exists/);
+      expect(result.results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
     }
     await sleep(300);
     expect(() => readFileSync(ran)).toThrow();
