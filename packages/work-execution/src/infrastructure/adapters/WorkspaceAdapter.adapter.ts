@@ -2830,29 +2830,60 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (!writeRef) {
       return { outcome: 'unpublished' };
     }
-    // Never overwrite: a ref already at this HEAD is reused; one at a different
-    // HEAD is kept as it is and this HEAD gets its own ref beside it.
-    let ref = `refs/archive/${runId}`;
-    const existing = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
-    if (existing.exitCode === null || existing.error !== undefined || existing.exitCode > 1) {
-      return { outcome: 'unknown', reason: 'git rev-parse failed' };
-    }
-    if (existing.exitCode === 0 && existing.stdout.trim() !== head) {
-      ref = `refs/archive/${runId}.${head.slice(0, 12)}`;
-    }
-    if (existing.exitCode !== 0 || existing.stdout.trim() !== head) {
-      const write = await runRemovalGitRead(executor, repositoryRoot, [
-        'update-ref', '-m', 'fleet archive before worktree removal', ref, head, '0'.repeat(head.length),
-      ]);
-      if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
-        return { outcome: 'unknown', reason: 'git update-ref failed' };
+    return await this.writeArchiveRef(executor, repositoryRoot, runId, head);
+  }
+
+  /**
+   * Write `refs/archive/<runId>` at HEAD without ever overwriting or following
+   * anything: a symbolic ref or a ref at another HEAD at that name is left
+   * as it is and HEAD gets its own sibling ref `.<head12>`; a DIRECT ref already
+   * at HEAD is reused. The answer is `archived` only when the chosen ref reads
+   * back as a direct ref to HEAD.
+   */
+  private async writeArchiveRef(
+    executor: CommandExecutorPort,
+    repositoryRoot: string,
+    runId: string,
+    head: string,
+  ): Promise<ArchiveWorktreeHeadResult> {
+    const stateOf = async (ref: string): Promise<'absent' | 'match' | 'other' | 'unknown'> => {
+      const symbolic = await runRemovalGitRead(executor, repositoryRoot, ['symbolic-ref', '-q', ref]);
+      if (symbolic.exitCode === null || symbolic.error !== undefined || symbolic.exitCode > 1) {
+        return 'unknown';
       }
+      if (symbolic.exitCode === 0) {
+        return 'other';
+      }
+      const direct = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
+      if (direct.exitCode === null || direct.error !== undefined || direct.exitCode > 1) {
+        return 'unknown';
+      }
+      if (direct.exitCode === 1) {
+        return 'absent';
+      }
+      return direct.stdout.trim() === head ? 'match' : 'other';
+    };
+    for (const ref of [`refs/archive/${runId}`, `refs/archive/${runId}.${head.slice(0, 12)}`]) {
+      const state = await stateOf(ref);
+      if (state === 'unknown') {
+        return { outcome: 'unknown', reason: 'git ref read failed' };
+      }
+      if (state === 'other') {
+        continue;
+      }
+      if (state === 'absent') {
+        const write = await runRemovalGitRead(executor, repositoryRoot, [
+          'update-ref', '--no-deref', '-m', 'fleet archive before worktree removal', ref, head, '0'.repeat(head.length),
+        ]);
+        if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
+          return { outcome: 'unknown', reason: 'git update-ref failed' };
+        }
+      }
+      return (await stateOf(ref)) === 'match'
+        ? { outcome: 'archived', ref }
+        : { outcome: 'unknown', reason: 'archive ref did not read back' };
     }
-    const back = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
-    if (back.exitCode !== 0 || back.stdout.trim() !== head) {
-      return { outcome: 'unknown', reason: 'archive ref did not read back' };
-    }
-    return { outcome: 'archived', ref };
+    return { outcome: 'unknown', reason: 'archive ref names are taken by other commits' };
   }
 
   /**

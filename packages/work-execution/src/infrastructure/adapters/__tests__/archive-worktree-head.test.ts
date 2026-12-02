@@ -128,6 +128,56 @@ describe('archiveWorktreeHead against real git', () => {
     expect(await r.git(['rev-parse', `refs/archive/run-01TEST.${second.slice(0, 12)}`])).toBe(second);
   });
 
+  it('a symbolic ref at the archive name is never followed: HEAD gets its own sibling ref, proven direct', async () => {
+    const r = await repo();
+    await r.git(['checkout', '-q', '-b', 'fleet/run-01TEST']);
+    await fs.writeFile(path.join(r.clone, 'b.txt'), 'b\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'work']);
+    const head = await r.git(['rev-parse', 'HEAD']);
+    // refs/archive/run-01TEST -> refs/heads/main (a symbolic ref at another commit)
+    await r.git(['symbolic-ref', 'refs/archive/run-01TEST', 'refs/heads/main']);
+    const main = await r.git(['rev-parse', 'refs/heads/main']);
+    const result = await r.archive(head, true);
+    expect(result).toEqual({ outcome: 'archived', ref: `refs/archive/run-01TEST.${head.slice(0, 12)}` });
+    expect(await r.git(['symbolic-ref', 'refs/archive/run-01TEST'])).toBe('refs/heads/main');
+    expect(await r.git(['rev-parse', 'refs/heads/main'])).toBe(main);
+    // a symbolic ref pointing AT head's own branch is still not accepted as the archive
+    await r.git(['symbolic-ref', '-d', 'refs/archive/run-01TEST']);
+    await r.git(['update-ref', '-d', `refs/archive/run-01TEST.${head.slice(0, 12)}`]);
+    await r.git(['symbolic-ref', 'refs/archive/run-01TEST', 'refs/heads/fleet/run-01TEST']);
+    const again = await r.archive(head, true);
+    expect(again).toEqual({ outcome: 'archived', ref: `refs/archive/run-01TEST.${head.slice(0, 12)}` });
+  });
+
+  it('an existing DIRECT sibling ref at HEAD is reused, not refused forever', async () => {
+    const r = await repo();
+    await r.git(['checkout', '-q', '-b', 'fleet/run-01TEST']);
+    await fs.writeFile(path.join(r.clone, 'b.txt'), 'b\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'work']);
+    const head = await r.git(['rev-parse', 'HEAD']);
+    await r.git(['update-ref', 'refs/archive/run-01TEST', 'refs/remotes/origin/main']); // taken by another commit
+    const sibling = `refs/archive/run-01TEST.${head.slice(0, 12)}`;
+    await r.git(['update-ref', sibling, head]);
+    expect(await r.archive(head, true)).toEqual({ outcome: 'archived', ref: sibling });
+    expect(await r.archive(head, true)).toEqual({ outcome: 'archived', ref: sibling });
+  });
+
+  it('a local branch or tag cannot shadow the qualified default ref', async () => {
+    const r = await repo();
+    await r.git(['checkout', '-q', '-b', 'fleet/run-01TEST']);
+    await fs.writeFile(path.join(r.clone, 'b.txt'), 'b\n');
+    await r.git(['add', '.']);
+    await r.git(['commit', '-qm', 'work']);
+    const head = await r.git(['rev-parse', 'HEAD']);
+    await r.git(['update-ref', 'refs/heads/origin/main', head]); // shadows `origin/main`
+    const result = await r.adapter.archiveWorktreeHead({
+      repositoryRoot: r.clone, runId: 'run-01TEST', head, defaultRef: 'refs/remotes/origin/main', writeRef: true, recordedHost: HOST,
+    });
+    expect(result).toMatchObject({ outcome: 'archived' });
+  });
+
   it('refuses a bad run id and an unknown commit, and writes nothing', async () => {
     const r = await repo();
     const head = await r.git(['rev-parse', 'HEAD']);

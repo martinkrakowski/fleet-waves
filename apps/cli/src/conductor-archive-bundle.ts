@@ -36,7 +36,7 @@ export async function archiveBundleProjects(
   }
   const projects: BundleArchiveProject[] = [];
   for (const profile of listed.profiles) {
-    const hosts = Object.keys(profile.clones).sort();
+    const hosts = Object.keys(profile.clones).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const hostName of hosts) {
       const clone = profile.clones[hostName];
       if (clone === undefined || typeof clone.path !== 'string' || clone.path === '') {

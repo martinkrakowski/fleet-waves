@@ -28,7 +28,7 @@ export interface BundleArchiveRefsDependencies {
   readonly journal: ArchiveBundleJournalPort;
   readonly attention?: ArchiveBundleAttentionPort;
   /** A short unique token (hex) per run, so two overlapping runs never share a partial file. */
-  readonly newNonce?: () => string;
+  readonly newNonce: () => string;
 }
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -93,7 +93,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       return { projectId: String(projectId), status: 'failed', step: 'project-id' };
     }
     const destinationDir = request.destination!.replace('<project>', projectId).replace(/\/+$/, '') || '/';
-    const nonce = (this.deps.newNonce?.() ?? Math.random().toString(16).slice(2, 12)).replace(/[^0-9a-f]/g, '').slice(0, 16) || '0';
+    const nonce = this.deps.newNonce().replace(/[^0-9a-f]/g, '').slice(0, 16) || '0';
     // The nonce is in the final name too: two runs of one day never share a file, so none can replace another.
     const finalName = `${projectId}-archive-${today}-${nonce}.bundle`;
     const partialName = `${finalName}.partial`;
@@ -131,32 +131,61 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
 
     // Prune only now: the new bundle verified and is in place.
+    const { pruned, pruneFailed } = await this.prune(project, destinationDir, finalName, request.retentionDays, today);
+    return { projectId, status: 'written', bundle: finalName, pruned, pruneFailed };
+  }
+
+  /**
+   * Delete this project's dated bundles older than the retention and its stale
+   * `.partial` files (dated at least two UTC days back, so older than 24 h).
+   * Counts what it deleted and what it could not.
+   */
+  private async prune(
+    project: BundleArchiveProject,
+    destinationDir: string,
+    keepName: string,
+    retentionDays: number,
+    today: string,
+  ): Promise<{ readonly pruned: number; readonly pruneFailed: number }> {
+    const { projectId } = project;
+    const base = { recordedHost: project.recordedHost };
+    const listed = await this.deps.bundles.listBundles({ ...base, destinationDir });
+    if (listed.outcome !== 'listed') {
+      return { pruned: 0, pruneFailed: 1 };
+    }
+    const stem = escapeRegex(projectId) + String.raw`-archive-(\d{4}-\d{2}-\d{2})(?:-[0-9a-f]+)?\.bundle`;
+    const bundlePattern = new RegExp(`^${stem}$`);
+    const partialPattern = new RegExp(`^${stem}\\.partial$`);
+    const todayMs = Date.parse(`${today}T00:00:00.000Z`);
     let pruned = 0;
     let pruneFailed = 0;
-    const listed = await bundles.listBundles({ ...base, destinationDir });
-    if (listed.outcome === 'listed') {
-      const pattern = new RegExp(`^${escapeRegex(projectId)}-archive-(\\d{4}-\\d{2}-\\d{2})(?:-[0-9a-f]+)?\\.bundle$`);
-      const cutoffMs = Date.parse(`${today}T00:00:00.000Z`) - request.retentionDays * DAY_MS;
-      for (const name of listed.names) {
-        const match = pattern.exec(name);
-        if (match === null || name === finalName) {
-          continue;
-        }
-        const ageMs = Date.parse(`${match[1]}T00:00:00.000Z`);
-        if (!Number.isFinite(ageMs) || ageMs >= cutoffMs) {
-          continue;
-        }
-        const deleted = await bundles.deleteBundle({ ...base, destinationDir, name });
-        if (deleted.outcome === 'done') {
-          pruned += 1;
-        } else {
-          pruneFailed += 1;
-        }
+    for (const name of listed.names) {
+      if (name === keepName) {
+        continue;
       }
-    } else {
-      pruneFailed += 1;
+      const bundle = bundlePattern.exec(name);
+      const partial = bundle === null ? partialPattern.exec(name) : null;
+      const match = bundle ?? partial;
+      if (match === null) {
+        continue;
+      }
+      const datedMs = Date.parse(`${match[1]}T00:00:00.000Z`);
+      const expired =
+        bundle !== null ? datedMs < todayMs - retentionDays * DAY_MS : datedMs + 2 * DAY_MS <= todayMs;
+      if (!Number.isFinite(datedMs) || !expired) {
+        continue;
+      }
+      const removal =
+        bundle !== null
+          ? this.deps.bundles.deleteBundle({ ...base, destinationDir, name })
+          : this.deps.bundles.discardPartial({ ...base, destinationDir, partialName: name });
+      if ((await removal).outcome === 'done') {
+        pruned += 1;
+      } else {
+        pruneFailed += 1;
+      }
     }
-    return { projectId, status: 'written', bundle: finalName, pruned, pruneFailed };
+    return { pruned, pruneFailed };
   }
 
   /** Journal the run and, on a failure, raise one attention item. Neither may throw. */

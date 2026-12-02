@@ -488,6 +488,28 @@ describe('the archive rule', () => {
     return h;
   };
 
+  it('names the ref the archive step actually wrote in the journal, sibling included, and asks against the qualified default ref', async () => {
+    const h = withState('merged', NOW);
+    const calls: unknown[] = [];
+    const original = h.workspace!.archiveWorktreeHead!;
+    h.workspace!.archiveWorktreeHead = async (request) => {
+      calls.push(request.defaultRef);
+      await original.call(h.workspace!, request);
+      return { outcome: 'archived', ref: `refs/archive/${RUN_1}.aaaaaaaaaaaa` };
+    };
+    await reap(h, { dryRun: false, nowIso: NOW });
+    expect(calls).toEqual(['refs/remotes/origin/main']);
+    expect(JSON.stringify(h.journal)).toContain(`archived refs/archive/${RUN_1}.aaaaaaaaaaaa`);
+  });
+
+  it('refuses an archived answer that names no archive ref', async () => {
+    const h = withState('merged', NOW);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: 'refs/heads/main' });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'archive-unknown' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
   it('a dry run never calls the archive step, so it writes no ref', async () => {
     const h = withState('merged', NOW);
     h.workspace!.archive = () => ({ outcome: 'archived', ref: 'x' });

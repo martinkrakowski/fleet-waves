@@ -1080,7 +1080,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
         repositoryRoot: clone.path,
         runId: run.runId,
         head: facts.head,
-        defaultRef: 'origin/main',
+        defaultRef: 'refs/remotes/origin/main',
         writeRef: mayArchive,
         recordedHost,
       }),
@@ -1092,7 +1092,12 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   }
   const archiveOutcome = readOutcomeOf(rawArchive);
   if (archiveOutcome === 'archived') {
-    archiveNote = `; archived refs/archive/${run.runId}`;
+    const writtenRef = readRefOf(rawArchive);
+    if (writtenRef === null) {
+      refused.push({ runId: run.runId, reason: 'archive-unknown' });
+      return;
+    }
+    archiveNote = `; archived ${writtenRef}`;
   } else if (archiveOutcome === 'unpublished') {
     refused.push({ runId: run.runId, reason: 'unpublished-work-recent' });
     return;
@@ -1223,6 +1228,19 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
 }
 
 /** The `outcome` of an adapter answer, or null when it is not a readable plain record. */
+/** The archive ref an `archived` answer names, only when it is under refs/archive/. */
+function readRefOf(raw: unknown): string | null {
+  try {
+    const snap = snapshotPlainDataRecord(raw);
+    const ref = snap === null ? null : snap['ref'];
+    return typeof ref === 'string' && ref.startsWith('refs/archive/') && ref.length <= 256 && !hasControlCharacter(ref)
+      ? ref
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function readOutcomeOf(raw: unknown): unknown {
   try {
     const snap = snapshotPlainDataRecord(raw);

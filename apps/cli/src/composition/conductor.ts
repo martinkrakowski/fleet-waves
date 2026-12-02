@@ -2,6 +2,7 @@
  * Conductor composition (SPLIT-2): builds the conductor object from the shared
  * root inputs; called by the CLI composition root.
  */
+import { randomBytes } from 'node:crypto';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 
@@ -538,6 +539,8 @@ export function composeConductor(input: ComposeConductorInput) {
       bundles: new ArchiveBundleAdapter({ executorForRecordedHost }),
       journal: new ArchiveBundleJournalAdapter({ stateDir }),
       attention: reaperAttention,
+      // A run token in each bundle's file name, so two runs of one day never share a file.
+      newNonce: () => randomBytes(5).toString('hex'),
     }),
     reaperFindingRepository,
     newUlid: conductorNewUlid,

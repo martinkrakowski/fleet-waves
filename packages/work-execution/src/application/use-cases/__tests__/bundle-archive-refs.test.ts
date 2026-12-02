@@ -119,6 +119,7 @@ describe('BundleArchiveRefsUseCase', () => {
       bundles: port,
       journal: { record: async () => { throw new Error('journal'); }, list: async () => [] },
       attention: { recordAttentionItem: async () => { throw new Error('attention'); } },
+      newNonce: () => 'ab',
     });
     const result = await useCase.bundleArchiveRefs(request({ projects: [project('a'), project('b')] }));
     expect(result).toMatchObject({ outcome: 'completed', projects: [{ status: 'failed' }, { status: 'written' }] });
@@ -152,6 +153,21 @@ describe('BundleArchiveRefsUseCase', () => {
     await useCase.bundleArchiveRefs(request());
     const names = vi.mocked(port.writePartial).mock.calls.map((c) => c[0].partialName);
     expect(new Set(names).size).toBe(2);
+  });
+
+  it('sweeps stale partial files (two UTC days back or more) of this project only, never today\'s or yesterday\'s', async () => {
+    const names = [
+      'fleet-v2-archive-2026-12-08-ab.bundle.partial', // two days back: swept
+      'fleet-v2-archive-2026-12-09-ab.bundle.partial', // yesterday: might be under 24 h, kept
+      'fleet-v2-archive-2026-12-10-zz.bundle.partial', // today: kept
+      'other-archive-2026-01-01-ab.bundle.partial', // another project
+    ];
+    const { port, calls } = fake({}, names);
+    const { useCase } = setup(port);
+    const result = await useCase.bundleArchiveRefs(request());
+    expect(calls.filter((c) => c === 'discard')).toHaveLength(1);
+    expect(vi.mocked(port.discardPartial).mock.calls.map((c) => c[0].partialName)).toEqual(['fleet-v2-archive-2026-12-08-ab.bundle.partial']);
+    expect(result).toMatchObject({ projects: [{ status: 'written', pruned: 1 }] });
   });
 
   it('refuses an unsafe project id without touching the host', async () => {
