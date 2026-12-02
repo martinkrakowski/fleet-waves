@@ -1142,7 +1142,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     const entries = await h.runJournal.listForRun(RUN_ID);
     expect(laneRunGateUnknown(entries, RUN_ID, HEAD12)).toMatchObject({ retry: 0, refused: true });
     // The refusal parks (resumable, visible), never waits forever and never mints a retry.
-    expect(await advance(h)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
+    expect(await advance(h)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'gate' });
     expect(h.gateRequests).toHaveLength(1);
 
     // A resume from that park grants one more gate run.
