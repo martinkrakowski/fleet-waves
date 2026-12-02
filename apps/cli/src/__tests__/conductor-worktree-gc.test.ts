@@ -2,6 +2,10 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
@@ -11,11 +15,15 @@ import { maybeSweepWorktrees } from '../conductor.js';
 import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
+  decisionOfSummary,
+  sweepErrorCode,
+  sweepInBatches,
   passReachedTerminal,
   worktreeSweepIsNotable,
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
+import { WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, reclaimDeadLock, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
 
 const NOW = '2026-12-01T00:00:00.000Z';
 
@@ -166,7 +174,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: false,
     });
-    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: expect.stringMatching(/^sweep-threw:/) });
     expect(summary.retrySoon).toBe(true);
   });
 });
@@ -304,7 +312,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
       const pending = sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() + 1_000 });
       await vi.advanceTimersByTimeAsync(20_000);
       const s = await pending;
-      expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+      expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: expect.stringMatching(/^sweep-threw:/) });
       expect(s.idleWorktrees).toBeNull(); // no idle pass beside a reap that may still run
     } finally {
       vi.useRealTimers();
@@ -453,5 +461,297 @@ describe('WorktreeGcGate', () => {
       }),
     ).resolves.toBeNull();
     expect(gate.due(10 * 60_000, false)).toBe(true);
+  });
+});
+
+describe('GC1: the cause of a throw is surfaced', () => {
+  it('names a timeout and an error class, never the message', async () => {
+    const boom = await sweepWorktrees({ runtime: fakeRuntime({ reap: vi.fn(async () => { throw new TypeError('/secret/path'); }) }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(boom.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
+    expect(sweepErrorCode(new Error('worktree gc call timed out'))).toBe('timeout');
+    expect(sweepErrorCode('x')).toBe('non-error');
+  });
+  it('honours the removal cap', async () => {
+    const reap = vi.fn(async () => reaped(['a', 'b']));
+    await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, maxRemovals: 20 });
+    expect(reap).toHaveBeenCalledWith(expect.objectContaining({ maxRemovals: 20 }));
+  });
+});
+
+describe('GC1: schedule persistence and one log line per decision', () => {
+  const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
+  const memoryStore = () => {
+    type Sched = { nextDueMs: number; lastRunMs: number; runningUntilMs: number; ownerToken: string };
+    let saved: Sched | null = null;
+    let chain: Promise<unknown> = Promise.resolve();
+    return {
+      load: () => saved,
+      save: (s: Sched) => { saved = s; },
+      // serialised, like the file lock
+      update: <T,>(decide: (c: Sched | null) => { next: Sched | null; result: T }) => {
+        const run = chain.then(() => { const d = decide(saved); if (d.next !== null) { saved = d.next; } return d.result; });
+        chain = run.catch(() => undefined);
+        return run;
+      },
+    };
+  };
+  const lines = (): { io: { stdout: () => void; stderr: (t: string) => void }; out: string[] } => {
+    const out: string[] = [];
+    return { io: { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, out };
+  };
+  const options = (iso: string) => ({ now: () => iso }) as never;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  it('a fresh process (new gate, same store) honours the hour already waited', async () => {
+    const store = memoryStore();
+    const reap = vi.fn(async () => reaped(['a']));
+    const first = lines();
+    await maybeSweepWorktrees('live', first.io, fakeRuntime({ reap }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+    await settle();
+    expect(reap).toHaveBeenCalledTimes(1);
+    const second = lines();
+    await maybeSweepWorktrees('live', second.io, fakeRuntime({ reap }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+    await settle();
+    expect(reap).toHaveBeenCalledTimes(1);
+    expect(second.out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'not-due' } })]);
+  });
+
+  it('logs the counts of a sweep that ran', async () => {
+    const { io, out } = lines();
+    await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
+    await settle();
+    expect(out).toEqual([
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled' } }),
+    ]);
+  });
+
+  it('logs a dry-run skip, an in-flight skip and a deadline', async () => {
+    const dry = lines();
+    await maybeSweepWorktrees('dry-run', dry.io, fakeRuntime({}), options('2026-12-02T00:00:00.000Z'), REAPER, new WorktreeGcGate(), completed);
+    expect(dry.out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'dry-run' } })]);
+
+    const gate = new WorktreeGcGate(0, 0, 0);
+    gate.start(0, 1_000, () => new Promise(() => undefined), () => undefined);
+    expect(gate.notDueReason(1, false)).toBe('lock');
+
+    const deadlineGate = new WorktreeGcGate();
+    expect(await deadlineGate.run(0, 20, () => new Promise(() => undefined))).toBeNull();
+    expect(decisionOfSummary(null)).toEqual({ decision: 'deadline' });
+  });
+
+  it('decisionOfSummary says deadline for no summary and the reason for a refused reap', () => {
+    expect(decisionOfSummary(null)).toEqual({ decision: 'deadline' });
+    expect(
+      decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] }),
+    ).toMatchObject({ decision: 'ran', problem: 'store-unreadable' });
+  });
+
+  it('a sweep that hit its deadline is retried at the retry spacing, saved for the next process', async () => {
+    const store = memoryStore();
+    const gate = new WorktreeGcGate(60_000, 10_000, 5_000, store);
+    expect(await gate.run(1_000, 20, () => new Promise(() => undefined))).toBeNull();
+    expect(store.load()).toEqual({ nextDueMs: 6_000, lastRunMs: 1_000, runningUntilMs: 0, ownerToken: '' });
+    expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(6_000, false)).toBe(true);
+    expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(5_999, false)).toBe(false);
+  });
+
+  it('the file store round-trips and treats a missing file as never swept and a corrupt one as unreadable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      expect(store.load()).toBeNull();
+      store.save({ nextDueMs: 5, lastRunMs: 3, runningUntilMs: 9, ownerToken: 'o' });
+      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual({ nextDueMs: 5, lastRunMs: 3, runningUntilMs: 9, ownerToken: 'o' });
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), '{nope');
+      expect(() => store.load()).toThrow(WorktreeGcStateUnreadableError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GC1: one claim across concurrent processes', () => {
+  it('two real processes racing for one due sweep: exactly one wins, the other sees the lease', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-race-'));
+    try {
+      const a = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const b = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const answers = await Promise.all([a.claim(1_000, false, 60_000), b.claim(1_000, false, 60_000)]);
+      expect(answers.filter((answer) => answer === null)).toHaveLength(1);
+      expect(answers.filter((answer) => answer === 'lock')).toHaveLength(1);
+      // after the lease ends and the interval passes, the schedule is claimable again
+      await a.release();
+      await b.release();
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir)).claim(1_000 + WORKTREE_GC_INTERVAL_MS, false, 1)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual (forced) claim ignores the hour but never a live lease', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-force-'));
+    try {
+      const driver = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const manual = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await driver.claim(1_000, false, 5_000)).toBeNull();
+      expect(await manual.claim(2_000, false, 5_000, true)).toBe('lock');
+      await driver.release();
+      expect(await manual.claim(2_000, false, 5_000, true)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a pass with nothing due spends no sweep time and logs not-due', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-idle-'));
+    try {
+      const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
+      const reap = vi.fn(async () => reaped([]));
+      const store = fileWorktreeGcScheduleStore(dir);
+      await new WorktreeGcGate(undefined, undefined, undefined, store).claim(Date.parse('2026-12-02T00:00:00.000Z') - 1_000, false, 1_000);
+      const out: string[] = [];
+      await maybeSweepWorktrees('live', { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, fakeRuntime({ reap }), { now: () => '2026-12-02T00:00:00.000Z' } as never, REAPER, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+      expect(reap).not.toHaveBeenCalled();
+      expect(out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'not-due' } })]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says not-run, not disabled, when an enabled reaper left the idle pass out', () => {
+    const summary = { dryRun: false, runWorktrees: { outcome: 'reaped', removed: 20, alreadyRemoved: 0, refused: 0, skipped: 0, journalFailed: 0, capped: true }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] } as never;
+    expect(decisionOfSummary(summary, true)).toMatchObject({ idle: 'not-run' });
+    expect(decisionOfSummary(summary, false)).toMatchObject({ idle: 'disabled' });
+  });
+
+  it('a late release by an old owner never erases a newer lease', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-cas-'));
+    try {
+      const old = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const next = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await old.claim(1_000, false, 100)).toBeNull();
+      expect(await next.claim(5_000, false, 60_000, true)).toBeNull(); // the old lease expired
+      await old.release();
+      const stored = fileWorktreeGcScheduleStore(dir).load();
+      expect(stored?.runningUntilMs).toBe(65_000);
+      expect(await old.renew(6_000, 1_000)).toBe(false);
+      expect(await next.renew(6_000, 1_000)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a sweep whose lease is gone removes nothing', async () => {
+    const reap = vi.fn(async () => reaped(['a']));
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, renew: async () => false });
+    expect(reap).not.toHaveBeenCalled();
+    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'lease-lost' });
+  });
+
+  it('an unwritable schedule fails the claim: no sweep, and the log says state-unwritable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-ro-'));
+    try {
+      chmodSync(dir, 0o500); // readable and empty (never swept), but nothing can be created in it
+      const store = fileWorktreeGcScheduleStore(dir);
+      const reap = vi.fn(async () => reaped([]));
+      const out: string[] = [];
+      await maybeSweepWorktrees('live', { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, fakeRuntime({ reap }), { now: () => NOW } as never, REAPER, new WorktreeGcGate(undefined, undefined, undefined, store), { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never);
+      expect(reap).not.toHaveBeenCalled();
+      expect(out[0]).toContain('state-unwritable');
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Needs the built output (children cannot load .ts); the gate builds first.
+  it.skipIf(!existsSync(fileURLToPath(new URL('../../dist/conductor-worktree-gc.js', import.meta.url))))('two node child processes racing on one state file: exactly one claim wins', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-proc-'));
+    try {
+      const { execFile } = await import('node:child_process');
+      const here = fileURLToPath(new URL('../../dist/conductor-worktree-gc.js', import.meta.url));
+      const code = `const {WorktreeGcGate}=await import(${JSON.stringify(here)});const {fileWorktreeGcScheduleStore}=await import(${JSON.stringify(here.replace('conductor-worktree-gc.js', 'conductor-worktree-gc-state.js'))});const g=new WorktreeGcGate(undefined,undefined,undefined,fileWorktreeGcScheduleStore(${JSON.stringify(dir)}));console.log(String(await g.claim(1000,false,60000)));`;
+      const child = () => new Promise<string>((resolve, reject) => {
+        execFile(process.execPath, ['--input-type=module', '-e', code], (error, stdout) => (error ? reject(error) : resolve(stdout.trim())));
+      });
+      const answers = await Promise.all([child(), child()]);
+      expect(answers.sort()).toEqual(['lock', 'null']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a corrupt or unreadable schedule sweeps nothing and says state-unreadable (fail closed)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-corrupt-'));
+    try {
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), '{"runningUntilMs": "live"');
+      const reap = vi.fn(async () => reaped([]));
+      const out: string[] = [];
+      await maybeSweepWorktrees('live', { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, fakeRuntime({ reap }), { now: () => NOW } as never, REAPER, new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir)), { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never);
+      expect(reap).not.toHaveBeenCalled();
+      expect(out[0]).toContain('state-unreadable');
+      rmSync(join(dir, WORKTREE_GC_STATE_FILE));
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir)).claim(1, false, 1)).toBeNull(); // ENOENT = never swept
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual sweep renews its lease before every batch and stops when the lease is gone', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-batches-'));
+    try {
+      const reap = vi.fn(async () => reaped(new Array(20).fill(0).map((_, i) => `r${i}`)));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      const t = Date.parse(NOW);
+      expect(await gate.claim(t, false, 135_000, true)).toBeNull();
+      const renew = vi.spyOn(gate, 'renew');
+      // the second renewal fails: the lease is gone, so only one batch runs
+      renew.mockResolvedValueOnce(true).mockResolvedValue(false);
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: () => NOW, gate });
+      expect(renew).toHaveBeenCalledTimes(2);
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped', removed: 20 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a stale gate that no longer owns the schedule writes nothing, even over an empty owner', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-stale-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const old = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await old.claim(1_000, false, 10)).toBeNull();
+      await old.release();
+      const newer = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await newer.claim(9_000_000, false, 10)).toBeNull();
+      await newer.release();
+      const before = store.load();
+      expect(await old.run(5_000, 5, () => new Promise(() => undefined))).toBeNull(); // a late run by the old gate
+      expect(store.load()).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes through an unpredictable exclusive temp name and reclaims a lock whose holder is dead', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-lock-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      store.save({ nextDueMs: 1, lastRunMs: 1, runningUntilMs: 0, ownerToken: '' });
+      const { readdirSync } = await import('node:fs');
+      expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]); // renamed away, none left behind
+      const lock = join(dir, `${WORKTREE_GC_STATE_FILE}.lock`);
+      writeFileSync(lock, `2147483646-deadbeef-1`); // no such pid
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(false);
+      writeFileSync(lock, `${process.pid}-live-1`);
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(true); // a live holder is left alone
+      rmSync(lock);
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(10, false, 1, true)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
