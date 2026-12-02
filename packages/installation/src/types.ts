@@ -351,6 +351,16 @@ export interface ConductorReaperDiskPolicy {
   readonly clearFreePercent?: number;
 }
 
+/**
+ * The v2 `policy.conductor.reaper.archive` block as written: the nightly off-disk
+ * bundle of each project's `refs/archive/*`. `destination` is an absolute directory
+ * (a `<project>` token is replaced by the project id); with none the bundle is off.
+ */
+export interface ConductorReaperArchivePolicy {
+  readonly destination?: string;
+  readonly retentionDays?: number;
+}
+
 /** The v2 `policy.conductor.reaper` section as written; only `enabled` is required. */
 export interface ConductorReaperPolicy {
   readonly enabled: boolean;
@@ -360,6 +370,7 @@ export interface ConductorReaperPolicy {
   readonly repairs?: ConductorReaperRepairs;
   readonly worktrees?: ConductorReaperWorktreePolicy;
   readonly disk?: ConductorReaperDiskPolicy;
+  readonly archive?: ConductorReaperArchivePolicy;
 }
 
 /**
@@ -428,6 +439,12 @@ export interface ResolvedConductorReaperDiskPolicy {
   readonly clearFreePercent: number;
 }
 
+/** The effective `policy.conductor.reaper.archive` block; a null destination means the nightly bundle is off. */
+export interface ResolvedConductorReaperArchivePolicy {
+  readonly destination: string | null;
+  readonly retentionDays: number;
+}
+
 /** The effective reaper policy: every field present. */
 export interface ResolvedConductorReaperPolicy {
   readonly enabled: boolean;
@@ -437,6 +454,7 @@ export interface ResolvedConductorReaperPolicy {
   readonly repairs: Readonly<Record<ConductorReaperRepairKind, boolean>>;
   readonly worktrees: ResolvedConductorReaperWorktreePolicy;
   readonly disk: ResolvedConductorReaperDiskPolicy;
+  readonly archive: ResolvedConductorReaperArchivePolicy;
 }
 
 /** The effective conductor policy: every field present (`resolveConductorPolicy`). */

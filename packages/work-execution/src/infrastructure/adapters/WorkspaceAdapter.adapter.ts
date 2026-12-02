@@ -53,6 +53,8 @@ import type {
   CommitLaneOutputResult,
   InspectWorktreeForRemovalRequest,
   InspectWorktreeForRemovalResult,
+  ArchiveWorktreeHeadRequest,
+  ArchiveWorktreeHeadResult,
   ListWorktreesRequest,
   ListWorktreesResult,
   PrepareLaneWorktreeRequest,
@@ -2754,6 +2756,134 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'locked' };
     }
     return null;
+  }
+
+  /**
+   * Archive a worktree's HEAD ahead of its removal. Reads are hardened
+   * (no network, no hooks); the one write is `update-ref refs/archive/<runId>
+   * <head>`, which is read back and must equal HEAD before the answer is
+   * `archived`. A HEAD reachable from the default branch, or whose commits
+   * all have patch-equivalents there (`git cherry` prints no `+`), needs no ref.
+   */
+  async archiveWorktreeHead(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const repositoryRoot = snap?.['repositoryRoot'];
+    const runId = snap?.['runId'];
+    const head = snap?.['head'];
+    const defaultRef = snap?.['defaultRef'];
+    const writeRef = snap?.['writeRef'];
+    if (
+      snap === null ||
+      !isBoundedAbsolutePath(repositoryRoot) ||
+      typeof runId !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) ||
+      runId.includes('..') ||
+      runId.endsWith('.lock') ||
+      !isCommitSha(head) ||
+      typeof defaultRef !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(defaultRef) ||
+      typeof writeRef !== 'boolean'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the archive' };
+    }
+    const exists = await runRemovalGitRead(executor, repositoryRoot, ['cat-file', '-e', `${head}^{commit}`]);
+    if (exists.exitCode === null || exists.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git cat-file never answered' };
+    }
+    if (exists.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'unknown-commit' };
+    }
+    const ancestor = await runRemovalGitRead(executor, repositoryRoot, ['merge-base', '--is-ancestor', head, defaultRef]);
+    if (ancestor.exitCode === null || ancestor.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git merge-base never answered' };
+    }
+    if (ancestor.exitCode === 0) {
+      return { outcome: 'published' };
+    }
+    if (ancestor.exitCode !== 1) {
+      return { outcome: 'unknown', reason: 'git merge-base failed' };
+    }
+    const cherry = await runRemovalGitRead(executor, repositoryRoot, ['cherry', defaultRef, head]);
+    if (cherry.exitCode === null || cherry.error !== undefined || cherry.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git cherry failed' };
+    }
+    // `git cherry` ignores merge commits (a conflict resolution lives in one),
+    // so a HEAD carrying any merge the default branch lacks is never patch-equivalent.
+    const merges = await runRemovalGitRead(executor, repositoryRoot, ['rev-list', '--merges', '--max-count=1', head, `^${defaultRef}`]);
+    if (merges.exitCode === null || merges.error !== undefined || merges.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git rev-list failed' };
+    }
+    if (merges.stdout.trim() === '' && !cherry.stdout.split('\n').some((line) => line.startsWith('+'))) {
+      return { outcome: 'patch-equivalent' };
+    }
+    if (!writeRef) {
+      return { outcome: 'unpublished' };
+    }
+    return await this.writeArchiveRef(executor, repositoryRoot, runId, head);
+  }
+
+  /**
+   * Write `refs/archive/<runId>` at HEAD without ever overwriting or following
+   * anything: a symbolic ref or a ref at another HEAD at that name is left
+   * as it is and HEAD gets its own sibling ref `.<head12>`; a DIRECT ref already
+   * at HEAD is reused. The answer is `archived` only when the chosen ref reads
+   * back as a direct ref to HEAD.
+   */
+  private async writeArchiveRef(
+    executor: CommandExecutorPort,
+    repositoryRoot: string,
+    runId: string,
+    head: string,
+  ): Promise<ArchiveWorktreeHeadResult> {
+    const stateOf = async (ref: string): Promise<'absent' | 'match' | 'other' | 'unknown'> => {
+      const symbolic = await runRemovalGitRead(executor, repositoryRoot, ['symbolic-ref', '-q', ref]);
+      if (symbolic.exitCode === null || symbolic.error !== undefined || symbolic.exitCode > 1) {
+        return 'unknown';
+      }
+      if (symbolic.exitCode === 0) {
+        return 'other';
+      }
+      const direct = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
+      if (direct.exitCode === null || direct.error !== undefined || direct.exitCode > 1) {
+        return 'unknown';
+      }
+      if (direct.exitCode === 1) {
+        return 'absent';
+      }
+      return direct.stdout.trim() === head ? 'match' : 'other';
+    };
+    for (const ref of [`refs/archive/${runId}`, `refs/archive/${runId}.${head.slice(0, 12)}`]) {
+      const state = await stateOf(ref);
+      if (state === 'unknown') {
+        return { outcome: 'unknown', reason: 'git ref read failed' };
+      }
+      if (state === 'other') {
+        continue;
+      }
+      if (state === 'absent') {
+        const write = await runRemovalGitRead(executor, repositoryRoot, [
+          'update-ref', '--no-deref', '-m', 'fleet archive before worktree removal', ref, head, '0'.repeat(head.length),
+        ]);
+        if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
+          return { outcome: 'unknown', reason: 'git update-ref failed' };
+        }
+      }
+      return (await stateOf(ref)) === 'match'
+        ? { outcome: 'archived', ref }
+        : { outcome: 'unknown', reason: 'archive ref did not read back' };
+    }
+    return { outcome: 'unknown', reason: 'archive ref names are taken by other commits' };
   }
 
   /**

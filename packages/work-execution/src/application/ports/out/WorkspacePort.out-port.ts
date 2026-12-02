@@ -347,6 +347,39 @@ export interface VerifySavedPatchRequest {
 }
 
 /**
+ * The request to archive one worktree's HEAD before the worktree is removed:
+ * decide whether the HEAD is already published or patch-equivalent to the
+ * default branch, and otherwise write `refs/archive/<runId>` in the main
+ * clone pointing at it.
+ */
+export interface ArchiveWorktreeHeadRequest {
+  /** The registered clone the worktree belongs to (absolute, normalised). */
+  readonly repositoryRoot: string;
+  /** The run id the archive ref is named for; ref-safe characters only. */
+  readonly runId: string;
+  /** The HEAD the caller read (40+ lowercase hex); the archive ref points exactly here. */
+  readonly head: string;
+  /** The remote-tracking default branch, e.g. `origin/main`. */
+  readonly defaultRef: string;
+  /** False: only classify; write no ref (the caller is not yet sure the removal is allowed). */
+  readonly writeRef: boolean;
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type ArchiveWorktreeHeadResult =
+  /** HEAD is reachable from the default branch: nothing to archive. */
+  | { readonly outcome: 'published' }
+  /** Every commit of HEAD has a patch-equivalent on the default branch (`git cherry` shows no `+`). */
+  | { readonly outcome: 'patch-equivalent' }
+  /** Unpublished work, and `refs/archive/<runId>` now points at HEAD (verified). */
+  | { readonly outcome: 'archived'; readonly ref: string }
+  /** Unpublished work and `writeRef` was false: nothing written. */
+  | { readonly outcome: 'unpublished' }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'unknown-commit' }
+  /** The executor did not answer, or a command failed: nothing may be assumed archived. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
  * KW2 (D18): the request to list one registered clone's worktrees. The read
  * runs on the recorded host's executor. A clone that is not registered is
  * never read (D18: no host-wide scan, no unregistered repository).
@@ -580,6 +613,13 @@ export interface WorkspacePort {
    * answer. The branch is always kept.
    */
   removeWorktree?(request: RemoveWorktreeRequest): Promise<RemoveWorktreeResult>;
+
+  /**
+   * Before a removal: classify the worktree's HEAD against the default branch
+   * and, for unpublished work, write `refs/archive/<runId>` in the main clone.
+   * It only ever creates or re-verifies that one ref.
+   */
+  archiveWorktreeHead?(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult>;
 
   /**
    * KW2 (D18): list one registered clone's worktrees. Read-only: it never

@@ -32,6 +32,7 @@ import type {
   ProjectPrepareArgvInvalidReason,
   ProjectPrepareArgvRead,
   ResolvedConductorPolicy,
+  ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
   ResolvedConductorReaperPolicy,
   ResolvedConductorReaperWorktreePolicy,
@@ -45,6 +46,7 @@ import {
   BOARD_KEYS,
   CHAIN_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -675,6 +677,24 @@ export const CONDUCTOR_REAPER_WORKTREE_BOUNDS: Readonly<
   passBudgetSeconds: Object.freeze({ min: 1, max: 3600 }),
 });
 
+/** Inclusive integer bounds for `policy.conductor.reaper.archive`. */
+export const CONDUCTOR_REAPER_ARCHIVE_BOUNDS: Readonly<
+  Record<string, Readonly<{ min: number; max: number }>>
+> = Object.freeze({
+  retentionDays: Object.freeze({ min: 1, max: 3650 }),
+});
+
+/** The bundle destination rule: an absolute directory with no NUL, no `..` segment, at most 4096 characters. */
+export function isArchiveDestination(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.startsWith('/') &&
+    value.length <= 4096 &&
+    !value.includes('\0') &&
+    !value.split('/').includes('..')
+  );
+}
+
 /** Inclusive integer bounds for `policy.conductor.reaper.disk` (KWp; the plan fixes none). */
 export const CONDUCTOR_REAPER_DISK_BOUNDS: Readonly<
   Record<string, Readonly<{ min: number; max: number }>>
@@ -745,6 +765,31 @@ function readConductorWorktrees(
   });
 }
 
+function freshDefaultConductorArchive(): ResolvedConductorReaperArchivePolicy {
+  return Object.freeze({ destination: null, retentionDays: 30 });
+}
+
+function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePolicy | undefined {
+  if (!isPlainRecord(value) || hasUnknownKeys(value, CONDUCTOR_REAPER_ARCHIVE_KEYS)) {
+    return undefined;
+  }
+  const destination = readOwnDataProperty(value, 'destination');
+  if (Object.hasOwn(value, 'destination') && !isArchiveDestination(destination)) {
+    return undefined;
+  }
+  const retentionDays = readBoundedInteger(
+    readOwnDataProperty(value, 'retentionDays'),
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.retentionDays,
+  );
+  if (Object.hasOwn(value, 'retentionDays') && retentionDays === undefined) {
+    return undefined;
+  }
+  return Object.freeze({
+    destination: typeof destination === 'string' ? destination : null,
+    retentionDays: retentionDays ?? 30,
+  });
+}
+
 function readConductorDisk(value: unknown): ResolvedConductorReaperDiskPolicy | undefined {
   if (!isPlainRecord(value) || hasUnknownKeys(value, CONDUCTOR_REAPER_DISK_KEYS)) {
     return undefined;
@@ -807,6 +852,7 @@ function freshDefaultConductorReaper(): ResolvedConductorReaperPolicy {
     repairs: freshDefaultConductorRepairs(),
     worktrees: freshDefaultConductorWorktrees(),
     disk: freshDefaultConductorDisk(),
+    archive: freshDefaultConductorArchive(),
   });
 }
 
@@ -922,6 +968,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
         return freshDefaultConductorPolicy();
       }
     }
+    let archive: ResolvedConductorReaperArchivePolicy | undefined;
+    if (Object.hasOwn(reaperValue, 'archive')) {
+      archive = readConductorArchive(readOwnDataProperty(reaperValue, 'archive'));
+      if (archive === undefined) {
+        return freshDefaultConductorPolicy();
+      }
+    }
     reaper = Object.freeze({
       enabled: reaperEnabled,
       intervalMinutes: intervalMinutes ?? 10,
@@ -930,6 +983,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
       repairs: repairs ?? freshDefaultConductorRepairs(),
       worktrees: worktrees ?? freshDefaultConductorWorktrees(),
       disk: disk ?? freshDefaultConductorDisk(),
+      archive: archive ?? freshDefaultConductorArchive(),
     });
   }
   return Object.freeze({

@@ -18,6 +18,7 @@ import type {
   ChainsSection,
   ClaimTriageSettings,
   ConductorPolicy,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   CiRunnerSlotSection,
@@ -392,6 +393,7 @@ export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReap
   'repairs',
   'worktrees',
   'disk',
+  'archive',
 ]);
 
 /** Repair kinds in canonical order; the first four are record-only (D14); `merged-worktree` and
@@ -412,6 +414,9 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
     'maxRemovalsPerPass',
     'passBudgetSeconds',
   ]);
+
+export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
+  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays']);
 
 export const CONDUCTOR_REAPER_DISK_KEYS: readonly string[] =
   freezeKeys<ConductorReaperDiskPolicy>()(['minFreePercent', 'clearFreePercent']);

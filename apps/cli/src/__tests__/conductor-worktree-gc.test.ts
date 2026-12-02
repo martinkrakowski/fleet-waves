@@ -34,6 +34,7 @@ const REAPER: ResolvedConductorReaperPolicy = {
   },
   worktrees: { retentionHours: 168, maxRemovalsPerPass: 10, passBudgetSeconds: 120 },
   disk: { minFreePercent: 15, clearFreePercent: 20 },
+  archive: { destination: null, retentionDays: 30 },
 };
 
 function reaped(removed: string[], refused: string[] = []) {
