@@ -1858,7 +1858,7 @@ export function maybeBundleArchive(
         runArchiveBundle({ runtime, archive: reaper.archive, nowIso: nowIsoOf(options), deadlineAtMs }),
       (result) => {
         // Quiet on success; one line when a project failed or the run did.
-        const failed = result === null || result.outcome !== 'completed' || result.projects.some((p) => p.status === 'failed' || p.status === 'skipped');
+        const failed = result === null || result.outcome !== 'completed' || result.projects.some((p) => p.status === 'failed' || (p.status === 'skipped' && p.reason !== 'excluded'));
         if (failed) {
           io.stderr(`${JSON.stringify({ archiveBundle: result ?? 'failed' })}\n`);
         }
@@ -2617,7 +2617,7 @@ async function worktreesCommand(
     const result = await runArchiveBundle({ runtime, archive, nowIso: nowIsoOf(options) });
     io.stdout(`${JSON.stringify(result)}\n`);
     return result.outcome === 'completed' &&
-      result.projects.every((p) => p.status !== 'failed' && p.status !== 'skipped' && !(p.status === 'written' && p.pruneFailed > 0))
+      result.projects.every((p) => p.status !== 'failed' && (p.status !== 'skipped' || p.reason === 'excluded') && !(p.status === 'written' && p.pruneFailed > 0))
       ? 0
       : 1;
   }

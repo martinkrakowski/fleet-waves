@@ -416,7 +416,7 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
   ]);
 
 export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
-  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays']);
+  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays', 'excludeProjects']);
 
 export const CONDUCTOR_REAPER_DISK_KEYS: readonly string[] =
   freezeKeys<ConductorReaperDiskPolicy>()(['minFreePercent', 'clearFreePercent']);

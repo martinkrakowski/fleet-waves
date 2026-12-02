@@ -32,7 +32,7 @@ function runtimeWith(bundle: ReturnType<typeof vi.fn>): FleetCliRuntime {
 }
 
 const REAPER = (destination: string | null) =>
-  ({ archive: { destination, retentionDays: 30 } }) as unknown as ResolvedConductorReaperPolicy;
+  ({ archive: { destination, retentionDays: 30, excludeProjects: [] } }) as unknown as ResolvedConductorReaperPolicy;
 
 describe('ArchiveBundleGate', () => {
   it('runs once a UTC day, only after the run hour, and not again the same day', async () => {
@@ -81,6 +81,22 @@ describe('archive bundle wiring', () => {
     ]);
   });
 
+  it('fills the clone host block from the installation so an ssh host confirms (alias and runner port)', async () => {
+    const runtime = runtimeWith(vi.fn());
+    (runtime as unknown as { installation: unknown }).installation = {
+      schemaVersion: 2,
+      hosts: {
+        solstice: { transport: 'ssh', sshAlias: 'sol', runner: { kind: 'opencode', port: 4166 } },
+        alpha: { transport: 'local' },
+      },
+    };
+    const projects = await archiveBundleProjects(runtime);
+    expect(projects).toEqual([
+      expect.objectContaining({ recordedHost: expect.objectContaining({ hostName: 'alpha', host: null, kind: 'opencode', remotePort: null }) }),
+      expect.objectContaining({ recordedHost: expect.objectContaining({ hostName: 'solstice', host: 'sol', kind: 'opencode', remotePort: 4166 }) }),
+    ]);
+  });
+
   it('an unreadable profile list is an unknown run that retries, never an empty success', async () => {
     const runtime = runtimeWith(vi.fn());
     (runtime.coordination as unknown as { listProjectProfiles: unknown }).listProjectProfiles = {
@@ -88,7 +104,7 @@ describe('archive bundle wiring', () => {
     };
     const bundle = vi.fn();
     (runtime.conductor as unknown as { bundleArchiveRefs: unknown }).bundleArchiveRefs = { bundleArchiveRefs: bundle };
-    const result = await runArchiveBundle({ runtime, archive: { destination: '/d', retentionDays: 30 }, nowIso: '2026-12-10T08:00:00.000Z' });
+    const result = await runArchiveBundle({ runtime, archive: { destination: '/d', retentionDays: 30, excludeProjects: [] }, nowIso: '2026-12-10T08:00:00.000Z' });
     expect(result).toEqual({ outcome: 'unknown' });
     expect(bundle).not.toHaveBeenCalled();
     expect(archiveBundleNeedsRetry(result)).toBe(true);
@@ -96,8 +112,8 @@ describe('archive bundle wiring', () => {
 
   it('hands the policy destination and retention to the use case', async () => {
     const bundle = vi.fn(async () => done);
-    await runArchiveBundle({ runtime: runtimeWith(bundle), archive: { destination: '/d/<project>', retentionDays: 30 }, nowIso: '2026-12-10T08:00:00.000Z' });
-    expect(bundle).toHaveBeenCalledWith(expect.objectContaining({ destination: '/d/<project>', retentionDays: 30 }));
+    await runArchiveBundle({ runtime: runtimeWith(bundle), archive: { destination: '/d/<project>', retentionDays: 30, excludeProjects: [] }, nowIso: '2026-12-10T08:00:00.000Z' });
+    expect(bundle).toHaveBeenCalledWith(expect.objectContaining({ destination: '/d/<project>', retentionDays: 30, excludeProjects: [] }));
   });
 
   it('a live driver with a destination starts the run detached; a dry-run driver or no destination starts nothing', async () => {

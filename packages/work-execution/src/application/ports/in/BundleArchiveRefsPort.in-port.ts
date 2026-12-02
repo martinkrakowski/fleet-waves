@@ -25,6 +25,8 @@ export interface BundleArchiveRefsRequest {
   /** Default `origin/main`. */
   readonly defaultRef?: string;
   readonly nowIso: string;
+  /** Project ids to leave out: reported skipped (`excluded`), no command run for them. */
+  readonly excludeProjects?: readonly string[];
   /** Epoch ms after which no further project starts. */
   readonly deadlineAtMs?: number;
 }
@@ -32,8 +34,8 @@ export interface BundleArchiveRefsRequest {
 export type BundleArchiveProjectOutcome =
   | { readonly projectId: string; readonly status: 'written'; readonly bundle: string; readonly pruned: number; readonly pruneFailed: number }
   | { readonly projectId: string; readonly status: 'nothing-to-bundle' }
-  | { readonly projectId: string; readonly status: 'failed'; readonly step: string }
-  | { readonly projectId: string; readonly status: 'skipped'; readonly reason: 'deadline' };
+  | { readonly projectId: string; readonly status: 'failed'; readonly step: string; readonly reason?: string }
+  | { readonly projectId: string; readonly status: 'skipped'; readonly reason: 'deadline' | 'excluded' };
 
 export type BundleArchiveRefsResult =
   | { readonly outcome: 'completed'; readonly projects: readonly BundleArchiveProjectOutcome[] }

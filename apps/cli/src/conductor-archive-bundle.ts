@@ -12,6 +12,7 @@
 
 import type { ResolvedConductorReaperArchivePolicy } from '@fleet/installation';
 import type { BundleArchiveProject, BundleArchiveRefsResult } from '@fleet/work-execution';
+import type { AttemptRunnerRecord } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 
 /** UTC hour after which a day's bundle may run (about 01:00 US Eastern). */
@@ -20,6 +21,23 @@ export const ARCHIVE_BUNDLE_RUN_HOUR_UTC = 6;
 export const ARCHIVE_BUNDLE_DEADLINE_MS = 30 * 60 * 1000;
 /** A failed run is retried after this long. */
 export const ARCHIVE_BUNDLE_RETRY_MS = 60 * 60 * 1000;
+
+/**
+ * The routing block for a clone's host. The executor resolver confirms a
+ * recorded host against the installation (kind, ssh alias, runner port), and a
+ * block that names only the host name fails that confirmation for every ssh
+ * host (every project then failed at "write" with no executor). So the block
+ * is filled from the installation's own host entry; a host the installation
+ * does not know keeps the bare block and is refused by the resolver, by name.
+ */
+export function cloneHostBlock(runtime: FleetCliRuntime, hostName: string): AttemptRunnerRecord {
+  const installation = runtime.installation;
+  const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
+  const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
+  const kind = spec?.runner?.kind ?? 'opencode';
+  const port = kind === 'agy' ? null : (spec?.runner?.port ?? null);
+  return { kind, remotePort: port, host: alias === '' ? null : alias, hostName, agent: null, model: null, variant: null };
+}
 
 /**
  * One entry per registered clone of every active project, so no clone's
@@ -45,7 +63,7 @@ export async function archiveBundleProjects(
       projects.push({
         projectId: hosts.length === 1 ? profile.projectId : `${profile.projectId}-${hostName}`,
         repositoryRoot: clone.path,
-        recordedHost: { kind: 'opencode', remotePort: null, host: null, hostName, agent: null, model: null, variant: null },
+        recordedHost: cloneHostBlock(runtime, hostName),
       });
     }
   }
@@ -70,6 +88,7 @@ export async function runArchiveBundle(input: ArchiveBundleRunInput): Promise<Bu
       projects,
       destination: input.archive.destination,
       retentionDays: input.archive.retentionDays,
+      excludeProjects: input.archive.excludeProjects,
       nowIso: input.nowIso,
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     });
@@ -86,7 +105,7 @@ export function archiveBundleNeedsRetry(result: Awaited<ReturnType<typeof runArc
   if (result.outcome === 'off') {
     return false;
   }
-  return result.projects.some((p) => p.status === 'failed' || p.status === 'skipped' || (p.status === 'written' && p.pruneFailed > 0));
+  return result.projects.some((p) => p.status === 'failed' || (p.status === 'skipped' && p.reason !== 'excluded') || (p.status === 'written' && p.pruneFailed > 0));
 }
 
 /** The UTC day gate: one run a day after the run hour, one in flight, retry after an hour on failure. */

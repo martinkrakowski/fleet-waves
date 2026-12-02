@@ -34,6 +34,11 @@ export interface BundleArchiveRefsDependencies {
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** An adapter reason is a short code; anything else is dropped so no path or output is journalled. */
+function reasonCode(reason: string | undefined): string {
+  return typeof reason === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(reason) ? reason : 'unspecified';
+}
+
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -65,6 +70,12 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
     const projects: BundleArchiveProjectOutcome[] = [];
     for (const project of request.projects) {
+      if (typeof project?.projectId === 'string' && request.excludeProjects?.includes(project.projectId) === true) {
+        const excluded: BundleArchiveProjectOutcome = { projectId: project.projectId, status: 'skipped', reason: 'excluded' };
+        projects.push(excluded);
+        await this.record(excluded, request.nowIso);
+        continue;
+      }
       if (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs) {
         const skipped: BundleArchiveProjectOutcome = { projectId: String(project?.projectId), status: 'skipped', reason: 'deadline' };
         projects.push(skipped);
@@ -114,7 +125,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
     if (written.outcome !== 'written') {
       await bundles.discardPartial({ ...base, destinationDir, partialName });
-      return { projectId, status: 'failed', step: 'write' };
+      return { projectId, status: 'failed', step: 'write', reason: reasonCode(written.reason) };
     }
     const verified = await bundles.verifyPartial({
       ...base,
@@ -124,12 +135,17 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     });
     if (verified.outcome !== 'verified') {
       await bundles.discardPartial({ ...base, destinationDir, partialName });
-      return { projectId, status: 'failed', step: 'verify' };
+      return {
+        projectId,
+        status: 'failed',
+        step: 'verify',
+        reason: reasonCode(verified.outcome === 'unknown' ? verified.reason : verified.outcome),
+      };
     }
     const published = await bundles.publish({ ...base, destinationDir, partialName, finalName });
     if (published.outcome !== 'done') {
       await bundles.discardPartial({ ...base, destinationDir, partialName });
-      return { projectId, status: 'failed', step: 'publish' };
+      return { projectId, status: 'failed', step: 'publish', reason: reasonCode(published.reason) };
     }
 
     // Prune only now: the new bundle verified and is in place.
@@ -201,7 +217,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
         ...(outcome.status === 'written'
           ? { bundle: outcome.bundle, pruned: outcome.pruned, pruneFailed: outcome.pruneFailed }
           : {}),
-        ...(outcome.status === 'failed' ? { step: outcome.step } : {}),
+        ...(outcome.status === 'failed' ? { step: outcome.step, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) } : {}),
       });
     } catch {
       // a journal failure never changes the run
@@ -217,7 +233,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
             workOrderId: null,
             summary:
               outcome.status === 'failed'
-                ? `Nightly archive bundle failed at step ${outcome.step}`
+                ? `Nightly archive bundle failed at step ${outcome.step}${outcome.reason !== undefined ? ` (${outcome.reason})` : ''}`
                 : 'Nightly archive bundle written; some old bundles could not be pruned',
           },
           'archive-bundle',
