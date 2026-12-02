@@ -3,7 +3,7 @@
 // conductor's per-job MAC is accepted: a forged or unsigned result is never a pass.
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -32,7 +32,8 @@ describe('DetachedGateJobs', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  const request = (argv: string[], over: { mode?: 'start' | 'read'; timeoutMs?: number; key?: string; jobRef?: string } = {}) => ({
+  const request = (argv: string[], over: { mode?: 'start' | 'read'; timeoutMs?: number; key?: string; jobRef?: string; runId?: string } = {}) => ({
+    ...(over.runId === undefined ? {} : { runId: over.runId }),
     jobRef: over.jobRef ?? REF,
     mode: over.mode ?? ('start' as const),
     key: over.key ?? key,
@@ -102,6 +103,66 @@ describe('DetachedGateJobs', () => {
     await sleep(300);
     expect(readdirSync(base)).not.toContain('ran');
   });
+
+  const RUN = 'c'.repeat(64);
+
+  it('an existing directory whose meta carries THIS run id is re-attached and polled, never started twice (H30)', async () => {
+    const counter = join(base, 'starts');
+    const argv = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 4`];
+    expect((await jobs.poll(request(argv, { runId: RUN }))).state).toBe('running');
+    // The conductor lost its record and starts again under the same run: it re-attaches.
+    const again = await jobs.poll(request(argv, { runId: RUN, key: randomBytes(32).toString('hex') }));
+    expect(again.state).toBe('running');
+    await sleep(1800);
+    const done = await jobs.poll(request(argv, { runId: RUN, key: randomBytes(32).toString('hex') }));
+    // The original key is gone, so the finished result is not authenticated: unknown, never a pass.
+    expect(done.state).toBe('done');
+    expect(done.state === 'done' && done.run.exitCode).toBeNull();
+    expect(done.state === 'done' && done.run.error).toMatch(/not authenticated/);
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 15_000);
+
+  it('a foreign pre-existing directory stays refused even when a run id is given (H30)', async () => {
+    const ran = join(base, 'ran');
+    mkdirSync(dirOf(), { recursive: true });
+    writeFileSync(join(dirOf(), 'meta'), `1 2 ${'d'.repeat(64)}\n`);
+    const started = await jobs.poll(request(['sh', '-c', `touch "${ran}"`], { runId: RUN }));
+    expect(started.state === 'done' && started.run.error).toMatch(/already exists/);
+    mkdirSync(dirOf('b'.repeat(24) + '-c0'), { recursive: true });
+    const noMeta = await jobs.poll(request(['sh', '-c', `touch "${ran}"`], { runId: RUN, jobRef: 'b'.repeat(24) + '-c0' }));
+    expect(noMeta.state === 'done' && noMeta.run.error).toMatch(/already exists/);
+    await sleep(300);
+    expect(readdirSync(base)).not.toContain('ran');
+  });
+
+  it('a same-run start that finds the directory before its meta is written waits for the meta and re-attaches (H30)', async () => {
+    mkdirSync(dirOf(), { recursive: true });
+    setTimeout(() => writeFileSync(join(dirOf(), 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 60} ${RUN}\n`), 500);
+    const result = await jobs.poll(request(['sh', '-c', 'true'], { runId: RUN }));
+    // Not refused as foreign: the job has no pid yet, so it reads as running.
+    expect(result.state).toBe('running');
+  }, 15_000);
+
+  it('uses timeout and python3 at their trusted absolute paths, never a PATH lookalike (H30)', async () => {
+    const shadow = join(base, 'shadow');
+    mkdirSync(shadow);
+    const marker = join(base, 'shadow-used');
+    for (const name of ['timeout', 'python3']) {
+      writeFileSync(join(shadow, name), `#!/bin/sh\ntouch "${marker}"\nexit 99\n`);
+      chmodSync(join(shadow, name), 0o755);
+    }
+    const local = new LocalExecutor();
+    const shadowed = new DetachedGateJobs(
+      { run: (argv, options) => local.run(argv, { ...options, env: { PATH: shadow + ':' + (process.env.PATH ?? '') } }) },
+      { root, ptraceScopeFile: ptrace },
+    );
+    const argv = ['sh', '-c', 'exit 0'];
+    await shadowed.poll(request(argv));
+    await sleep(800);
+    const done = await shadowed.poll(request(argv, { mode: 'read' }));
+    expect(done.state === 'done' && done.run.exitCode).toBe(0);
+    expect(readdirSync(base)).not.toContain('shadow-used');
+  }, 15_000);
 
   it('kills a hung job at its deadline and reports the typed timeout, even when nobody polls', async () => {
     const sentinel = join(base, 'survived');

@@ -185,9 +185,16 @@ function readJournalledGateJobs(
  * spaces (a plain field list, so no JSON is parsed in this layer). Decoding
  * is total: anything that is not exactly five well-formed fields is null.
  */
-function encodeGateJobRecord(job: GateJobRecord): string {
-  return [job.jobRef, job.host, job.startedAtIso, job.deadlineIso, job.key].map(encodeURIComponent).join(' ');
+function encodeGateJobRecord(job: GateJobRecord): string | null {
+  // encodeURIComponent throws a URIError on a lone surrogate; refuse up front.
+  const fields = [job.jobRef, job.host, job.startedAtIso, job.deadlineIso, job.key];
+  if (!fields.every((field) => typeof field === 'string' && !LONE_SURROGATE.test(field))) {
+    return null;
+  }
+  return fields.map(encodeURIComponent).join(' ');
 }
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 function decodeGateJobRecord(detail: unknown): GateJobRecord | null {
   if (typeof detail !== 'string' || detail.length > 4096) {
@@ -1225,8 +1232,10 @@ export class RequestAttemptAcceptanceUseCase
     if (storedBefore.kind === 'completed') {
       return storedBefore.verdict;
     }
-    // ASYNC-GATE: a caller that accepts `pending` resumes an unfinished intent
-    // by asking the gate again under the same key. The adapter's job start is
+    // ASYNC-GATE: a caller that accepts `pending` continues an unfinished intent
+    // (jobs still running, or lost to a restart) by asking the gate again under
+    // the same key. This is polling, not a resume of a finished run: an `unknown`
+    // gate parks and is only re-run by an explicit retry run. The adapter's job start is
     // idempotent (an existing job is polled, never started twice), so this is
     // safe whether or not the jobs were journalled before a restart; the
     // journalled records only add the lost-job and unreachable-host handling.
@@ -1306,7 +1315,15 @@ export class RequestAttemptAcceptanceUseCase
         // The jobs are journalled once each (a repeat collides and is ignored);
         // no predicate result and no verdict is journalled until they end.
         const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
-        const records = gateResult.jobs.map((job) => ({ ref: job.jobRef, detail: encodeGateJobRecord(job) }));
+        const records: { ref: string; detail: string }[] = [];
+        for (const job of gateResult.jobs) {
+          const detail = encodeGateJobRecord(job);
+          if (detail === null) {
+            // A job record that cannot be journalled can never be polled again: fail closed.
+            return gateUnknown('Unknown: a gate job record is not well-formed text; the gate cannot be tracked');
+          }
+          records.push({ ref: job.jobRef, detail });
+        }
         for (const record of records) {
           try {
             await journal.appendJournalEntry({

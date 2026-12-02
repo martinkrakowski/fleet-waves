@@ -183,7 +183,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(journal.entries.filter(isResult)).toHaveLength(3);
   });
 
-  it('a restart between starting a job and journalling it resumes under the same key (the start is idempotent)', async () => {
+  it('a restart between starting a job and journalling it continues under the same key (the start is idempotent; polling, not a resume of a finished run)', async () => {
     const journal = new Journal();
     await journal.appendJournalEntry({
       id: `attempt-1:accept:${HEAD}:0`,
@@ -224,7 +224,19 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(gate.requests).toHaveLength(0);
   });
 
-  it('a malformed job record is skipped: the gate resumes with the well-formed jobs only', async () => {
+  it('a job record with a lone surrogate in its host fails closed to unknown instead of throwing (H30)', async () => {
+    const journal = new Journal();
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs: [{ ...JOB, host: 'sol\uD800' }] };
+      },
+    };
+    const result = await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST);
+    expect(result.verdict).toBe('unknown');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(0);
+  });
+
+  it('a malformed job record is skipped: the gate continues with the well-formed jobs only', async () => {
     const journal = new Journal();
     const first = useCaseOver(journal, new ScriptedGate(1));
     expect((await first.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
