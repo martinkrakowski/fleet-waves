@@ -100,6 +100,43 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(asked).toBe(0);
   });
 
+  it('routes a persistent unknown into the doctor as a probe-unavailable failure, and still reports it unknown', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const blindRun = async (): Promise<RunInvariantChecksResult> => ({
+      outcome: 'ok',
+      exitCode: 1,
+      results: results({ INV1: 'unknown' }),
+      blind: [{ id: 'INV1', consecutive: 6 }],
+    });
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
+      now: () => NOW,
+      run: blindRun,
+      doctor: async (request) => {
+        seen.push(request);
+        return COMPLETED;
+      },
+    });
+    expect(code).toBe(1);
+    expect(seen).toHaveLength(1);
+    const asked = seen[0].results.find((r) => r.id === 'INV1');
+    expect(asked?.verdict).toBe('fail');
+    expect(asked?.evidence).toContain('kind:probe-unavailable');
+    expect(asked?.evidence).toContain('consecutive-unknown=6');
+    const printed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[]; blind: unknown };
+    expect(printed.results.find((r) => r.id === 'INV1')?.verdict).toBe('unknown');
+    expect(printed.blind).toEqual([{ id: 'INV1', consecutive: 6 }]);
+  });
+
+  it('prints a sentinel-blind line in text output', async () => {
+    const c = capture();
+    await sentinelCommand(['invariants'], c.io, {
+      now: () => NOW,
+      run: async () => ({ outcome: 'ok', exitCode: 1, results: results({ INV7: 'unknown' }), blind: [{ id: 'INV7', consecutive: 7 }] }),
+    });
+    expect(c.out.join('')).toContain('sentinel-blind INV7 consecutive-unknown=7');
+  });
+
   it('does not run the doctor without --doctor', async () => {
     let asked = 0;
     await sentinelCommand(['invariants'], capture().io, {

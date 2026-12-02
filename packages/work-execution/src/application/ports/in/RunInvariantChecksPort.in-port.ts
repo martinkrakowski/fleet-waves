@@ -6,6 +6,7 @@
  * when the evaluation ran before the refusal its results are returned.
  */
 
+import type { BlindCheck } from '../../../domain/invariant-blindness.js';
 import type { InvariantResult, InvariantThresholds } from '../../../domain/invariant-checks.js';
 
 export interface RunInvariantChecksRequest {
@@ -13,6 +14,8 @@ export interface RunInvariantChecksRequest {
   /** The time budget in milliseconds: an integer from 1 to 3,600,000. */
   readonly deadlineMs: number;
   readonly thresholds?: Partial<InvariantThresholds>;
+  /** Consecutive unknown runs before a check is reported blind: an integer from 2 to 64, default 6. */
+  readonly blindAfterRuns?: number;
 }
 
 export type RunInvariantChecksRefusalReason =
@@ -27,7 +30,13 @@ export type RunInvariantChecksRefusalReason =
   | 'journal-malformed';
 
 export type RunInvariantChecksResult =
-  | { readonly outcome: 'ok'; readonly exitCode: 0 | 1; readonly results: readonly InvariantResult[] }
+  | {
+      readonly outcome: 'ok';
+      readonly exitCode: 0 | 1;
+      readonly results: readonly InvariantResult[];
+      /** Checks unknown for `blindAfterRuns` consecutive runs; absent when none. */
+      readonly blind?: readonly BlindCheck[];
+    }
   | {
       readonly outcome: 'refused';
       readonly exitCode: 1;

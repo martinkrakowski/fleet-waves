@@ -16,7 +16,13 @@ export type InvariantJournalReadResult =
   | { readonly ok: true; readonly results: readonly InvariantResult[] | null }
   | { readonly ok: false; readonly reason: 'unreadable' | 'malformed' };
 
+export type InvariantJournalRecentResult =
+  | { readonly ok: true; readonly runs: readonly (readonly InvariantResult[])[] }
+  | { readonly ok: false; readonly reason: 'unreadable' | 'malformed' };
+
 export interface InvariantJournalPort {
   append(results: readonly InvariantResult[]): Promise<InvariantJournalAppendResult>;
   readLast(): Promise<InvariantJournalReadResult>;
+  /** The last `max` journalled runs, oldest first (at most 64). Optional: absent means no history. */
+  readRecent?(max: number): Promise<InvariantJournalRecentResult>;
 }
