@@ -88,6 +88,7 @@ export async function runArchiveBundle(input: ArchiveBundleRunInput): Promise<Bu
       projects,
       destination: input.archive.destination,
       retentionDays: input.archive.retentionDays,
+      excludeProjects: input.archive.excludeProjects,
       nowIso: input.nowIso,
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     });
@@ -104,7 +105,7 @@ export function archiveBundleNeedsRetry(result: Awaited<ReturnType<typeof runArc
   if (result.outcome === 'off') {
     return false;
   }
-  return result.projects.some((p) => p.status === 'failed' || p.status === 'skipped' || (p.status === 'written' && p.pruneFailed > 0));
+  return result.projects.some((p) => p.status === 'failed' || (p.status === 'skipped' && p.reason !== 'excluded') || (p.status === 'written' && p.pruneFailed > 0));
 }
 
 /** The UTC day gate: one run a day after the run hour, one in flight, retry after an hour on failure. */

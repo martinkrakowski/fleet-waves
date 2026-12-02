@@ -695,6 +695,15 @@ export function isArchiveDestination(value: unknown): value is string {
   );
 }
 
+/** The bundle project-id rule (the use case's own PROJECT_ID): an array of distinct ids. */
+export function isArchiveProjectIdList(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) &&
+    new Set(value).size === value.length
+  );
+}
+
 /** Inclusive integer bounds for `policy.conductor.reaper.disk` (KWp; the plan fixes none). */
 export const CONDUCTOR_REAPER_DISK_BOUNDS: Readonly<
   Record<string, Readonly<{ min: number; max: number }>>
@@ -766,7 +775,7 @@ function readConductorWorktrees(
 }
 
 function freshDefaultConductorArchive(): ResolvedConductorReaperArchivePolicy {
-  return Object.freeze({ destination: null, retentionDays: 30 });
+  return Object.freeze({ destination: null, retentionDays: 30, excludeProjects: Object.freeze([]) });
 }
 
 function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePolicy | undefined {
@@ -784,9 +793,18 @@ function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePol
   if (Object.hasOwn(value, 'retentionDays') && retentionDays === undefined) {
     return undefined;
   }
+  let excludeProjects: readonly string[] = [];
+  if (Object.hasOwn(value, 'excludeProjects')) {
+    const raw = readOwnDataProperty(value, 'excludeProjects');
+    if (!isArchiveProjectIdList(raw)) {
+      return undefined;
+    }
+    excludeProjects = Object.freeze([...raw]);
+  }
   return Object.freeze({
     destination: typeof destination === 'string' ? destination : null,
     retentionDays: retentionDays ?? 30,
+    excludeProjects,
   });
 }
 

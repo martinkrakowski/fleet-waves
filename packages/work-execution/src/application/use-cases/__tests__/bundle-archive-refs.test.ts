@@ -99,6 +99,20 @@ describe('BundleArchiveRefsUseCase', () => {
     expect(attention).not.toHaveBeenCalled();
   });
 
+  it('an excluded project is skipped with reason excluded and no port call; the others still run', async () => {
+    const { port, calls } = fake();
+    const { useCase, entries } = setup(port);
+    const result = await useCase.bundleArchiveRefs(
+      request({ projects: [project('fleet-v2-midnight'), project('fleet-v2')], excludeProjects: ['fleet-v2-midnight'] }),
+    );
+    expect(result).toMatchObject({
+      outcome: 'completed',
+      projects: [{ projectId: 'fleet-v2-midnight', status: 'skipped', reason: 'excluded' }, { projectId: 'fleet-v2', status: 'written' }],
+    });
+    expect(calls).toEqual(['write', 'verify', 'publish', 'list']);
+    expect(entries[0]).toMatchObject({ projectId: 'fleet-v2-midnight', status: 'skipped' });
+  });
+
   it('a write failure or a publish failure discards the partial, raises attention and does not throw', async () => {
     for (const [override, step] of [
       [{ writePartial: vi.fn(async () => ({ outcome: 'failed' as const, reason: 'no-executor' })) }, 'write'],

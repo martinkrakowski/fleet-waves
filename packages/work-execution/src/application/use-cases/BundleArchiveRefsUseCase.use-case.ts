@@ -70,6 +70,12 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
     }
     const projects: BundleArchiveProjectOutcome[] = [];
     for (const project of request.projects) {
+      if (typeof project?.projectId === 'string' && request.excludeProjects?.includes(project.projectId) === true) {
+        const excluded: BundleArchiveProjectOutcome = { projectId: project.projectId, status: 'skipped', reason: 'excluded' };
+        projects.push(excluded);
+        await this.record(excluded, request.nowIso);
+        continue;
+      }
       if (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs) {
         const skipped: BundleArchiveProjectOutcome = { projectId: String(project?.projectId), status: 'skipped', reason: 'deadline' };
         projects.push(skipped);
