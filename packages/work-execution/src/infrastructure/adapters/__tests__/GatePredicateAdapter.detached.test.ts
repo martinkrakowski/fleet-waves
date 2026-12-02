@@ -430,5 +430,14 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         expect(state.calls).toBe(2);
       }
     });
+
+    it('a different gate run never reuses another run\'s cached pass', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52e' }));
+      expect(state.calls).toBe(1);
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52f' }));
+      expect(state.calls).toBe(2);
+    });
   });
 });

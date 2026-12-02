@@ -184,6 +184,7 @@ function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
   return createHash('sha256')
     .update(
       [
+        String((request as { jobKey?: unknown }).jobKey ?? ''),
         String(request.runner?.host ?? ''),
         String(request.runner?.hostName ?? ''),
         request.worktreePath,
