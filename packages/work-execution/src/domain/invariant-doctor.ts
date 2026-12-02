@@ -391,7 +391,7 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
 /**
  * The debounce rule, per invariant. A finding with the SAME evidence digest keeps the check quiet for
  * `unchangedDebounceMinutes` (long: nothing changed, so a repeat diagnosis adds nothing); a finding with a
- * DIFFERENT digest keeps it quiet only for `debounceMinutes` (the normal 30 minutes). `params` is
+ * DIFFERENT digest never holds it back: a changed digest triggers at once. `params` is
  * `{ invariantId, evidenceDigest, nowIso, debounceMinutes?, unchangedDebounceMinutes?, recentFindings }`
  * and `recentFindings` holds this invariant's findings of any digest. Never throws.
  */
@@ -443,7 +443,6 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
       return { ok: false, reason: 'invalid-input' };
     }
     const nowMs = Date.parse(nowIso);
-    const changedWindowMs = debounceMinutes * 60_000;
     const unchangedWindowMs = Math.max(unchangedMinutes, debounceMinutes) * 60_000;
     let debounced = false;
     for (const entry of recentFindings) {
@@ -467,9 +466,11 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
       if (finding.invariantId !== invariantId) {
         continue;
       }
-      const windowMs = finding.evidenceDigest === evidenceDigest ? unchangedWindowMs : changedWindowMs;
+      if (finding.evidenceDigest !== evidenceDigest) {
+        continue;
+      }
       const age = nowMs - Date.parse(finding.recordedAtIso);
-      if (age >= 0 && age < windowMs) {
+      if (age >= 0 && age < unchangedWindowMs) {
         debounced = true;
       }
     }
@@ -532,6 +533,9 @@ export function parseDoctorDiagnosisAnswer(
     }
     if (!allowedDoctorActions(context.invariantId, context.blindDriven === true).includes(action as DoctorSuggestedAction)) {
       return { ok: false, escalate: true, reason: 'disallowed-action' };
+    }
+    if (context.blindDriven === true && category !== 'probe-unavailable') {
+      return { ok: false, escalate: true, reason: 'invalid-category' };
     }
     if (typeof summary !== 'string') {
       return { ok: false, escalate: true, reason: 'invalid-summary' };

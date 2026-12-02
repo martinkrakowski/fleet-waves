@@ -213,11 +213,10 @@ describe('shouldTriggerDoctorDiagnosis', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(10)]), isProxy)).toEqual({ ok: true, trigger: false, reason: 'debounced' });
   });
 
-  it('is due again at exactly the normal window edge and after it for a changed digest', () => {
+  it('is due at once for a changed digest, whatever the window', () => {
     const other = { evidenceDigest: '0000000000000000' };
-    expect(shouldTriggerDoctorDiagnosis(params([finding(29, other)]), isProxy)).toMatchObject({ trigger: false });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(29, other)]), isProxy)).toMatchObject({ trigger: true });
     expect(shouldTriggerDoctorDiagnosis(params([finding(30, other)]), isProxy)).toMatchObject({ trigger: true });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(31, other)]), isProxy)).toMatchObject({ trigger: true });
   });
 
   it('is not debounced by another invariant or a future-dated finding', () => {
@@ -225,13 +224,13 @@ describe('shouldTriggerDoctorDiagnosis', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(-5)]), isProxy)).toMatchObject({ trigger: true });
   });
 
-  it('keeps an unchanged digest quiet for the long window (6 h by default) and a changed one for the normal window', () => {
+  it('keeps an unchanged digest quiet for the long window (6 h by default) and triggers a changed one at once', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(300)]), isProxy)).toEqual({ ok: true, trigger: false, reason: 'debounced' });
     expect(shouldTriggerDoctorDiagnosis(params([finding(360)]), isProxy)).toMatchObject({ trigger: true });
     const other = { evidenceDigest: '0000000000000000' };
-    expect(shouldTriggerDoctorDiagnosis(params([finding(10, other)]), isProxy)).toMatchObject({ trigger: false });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(30, other)]), isProxy)).toMatchObject({ trigger: true });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(300, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(1, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(10, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(10, other), finding(100)]), isProxy)).toMatchObject({ trigger: false });
   });
 
   it('honours a configured long window and bounds it to 30 minutes to 24 hours', () => {
@@ -249,7 +248,7 @@ describe('shouldTriggerDoctorDiagnosis', () => {
 
   it('honours a configured window and a zero window', () => {
     const other = { evidenceDigest: '0000000000000000' };
-    expect(shouldTriggerDoctorDiagnosis(params([finding(50, other)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: false });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(50, other)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: true });
     expect(shouldTriggerDoctorDiagnosis(params([finding(0, other)], { debounceMinutes: 0 }), isProxy)).toMatchObject({ trigger: true });
   });
 
@@ -412,7 +411,12 @@ describe('parseDoctorDiagnosisAnswer: allowed actions and categories', () => {
   it('allows only none when the failure is blind-driven, even where the check allows more', () => {
     const blind = { invariantId: 'INV1', blindDriven: true } as const;
     expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-resume' }, blind, isProxy)).toMatchObject({ ok: false, reason: 'disallowed-action' });
-    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'none' }, blind, isProxy).ok).toBe(true);
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: 'probe-unavailable', action: 'none' }, blind, isProxy).ok).toBe(true);
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: 'stalled-gate', action: 'none' }, blind, isProxy)).toEqual({
+      ok: false,
+      escalate: true,
+      reason: 'invalid-category',
+    });
   });
 
   it('still reports an out-of-menu action as out-of-menu, and refuses a missing or bad context', () => {

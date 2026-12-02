@@ -404,6 +404,9 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     const resume = harness();
     await resume.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
     expect(resume.appended.at(-1)).toMatchObject({ escalated: true, reasonCode: 'answer-disallowed-action' });
+    const wrongCategory = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, category: 'stalled-gate', action: 'none' } } });
+    await wrongCategory.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
+    expect(wrongCategory.appended.at(-1)).toMatchObject({ escalated: true, reasonCode: 'answer-invalid-category' });
     const none = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, category: 'probe-unavailable', action: 'none' } } });
     await none.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
     expect(none.appended.at(-1)).toMatchObject({ escalated: false, action: 'none', category: 'probe-unavailable' });
@@ -448,12 +451,10 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     }
   });
 
-  it('still debounces a changed digest at the normal 30 minutes, and triggers once that has passed', async () => {
+  it('triggers a changed digest at once, even within 30 minutes of another finding', async () => {
     const other = '0000000000000000';
-    const recent = harness({ list: { outcome: 'listed', findings: [finding({ evidenceDigest: other, recordedAtIso: '2026-12-02T11:45:00.000Z' })] } });
-    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1 });
-    const older = harness({ list: { outcome: 'listed', findings: [finding({ evidenceDigest: other, recordedAtIso: '2026-12-02T11:00:00.000Z' })] } });
-    expect(await older.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 1 });
+    const recent = harness({ list: { outcome: 'listed', findings: [finding({ evidenceDigest: other, recordedAtIso: '2026-12-02T11:55:00.000Z' })] } });
+    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
   });
 
   it('looks back far enough to see the long window when listing findings', async () => {
