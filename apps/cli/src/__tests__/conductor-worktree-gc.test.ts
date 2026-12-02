@@ -2,7 +2,7 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -651,14 +651,15 @@ describe('GC1: one claim across concurrent processes', () => {
   it('an unwritable schedule fails the claim: no sweep, and the log says state-unwritable', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-ro-'));
     try {
-      writeFileSync(join(dir, 'blocker'), 'x');
-      const store = fileWorktreeGcScheduleStore(join(dir, 'blocker', 'sub')); // a path under a file: mkdir fails
+      chmodSync(dir, 0o500); // readable and empty (never swept), but nothing can be created in it
+      const store = fileWorktreeGcScheduleStore(dir);
       const reap = vi.fn(async () => reaped([]));
       const out: string[] = [];
       await maybeSweepWorktrees('live', { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, fakeRuntime({ reap }), { now: () => NOW } as never, REAPER, new WorktreeGcGate(undefined, undefined, undefined, store), { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never);
       expect(reap).not.toHaveBeenCalled();
       expect(out[0]).toContain('state-unwritable');
     } finally {
+      chmodSync(dir, 0o700);
       rmSync(dir, { recursive: true, force: true });
     }
   });
