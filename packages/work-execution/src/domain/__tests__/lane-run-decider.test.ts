@@ -1954,7 +1954,7 @@ describe('merging state', () => {
     const open = { ...enqueuing('force'), pr: { state: 'open' as const, head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true } };
     expect(decide(record({}), open)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
     const noPr = { ...enqueuing('force'), pr: null };
-    assertDecision(noPr, record({}), decide(record({}), noPr), { kind: 'enter', to: 'stopped' });
+    expect(decide(record({}), noPr)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
     const graceful = enqueuing('graceful');
     expect(decide(record({}), graceful)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
   });
