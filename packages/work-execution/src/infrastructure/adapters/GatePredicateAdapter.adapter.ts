@@ -191,6 +191,8 @@ interface DetachedGateContext {
   readonly jobs: DetachedGateJobs;
   readonly keyHash: string;
   readonly host: string;
+  /** Identifies THIS gate run in each job's meta: an existing directory of the same run is re-attached, a foreign one refused. */
+  readonly runId: string;
   readonly known: ReadonlyMap<string, GateJobRecord>;
   /** Jobs reported running by this call; a non-empty list or `queued` makes the answer `pending`. */
   readonly running: GateJobRecord[];
@@ -1027,6 +1029,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // trust beyond that (a `Proxy` lying consistently in every trap is an
     // accepted residual).
     const request = untrustedRequest as EvaluateGatePredicatesRequest;
+    // The host name is journalled percent-encoded with the job record, which throws on a lone
+    // surrogate; refuse it before any job starts, so no job is left that can never be tracked.
+    if (this.detachedGateJobs && /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+      String(request.runner?.host ?? '') + String(request.runner?.hostName ?? ''),
+    )) {
+      return { outcome: 'unavailable', reason: 'gate host name is not well-formed text' };
+    }
     const resolved = this.executorForRecordedHost(request.runner);
     if (!resolved.ok) {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
@@ -1153,6 +1162,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return {
       jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
       keyHash: createHash('sha256').update(key.value).digest('hex').slice(0, 24),
+      runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
       host,
       known,
       running: [],
@@ -1195,6 +1205,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       jobRef,
       key,
       mode: known === undefined ? 'start' : 'read',
+      runId: detached.runId,
       timeoutMs: options.timeoutMs,
       argv,
       maxOutputBytes: options.maxBufferBytes,

@@ -3,7 +3,8 @@
 // started once, reported `pending` while it runs, and decided from its exit
 // code afterwards. The poll and tail calls reach a real local shell.
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -120,6 +121,54 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     }
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
+
+  const jobRefFor = (jobKey: string): string => createHash('sha256').update(jobKey).digest('hex').slice(0, 24) + '-c0';
+
+  it('a job directory that already exists without this run id gets EXISTS, which decides unknown and runs nothing (H30)', async () => {
+    const ran = join(worktree, 'ran');
+    const jobKey = 'run-foreign';
+    mkdirSync(join(stateRoot, 'jobs', jobRefFor(jobKey)), { recursive: true });
+    writeFileSync(join(stateRoot, 'jobs', jobRefFor(jobKey), 'meta'), '1 2\n');
+    const result = await adapter().evaluateGatePredicates(request([['sh', '-c', `touch "${ran}"`]], { jobKey }));
+    expect(result.outcome).toBe('evaluated');
+    if (result.outcome === 'evaluated') {
+      expect(result.results[2]).toMatchObject({ verdict: 'unknown' });
+      expect(result.results[2]?.detail).toMatch(/already exists/);
+    }
+    await sleep(300);
+    expect(() => readFileSync(ran)).toThrow();
+  });
+
+  it('an unjournalled restart of the same run re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
+    const counter = join(worktree, 'starts');
+    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const subject = adapter();
+    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    expect(first.outcome).toBe('pending');
+    // The journal record was lost: the next call carries no knownJobs.
+    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    expect(second.outcome).toBe('pending');
+    await sleep(1800);
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    expect(done.outcome).toBe('evaluated');
+    if (done.outcome === 'evaluated') {
+      expect(done.results[2]).toMatchObject({ verdict: 'unknown' });
+    }
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
+  it('a host name with a lone surrogate is refused before any job starts (H30)', async () => {
+    const ran = join(worktree, 'ran');
+    const result = await adapter().evaluateGatePredicates(
+      request([['sh', '-c', `touch "${ran}"`]], {
+        jobKey: 'run-surrogate',
+        runner: { kind: 'opencode', remotePort: 4096, host: 'sol\uD800', agent: null, model: 'm', variant: null },
+      }),
+    );
+    expect(result.outcome).toBe('unavailable');
+    await sleep(300);
+    expect(() => readFileSync(ran)).toThrow();
+  });
 
   it('a failing job exit code is the same fail verdict a synchronous run gives', async () => {
     const subject = adapter();

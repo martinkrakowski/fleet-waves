@@ -22,7 +22,21 @@
  * Assumption: the gate host has `kernel.yama.ptrace_scope >= 1`, so the gate
  * command (a descendant of the wrapper) cannot read the wrapper's memory. The
  * wrapper checks it and fails closed (exit 126, no MAC) when it is 0 or
- * unreadable. A host without `timeout` or `python3` refuses to start jobs.
+ * unreadable. A host without `timeout` or `python3` at a trusted absolute path
+ * (`/usr/bin`, then `/bin`) refuses to start jobs: neither is looked up through
+ * `PATH`. The wrapper closes its own stdin right after reading the key.
+ *
+ * Remaining residual: a process running as the SAME user as the gate command can
+ * still observe or interfere with the wrapper by means other than reading its
+ * memory (for instance by replacing files the user owns). The ptrace check and the
+ * absolute tool paths narrow this; they do not remove it. Running the gate command
+ * under a separate gate uid is the full fix.
+ *
+ * Re-attach: a job meta records the id of the gate run that started it. A start that
+ * finds its directory already present with THIS run's id reads that job instead of
+ * refusing (a restart lost the journal record); the key is not recoverable then, so
+ * a finished result of such a job is unauthenticated and decides `unknown`. A
+ * directory with any other meta stays refused (fail closed).
  *
  * States: running; finished (authenticated); timeout; died (no exit and the
  * process is gone); lost (the caller journalled the job but its directory is
@@ -41,10 +55,10 @@ const DEFAULT_PTRACE_FILE = '/proc/sys/kernel/yama/ptrace_scope';
 
 /**
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
- * mode (`start` | `read`), timeout seconds, ptrace-scope file, then the job's
+ * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
  */
-const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; shift 5
+const POLL_SCRIPT = String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
@@ -58,31 +72,39 @@ alive() {
   return 0
 }
 py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
-wrapper='d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; shift 6
+wrapper='d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
+exec </dev/null
 fin() { echo "$1 $(date +%s) $2" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"; }
 if ! { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; }; then fin 126 ""; exit 0; fi
 ps=0; if [ -r "$pf" ]; then read ps < "$pf"; fi
 case $ps in 1|2|3) ;; *) fin 126 ""; exit 0;; esac
-timeout -s KILL "$secs" "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?
+"$tmo" -s KILL "$secs" "$@" >"$d/stdout" 2>"$d/stderr" </dev/null; rc=$?
 ended=$(date +%s)
 if [ "$rc" -eq 137 ] && [ "$ended" -ge "$dl" ]; then : > "$d/timed-out"; fi
-mac=$(printf "%s\n%s" "$key" "$id|$rc|$ended" | python3 -I -c "$py")
+mac=$(printf "%s\n%s" "$key" "$id|$rc|$ended" | "$py3" -I -c "$py")
 echo "$rc $ended $mac" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"'
 if [ "$mode" = start ]; then
-  command -v timeout >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || { echo "NOTOOLS"; exit 0; }
+  tmo=; py3=
+  for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
+  for t in /usr/bin/python3 /bin/python3; do [ -x "$t" ] && { py3=$t; break; }; done
+  [ -n "$tmo" ] && [ -n "$py3" ] || { echo "NOTOOLS"; exit 0; }
   read key
   [ -n "$key" ] || { echo "ERROR"; exit 0; }
   (umask 077; mkdir -p -- "$root") || { echo "ERROR"; exit 0; }
-  mkdir -m 700 -- "$dir" 2>/dev/null || { echo "EXISTS"; exit 0; }
-  deadline=$((now + secs))
-  if ! { printf "%s %s\n" "$now" "$deadline" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then rm -rf -- "$dir"; echo "ERROR"; exit 0; fi
-  printf "%s\n" "$key" | setsid sh -c "$wrapper" fleet-gate-job "$dir" "$secs" "$deadline" "$id" "$pfile" "$py" "$@" >/dev/null 2>&1 &
-  echo "RUNNING $now $deadline"
-  exit 0
+  if mkdir -m 700 -- "$dir" 2>/dev/null; then
+    deadline=$((now + secs))
+    if ! { printf "%s %s %s\n" "$now" "$deadline" "$runid" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then rm -rf -- "$dir"; echo "ERROR"; exit 0; fi
+    printf "%s\n" "$key" | setsid sh -c "$wrapper" fleet-gate-job "$dir" "$secs" "$deadline" "$id" "$pfile" "$py" "$py3" "$tmo" "$@" >/dev/null 2>&1 &
+    echo "RUNNING $now $deadline"
+    exit 0
+  fi
+  mrun=
+  if [ -f "$dir/meta" ] && [ -n "$runid" ]; then read mstart mdead mrun < "$dir/meta"; fi
+  [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
 [ -d "$dir" ] || { echo "LOST"; exit 0; }
-read start deadline < "$dir/meta" || { echo "ERROR"; exit 0; }
+read start deadline _run < "$dir/meta" || { echo "ERROR"; exit 0; }
 pid=$(cat "$dir/pid" 2>/dev/null)
 if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
 if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
@@ -111,6 +133,8 @@ export interface DetachedPollRequest {
   readonly mode: 'start' | 'read';
   /** The conductor's per-job key (64 hex characters); sent on stdin at start, used to verify the result. */
   readonly key: string;
+  /** Identifies the gate run in the job's meta, so a restart can re-attach to its own job (never a foreign directory). */
+  readonly runId?: string;
   readonly timeoutMs: number;
   /** The argv the job runs (already wrapped for the worktree and the gate slot). */
   readonly argv: readonly string[];
@@ -206,6 +230,7 @@ export class DetachedGateJobs {
           request.mode,
           String(seconds),
           this.options.ptraceScopeFile ?? DEFAULT_PTRACE_FILE,
+          /^[0-9a-f]{64}$/.test(request.runId ?? '') ? (request.runId as string) : '',
           ...request.argv,
         ],
         { timeoutMs: 60_000, maxBufferBytes: 64 * 1024, ...(request.mode === 'start' ? { input: request.key + '\n' } : {}) },
