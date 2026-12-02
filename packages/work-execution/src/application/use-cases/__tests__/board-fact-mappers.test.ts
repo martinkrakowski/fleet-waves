@@ -5,6 +5,9 @@ import {
   mapAttemptToFact,
   mapBriefReadToFact,
   mapDeclarationToFact,
+  mapForgeObservationToFact,
+  mapOwnerItemToFact,
+  mapQuestionToFact,
   mapLanePlanToFact,
   mapLaneRunToFact,
   mapLinkConflictToFact,
@@ -594,5 +597,65 @@ describe('mapReviewReceiptsToFact', () => {
     ).toBe(false);
     expect(mapReviewReceiptsToFact(withThrowingGetter({ outcome: 'none' }, 'outcome'), 'f'.repeat(40)).ok).toBe(false);
     expect(mapReviewReceiptsToFact({ outcome: 'none' }, '').ok).toBe(false);
+  });
+});
+
+describe('mapOwnerItemToFact, mapQuestionToFact and mapForgeObservationToFact', () => {
+  const ITEM = {
+    itemId: 'i1', projectId: 'p', kind: 'decision', subject: null,
+    refs: [{ kind: 'pr', repository: 'r', number: 3 }], blocks: [{ kind: 'lane', ref: 'A1' }],
+    createdAtIso: EARLIER, state: 'open',
+  };
+  const QUESTION = {
+    questionId: 'q1', title: 't', state: 'answered', askedAtIso: EARLIER,
+    blocks: [], answer: { shape: 'accept', hasOption: true, hasText: false },
+  };
+  const OBSERVATION = {
+    projectId: 'p', repository: 'r', readAtIso: NOW, outcome: 'read',
+    pullRequests: [{ number: 3, state: 'open', headSha: 'a'.repeat(40), title: null, mergedAtIso: null, closedAtIso: null, ciState: 'passed' }],
+  };
+
+  it('maps valid records to fresh copies', () => {
+    const item = mapOwnerItemToFact(ITEM);
+    expect(item).toEqual({ ok: true, fact: ITEM });
+    expect(mapQuestionToFact(QUESTION)).toEqual({ ok: true, fact: QUESTION });
+    expect(mapForgeObservationToFact(OBSERVATION)).toEqual({ ok: true, fact: OBSERVATION });
+  });
+
+  it('skips an invalid kind, state, instant, ref or block in an owner item', () => {
+    for (const bad of [
+      { ...ITEM, kind: 'nope' }, { ...ITEM, state: 'x' }, { ...ITEM, createdAtIso: 'yesterday' },
+      { ...ITEM, refs: [{ kind: 'pr', repository: 'r', number: 0 }] }, { ...ITEM, blocks: [{ kind: 'x', ref: 'a' }] },
+      { ...ITEM, refs: 'none' }, omit(ITEM, 'subject'), null, [],
+    ]) {
+      expect(mapOwnerItemToFact(bad).ok).toBe(false);
+    }
+  });
+
+  it('skips an invalid question state, answer shape or non-boolean flag', () => {
+    for (const bad of [
+      { ...QUESTION, state: 'x' }, { ...QUESTION, askedAtIso: 1 },
+      { ...QUESTION, answer: { shape: 'x', hasOption: true, hasText: false } },
+      { ...QUESTION, answer: { shape: 'accept', hasOption: 1, hasText: false } }, omit(QUESTION, 'answer'),
+    ]) {
+      expect(mapQuestionToFact(bad).ok).toBe(false);
+    }
+  });
+
+  it('skips a forge observation with an unknown outcome, bad repository, bad instant or bad pull request', () => {
+    const pr = OBSERVATION.pullRequests[0]!;
+    for (const bad of [
+      { ...OBSERVATION, outcome: 'weird' }, { ...OBSERVATION, repository: '' }, { ...OBSERVATION, readAtIso: 'x' },
+      { ...OBSERVATION, pullRequests: [{ ...pr, ciState: 'x' }] }, { ...OBSERVATION, pullRequests: [{ ...pr, number: -1 }] },
+      { ...OBSERVATION, pullRequests: 'none' },
+    ]) {
+      expect(mapForgeObservationToFact(bad).ok).toBe(false);
+    }
+  });
+
+  it('refuses negative review finding counts and an empty link lane id', () => {
+    const base = { outcome: 'read', reviews: [{ kind: 'code-review', result: 'fail', completedAtIso: NOW, findings: { blocker: -1, major: 0, minor: 0, nit: 0 } }] };
+    expect(mapReviewReceiptsToFact(base, 'a'.repeat(40)).ok).toBe(false);
+    expect(mapPullRequestLinkToFact({ repository: 'r', number: 1, projectId: 'p', planId: null, laneId: '', linkedAtIso: NOW, headSha: 'a'.repeat(40) }).ok).toBe(false);
   });
 });

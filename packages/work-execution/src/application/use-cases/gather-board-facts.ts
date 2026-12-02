@@ -50,10 +50,14 @@ import type {
   SourceReading,
   SourceReadingReason,
 } from '../../domain/work-board-facts.js';
+import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import {
   mapAttemptToFact,
   mapBriefReadToFact,
   mapDeclarationToFact,
+  mapForgeObservationToFact,
+  mapOwnerItemToFact,
+  mapQuestionToFact,
   mapLanePlanToFact,
   mapLaneRunToFact,
   mapLinkConflictToFact,
@@ -361,9 +365,22 @@ async function readOwnerItems(
   try {
     const outcome = await port.readOwnerItems();
     if (outcome.outcome === 'read') {
+      const facts: BoardOwnerItemFact[] = [];
+      const items: unknown = outcome.items;
+      const list = Array.isArray(items) ? (items as unknown[]) : null;
+      if (list === null || !isCanonicalIso(outcome.readAtIso)) {
+        return { reading: notRead('owner-items', 'unavailable'), facts: [] };
+      }
+      for (let index = 0; index < list.length; index += 1) {
+        const mapped = mapOwnerItemToFact(list[index]);
+        if (!mapped.ok) {
+          return { reading: notRead('owner-items', 'unavailable'), facts: [] };
+        }
+        facts.push(mapped.fact);
+      }
       return {
         reading: { source: 'owner-items', repository: null, readAtIso: outcome.readAtIso, status: 'read' },
-        facts: [...outcome.items],
+        facts,
       };
     }
     return { reading: notRead('owner-items', outcome.reason), facts: [] };
@@ -384,9 +401,22 @@ async function readQuestions(
   try {
     const outcome = await port.readQuestions();
     if (outcome.outcome === 'read') {
+      const facts: BoardQuestionFact[] = [];
+      const questions: unknown = outcome.questions;
+      const list = Array.isArray(questions) ? (questions as unknown[]) : null;
+      if (list === null || !isCanonicalIso(outcome.readAtIso)) {
+        return { reading: notRead('questions', 'unavailable'), facts: [] };
+      }
+      for (let index = 0; index < list.length; index += 1) {
+        const mapped = mapQuestionToFact(list[index]);
+        if (!mapped.ok) {
+          return { reading: notRead('questions', 'unavailable'), facts: [] };
+        }
+        facts.push(mapped.fact);
+      }
       return {
         reading: { source: 'questions', repository: null, readAtIso: outcome.readAtIso, status: 'read' },
-        facts: [...outcome.questions],
+        facts,
       };
     }
     return { reading: notRead('questions', outcome.reason), facts: [] };
@@ -433,12 +463,22 @@ async function readForgeObservations(
     if (observations.length === 0) {
       return { readings: [readingOf('forge-observation', nowIso)], facts: [] };
     }
-    const readings: SourceReading[] = observations.map((observation) =>
-      observation.outcome === 'read'
-        ? { source: 'forge-observation', repository: observation.repository, readAtIso: observation.readAtIso, status: 'read' }
-        : { source: 'forge-observation', repository: observation.repository, readAtIso: null, status: 'not-read', reason: 'unavailable' },
-    );
-    return { readings, facts: [...observations] };
+    const readings: SourceReading[] = [];
+    const facts: BoardForgeObservationFact[] = [];
+    for (let index = 0; index < observations.length; index += 1) {
+      const mapped = mapForgeObservationToFact((observations as unknown[])[index]);
+      if (!mapped.ok) {
+        return { readings: [notRead('forge-observation', 'unavailable')], facts: [] };
+      }
+      const observation = mapped.fact;
+      readings.push(
+        observation.outcome === 'read'
+          ? { source: 'forge-observation', repository: observation.repository, readAtIso: observation.readAtIso, status: 'read' }
+          : { source: 'forge-observation', repository: observation.repository, readAtIso: null, status: 'not-read', reason: 'unavailable' },
+      );
+      facts.push(observation);
+    }
+    return { readings, facts };
   } catch (error: unknown) {
     return { readings: [notRead('forge-observation', errorReason(error))], facts: [] };
   }

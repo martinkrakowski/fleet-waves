@@ -131,13 +131,17 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
     return { outcome: 'read', board: derived.board };
   }
 
-  /** The injected clock, unguarded on purpose: a broken clock is the caller's `clock` refusal. */
+  /** The injected clock; a throwing or invalid clock is the caller's `clock` refusal. */
   private readNowIso(): string | null {
     const clock = this.deps?.nowIso;
     if (typeof clock === 'function') {
-      const value: unknown = clock();
-      if (typeof value === 'string' && isCanonicalIso(value)) {
-        return value;
+      try {
+        const value: unknown = clock();
+        if (typeof value === 'string' && isCanonicalIso(value)) {
+          return value;
+        }
+      } catch {
+        // A throwing clock is the same typed `clock` refusal as an invalid instant.
       }
       return null;
     }

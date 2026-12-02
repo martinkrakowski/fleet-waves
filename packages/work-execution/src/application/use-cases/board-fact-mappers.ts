@@ -40,11 +40,20 @@ import {
 import { parseBaseBranch, type BaseBranchValue } from '../../domain/base-branch.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import {
+  BOARD_CI_STATES,
+  BOARD_OWNER_ITEM_KINDS,
+  BOARD_PR_STATES,
   isAllowedDeclarationOutcome,
   isDeclarationStep,
   type BoardAttemptFact,
   type BoardBriefReadFact,
+  type BoardBlockFact,
   type BoardDeclarationFact,
+  type BoardForgeObservationFact,
+  type BoardForgePullRequestFact,
+  type BoardOwnerItemFact,
+  type BoardOwnerItemRefFact,
+  type BoardQuestionFact,
   type BoardLinkConflictFact,
   type BoardMergeFact,
   type BoardMergeIntegrityFact,
@@ -563,7 +572,7 @@ function linkLaneOf(
   planId: unknown,
   laneId: unknown,
 ): { ok: true; lane: LaneRef } | { ok: false; reason: FactMappingFailureReason } {
-  if (typeof laneId !== 'string') return fail('invalid-field-type');
+  if (!isNonEmptyString(laneId)) return fail('invalid-field-type');
   if (planId === null) {
     if (!isNonEmptyString(projectId)) return fail('invalid-field-type');
     return { ok: true, lane: { kind: 'work-order', projectId, workOrderId: laneId } };
@@ -787,7 +796,8 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   const nit = field(findings.value, 'nit');
   if (
     !isFiniteInteger(blocker.value) || !isFiniteInteger(major.value) ||
-    !isFiniteInteger(minor.value) || !isFiniteInteger(nit.value)
+    !isFiniteInteger(minor.value) || !isFiniteInteger(nit.value) ||
+    blocker.value < 0 || major.value < 0 || minor.value < 0 || nit.value < 0
   ) {
     return null;
   }
@@ -855,6 +865,220 @@ export function mapReviewReceiptsToFact(
         nit: latest.findings.nit,
         readAtIso: latest.completedAtIso,
       },
+    };
+  } catch {
+    return fail('invalid-shape');
+  }
+}
+
+
+const BLOCK_KINDS = ['plan', 'pr', 'lane', 'work-order'] as const;
+const OWNER_ITEM_STATES = ['open', 'closed', 'withdrawn'] as const;
+const QUESTION_STATES = ['open', 'answered', 'rejected', 'expired', 'acknowledged'] as const;
+const ANSWER_SHAPES = ['accept', 'reject', 'answer'] as const;
+
+/** Every element of a real array, read by index; null when it is not a plain dense array. */
+function arrayItems(value: unknown): unknown[] | null {
+  if (!Array.isArray(value)) return null;
+  const items: unknown[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) return null;
+    items.push((value as unknown[])[index]);
+  }
+  return items;
+}
+
+function readFields(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const read = field(record, key);
+    if (!read.present) return null;
+    out[key] = read.value;
+  }
+  return out;
+}
+
+function blockOf(value: unknown): BoardBlockFact | null {
+  if (!isPlainObject(value)) return null;
+  const read = readFields(value, ['kind', 'ref']);
+  if (read === null) return null;
+  const kind = BLOCK_KINDS.find((candidate) => candidate === read.kind);
+  if (kind === undefined || !isNonEmptyString(read.ref)) return null;
+  return { kind, ref: read.ref };
+}
+
+function blocksOf(value: unknown): BoardBlockFact[] | null {
+  const items = arrayItems(value);
+  if (items === null) return null;
+  const blocks: BoardBlockFact[] = [];
+  for (const item of items) {
+    const block = blockOf(item);
+    if (block === null) return null;
+    blocks.push(block);
+  }
+  return blocks;
+}
+
+function ownerItemRefOf(value: unknown): BoardOwnerItemRefFact | null {
+  if (!isPlainObject(value)) return null;
+  const kind = field(value, 'kind');
+  if (!kind.present) return null;
+  const text = (key: string): string | null => {
+    const read = field(value, key);
+    return read.present && isNonEmptyString(read.value) ? read.value : null;
+  };
+  switch (kind.value) {
+    case 'pr': {
+      const repository = text('repository');
+      const number = field(value, 'number');
+      if (repository === null || !number.present || !isFiniteInteger(number.value) || number.value < 1) return null;
+      return { kind: 'pr', repository, number: number.value };
+    }
+    case 'lane': {
+      const planId = text('planId');
+      const laneId = text('laneId');
+      return planId === null || laneId === null ? null : { kind: 'lane', planId, laneId };
+    }
+    case 'work-order': {
+      const id = text('id');
+      return id === null ? null : { kind: 'work-order', id };
+    }
+    case 'question': {
+      const id = text('id');
+      return id === null ? null : { kind: 'question', id };
+    }
+    case 'plan-decision': {
+      const planId = text('planId');
+      const decisionId = text('decisionId');
+      return planId === null || decisionId === null ? null : { kind: 'plan-decision', planId, decisionId };
+    }
+    case 'run': {
+      const id = text('id');
+      return id === null ? null : { kind: 'run', id };
+    }
+    default:
+      return null;
+  }
+}
+
+/** `mapOwnerItemToFact`: one owner item from TD2's port to the board's owner-item fact. */
+export function mapOwnerItemToFact(record: unknown): FactMapping<BoardOwnerItemFact> {
+  try {
+    if (!isPlainObject(record)) return fail('invalid-shape');
+    const v = readFields(record, ['itemId', 'projectId', 'kind', 'subject', 'refs', 'blocks', 'createdAtIso', 'state']);
+    if (v === null) return fail('missing-required-field');
+    const kind = BOARD_OWNER_ITEM_KINDS.find((candidate) => candidate === v.kind);
+    const state = OWNER_ITEM_STATES.find((candidate) => candidate === v.state);
+    if (!isNonEmptyString(v.itemId) || !isNonEmptyString(v.projectId) || kind === undefined || state === undefined) {
+      return fail('invalid-field-type');
+    }
+    if (v.subject !== null && typeof v.subject !== 'string') return fail('invalid-field-type');
+    if (!isCanonicalIso(v.createdAtIso)) return fail('invalid-field-type');
+    const refItems = arrayItems(v.refs);
+    const blocks = blocksOf(v.blocks);
+    if (refItems === null || blocks === null) return fail('invalid-field-type');
+    const refs: BoardOwnerItemRefFact[] = [];
+    for (const item of refItems) {
+      const ref = ownerItemRefOf(item);
+      if (ref === null) return fail('invalid-field-type');
+      refs.push(ref);
+    }
+    return {
+      ok: true,
+      fact: {
+        itemId: v.itemId,
+        projectId: v.projectId,
+        kind,
+        subject: v.subject,
+        refs,
+        blocks,
+        createdAtIso: v.createdAtIso,
+        state,
+      },
+    };
+  } catch {
+    return fail('invalid-shape');
+  }
+}
+
+/** `mapQuestionToFact`: one owner question from TD2's port to the board's question fact. */
+export function mapQuestionToFact(record: unknown): FactMapping<BoardQuestionFact> {
+  try {
+    if (!isPlainObject(record)) return fail('invalid-shape');
+    const v = readFields(record, ['questionId', 'title', 'state', 'askedAtIso', 'blocks', 'answer']);
+    if (v === null) return fail('missing-required-field');
+    const state = QUESTION_STATES.find((candidate) => candidate === v.state);
+    if (!isNonEmptyString(v.questionId) || typeof v.title !== 'string' || state === undefined) {
+      return fail('invalid-field-type');
+    }
+    if (!isCanonicalIso(v.askedAtIso)) return fail('invalid-field-type');
+    const blocks = blocksOf(v.blocks);
+    if (blocks === null) return fail('invalid-field-type');
+    let answer: BoardQuestionFact['answer'] = null;
+    if (v.answer !== null) {
+      if (!isPlainObject(v.answer)) return fail('invalid-field-type');
+      const a = readFields(v.answer, ['shape', 'hasOption', 'hasText']);
+      if (a === null) return fail('invalid-field-type');
+      const shape = ANSWER_SHAPES.find((candidate) => candidate === a.shape);
+      if (shape === undefined || typeof a.hasOption !== 'boolean' || typeof a.hasText !== 'boolean') {
+        return fail('invalid-field-type');
+      }
+      answer = { shape, hasOption: a.hasOption, hasText: a.hasText };
+    }
+    return {
+      ok: true,
+      fact: { questionId: v.questionId, title: v.title, state, askedAtIso: v.askedAtIso, blocks, answer },
+    };
+  } catch {
+    return fail('invalid-shape');
+  }
+}
+
+function forgePullRequestOf(value: unknown): BoardForgePullRequestFact | null {
+  if (!isPlainObject(value)) return null;
+  const v = readFields(value, ['number', 'state', 'headSha', 'title', 'mergedAtIso', 'closedAtIso', 'ciState']);
+  if (v === null) return null;
+  const state = BOARD_PR_STATES.find((candidate) => candidate === v.state);
+  const ciState = BOARD_CI_STATES.find((candidate) => candidate === v.ciState);
+  if (!isFiniteInteger(v.number) || v.number < 1 || state === undefined || ciState === undefined) return null;
+  if (!isNonEmptyString(v.headSha)) return null;
+  if (v.title !== null && typeof v.title !== 'string') return null;
+  if (v.mergedAtIso !== null && !isCanonicalIso(v.mergedAtIso)) return null;
+  if (v.closedAtIso !== null && !isCanonicalIso(v.closedAtIso)) return null;
+  return {
+    number: v.number,
+    state,
+    headSha: v.headSha,
+    title: v.title,
+    mergedAtIso: v.mergedAtIso,
+    closedAtIso: v.closedAtIso,
+    ciState,
+  };
+}
+
+/** `mapForgeObservationToFact`: one WB5c forge observation to the board's forge-observation fact. */
+export function mapForgeObservationToFact(record: unknown): FactMapping<BoardForgeObservationFact> {
+  try {
+    if (!isPlainObject(record)) return fail('invalid-shape');
+    const v = readFields(record, ['projectId', 'repository', 'readAtIso', 'outcome', 'pullRequests']);
+    if (v === null) return fail('missing-required-field');
+    if (!isNonEmptyString(v.projectId) || !isNonEmptyString(v.repository)) return fail('invalid-field-type');
+    if (!isCanonicalIso(v.readAtIso)) return fail('invalid-field-type');
+    if (v.outcome !== 'read' && v.outcome !== 'unavailable') return fail('invalid-field-type');
+    const items = arrayItems(v.pullRequests);
+    if (items === null) return fail('invalid-field-type');
+    const pullRequests: BoardForgePullRequestFact[] = [];
+    for (const item of items) {
+      const pr = forgePullRequestOf(item);
+      if (pr === null) return fail('invalid-field-type');
+      pullRequests.push(pr);
+    }
+    return {
+      ok: true,
+      fact: { projectId: v.projectId, repository: v.repository, readAtIso: v.readAtIso, outcome: v.outcome, pullRequests },
     };
   } catch {
     return fail('invalid-shape');

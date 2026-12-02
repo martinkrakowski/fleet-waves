@@ -643,4 +643,37 @@ describe('BriefReadRepositoryAdapter.list', () => {
     await expect(quarantine.list()).rejects.toThrow();
     await expect(quarantine.list()).rejects.toThrow();
   });
+
+  it('a throwing clock is the typed clock refusal, never a throw', async () => {
+    const useCase = new ReadWorkBoardUseCase({ ...completeDeps(), nowIso: () => { throw new Error('boom'); } });
+    expect(await useCase.readWorkBoard({})).toEqual({ outcome: 'refused', code: 'clock', reason: 'nowIso is not a valid ISO instant' });
+  });
+
+  it('malformed owner items, questions and forge observations mark their source not-read', async () => {
+    const deps = completeDeps();
+    const facts = await gatherBoardFacts(
+      {
+        ...deps,
+        ownerItems: {
+          readOwnerItems: async () => ({ outcome: 'read', readAtIso: NOW, items: [{ itemId: 1 }] as never }),
+          readQuestions: async () => ({ outcome: 'read', readAtIso: NOW, questions: [{ questionId: 'q' }] as never }),
+        },
+        forgeObservations: async () => [{ projectId: 'p', repository: 'r', readAtIso: NOW, outcome: 'bogus', pullRequests: [] }] as never,
+      },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'owner-items')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(readingOf(facts.sources, 'questions')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(readingOf(facts.sources, 'forge-observation')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+    expect(facts.ownerItems).toEqual([]);
+    expect(facts.forgeObservations).toEqual([]);
+  });
+
+  it('an adapter whose delegate has no list reports project-profiles not-configured', async () => {
+    const facts = await gatherBoardFacts(
+      { ...completeDeps(), profiles: new ProjectProfileReadAdapter({}) },
+      { nowIso: NOW, slotBudget: 4 },
+    );
+    expect(readingOf(facts.sources, 'project-profiles')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+  });
 });

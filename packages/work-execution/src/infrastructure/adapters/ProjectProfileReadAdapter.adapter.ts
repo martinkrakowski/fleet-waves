@@ -130,7 +130,17 @@ function mapProfile(projectId: string, profile: Record<string, unknown>): Projec
 }
 
 export class ProjectProfileReadAdapter implements ProjectProfileReadPort {
-  constructor(private readonly delegate?: ProjectProfileReadDelegate) {}
+  /**
+   * Present only when the delegate declares the list, so the board reports
+   * `project-profiles` as `not-configured` (the port contract) otherwise.
+   */
+  readonly listActiveProfiles?: () => Promise<readonly ProjectProfileView[]>;
+
+  constructor(private readonly delegate?: ProjectProfileReadDelegate) {
+    if (delegate?.list) {
+      this.listActiveProfiles = () => this.listActive();
+    }
+  }
 
   async readProjectProfile(projectId: string): Promise<ProjectProfileView | null> {
     const inspect = this.delegate?.inspect;
@@ -167,7 +177,7 @@ export class ProjectProfileReadAdapter implements ProjectProfileReadPort {
    * single read; `rejected` throws with its reason and any other or
    * malformed answer throws a malformed-profile error.
    */
-  async listActiveProfiles(): Promise<readonly ProjectProfileView[]> {
+  private async listActive(): Promise<readonly ProjectProfileView[]> {
     const list = this.delegate?.list;
     if (!list) {
       throw new Error('Not implemented: ProjectProfileReadAdapter.listActiveProfiles');
