@@ -30,6 +30,9 @@ import {
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
+  ArchiveBundleAdapter,
+  ArchiveBundleJournalAdapter,
+  BundleArchiveRefsUseCase,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   AuthorityEventJournalAdapter,
@@ -119,6 +122,8 @@ export interface ComposeConductorInput {
   readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
   /** The direct runner port, for the reaper's worktree holds and checks. */
   readonly runner: ExecutionRunnerPort;
+  /** Resolves the executor of a project clone's recorded host (the nightly archive bundle). */
+  readonly executorForRecordedHost: ConstructorParameters<typeof ArchiveBundleAdapter>[0]['executorForRecordedHost'];
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -141,6 +146,7 @@ export function composeConductor(input: ComposeConductorInput) {
     reconcileAttempt,
     mergeRecordRepository,
     runner,
+    executorForRecordedHost,
   } = input;
 
   // K7: the conductor's stores and its record-only controls. Nothing here
@@ -525,6 +531,13 @@ export function composeConductor(input: ComposeConductorInput) {
       // The reaper's subjects are 12-hex digests (D1); the full sha256 is
       // truncated to that shape.
       computeDigest: (text) => sha256HexDigest(text).slice(0, 12),
+    }),
+    // The nightly off-disk copy of each project's refs/archive/*: a failure is
+    // journalled and raises one attention item; it never blocks a pass.
+    bundleArchiveRefs: new BundleArchiveRefsUseCase({
+      bundles: new ArchiveBundleAdapter({ executorForRecordedHost }),
+      journal: new ArchiveBundleJournalAdapter({ stateDir }),
+      attention: reaperAttention,
     }),
     reaperFindingRepository,
     newUlid: conductorNewUlid,

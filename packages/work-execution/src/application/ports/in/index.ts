@@ -86,3 +86,4 @@ export * from "./SyncPlanDecisionsPort.in-port.js";
 export * from "./VerifyBriefPort.in-port.js";
 export * from "./WakeConductorFromWebhookPort.in-port.js";
 export * from "./WatchTrainHealthPort.in-port.js";
+export * from "./BundleArchiveRefsPort.in-port.js";

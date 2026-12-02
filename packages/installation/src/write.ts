@@ -16,6 +16,7 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -56,6 +57,7 @@ import type {
   ChainsSection,
   CiRunnerSlotSection,
   ConductorPolicy,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperWorktreePolicy,
@@ -295,6 +297,8 @@ function serializeConductorReaper(
       serializeByKeys(worktrees as ConductorReaperWorktreePolicy, CONDUCTOR_REAPER_WORKTREE_KEYS),
     disk: (disk) =>
       serializeByKeys(disk as ConductorReaperDiskPolicy, CONDUCTOR_REAPER_DISK_KEYS),
+    archive: (archive) =>
+      serializeByKeys(archive as ConductorReaperArchivePolicy, CONDUCTOR_REAPER_ARCHIVE_KEYS),
   });
 }
 

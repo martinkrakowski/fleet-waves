@@ -20,6 +20,7 @@ import type {
   CiRunnerSlotSection,
   ConductorPolicy,
   ConductorPremergeMode,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperRepairs,
@@ -79,7 +80,9 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
+  CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
+  isArchiveDestination,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
   MERGE_POLICY_BOUNDS,
@@ -102,6 +105,7 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -2724,6 +2728,43 @@ function parseConductorDisk(
   };
 }
 
+function parseConductorArchive(
+  reaper: JsonObject,
+  errors: string[],
+): ConductorReaperArchivePolicy | undefined {
+  if (!Object.hasOwn(reaper, 'archive')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(reaper as Record<string, unknown>, 'archive');
+  if (!isJsonObject(value)) {
+    errors.push('policy.conductor.reaper.archive: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REAPER_ARCHIVE_KEYS, 'policy.conductor.reaper.archive', errors);
+  let destination: string | undefined;
+  if (Object.hasOwn(value, 'destination')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'destination');
+    if (isArchiveDestination(raw)) {
+      destination = raw;
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment',
+      );
+    }
+  }
+  const retentionDays = readConductorReaperNumber(
+    value,
+    'retentionDays',
+    'policy.conductor.reaper.archive',
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.retentionDays,
+    errors,
+  );
+  return {
+    ...(destination !== undefined ? { destination } : {}),
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
+  };
+}
+
 function parseConductorReaper(
   conductor: JsonObject,
   errors: string[],
@@ -2763,6 +2804,7 @@ function parseConductorReaper(
   const repairs = parseConductorRepairs(value, errors);
   const worktrees = parseConductorWorktrees(value, errors);
   const disk = parseConductorDisk(value, errors);
+  const archive = parseConductorArchive(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -2774,6 +2816,7 @@ function parseConductorReaper(
     ...(repairs !== undefined ? { repairs } : {}),
     ...(worktrees !== undefined ? { worktrees } : {}),
     ...(disk !== undefined ? { disk } : {}),
+    ...(archive !== undefined ? { archive } : {}),
   };
 }
 

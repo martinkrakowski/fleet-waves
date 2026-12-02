@@ -78,6 +78,7 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
+import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_MAX_REMOVALS,
@@ -1682,6 +1683,7 @@ async function runCommand(
     const holderId = 'driver-' + runtime.conductor.newUlid();
     const seenAttention = new Set<string>();
     const worktreeGate = new WorktreeGcGate();
+    const archiveGate = new ArchiveBundleGate();
     // O9: once a session is registered, cap the poll sleep to the heartbeat
     // gap so the 90 s lease never lapses across the sleep.
     const baseSleep = options.sleep ?? defaultSleep;
@@ -1745,6 +1747,7 @@ async function runCommand(
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
         await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+        maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
         return { stop: false };
       },
     });
@@ -1824,6 +1827,44 @@ export async function maybeSweepWorktrees(
     );
   } catch {
     io.stderr(`${JSON.stringify({ worktreeGc: 'failed' })}\n`);
+  }
+}
+
+/**
+ * The nightly archive bundle, started detached like the worktree sweep: a
+ * dry-run driver and an installation with no destination start nothing, a
+ * failure is one stderr line, and the pass never waits for it.
+ */
+export function maybeBundleArchive(
+  mode: 'live' | 'dry-run',
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  reaper: ResolvedConductorReaperPolicy,
+  gate: ArchiveBundleGate,
+): void {
+  if (mode !== 'live' || reaper.archive.destination === null) {
+    return;
+  }
+  try {
+    const nowMs = Date.parse(nowIsoOf(options));
+    if (!gate.due(nowMs)) {
+      return;
+    }
+    gate.start(
+      nowMs,
+      (deadlineAtMs) =>
+        runArchiveBundle({ runtime, archive: reaper.archive, nowIso: nowIsoOf(options), deadlineAtMs }),
+      (result) => {
+        // Quiet on success; one line when a project failed or the run did.
+        const failed = result === null || result.outcome !== 'completed' || result.projects.some((p) => p.status === 'failed' || p.status === 'skipped');
+        if (failed) {
+          io.stderr(`${JSON.stringify({ archiveBundle: result ?? 'failed' })}\n`);
+        }
+      },
+    );
+  } catch {
+    io.stderr(`${JSON.stringify({ archiveBundle: 'failed' })}\n`);
   }
 }
 

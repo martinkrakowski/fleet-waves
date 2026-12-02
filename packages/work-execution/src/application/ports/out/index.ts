@@ -118,3 +118,5 @@ export * from "./WakeOrganizationPort.out-port.js";
 export * from "./WorkOrderRepositoryPort.out-port.js";
 export * from "./WorkspacePort.out-port.js";
 export * from "./WorktreePoolPort.out-port.js";
+export * from "./ArchiveBundlePort.out-port.js";
+export * from "./ArchiveBundleJournalPort.out-port.js";

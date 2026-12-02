@@ -156,6 +156,7 @@ import {
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
+  BundleArchiveRefsUseCase,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   ResumeLaneRunUseCase,
@@ -1212,6 +1213,8 @@ export interface FleetCliRuntime {
     readonly reapOrphanReservationsDryRun: ReapOrphanReservationsUseCase;
     /** KW4b': the zombie reaper pass. */
     readonly reapZombies: ReapZombiesUseCase;
+    /** The nightly off-disk bundle of each project's refs/archive/*. */
+    readonly bundleArchiveRefs: BundleArchiveRefsUseCase;
     /** KW4b': the reaper's findings store (file-backed with a state dir). */
     readonly reaperFindingRepository: ReaperFindingRepositoryAdapter | InMemoryReaperFindingRepositoryAdapter;
     /** A fresh ULID per call (journal entry ids, run and attempt ids). */
@@ -1662,6 +1665,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     reconcileAttempt: execution.reconcileAttempt,
     mergeRecordRepository: execution.mergeRecordRepository,
     runner,
+    executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });
 
   // PT1ca: registration checks the open pull requests of the base branch, so it
