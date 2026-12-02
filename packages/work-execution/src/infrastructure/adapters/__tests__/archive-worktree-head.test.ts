@@ -47,7 +47,7 @@ async function repo() {
   const adapter = new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) });
   const archive = (head: string, writeRef: boolean, runId = 'run-01TEST') =>
     adapter.archiveWorktreeHead({ repositoryRoot: clone, runId, head, defaultRef: 'origin/main', writeRef, recordedHost: HOST });
-  return { clone, git, archive };
+  return { clone, git, archive, adapter };
 }
 
 describe('archiveWorktreeHead against real git', () => {
