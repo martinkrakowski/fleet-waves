@@ -26,6 +26,7 @@ import {
   INVARIANT_EVIDENCE_MAX_ITEMS,
   INVARIANT_IDS,
   evaluateInvariants,
+  type InvariantId,
   type InvariantResult,
   type InvariantSnapshot,
   type InvariantThresholds,
