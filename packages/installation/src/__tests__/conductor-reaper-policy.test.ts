@@ -129,6 +129,15 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
     expect(
       resolveWith({ enabled: true, repairs: { 'merged-worktree': true } }).repairs['merged-worktree'],
     ).toBe(true);
+    // The nightly archive bundle is off until a destination is configured; retention defaults to 30 days.
+    expect(resolveWith({ enabled: true }).archive).toEqual({ destination: null, retentionDays: 30 });
+    expect(
+      resolveWith({ enabled: true, archive: { destination: '/mnt/tank/archive/git-archive/<project>' } }).archive,
+    ).toEqual({ destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 });
+    expect(resolveWith({ enabled: true, archive: { retentionDays: 7 } }).archive).toEqual({
+      destination: null,
+      retentionDays: 7,
+    });
     const all = resolveWith({
       enabled: true,
       worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
@@ -233,6 +242,9 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       [{ worktrees: { passBudgetSeconds: 120.5 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
       [{ worktrees: { passBudgetSeconds: 0 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
       [{ worktrees: { passBudgetSeconds: 3601 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
+      [{ archive: { retentionDays: 0 } }, 'policy.conductor.reaper.archive.retentionDays: must be an integer 1..3650'],
+      [{ archive: { destination: 'relative/dir' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
+      [{ archive: { destination: '/a/../b' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
       [{ disk: { minFreePercent: '15', clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: 15.5, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: -1, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
