@@ -1084,7 +1084,7 @@ export class RequestAttemptAcceptanceUseCase
    * `requestedRun` 'latest' resolves the highest STORED gate run 0..9 at the
    * head and returns that run's stored outcome; when no run is stored, run 0
    * executes as today. An explicit run n ≥ 1 is refused (`unknown`, nothing
-   * run) unless run n-1 is stored and congested (KF-30c2).
+   * run) unless run n-1 is stored and congested, unknown or the single failed run.
    */
   private async runGate(
     deps: RequestAttemptAcceptanceDependencies,
@@ -1181,6 +1181,12 @@ export class RequestAttemptAcceptanceUseCase
           expected,
           requestedRun - 1,
         );
+        // H30: an `unknown` prior run (congested or not: a diff-check I/O
+        // error, a no-exit-code timeout, an ssh failure) is transient
+        // infrastructure and grants the next run. The caller is the lane-run
+        // decider, which asks for run n only on an explicit resume or after
+        // its own bounded automatic retry (GATE_UNKNOWN_MAX_RETRIES), and the
+        // run number is capped by GATE_RUN_MAX, so a flapping gate cannot loop.
         // GD1: a retry run is granted over a congested prior run (KF-30c2) or
         // over a failed prior run (the decider's single gate-failed retry).
         // A failed prior run grants the next run only when it is the single
@@ -1199,12 +1205,12 @@ export class RequestAttemptAcceptanceUseCase
         }
         const priorEligible =
           priorRun.kind === 'completed' &&
-          ((priorRun.verdict.verdict === 'unknown' && priorRun.verdict.congested === true) ||
+          (priorRun.verdict.verdict === 'unknown' ||
             (priorRun.verdict.verdict === 'failed' && failedRuns === 1));
         if (!priorEligible) {
           return gateUnknown(
             'Unknown: gate run ' + String(requestedRun) +
-              ' requires a stored congested or failed gate run ' + String(requestedRun - 1) +
+              ' requires a stored congested, unknown or failed gate run ' + String(requestedRun - 1) +
               ' for head ' + candidateHeadSha,
           );
         }
