@@ -41,9 +41,9 @@ export interface InvariantGatingRun {
   /** The gate host name the run's gate job lives on. */
   readonly gateHost: string;
   /**
-   * The 64-hex run id the gate job was started with, when known. Absent, the run is paired with a job on
-   * its host by count: the oldest unmatched runs are the present ones, so a host with fewer jobs than
-   * gating runs leaves the newest runs without a job.
+   * The 64-hex run id the gate job was started with, when known. Absent, presence can be established only
+   * for a host that lists no job at all (every such run is without a job); otherwise it is ambiguous and
+   * the whole reading is unavailable.
    */
   readonly gateRunId?: string;
 }
@@ -345,7 +345,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
           .map((job) => job.runId),
       );
     }
-    return pairGatingRuns(runs, jobsByHost);
+    return pairGatingRuns(runs, jobsByHost) ?? UNAVAILABLE;
   }
 
   private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
@@ -355,8 +355,17 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       ['git', '--no-optional-locks', '-C', o.worktreeClonePath, 'worktree', 'list', '--porcelain'],
       remainingMs,
     );
-    if (out === null || !out.startsWith('worktree ')) return UNAVAILABLE;
-    const stanzas = out.split('\n').filter((line) => line.startsWith('worktree ')).length;
+    if (out === null || !out.startsWith('worktree ') || !out.endsWith('\n')) return UNAVAILABLE;
+    let stanzas = 0;
+    let heads = 0;
+    for (const line of out.split('\n')) {
+      if (line === '') continue;
+      if (line.startsWith('worktree ')) stanzas += 1;
+      else if (line.startsWith('HEAD ')) heads += 1;
+      else if (line !== 'bare' && line !== 'detached' && !/^(branch|locked|prunable)( |$)/.test(line)) return UNAVAILABLE;
+    }
+    // Every non-bare stanza carries a HEAD line; a truncated listing is unavailable, not a smaller pool.
+    if (stanzas === 0 || heads > stanzas || heads < stanzas - (out.includes('\nbare') ? 1 : 0)) return UNAVAILABLE;
     // The first stanza is the main clone; the rest are pool worktrees.
     return { available: o.worktreeLimit, active: Math.max(0, stanzas - 1) };
   }
@@ -470,33 +479,25 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
 }
 
 /**
- * The `{ runId, gatingSinceIso, jobPresent }` rows. A run with a known gate run id is present when its host
- * lists a job with that id; the rest are paired by count with the host's remaining jobs, oldest run first.
+ * The `{ runId, gatingSinceIso, jobPresent }` rows, or null when presence cannot be established. A run with a
+ * known gate run id is present when its host lists a job with that id. A run without one has no identity to
+ * match: it is certainly without a job when its host lists no job at all, and otherwise ambiguous, which makes
+ * the whole reading unavailable rather than letting an unrelated job stand in for it.
  */
 function pairGatingRuns(
   runs: readonly InvariantGatingRun[],
   jobsByHost: ReadonlyMap<string, readonly (string | null)[]>,
-): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean }[] {
-  const present = new Set<string>();
-  const unmatched = new Map<string, InvariantGatingRun[]>();
-  const claimed = new Map<string, Set<string>>();
+): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean }[] | null {
+  const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean }[] = [];
   for (const run of runs) {
     const jobs = jobsByHost.get(run.gateHost) ?? [];
-    if (run.gateRunId !== undefined && jobs.includes(run.gateRunId)) {
-      present.add(run.runId);
-      const set = claimed.get(run.gateHost) ?? new Set<string>();
-      set.add(run.gateRunId);
-      claimed.set(run.gateHost, set);
-    } else if (run.gateRunId === undefined) {
-      unmatched.set(run.gateHost, [...(unmatched.get(run.gateHost) ?? []), run]);
+    if (run.gateRunId !== undefined) {
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: jobs.includes(run.gateRunId) });
+    } else if (jobs.length === 0) {
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
+    } else {
+      return null;
     }
   }
-  for (const [host, hostRuns] of unmatched) {
-    const jobs = jobsByHost.get(host) ?? [];
-    const taken = claimed.get(host) ?? new Set<string>();
-    const free = jobs.filter((id) => id === null || !taken.has(id)).length;
-    const ordered = [...hostRuns].sort((a, b) => Date.parse(a.gatingSinceIso) - Date.parse(b.gatingSinceIso));
-    for (const run of ordered.slice(0, free)) present.add(run.runId);
-  }
-  return runs.map((run) => ({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: present.has(run.runId) }));
+  return rows;
 }

@@ -59,10 +59,13 @@ function denseArray(value: unknown, max: number): readonly unknown[] | null {
 function latestConduct(entries: readonly unknown[]): { state: string; recordedAtIso: string } | null | 'malformed' {
   let latest: { state: string; recordedAtIso: string } | null = null;
   for (const entry of entries) {
-    if (ownValue(entry, 'kind') !== 'conduct') continue;
-    const state = ownValue(entry, 'state');
+    // Every entry is checked, not only conduct entries: a malformed record anywhere makes the read unavailable.
+    const kind = ownValue(entry, 'kind');
     const at = ownValue(entry, 'recordedAtIso');
-    if (typeof state !== 'string' || !isZonedIsoDateTime(at)) return 'malformed';
+    if (typeof kind !== 'string' || kind === '' || !isZonedIsoDateTime(at)) return 'malformed';
+    if (kind !== 'conduct') continue;
+    const state = ownValue(entry, 'state');
+    if (typeof state !== 'string') return 'malformed';
     latest = { state, recordedAtIso: at };
   }
   return latest;

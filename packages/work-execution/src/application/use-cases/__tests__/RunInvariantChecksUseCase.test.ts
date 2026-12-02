@@ -233,6 +233,14 @@ describe('RunInvariantChecksUseCase', () => {
     expect(await noAppend.runInvariantChecks(REQUEST)).toMatchObject({ reason: 'journal-unwritable' });
   });
 
+  it('refuses within the budget when the journal append never resolves', async () => {
+    const journal = new FakeJournalPort(() => new Promise(() => undefined) as never);
+    const { useCase } = build(okSnapshot(), journal);
+    const r = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 30 });
+    expect(r).toMatchObject({ outcome: 'refused', exitCode: 1, reason: 'journal-unwritable' });
+    expect(r.results).toHaveLength(9);
+  });
+
   it('refuses a port that throws or rejects', async () => {
     const throwing = build(() => {
       throw new Error('boom');

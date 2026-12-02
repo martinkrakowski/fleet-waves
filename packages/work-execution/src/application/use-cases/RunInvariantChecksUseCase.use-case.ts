@@ -194,7 +194,7 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse('evaluation-malformed');
     }
 
-    const appended = await this.append(results);
+    const appended = await this.append(results, deadlineMs);
     if (appended !== 'ok') {
       return refuse(appended, results);
     }
@@ -251,16 +251,34 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
     return { snapshot: snapshot as unknown as InvariantSnapshot };
   }
 
-  private async append(results: readonly InvariantResult[]): Promise<'ok' | RunInvariantChecksRefusalReason> {
+  private async append(
+    results: readonly InvariantResult[],
+    deadlineMs: number,
+  ): Promise<'ok' | RunInvariantChecksRefusalReason> {
     const port = this.deps.journalPort;
     let answer: unknown;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       if (typeof port?.append !== 'function') {
         return 'journal-unwritable';
       }
-      answer = await port.append(results);
+      const pending = Promise.resolve(port.append(results));
+      pending.catch(() => {
+        // The race consumes the rejection; this keeps a late failure from being unhandled.
+      });
+      const bounded = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), deadlineMs);
+      });
+      answer = await Promise.race([pending, bounded]);
+      if (answer === 'timeout') {
+        return 'journal-unwritable';
+      }
     } catch {
       return 'journal-unwritable';
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
     const copy = snapshotPlainData(answer, this.isProxy, JOURNAL_LIMITS);
     if (!copy.ok || !isRecord(copy.value)) {

@@ -68,6 +68,14 @@ describe('readInvariantRunFacts (INV1 and INV7 inputs)', () => {
     expect(await facts([run('r1')], { r1: {} })).toEqual(UNAVAILABLE);
   });
 
+  it('is unavailable when a non-conduct journal entry is malformed', async () => {
+    for (const bad of [{ kind: 'intent', runId: 'r1', recordedAtIso: 'soon' }, { runId: 'r1', recordedAtIso: '2026-12-02T11:00:00.000Z' }, null, 7]) {
+      expect(await facts([run('r1')], { r1: [conduct('r1', 'running'), bad] })).toEqual(UNAVAILABLE);
+    }
+    const fine = await facts([run('r1')], { r1: [{ kind: 'intent', runId: 'r1', recordedAtIso: '2026-12-02T11:00:00.000Z' }, conduct('r1', 'running')] });
+    expect(fine).toEqual({ gatingRuns: [], activeRuns: 1 });
+  });
+
   it('never runs a getter on a run record or entry and is unavailable for a Proxy', async () => {
     let ran = 0;
     const getterRun = {};

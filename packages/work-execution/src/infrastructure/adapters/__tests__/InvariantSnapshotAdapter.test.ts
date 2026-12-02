@@ -115,17 +115,42 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(gate.calls).toHaveLength(0);
   });
 
-  it('pairs gating runs without a gate run id with the host jobs by count, oldest run first', async () => {
-    const gate = new FakeExecutor(gateScript('JOB ref-0 running 1 2 -\nJOB ref-1 finished 1 2 -\nJOB ref-2 died 1 2 -\n'));
-    const runs = [
-      { runId: 'new', gatingSinceIso: '2026-12-02T11:50:00.000Z', gateHost: 'gate-1' },
-      { runId: 'old', gatingSinceIso: '2026-12-02T10:00:00.000Z', gateHost: 'gate-1' },
-      { runId: 'mid', gatingSinceIso: '2026-12-02T11:00:00.000Z', gateHost: 'gate-1' },
-    ];
+  it('is unavailable, never ok, when runs without a gate run id meet an unrelated job on their host', async () => {
+    const gate = new FakeExecutor(gateScript('JOB ref-0 running 1 2 -\n'));
+    const runs = Array.from({ length: 5 }, (_, i) => ({
+      runId: `r${i}`,
+      gatingSinceIso: '2026-12-02T11:55:00.000Z',
+      gateHost: 'gate-1',
+    }));
     const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } });
-    const stalls = (await read(adapter)).gatingStalls as { runId: string; jobPresent: boolean }[];
-    const byRun = Object.fromEntries(stalls.map((s) => [s.runId, s.jobPresent]));
-    expect(byRun).toEqual({ old: true, mid: true, new: false });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('marks runs without a gate run id as without a job when their host lists no job at all', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1' }];
+    const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } });
+    expect(((await read(adapter)).gatingStalls as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+  });
+
+  it('is unavailable for a truncated or malformed worktree listing', async () => {
+    for (const worktrees of ['worktree /clone\nHEAD abc', 'worktree /clone\n', 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\n', 'worktree /clone\nHEAD abc\nsurprise line\n']) {
+      const snap = await read(build({}, driverScript({ worktrees })).adapter);
+      expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    }
+    const complete = await read(build({}, driverScript({ worktrees: 'worktree /clone\nHEAD abc\nbranch refs/heads/main\n' })).adapter);
+    expect(complete.worktreeCapacity).toEqual({ available: 10, active: 0 });
+  });
+
+  it('queries the journal over the configured restart window, not a fixed hour', async () => {
+    const { adapter, executor } = build(
+      { restartWindowMinutes: 120 },
+      driverScript({ show: 'ActiveState=active\nNRestarts=4\n', journal: '' }),
+    );
+    await read(adapter);
+    const call = executor.calls.find((c) => c[0] === 'journalctl');
+    expect(call).toBeDefined();
+    expect(call?.[call.indexOf('--since') + 1]).toBe(`@${Math.floor((NOW_MS - 120 * 60_000) / 1000)}`);
   });
 
   it('is unavailable without a gating-run reader', async () => {

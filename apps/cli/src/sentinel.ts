@@ -174,7 +174,17 @@ export function composeSentinelRun(
       const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
       // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
       if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
-      return { corruptCount: attempts.status === 'rejected' ? 1 : 0 };
+      if (attempts.status === 'rejected') return { corruptCount: 1 };
+      // A readable store must also answer a dense list of records that carry an id; anything else is unknown.
+      const rows: unknown = attempts.value;
+      if (!Array.isArray(rows)) return unavailable;
+      for (let i = 0; i < rows.length; i += 1) {
+        const row: unknown = Object.getOwnPropertyDescriptor(rows, i)?.value;
+        if (typeof row !== 'object' || row === null || typeof Object.getOwnPropertyDescriptor(row, 'id')?.value !== 'string') {
+          return unavailable;
+        }
+      }
+      return { corruptCount: 0 };
     },
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
@@ -182,8 +192,10 @@ export function composeSentinelRun(
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
   const fsPath = envValue(env, 'FLEET_SENTINEL_WORKTREE_FS') ?? clone;
+  const restartWindow = sentinelThresholds(options).driverRestartWindow?.windowMinutes;
   const snapshotPort = new InvariantSnapshotAdapter({
     executor,
+    ...(restartWindow === undefined ? {} : { restartWindowMinutes: restartWindow }),
     ...(gateName === undefined || gateExecutor === undefined ? {} : { hostExecutors: { [gateName]: gateExecutor } }),
     driverUnitName: unit as string,
     worktreeClonePath: clone as string,
