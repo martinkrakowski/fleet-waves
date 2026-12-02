@@ -1946,7 +1946,7 @@ describe('merging state', () => {
     const enqueuing = (stopMode: 'force' | 'graceful'): LaneRunFacts => baseFacts({
       state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode,
       stopRequestedAtIso: '2026-11-29T11:22:52.317Z',
-      pr: { state: 'closed', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true }, attempt: attemptFact(),
+      pr: { state: 'closed', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true }, attempt: attemptFact({ phase: 'collected' }),
       pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
     });
     const forced = enqueuing('force');
@@ -1958,7 +1958,7 @@ describe('merging state', () => {
   it('a force stop still ends merged when the PR landed under an unread merge-enqueue intent', () => {
     const facts = baseFacts({
       state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode: 'force',
-      pr: { state: 'merged', head12: HEAD, containsLaneHead: true }, attempt: attemptFact(),
+      pr: { state: 'merged', head12: HEAD, containsLaneHead: true }, attempt: attemptFact({ phase: 'collected' }),
       pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
     });
     assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merged' });
