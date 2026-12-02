@@ -31,6 +31,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
   syncCommandRuns = 0;
+  gitCalls = 0;
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
     if ((argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') || argv[0] === 'tail') {
@@ -38,6 +39,7 @@ class HybridExecutor implements CommandExecutorPort {
     }
     if (argv[0] === 'test') return ok('');
     if (argv[0] === 'git') {
+      this.gitCalls += 1;
       return ok(argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '2\n' : '');
     }
     this.syncCommandRuns += 1;
@@ -316,4 +318,34 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       expect(next.outcome).toBe('evaluated');
     }
   }, 20_000);
+  it('H51: a pass that finds every command job journalled and running polls them and re-runs neither the commit nor the diff predicate', async () => {
+    let diffCalls = 0;
+    const counting: LaneDiffCheckPort = {
+      async checkLaneDiff(): Promise<LaneDiffCheckResult> {
+        diffCalls += 1;
+        return { outcome: 'clean' };
+      },
+    };
+    const subject = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
+      laneDiffCheckFor: () => counting,
+      detachedGateJobs: true,
+      detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
+    });
+    const command = ['sh', '-c', 'sleep 2; exit 0'];
+    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51' }));
+    const jobs = jobsOf(first);
+    expect(diffCalls).toBe(1);
+    const gitCallsBefore = executor.gitCalls;
+
+    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51', knownJobs: jobs }));
+    expect(jobsOf(second)).toHaveLength(1);
+    expect(diffCalls).toBe(1);
+    expect(executor.gitCalls).toBe(gitCallsBefore);
+
+    await sleep(2500);
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51', knownJobs: jobs }));
+    expect(done.outcome).toBe('evaluated');
+    expect(diffCalls).toBe(2);
+  });
 });
