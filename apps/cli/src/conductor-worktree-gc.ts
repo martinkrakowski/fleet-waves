@@ -658,7 +658,9 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
           journalFailed: a.journalFailed + b.journalFailed,
           capped: b.capped,
         }
-      : b;
+      : a.outcome === 'reaped'
+        ? a // a later batch that could not run (lease lost) never erases what the earlier ones removed
+        : b;
   return {
     dryRun: next.dryRun,
     runWorktrees,
