@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { GateReceiptReuseAdapter } from '../GateReceiptReuseAdapter.adapter.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import type {
@@ -32,6 +33,9 @@ class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
   syncCommandRuns = 0;
   gitCalls = 0;
+  head = HEAD;
+  headQueue: string[] = [];
+  statusOutput = '';
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
     if ((argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') || argv[0] === 'tail') {
@@ -40,7 +44,18 @@ class HybridExecutor implements CommandExecutorPort {
     if (argv[0] === 'test') return ok('');
     if (argv[0] === 'git') {
       this.gitCalls += 1;
-      return ok(argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '2\n' : '');
+      if (argv.includes('rev-parse') && argv.includes('HEAD') && this.headQueue.length > 0) {
+        return ok((this.headQueue.shift() as string) + '\n');
+      }
+      return ok(
+        argv.includes('rev-parse')
+          ? this.head + '\n'
+          : argv.includes('rev-list')
+            ? '2\n'
+            : argv.includes('status')
+              ? this.statusOutput
+              : '',
+      );
     }
     this.syncCommandRuns += 1;
     return ok('');
@@ -347,5 +362,156 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
     expect(diffCalls).toBe(2);
+  });
+
+  describe('H52: sequential set, reused predicates', () => {
+    const sequentialSubject = (counting: LaneDiffCheckPort) =>
+      new GatePredicateAdapter({
+        executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
+        laneDiffCheckFor: () => counting,
+        detachedGateJobs: true,
+        maxConcurrentPredicates: 1,
+        detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
+      });
+    const counter = () => {
+      const state = { calls: 0 };
+      const port: LaneDiffCheckPort = {
+        async checkLaneDiff(): Promise<LaneDiffCheckResult> {
+          state.calls += 1;
+          return { outcome: 'clean' };
+        },
+      };
+      return { state, port };
+    };
+    const commands = [['sh', '-c', 'sleep 2; exit 0'], ['sh', '-c', 'exit 0']];
+
+    it('a poll with the first job running and the second unstarted answers pending without commit or diff work', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52a' })));
+      expect(state.calls).toBe(1);
+      const before = executor.gitCalls;
+      const second = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52a', knownJobs: jobs }));
+      expect(jobsOf(second)).toHaveLength(1);
+      expect(state.calls).toBe(1);
+      expect(executor.gitCalls).toBe(before);
+    });
+
+    it('a cache hit between jobs skips the diff walk and re-reads HEAD once; the deciding call always re-checks', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      const known = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b' })));
+      await sleep(2500);
+      const before = executor.gitCalls;
+      const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b', knownJobs: known }));
+      expect(state.calls).toBe(1);
+      expect(executor.gitCalls - before).toBe(1);
+      const all = next.outcome === 'pending' ? [...known, ...next.jobs] : known;
+      await sleep(800);
+      const last = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b', knownJobs: all }));
+      expect(last.outcome).toBe('evaluated');
+      expect(state.calls).toBe(2);
+    });
+
+    it('HEAD moved mid-gate: the cache misses, a fresh check runs and no pass is produced', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      const known = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c' })));
+      await sleep(2500);
+      executor.head = 'c'.repeat(40);
+      const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: known }));
+      expect(state.calls).toBe(1);
+      expect(next.outcome).toBe('evaluated');
+      expect(next.outcome === 'evaluated' && next.results[0]?.verdict).toBe('fail');
+      expect(next.outcome === 'evaluated' && next.results.every((result) => result.verdict === 'pass')).toBe(false);
+      expect(state.calls).toBe(1);
+      const last = next;
+      expect(last.outcome).toBe('evaluated');
+      expect(last.outcome === 'evaluated' && last.results[0]?.verdict).toBe('fail');
+    });
+
+    it('an unjournalled same-run job read as done decides with a fresh diff check, never the cached one', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      const one = [['sh', '-c', 'exit 0']];
+      const first = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
+      expect(state.calls).toBe(1);
+      if (first.outcome === 'pending') {
+        await sleep(800);
+      }
+      const again = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
+      if (again.outcome === 'evaluated') {
+        expect(state.calls).toBe(2);
+      }
+    });
+
+    it('a different gate run never reuses another run\'s cached pass', async () => {
+      const { state, port } = counter();
+      const subject = sequentialSubject(port);
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52e' }));
+      expect(state.calls).toBe(1);
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52f' }));
+      expect(state.calls).toBe(2);
+    });
+
+    describe('a receipt hit decides without a stale cached diff', () => {
+      const receiptSubject = (port: LaneDiffCheckPort) => {
+        const inner = new GateReceiptReuseAdapter();
+        return new GatePredicateAdapter({
+          executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
+          laneDiffCheckFor: () => port,
+          detachedGateJobs: true,
+          maxConcurrentPredicates: 1,
+          detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
+          receiptReuse: {
+            port: {
+              findGateReceipt: async (key) =>
+                JSON.stringify(key).includes('RECEIPTHIT')
+                  ? { outcome: 'hit', verdict: 'pass', receiptRef: 'r1' }
+                  : inner.findGateReceipt(key),
+              recordGateReceipt: (request) => inner.recordGateReceipt(request),
+            },
+            toolchainVersions: async () => ({ node: '22.23.3', yarn: '4.12.0', hexagen: '1.2.3', turbo: '2.11.7' }),
+            declaredEnvironmentDigest: async () => 'e'.repeat(64),
+          },
+        });
+      };
+      const two = [['sh', '-c', 'exit 0'], ['sh', '-c', 'exit 0 # RECEIPTHIT']];
+      const warm = async (jobKey: string) => {
+        const { state, port } = counter();
+        const subject = receiptSubject(port);
+        const first = await subject.evaluateGatePredicates(request(two, { jobKey }));
+        expect(state.calls).toBe(1);
+        await sleep(1000);
+        return { state, subject, known: first.outcome === 'pending' ? first.jobs : [] };
+      };
+
+      it('the evaluated call runs commit and diff fresh before a pass', async () => {
+        const { state, subject, known } = await warm('run-h52r1');
+        const done = await subject.evaluateGatePredicates(request(two, { jobKey: 'run-h52r1', knownJobs: known }));
+        expect(done.outcome).toBe('evaluated');
+        expect(state.calls).toBe(2);
+        expect(done.outcome === 'evaluated' && done.results.every((result) => result.verdict === 'pass')).toBe(true);
+      });
+
+      it('a dirty tree at that moment yields no pass', async () => {
+        const { state, subject, known } = await warm('run-h52r2');
+        executor.statusOutput = ' M file\n';
+        const done = await subject.evaluateGatePredicates(request(two, { jobKey: 'run-h52r2', knownJobs: known }));
+        expect(done.outcome).toBe('evaluated');
+        expect(done.outcome === 'evaluated' && done.results[0]?.verdict).toBe('fail');
+        expect(done.outcome === 'evaluated' && done.results.every((result) => result.verdict === 'pass')).toBe(false);
+        expect(state.calls).toBe(1);
+      });
+
+      it('a HEAD that moved after the cache check yields no pass', async () => {
+        const { subject, known } = await warm('run-h52r3');
+        executor.headQueue = [HEAD, 'c'.repeat(40)];
+        const done = await subject.evaluateGatePredicates(request(two, { jobKey: 'run-h52r3', knownJobs: known }));
+        expect(done.outcome).toBe('evaluated');
+        expect(done.outcome === 'evaluated' && done.results[0]?.verdict).toBe('fail');
+        expect(done.outcome === 'evaluated' && done.results.every((result) => result.verdict === 'pass')).toBe(false);
+      });
+    });
   });
 });
