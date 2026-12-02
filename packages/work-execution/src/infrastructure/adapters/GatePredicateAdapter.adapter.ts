@@ -1052,6 +1052,26 @@ export class GatePredicateAdapter implements GatePredicatePort {
           };
     const budget = this.budgetFor(request, gateSlot);
 
+    // H51: a gate whose every command job is already journalled and still running decides nothing this
+    // call, so poll the jobs and answer pending without re-running the commit and diff predicates (the
+    // diff check is hundreds of ssh round trips and was repeated on every conductor pass). Once no job
+    // is running, the full evaluation below runs the predicates once, as before.
+    const early = this.detachedContextFor(executor, request, budget);
+    if (early !== undefined && request.spec.commands.length > 0) {
+      let allStarted = true;
+      for (let index = 0; index < request.spec.commands.length; index += 1) {
+        if (!early.known.has(early.keyHash + '-c' + String(index))) {
+          allStarted = false;
+        }
+      }
+      if (allStarted) {
+        await this.holdWhileKnownJobsRun(early);
+        if (early.running.length > 0) {
+          return { outcome: 'pending', jobs: [...early.running] };
+        }
+      }
+    }
+
     // Commit and diff check run first, one at a time, inside the budget; they gate every command.
     const commitRun = await budget.run(() => this.commitPredicate(executor, request));
     const commit = commitRun.ok
