@@ -67,6 +67,7 @@ export * from "./KillallHaltMarkerAdapter.adapter.js";
 export * from "./KillallStopAgentUnavailableAdapter.adapter.js";
 export * from "./KillallTrainPauseAdapter.adapter.js";
 export * from "./LaneDiffCheckAdapter.adapter.js";
+export * from "./LaneDiffCheckBatch.helper.js";
 export * from "./LaneEditSaveAdapter.adapter.js";
 export * from "./LanePlanRepositoryAdapter.adapter.js";
 export * from "./LaneRunAdmissionAdapter.adapter.js";
