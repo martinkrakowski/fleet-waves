@@ -15,6 +15,7 @@ import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
   decisionOfSummary,
+  sweepErrorCode,
   passReachedTerminal,
   worktreeSweepIsNotable,
   reaperPolicyForSweep,
@@ -458,6 +459,20 @@ describe('WorktreeGcGate', () => {
       }),
     ).resolves.toBeNull();
     expect(gate.due(10 * 60_000, false)).toBe(true);
+  });
+});
+
+describe('GC1: the cause of a throw is surfaced', () => {
+  it('names a timeout and an error class, never the message', async () => {
+    const boom = await sweepWorktrees({ runtime: fakeRuntime({ reap: vi.fn(async () => { throw new TypeError('/secret/path'); }) }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(boom.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
+    expect(sweepErrorCode(new Error('worktree gc call timed out'))).toBe('timeout');
+    expect(sweepErrorCode('x')).toBe('non-error');
+  });
+  it('honours the removal cap', async () => {
+    const reap = vi.fn(async () => reaped(['a', 'b']));
+    await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, maxRemovals: 20 });
+    expect(reap).toHaveBeenCalledWith(expect.objectContaining({ maxRemovals: 20 }));
   });
 });
 

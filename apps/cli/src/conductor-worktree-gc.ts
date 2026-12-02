@@ -139,6 +139,14 @@ async function withTimeout<T>(
   }
 }
 
+/** A short code for what threw: the call timeout, or the error's name; never its message. */
+export function sweepErrorCode(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message === 'worktree gc call timed out' ? 'timeout' : error.name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'error';
+  }
+  return 'non-error';
+}
+
 /** One sweep: terminal runs first, then the idle-worktree report/repair. Never throws. */
 export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGcSummary> {
   const { runtime, reaper, nowIso, dryRun } = input;
@@ -154,7 +162,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       ...(input.skipRunIds !== undefined && input.skipRunIds.length > 0 ? { skipRunIds: input.skipRunIds } : {}),
     }),
       input.deadlineAtMs === undefined
-        ? WORKTREE_GC_CALL_TIMEOUT_MS * 20
+        ? WORKTREE_GC_CALL_TIMEOUT_MS * 240
         : Math.max(1_000, input.deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS),
       input.hold,
     );
@@ -173,15 +181,16 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     } else {
       runWorktrees = { outcome: result.outcome, reason: result.reason };
     }
-  } catch {
-    runWorktrees = { outcome: 'unknown', reason: 'sweep-threw' };
+  } catch (error) {
+    // GC1: the cause is kept as a code (never the message text, which may carry a path).
+    runWorktrees = { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
   }
 
   let idleWorktrees: WorktreeGcSummary['idleWorktrees'] = null;
   const removedSoFar = runWorktrees.outcome === 'reaped' ? runWorktrees.removed : 0;
   const remaining =
     input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
-  if (reaper.enabled && runWorktrees.outcome === 'unknown' && runWorktrees.reason === 'sweep-threw') {
+  if (reaper.enabled && runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) {
     // The terminal reap may still be running (timed out): the idle pass could touch the same worktree.
     idleWorktrees = null;
   } else if (reaper.enabled && (remaining === undefined || remaining > 0)) {
