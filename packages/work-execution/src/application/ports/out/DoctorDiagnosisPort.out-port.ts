@@ -12,5 +12,7 @@ export type DoctorDiagnosisPortResult =
   | { readonly outcome: 'unavailable'; readonly reasonCode: string };
 
 export interface DoctorDiagnosisPort {
+  /** The seat's model id and prompt version, recorded on every finding; absent when unknown. */
+  readonly identity?: { readonly model: string; readonly promptVersion: string };
   diagnose(bundle: DoctorEvidenceBundle, deadlineIso: string): Promise<DoctorDiagnosisPortResult>;
 }

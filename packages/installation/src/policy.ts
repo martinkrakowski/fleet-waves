@@ -1820,6 +1820,7 @@ export const SENTINEL_INVARIANTS_BOUNDS = Object.freeze({
   seatMinSample: Object.freeze({ min: 1, max: 1000 }),
   missingJobGraceMinutes: Object.freeze({ min: 0, max: 60 }),
   blindAfterRuns: Object.freeze({ min: 2, max: 64 }),
+  doctorUnchangedDebounceMinutes: Object.freeze({ min: 30, max: 1440 }),
   minFreeDiskGiB: Object.freeze({ min: 0, max: 1_000_000 }),
 });
 
@@ -1839,6 +1840,7 @@ export const DEFAULT_SENTINEL_INVARIANTS_POLICY: ResolvedSentinelInvariantsPolic
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
   blindAfterRuns: 6,
+  doctorUnchangedDebounceMinutes: 360,
 });
 
 export const DEFAULT_SENTINEL_POLICY: ResolvedSentinelPolicy = Object.freeze({
@@ -1916,6 +1918,7 @@ function readSentinelInvariantsBlock(value: unknown): SentinelInvariantsPolicy |
     'seatMinSample',
     'missingJobGraceMinutes',
     'blindAfterRuns',
+    'doctorUnchangedDebounceMinutes',
   ] as const;
   for (const field of integerFields) {
     const raw = readOwnDataProperty(value, field);
@@ -2017,6 +2020,7 @@ export function resolveSentinelPolicy(policy: unknown): ResolvedSentinelPolicy {
         seatMinSample: block.seatMinSample ?? defaults.seatMinSample,
         missingJobGraceMinutes: block.missingJobGraceMinutes ?? defaults.missingJobGraceMinutes,
         blindAfterRuns: block.blindAfterRuns ?? defaults.blindAfterRuns,
+        doctorUnchangedDebounceMinutes: block.doctorUnchangedDebounceMinutes ?? defaults.doctorUnchangedDebounceMinutes,
       }),
     });
   } catch {

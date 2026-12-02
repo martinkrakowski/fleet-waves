@@ -26,7 +26,101 @@ export const DOCTOR_ACTION_MENU = ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-
 
 export type DoctorSuggestedAction = (typeof DOCTOR_ACTION_MENU)[number];
 
+/**
+ * What each action is, in the doctor's own words and in the order of the menu. The text is shown to the
+ * diagnosis seat; the preconditions are what a later executor must re-check, never what the seat asserts.
+ */
+export const DOCTOR_ACTION_GLOSSARY: Readonly<Record<DoctorSuggestedAction, { readonly definition: string; readonly preconditions: string }>> =
+  Object.freeze({
+    'DA-resume': Object.freeze({
+      definition: 'Resume one run parked as ambiguous or gate-unknown, once.',
+      preconditions: "The decider's retry cap is not reached, no intent is pending and the run's own head is unchanged.",
+    }),
+    'DA-gc': Object.freeze({
+      definition: "Re-run the worktree reaper's sweep (bounded, dry-run first, never forced).",
+      preconditions: "The reaper's own guards are unchanged.",
+    }),
+    'DA-orphan-label': Object.freeze({
+      definition: 'Queue removal of the orphan-PR label on a pull request whose run is live again.',
+      preconditions: 'The run is live, the pull request is open and the label is present.',
+    }),
+    'DA-dup-driver': Object.freeze({
+      definition: 'Stop a conductor driver that is not the systemd unit, gracefully.',
+      preconditions: "The unit is healthy and the target is not the unit's main process.",
+    }),
+    none: Object.freeze({
+      definition: 'Suggest nothing: the failure needs a person, or no listed action clearly fits.',
+      preconditions: 'None.',
+    }),
+  });
+
+/**
+ * One line per invariant of the CODE's numbering (not the planning document's): what it checks and what a
+ * failure usually means. The seat is told this so it does not guess what an id stands for.
+ */
+export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.freeze({
+  INV1: 'Checks runs sitting in the gating phase too long (or with no gate job); fails when too many are stalled, usually a wedged gate, a lost job or a full host.',
+  INV2: 'Checks worktree capacity against active runs; fails when the free margin is below the required one, usually leaked or unreaped worktrees.',
+  INV3: 'Checks free disk on each configured root; fails when a root is below its minimum, usually build artefacts or worktrees filling the volume.',
+  INV4: 'Checks the paid-seat credit balance; fails when it is below the minimum, which only a person can top up.',
+  INV5: 'Checks each seat error rate over enough samples; fails when a seat errors too often, usually a provider outage, a quota or a bad key.',
+  INV6: 'Checks driver restarts inside the window; fails when there are too many, usually a crash loop or a duplicate supervisor.',
+  INV7: 'Checks the driver lease while runs are active; fails when the lease is absent, or has lapsed longer than expected between passes, usually a dead or duplicated driver.',
+  INV8: 'Checks the halt marker; fails when it cannot be read, usually a damaged or permission-broken state file (a deliberate halt is not a failure).',
+  INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit.',
+});
+
+/** What a failure of each check may be answered with. Anything else becomes an escalation. */
+export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly DoctorSuggestedAction[]>> = Object.freeze({
+  INV1: Object.freeze(['DA-resume', 'DA-orphan-label', 'none'] as const),
+  INV2: Object.freeze(['DA-gc', 'none'] as const),
+  INV3: Object.freeze(['DA-gc', 'none'] as const),
+  INV4: Object.freeze(['none'] as const),
+  INV5: Object.freeze(['none'] as const),
+  INV6: Object.freeze(['none'] as const),
+  INV7: Object.freeze(['DA-dup-driver', 'none'] as const),
+  INV8: Object.freeze(['none'] as const),
+  INV9: Object.freeze(['none'] as const),
+});
+
+/** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */
+export const PROBE_UNAVAILABLE_MARKER = 'kind:probe-unavailable';
+
+/** True when the failure is "the check cannot see", not "the check saw a problem". */
+export function isBlindDrivenEvidence(excerpts: readonly string[]): boolean {
+  return excerpts.some((excerpt) => excerpt === PROBE_UNAVAILABLE_MARKER);
+}
+
+/** The actions a diagnosis of this failure may name. A blind check allows only `none`: nothing was observed to act on. */
+export function allowedDoctorActions(invariantId: InvariantId, blindDriven: boolean): readonly DoctorSuggestedAction[] {
+  return blindDriven ? ['none'] : INVARIANT_ALLOWED_ACTIONS[invariantId];
+}
+
+/** The closed set of diagnosis categories; the seat must choose one. */
+export const DOCTOR_CATEGORIES = [
+  'stalled-gate',
+  'worktree-capacity',
+  'disk-low',
+  'credit-low',
+  'seat-errors',
+  'driver-restarts',
+  'driver-lease',
+  'halt-marker',
+  'journal-corruption',
+  'probe-unavailable',
+  'transient',
+  'unknown',
+] as const;
+
+export type DoctorCategory = (typeof DOCTOR_CATEGORIES)[number];
+
+export const MAX_VERDICT_HISTORY = 12;
+
 export const DEFAULT_DOCTOR_DEBOUNCE_MINUTES = 30;
+/** How long the same check with an unchanged evidence digest stays quiet (policy; 6 h default, 30 min to 24 h). */
+export const DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES = 360;
+export const MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES = 30;
+export const MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES = 1440;
 export const MAX_DOCTOR_DEBOUNCE_MINUTES = 10_080;
 export const MAX_EXCERPT_BYTES = 1024;
 export const MAX_EXCERPTS = 8;
@@ -44,6 +138,7 @@ export type DoctorRefusalReason =
   | 'too-many-excerpts'
   | 'secret-detected'
   | 'out-of-menu-action'
+  | 'disallowed-action'
   | 'invalid-confidence'
   | 'invalid-category'
   | 'invalid-summary'
@@ -55,7 +150,12 @@ export interface DoctorEvidenceBundle {
   readonly observedAt: string;
   readonly excerpts: readonly string[];
   readonly evidenceDigest: string;
+  /** The check's recent verdicts, oldest first, codes only; absent when none were read. */
+  readonly verdictHistory?: readonly DoctorVerdictCode[];
 }
+
+export type DoctorVerdictCode = 'ok' | 'fail' | 'unknown';
+const VERDICT_CODES: readonly string[] = ['ok', 'fail', 'unknown'];
 
 export type DoctorEvidenceBundleResult =
   | { readonly ok: true; readonly bundle: DoctorEvidenceBundle }
@@ -66,10 +166,16 @@ export type DoctorTriggerResult =
   | { readonly ok: false; readonly reason: DoctorRefusalReason };
 
 export interface DoctorDiagnosis {
-  readonly category: string;
+  readonly category: DoctorCategory;
   readonly confidence: number;
   readonly action: DoctorSuggestedAction;
   readonly summary: string;
+}
+
+/** What the answer is judged against: the failed check and whether it failed by being blind. */
+export interface DoctorAnswerContext {
+  readonly invariantId: InvariantId;
+  readonly blindDriven: boolean;
 }
 
 export type DoctorAnswerResult =
@@ -225,11 +331,20 @@ export function computeEvidenceDigest(invariantId: string, excerpts: readonly st
  */
 export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): DoctorEvidenceBundleResult {
   try {
-    const read = readRecord(input, isProxy, BUNDLE_LIMITS, ['id', 'observedAt', 'evidence'], []);
+    const read = readRecord(input, isProxy, BUNDLE_LIMITS, ['id', 'observedAt', 'evidence'], ['verdictHistory']);
     if (!read.ok) {
       return read;
     }
     const { id, observedAt, evidence } = read.record;
+    const history = Object.hasOwn(read.record, 'verdictHistory') ? read.record.verdictHistory : undefined;
+    if (
+      history !== undefined &&
+      (!Array.isArray(history) ||
+        history.length > MAX_VERDICT_HISTORY ||
+        !history.every((verdict) => typeof verdict === 'string' && VERDICT_CODES.includes(verdict)))
+    ) {
+      return { ok: false, reason: 'invalid-input' };
+    }
     if (!isInvariantId(id)) {
       return { ok: false, reason: 'invalid-invariant-id' };
     }
@@ -263,6 +378,9 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
         observedAt,
         excerpts: Object.freeze(excerpts),
         evidenceDigest: computeEvidenceDigest(id, excerpts),
+        ...(history === undefined || history.length === 0
+          ? {}
+          : { verdictHistory: Object.freeze([...(history as readonly DoctorVerdictCode[])]) }),
       }),
     };
   } catch {
@@ -271,9 +389,11 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
 }
 
 /**
- * The debounce rule: the same invariant with the same evidence digest does not trigger again
- * inside `debounceMinutes` of its last recorded finding. `params` is
- * `{ invariantId, evidenceDigest, nowIso, debounceMinutes?, recentFindings }`. Never throws.
+ * The debounce rule, per invariant. A finding with the SAME evidence digest keeps the check quiet for
+ * `unchangedDebounceMinutes` (long: nothing changed, so a repeat diagnosis adds nothing); a finding with a
+ * DIFFERENT digest never holds it back: a changed digest triggers at once. `params` is
+ * `{ invariantId, evidenceDigest, nowIso, debounceMinutes?, unchangedDebounceMinutes?, recentFindings }`
+ * and `recentFindings` holds this invariant's findings of any digest. Never throws.
  */
 export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy): DoctorTriggerResult {
   try {
@@ -282,7 +402,7 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
       isProxy,
       TRIGGER_LIMITS,
       ['invariantId', 'evidenceDigest', 'nowIso', 'recentFindings'],
-      ['debounceMinutes'],
+      ['debounceMinutes', 'unchangedDebounceMinutes'],
     );
     if (!read.ok) {
       return read;
@@ -291,8 +411,19 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
     const debounceMinutes = Object.hasOwn(read.record, 'debounceMinutes')
       ? read.record.debounceMinutes
       : DEFAULT_DOCTOR_DEBOUNCE_MINUTES;
+    const unchangedMinutes = Object.hasOwn(read.record, 'unchangedDebounceMinutes')
+      ? read.record.unchangedDebounceMinutes
+      : DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES;
     if (!isInvariantId(invariantId)) {
       return { ok: false, reason: 'invalid-invariant-id' };
+    }
+    if (
+      typeof unchangedMinutes !== 'number' ||
+      !Number.isSafeInteger(unchangedMinutes) ||
+      unchangedMinutes < MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES ||
+      unchangedMinutes > MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES
+    ) {
+      return { ok: false, reason: 'invalid-debounce-window' };
     }
     if (typeof evidenceDigest !== 'string' || !DIGEST_PATTERN.test(evidenceDigest)) {
       return { ok: false, reason: 'invalid-input' };
@@ -312,7 +443,7 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
       return { ok: false, reason: 'invalid-input' };
     }
     const nowMs = Date.parse(nowIso);
-    const windowMs = debounceMinutes * 60_000;
+    const unchangedWindowMs = Math.max(unchangedMinutes, debounceMinutes) * 60_000;
     let debounced = false;
     for (const entry of recentFindings) {
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
@@ -332,11 +463,14 @@ export function shouldTriggerDoctorDiagnosis(params: unknown, isProxy?: IsProxy)
       if (!isZonedIsoDateTime(finding.recordedAtIso)) {
         return { ok: false, reason: 'invalid-timestamp' };
       }
-      if (finding.invariantId !== invariantId || finding.evidenceDigest !== evidenceDigest) {
+      if (finding.invariantId !== invariantId) {
+        continue;
+      }
+      if (finding.evidenceDigest !== evidenceDigest) {
         continue;
       }
       const age = nowMs - Date.parse(finding.recordedAtIso);
-      if (age >= 0 && age < windowMs) {
+      if (age >= 0 && age < unchangedWindowMs) {
         debounced = true;
       }
     }
@@ -359,7 +493,11 @@ function screenText(text: string): 'secret' | 'client' | null {
  * unreadable, hostile, outside the menu or secret-bearing is an escalation, never an action.
  * Never throws and never echoes the answer.
  */
-export function parseDoctorDiagnosisAnswer(rawAnswer: unknown, isProxy?: IsProxy): DoctorAnswerResult {
+export function parseDoctorDiagnosisAnswer(
+  rawAnswer: unknown,
+  context: DoctorAnswerContext,
+  isProxy?: IsProxy,
+): DoctorAnswerResult {
   try {
     const read = readRecord(rawAnswer, isProxy, ANSWER_LIMITS, ['category', 'confidence', 'action', 'summary'], []);
     if (!read.ok) {
@@ -381,11 +519,23 @@ export function parseDoctorDiagnosisAnswer(rawAnswer: unknown, isProxy?: IsProxy
     if (categoryScreen === 'client') {
       return { ok: false, escalate: true, reason: 'invalid-category' };
     }
+    if (!(DOCTOR_CATEGORIES as readonly string[]).includes(category)) {
+      return { ok: false, escalate: true, reason: 'invalid-category' };
+    }
     if (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
       return { ok: false, escalate: true, reason: 'invalid-confidence' };
     }
     if (typeof action !== 'string' || !(DOCTOR_ACTION_MENU as readonly string[]).includes(action)) {
       return { ok: false, escalate: true, reason: 'out-of-menu-action' };
+    }
+    if (!isInvariantId(context?.invariantId)) {
+      return { ok: false, escalate: true, reason: 'invalid-invariant-id' };
+    }
+    if (!allowedDoctorActions(context.invariantId, context.blindDriven === true).includes(action as DoctorSuggestedAction)) {
+      return { ok: false, escalate: true, reason: 'disallowed-action' };
+    }
+    if (context.blindDriven === true && category !== 'probe-unavailable') {
+      return { ok: false, escalate: true, reason: 'invalid-category' };
     }
     if (typeof summary !== 'string') {
       return { ok: false, escalate: true, reason: 'invalid-summary' };
@@ -404,7 +554,7 @@ export function parseDoctorDiagnosisAnswer(rawAnswer: unknown, isProxy?: IsProxy
     return {
       ok: true,
       diagnosis: Object.freeze({
-        category,
+        category: category as DoctorCategory,
         confidence,
         action: action as DoctorSuggestedAction,
         summary: cleanSummary,

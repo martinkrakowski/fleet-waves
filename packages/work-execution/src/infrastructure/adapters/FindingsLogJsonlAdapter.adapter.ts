@@ -23,7 +23,7 @@ import type {
   ListFindingsResult,
 } from '../../application/ports/out/FindingsLogPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { FINDING_RECORD_KEYS, parseFindingRecord } from './DoctorFindingRecord.helper.js';
+import { FINDING_OPTIONAL_KEYS, FINDING_RECORD_KEYS, parseFindingRecord } from './DoctorFindingRecord.helper.js';
 import { FileLockTimeoutError, withFileLock } from './file-store.js';
 
 export const FINDINGS_LOG_MAX_FILE_BYTES = 1_048_576;
@@ -63,8 +63,8 @@ function errorCode(error: unknown): string | undefined {
 
 function serialize(record: DoctorFindingRecord): string {
   const ordered: Record<string, unknown> = {};
-  for (const key of FINDING_RECORD_KEYS) {
-    ordered[key] = (record as unknown as Record<string, unknown>)[key];
+  for (const key of [...FINDING_RECORD_KEYS, ...FINDING_OPTIONAL_KEYS]) {
+    ordered[key] = (record as unknown as Record<string, unknown>)[key] ?? null;
   }
   return JSON.stringify(ordered);
 }

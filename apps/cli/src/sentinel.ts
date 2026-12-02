@@ -271,6 +271,11 @@ export function sentinelBlindAfterRuns(options: SentinelCliOptions): number {
   return resolvedInvariantsPolicy(options).blindAfterRuns;
 }
 
+/** Minutes the doctor stays quiet about a check whose evidence digest is unchanged: `policy.sentinel.invariants.doctorUnchangedDebounceMinutes`, default 360. */
+export function sentinelDoctorUnchangedDebounceMinutes(options: SentinelCliOptions): number {
+  return resolvedInvariantsPolicy(options).doctorUnchangedDebounceMinutes;
+}
+
 /** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
 export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
   const p = resolvedInvariantsPolicy(options);
@@ -333,7 +338,7 @@ export function composeSentinelDoctor(
       nowMs: () => Date.parse(nowIso()),
     }),
     attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
-    findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: doctorDebounce(options).debounceMinutes ?? 30 }),
+    findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
     now: nowIso,
     isProxy: types.isProxy,
     ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
@@ -396,6 +401,7 @@ async function runDoctor(
   results: RunInvariantChecksResult['results'],
   nowIso: string,
   blind: readonly BlindCheck[] = [],
+  verdictHistory: NonNullable<Extract<RunInvariantChecksResult, { outcome: 'ok' }>['verdictHistory']> = {},
 ): Promise<DoctorSummary> {
   try {
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
@@ -413,6 +419,8 @@ async function runDoctor(
       results: doctorResults,
       deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
       ...doctorDebounce(options),
+      unchangedDebounceMinutes: sentinelDoctorUnchangedDebounceMinutes(options),
+      ...(Object.keys(verdictHistory).length === 0 ? {} : { verdictHistoryByInvariant: verdictHistory }),
     };
     return summarizeDoctor(await run(request));
   } catch {
@@ -479,7 +487,7 @@ export async function sentinelCommand(
     const nowIso = (options.now ?? (() => new Date().toISOString()))();
     const run = options.run ?? composeSentinelRun(options);
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
-    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result)) : undefined;
+    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
     io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
     return result.exitCode === 0 ? 0 : 1;
   } catch {

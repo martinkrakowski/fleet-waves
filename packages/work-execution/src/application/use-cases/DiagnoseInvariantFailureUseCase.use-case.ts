@@ -19,12 +19,18 @@ import { INVARIANT_IDS, type InvariantId } from '../../domain/invariant-checks.j
 import {
   buildDoctorEvidenceBundle,
   DEFAULT_DOCTOR_DEBOUNCE_MINUTES,
+  DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
+  isBlindDrivenEvidence,
   MAX_DOCTOR_DEBOUNCE_MINUTES,
+  MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
   MAX_EXCERPTS,
+  MAX_VERDICT_HISTORY,
+  MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
   MAX_RECENT_FINDINGS,
   parseDoctorDiagnosisAnswer,
   shouldTriggerDoctorDiagnosis,
   type DoctorEvidenceBundle,
+  type DoctorVerdictCode,
   type DoctorSuggestedAction,
 } from '../../domain/invariant-doctor.js';
 import type {
@@ -69,6 +75,8 @@ interface ValidatedRequest {
   readonly unknownCount: number;
   readonly deadlineIso: string;
   readonly debounceMinutes: number;
+  readonly unchangedDebounceMinutes: number;
+  readonly verdictHistory: Readonly<Record<string, readonly DoctorVerdictCode[]>>;
 }
 
 /** One budgeted port call: its value, or why it did not run or did not answer. */
@@ -166,7 +174,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
     }
 
-    const sinceIso = new Date(Date.parse(first.nowIso) - validated.debounceMinutes * 60_000).toISOString();
+    const lookbackMinutes = Math.max(validated.debounceMinutes, validated.unchangedDebounceMinutes);
+    const sinceIso = new Date(Date.parse(first.nowIso) - lookbackMinutes * 60_000).toISOString();
     const listed = await this.call(validated.deadlineIso, () => this.deps.findingsLog.listRecentFindings({ sinceIso }));
     if (listed.kind === 'invalid-clock') {
       return refuse('invalid-clock');
@@ -212,7 +221,12 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     counters: Counters,
   ): Promise<DiagnoseInvariantFailureResult | null> {
     const built = buildDoctorEvidenceBundle(
-      { id: failure.id, observedAt: failure.observedAt, evidence: failure.evidence },
+      {
+        id: failure.id,
+        observedAt: failure.observedAt,
+        evidence: failure.evidence,
+        ...((validated.verdictHistory[failure.id]?.length ?? 0) > 0 ? { verdictHistory: validated.verdictHistory[failure.id] } : {}),
+      },
       this.deps.isProxy,
     );
     if (!built.ok) {
@@ -225,7 +239,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     }
     const claimNowMs = Date.parse(nowBeforeCall.nowIso);
     const matching = recent
-      .filter((entry) => isRecord(entry) && entry.invariantId === bundle.invariantId && entry.evidenceDigest === bundle.evidenceDigest)
+      .filter((entry) => isRecord(entry) && entry.invariantId === bundle.invariantId)
       .filter((entry) => !this.isExpiredClaim(entry as Record<string, unknown>, claimNowMs))
       .slice(0, MAX_RECENT_FINDINGS)
       .map((entry) => {
@@ -238,6 +252,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         evidenceDigest: bundle.evidenceDigest,
         nowIso: nowBeforeCall.nowIso,
         debounceMinutes: validated.debounceMinutes,
+        unchangedDebounceMinutes: validated.unchangedDebounceMinutes,
         recentFindings: matching,
       },
       this.deps.isProxy,
@@ -263,6 +278,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       summary: 'Diagnosis requested.',
       escalated: false,
       reasonCode: 'diagnosis-pending',
+      ...this.identity(),
     });
     if (claimed.kind === 'stop') {
       return claimed.result;
@@ -286,7 +302,11 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       const code = isRecord(outcome) && outcome.outcome === 'timeout' ? 'diagnosis-timeout' : 'diagnosis-unavailable';
       return this.record(validated, bundle, counters, null, code);
     }
-    const parsed = parseDoctorDiagnosisAnswer(outcome.answer, this.deps.isProxy);
+    const parsed = parseDoctorDiagnosisAnswer(
+      outcome.answer,
+      { invariantId: bundle.invariantId, blindDriven: isBlindDrivenEvidence(bundle.excerpts) },
+      this.deps.isProxy,
+    );
     if (!parsed.ok) {
       return this.record(validated, bundle, counters, null, `answer-${parsed.reason}`);
     }
@@ -309,6 +329,19 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     };
     // The findings log is the unreadable (or the bundle the invalid) part: nothing is appended.
     return this.record(validated, fallback, counters, null, reasonCode, false);
+  }
+
+  /** The seat's model and prompt version for a finding row; null when the port does not say. */
+  private identity(): { readonly model: string | null; readonly promptVersion: string | null } {
+    try {
+      const identity = this.deps.diagnosis.identity;
+      return {
+        model: typeof identity?.model === 'string' ? identity.model : null,
+        promptVersion: typeof identity?.promptVersion === 'string' ? identity.promptVersion : null,
+      };
+    } catch {
+      return { model: null, promptVersion: null };
+    }
   }
 
   /** A pending claim past its lease with nothing completed after it: a crashed pass, treated as absent. */
@@ -372,6 +405,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         summary: text,
         escalated,
         reasonCode,
+        ...this.identity(),
       });
       if (stored.kind === 'stop') {
         return stored.result;
@@ -419,7 +453,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return null;
     }
     const value = snapshot.value;
-    const allowed = ['projectId', 'results', 'deadlineIso', 'debounceMinutes', 'excerptsByInvariant'];
+    const allowed = ['projectId', 'results', 'deadlineIso', 'debounceMinutes', 'unchangedDebounceMinutes', 'excerptsByInvariant', 'verdictHistoryByInvariant'];
     const keys = Object.keys(value);
     if (!keys.every((key) => allowed.includes(key)) || !['projectId', 'results', 'deadlineIso'].every((key) => keys.includes(key))) {
       return null;
@@ -439,6 +473,29 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       debounceMinutes > MAX_DOCTOR_DEBOUNCE_MINUTES
     ) {
       return null;
+    }
+    const unchangedDebounceMinutes = keys.includes('unchangedDebounceMinutes')
+      ? value.unchangedDebounceMinutes
+      : DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES;
+    if (
+      typeof unchangedDebounceMinutes !== 'number' ||
+      !Number.isSafeInteger(unchangedDebounceMinutes) ||
+      unchangedDebounceMinutes < MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES ||
+      unchangedDebounceMinutes > MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES
+    ) {
+      return null;
+    }
+    const history = keys.includes('verdictHistoryByInvariant') ? value.verdictHistoryByInvariant : {};
+    if (!isRecord(history)) {
+      return null;
+    }
+    const verdictHistory: Record<string, readonly DoctorVerdictCode[]> = {};
+    for (const key of Object.keys(history)) {
+      const list = stringList(history[key], MAX_VERDICT_HISTORY);
+      if (!(INVARIANT_IDS as readonly string[]).includes(key) || list === null || !list.every((v) => VERDICTS.includes(v))) {
+        return null;
+      }
+      verdictHistory[key] = list as readonly DoctorVerdictCode[];
     }
     const excerpts = keys.includes('excerptsByInvariant') ? value.excerptsByInvariant : {};
     if (!isRecord(excerpts)) {
@@ -472,7 +529,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         failed.push({ id: id as InvariantId, observedAt, evidence: [...items, ...extra].slice(0, MAX_EXCERPTS) });
       }
     }
-    return { projectId, failed, unknownCount, deadlineIso, debounceMinutes };
+    return { projectId, failed, unknownCount, deadlineIso, debounceMinutes, unchangedDebounceMinutes, verdictHistory };
   }
 
   /** A fresh clock read and one call-budget decision; re-read before every port call. */

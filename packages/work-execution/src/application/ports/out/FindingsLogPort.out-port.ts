@@ -18,6 +18,10 @@ export interface DoctorFindingRecord {
   readonly escalated: boolean;
   /** The named refusal or failure reason of an escalation; null for a diagnosis. */
   readonly reasonCode: string | null;
+  /** The diagnosis seat's model id; null on a row written before the field existed or when unknown. */
+  readonly model: string | null;
+  /** The prompt version that produced the row; null as above. */
+  readonly promptVersion: string | null;
 }
 
 export type ListFindingsResult =

@@ -17,7 +17,7 @@ import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseC
 const NOW = '2026-12-02T12:00:00.000Z';
 const DEADLINE = '2026-12-02T12:05:00.000Z';
 const FAKE_KEY = `sk-${'a1B2c3D4'.repeat(4)}`;
-const GOOD_ANSWER = { category: 'gate-jobs-missing', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+const GOOD_ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
 
 interface Harness {
   readonly useCase: DiagnoseInvariantFailureUseCase;
@@ -35,6 +35,7 @@ interface Options {
   readonly appendOutcome?: 'appended' | 'refused';
   readonly notifier?: 'ok' | 'refused' | 'throws' | 'none' | 'no-method';
   readonly clock?: () => string;
+  readonly identity?: { readonly model: string; readonly promptVersion: string };
 }
 
 function harness(options: Options = {}): Harness {
@@ -50,6 +51,7 @@ function harness(options: Options = {}): Harness {
     now: options.clock ?? (() => NOW),
     isProxy: types.isProxy,
     diagnosis: {
+      ...(options.identity === undefined ? {} : { identity: options.identity }),
       async diagnose(bundle) {
         calls.push('diagnose');
         bundles.push(bundle);
@@ -150,6 +152,8 @@ describe('DiagnoseInvariantFailureUseCase', () => {
             summary: 's',
             escalated: false,
             reasonCode: null,
+            model: null,
+            promptVersion: null,
           },
         ],
       },
@@ -171,6 +175,8 @@ describe('DiagnoseInvariantFailureUseCase', () => {
       summary: 'Diagnosis requested.',
       escalated: false,
       reasonCode: 'diagnosis-pending',
+      model: null,
+      promptVersion: null,
     });
     const stale = harness({ list: { outcome: 'listed', findings: [claim('2026-12-02T11:58:00.000Z')] } });
     expect(await stale.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 1, debounced: 0 });
@@ -186,7 +192,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
       list: {
         outcome: 'listed',
         findings: [
-          { invariantId: 'INV1', evidenceDigest: digest, recordedAtIso: '2026-12-02T10:00:00.000Z', category: 'c', confidence: 1, action: 'none', summary: 's', escalated: false, reasonCode: null },
+          { invariantId: 'INV1', evidenceDigest: digest, recordedAtIso: '2026-12-02T04:00:00.000Z', category: 'c', confidence: 1, action: 'none', summary: 's', escalated: false, reasonCode: null, model: null, promptVersion: null },
         ],
       },
     });
@@ -369,3 +375,127 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     expect(new Set(h.calls)).toEqual(new Set(['list', 'diagnose', 'append', 'attention', 'notify']));
   });
 });
+
+describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and provenance', () => {
+  const finding = (over: Record<string, unknown>) => ({
+    invariantId: 'INV1' as const,
+    evidenceDigest: computeEvidenceDigest('INV1', ['3 runs gating']),
+    recordedAtIso: '2026-12-02T11:00:00.000Z',
+    category: 'c',
+    confidence: 1,
+    action: 'none' as const,
+    summary: 's',
+    escalated: false,
+    reasonCode: null,
+    model: null,
+    promptVersion: null,
+    ...over,
+  });
+
+  it('escalates an answer naming an action the failed check does not allow and records action none', async () => {
+    const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, action: 'DA-dup-driver' } } });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ escalated: 1, diagnosed: 0 });
+    expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-disallowed-action' });
+  });
+
+  it('allows only none for a blind-driven failure', async () => {
+    const blindEvidence = ['kind:probe-unavailable', 'sentinel-blind', 'consecutive-unknown=6'];
+    const resume = harness();
+    await resume.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
+    expect(resume.appended.at(-1)).toMatchObject({ escalated: true, reasonCode: 'answer-disallowed-action' });
+    const wrongCategory = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, category: 'stalled-gate', action: 'none' } } });
+    await wrongCategory.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
+    expect(wrongCategory.appended.at(-1)).toMatchObject({ escalated: true, reasonCode: 'answer-invalid-category' });
+    const none = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, category: 'probe-unavailable', action: 'none' } } });
+    await none.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', blindEvidence)]));
+    expect(none.appended.at(-1)).toMatchObject({ escalated: false, action: 'none', category: 'probe-unavailable' });
+  });
+
+  it('escalates a category outside the enum', async () => {
+    const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, category: 'made-up' } } });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.appended.at(-1)).toMatchObject({ escalated: true, reasonCode: 'answer-invalid-category' });
+  });
+
+  it('passes the check recent verdicts, codes only, into the bundle', async () => {
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { verdictHistoryByInvariant: { INV1: ['ok', 'fail', 'fail'] } }));
+    expect(h.bundles[0]).toMatchObject({ verdictHistory: ['ok', 'fail', 'fail'] });
+  });
+
+  it('refuses a verdict history that is not verdict codes, is too long or names an unknown check', async () => {
+    for (const bad of [{ INV1: ['ok', 'sk-x'] }, { INV1: Array(13).fill('ok') }, { INV99: ['ok'] }, 'ok', { INV1: 'ok' }]) {
+      const h = harness();
+      expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { verdictHistoryByInvariant: bad }))).toMatchObject({
+        outcome: 'refused',
+        reasonCode: 'invalid-request',
+      });
+    }
+  });
+
+  it('keeps an unchanged digest quiet for 6 hours by default and diagnoses again after it', async () => {
+    const inside = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T08:00:00.000Z' })] } });
+    expect(await inside.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+    const outside = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T05:59:00.000Z' })] } });
+    expect(await outside.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
+  });
+
+  it('honours a configured unchanged window and refuses one outside 30 minutes to 24 hours', async () => {
+    const h = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T08:00:00.000Z' })] } });
+    expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { unchangedDebounceMinutes: 120 }))).toMatchObject({ diagnosed: 1 });
+    for (const bad of [29, 1441, 1.5, '360']) {
+      expect(await harness().useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { unchangedDebounceMinutes: bad }))).toMatchObject({
+        reasonCode: 'invalid-request',
+      });
+    }
+  });
+
+  it('triggers a changed digest at once, even within 30 minutes of another finding', async () => {
+    const other = '0000000000000000';
+    const recent = harness({ list: { outcome: 'listed', findings: [finding({ evidenceDigest: other, recordedAtIso: '2026-12-02T11:55:00.000Z' })] } });
+    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
+  });
+
+  it('looks back far enough to see the long window when listing findings', async () => {
+    let since = '';
+    const probe = harnessWithSince((value) => {
+      since = value;
+    });
+    await probe.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(Date.parse(NOW) - Date.parse(since)).toBe(360 * 60_000);
+  });
+
+  it('records the seat model and prompt version on the claim and on the finding', async () => {
+    const h = harness({ identity: { model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' } });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.appended).toHaveLength(2);
+    for (const row of h.appended) {
+      expect(row).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' });
+    }
+  });
+
+  it('records null when the port does not say who it is', async () => {
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.appended.at(-1)).toMatchObject({ model: null, promptVersion: null });
+  });
+});
+
+function harnessWithSince(onSince: (sinceIso: string) => void) {
+  return new (class {
+    useCase = new DiagnoseInvariantFailureUseCase({
+      now: () => NOW,
+      isProxy: types.isProxy,
+      diagnosis: { diagnose: async () => ({ outcome: 'answered', answer: GOOD_ANSWER }) },
+      attention: { recordAttention: async () => ({ outcome: 'raised' }) },
+      findingsLog: {
+        listRecentFindings: async (query) => {
+          onSince(query.sinceIso);
+          return { outcome: 'listed', findings: [] };
+        },
+        appendFinding: async () => ({ outcome: 'appended' }),
+      },
+    });
+  })();
+}

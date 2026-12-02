@@ -50,6 +50,39 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
+  it('sends the policy unchanged-debounce (default 360) and the verdict history to the doctor', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const withHistory = async (): Promise<RunInvariantChecksResult> => ({
+      outcome: 'ok',
+      exitCode: 1,
+      results: results({ INV3: 'fail' }),
+      verdictHistory: { INV3: ['ok', 'fail'] },
+    });
+    const doctor = async (request: DiagnoseInvariantFailureRequest) => {
+      seen.push(request);
+      return COMPLETED;
+    };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: withHistory, doctor });
+    expect(seen[0].unchangedDebounceMinutes).toBe(360);
+    expect(seen[0].verdictHistoryByInvariant).toEqual({ INV3: ['ok', 'fail'] });
+    const loaded = { status: 'loaded', installation: { policy: { sentinel: { invariants: { doctorUnchangedDebounceMinutes: 90 } } } } };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: withHistory, doctor, loadInstallation: () => loaded as never });
+    expect(seen[1].unchangedDebounceMinutes).toBe(90);
+  });
+
+  it('omits the history field when the run has none', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: run({ INV3: 'fail' }),
+      doctor: async (request) => {
+        seen.push(request);
+        return COMPLETED;
+      },
+    });
+    expect('verdictHistoryByInvariant' in seen[0]).toBe(false);
+  });
+
   it('asks the doctor about a failed check, prints its counts and keeps the invariant exit code', async () => {
     const seen: DiagnoseInvariantFailureRequest[] = [];
     const c = capture();
@@ -243,7 +276,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     const calls: { url: string; headers: unknown; body: string }[] = [];
     vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
       calls.push({ url: String(url), headers: init.headers, body: String(init.body) });
-      const answer = { category: 'gate-jobs-missing', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+      const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
     });
     const c = capture();
@@ -273,6 +306,9 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(existsSync(findings)).toBe(true);
     expect(readFileSync(findings, 'utf8')).toContain('"action":"DA-resume"');
     expect(readFileSync(findings, 'utf8')).not.toContain(FAKE_KEY);
+    for (const line of readFileSync(findings, 'utf8').trim().split('\n')) {
+      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' });
+    }
     expect(readdirSync(dir).some((name) => /attention/i.test(name))).toBe(true);
   });
 
@@ -304,7 +340,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     vi.stubGlobal('fetch', async () => {
       calls += 1;
       await new Promise((resolve) => setTimeout(resolve, 80));
-      const answer = { category: 'gate-jobs-missing', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+      const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
     });
     const options = {

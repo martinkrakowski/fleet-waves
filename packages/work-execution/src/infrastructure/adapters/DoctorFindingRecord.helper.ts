@@ -1,6 +1,7 @@
 /**
  * The one validator for a Lane Doctor finding record, shared by the findings-log adapter's append
- * and read paths. Strict: exactly the nine keys, every value bounded, no secret shape in any
+ * and read paths. Strict: the nine original keys plus the optional `model` and `promptVersion` (rows written
+ * before those existed stay readable, with both null), every value bounded, no secret shape in any
  * text. Pure; never throws and never echoes the value.
  */
 
@@ -23,6 +24,10 @@ export const FINDING_RECORD_KEYS: readonly string[] = [
   'reasonCode',
 ];
 
+/** Keys a row may add; an older row lacks them and reads back with both null. */
+export const FINDING_OPTIONAL_KEYS: readonly string[] = ['model', 'promptVersion'];
+const IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
 export const FINDING_SUMMARY_MAX = 600;
 
 // eslint-disable-next-line no-control-regex -- detecting control characters is the point
@@ -40,10 +45,20 @@ export function parseFindingRecord(value: unknown): DoctorFindingRecord | null {
   }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
-  if (keys.length !== FINDING_RECORD_KEYS.length || !FINDING_RECORD_KEYS.every((key) => keys.includes(key))) {
+  if (
+    !FINDING_RECORD_KEYS.every((key) => keys.includes(key)) ||
+    keys.some((key) => !FINDING_RECORD_KEYS.includes(key) && !FINDING_OPTIONAL_KEYS.includes(key))
+  ) {
     return null;
   }
   const { invariantId, evidenceDigest, recordedAtIso, category, confidence, action, summary, escalated, reasonCode } = record;
+  const model = Object.hasOwn(record, 'model') ? record.model : null;
+  const promptVersion = Object.hasOwn(record, 'promptVersion') ? record.promptVersion : null;
+  for (const identity of [model, promptVersion]) {
+    if (identity !== null && (typeof identity !== 'string' || !IDENTITY_PATTERN.test(identity))) {
+      return null;
+    }
+  }
   if (typeof invariantId !== 'string' || !(INVARIANT_IDS as readonly string[]).includes(invariantId)) {
     return null;
   }
@@ -78,5 +93,7 @@ export function parseFindingRecord(value: unknown): DoctorFindingRecord | null {
     summary,
     escalated,
     reasonCode,
+    model: model as string | null,
+    promptVersion: promptVersion as string | null,
   };
 }

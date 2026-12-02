@@ -68,6 +68,7 @@ describe('policy.sentinel (invariant thresholds)', () => {
         seatMinSample: 10,
         missingJobGraceMinutes: 2,
         blindAfterRuns: 6,
+        doctorUnchangedDebounceMinutes: 360,
       },
     });
     expect(DEFAULT_SENTINEL_POLICY.invariants).toEqual(DEFAULT_SENTINEL_INVARIANTS_POLICY);
@@ -106,7 +107,17 @@ describe('policy.sentinel (invariant thresholds)', () => {
       seatMinSample: 10,
       missingJobGraceMinutes: 2,
       blindAfterRuns: 6,
+      doctorUnchangedDebounceMinutes: 360,
     });
+  });
+
+  it('resolves a configured doctor unchanged-debounce and defaults it to 6 hours', () => {
+    const parsed = parseInstallation(withSentinel({ invariants: { doctorUnchangedDebounceMinutes: 720 } }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const policy = (parsed.installation as { policy?: unknown }).policy;
+    expect(resolveSentinelPolicy(policy).invariants.doctorUnchangedDebounceMinutes).toBe(720);
+    expect(resolveSentinelPolicy(undefined).invariants.doctorUnchangedDebounceMinutes).toBe(360);
   });
 
   it('accepts an empty block and an empty invariants block', () => {
@@ -136,6 +147,8 @@ describe('policy.sentinel (invariant thresholds)', () => {
     { block: { invariants: { gatingStallMinutes: 1441 } }, expected: ['policy.sentinel.invariants.gatingStallMinutes: must be an integer from 1 to 1440'] },
     { block: { invariants: { gatingStallMinCount: 1.5 } }, expected: ['policy.sentinel.invariants.gatingStallMinCount: must be an integer from 1 to 1000'] },
     { block: { invariants: { worktreeMargin: -1 } }, expected: ['policy.sentinel.invariants.worktreeMargin: must be an integer from 0 to 1000'] },
+    { block: { invariants: { doctorUnchangedDebounceMinutes: 29 } }, expected: ['policy.sentinel.invariants.doctorUnchangedDebounceMinutes: must be an integer from 30 to 1440'] },
+    { block: { invariants: { doctorUnchangedDebounceMinutes: 1441 } }, expected: ['policy.sentinel.invariants.doctorUnchangedDebounceMinutes: must be an integer from 30 to 1440'] },
     { block: { invariants: { blindAfterRuns: 1 } }, expected: ['policy.sentinel.invariants.blindAfterRuns: must be an integer from 2 to 64'] },
     { block: { invariants: { driverRestartWindow: '60' } }, expected: ['policy.sentinel.invariants.driverRestartWindow: must be an integer from 1 to 1440'] },
     { block: { invariants: { creditMinUsd: -1 } }, expected: ['policy.sentinel.invariants.creditMinUsd: must be a number from 0 to 1000000'] },

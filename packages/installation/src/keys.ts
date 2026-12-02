@@ -462,6 +462,7 @@ export const SENTINEL_INVARIANTS_KEYS: readonly string[] = freezeKeys<SentinelIn
   'seatMinSample',
   'missingJobGraceMinutes',
   'blindAfterRuns',
+  'doctorUnchangedDebounceMinutes',
 ]);
 
 export const MERGE_KEYS: readonly string[] = freezeKeys<MergePolicySection>()(['repos']);

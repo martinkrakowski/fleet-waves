@@ -10,13 +10,20 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildDoctorEvidenceBundle,
+  allowedDoctorActions,
   computeEvidenceDigest,
+  DOCTOR_ACTION_GLOSSARY,
   DOCTOR_ACTION_MENU,
+  DOCTOR_CATEGORIES,
+  INVARIANT_ALLOWED_ACTIONS,
+  INVARIANT_GLOSSARY,
+  isBlindDrivenEvidence,
   MAX_BUNDLE_BYTES,
   MAX_EXCERPT_BYTES,
   parseDoctorDiagnosisAnswer,
   shouldTriggerDoctorDiagnosis,
 } from '../invariant-doctor.js';
+import { INVARIANT_IDS } from '../invariant-checks.js';
 
 const isProxy = types.isProxy;
 const NOW = '2026-12-02T12:00:00.000Z';
@@ -48,7 +55,8 @@ function pollutedKey(key: string): unknown {
   return obj;
 }
 
-const ANSWER = { category: 'gate-jobs-missing', confidence: 0.8, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+const CTX = { invariantId: 'INV1', blindDriven: false } as const;
+const ANSWER = { category: 'stalled-gate', confidence: 0.8, action: 'DA-resume', summary: 'Runs are gating with no job.' };
 
 describe('buildDoctorEvidenceBundle', () => {
   it('builds a bundle of the invariant id, the time and the redacted excerpts', () => {
@@ -201,24 +209,47 @@ describe('shouldTriggerDoctorDiagnosis', () => {
     expect(shouldTriggerDoctorDiagnosis(params([]), isProxy)).toEqual({ ok: true, trigger: true, reason: 'due' });
   });
 
-  it('debounces the same invariant and digest inside the default 30 minute window', () => {
+  it('debounces the same invariant and digest inside the window', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(10)]), isProxy)).toEqual({ ok: true, trigger: false, reason: 'debounced' });
   });
 
-  it('is due again at exactly the window edge and after it', () => {
-    expect(shouldTriggerDoctorDiagnosis(params([finding(30)]), isProxy)).toMatchObject({ trigger: true });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(31)]), isProxy)).toMatchObject({ trigger: true });
+  it('is due at once for a changed digest, whatever the window', () => {
+    const other = { evidenceDigest: '0000000000000000' };
+    expect(shouldTriggerDoctorDiagnosis(params([finding(29, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(30, other)]), isProxy)).toMatchObject({ trigger: true });
   });
 
-  it('is not debounced by another digest, another invariant or a future-dated finding', () => {
-    expect(shouldTriggerDoctorDiagnosis(params([finding(1, { evidenceDigest: '0000000000000000' })]), isProxy)).toMatchObject({ trigger: true });
+  it('is not debounced by another invariant or a future-dated finding', () => {
     expect(shouldTriggerDoctorDiagnosis(params([finding(1, { invariantId: 'INV2' })]), isProxy)).toMatchObject({ trigger: true });
     expect(shouldTriggerDoctorDiagnosis(params([finding(-5)]), isProxy)).toMatchObject({ trigger: true });
   });
 
+  it('keeps an unchanged digest quiet for the long window (6 h by default) and triggers a changed one at once', () => {
+    expect(shouldTriggerDoctorDiagnosis(params([finding(300)]), isProxy)).toEqual({ ok: true, trigger: false, reason: 'debounced' });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(360)]), isProxy)).toMatchObject({ trigger: true });
+    const other = { evidenceDigest: '0000000000000000' };
+    expect(shouldTriggerDoctorDiagnosis(params([finding(1, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(10, other)]), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(10, other), finding(100)]), isProxy)).toMatchObject({ trigger: false });
+  });
+
+  it('honours a configured long window and bounds it to 30 minutes to 24 hours', () => {
+    expect(shouldTriggerDoctorDiagnosis(params([finding(100)], { unchangedDebounceMinutes: 120 }), isProxy)).toMatchObject({ trigger: false });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(120)], { unchangedDebounceMinutes: 120 }), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([], { unchangedDebounceMinutes: 1440 }), isProxy)).toMatchObject({ ok: true });
+    for (const value of [29, 1441, 1.5, '360', null, -1]) {
+      expect(shouldTriggerDoctorDiagnosis(params([], { unchangedDebounceMinutes: value }), isProxy)).toEqual({ ok: false, reason: 'invalid-debounce-window' });
+    }
+  });
+
+  it('never lets a long window shorter than the normal one shorten it', () => {
+    expect(shouldTriggerDoctorDiagnosis(params([finding(40)], { debounceMinutes: 60, unchangedDebounceMinutes: 30 }), isProxy)).toMatchObject({ trigger: false });
+  });
+
   it('honours a configured window and a zero window', () => {
-    expect(shouldTriggerDoctorDiagnosis(params([finding(50)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: false });
-    expect(shouldTriggerDoctorDiagnosis(params([finding(0)], { debounceMinutes: 0 }), isProxy)).toMatchObject({ trigger: true });
+    const other = { evidenceDigest: '0000000000000000' };
+    expect(shouldTriggerDoctorDiagnosis(params([finding(50, other)], { debounceMinutes: 60 }), isProxy)).toMatchObject({ trigger: true });
+    expect(shouldTriggerDoctorDiagnosis(params([finding(0, other)], { debounceMinutes: 0 }), isProxy)).toMatchObject({ trigger: true });
   });
 
   it('refuses a bad debounce window with invalid-debounce-window', () => {
@@ -262,14 +293,16 @@ describe('shouldTriggerDoctorDiagnosis', () => {
 describe('parseDoctorDiagnosisAnswer', () => {
   it('accepts an answer whose action is in the menu', () => {
     for (const action of DOCTOR_ACTION_MENU) {
-      const result = parseDoctorDiagnosisAnswer({ ...ANSWER, action }, isProxy);
+      const invariantId = INVARIANT_IDS.find((id) => INVARIANT_ALLOWED_ACTIONS[id].includes(action));
+      expect(invariantId).toBeDefined();
+      const result = parseDoctorDiagnosisAnswer({ ...ANSWER, action }, { invariantId: invariantId!, blindDriven: false }, isProxy);
       expect(result.ok && result.diagnosis.action).toBe(action);
     }
   });
 
   it('escalates an action outside the menu and never returns one', () => {
     for (const action of ['DA-restart', 'rm -rf /', '', 'da-resume', 5, null]) {
-      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action }, isProxy)).toEqual({
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action }, CTX, isProxy)).toEqual({
         ok: false,
         escalate: true,
         reason: 'out-of-menu-action',
@@ -279,49 +312,140 @@ describe('parseDoctorDiagnosisAnswer', () => {
 
   it('escalates bad confidence, category and summary with their named reasons', () => {
     for (const confidence of [-0.1, 1.1, '0.5', null]) {
-      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, confidence }, isProxy)).toMatchObject({ ok: false, reason: 'invalid-confidence' });
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, confidence }, CTX, isProxy)).toMatchObject({ ok: false, reason: 'invalid-confidence' });
     }
     for (const confidence of [NaN, Infinity]) {
-      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, confidence }, isProxy).ok).toBe(false);
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, confidence }, CTX, isProxy).ok).toBe(false);
     }
-    for (const category of ['', 'x'.repeat(65), 'a\nb', 5]) {
-      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category }, isProxy)).toMatchObject({ ok: false, reason: 'invalid-category' });
+    for (const category of ['', 'x'.repeat(65), 'a\nb', 5, 'gate-jobs-missing', 'Stalled-Gate']) {
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category }, CTX, isProxy)).toMatchObject({ ok: false, reason: 'invalid-category' });
     }
     for (const summary of ['', 'x'.repeat(281), 7, '   ']) {
-      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, summary }, isProxy)).toMatchObject({ ok: false, reason: 'invalid-summary' });
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, summary }, CTX, isProxy)).toMatchObject({ ok: false, reason: 'invalid-summary' });
     }
   });
 
   it('escalates a secret-bearing or client-content answer without echoing it', () => {
-    const secret = parseDoctorDiagnosisAnswer({ ...ANSWER, summary: `use ${FAKE_KEY}` }, isProxy);
+    const secret = parseDoctorDiagnosisAnswer({ ...ANSWER, summary: `use ${FAKE_KEY}` }, CTX, isProxy);
     expect(secret).toEqual({ ok: false, escalate: true, reason: 'secret-detected' });
-    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: FAKE_GH }, isProxy)).toMatchObject({ reason: 'secret-detected' });
-    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, summary: 'fix: ```rm -rf```' }, isProxy)).toMatchObject({ reason: 'invalid-summary' });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: FAKE_GH }, CTX, isProxy)).toMatchObject({ reason: 'secret-detected' });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, summary: 'fix: ```rm -rf```' }, CTX, isProxy)).toMatchObject({ reason: 'invalid-summary' });
     expect(JSON.stringify(secret)).not.toContain(FAKE_KEY);
   });
 
   it('escalates an extra or missing key', () => {
-    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, extra: 1 }, isProxy).ok).toBe(false);
-    expect(parseDoctorDiagnosisAnswer({ category: 'x', confidence: 1, action: 'none' }, isProxy).ok).toBe(false);
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, extra: 1 }, CTX, isProxy).ok).toBe(false);
+    expect(parseDoctorDiagnosisAnswer({ category: 'x', confidence: 1, action: 'none' }, CTX, isProxy).ok).toBe(false);
   });
 
   it('strips control characters from an accepted summary', () => {
-    const result = parseDoctorDiagnosisAnswer({ ...ANSWER, summary: 'one\ntwo\u0000three' }, isProxy);
+    const result = parseDoctorDiagnosisAnswer({ ...ANSWER, summary: 'one\ntwo\u0000three' }, CTX, isProxy);
     expect(result.ok && result.diagnosis.summary).toBe('one two three');
   });
 
   it('escalates null, undefined, wrong primitives, a string of JSON, a Proxy and a throwing getter', () => {
     for (const bad of [null, undefined, 1, true, Symbol('s'), 5n, JSON.stringify(ANSWER), [ANSWER]]) {
-      const result = parseDoctorDiagnosisAnswer(bad, isProxy);
+      const result = parseDoctorDiagnosisAnswer(bad, CTX, isProxy);
       expect(result.ok).toBe(false);
       expect(result.ok === false && result.escalate).toBe(true);
     }
-    expect(parseDoctorDiagnosisAnswer(new Proxy({ ...ANSWER }, {}), isProxy)).toEqual({ ok: false, escalate: true, reason: 'hostile-input' });
-    expect(parseDoctorDiagnosisAnswer(throwingGetter(), isProxy)).toMatchObject({ ok: false, escalate: true });
+    expect(parseDoctorDiagnosisAnswer(new Proxy({ ...ANSWER }, {}), CTX, isProxy)).toEqual({ ok: false, escalate: true, reason: 'hostile-input' });
+    expect(parseDoctorDiagnosisAnswer(throwingGetter(), CTX, isProxy)).toMatchObject({ ok: false, escalate: true });
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const polluted: Record<string, unknown> = { ...ANSWER };
       Object.defineProperty(polluted, key, { enumerable: true, value: 1, configurable: true });
-      expect(parseDoctorDiagnosisAnswer(polluted, isProxy).ok).toBe(false);
+      expect(parseDoctorDiagnosisAnswer(polluted, CTX, isProxy).ok).toBe(false);
     }
+  });
+});
+
+describe('doctor glossary and action map', () => {
+  it('has a non-empty glossary line for every invariant id in the code and no other id', () => {
+    expect(Object.keys(INVARIANT_GLOSSARY).sort()).toEqual([...INVARIANT_IDS].sort());
+    for (const id of INVARIANT_IDS) {
+      expect(INVARIANT_GLOSSARY[id].length).toBeGreaterThan(20);
+    }
+    expect(INVARIANT_GLOSSARY.INV7).toMatch(/lease/i);
+  });
+
+  it('defines every action of the menu with its preconditions', () => {
+    expect(Object.keys(DOCTOR_ACTION_GLOSSARY).sort()).toEqual([...DOCTOR_ACTION_MENU].sort());
+    for (const action of DOCTOR_ACTION_MENU) {
+      expect(DOCTOR_ACTION_GLOSSARY[action].definition.length).toBeGreaterThan(5);
+      expect(DOCTOR_ACTION_GLOSSARY[action].preconditions.length).toBeGreaterThan(3);
+    }
+  });
+
+  it('allows `none` for every invariant and only menu actions', () => {
+    for (const id of INVARIANT_IDS) {
+      expect(INVARIANT_ALLOWED_ACTIONS[id]).toContain('none');
+      for (const action of INVARIANT_ALLOWED_ACTIONS[id]) expect(DOCTOR_ACTION_MENU).toContain(action);
+    }
+  });
+
+  it('allows only none for a blind-driven failure', () => {
+    for (const id of INVARIANT_IDS) expect(allowedDoctorActions(id, true)).toEqual(['none']);
+    expect(allowedDoctorActions('INV1', false)).toContain('DA-resume');
+  });
+
+  it('recognises the probe-unavailable marker exactly', () => {
+    expect(isBlindDrivenEvidence(['kind:probe-unavailable', 'sentinel-blind'])).toBe(true);
+    expect(isBlindDrivenEvidence(['kind:probe-unavailable-ish'])).toBe(false);
+    expect(isBlindDrivenEvidence([])).toBe(false);
+  });
+});
+
+describe('parseDoctorDiagnosisAnswer: allowed actions and categories', () => {
+  it('escalates an action the failed check does not allow, as disallowed-action', () => {
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-dup-driver' }, { invariantId: 'INV1', blindDriven: false }, isProxy)).toEqual({
+      ok: false,
+      escalate: true,
+      reason: 'disallowed-action',
+    });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-gc' }, { invariantId: 'INV4', blindDriven: false }, isProxy)).toMatchObject({
+      reason: 'disallowed-action',
+    });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-resume' }, { invariantId: 'INV1', blindDriven: false }, isProxy).ok).toBe(true);
+  });
+
+  it('allows only none when the failure is blind-driven, even where the check allows more', () => {
+    const blind = { invariantId: 'INV1', blindDriven: true } as const;
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-resume' }, blind, isProxy)).toMatchObject({ ok: false, reason: 'disallowed-action' });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: 'probe-unavailable', action: 'none' }, blind, isProxy).ok).toBe(true);
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: 'stalled-gate', action: 'none' }, blind, isProxy)).toEqual({
+      ok: false,
+      escalate: true,
+      reason: 'invalid-category',
+    });
+  });
+
+  it('still reports an out-of-menu action as out-of-menu, and refuses a missing or bad context', () => {
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'rm' }, CTX, isProxy)).toMatchObject({ reason: 'out-of-menu-action' });
+    expect(parseDoctorDiagnosisAnswer(ANSWER, undefined as never, isProxy)).toMatchObject({ ok: false, escalate: true });
+    expect(parseDoctorDiagnosisAnswer(ANSWER, { invariantId: 'INV99', blindDriven: false } as never, isProxy)).toMatchObject({ ok: false, escalate: true });
+  });
+
+  it('accepts exactly the category enum', () => {
+    for (const category of DOCTOR_CATEGORIES) {
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category, action: 'none' }, CTX, isProxy).ok).toBe(true);
+    }
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, category: 'something-else' }, CTX, isProxy)).toMatchObject({ reason: 'invalid-category' });
+  });
+});
+
+describe('verdict history in the bundle', () => {
+  it('carries codes only, up to 12, and omits an empty history', () => {
+    const ok = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: [], verdictHistory: ['ok', 'fail', 'unknown'] }, isProxy);
+    expect(ok.ok && ok.bundle.verdictHistory).toEqual(['ok', 'fail', 'unknown']);
+    const none = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: [], verdictHistory: [] }, isProxy);
+    expect(none.ok && 'verdictHistory' in none.bundle).toBe(false);
+    expect(buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: [], verdictHistory: Array(13).fill('ok') }, isProxy)).toMatchObject({ ok: false });
+    expect(buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: [], verdictHistory: ['ok', 'sk-secret'] }, isProxy)).toMatchObject({ ok: false });
+  });
+
+  it('does not change the evidence digest', () => {
+    const a = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'] }, isProxy);
+    const b = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'], verdictHistory: ['fail'] }, isProxy);
+    expect(a.ok && b.ok && a.bundle.evidenceDigest === b.bundle.evidenceDigest).toBe(true);
   });
 });

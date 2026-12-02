@@ -20,12 +20,14 @@ function finding(over: Partial<DoctorFindingRecord> = {}): DoctorFindingRecord {
     invariantId: 'INV1',
     evidenceDigest: 'abcdef0123456789',
     recordedAtIso: '2026-12-02T12:00:00.000Z',
-    category: 'gate-jobs-missing',
+    category: 'stalled-gate',
     confidence: 0.7,
     action: 'DA-resume',
     summary: 'Gating runs have no job.',
     escalated: false,
     reasonCode: null,
+    model: 'openrouter/openai/gpt-6-luna',
+    promptVersion: 'doctor-prompt-v2',
     ...over,
   };
 }
@@ -244,5 +246,44 @@ describe('FindingsLogJsonlAdapter', () => {
     const listed = await log.listRecentFindings({ sinceIso: '2026-12-01T00:00:00.000Z' });
     expect(JSON.stringify(listed)).not.toContain(FAKE_KEY);
     expect(JSON.stringify(await log.appendFinding(finding({ summary: FAKE_KEY })))).not.toContain(FAKE_KEY);
+  });
+});
+
+describe('FindingsLogJsonlAdapter model and promptVersion', () => {
+  it('writes both fields on a row and reads them back', async () => {
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir });
+    expect(await log.appendFinding(finding())).toEqual({ outcome: 'appended' });
+    const row = JSON.parse(readFileSync(file, 'utf8').trim()) as Record<string, unknown>;
+    expect(row.model).toBe('openrouter/openai/gpt-6-luna');
+    expect(row.promptVersion).toBe('doctor-prompt-v2');
+    const listed = await log.listRecentFindings({ sinceIso: '2026-12-02T00:00:00.000Z' });
+    expect(listed).toMatchObject({ outcome: 'listed', findings: [{ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' }] });
+  });
+
+  it('reads a row written before the fields existed, with both null, instead of making the log unreadable', async () => {
+    const legacy = {
+      invariantId: 'INV1',
+      evidenceDigest: 'abcdef0123456789',
+      recordedAtIso: '2026-12-02T12:00:00.000Z',
+      category: 'stalled-gate',
+      confidence: 0.7,
+      action: 'none',
+      summary: 'old row',
+      escalated: false,
+      reasonCode: null,
+    };
+    mkdirSync(join(dir, 'sentinel'), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(legacy)}\n`, { mode: 0o600 });
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir });
+    const listed = await log.listRecentFindings({ sinceIso: '2026-12-02T00:00:00.000Z' });
+    expect(listed).toMatchObject({ outcome: 'listed', findings: [{ summary: 'old row', model: null, promptVersion: null }] });
+    expect(await log.appendFinding(finding({ model: null, promptVersion: null }))).toEqual({ outcome: 'appended' });
+  });
+
+  it('refuses a malformed model or prompt version and an unknown extra key', async () => {
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir });
+    for (const bad of [finding({ model: 'has space' }), finding({ promptVersion: 'x'.repeat(200) }), finding({ model: 5 as never }), { ...finding(), extra: 1 }]) {
+      expect(await log.appendFinding(bad as never)).toMatchObject({ outcome: 'refused' });
+    }
   });
 });
