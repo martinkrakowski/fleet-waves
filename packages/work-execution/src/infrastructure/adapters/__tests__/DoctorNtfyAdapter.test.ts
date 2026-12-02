@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DOCTOR_NTFY_PUBLISHER, DoctorNtfyAdapter } from '../DoctorNtfyAdapter.adapter.js';
 
-const TOKEN = 'tk_0123456789abcdef0123456789abcdef';
+const TOKEN = 'fixture-not-a-token';
 const NOTIFICATION = { projectId: 'fleet-v2', invariantId: 'INV3' as const, action: 'DA-resume' as const, escalated: false };
 
 let dir: string;
