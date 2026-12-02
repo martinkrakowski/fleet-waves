@@ -38,6 +38,9 @@ import {
   createFetchDoctorGenerate,
   readInvariantCredit,
   readInvariantRunFacts,
+  latestGateJobKey,
+  gateJobKeyHash,
+  ExecutionJournalAdapter,
   readInvariantSeatStats,
   withBlindFailures,
   withFileLock,
@@ -180,6 +183,7 @@ export function composeSentinelRun(
   const runRepo = stateDir === undefined ? undefined : new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
   const runJournal = stateDir === undefined ? undefined : new LaneRunJournalAdapter({ stateDir, readOnly: true });
   const attemptRepo = stateDir === undefined ? undefined : new AttemptRepositoryAdapter({ stateDir, readOnly: true });
+  const actionJournal = stateDir === undefined ? undefined : new ExecutionJournalAdapter({ stateDir, readOnly: true });
   const halt = stateDir === undefined ? undefined : new ConductorHaltAdapter({ stateDir, readOnly: true });
   const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
   const nowMs = (): number => Date.now();
@@ -193,7 +197,29 @@ export function composeSentinelRun(
   const readers: Record<string, InvariantProbeReader> = {
     gatingRuns: async (ms) => {
       const facts = await runFacts(ms);
-      return 'unavailable' in facts ? unavailable : facts.gatingRuns;
+      if ('unavailable' in facts) return unavailable;
+      if (facts.gatingRuns.length === 0) return facts.gatingRuns;
+      if (actionJournal === undefined) return unavailable;
+      // Each run's gate jobs are named from the hash of its latest gate key; a run that cannot be keyed stays unidentified.
+      const keyed: unknown[] = [];
+      const hashByAttempt = new Map<string, string | null | undefined>();
+      for (const { attemptId, ...run } of facts.gatingRuns) {
+        if (attemptId === undefined) {
+          keyed.push(run);
+          continue;
+        }
+        if (!hashByAttempt.has(attemptId)) {
+          try {
+            const key = latestGateJobKey(await actionJournal.listJournalEntriesForAttempt(attemptId), attemptId);
+            hashByAttempt.set(attemptId, key === 'malformed' ? undefined : key === null ? null : gateJobKeyHash(key));
+          } catch {
+            hashByAttempt.set(attemptId, undefined);
+          }
+        }
+        const hash = hashByAttempt.get(attemptId);
+        keyed.push(hash === undefined ? run : { ...run, gateKeyHash: hash });
+      }
+      return keyed;
     },
     driverLease: async (ms) => {
       if (lease === undefined) return unavailable;

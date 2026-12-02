@@ -44,7 +44,7 @@
  * already classifies. Output only comes back as a bounded tail.
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 import type {
   CommandExecutorPort,
@@ -134,10 +134,14 @@ if [ -z "$root" ]; then
   root=$base/fleet-v2/gate-jobs
 fi
 [ -d "$root" ] || exit 0
+shift
+if [ "$#" -eq 0 ]; then set -- ''; fi
 n=0
-for dir in "$root"/*/; do
+for prefix in "$@"; do
+if [ -n "$prefix" ]; then p="$prefix-*"; else p="*"; fi
+for dir in "$root"/$p/; do
   [ -d "$dir" ] || continue
-  n=$((n + 1)); [ "$n" -le 512 ] || break
+  n=$((n + 1)); [ "$n" -le 513 ] || break
   id=$(basename -- "$dir")
   start=; deadline=; run=
   read start deadline run < "$dir/meta" 2>/dev/null || { echo "JOB $id lost 0 0 -"; continue; }
@@ -149,7 +153,13 @@ for dir in "$root"/*/; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then state=running; else state=died; fi
   fi
   echo "JOB $id $state $start $deadline $run"
+done
 done`;
+
+/** The 24-hex prefix every job reference of one gate key carries (`<prefix>-c<N>` or `<prefix>-install`). */
+export function gateJobKeyHash(key: string): string {
+  return createHash('sha256').update(key).digest('hex').slice(0, 24);
+}
 
 export type GateJobListState = 'running' | 'finished' | 'timed-out' | 'died' | 'lost';
 
@@ -273,14 +283,24 @@ export class DetachedGateJobs {
    * jobs (`ok`, empty). A failed run, a signal, a spawn error, an over-long listing or any malformed line is
    * `{ ok: false }`, never a partial list. Never throws.
    */
-  async listJobs(options: { readonly timeoutMs?: number; readonly maxBufferBytes?: number } = {}): Promise<GateJobListResult> {
+  async listJobs(
+    options: { readonly timeoutMs?: number; readonly maxBufferBytes?: number; readonly keyHashes?: readonly string[] } = {},
+  ): Promise<GateJobListResult> {
     try {
       const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs as number) > 0 ? (options.timeoutMs as number) : 30_000;
       const maxBufferBytes =
         Number.isFinite(options.maxBufferBytes) && (options.maxBufferBytes as number) > 0
           ? Math.min(options.maxBufferBytes as number, LIST_MAX_BYTES)
           : LIST_MAX_BYTES;
-      const result = await this.executor.run(['sh', '-c', LIST_SCRIPT, 'fleet-gate-list', this.options.root ?? ''], {
+      const hashes = options.keyHashes;
+      if (hashes !== undefined && hashes.length === 0) {
+        return { ok: true, jobs: [] };
+      }
+      // The script emits one line more than LIST_MAX_JOBS, so a listing cut at the cap is refused below, never trusted.
+      if (hashes !== undefined && (hashes.length > 64 || !hashes.every((hash) => /^[0-9a-f]{24}$/.test(hash)))) {
+        return { ok: false };
+      }
+      const result = await this.executor.run(['sh', '-c', LIST_SCRIPT, 'fleet-gate-list', this.options.root ?? '', ...(hashes ?? [])], {
         timeoutMs,
         maxBufferBytes,
       });

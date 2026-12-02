@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { DetachedGateJobs } from '../DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
 const RUN_A = 'a'.repeat(64);
@@ -158,5 +158,56 @@ describe('DetachedGateJobs.listJobs failure paths', () => {
     expect(call.argv.at(-1)).toBe('/custom/root');
     expect(call.options.timeoutMs).toBe(5000);
     expect(call.options.maxBufferBytes).toBeLessThanOrEqual(256 * 1024);
+  });
+});
+
+describe('DetachedGateJobs.listJobs by key hash', () => {
+  let base: string;
+  let root: string;
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'gate-list-hash-'));
+    root = join(base, 'state');
+  });
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('derives a 24-hex hash of the key', () => {
+    expect(gateJobKeyHash('attempt-1:' + 'a'.repeat(40))).toMatch(/^[0-9a-f]{24}$/);
+  });
+
+  it('lists only the expected job directories among a thousand unrelated ones', async () => {
+    const wanted = gateJobKeyHash('attempt-1:' + 'a'.repeat(40));
+    for (let i = 0; i < 1000; i += 1) job(root, `${String(i).padStart(24, '0')}-c0`, `100 400 ${RUN_A}\n`, { exit: '0 200 x\n' });
+    job(root, `${wanted}-c0`, `100 400 ${RUN_B}\n`, { exit: '0 200 x\n' });
+    job(root, `${wanted}-c1`, `100 400 ${RUN_B}\n`, { pid: `${process.pid}\n` });
+    const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs({ keyHashes: [wanted] });
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    expect(list.jobs.map((j) => j.jobRef).sort()).toEqual([`${wanted}-c0`, `${wanted}-c1`]);
+  });
+
+  it('answers an empty list for no hashes without running a command', async () => {
+    let calls = 0;
+    const executor: CommandExecutorPort = { run: async () => { calls += 1; throw new Error('must not run'); } };
+    expect(await new DetachedGateJobs(executor, { root }).listJobs({ keyHashes: [] })).toEqual({ ok: true, jobs: [] });
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a malformed hash and more than 64 hashes', async () => {
+    const jobs = new DetachedGateJobs(new LocalExecutor(), { root });
+    expect(await jobs.listJobs({ keyHashes: ['not-a-hash'] })).toEqual({ ok: false });
+    expect(await jobs.listJobs({ keyHashes: Array.from({ length: 65 }, () => 'a'.repeat(24)) })).toEqual({ ok: false });
+  });
+
+  it('refuses a full listing cut at the 512 job cap instead of returning part of it', async () => {
+    for (let i = 0; i < 520; i += 1) job(root, `${String(i).padStart(24, '0')}-c0`, `100 400 ${RUN_A}\n`, { exit: '0 200 x\n' });
+    expect(await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs()).toEqual({ ok: false });
+  });
+
+  it('accepts a full listing of exactly 512 jobs', async () => {
+    for (let i = 0; i < 512; i += 1) job(root, `${String(i).padStart(24, '0')}-c0`, `100 400 ${RUN_A}\n`, { exit: '0 200 x\n' });
+    const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
+    expect(list.ok && list.jobs.length).toBe(512);
   });
 });

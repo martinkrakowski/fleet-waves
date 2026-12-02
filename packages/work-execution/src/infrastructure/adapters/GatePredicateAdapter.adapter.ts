@@ -90,7 +90,7 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -1286,7 +1286,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           : 'local';
     return {
       jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
-      keyHash: createHash('sha256').update(key.value).digest('hex').slice(0, 24),
+      keyHash: gateJobKeyHash(key.value),
       runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
       host,
       known,
