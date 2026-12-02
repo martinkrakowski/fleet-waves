@@ -566,11 +566,11 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
       return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
     }
-    const refusedRefusal = await appendRunResult(ctx, request, key, 'refused', 'gate-run-refused', 'prior-run-ineligible');
+    const refusedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-run-refused', 'prior-run-ineligible');
     if (refusedRefusal !== null) {
       return refusedResult(refusedRefusal);
     }
-    return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'gate-run-refused' };
+    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-run-refused' };
   }
   const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', gateDetailCode(verdict));
   if (resultRefusal !== null) {
