@@ -476,7 +476,7 @@ export interface LaneRunFacts {
    * final result is neither a pass, fail nor congestion, with its retry and
    * whether an operator abandoned it. Non-null only when `gate === 'unknown'`.
    */
-  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean } | null;
+  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null;
   /**
    * GD1: the round of the gate intent at `head12` with the highest round, then
    * highest retry (0 = run 0); null when there is no gate intent at the head.
@@ -1282,6 +1282,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         // retries nor decide the cap.
         if (gateUnknown === null || !Number.isSafeInteger(gateUnknown.retry) || gateUnknown.retry < 0) {
           return WAIT_FACTS_INCONSISTENT;
+        }
+        // GC2: a refused gate run is neither an unknown read nor a retry budget
+        // spend; it parks (resumable, visible) rather than waiting forever.
+        if (gateUnknown.refused === true) {
+          return park('ambiguous', 'gate');
         }
         const next = gateUnknown.retry + 1;
         const cap = gateUnknown.operatorAbandoned ? LANE_RUN_MAX_RETRY : GATE_UNKNOWN_MAX_RETRIES;
