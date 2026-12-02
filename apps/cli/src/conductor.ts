@@ -1813,7 +1813,8 @@ export async function maybeSweepWorktrees(
   try {
     const terminal = passReachedTerminal(result.runs);
     const nowMs = Date.parse(nowIsoOf(options));
-    const notDue = await gate.claim(nowMs, terminal, WORKTREE_GC_DEADLINE_MS + WORKTREE_GC_CALL_TIMEOUT_MS);
+    const leaseMs = WORKTREE_GC_DEADLINE_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
+    const notDue = await gate.claim(nowMs, terminal, leaseMs);
     if (notDue !== null) {
       log({ decision: 'skipped', reason: notDue });
       return;
@@ -1832,6 +1833,7 @@ export async function maybeSweepWorktrees(
           nowIso: nowIsoOf(options),
           dryRun: false,
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+          renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
         }),
       (summary) => {
         // Every sweep ends in exactly one line: counts when it finished, `deadline` when it did not.
@@ -2662,7 +2664,7 @@ async function worktreesCommand(
       dryRun,
     });
   } finally {
-    manualGate?.release();
+    await manualGate?.release();
   }
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&

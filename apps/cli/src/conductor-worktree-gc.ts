@@ -16,10 +16,12 @@
  * driver pass is never blocked by it and the next sweep retries.
  */
 
+import { randomBytes } from 'node:crypto';
+
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
-import type { WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { WorktreeGcStateUnwritableError, type WorktreeGcSchedule, type WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
 export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
@@ -89,6 +91,8 @@ export interface WorktreeGcInput {
   readonly skipRunIds?: readonly string[];
   /** Registers an outbound call that may outlive its timeout, so the gate waits for it. */
   readonly hold?: (underlying: Promise<unknown>) => void;
+  /** Extends the sweep's lease before each removal batch; false (lease gone) stops all removals. */
+  readonly renew?: () => Promise<boolean>;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
 }
@@ -153,6 +157,9 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   let runWorktrees: WorktreeGcSummary['runWorktrees'];
   let capped = false;
   let refusedRunIds: readonly string[] = [];
+  if (input.renew !== undefined && !(await input.renew())) {
+    return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] };
+  }
   try {
     const result = await withTimeout(runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
       dryRun,
@@ -194,7 +201,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     // The terminal reap may still be running (timed out): the idle pass could touch the same worktree.
     idleWorktrees = null;
   } else if (reaper.enabled && (remaining === undefined || remaining > 0)) {
-    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold);
+    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold, input.renew);
     if (remaining !== undefined && (idleWorktrees.repaired + (dryRun ? idleWorktrees.reported : 0)) >= remaining) {
       capped = true;
     }
@@ -219,6 +226,7 @@ async function sweepIdleWorktrees(
   remaining: number | undefined,
   deadlineAtMs: number | undefined,
   hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
 ): Promise<NonNullable<WorktreeGcSummary['idleWorktrees']>> {
   const totals = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
   let profiles: readonly { readonly projectId: string }[] = [];
@@ -243,6 +251,10 @@ async function sweepIdleWorktrees(
       break;
     }
     if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+      totals.unknown += 1;
+      break;
+    }
+    if (renew !== undefined && !(await renew())) {
       totals.unknown += 1;
       break;
     }
@@ -318,22 +330,28 @@ export class WorktreeGcGate {
   }
 
   private runningUntilMs = 0;
+  private readonly token = randomBytes(12).toString('hex');
+  private owns = false;
 
   /**
    * Claim a due sweep ATOMICALLY across processes (the store's lock): the
-   * answer is why not (`lock`: another sweep holds the lease, or the lock
-   * could not be taken; `not-due`), or null with the lease taken. `force`
-   * skips the not-due check only, never the lease. Without a store this is
-   * the in-memory check.
+   * answer is why not (`lock`: another sweep holds the lease or the lock
+   * could not be taken; `not-due`; `state-unwritable`: the claim could not be
+   * recorded, so no sweep runs), or null with the lease taken under this
+   * gate's owner token. `force` skips the not-due check only, never the lease.
+   * Without a store this is the in-memory check.
    */
-  async claim(nowMs: number, terminal: boolean, leaseMs: number, force = false): Promise<'lock' | 'not-due' | null> {
+  async claim(
+    nowMs: number,
+    terminal: boolean,
+    leaseMs: number,
+    force = false,
+  ): Promise<'lock' | 'not-due' | 'state-unwritable' | null> {
     const store = this.store;
     if (store === undefined) {
       const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
       if (reason === null) {
-        this.runningUntilMs = nowMs + leaseMs;
-        this.lastRunMs = nowMs;
-        this.nextDueMs = nowMs + this.intervalMs;
+        this.takeLease(nowMs, leaseMs);
       }
       return reason;
     }
@@ -352,23 +370,57 @@ export class WorktreeGcGate {
         if (!force && this.notDueReason(nowMs, terminal) !== null) {
           return { next: null, result: 'not-due' as const };
         }
-        this.runningUntilMs = nowMs + leaseMs;
-        this.lastRunMs = nowMs;
-        this.nextDueMs = nowMs + this.intervalMs;
-        return {
-          next: { nextDueMs: nowMs + this.intervalMs, lastRunMs: nowMs, runningUntilMs: this.runningUntilMs },
-          result: null,
-        };
+        this.takeLease(nowMs, leaseMs);
+        return { next: this.snapshot(), result: null };
       });
-    } catch {
-      return 'lock';
+    } catch (error) {
+      this.owns = false;
+      return error instanceof WorktreeGcStateUnwritableError ? 'state-unwritable' : 'lock';
     }
   }
 
-  /** Ends the lease a `claim` took (the sweep is over). */
-  release(): void {
+  private takeLease(nowMs: number, leaseMs: number): void {
+    this.runningUntilMs = nowMs + leaseMs;
+    this.lastRunMs = nowMs;
+    this.nextDueMs = nowMs + this.intervalMs;
+    this.owns = true;
+  }
+
+  private snapshot(): WorktreeGcSchedule {
+    return {
+      nextDueMs: this.nextDueMs,
+      lastRunMs: this.lastRunMs,
+      runningUntilMs: this.runningUntilMs,
+      ownerToken: this.owns ? this.token : '',
+    };
+  }
+
+  /**
+   * Extend this gate's lease before more work; false when the lease is gone,
+   * expired or another owner's (the sweep must then stop removing).
+   */
+  async renew(nowMs: number, leaseMs: number): Promise<boolean> {
+    if (this.store === undefined) {
+      return this.owns;
+    }
+    try {
+      return await this.store.update((current) => {
+        if (current === null || current.ownerToken !== this.token || current.runningUntilMs <= nowMs) {
+          return { next: null, result: false };
+        }
+        this.runningUntilMs = nowMs + leaseMs;
+        return { next: { ...current, runningUntilMs: this.runningUntilMs }, result: true };
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ends the lease a `claim` took; compare-and-swap on the owner token, so a late release never erases a newer lease. */
+  async release(): Promise<void> {
     this.runningUntilMs = 0;
-    this.persist();
+    this.owns = false;
+    await this.persist();
   }
 
   /** Why a sweep is not starting now, or null when one is due. */
@@ -386,9 +438,15 @@ export class WorktreeGcGate {
     return this.notDueReason(nowMs, terminal) === null;
   }
 
-  private persist(): void {
+  /** Write this gate's schedule, unless another owner holds the lease (compare-and-swap on the token). */
+  private async persist(): Promise<void> {
     try {
-      this.store?.save({ nextDueMs: this.nextDueMs, lastRunMs: this.lastRunMs, runningUntilMs: this.runningUntilMs });
+      await this.store?.update((current) => {
+        if (current !== null && current.ownerToken !== '' && current.ownerToken !== this.token) {
+          return { next: null, result: undefined };
+        }
+        return { next: this.snapshot(), result: undefined };
+      });
     } catch {
       // a store failure never reaches the driver
     }
@@ -456,21 +514,21 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
-    this.persist();
+    await this.persist();
     const held: Promise<unknown>[] = [];
     const work = Promise.resolve()
       .then(() => sweep(Date.now() + deadlineMs, (p) => held.push(p)))
       .then(
-      (summary) => {
+      async (summary) => {
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
-          this.persist();
+          await this.persist();
         }
         return summary;
       },
-      () => {
+      async () => {
         this.nextDueMs = nowMs + this.retryMs;
-        this.persist();
+        await this.persist();
         return null;
       },
     );
@@ -482,7 +540,8 @@ export class WorktreeGcGate {
       await Promise.allSettled(held);
       this.inFlight = false;
       this.runningUntilMs = 0;
-      this.persist();
+      this.owns = false;
+      await this.persist();
       return summary;
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -490,8 +549,7 @@ export class WorktreeGcGate {
       timer = setTimeout(() => {
         // GC1: a sweep that ran into its deadline is retried at the retry spacing, not an hour later.
         this.nextDueMs = Math.min(this.nextDueMs, nowMs + this.retryMs);
-        this.persist();
-        resolve(null);
+        void this.persist().then(() => resolve(null));
       }, deadlineMs);
     });
     try {
@@ -522,7 +580,7 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
 
 /** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
 export type WorktreeGcDecision =
-  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' }
+  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' }
   | { readonly decision: 'deadline' }
   | { readonly decision: 'failed' }
   | {

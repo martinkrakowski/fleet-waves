@@ -20,6 +20,16 @@ export interface WorktreeGcSchedule {
   readonly lastRunMs: number;
   /** While a sweep holds the schedule (a lease): another process's claim answers `lock` until then. */
   readonly runningUntilMs: number;
+  /** Who holds the lease ('' when nobody): release and renewal compare this before they write. */
+  readonly ownerToken: string;
+}
+
+/** The schedule could not be written: a claim that cannot be recorded is not a claim. */
+export class WorktreeGcStateUnwritableError extends Error {
+  constructor() {
+    super('worktree gc schedule is not writable');
+    this.name = 'WorktreeGcStateUnwritableError';
+  }
 }
 
 /** Where a gate keeps its schedule. */
@@ -39,7 +49,7 @@ function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-/** The schedule store backed by `<stateDir>/worktree-gc-state.json` (write is atomic, errors are swallowed). */
+/** The schedule store backed by `<stateDir>/worktree-gc-state.json` (write is atomic; a failed write throws). */
 export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcScheduleStore {
   const path = join(stateDir, WORKTREE_GC_STATE_FILE);
   const store: WorktreeGcScheduleStore = {
@@ -50,30 +60,36 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
           return null;
         }
         const { nextDueMs, lastRunMs } = parsed as Record<string, unknown>;
-        const { runningUntilMs } = parsed as Record<string, unknown>;
+        const { runningUntilMs, ownerToken } = parsed as Record<string, unknown>;
         return finite(nextDueMs) && finite(lastRunMs)
-          ? { nextDueMs, lastRunMs, runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0 }
+          ? {
+              nextDueMs,
+              lastRunMs,
+              runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0,
+              ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
+            }
           : null;
       } catch {
         return null;
       }
     },
     save: (schedule) => {
-      try {
-        mkdirSync(stateDir, { recursive: true });
-        const temp = `${path}.${process.pid}.tmp`;
-        writeFileSync(temp, `${JSON.stringify(schedule)}\n`, { mode: 0o600 });
-        renameSync(temp, path);
-      } catch {
-        // a schedule that cannot be saved only costs an early sweep
-      }
+      // Atomic temp + rename; a failure propagates (a claim that was not recorded must not look claimed).
+      mkdirSync(stateDir, { recursive: true });
+      const temp = `${path}.${process.pid}.tmp`;
+      writeFileSync(temp, `${JSON.stringify(schedule)}\n`, { mode: 0o600 });
+      renameSync(temp, path);
     },
     update: async (decide) => {
       // A lock that cannot be taken in time is a thrown error: the caller treats it as `lock` and skips.
       return await withFileLock(`${path}.lock`, () => {
         const { next, result } = decide(store.load());
         if (next !== null) {
-          store.save(next);
+          try {
+            store.save(next);
+          } catch {
+            throw new WorktreeGcStateUnwritableError();
+          }
         }
         return result;
       }, { timeoutMs: 2_000 });
