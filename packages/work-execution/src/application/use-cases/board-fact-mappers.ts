@@ -12,6 +12,7 @@
  * optional fields the record type itself declares.
  */
 
+import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import {
   ATTEMPT_STATES,
   type AttemptStateValue,
@@ -80,13 +81,7 @@ export interface BoardRunProjectionContext {
 }
 
 /** A plain object (never an array, never null); property reads may still throw on a hostile record. */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
+const isPlainObject: (value: unknown) => value is Record<string, unknown> = isPlainRecordObject;
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
