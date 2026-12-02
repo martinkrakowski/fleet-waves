@@ -503,6 +503,8 @@ export interface SentinelInvariantsPolicy {
   readonly seatErrorRateMax?: number;
   /** The restart-count window in minutes. */
   readonly driverRestartWindow?: number;
+  /** Minutes a driver-lease lapse may last before INV7 fails (default 15). */
+  readonly driverLeaseLapseMinutes?: number;
   /** Consecutive sentinel runs one check may stay `unknown` before it is reported as blind (default 6). */
   readonly blindAfterRuns?: number;
 }
@@ -516,6 +518,7 @@ export interface ResolvedSentinelInvariantsPolicy {
   readonly creditMinUsd: number;
   readonly seatErrorRateMax: number;
   readonly driverRestartWindow: number;
+  readonly driverLeaseLapseMinutes: number;
   readonly blindAfterRuns: number;
 }
 

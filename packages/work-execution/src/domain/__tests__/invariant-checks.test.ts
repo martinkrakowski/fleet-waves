@@ -301,11 +301,32 @@ describe("INV7 driver lease", () => {
         driverLease: { present: false, lapsed: false, activeRuns: 1 },
       }),
     ).toBe("fail");
-    expect(
-      verdictOf("INV7", {
-        driverLease: { present: true, lapsed: true, activeRuns: 1 },
-      }),
-    ).toBe("fail");
+  });
+  const lapsedFor = (m: number | undefined, extra: Record<string, unknown> = {}) => ({
+    driverLease: {
+      present: true,
+      lapsed: true,
+      activeRuns: 3,
+      ...(m === undefined ? {} : { leaseUntilIso: minutesAgo(m) }),
+      ...extra,
+    },
+  });
+  it("is ok when the lease lapsed 2 minutes ago", () => {
+    expect(verdictOf("INV7", lapsedFor(2))).toBe("ok");
+  });
+  it("fails when the lease lapsed 20 minutes ago", () => {
+    expect(verdictOf("INV7", lapsedFor(20))).toBe("fail");
+  });
+  it("honours a configured lapse threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(20), { driverLeaseLapseMinutes: 30 })).toBe("ok");
+    expect(verdictOf("INV7", lapsedFor(5), { driverLeaseLapseMinutes: 1 })).toBe("fail");
+  });
+  it("is unknown when lapsed with no expiry time", () => {
+    expect(verdictOf("INV7", lapsedFor(undefined))).toBe("unknown");
+  });
+  it("is malformed-unknown for an unparseable expiry and rejects a bad threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(2, { leaseUntilIso: "soon" }))).toBe("unknown");
+    expect(verdictOf("INV7", lapsedFor(2), { driverLeaseLapseMinutes: 0 })).toBe("unknown");
   });
   it("is ok with no active runs even when the lease is lapsed", () => {
     expect(

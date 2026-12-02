@@ -59,6 +59,8 @@ export interface InvariantThresholds {
     readonly windowMinutes: number;
     readonly maxRestarts: number;
   };
+  /** A driver-lease lapse shorter than this (minutes) is healthy: it lapses between `--once` passes. */
+  readonly driverLeaseLapseMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -69,6 +71,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   creditMinUsd: 5,
   seatErrorRateMax: 0.25,
   driverRestartWindow: Object.freeze({ windowMinutes: 60, maxRestarts: 3 }),
+  driverLeaseLapseMinutes: 15,
 });
 
 export interface InvariantSnapshot {
@@ -99,6 +102,8 @@ export interface InvariantSnapshot {
     readonly present: boolean;
     readonly lapsed: boolean;
     readonly activeRuns: number;
+    /** When the lease ran out; absent when the probe could not say. */
+    readonly leaseUntilIso?: string;
   }>;
   readonly haltMarker: InvariantProbe<{
     readonly state: "clear" | "halted" | "unreadable";
@@ -312,26 +317,31 @@ function inv6(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
-function inv7(p: unknown): Outcome {
+function inv7(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!isRec(p)) return MALFORMED;
   const present = own(p, "present");
   const lapsed = own(p, "lapsed");
   const activeRuns = own(p, "activeRuns");
+  const until = own(p, "leaseUntilIso");
   if (
     typeof present !== "boolean" ||
     typeof lapsed !== "boolean" ||
-    !isNonNegInt(activeRuns)
+    !isNonNegInt(activeRuns) ||
+    (until !== undefined && !isZonedIsoDateTime(until))
   ) {
     return MALFORMED;
   }
-  const fail = activeRuns > 0 && (!present || lapsed);
+  const base = [`present=${present}`, `lapsed=${lapsed}`, `activeRuns=${activeRuns}`];
+  if (activeRuns === 0 || (present && !lapsed)) return { verdict: "ok", evidence: base };
+  if (!present) return { verdict: "fail", evidence: base };
+  // Lapsed with active runs: healthy while the lapse is shorter than the expected gap between passes.
+  if (until === undefined) {
+    return { verdict: "unknown", evidence: [...base, "refusal:lease-expiry-missing"] };
+  }
+  const lapsedMinutes = (nowMs - Date.parse(until)) / 60_000;
   return {
-    verdict: fail ? "fail" : "ok",
-    evidence: [
-      `present=${present}`,
-      `lapsed=${lapsed}`,
-      `activeRuns=${activeRuns}`,
-    ],
+    verdict: lapsedMinutes > t.driverLeaseLapseMinutes ? "fail" : "ok",
+    evidence: [...base, `lapsedMin=${Math.max(0, Math.floor(lapsedMinutes))}`, `max=${t.driverLeaseLapseMinutes}`],
   };
 }
 
@@ -400,6 +410,8 @@ function readThresholds(raw: unknown): Thresholds | null {
       });
     }
   }
+  const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
+  if (leaseLapse === null) return null;
   const win = pick("driverRestartWindow");
   let windowMinutes = 60;
   let maxRestarts = 3;
@@ -426,6 +438,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     creditMinUsd,
     seatErrorRateMax,
     driverRestartWindow: { windowMinutes, maxRestarts },
+    driverLeaseLapseMinutes: leaseLapse,
   };
 }
 
@@ -489,7 +502,7 @@ export function evaluateInvariants(
             outcome = inv6(probe, t, nowMs);
             break;
           case "INV7":
-            outcome = inv7(probe);
+            outcome = inv7(probe, t, nowMs);
             break;
           case "INV8":
             outcome = inv8(probe);
