@@ -73,9 +73,9 @@ describe('DoctorNtfyAdapter', () => {
   it('reads the token file again on every send', async () => {
     const { adapter, sent } = adapterWith();
     await adapter.notify(NOTIFICATION);
-    writeFileSync(tokenFile, 'tk_rotated_0123456789abcdef012345\n');
+    writeFileSync(tokenFile, 'fixture-rotated-not-a-token\n');
     await adapter.notify(NOTIFICATION);
-    expect(sent[1].headers.authorization).toBe('Bearer tk_rotated_0123456789abcdef012345');
+    expect(sent[1].headers.authorization).toBe('Bearer fixture-rotated-not-a-token');
   });
 
   it('refuses transport errors, non-2xx responses and timeouts without throwing', async () => {
