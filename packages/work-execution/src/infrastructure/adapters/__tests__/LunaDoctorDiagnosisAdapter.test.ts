@@ -343,6 +343,17 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
     expect((JSON.parse((await seenPrompt(bundle())).prompt) as { recentVerdicts: string[] }).recentVerdicts).toEqual([]);
   });
 
+  it('accepts a full 12-entry history (the longest the sentinel sends) and still caps the excerpts at 8', async () => {
+    const history = ['ok', 'fail', 'unknown', 'ok', 'fail', 'fail', 'ok', 'ok', 'fail', 'unknown', 'fail', 'fail'];
+    const built = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: ['x'], verdictHistory: history }, types.isProxy);
+    if (!built.ok) throw new Error('fixture');
+    const input = await seenPrompt(built.bundle);
+    expect(input).toBeDefined();
+    expect((JSON.parse(input.prompt) as { recentVerdicts: string[] }).recentVerdicts).toEqual(history);
+    const tooMany = await adapter(async () => ({ object: ANSWER })).diagnose({ ...built.bundle, excerpts: Array(9).fill('x') } as never, DEADLINE);
+    expect(tooMany).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-input' });
+  });
+
   it('refuses a bundle whose history holds anything but verdict codes', async () => {
     const out = await adapter(async () => ({ object: ANSWER })).diagnose({ ...bundle(), verdictHistory: ['ok', 'sk-secret'] } as never, DEADLINE);
     expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-input' });

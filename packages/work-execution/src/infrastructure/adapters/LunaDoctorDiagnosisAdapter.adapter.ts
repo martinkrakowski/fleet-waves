@@ -61,7 +61,7 @@ export interface LunaDoctorDiagnosisOptions {
 
 // Below the use case's 30 s per-call cap, so this call aborts before the caller gives up on it.
 const DEFAULT_TIMEOUT_MS = 25_000;
-const BUNDLE_LIMITS = { maxDepth: 3, maxKeys: 8, maxArrayLength: 8, maxNodes: 64, maxStringLength: 2048 } as const;
+const BUNDLE_LIMITS = { maxDepth: 3, maxKeys: 8, maxArrayLength: 12, maxNodes: 64, maxStringLength: 2048 } as const;
 const BUNDLE_KEYS = ['invariantId', 'observedAt', 'excerpts', 'evidenceDigest'];
 const BUNDLE_OPTIONAL_KEYS = ['verdictHistory'];
 const VERDICT_CODES: readonly string[] = ['ok', 'fail', 'unknown'];
