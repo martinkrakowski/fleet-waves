@@ -21,7 +21,8 @@ import { randomBytes } from 'node:crypto';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
-import { WorktreeGcStateUnwritableError, type WorktreeGcSchedule, type WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { FileLockTimeoutError } from './file-store.js';
+import { type WorktreeGcSchedule, type WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
 export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
@@ -375,7 +376,7 @@ export class WorktreeGcGate {
       });
     } catch (error) {
       this.owns = false;
-      return error instanceof WorktreeGcStateUnwritableError ? 'state-unwritable' : 'lock';
+      return error instanceof FileLockTimeoutError ? 'lock' : 'state-unwritable';
     }
   }
 
@@ -514,7 +515,9 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
-    await this.persist();
+    if (this.store !== undefined) {
+      await this.persist();
+    }
     const held: Promise<unknown>[] = [];
     const work = Promise.resolve()
       .then(() => sweep(Date.now() + deadlineMs, (p) => held.push(p)))
