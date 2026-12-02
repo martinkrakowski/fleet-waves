@@ -1,0 +1,272 @@
+// ASYNC-GATE: the gate's detached jobs through EvaluateAttemptGatePort. A pending
+// answer journals the jobs and no result; a later call (even from a fresh use
+// case over the same journal, as after a restart) polls the same jobs and
+// journals the predicate results exactly once.
+
+import { describe, expect, it } from 'vitest';
+
+import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
+import type {
+  EvaluateGatePredicatesRequest,
+  EvaluateGatePredicatesResult,
+  GateJobRecord,
+  GatePredicatePort,
+  GatePredicateResult,
+} from '../../ports/out/GatePredicatePort.out-port.js';
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
+
+const HEAD = '0123456789abcdef0123456789abcdef01234567';
+const BASE = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const NOW = '2026-12-01T08:00:00.000Z';
+const PROSE = '# Brief\n';
+const SPEC = { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] };
+const MANIFEST = JSON.stringify({ baseCommit: BASE, allowedPathPrefixes: ['src'], acceptanceSpec: SPEC }, null, 2);
+
+const ATTEMPT: AttemptRecord = {
+  id: 'attempt-1',
+  ownerDecisionReferences: [],
+  workOrderId: 'wo-1',
+  kind: 'initial',
+  fixNumber: 0,
+  priorAttemptId: null,
+  worktreePath: '/tmp/lanes/attempt-1',
+  baseCommit: BASE,
+  state: 'collected',
+  outcome: 'done',
+  briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + MANIFEST),
+  briefPackagePath: '.lane/brief.md',
+  sessionId: 'session-1',
+  completionReceipt: null,
+  artifacts: { headCommit: HEAD, commitsSinceBase: [HEAD], collectedArtifactPaths: [], notes: 'present' },
+  runner: { kind: 'opencode', remotePort: 4166, host: null, agent: null, model: 'm', variant: null },
+  createdAtIso: NOW,
+  updatedAtIso: NOW,
+};
+
+class Attempts implements AttemptRepositoryPort {
+  async saveAttempt(): Promise<void> {}
+  async findAttemptById(id: string): Promise<AttemptRecord | null> {
+    return id === ATTEMPT.id ? ATTEMPT : null;
+  }
+  async listAttemptsByWorkOrder(): Promise<readonly AttemptRecord[]> {
+    return [ATTEMPT];
+  }
+  async listAllAttempts(): Promise<readonly AttemptRecord[]> {
+    return [ATTEMPT];
+  }
+}
+
+class Journal {
+  readonly entries: ActionJournalEntryRecord[] = [];
+  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+    if (this.entries.some((existing) => existing.id === entry.id)) {
+      throw new Error('duplicate ' + entry.id);
+    }
+    this.entries.push(entry);
+  }
+  async listJournalEntriesForAttempt(attemptId: string): Promise<readonly ActionJournalEntryRecord[]> {
+    return this.entries.filter((entry) => entry.attemptId === attemptId);
+  }
+}
+
+const PASS: readonly GatePredicateResult[] = [
+  { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'ok' },
+  { name: 'diff-check', kind: 'diff-check', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'clean' },
+  { name: 'command 1: corepack yarn build', kind: 'command', verdict: 'pass', exitCode: 0, durationMs: 600000, detail: 'exit 0' },
+];
+
+const JOB: GateJobRecord = {
+  jobRef: 'a'.repeat(24) + '-c0',
+  host: 'sol',
+  startedAtIso: NOW,
+  deadlineIso: '2026-12-01T08:30:00.000Z',
+  key: 'e'.repeat(64),
+};
+
+/** Answers pending a set number of times, then the evaluated results. */
+class ScriptedGate implements GatePredicatePort {
+  readonly requests: EvaluateGatePredicatesRequest[] = [];
+  constructor(private pendingAnswers: number) {}
+  async evaluateGatePredicates(request: EvaluateGatePredicatesRequest): Promise<EvaluateGatePredicatesResult> {
+    this.requests.push(request);
+    if (this.pendingAnswers > 0 && request.jobKey !== undefined) {
+      this.pendingAnswers -= 1;
+      return { outcome: 'pending', jobs: [JOB] };
+    }
+    return { outcome: 'evaluated', results: PASS };
+  }
+}
+
+function useCaseOver(journal: Journal, gate: GatePredicatePort): RequestAttemptAcceptanceUseCase {
+  const deps: RequestAttemptAcceptanceDependencies = {
+    attemptRepo: new Attempts(),
+    workOrderRepo: {
+      async saveWorkOrder() {},
+      async findWorkOrderById() {
+        return null;
+      },
+      async listWorkOrdersByProject() {
+        return [];
+      },
+    },
+    acceptancePort: {
+      async assessHeadAcceptance() {
+        throw new Error('not used');
+      },
+      async assessHeadReceipts() {
+        throw new Error('not used');
+      },
+    },
+    artifactPort: {
+      async readBriefFile() {
+        return PROSE;
+      },
+      async readBriefManifest() {
+        return MANIFEST;
+      },
+    },
+    gatePredicates: gate,
+    journal,
+    now: () => NOW,
+  } as unknown as RequestAttemptAcceptanceDependencies;
+  return new RequestAttemptAcceptanceUseCase(deps);
+}
+
+const REQUEST = { attemptId: 'attempt-1', candidateHeadSha: HEAD, allowPending: true as const };
+const isResult = (entry: ActionJournalEntryRecord): boolean => /:accept:[0-9a-f]+:[1-9]\d*$/.test(entry.id);
+
+describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
+  it('answers pending without a result, and journals the intent once and the job once', async () => {
+    const journal = new Journal();
+    const useCase = useCaseOver(journal, new ScriptedGate(2));
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+    expect(journal.entries.filter(isResult)).toHaveLength(0);
+  });
+
+  it('polls the journalled jobs on the next call and journals the results exactly once', async () => {
+    const journal = new Journal();
+    const gate = new ScriptedGate(1);
+    const useCase = useCaseOver(journal, gate);
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    const done = await useCase.evaluateAttemptGate(REQUEST);
+
+    expect(done.verdict).toBe('passed');
+    expect(gate.requests[1]?.knownJobs).toEqual([JOB]);
+    expect(gate.requests[1]?.jobKey).toBe(gate.requests[0]?.jobKey);
+    expect(journal.entries.filter(isResult)).toHaveLength(3);
+
+    // A further call reads the stored outcome and starts nothing.
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(2);
+  });
+
+  it('a restart mid-gate (fresh use case, same journal) yields one result and no second intent', async () => {
+    const journal = new Journal();
+    const before = useCaseOver(journal, new ScriptedGate(1));
+    expect((await before.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+
+    const afterGate = new ScriptedGate(0);
+    const after = useCaseOver(journal, afterGate);
+    expect((await after.evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+
+    expect(afterGate.requests).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter(isResult)).toHaveLength(3);
+  });
+
+  it('a restart between starting a job and journalling it resumes under the same key (the start is idempotent)', async () => {
+    const journal = new Journal();
+    await journal.appendJournalEntry({
+      id: `attempt-1:accept:${HEAD}:0`,
+      attemptId: 'attempt-1',
+      workOrderId: 'wo-1',
+      action: 'accept',
+      baseCommit: BASE,
+      recordedAtIso: NOW,
+      sessionId: 'session-1',
+      status: 'intent-recorded',
+      detail: 'gate: 3 predicates for head ' + HEAD,
+    });
+    const gate = new ScriptedGate(0);
+    const result = await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST);
+    expect(result.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(1);
+    expect(gate.requests[0]?.knownJobs).toEqual([]);
+    expect(journal.entries.filter((entry) => entry.id.endsWith(':0'))).toHaveLength(1);
+    expect(journal.entries.filter(isResult)).toHaveLength(3);
+  });
+
+  it('a caller that did not opt in still reads an unfinished intent as unknown, as before', async () => {
+    const journal = new Journal();
+    await journal.appendJournalEntry({
+      id: `attempt-1:accept:${HEAD}:0`,
+      attemptId: 'attempt-1',
+      workOrderId: 'wo-1',
+      action: 'accept',
+      baseCommit: BASE,
+      recordedAtIso: NOW,
+      sessionId: 'session-1',
+      status: 'intent-recorded',
+      detail: 'gate: 3 predicates for head ' + HEAD,
+    });
+    const gate = new ScriptedGate(0);
+    const result = await useCaseOver(journal, gate).evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: HEAD });
+    expect(result.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(0);
+  });
+
+  it('a malformed job record is skipped: the gate resumes with the well-formed jobs only', async () => {
+    const journal = new Journal();
+    const first = useCaseOver(journal, new ScriptedGate(1));
+    expect((await first.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    const good = journal.entries.find((entry) => entry.id.includes(':job:'));
+    expect(good).toBeDefined();
+    for (const [n, detail] of ['{"jobRef":1}', 'only three fields', 'a b c d %E0%A4%A', '', 'a b c d e f'].entries()) {
+      await journal.appendJournalEntry({ ...(good as ActionJournalEntryRecord), id: (good as ActionJournalEntryRecord).id + 'bad' + String(n), detail });
+    }
+    const gate = new ScriptedGate(0);
+    expect((await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+    expect(gate.requests[0]?.knownJobs).toEqual([JOB]);
+  });
+
+  it('journalled jobs accumulate: a job that finished while another is pending is still passed back as known', async () => {
+    const journal = new Journal();
+    const second: GateJobRecord = { ...JOB, jobRef: 'a'.repeat(24) + '-c1', key: 'd'.repeat(64) };
+    const requests: EvaluateGatePredicatesRequest[] = [];
+    const answers: EvaluateGatePredicatesResult[] = [
+      { outcome: 'pending', jobs: [JOB] },
+      // The first job has ended; only the second is still running, so only it is reported.
+      { outcome: 'pending', jobs: [second] },
+      { outcome: 'evaluated', results: PASS },
+    ];
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        requests.push(request);
+        return answers[requests.length - 1] as EvaluateGatePredicatesResult;
+      },
+    };
+    const useCase = useCaseOver(journal, gate);
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('passed');
+    // The third call polls both: the ended job's authenticated result is read again from its directory, never re-run.
+    expect(requests[2]?.knownJobs).toEqual([JOB, second]);
+  });
+
+  it('never opts a caller in that did not ask: no jobKey is sent and the gate runs to a decided verdict', async () => {
+    const journal = new Journal();
+    const gate = new ScriptedGate(5);
+    const result = await useCaseOver(journal, gate).evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: HEAD });
+    expect(result.verdict).toBe('passed');
+    expect(gate.requests[0]?.jobKey).toBeUndefined();
+  });
+});
