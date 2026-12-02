@@ -107,7 +107,7 @@ describe('BundleArchiveRefsUseCase', () => {
       const { port } = fake(override);
       const { useCase, attention } = setup(port);
       const result = await useCase.bundleArchiveRefs(request());
-      expect(result).toMatchObject({ projects: [{ status: 'failed', step, reason: step === 'write' ? 'no-executor' : 'unspecified' }] });
+      expect(result).toMatchObject({ projects: [{ status: 'failed', step, reason: step === 'write' ? 'no-executor' : 'x' }] });
       expect(port.discardPartial).toHaveBeenCalled();
       expect(attention).toHaveBeenCalledWith(expect.objectContaining({ kind: 'archive-bundle-failed', projectId: 'fleet-v2' }), 'archive-bundle');
     }

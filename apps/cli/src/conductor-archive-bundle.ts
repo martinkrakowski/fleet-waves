@@ -32,7 +32,7 @@ export const ARCHIVE_BUNDLE_RETRY_MS = 60 * 60 * 1000;
  */
 export function cloneHostBlock(runtime: FleetCliRuntime, hostName: string): AttemptRunnerRecord {
   const installation = runtime.installation;
-  const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts[hostName] : undefined;
+  const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
   const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
   const kind = spec?.runner?.kind ?? 'opencode';
   const port = kind === 'agy' ? null : (spec?.runner?.port ?? null);
