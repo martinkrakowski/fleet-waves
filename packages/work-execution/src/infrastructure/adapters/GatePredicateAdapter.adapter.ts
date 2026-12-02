@@ -179,6 +179,20 @@ function ciEnvPrefix(command: GateCommand): readonly string[] {
   return [];
 }
 
+/** H52: the identity a cached commit/diff pass is valid for. */
+function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
+  return createHash('sha256')
+    .update(
+      [
+        request.worktreePath,
+        request.candidateHeadSha,
+        request.baseCommit,
+        (request.allowedPathPrefixes ?? []).join('\u0001'),
+      ].join('\u0000'),
+    )
+    .digest('hex');
+}
+
 /** Per-gate-run state of the CI-parity time budgets: what `yarn build` spent. */
 interface CiGateRunState {
   buildDurationMs: number;
@@ -1019,6 +1033,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return created;
   }
 
+  /** H52: passing commit and diff results by (worktree, head, base, path policy); reused only mid-gate, never for a verdict. */
+  private readonly predicateCache = new Map<string, { commit: GatePredicateResult; diff: GatePredicateResult }>();
+
   private async evaluateGuarded(
     untrustedRequest: unknown,
   ): Promise<EvaluateGatePredicatesResult> {
@@ -1057,14 +1074,22 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // diff check is hundreds of ssh round trips and was repeated on every conductor pass). Once no job
     // is running, the full evaluation below runs the predicates once, as before.
     const early = this.detachedContextFor(executor, request, budget);
+    // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
+    // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
+    // the poll alone decides pending; the predicates run once no job runs.
+    const sequentialSet = budget.capacity === 1 || isCiOrderedGateCommandList(request.spec.commands);
+    let allStarted = false;
     if (early !== undefined && request.spec.commands.length > 0) {
-      let allStarted = true;
+      allStarted = true;
+      let anyStarted = false;
       for (let index = 0; index < request.spec.commands.length; index += 1) {
-        if (!early.known.has(early.keyHash + '-c' + String(index))) {
+        if (early.known.has(early.keyHash + '-c' + String(index))) {
+          anyStarted = true;
+        } else {
           allStarted = false;
         }
       }
-      if (allStarted) {
+      if (allStarted || (sequentialSet && anyStarted)) {
         await this.holdWhileKnownJobsRun(early);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
@@ -1073,18 +1098,50 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
 
     // Commit and diff check run first, one at a time, inside the budget; they gate every command.
-    const commitRun = await budget.run(() => this.commitPredicate(executor, request));
-    const commit = commitRun.ok
-      ? commitRun.value
-      : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
-    let diff: GatePredicateResult;
-    if (commit.verdict === 'pass') {
-      const diffRun = await budget.run(() => this.diffPredicate(executor, request));
-      diff = diffRun.ok
-        ? diffRun.value
-        : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
-    } else {
-      diff = skipped('diff-check', 'diff-check');
+    // H52: while commands are still unstarted this call cannot produce a verdict (a job it starts is
+    // pending), so a result for the exact same worktree, head, base and path policy may be reused,
+    // after one cheap HEAD read confirms the key. The call that could decide (every command started)
+    // never reuses, and neither does a failing or unknown result: those are always re-run.
+    const mayReuse = early !== undefined && !allStarted;
+    const cacheKey = predicateCacheKey(request);
+    let commit: GatePredicateResult | undefined;
+    let diff: GatePredicateResult | undefined;
+    const cached = mayReuse ? this.predicateCache.get(cacheKey) : undefined;
+    if (cached !== undefined) {
+      const headRun = await budget.run(() => this.runGit(executor, request.worktreePath, ['rev-parse', 'HEAD']));
+      if (
+        headRun.ok &&
+        !gitFailed(headRun.value) &&
+        headRun.value.exitCode === 0 &&
+        headRun.value.stdout.trim() === request.candidateHeadSha
+      ) {
+        commit = cached.commit;
+        diff = cached.diff;
+      } else {
+        this.predicateCache.delete(cacheKey);
+      }
+    }
+    if (commit === undefined || diff === undefined) {
+      const commitRun = await budget.run(() => this.commitPredicate(executor, request));
+      commit = commitRun.ok
+        ? commitRun.value
+        : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
+      if (commit.verdict === 'pass') {
+        const diffRun = await budget.run(() => this.diffPredicate(executor, request));
+        diff = diffRun.ok
+          ? diffRun.value
+          : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
+      } else {
+        diff = skipped('diff-check', 'diff-check');
+      }
+      if (commit.verdict === 'pass' && diff.verdict === 'pass') {
+        if (this.predicateCache.size >= 64) {
+          this.predicateCache.clear();
+        }
+        this.predicateCache.set(cacheKey, { commit, diff });
+      } else {
+        this.predicateCache.delete(cacheKey);
+      }
     }
 
     const gated = diff.verdict !== 'pass';
