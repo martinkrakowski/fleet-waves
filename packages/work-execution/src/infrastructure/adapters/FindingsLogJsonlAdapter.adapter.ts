@@ -39,6 +39,12 @@ export interface FindingsLogJsonlOptions {
   readonly maxFileBytes?: number;
   readonly maxLines?: number;
   readonly lockTimeoutMs?: number;
+  /**
+   * Findings newer than this many minutes (default 30; pass the debounce window) are never rotated
+   * away: a rotation that would discard one is refused as `log-budget-exhausted`, so the caller fails
+   * closed instead of re-diagnosing.
+   */
+  readonly retainMinutes?: number;
   readonly isProxy?: IsProxy;
 }
 
@@ -68,6 +74,7 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
   private readonly maxFileBytes: number;
   private readonly maxLines: number;
   private readonly lockTimeoutMs: number;
+  private readonly retainMs: number;
   private readonly isProxy: IsProxy;
   private memory: DoctorFindingRecord[] = [];
   private memoryPrevious: readonly DoctorFindingRecord[] = [];
@@ -79,6 +86,7 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
     this.maxFileBytes = options.maxFileBytes ?? FINDINGS_LOG_MAX_FILE_BYTES;
     this.maxLines = options.maxLines ?? FINDINGS_LOG_MAX_LINES;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 500;
+    this.retainMs = (options.retainMinutes ?? 30) * 60_000;
     this.isProxy = options.isProxy ?? types.isProxy;
   }
 
@@ -137,7 +145,11 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
           return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
         }
         if (this.memory.length >= this.maxLines || this.memoryBytes + line.length > this.maxFileBytes) {
-          // The same bounded rotation as the file: one previous generation is kept.
+          // The same bounded rotation as the file: one previous generation is kept, and never at the
+          // cost of a finding still inside the retention window.
+          if (this.newestMs(this.memoryPrevious) > Date.parse(checked.recordedAtIso) - this.retainMs) {
+            return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
+          }
           this.memoryPrevious = this.memory;
           this.memory = [];
           this.memoryBytes = 0;
@@ -146,13 +158,13 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
         this.memoryBytes += line.length;
         return { outcome: 'appended' };
       }
-      return await this.appendToFile(this.target, line);
+      return await this.appendToFile(this.target, line, Date.parse(checked.recordedAtIso));
     } catch {
       return { outcome: 'refused', reasonCode: 'store-unreadable' };
     }
   }
 
-  private async appendToFile(target: string, line: Buffer): Promise<AppendFindingResult> {
+  private async appendToFile(target: string, line: Buffer, atMs: number): Promise<AppendFindingResult> {
     try {
       await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 });
       return await withFileLock(
@@ -175,6 +187,20 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
           if (rotate) {
             // Bounded rotation: the full log becomes the one previous file (replacing an older one)
             // and a fresh log starts, so recording never stops and the debounce keeps seeing recent rows.
+            const previous = await this.readBounded(`${target}.1`);
+            if (previous.kind === 'too-large') {
+              return { outcome: 'refused', reasonCode: 'store-unreadable' };
+            }
+            if (previous.kind === 'bytes') {
+              const parsedPrevious = this.parse(previous.bytes);
+              if (!parsedPrevious.ok) {
+                return { outcome: 'refused', reasonCode: 'store-unreadable' };
+              }
+              // Replacing the previous file must not drop a finding the debounce still needs.
+              if (this.newestMs(parsedPrevious.rows) > atMs - this.retainMs) {
+                return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
+              }
+            }
             await fs.rename(target, `${target}.1`);
             existing = { kind: 'absent' };
           }
@@ -209,6 +235,14 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
       }
       return { outcome: 'refused', reasonCode: 'store-unreadable' };
     }
+  }
+
+  private newestMs(rows: readonly DoctorFindingRecord[]): number {
+    let newest = Number.NEGATIVE_INFINITY;
+    for (const row of rows) {
+      newest = Math.max(newest, Date.parse(row.recordedAtIso));
+    }
+    return newest;
   }
 
   private parse(bytes: Buffer): Parsed {

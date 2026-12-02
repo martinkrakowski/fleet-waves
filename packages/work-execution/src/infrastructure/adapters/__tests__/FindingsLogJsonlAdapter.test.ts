@@ -78,7 +78,7 @@ describe('FindingsLogJsonlAdapter', () => {
   });
 
   it('rotates a full log to one previous file, keeps recording, and still lists the rotated rows', async () => {
-    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 2 });
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 2, retainMinutes: 0 });
     for (const minute of ['10', '11', '12']) {
       expect(await log.appendFinding(finding({ recordedAtIso: `2026-12-02T12:${minute}:00.000Z` }))).toEqual({ outcome: 'appended' });
     }
@@ -92,12 +92,30 @@ describe('FindingsLogJsonlAdapter', () => {
     expect(after.outcome === 'listed' && after.findings.map((f) => f.recordedAtIso.slice(14, 16))).toEqual(['12', '13', '14']);
   });
 
+  it('never rotates away a finding inside the retention window: the second rotation is refused and the original still lists', async () => {
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 1, retainMinutes: 30 });
+    const at = (m: string) => finding({ recordedAtIso: `2026-12-02T12:${m}:00.000Z` });
+    expect(await log.appendFinding(at('00'))).toEqual({ outcome: 'appended' });
+    expect(await log.appendFinding(at('05'))).toEqual({ outcome: 'appended' });
+    expect(await log.appendFinding(at('10'))).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
+    const listed = await log.listRecentFindings({ sinceIso: '2026-12-02T11:30:00.000Z' });
+    expect(listed.outcome === 'listed' && listed.findings.map((f) => f.recordedAtIso.slice(14, 16))).toEqual(['00', '05']);
+    expect(await log.appendFinding(finding({ recordedAtIso: '2026-12-02T13:00:00.000Z' }))).toEqual({ outcome: 'appended' });
+  });
+
+  it('applies the same retention to an in-memory log', async () => {
+    const log = new FindingsLogJsonlAdapter({ maxLines: 1, retainMinutes: 30 });
+    await log.appendFinding(finding({ recordedAtIso: '2026-12-02T12:00:00.000Z' }));
+    await log.appendFinding(finding({ recordedAtIso: '2026-12-02T12:05:00.000Z' }));
+    expect(await log.appendFinding(finding({ recordedAtIso: '2026-12-02T12:10:00.000Z' }))).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
+  });
+
   it('rotates on the byte budget too, and an in-memory log rotates the same way', async () => {
     const one = Buffer.byteLength(`${JSON.stringify(finding())}\n`);
-    const bytes = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: one * 2 + 10 });
+    const bytes = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: one * 2 + 10, retainMinutes: 0 });
     for (let i = 0; i < 3; i += 1) expect(await bytes.appendFinding(finding())).toEqual({ outcome: 'appended' });
     expect(existsSync(`${file}.1`)).toBe(true);
-    const memory = new FindingsLogJsonlAdapter({ maxLines: 1 });
+    const memory = new FindingsLogJsonlAdapter({ maxLines: 1, retainMinutes: 0 });
     await memory.appendFinding(finding({ recordedAtIso: '2026-12-02T12:10:00.000Z' }));
     await memory.appendFinding(finding({ recordedAtIso: '2026-12-02T12:20:00.000Z' }));
     const listed = await memory.listRecentFindings({ sinceIso: '2026-12-02T12:00:00.000Z' });

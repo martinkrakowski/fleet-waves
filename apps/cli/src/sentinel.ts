@@ -303,7 +303,7 @@ export function composeSentinelDoctor(
       nowMs: () => Date.parse(nowIso()),
     }),
     attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
-    findingsLog: new FindingsLogJsonlAdapter({ stateDir }),
+    findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: doctorDebounce(options).debounceMinutes ?? 30 }),
     now: nowIso,
     isProxy: types.isProxy,
     ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined

@@ -39,6 +39,8 @@ import type { DoctorNotifierPort } from '../ports/out/DoctorNotifierPort.out-por
 import type { DoctorFindingRecord, FindingsLogPort } from '../ports/out/FindingsLogPort.out-port.js';
 
 const NORMAL_TIMEOUT_MS = 30_000;
+/** A pending claim older than this (twice the call cap) is a crashed pass, not one in flight. */
+const PENDING_CLAIM_LEASE_MS = 2 * NORMAL_TIMEOUT_MS;
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
 const REQUEST_LIMITS = { maxDepth: 5, maxKeys: 16, maxArrayLength: 16, maxNodes: 1024, maxStringLength: 16_384 } as const;
@@ -217,17 +219,19 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return this.escalateOnly(validated, failure, `bundle-${built.reason}`, counters);
     }
     const bundle = built.bundle;
+    const nowBeforeCall = this.budget(validated.deadlineIso);
+    if (!nowBeforeCall.ok) {
+      return refuse('invalid-clock');
+    }
+    const claimNowMs = Date.parse(nowBeforeCall.nowIso);
     const matching = recent
       .filter((entry) => isRecord(entry) && entry.invariantId === bundle.invariantId && entry.evidenceDigest === bundle.evidenceDigest)
+      .filter((entry) => !this.isExpiredClaim(entry as Record<string, unknown>, claimNowMs))
       .slice(0, MAX_RECENT_FINDINGS)
       .map((entry) => {
         const record = entry as Record<string, unknown>;
         return { invariantId: record.invariantId, evidenceDigest: record.evidenceDigest, recordedAtIso: record.recordedAtIso };
       });
-    const nowBeforeCall = this.budget(validated.deadlineIso);
-    if (!nowBeforeCall.ok) {
-      return refuse('invalid-clock');
-    }
     const trigger = shouldTriggerDoctorDiagnosis(
       {
         invariantId: bundle.invariantId,
@@ -305,6 +309,14 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     };
     // The findings log is the unreadable (or the bundle the invalid) part: nothing is appended.
     return this.record(validated, fallback, counters, null, reasonCode, false);
+  }
+
+  /** A pending claim past its lease with nothing completed after it: a crashed pass, treated as absent. */
+  private isExpiredClaim(entry: Record<string, unknown>, nowMs: number): boolean {
+    if (entry.reasonCode !== 'diagnosis-pending' || typeof entry.recordedAtIso !== 'string') {
+      return false;
+    }
+    return nowMs - Date.parse(entry.recordedAtIso) >= PENDING_CLAIM_LEASE_MS;
   }
 
   /** One append: `ok` says whether the finding is on record; `stop` ends the pass. */

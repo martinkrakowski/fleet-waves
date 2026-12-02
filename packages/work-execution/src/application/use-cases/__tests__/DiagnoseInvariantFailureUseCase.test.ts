@@ -159,6 +159,27 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     expect(h.calls).toEqual(['list']);
   });
 
+  it('treats a pending claim older than the lease as a crashed pass and diagnoses again, but honours a fresh one', async () => {
+    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const claim = (recordedAtIso: string) => ({
+      invariantId: 'INV1' as const,
+      evidenceDigest: digest,
+      recordedAtIso,
+      category: 'pending',
+      confidence: 0,
+      action: 'none' as const,
+      summary: 'Diagnosis requested.',
+      escalated: false,
+      reasonCode: 'diagnosis-pending',
+    });
+    const stale = harness({ list: { outcome: 'listed', findings: [claim('2026-12-02T11:58:00.000Z')] } });
+    expect(await stale.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 1, debounced: 0 });
+    expect(stale.calls).toContain('diagnose');
+    const fresh = harness({ list: { outcome: 'listed', findings: [claim('2026-12-02T11:59:30.000Z')] } });
+    expect(await fresh.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 0, debounced: 1 });
+    expect(fresh.calls).not.toContain('diagnose');
+  });
+
   it('diagnoses again when the recorded finding is outside the window', async () => {
     const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
     const h = harness({
