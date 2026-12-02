@@ -459,6 +459,8 @@ export const SENTINEL_INVARIANTS_KEYS: readonly string[] = freezeKeys<SentinelIn
   'seatErrorRateMax',
   'driverRestartWindow',
   'driverLeaseLapseMinutes',
+  'seatMinSample',
+  'missingJobGraceMinutes',
   'blindAfterRuns',
 ]);
 

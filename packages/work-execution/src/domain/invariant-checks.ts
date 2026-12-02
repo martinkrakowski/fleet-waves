@@ -61,6 +61,10 @@ export interface InvariantThresholds {
   };
   /** A driver-lease lapse shorter than this (minutes) is healthy: it lapses between `--once` passes. */
   readonly driverLeaseLapseMinutes: number;
+  /** A seat's error rate can fail only once it has at least this many samples. */
+  readonly seatMinSample: number;
+  /** A gating run with no job counts as stalled only after this many minutes of gating. */
+  readonly missingJobGraceMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -72,6 +76,8 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   seatErrorRateMax: 0.25,
   driverRestartWindow: Object.freeze({ windowMinutes: 60, maxRestarts: 3 }),
   driverLeaseLapseMinutes: 15,
+  seatMinSample: 10,
+  missingJobGraceMinutes: 2,
 });
 
 export interface InvariantSnapshot {
@@ -208,9 +214,10 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
     ) {
       return MALFORMED;
     }
+    const ageMs = nowMs - Date.parse(since);
     if (
-      nowMs - Date.parse(since) >= t.gatingStallMinutes * 60_000 ||
-      !jobPresent
+      ageMs >= t.gatingStallMinutes * 60_000 ||
+      (!jobPresent && ageMs >= t.missingJobGraceMinutes * 60_000)
     )
       stalled += 1;
   }
@@ -235,6 +242,10 @@ function inv2(p: unknown, t: Thresholds): Outcome {
 
 function inv3(p: unknown, t: Thresholds): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
+  // With no minimum configured for any root the check proves nothing: unknown, never ok.
+  if (Object.keys(t.minFreeDiskGiB).length === 0) {
+    return { verdict: "unknown", evidence: ["refusal:no-min-free-configured"] };
+  }
   const seen = new Map<string, number>();
   for (const raw of p as unknown[]) {
     if (!isRec(raw)) return MALFORMED;
@@ -292,7 +303,7 @@ function inv5(p: unknown, t: Thresholds): Outcome {
     ) {
       return MALFORMED;
     }
-    if (total > 0 && errors / total > t.seatErrorRateMax) {
+    if (total >= t.seatMinSample && total > 0 && errors / total > t.seatErrorRateMax) {
       high.push(`errors=${errors} total=${total}`);
     }
   }
@@ -411,7 +422,9 @@ function readThresholds(raw: unknown): Thresholds | null {
     }
   }
   const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
-  if (leaseLapse === null) return null;
+  const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
+  const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
+  if (leaseLapse === null || seatMinSample === null || missingJobGrace === null) return null;
   const win = pick("driverRestartWindow");
   let windowMinutes = 60;
   let maxRestarts = 3;
@@ -439,6 +452,8 @@ function readThresholds(raw: unknown): Thresholds | null {
     seatErrorRateMax,
     driverRestartWindow: { windowMinutes, maxRestarts },
     driverLeaseLapseMinutes: leaseLapse,
+    seatMinSample,
+    missingJobGraceMinutes: missingJobGrace,
   };
 }
 

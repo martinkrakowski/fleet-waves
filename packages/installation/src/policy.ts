@@ -1817,6 +1817,8 @@ export const SENTINEL_INVARIANTS_BOUNDS = Object.freeze({
   seatErrorRateMax: Object.freeze({ min: 0, max: 1 }),
   driverRestartWindow: Object.freeze({ min: 1, max: 1440 }),
   driverLeaseLapseMinutes: Object.freeze({ min: 1, max: 1440 }),
+  seatMinSample: Object.freeze({ min: 1, max: 1000 }),
+  missingJobGraceMinutes: Object.freeze({ min: 0, max: 60 }),
   blindAfterRuns: Object.freeze({ min: 2, max: 64 }),
   minFreeDiskGiB: Object.freeze({ min: 0, max: 1_000_000 }),
 });
@@ -1834,6 +1836,8 @@ export const DEFAULT_SENTINEL_INVARIANTS_POLICY: ResolvedSentinelInvariantsPolic
   seatErrorRateMax: 0.5,
   driverRestartWindow: 60,
   driverLeaseLapseMinutes: 15,
+  seatMinSample: 10,
+  missingJobGraceMinutes: 2,
   blindAfterRuns: 6,
 });
 
@@ -1909,6 +1913,8 @@ function readSentinelInvariantsBlock(value: unknown): SentinelInvariantsPolicy |
     'worktreeMargin',
     'driverRestartWindow',
     'driverLeaseLapseMinutes',
+    'seatMinSample',
+    'missingJobGraceMinutes',
     'blindAfterRuns',
   ] as const;
   for (const field of integerFields) {
@@ -2008,6 +2014,8 @@ export function resolveSentinelPolicy(policy: unknown): ResolvedSentinelPolicy {
         seatErrorRateMax: block.seatErrorRateMax ?? defaults.seatErrorRateMax,
         driverRestartWindow: block.driverRestartWindow ?? defaults.driverRestartWindow,
         driverLeaseLapseMinutes: block.driverLeaseLapseMinutes ?? defaults.driverLeaseLapseMinutes,
+        seatMinSample: block.seatMinSample ?? defaults.seatMinSample,
+        missingJobGraceMinutes: block.missingJobGraceMinutes ?? defaults.missingJobGraceMinutes,
         blindAfterRuns: block.blindAfterRuns ?? defaults.blindAfterRuns,
       }),
     });

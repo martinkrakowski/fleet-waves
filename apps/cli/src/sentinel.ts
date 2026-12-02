@@ -283,6 +283,8 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
     seatErrorRateMax: p.seatErrorRateMax,
     driverRestartWindow: { windowMinutes: p.driverRestartWindow, maxRestarts: 3 },
     driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
+    seatMinSample: p.seatMinSample,
+    missingJobGraceMinutes: p.missingJobGraceMinutes,
   };
 }
 
