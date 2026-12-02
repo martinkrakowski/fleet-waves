@@ -346,6 +346,9 @@ describe("INV7 driver lease", () => {
   it("fails when the lease lapsed 20 minutes ago", () => {
     expect(verdictOf("INV7", lapsedFor(20))).toBe("fail");
   });
+  it("fails at exactly the lapse threshold", () => {
+    expect(verdictOf("INV7", lapsedFor(15))).toBe("fail");
+  });
   it("honours a configured lapse threshold", () => {
     expect(verdictOf("INV7", lapsedFor(20), { driverLeaseLapseMinutes: 30 })).toBe("ok");
     expect(verdictOf("INV7", lapsedFor(5), { driverLeaseLapseMinutes: 1 })).toBe("fail");

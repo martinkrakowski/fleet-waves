@@ -351,7 +351,7 @@ function inv7(p: unknown, t: Thresholds, nowMs: number): Outcome {
   }
   const lapsedMinutes = (nowMs - Date.parse(until)) / 60_000;
   return {
-    verdict: lapsedMinutes > t.driverLeaseLapseMinutes ? "fail" : "ok",
+    verdict: lapsedMinutes >= t.driverLeaseLapseMinutes ? "fail" : "ok",
     evidence: [...base, `lapsedMin=${Math.max(0, Math.floor(lapsedMinutes))}`, `max=${t.driverLeaseLapseMinutes}`],
   };
 }
