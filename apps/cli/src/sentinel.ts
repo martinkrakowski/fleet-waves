@@ -151,6 +151,19 @@ function proxyCreditTransport(baseUrl: string): (timeoutMs: number) => Promise<u
   };
 }
 
+/**
+ * The environment of the driver-unit probes: the executor's usual host variables plus XDG_RUNTIME_DIR
+ * (a directory path, not a credential), which a `systemctl --user` call needs to reach the user manager.
+ */
+export function driverUnitEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
+    const value = env[key] ?? process.env[key];
+    if (value !== undefined && value !== '') out[key] = value;
+  }
+  return out;
+}
+
 /** Composes the real pass over read-only stores. Never takes the driver lease. */
 export function composeSentinelRun(
   options: SentinelCliOptions,
@@ -229,6 +242,9 @@ export function composeSentinelRun(
     worktreeClonePath: clone as string,
     worktreeLimit: limit,
     worktreeFilesystemPath: fsPath as string,
+    // The clone and filesystem paths are on the gate/lane host when one is configured.
+    ...(gateName === undefined || gateExecutor === undefined ? {} : { worktreeHostName: gateName }),
+    driverUnitEnv: driverUnitEnv(env),
     readers,
   });
   const useCase = new RunInvariantChecksUseCase({
