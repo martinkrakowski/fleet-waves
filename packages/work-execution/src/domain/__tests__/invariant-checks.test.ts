@@ -1,0 +1,623 @@
+import { types } from "node:util";
+import { describe, expect, it } from "vitest";
+
+import {
+  INVARIANT_IDS,
+  evaluateInvariants,
+  type InvariantSnapshot,
+  type InvariantThresholds,
+} from "../invariant-checks.js";
+
+const NOW = "2026-12-02T12:00:00.000Z";
+const NOW_MS = Date.parse(NOW);
+const minutesAgo = (m: number, extraMs = 0): string =>
+  new Date(NOW_MS - m * 60_000 - extraMs).toISOString();
+
+function healthy(): Record<string, unknown> {
+  return {
+    gatingStalls: [],
+    worktreeCapacity: { available: 10, active: 2 },
+    diskFreeGiB: [{ root: "/a", freeGiB: 100 }],
+    creditBalance: { usd: 50 },
+    seatStats: [{ seat: "glm", errors: 0, total: 10 }],
+    driverRestarts: [],
+    driverLease: { present: true, lapsed: false, activeRuns: 3 },
+    haltMarker: { state: "clear" },
+    journalIntegrity: { corruptCount: 0 },
+  };
+}
+
+function run(
+  overrides: Record<string, unknown> = {},
+  thresholds: unknown = undefined,
+  now = NOW,
+) {
+  const snap = { ...healthy(), ...overrides } as unknown as InvariantSnapshot;
+  return evaluateInvariants(
+    snap,
+    thresholds as Partial<InvariantThresholds> | undefined,
+    now,
+    types.isProxy,
+  );
+}
+
+function verdictOf(
+  id: string,
+  overrides: Record<string, unknown>,
+  thresholds?: unknown,
+): string {
+  return run(overrides, thresholds).find((r) => r.id === id)!.verdict;
+}
+
+const UNAVAILABLE = { unavailable: true, reason: "command-failed" };
+
+describe("evaluateInvariants shape", () => {
+  it("returns ok for all nine invariants on a healthy snapshot, in order", () => {
+    const r = run();
+    expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("ok"));
+    expect(r.every((x) => x.observedAt === NOW)).toBe(true);
+  });
+
+  it("returns 9 unknown verdicts in order for an all-unavailable snapshot", () => {
+    const all = Object.fromEntries(
+      Object.keys(healthy()).map((k) => [k, { unavailable: true }]),
+    );
+    const r = run(all);
+    expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+  });
+
+  it("bounds evidence to 8 items of at most 200 characters", () => {
+    const roots = Array.from({ length: 30 }, (_, i) => ({
+      root: `${"x".repeat(200)}${i}`,
+      freeGiB: 0,
+    }));
+    const minFreeDiskGiB = Object.fromEntries(roots.map((x) => [x.root, 10]));
+    const r = run({ diskFreeGiB: roots }, { minFreeDiskGiB });
+    const inv3 = r[2]!;
+    expect(inv3.verdict).toBe("fail");
+    expect(inv3.evidence.length).toBeLessThanOrEqual(8);
+    for (const r2 of r)
+      for (const e of r2.evidence) expect(e.length).toBeLessThanOrEqual(200);
+  });
+});
+
+describe("INV1 gating stalls", () => {
+  const stalls = (n: number, ageMin: number, jobPresent = true) =>
+    Array.from({ length: n }, (_, i) => ({
+      runId: `r${i}`,
+      gatingSinceIso: minutesAgo(ageMin),
+      jobPresent,
+    }));
+  it("fails at exactly the min count of stalled runs and ok one below", () => {
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 31) })).toBe("fail");
+    expect(verdictOf("INV1", { gatingStalls: stalls(4, 31) })).toBe("ok");
+  });
+  it("treats exactly the stall minutes as stalled and 1 ms less as not stalled", () => {
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 30) })).toBe("fail");
+    const young = Array.from({ length: 5 }, (_, i) => ({
+      runId: `r${i}`,
+      gatingSinceIso: minutesAgo(30, -1),
+      jobPresent: true,
+    }));
+    expect(verdictOf("INV1", { gatingStalls: young })).toBe("ok");
+  });
+  it("counts a missing job as stalled regardless of age", () => {
+    expect(verdictOf("INV1", { gatingStalls: stalls(5, 0, false) })).toBe(
+      "fail",
+    );
+  });
+  it("honours custom thresholds", () => {
+    expect(
+      verdictOf(
+        "INV1",
+        { gatingStalls: stalls(2, 11) },
+        { gatingStallMinutes: 10, gatingStallMinCount: 2 },
+      ),
+    ).toBe("fail");
+    expect(
+      verdictOf(
+        "INV1",
+        { gatingStalls: stalls(2, 9) },
+        { gatingStallMinutes: 10, gatingStallMinCount: 2 },
+      ),
+    ).toBe("ok");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV1", { gatingStalls: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV2 worktree margin", () => {
+  it("fails below the margin and is ok at exactly the margin", () => {
+    expect(
+      verdictOf("INV2", { worktreeCapacity: { available: 5, active: 3 } }),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV2", { worktreeCapacity: { available: 5, active: 4 } }),
+    ).toBe("fail");
+  });
+  it("honours a custom margin including zero", () => {
+    expect(
+      verdictOf(
+        "INV2",
+        { worktreeCapacity: { available: 3, active: 3 } },
+        { worktreeMargin: 0 },
+      ),
+    ).toBe("ok");
+    expect(
+      verdictOf(
+        "INV2",
+        { worktreeCapacity: { available: 3, active: 4 } },
+        { worktreeMargin: 0 },
+      ),
+    ).toBe("fail");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV2", { worktreeCapacity: UNAVAILABLE })).toBe(
+      "unknown",
+    );
+  });
+});
+
+describe("INV3 free disk", () => {
+  const thr = { minFreeDiskGiB: { "/a": 20 } };
+  it("is ok at exactly the minimum and fails just below", () => {
+    expect(
+      verdictOf("INV3", { diskFreeGiB: [{ root: "/a", freeGiB: 20 }] }, thr),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV3", { diskFreeGiB: [{ root: "/a", freeGiB: 19.99 }] }, thr),
+    ).toBe("fail");
+  });
+  it("is unknown when a configured root is missing from the reading", () => {
+    expect(
+      verdictOf("INV3", { diskFreeGiB: [{ root: "/b", freeGiB: 100 }] }, thr),
+    ).toBe("unknown");
+  });
+  it("fails rather than unknown when another root is below its minimum", () => {
+    expect(
+      verdictOf(
+        "INV3",
+        { diskFreeGiB: [{ root: "/b", freeGiB: 1 }] },
+        { minFreeDiskGiB: { "/a": 20, "/b": 5 } },
+      ),
+    ).toBe("fail");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV3", { diskFreeGiB: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV4 credit", () => {
+  it("is ok at exactly the minimum and fails below", () => {
+    expect(verdictOf("INV4", { creditBalance: { usd: 5 } })).toBe("ok");
+    expect(verdictOf("INV4", { creditBalance: { usd: 4.99 } })).toBe("fail");
+  });
+  it("honours a custom minimum", () => {
+    expect(
+      verdictOf("INV4", { creditBalance: { usd: 9 } }, { creditMinUsd: 10 }),
+    ).toBe("fail");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV4", { creditBalance: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV5 seat error rate", () => {
+  it("is ok at exactly the max rate and fails above it", () => {
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 1, total: 4 }] }),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 2, total: 7 }] }),
+    ).toBe("fail");
+  });
+  it("ignores seats with no traffic", () => {
+    expect(
+      verdictOf("INV5", { seatStats: [{ seat: "s", errors: 0, total: 0 }] }),
+    ).toBe("ok");
+  });
+  it("fails when any one seat is over the rate", () => {
+    const stats = [
+      { seat: "a", errors: 0, total: 10 },
+      { seat: "b", errors: 9, total: 10 },
+    ];
+    expect(verdictOf("INV5", { seatStats: stats })).toBe("fail");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV5", { seatStats: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV6 driver restarts", () => {
+  it("is ok at exactly the max restarts and fails one over", () => {
+    expect(
+      verdictOf("INV6", {
+        driverRestarts: [1, 2, 3].map((m) => minutesAgo(m)),
+      }),
+    ).toBe("ok");
+    expect(
+      verdictOf("INV6", {
+        driverRestarts: [1, 2, 3, 4].map((m) => minutesAgo(m)),
+      }),
+    ).toBe("fail");
+  });
+  it("counts a restart exactly at the window start and not 1 ms before it", () => {
+    const at = [60, 2, 3, 4].map((m) => minutesAgo(m));
+    expect(verdictOf("INV6", { driverRestarts: at })).toBe("fail");
+    const before = [
+      minutesAgo(60, 1),
+      minutesAgo(2),
+      minutesAgo(3),
+      minutesAgo(4),
+    ];
+    expect(verdictOf("INV6", { driverRestarts: before })).toBe("ok");
+  });
+  it("does not count restarts in the future", () => {
+    const future = [1, 2, 3, 4].map((m) => minutesAgo(-m));
+    expect(verdictOf("INV6", { driverRestarts: future })).toBe("ok");
+  });
+  it("honours a custom window", () => {
+    const r = [1, 2].map((m) => minutesAgo(m));
+    expect(
+      verdictOf(
+        "INV6",
+        { driverRestarts: r },
+        { driverRestartWindow: { windowMinutes: 5, maxRestarts: 1 } },
+      ),
+    ).toBe("fail");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV6", { driverRestarts: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV7 driver lease", () => {
+  it("fails when runs are active and the lease is absent or lapsed", () => {
+    expect(
+      verdictOf("INV7", {
+        driverLease: { present: false, lapsed: false, activeRuns: 1 },
+      }),
+    ).toBe("fail");
+    expect(
+      verdictOf("INV7", {
+        driverLease: { present: true, lapsed: true, activeRuns: 1 },
+      }),
+    ).toBe("fail");
+  });
+  it("is ok with no active runs even when the lease is lapsed", () => {
+    expect(
+      verdictOf("INV7", {
+        driverLease: { present: false, lapsed: true, activeRuns: 0 },
+      }),
+    ).toBe("ok");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV7", { driverLease: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV8 halt marker", () => {
+  it("fails only when unreadable", () => {
+    expect(verdictOf("INV8", { haltMarker: { state: "unreadable" } })).toBe(
+      "fail",
+    );
+    expect(verdictOf("INV8", { haltMarker: { state: "halted" } })).toBe("ok");
+    expect(verdictOf("INV8", { haltMarker: { state: "clear" } })).toBe("ok");
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV8", { haltMarker: UNAVAILABLE })).toBe("unknown");
+  });
+});
+
+describe("INV9 journal integrity", () => {
+  it("fails at one corrupt record and is ok at zero", () => {
+    expect(verdictOf("INV9", { journalIntegrity: { corruptCount: 1 } })).toBe(
+      "fail",
+    );
+    expect(verdictOf("INV9", { journalIntegrity: { corruptCount: 0 } })).toBe(
+      "ok",
+    );
+  });
+  it("is unknown when unavailable", () => {
+    expect(verdictOf("INV9", { journalIntegrity: UNAVAILABLE })).toBe(
+      "unknown",
+    );
+  });
+});
+
+describe("refusals", () => {
+  it("returns unknown when a probe reports a failed or empty command", () => {
+    for (const reason of ["command-failed", "command-empty"]) {
+      const r = run({ creditBalance: { unavailable: true, reason } });
+      expect(r[3]).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:probe-unavailable"],
+      });
+    }
+  });
+  it("returns unknown when a probe reports an unreadable file", () => {
+    const r = run({
+      haltMarker: { unavailable: true, reason: "unreadable-file" },
+    });
+    expect(r[7]).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:probe-unavailable"],
+    });
+  });
+  it("returns unknown when a probe reports a timeout", () => {
+    const r = run({
+      journalIntegrity: { unavailable: true, reason: "timeout" },
+    });
+    expect(r[8]).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:probe-unavailable"],
+    });
+  });
+  it("returns unknown when an optional port method is missing", () => {
+    const r = run({
+      driverLease: { unavailable: true, reason: "missing-port-method" },
+    });
+    expect(r[6]).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:probe-unavailable"],
+    });
+  });
+  it("returns unknown for malformed probe records and invalid timestamps", () => {
+    const cases: Record<string, unknown> = {
+      creditBalance: { usd: "five" },
+      worktreeCapacity: { available: -1, active: 1 },
+      driverRestarts: ["not-a-time"],
+      gatingStalls: [
+        { runId: "r", gatingSinceIso: "yesterday", jobPresent: true },
+      ],
+      seatStats: [{ seat: "s", errors: 5, total: 2 }],
+      haltMarker: { state: "weird" },
+      journalIntegrity: { corruptCount: -1 },
+      driverLease: { present: "yes", lapsed: false, activeRuns: 1 },
+    };
+    const r = run(cases);
+    const byId = Object.fromEntries(r.map((x) => [x.id, x]));
+    for (const id of [
+      "INV1",
+      "INV2",
+      "INV4",
+      "INV5",
+      "INV6",
+      "INV7",
+      "INV8",
+      "INV9",
+    ]) {
+      expect(byId[id]).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+    }
+  });
+  it("returns unknown when a non-array is supplied for an array probe", () => {
+    const r = run({
+      gatingStalls: {},
+      driverRestarts: 42,
+      diskFreeGiB: "x",
+      seatStats: {},
+    });
+    for (const i of [0, 2, 4, 5]) {
+      expect(r[i]).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+    }
+  });
+  it("returns unknown when snapshot or a probe field is null", () => {
+    const r1 = run({ creditBalance: null });
+    expect(r1[3]).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:invalid-snapshot"],
+    });
+    const r2 = evaluateInvariants(
+      null as unknown as InvariantSnapshot,
+      undefined,
+      NOW,
+      types.isProxy,
+    );
+    expect(r2.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r2[0]!.evidence).toEqual(["refusal:invalid-snapshot"]);
+  });
+  it("returns unknown for an invalid clock with an empty observedAt", () => {
+    const r = run({}, undefined, "not-a-date");
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r[0]).toMatchObject({
+      observedAt: "",
+      evidence: ["refusal:invalid-clock"],
+    });
+  });
+  it("returns unknown for invalid thresholds", () => {
+    for (const bad of [
+      { gatingStallMinutes: 0 },
+      { gatingStallMinCount: 1.5 },
+      { worktreeMargin: -1 },
+      { creditMinUsd: -1 },
+      { seatErrorRateMax: 1.1 },
+      { minFreeDiskGiB: { "/a": -1 } },
+      { driverRestartWindow: { windowMinutes: 0, maxRestarts: 1 } },
+      "nope",
+    ]) {
+      const r = run({}, bad);
+      expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+      expect(r[0]!.evidence).toEqual(["refusal:invalid-thresholds"]);
+    }
+  });
+});
+
+describe("hostile input", () => {
+  const allUnknownHostile = (r: ReturnType<typeof run>) => {
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r[0]!.evidence).toEqual(["refusal:hostile-input"]);
+  };
+  it("returns unknown without throwing when a getter throws", () => {
+    const snap = healthy();
+    Object.defineProperty(snap, "creditBalance", {
+      enumerable: true,
+      get() {
+        throw new Error("boom");
+      },
+    });
+    allUnknownHostile(
+      evaluateInvariants(
+        snap as unknown as InvariantSnapshot,
+        undefined,
+        NOW,
+        types.isProxy,
+      ),
+    );
+    const thr = {};
+    Object.defineProperty(thr, "creditMinUsd", {
+      enumerable: true,
+      get() {
+        throw new Error("boom");
+      },
+    });
+    allUnknownHostile(
+      evaluateInvariants(
+        healthy() as unknown as InvariantSnapshot,
+        thr,
+        NOW,
+        types.isProxy,
+      ),
+    );
+    const nested = healthy();
+    const el = {};
+    Object.defineProperty(el, "root", {
+      enumerable: true,
+      get() {
+        throw new Error("boom");
+      },
+    });
+    nested.diskFreeGiB = [el];
+    allUnknownHostile(
+      evaluateInvariants(
+        nested as unknown as InvariantSnapshot,
+        undefined,
+        NOW,
+        types.isProxy,
+      ),
+    );
+  });
+  it("returns unknown, never ok, when a number is non-finite", () => {
+    const r = run({ creditBalance: { usd: Number.NaN } });
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+  });
+  it("refuses a Proxy snapshot or Proxy probe without reading it", () => {
+    let reads = 0;
+    const proxy = new Proxy(
+      {},
+      {
+        get() {
+          reads += 1;
+          return undefined;
+        },
+        ownKeys() {
+          reads += 1;
+          return [];
+        },
+      },
+    );
+    allUnknownHostile(run({ creditBalance: proxy }));
+    allUnknownHostile(
+      evaluateInvariants(
+        proxy as unknown as InvariantSnapshot,
+        undefined,
+        NOW,
+        types.isProxy,
+      ),
+    );
+    expect(reads).toBe(0);
+  });
+  it("returns unknown when snapshot exceeds PlainDataLimits budget", () => {
+    const big = Array.from({ length: 600 }, (_, i) => ({
+      runId: `r${i}`,
+      gatingSinceIso: NOW,
+      jobPresent: true,
+    }));
+    allUnknownHostile(run({ gatingStalls: big }));
+    const wide = Array.from({ length: 512 }, (_, i) => ({
+      seat: `s${i}`,
+      errors: 0,
+      total: 1,
+    }));
+    const nodes = run({
+      seatStats: wide,
+      gatingStalls: wide.map((w) => ({
+        runId: w.seat,
+        gatingSinceIso: NOW,
+        jobPresent: true,
+      })),
+    });
+    allUnknownHostile(nodes);
+  });
+  it("refuses an array hole, an array-like and an enormous length", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    allUnknownHostile(
+      run({ driverRestarts: [minutesAgo(1), , minutesAgo(2)] }),
+    );
+    const r = run({
+      driverRestarts: { length: 2, 0: minutesAgo(1), 1: minutesAgo(2) },
+    });
+    expect(r[5]).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:malformed-field"],
+    });
+    allUnknownHostile(
+      run({
+        driverRestarts: { length: 2 ** 31 },
+        gatingStalls: new Array(2 ** 31),
+      }),
+    );
+  });
+  it("is not corrupted by prototype-polluting keys and never reports them as probes", () => {
+    const polluted = JSON.parse(
+      '{"__proto__":{"usd":0},"constructor":{"usd":0},"prototype":{"usd":0}}',
+    ) as Record<string, unknown>;
+    const r = evaluateInvariants(
+      polluted as unknown as InvariantSnapshot,
+      undefined,
+      NOW,
+      types.isProxy,
+    );
+    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r[3]!.evidence).toEqual(["refusal:invalid-snapshot"]);
+    expect(({} as Record<string, unknown>).usd).toBeUndefined();
+    const inherited = Object.create({ creditBalance: { usd: 0 } }) as Record<
+      string,
+      unknown
+    >;
+    const r2 = evaluateInvariants(
+      inherited as unknown as InvariantSnapshot,
+      undefined,
+      NOW,
+      types.isProxy,
+    );
+    expect(r2[3]!.verdict).toBe("unknown");
+  });
+  it("does not honour a threshold key on a polluted prototype", () => {
+    const thr = JSON.parse('{"__proto__":{"creditMinUsd":1000000}}') as Record<
+      string,
+      unknown
+    >;
+    expect(verdictOf("INV4", { creditBalance: { usd: 50 } }, thr)).toBe("ok");
+  });
+  it("survives undefined, wrong primitives and a non-object snapshot", () => {
+    for (const bad of [undefined, 7, "x", true, []]) {
+      const r = evaluateInvariants(
+        bad as unknown as InvariantSnapshot,
+        undefined,
+        NOW,
+        types.isProxy,
+      );
+      expect(r).toHaveLength(9);
+      expect(r.every((x) => x.verdict === "unknown")).toBe(true);
+    }
+  });
+});
