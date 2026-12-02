@@ -94,7 +94,7 @@ function verdictHistoryOf(runs: readonly (readonly InvariantResult[])[]): Partia
       for (const result of run) {
         if (result === undefined || result === null || !INVARIANT_IDS.includes(result.id)) continue;
         if (result.verdict !== 'ok' && result.verdict !== 'fail' && result.verdict !== 'unknown') continue;
-        (out[result.id] ??= []).push(result.verdict);
+        (out[result.id as InvariantId] ??= []).push(result.verdict);
       }
     }
   } catch {
