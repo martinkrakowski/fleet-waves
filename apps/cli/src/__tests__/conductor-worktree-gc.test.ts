@@ -2,6 +2,9 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
@@ -11,11 +14,13 @@ import { maybeSweepWorktrees } from '../conductor.js';
 import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
+  decisionOfSummary,
   passReachedTerminal,
   worktreeSweepIsNotable,
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
+import { WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore } from '../conductor-worktree-gc-state.js';
 
 const NOW = '2026-12-01T00:00:00.000Z';
 
@@ -453,5 +458,86 @@ describe('WorktreeGcGate', () => {
       }),
     ).resolves.toBeNull();
     expect(gate.due(10 * 60_000, false)).toBe(true);
+  });
+});
+
+describe('GC1: schedule persistence and one log line per decision', () => {
+  const completed = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
+  const memoryStore = () => {
+    let saved: { nextDueMs: number; lastRunMs: number } | null = null;
+    return { load: () => saved, save: (s: { nextDueMs: number; lastRunMs: number }) => { saved = s; } };
+  };
+  const lines = (): { io: { stdout: () => void; stderr: (t: string) => void }; out: string[] } => {
+    const out: string[] = [];
+    return { io: { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } }, out };
+  };
+  const options = (iso: string) => ({ now: () => iso }) as never;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  it('a fresh process (new gate, same store) honours the hour already waited', async () => {
+    const store = memoryStore();
+    const reap = vi.fn(async () => reaped(['a']));
+    const first = lines();
+    await maybeSweepWorktrees('live', first.io, fakeRuntime({ reap }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+    await settle();
+    expect(reap).toHaveBeenCalledTimes(1);
+    const second = lines();
+    await maybeSweepWorktrees('live', second.io, fakeRuntime({ reap }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
+    await settle();
+    expect(reap).toHaveBeenCalledTimes(1);
+    expect(second.out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'not-due' } })]);
+  });
+
+  it('logs the counts of a sweep that ran', async () => {
+    const { io, out } = lines();
+    await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
+    await settle();
+    expect(out).toEqual([
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled' } }),
+    ]);
+  });
+
+  it('logs a dry-run skip, an in-flight skip and a deadline', async () => {
+    const dry = lines();
+    await maybeSweepWorktrees('dry-run', dry.io, fakeRuntime({}), options('2026-12-02T00:00:00.000Z'), REAPER, new WorktreeGcGate(), completed);
+    expect(dry.out).toEqual([JSON.stringify({ worktreeGc: { decision: 'skipped', reason: 'dry-run' } })]);
+
+    const gate = new WorktreeGcGate(0, 0, 0);
+    gate.start(0, 1_000, () => new Promise(() => undefined), () => undefined);
+    expect(gate.notDueReason(1, false)).toBe('lock');
+
+    const deadlineGate = new WorktreeGcGate();
+    expect(await deadlineGate.run(0, 20, () => new Promise(() => undefined))).toBeNull();
+    expect(decisionOfSummary(null)).toEqual({ decision: 'deadline' });
+  });
+
+  it('decisionOfSummary says deadline for no summary and the reason for a refused reap', () => {
+    expect(decisionOfSummary(null)).toEqual({ decision: 'deadline' });
+    expect(
+      decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] }),
+    ).toMatchObject({ decision: 'ran', problem: 'store-unreadable' });
+  });
+
+  it('a sweep that hit its deadline is retried at the retry spacing, saved for the next process', async () => {
+    const store = memoryStore();
+    const gate = new WorktreeGcGate(60_000, 10_000, 5_000, store);
+    expect(await gate.run(1_000, 20, () => new Promise(() => undefined))).toBeNull();
+    expect(store.load()).toEqual({ nextDueMs: 6_000, lastRunMs: 1_000 });
+    expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(6_000, false)).toBe(true);
+    expect(new WorktreeGcGate(60_000, 10_000, 5_000, store).due(5_999, false)).toBe(false);
+  });
+
+  it('the file store round-trips and treats a missing or corrupt file as never swept', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      expect(store.load()).toBeNull();
+      store.save({ nextDueMs: 5, lastRunMs: 3 });
+      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual({ nextDueMs: 5, lastRunMs: 3 });
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), '{nope');
+      expect(store.load()).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

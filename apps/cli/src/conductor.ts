@@ -83,10 +83,12 @@ import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
+  decisionOfSummary,
+  type WorktreeGcDecision,
   passReachedTerminal,
   sweepWorktrees,
-  worktreeSweepIsNotable,
 } from './conductor-worktree-gc.js';
+import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { withFileLock } from './file-store.js';
 import type { CliIo } from './index.js';
@@ -1683,7 +1685,12 @@ async function runCommand(
     wake = opened;
     const holderId = 'driver-' + runtime.conductor.newUlid();
     const seenAttention = new Set<string>();
-    const worktreeGate = new WorktreeGcGate();
+    const worktreeGate = new WorktreeGcGate(
+      undefined,
+      undefined,
+      undefined,
+      options.stateDir === undefined ? undefined : fileWorktreeGcScheduleStore(options.stateDir),
+    );
     const archiveGate = new ArchiveBundleGate();
     // O9: once a session is registered, cap the poll sleep to the heartbeat
     // gap so the 90 s lease never lapses across the sleep.
@@ -1793,15 +1800,21 @@ export async function maybeSweepWorktrees(
   gate: WorktreeGcGate,
   result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
 ): Promise<void> {
+  const log = (record: WorktreeGcDecision): void => {
+    io.stderr(`${JSON.stringify({ worktreeGc: record })}\n`);
+  };
   // A dry-run driver mutates nothing: it never schedules a sweep (the operator
   // command `worktrees gc --dry-run` is the report-only path).
   if (mode !== 'live') {
+    log({ decision: 'skipped', reason: 'dry-run' });
     return;
   }
   try {
     const terminal = passReachedTerminal(result.runs);
     const nowMs = Date.parse(nowIsoOf(options));
-    if (!gate.due(nowMs, terminal)) {
+    const notDue = gate.notDueReason(nowMs, terminal);
+    if (notDue !== null) {
+      log({ decision: 'skipped', reason: notDue });
       return;
     }
     // Detached: the pass never waits for the sweep (4a).
@@ -1820,14 +1833,12 @@ export async function maybeSweepWorktrees(
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
         }),
       (summary) => {
-        // Quiet when the sweep found nothing to do: one line only for work, a refusal or a problem.
-        if (summary === null || worktreeSweepIsNotable(summary)) {
-          io.stderr(`${JSON.stringify({ worktreeGc: summary ?? 'unfinished' })}\n`);
-        }
+        // Every sweep ends in exactly one line: counts when it finished, `deadline` when it did not.
+        log(decisionOfSummary(summary));
       },
     );
   } catch {
-    io.stderr(`${JSON.stringify({ worktreeGc: 'failed' })}\n`);
+    log({ decision: 'failed' });
   }
 }
 

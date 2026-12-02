@@ -19,6 +19,7 @@
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
+import type { WorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
 export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
@@ -296,16 +297,37 @@ export class WorktreeGcGate {
     private readonly intervalMs: number = WORKTREE_GC_INTERVAL_MS,
     private readonly terminalSpacingMs: number = WORKTREE_GC_TERMINAL_SPACING_MS,
     private readonly retryMs: number = WORKTREE_GC_RETRY_MS,
-  ) {}
+    private readonly store?: WorktreeGcScheduleStore,
+  ) {
+    // GC1: every driver pass is a fresh process, so the schedule is read back from the store.
+    const saved = store?.load() ?? null;
+    if (saved !== null) {
+      this.nextDueMs = saved.nextDueMs;
+      this.lastRunMs = saved.lastRunMs;
+    }
+  }
+
+  /** Why a sweep is not starting now, or null when one is due. */
+  notDueReason(nowMs: number, terminal: boolean): 'lock' | 'not-due' | null {
+    if (this.inFlight) {
+      return 'lock';
+    }
+    const due = terminal
+      ? nowMs >= Math.min(this.nextDueMs, this.lastRunMs + this.terminalSpacingMs)
+      : nowMs >= this.nextDueMs;
+    return due ? null : 'not-due';
+  }
 
   due(nowMs: number, terminal: boolean): boolean {
-    if (this.inFlight) {
-      return false;
+    return this.notDueReason(nowMs, terminal) === null;
+  }
+
+  private persist(): void {
+    try {
+      this.store?.save({ nextDueMs: this.nextDueMs, lastRunMs: this.lastRunMs });
+    } catch {
+      // a store failure never reaches the driver
     }
-    if (terminal) {
-      return nowMs >= Math.min(this.nextDueMs, this.lastRunMs + this.terminalSpacingMs);
-    }
-    return nowMs >= this.nextDueMs;
   }
 
   private lastRunMs = Number.NEGATIVE_INFINITY;
@@ -370,6 +392,7 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
+    this.persist();
     const held: Promise<unknown>[] = [];
     const work = Promise.resolve()
       .then(() => sweep(Date.now() + deadlineMs, (p) => held.push(p)))
@@ -377,11 +400,13 @@ export class WorktreeGcGate {
       (summary) => {
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
+          this.persist();
         }
         return summary;
       },
       () => {
         this.nextDueMs = nowMs + this.retryMs;
+        this.persist();
         return null;
       },
     );
@@ -396,7 +421,12 @@ export class WorktreeGcGate {
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), deadlineMs);
+      timer = setTimeout(() => {
+        // GC1: a sweep that ran into its deadline is retried at the retry spacing, not an hour later.
+        this.nextDueMs = Math.min(this.nextDueMs, nowMs + this.retryMs);
+        this.persist();
+        resolve(null);
+      }, deadlineMs);
     });
     try {
       return await Promise.race([settled, deadline]);
@@ -422,4 +452,35 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     summary.retrySoon ||
     (idle !== null && (idle.repaired > 0 || idle.unknown > 0))
   );
+}
+
+/** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
+export type WorktreeGcDecision =
+  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' }
+  | { readonly decision: 'deadline' }
+  | { readonly decision: 'failed' }
+  | {
+      readonly decision: 'ran';
+      readonly removed: number;
+      readonly skipped: number;
+      readonly refused: number;
+      readonly capped: boolean;
+      readonly idle: 'disabled' | { readonly repaired: number; readonly unknown: number };
+      readonly problem?: string;
+    };
+
+/** The decision record of a finished sweep (counts and codes only). */
+export function decisionOfSummary(summary: WorktreeGcSummary | null): WorktreeGcDecision {
+  if (summary === null) {
+    return { decision: 'deadline' };
+  }
+  const r = summary.runWorktrees;
+  const idle =
+    summary.idleWorktrees === null
+      ? ('disabled' as const)
+      : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
+  if (r.outcome !== 'reaped') {
+    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, problem: r.reason };
+  }
+  return { decision: 'ran', removed: r.removed, skipped: r.skipped, refused: r.refused, capped: r.capped, idle };
 }
