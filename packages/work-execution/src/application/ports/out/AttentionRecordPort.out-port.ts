@@ -6,7 +6,8 @@
  */
 export interface DoctorAttentionBody {
   readonly projectId: string;
-  readonly kind: 'invariant-doctor';
+  /** One item per invariant, so a second failed check never replaces the first: `invariant-doctor-inv1` .. `-inv9`. */
+  readonly kind: `invariant-doctor-inv${number}`;
   readonly subject: { readonly kind: 'project'; readonly ref: string };
   readonly workOrderId: null;
   readonly summary: string;

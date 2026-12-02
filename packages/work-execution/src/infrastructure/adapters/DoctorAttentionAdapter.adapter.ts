@@ -101,7 +101,7 @@ export class DoctorAttentionAdapter implements AttentionRecordPort {
     if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId) || containsSecretShape(projectId)) {
       return 'invalid-input';
     }
-    if (kind !== 'invariant-doctor' || workOrderId !== null) {
+    if (typeof kind !== 'string' || !/^invariant-doctor-inv[1-9]$/.test(kind) || workOrderId !== null) {
       return 'invalid-input';
     }
     if (typeof subject !== 'object' || subject === null || Array.isArray(subject)) {
@@ -120,7 +120,7 @@ export class DoctorAttentionAdapter implements AttentionRecordPort {
     ) {
       return 'invalid-input';
     }
-    return { projectId, kind, subject: { kind: 'project', ref: projectId }, workOrderId: null, summary };
+    return { projectId, kind: kind as DoctorAttentionBody['kind'], subject: { kind: 'project', ref: projectId }, workOrderId: null, summary };
   }
 
   private mapAnswer(answer: unknown): DoctorAttentionResult {

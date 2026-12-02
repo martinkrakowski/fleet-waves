@@ -246,6 +246,27 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return null;
     }
 
+    // Fail closed: a finding must be on record before the model is asked, so a log that cannot be
+    // written never turns into a model call (and a notice) on every pass. The claim also makes the
+    // debounce hold if the answer never arrives.
+    const claimed = await this.append(validated, counters, {
+      invariantId: bundle.invariantId,
+      evidenceDigest: bundle.evidenceDigest,
+      recordedAtIso: nowBeforeCall.nowIso,
+      category: 'pending',
+      confidence: 0,
+      action: 'none',
+      summary: 'Diagnosis requested.',
+      escalated: false,
+      reasonCode: 'diagnosis-pending',
+    });
+    if (claimed.kind === 'stop') {
+      return claimed.result;
+    }
+    if (!claimed.ok) {
+      return this.record(validated, bundle, counters, null, 'findings-log-unwritable', false);
+    }
+
     const answered = await this.call(validated.deadlineIso, () => this.deps.diagnosis.diagnose(bundle, validated.deadlineIso));
     if (answered.kind === 'invalid-clock') {
       return refuse('invalid-clock');
@@ -286,6 +307,26 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     return this.record(validated, fallback, counters, null, reasonCode, false);
   }
 
+  /** One append: `ok` says whether the finding is on record; `stop` ends the pass. */
+  private async append(
+    validated: ValidatedRequest,
+    counters: Counters,
+    record: DoctorFindingRecord,
+  ): Promise<{ readonly kind: 'done'; readonly ok: boolean } | { readonly kind: 'stop'; readonly result: DiagnoseInvariantFailureResult }> {
+    const appended = await this.call(validated.deadlineIso, () => this.deps.findingsLog.appendFinding(record));
+    if (appended.kind === 'invalid-clock') {
+      return { kind: 'stop', result: refuse('invalid-clock') };
+    }
+    if (appended.kind === 'exhausted') {
+      return { kind: 'stop', result: { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() } };
+    }
+    if (appended.kind === 'failed' || !isRecord(appended.value) || appended.value.outcome !== 'appended') {
+      counters.findingsFailures += 1;
+      return { kind: 'done', ok: false };
+    }
+    return { kind: 'done', ok: true };
+  }
+
   /** Appends the finding, raises the attention item and notifies; null when handled. */
   private async record(
     validated: ValidatedRequest,
@@ -307,8 +348,9 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     } else {
       counters.diagnosed += 1;
     }
+    let recorded = false;
     if (append) {
-      const record: DoctorFindingRecord = {
+      const stored = await this.append(validated, counters, {
         invariantId: bundle.invariantId,
         evidenceDigest: bundle.evidenceDigest,
         recordedAtIso: timeNow.nowIso,
@@ -318,21 +360,15 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         summary: text,
         escalated,
         reasonCode,
-      };
-      const appended = await this.call(validated.deadlineIso, () => this.deps.findingsLog.appendFinding(record));
-      if (appended.kind === 'invalid-clock') {
-        return refuse('invalid-clock');
+      });
+      if (stored.kind === 'stop') {
+        return stored.result;
       }
-      if (appended.kind === 'exhausted') {
-        return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
-      }
-      if (appended.kind === 'failed' || !isRecord(appended.value) || appended.value.outcome !== 'appended') {
-        counters.findingsFailures += 1;
-      }
+      recorded = stored.ok;
     }
     const body: DoctorAttentionBody = {
       projectId: validated.projectId,
-      kind: 'invariant-doctor',
+      kind: `invariant-doctor-${bundle.invariantId.toLowerCase()}` as DoctorAttentionBody['kind'],
       subject: { kind: 'project', ref: validated.projectId },
       workOrderId: null,
       summary: attentionSummary(bundle.invariantId, action, escalated, text),
@@ -348,7 +384,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       counters.attentionFailures += 1;
     }
     const notifier = this.deps.notifier;
-    if (notifier !== undefined && typeof notifier.notify === 'function') {
+    // No finding on record means no notice: an unwritable or unreadable log must not repeat one every pass.
+    if (recorded && notifier !== undefined && typeof notifier.notify === 'function') {
       const notification = { projectId: validated.projectId, invariantId: bundle.invariantId, action, escalated };
       const sent = await this.call(validated.deadlineIso, () => notifier.notify!(notification));
       if (sent.kind === 'invalid-clock') {

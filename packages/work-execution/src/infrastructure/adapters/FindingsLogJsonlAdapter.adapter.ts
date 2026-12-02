@@ -4,8 +4,10 @@
  * under the shared file lock and open with `O_APPEND | O_NOFOLLOW` at mode 0600, chmod'ed
  * again so the mode holds whatever the umask. Reads are bounded (`O_NOFOLLOW | O_NONBLOCK`, a
  * regular-file check on the handle, a byte cap plus one) and a damaged row makes the whole log
- * unreadable rather than silently shorter: unknown is never an empty list. Both byte and line
- * budgets are enforced on append. Never throws; refusals are typed and echo no file content.
+ * unreadable rather than silently shorter: unknown is never an empty list. Byte and line budgets
+ * are enforced on append by a bounded rotation: a full log is renamed to `findings.jsonl.1` (one
+ * previous generation is kept) and a fresh log starts; reads cover both, so the debounce still sees
+ * recent findings. Never throws; refusals are typed and echo no file content.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -67,7 +69,8 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
   private readonly maxLines: number;
   private readonly lockTimeoutMs: number;
   private readonly isProxy: IsProxy;
-  private readonly memory: DoctorFindingRecord[] = [];
+  private memory: DoctorFindingRecord[] = [];
+  private memoryPrevious: readonly DoctorFindingRecord[] = [];
   private memoryBytes = 0;
 
   constructor(options: FindingsLogJsonlOptions = {}) {
@@ -92,20 +95,25 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
       const sinceMs = Date.parse(value.sinceIso);
       let rows: readonly DoctorFindingRecord[];
       if (this.target === null) {
-        rows = this.memory;
+        rows = [...this.memoryPrevious, ...this.memory];
       } else {
-        const file = await this.readBounded(this.target);
-        if (file.kind === 'too-large') {
-          return { outcome: 'unreadable', reasonCode: 'store-too-large' };
+        // The previous (rotated) file is read too, so a rotation never hides a recent finding.
+        const all: DoctorFindingRecord[] = [];
+        for (const path of [`${this.target}.1`, this.target]) {
+          const file = await this.readBounded(path);
+          if (file.kind === 'too-large') {
+            return { outcome: 'unreadable', reasonCode: 'store-too-large' };
+          }
+          if (file.kind === 'absent') {
+            continue;
+          }
+          const parsed = this.parse(file.bytes);
+          if (!parsed.ok) {
+            return { outcome: 'unreadable', reasonCode: 'malformed-row' };
+          }
+          all.push(...parsed.rows);
         }
-        if (file.kind === 'absent') {
-          return { outcome: 'listed', findings: [] };
-        }
-        const parsed = this.parse(file.bytes);
-        if (!parsed.ok) {
-          return { outcome: 'unreadable', reasonCode: 'malformed-row' };
-        }
-        rows = parsed.rows;
+        rows = all;
       }
       return { outcome: 'listed', findings: rows.filter((row) => Date.parse(row.recordedAtIso) >= sinceMs) };
     } catch {
@@ -125,8 +133,14 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
       }
       const line = Buffer.from(`${serialize(checked)}\n`, 'utf8');
       if (this.target === null) {
-        if (this.memory.length >= this.maxLines || this.memoryBytes + line.length > this.maxFileBytes) {
+        if (line.length > this.maxFileBytes) {
           return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
+        }
+        if (this.memory.length >= this.maxLines || this.memoryBytes + line.length > this.maxFileBytes) {
+          // The same bounded rotation as the file: one previous generation is kept.
+          this.memoryPrevious = this.memory;
+          this.memory = [];
+          this.memoryBytes = 0;
         }
         this.memory.push(checked);
         this.memoryBytes += line.length;
@@ -144,23 +158,25 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
       return await withFileLock(
         `${target}.lock`,
         async (): Promise<AppendFindingResult> => {
-          const existing = await this.readBounded(target);
-          if (existing.kind === 'too-large') {
-            return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
-          }
+          let existing = await this.readBounded(target);
           let prefix = Buffer.alloc(0);
+          let rotate = existing.kind === 'too-large';
           if (existing.kind === 'bytes') {
             const parsed = this.parse(existing.bytes);
             if (!parsed.ok) {
-              // Nothing is appended over a log that cannot be fully read back.
+              // Nothing is appended over (or rotated away from) a log that cannot be fully read back.
               return { outcome: 'refused', reasonCode: 'store-unreadable' };
             }
-            if (parsed.rows.length >= this.maxLines) {
-              return { outcome: 'refused', reasonCode: 'log-budget-exhausted' };
-            }
-            if (existing.bytes.length > 0 && !parsed.endsWithLineFeed) {
+            rotate = parsed.rows.length >= this.maxLines || existing.bytes.length + line.length + 1 > this.maxFileBytes;
+            if (!rotate && existing.bytes.length > 0 && !parsed.endsWithLineFeed) {
               prefix = Buffer.from('\n', 'utf8');
             }
+          }
+          if (rotate) {
+            // Bounded rotation: the full log becomes the one previous file (replacing an older one)
+            // and a fresh log starts, so recording never stops and the debounce keeps seeing recent rows.
+            await fs.rename(target, `${target}.1`);
+            existing = { kind: 'absent' };
           }
           const size = existing.kind === 'bytes' ? existing.bytes.length : 0;
           const payload = Buffer.concat([prefix, line]);

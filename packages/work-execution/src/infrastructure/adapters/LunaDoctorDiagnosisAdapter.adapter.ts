@@ -76,6 +76,16 @@ export const DOCTOR_ANSWER_SCHEMA = {
   },
 } as const;
 
+/**
+ * A model's identity for the implementer check: case, provider prefix and a `:variant` suffix are
+ * dropped, so `openrouter/openai/GPT-6-Luna:free` and `gpt-6-luna` are the same model. Over-matching
+ * is the safe direction here: it can only refuse a seat, never admit an implementer.
+ */
+function modelKey(id: string): string {
+  const last = id.trim().toLowerCase().split('/').at(-1) ?? '';
+  return last.split(':')[0];
+}
+
 const unavailable = (reasonCode: string): DoctorDiagnosisPortResult => ({ outcome: 'unavailable', reasonCode });
 
 function isAbort(error: unknown): boolean {
@@ -111,7 +121,7 @@ export class LunaDoctorDiagnosisAdapter implements DoctorDiagnosisPort {
       options.implementerModels.length > 0 &&
       options.implementerModels.every((m) => typeof m === 'string');
     this.implementer =
-      this.configured && options.implementerModels.some((m) => m.trim().toLowerCase() === options.model.trim().toLowerCase());
+      this.configured && options.implementerModels.some((m) => modelKey(m) === modelKey(options.model));
   }
 
   async diagnose(bundle: unknown, deadlineIso: string): Promise<DoctorDiagnosisPortResult> {
@@ -284,6 +294,7 @@ export function createFetchDoctorGenerate(options: FetchDoctorGenerateOptions): 
         temperature: 0,
       }),
       signal: input.abortSignal,
+      redirect: 'error',
     });
     if (!response.ok) {
       throw new Error('transport-failed');

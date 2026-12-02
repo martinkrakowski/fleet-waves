@@ -133,8 +133,7 @@ export class DoctorNtfyAdapter implements DoctorNotifierPort {
     ) {
       return null;
     }
-    return escalated
-      ? `Lane Doctor escalation: ${invariantId} failed in ${projectId}; no action suggested`
-      : `Lane Doctor suggestion: ${invariantId} failed in ${projectId}; suggested action ${action}`;
+    // A fixed line: no project id, invariant id or action in the text; the attention item carries them.
+    return 'Lane Doctor: a sentinel check needs attention';
   }
 }

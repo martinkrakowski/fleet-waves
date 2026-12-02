@@ -28,6 +28,9 @@ function bundle(excerpts: readonly string[] = ['3 runs gating']) {
   return built.bundle;
 }
 
+const reply = (content: unknown, status = 200) =>
+  new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status });
+
 function adapter(generate: DoctorGenerate, over: Record<string, unknown> = {}) {
   return new LunaDoctorDiagnosisAdapter({
     generate,
@@ -59,6 +62,33 @@ describe('LunaDoctorDiagnosisAdapter', () => {
     }, { implementerModels: ['openrouter/z-ai/glm-5.3-flash', 'OPENROUTER/openai/gpt-6-luna'] }).diagnose(bundle(), DEADLINE);
     expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'implementer-model-refused' });
     expect(called).toBe(false);
+  });
+
+  it('matches implementer models by normalised id: case, provider prefix and variant suffix', async () => {
+    for (const listed of ['GPT-6-LUNA', 'openai/gpt-6-luna', 'opencode/gpt-6-luna:free', ' openrouter/openai/gpt-6-luna ']) {
+      let called = false;
+      const out = await adapter(async () => {
+        called = true;
+        return { object: ANSWER };
+      }, { implementerModels: [listed] }).diagnose(bundle(), DEADLINE);
+      expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'implementer-model-refused' });
+      expect(called).toBe(false);
+    }
+  });
+
+  it('does not follow redirects from the proxy', async () => {
+    let init: RequestInit | undefined;
+    const generate = createFetchDoctorGenerate({
+      baseURL: 'http://127.0.0.1:1/v1',
+      model: 'm',
+      schemaEnforcement: 'json-object',
+      fetchImpl: async (_url, i) => {
+        init = i as RequestInit;
+        return reply('{}');
+      },
+    });
+    await generate({ system: '', prompt: '', abortSignal: new AbortController().signal });
+    expect(init?.redirect).toBe('error');
   });
 
   it('refuses a bad configuration with invalid-config and makes no call', async () => {
@@ -158,8 +188,6 @@ describe('LunaDoctorDiagnosisAdapter', () => {
 
 describe('createFetchDoctorGenerate', () => {
   const abortSignal = new AbortController().signal;
-  const reply = (content: unknown, status = 200) =>
-    new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status });
 
   it('posts one chat completion with no Authorization header and the declared response format', async () => {
     const calls: { url: string; init: RequestInit }[] = [];

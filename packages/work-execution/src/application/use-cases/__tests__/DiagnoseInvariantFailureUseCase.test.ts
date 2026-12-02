@@ -107,9 +107,10 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     const h = harness({ notifier: 'ok' });
     const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
     expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0, debounced: 0 });
-    expect(h.calls).toEqual(['list', 'diagnose', 'append', 'attention', 'notify']);
-    expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
-    expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor', workOrderId: null, subject: { kind: 'project', ref: 'fleet-v2' } });
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', reasonCode: 'diagnosis-pending' });
+    expect(h.appended[1]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
+    expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor-inv1', workOrderId: null, subject: { kind: 'project', ref: 'fleet-v2' } });
     expect(h.attention[0].summary).toContain('DA-resume');
     expect(h.notified[0]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false });
   });
@@ -182,7 +183,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
       const h = harness({ answer: { outcome: 'answered', answer: bad } });
       const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
       expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 0, escalated: 1 });
-      expect(h.appended[0]).toMatchObject({ action: 'none', escalated: true });
+      expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true });
       expect(h.attention[0].summary).toContain('suggested action none');
     }
   });
@@ -198,14 +199,14 @@ describe('DiagnoseInvariantFailureUseCase', () => {
       const h = harness(options);
       const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
       expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, escalated: 1, diagnosed: 0 });
-      expect(h.appended[0]).toMatchObject({ action: 'none', escalated: true });
+      expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true });
     }
   });
 
   it('escalates a secret-bearing answer and never records its text', async () => {
     const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, summary: `use ${FAKE_KEY}` } } });
     await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
-    expect(h.appended[0].escalated).toBe(true);
+    expect(h.appended.at(-1)?.escalated).toBe(true);
     expect(JSON.stringify([h.appended, h.attention])).not.toContain(FAKE_KEY);
   });
 
@@ -223,10 +224,26 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     expect(h.calls).not.toContain('diagnose');
   });
 
-  it('counts failed appends, attention raises and notifications without failing the pass', async () => {
-    const h = harness({ appendOutcome: 'refused', attentionOutcome: 'refused', notifier: 'throws' });
+  it('makes no model call and no notice when the finding cannot be recorded, and says the log is unwritable', async () => {
+    const h = harness({ appendOutcome: 'refused', notifier: 'ok' });
     const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
-    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 1, findingsFailures: 1, attentionFailures: 1, notifyFailures: 1 });
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 0, escalated: 1, findingsFailures: 1 });
+    expect(h.calls).toEqual(['list', 'append', 'attention']);
+    expect(h.attention[0].summary).toContain('findings-log-unwritable');
+  });
+
+  it('counts a failed attention raise and a thrown notice without failing the pass', async () => {
+    const h = harness({ attentionOutcome: 'refused', notifier: 'throws' });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 1, attentionFailures: 1, notifyFailures: 1 });
+  });
+
+  it('keeps one attention item per failed invariant so a second failure never replaces the first', async () => {
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail'), result('INV4', 'fail', ['2 parks'])]));
+    const kinds = h.attention.map((body) => body.kind);
+    expect(kinds).toEqual(['invariant-doctor-inv1', 'invariant-doctor-inv4']);
+    expect(new Set(h.attention.map((body) => `${body.subject.ref}/${body.kind}`)).size).toBe(2);
   });
 
   it('succeeds with no notifier and with a notifier that has no notify method', async () => {
@@ -261,7 +278,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     });
     const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail'), result('INV2', 'fail')]));
     expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1 });
-    expect(h.calls).toEqual(['list', 'diagnose']);
+    expect(h.calls).toEqual(['list', 'append', 'diagnose']);
   });
 
   it('refuses an invalid clock and an invalid deadline with named reasons', async () => {

@@ -10,7 +10,7 @@ import { DOCTOR_ATTENTION_ACTOR, DoctorAttentionAdapter } from '../DoctorAttenti
 
 const BODY = {
   projectId: 'fleet-v2',
-  kind: 'invariant-doctor' as const,
+  kind: 'invariant-doctor-inv1' as const,
   subject: { kind: 'project' as const, ref: 'fleet-v2' },
   workOrderId: null,
   summary: 'Lane Doctor suggestion for INV1: DA-resume. Gating runs have no job.',
@@ -85,6 +85,8 @@ describe('DoctorAttentionAdapter', () => {
       5n,
       [],
       { ...BODY, kind: 'other' },
+      { ...BODY, kind: 'invariant-doctor' },
+      { ...BODY, kind: 'invariant-doctor-inv10' },
       { ...BODY, workOrderId: 'wo-1' },
       { ...BODY, subject: { kind: 'project', ref: 'other' } },
       { ...BODY, subject: { kind: 'run', ref: 'fleet-v2' } },

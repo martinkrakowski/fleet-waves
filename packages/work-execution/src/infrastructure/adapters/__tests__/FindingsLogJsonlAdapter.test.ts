@@ -4,7 +4,7 @@
  * for hostile input. An unreadable log is never an empty list.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -69,21 +69,57 @@ describe('FindingsLogJsonlAdapter', () => {
     expect(listed.outcome === 'listed' && listed.findings.map((f) => f.recordedAtIso)).toEqual(['2026-12-02T11:30:00.000Z']);
   });
 
-  it('works in memory when no state directory is given and honours the same budgets', async () => {
+  it('works in memory when no state directory is given', async () => {
     const log = new FindingsLogJsonlAdapter({ maxLines: 2 });
     expect(await log.appendFinding(finding())).toEqual({ outcome: 'appended' });
     expect(await log.appendFinding(finding())).toEqual({ outcome: 'appended' });
-    expect(await log.appendFinding(finding())).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
     const listed = await log.listRecentFindings({ sinceIso: '2026-12-01T00:00:00.000Z' });
     expect(listed.outcome === 'listed' && listed.findings).toHaveLength(2);
   });
 
-  it('refuses append and read when the line or byte budget is exhausted', async () => {
-    const lines = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 1 });
-    await lines.appendFinding(finding());
-    expect(await lines.appendFinding(finding())).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
-    const bytes = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: 100 });
-    expect(await bytes.appendFinding(finding())).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
+  it('rotates a full log to one previous file, keeps recording, and still lists the rotated rows', async () => {
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 2 });
+    for (const minute of ['10', '11', '12']) {
+      expect(await log.appendFinding(finding({ recordedAtIso: `2026-12-02T12:${minute}:00.000Z` }))).toEqual({ outcome: 'appended' });
+    }
+    expect(readFileSync(file, 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(readFileSync(`${file}.1`, 'utf8').trim().split('\n')).toHaveLength(2);
+    expect(statSync(`${file}.1`).mode & 0o777).toBe(0o600);
+    const listed = await log.listRecentFindings({ sinceIso: '2026-12-02T12:00:00.000Z' });
+    expect(listed.outcome === 'listed' && listed.findings.map((f) => f.recordedAtIso.slice(14, 16))).toEqual(['10', '11', '12']);
+    for (const minute of ['13', '14']) await log.appendFinding(finding({ recordedAtIso: `2026-12-02T12:${minute}:00.000Z` }));
+    const after = await log.listRecentFindings({ sinceIso: '2026-12-02T12:00:00.000Z' });
+    expect(after.outcome === 'listed' && after.findings.map((f) => f.recordedAtIso.slice(14, 16))).toEqual(['12', '13', '14']);
+  });
+
+  it('rotates on the byte budget too, and an in-memory log rotates the same way', async () => {
+    const one = Buffer.byteLength(`${JSON.stringify(finding())}\n`);
+    const bytes = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: one * 2 + 10 });
+    for (let i = 0; i < 3; i += 1) expect(await bytes.appendFinding(finding())).toEqual({ outcome: 'appended' });
+    expect(existsSync(`${file}.1`)).toBe(true);
+    const memory = new FindingsLogJsonlAdapter({ maxLines: 1 });
+    await memory.appendFinding(finding({ recordedAtIso: '2026-12-02T12:10:00.000Z' }));
+    await memory.appendFinding(finding({ recordedAtIso: '2026-12-02T12:20:00.000Z' }));
+    const listed = await memory.listRecentFindings({ sinceIso: '2026-12-02T12:00:00.000Z' });
+    expect(listed.outcome === 'listed' && listed.findings).toHaveLength(2);
+  });
+
+  it('refuses a record larger than the whole byte budget and does not rotate for it', async () => {
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: 100 });
+    expect(await log.appendFinding(finding())).toEqual({ outcome: 'refused', reasonCode: 'log-budget-exhausted' });
+    expect(existsSync(`${file}.1`)).toBe(false);
+  });
+
+  it('does not rotate away a damaged log', async () => {
+    mkdirSync(join(dir, 'sentinel'));
+    writeFileSync(file, 'not json\n');
+    const log = new FindingsLogJsonlAdapter({ stateDir: dir, maxLines: 1 });
+    expect(await log.appendFinding(finding())).toEqual({ outcome: 'refused', reasonCode: 'store-unreadable' });
+    expect(existsSync(`${file}.1`)).toBe(false);
+  });
+
+  it('refuses read when the byte budget is exceeded by an existing file', async () => {
+    mkdirSync(join(dir, 'sentinel'));
     writeFileSync(file, `${JSON.stringify(finding())}\n`.repeat(3));
     const small = new FindingsLogJsonlAdapter({ stateDir: dir, maxFileBytes: 150 });
     expect(await small.listRecentFindings({ sinceIso: '2026-12-01T00:00:00.000Z' })).toEqual({ outcome: 'unreadable', reasonCode: 'store-too-large' });

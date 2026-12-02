@@ -60,13 +60,14 @@ describe('DoctorNtfyAdapter', () => {
     expect(sent[0].headers['x-title']).toBe(DOCTOR_NTFY_PUBLISHER);
     expect(sent[0].headers.tags).toBe('fleet-v2-sentinel');
     expect(sent[0].headers.authorization).toBe(`Bearer ${TOKEN}`);
-    expect(sent[0].body).toBe('Lane Doctor suggestion: INV3 failed in fleet-v2; suggested action DA-resume');
+    expect(sent[0].body).toBe('Lane Doctor: a sentinel check needs attention');
+    expect(sent[0].body).not.toMatch(/INV3|fleet-v2|DA-resume/);
   });
 
-  it('words an escalation without naming an action', async () => {
+  it('sends the same fixed line for an escalation', async () => {
     const { adapter, sent } = adapterWith();
     await adapter.notify({ ...NOTIFICATION, action: 'none', escalated: true });
-    expect(sent[0].body).toBe('Lane Doctor escalation: INV3 failed in fleet-v2; no action suggested');
+    expect(sent[0].body).toBe('Lane Doctor: a sentinel check needs attention');
   });
 
   it('reads the token file again on every send', async () => {
