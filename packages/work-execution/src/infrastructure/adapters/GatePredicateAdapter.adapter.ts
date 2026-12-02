@@ -187,7 +187,7 @@ function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
         request.worktreePath,
         request.candidateHeadSha,
         request.baseCommit,
-        (request.allowedPathPrefixes ?? []).join('\u0001'),
+        (request.allowedPathPrefixes ?? []).map((prefix) => String(prefix.length) + ':' + prefix).join(','),
       ].join('\u0000'),
     )
     .digest('hex');
@@ -1102,7 +1102,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // pending), so a result for the exact same worktree, head, base and path policy may be reused,
     // after one cheap HEAD read confirms the key. The call that could decide (every command started)
     // never reuses, and neither does a failing or unknown result: those are always re-run.
-    const mayReuse = early !== undefined && !allStarted;
+    const mayReuse = early !== undefined && request.spec.commands.length > 0 && !allStarted;
     const cacheKey = predicateCacheKey(request);
     let commit: GatePredicateResult | undefined;
     let diff: GatePredicateResult | undefined;
