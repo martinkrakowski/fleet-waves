@@ -276,7 +276,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     const calls: { url: string; headers: unknown; body: string }[] = [];
     vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
       calls.push({ url: String(url), headers: init.headers, body: String(init.body) });
-      const answer = { category: 'gate-jobs-missing', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+      const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
     });
     const c = capture();
@@ -306,6 +306,9 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(existsSync(findings)).toBe(true);
     expect(readFileSync(findings, 'utf8')).toContain('"action":"DA-resume"');
     expect(readFileSync(findings, 'utf8')).not.toContain(FAKE_KEY);
+    for (const line of readFileSync(findings, 'utf8').trim().split('\n')) {
+      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' });
+    }
     expect(readdirSync(dir).some((name) => /attention/i.test(name))).toBe(true);
   });
 
@@ -337,7 +340,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     vi.stubGlobal('fetch', async () => {
       calls += 1;
       await new Promise((resolve) => setTimeout(resolve, 80));
-      const answer = { category: 'gate-jobs-missing', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+      const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', summary: 'Runs are gating with no job.' };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
     });
     const options = {
