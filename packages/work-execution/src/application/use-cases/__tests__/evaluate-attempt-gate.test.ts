@@ -823,6 +823,37 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(gate.requests).toHaveLength(2);
   });
 
+  it('fail, then unknown, then fail on one head: no run is granted after the second failure (H30)', async () => {
+    const failing: EvaluateGatePredicatesResult = {
+      outcome: 'evaluated',
+      results: [
+        PASS_RESULTS[0],
+        { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'bad diff' },
+        {
+          name: 'command 1: corepack yarn build',
+          kind: 'command',
+          verdict: 'skipped',
+          exitCode: null,
+          durationMs: 0,
+          detail: 'not run: an earlier predicate did not pass',
+        },
+      ],
+    };
+    // run 0 fails; run 1 is unknown; run 2 fails again.
+    const gate = new FakeGatePredicatePort(failing, [UNKNOWN_NOT_CONGESTED, failing]);
+    const { deps } = makeDeps({ gate });
+    const useCase = new RequestAttemptAcceptanceUseCase(deps);
+
+    expect((await useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('failed');
+    expect((await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }))).verdict).toBe('unknown');
+    expect((await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }))).verdict).toBe('failed');
+    // Two failed runs now exist at this head: a third is refused, so unknowns in between
+    // never extend the failed-run allowance beyond GD1's one retry.
+    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 3 }));
+    expect(refused.verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(3);
+  });
+
   it('respects the run cap on repeated unknown runs and refuses run 10 (H30)', async () => {
     const gate = new FakeGatePredicatePort(UNKNOWN_NOT_CONGESTED);
     const { deps } = makeDeps({ gate });
