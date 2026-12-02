@@ -5,9 +5,12 @@
  * that is malformed, or a read that outlasts the deadline is `{ unavailable: true }`, never an empty fact.
  *
  * Hostile-input rule: every record is read through own data properties only (a getter is never run), a
- * list must be a dense array, and at most `INVARIANT_RUN_FACTS_MAX_RUNS` live runs are read.
+ * list must be a dense array, and at most `INVARIANT_RUN_FACTS_MAX_RUNS` ACTIVE (non-terminal, not parked) runs are assessed. The cap
+ * applies to the live set (a run's state is a journal projection, so terminal runs are filtered by it), never
+ * to the history of finished runs; the whole store is bounded separately by `INVARIANT_RUN_STORE_MAX_RUNS`,
+ * and the store file read itself by the adapter's byte cap. A live set over the cap is unavailable, never ok.
  *
- * Cost bound: one run list, one journal read per live run (or one batched read), linear in the live runs.
+ * Cost bound: one run list, one batched journal read (or one read per run), linear in the stored runs.
  */
 
 import { types } from 'node:util';
@@ -16,7 +19,10 @@ import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunStat
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
 
+/** The most live (non-terminal) runs the invariants will assess. */
 export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
+/** The most runs, finished ones included, the probe will read journals for; beyond it the store is unassessable. */
+export const INVARIANT_RUN_STORE_MAX_RUNS = 4096;
 
 export interface InvariantRunFacts {
   /** Runs in the gating stage, with the time of their latest conduct entry. */
@@ -102,9 +108,9 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
     const parked = ownValue(record, 'parked');
     runs.push({ runId, parked: parked !== null && parked !== undefined });
   }
-  // A terminal run needs no journal read to know it is not live, but only the journal knows a run's state,
-  // so every run is read; the bound keeps that linear and refuses a store too large to assess.
-  if (runs.length > INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
+  // Only the journal knows a run's state, so every stored run is read to find the live ones; the store bound
+  // keeps that linear and refuses a store too large to assess. The live cap is applied after the filter.
+  if (runs.length > INVARIANT_RUN_STORE_MAX_RUNS) return UNAVAILABLE;
   const runIds = runs.map((run) => run.runId);
   const journals = await readJournals(deps, runIds);
   if (journals === null) return UNAVAILABLE;
@@ -118,6 +124,7 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
     if (conduct === 'malformed') return UNAVAILABLE;
     const state = conduct?.state ?? 'ready';
     if (terminal.includes(state) || run.parked || state === 'parked') continue;
+    if (activeRuns >= INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
     activeRuns += 1;
     if (state === 'gating') {
       if (conduct === null || gateHost === undefined || !HOST_NAME.test(gateHost)) return UNAVAILABLE;

@@ -503,6 +503,8 @@ export interface SentinelInvariantsPolicy {
   readonly seatErrorRateMax?: number;
   /** The restart-count window in minutes. */
   readonly driverRestartWindow?: number;
+  /** Consecutive sentinel runs one check may stay `unknown` before it is reported as blind (default 6). */
+  readonly blindAfterRuns?: number;
 }
 
 /** The effective invariant thresholds: every field present. */
@@ -514,6 +516,7 @@ export interface ResolvedSentinelInvariantsPolicy {
   readonly creditMinUsd: number;
   readonly seatErrorRateMax: number;
   readonly driverRestartWindow: number;
+  readonly blindAfterRuns: number;
 }
 
 /** The v2 `policy.sentinel` section as written. */

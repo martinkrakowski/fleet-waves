@@ -23,10 +23,14 @@ import type {
   InvariantJournalAppendResult,
   InvariantJournalPort,
   InvariantJournalReadResult,
+  InvariantJournalRecentResult,
 } from '../../application/ports/out/InvariantJournalPort.out-port.js';
 
 export const INVARIANT_JOURNAL_FILE = 'invariant-journal.jsonl';
 const TAIL_BYTES = 64 * 1024;
+/** The tail read for recent history: 64 runs of at most about 16 KiB each. */
+const RECENT_TAIL_BYTES = 1024 * 1024;
+const RECENT_MAX_RUNS = 64;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
 
 function validResults(value: unknown): value is readonly InvariantResult[] {
@@ -49,6 +53,7 @@ export interface InvariantJournalAdapterOptions {
 
 export class InvariantJournalAdapter implements InvariantJournalPort {
   private memory: readonly InvariantResult[] | null = null;
+  private memoryRuns: (readonly InvariantResult[])[] = [];
   private readonly file: string | null;
 
   constructor(options: InvariantJournalAdapterOptions = {}) {
@@ -62,6 +67,7 @@ export class InvariantJournalAdapter implements InvariantJournalPort {
       const line = JSON.stringify(results.map((r) => ({ id: r.id, verdict: r.verdict, evidence: [...r.evidence], observedAt: r.observedAt })));
       if (this.file === null) {
         this.memory = Object.freeze([...results]);
+        this.memoryRuns = [...this.memoryRuns, this.memory].slice(-RECENT_MAX_RUNS);
         return { ok: true };
       }
       await mkdir(dirname(this.file), { recursive: true });
@@ -69,6 +75,39 @@ export class InvariantJournalAdapter implements InvariantJournalPort {
       return { ok: true };
     } catch {
       return { ok: false, reason: 'unwritable' };
+    }
+  }
+
+  async readRecent(max: number): Promise<InvariantJournalRecentResult> {
+    try {
+      const count = Number.isSafeInteger(max) ? Math.min(Math.max(max, 1), RECENT_MAX_RUNS) : RECENT_MAX_RUNS;
+      if (this.file === null) return { ok: true, runs: this.memoryRuns.slice(-count) };
+      let handle;
+      try {
+        handle = await open(this.file, 'r');
+      } catch (error) {
+        return (error as { code?: string }).code === 'ENOENT' ? { ok: true, runs: [] } : { ok: false, reason: 'unreadable' };
+      }
+      try {
+        const { size } = await handle.stat();
+        const length = Math.min(size, RECENT_TAIL_BYTES);
+        const buffer = Buffer.alloc(length);
+        await handle.read(buffer, 0, length, size - length);
+        let lines = buffer.toString('utf8').split('\n');
+        // A tail that starts mid-file begins inside a line: that first piece is never parsed.
+        if (size > length) lines = lines.slice(1);
+        const runs: (readonly InvariantResult[])[] = [];
+        for (const line of lines.filter((entry) => entry !== '').slice(-count)) {
+          const parsed: unknown = JSON.parse(line);
+          if (!validResults(parsed)) return { ok: false, reason: 'malformed' };
+          runs.push(parsed);
+        }
+        return { ok: true, runs };
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return { ok: false, reason: 'malformed' };
     }
   }
 

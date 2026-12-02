@@ -239,6 +239,7 @@ const fullV2File = {
         creditMinUsd: 6,
         seatErrorRateMax: 0.4,
         driverRestartWindow: 30,
+        blindAfterRuns: 8,
       },
     },
     merge: {

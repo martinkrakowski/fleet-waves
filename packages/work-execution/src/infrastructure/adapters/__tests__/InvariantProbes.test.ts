@@ -1,4 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+
+import { STORE_FILE_MAX_BYTES } from '../file-store.js';
+import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 
 import { readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
 import { INVARIANT_CREDIT_MAX_USD, readInvariantCredit, readInvariantSeatStats } from '../InvariantSeatCreditProbe.helper.js';
@@ -86,9 +92,47 @@ describe('readInvariantRunFacts (INV1 and INV7 inputs)', () => {
     expect(ran).toBe(0);
   });
 
-  it('is unavailable for more than 512 runs and for an array hole', async () => {
-    const many = Array.from({ length: 513 }, (_, i) => run(`r${i}`));
+  it('evaluates a 734-run store holding 20 live runs: the cap bounds the live set, not the history', async () => {
+    const runs = Array.from({ length: 734 }, (_, i) => run(`r${i}`));
+    const journals: Record<string, unknown> = {};
+    for (let i = 0; i < 734; i += 1) {
+      journals[`r${i}`] = [conduct(`r${i}`, i < 20 ? (i === 0 ? 'gating' : 'running') : 'merged')];
+    }
+    const out = await facts(runs, journals);
+    expect(out).toEqual({
+      gatingRuns: [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:00:00.000Z', gateHost: 'gate-1' }],
+      activeRuns: 20,
+    });
+  });
+
+  it('is unavailable, never ok, when the live set itself is over the cap (600 live of 734)', async () => {
+    const runs = Array.from({ length: 734 }, (_, i) => run(`r${i}`));
+    const journals: Record<string, unknown> = {};
+    for (let i = 0; i < 734; i += 1) journals[`r${i}`] = [conduct(`r${i}`, i < 600 ? 'running' : 'merged')];
+    expect(await facts(runs, journals)).toEqual(UNAVAILABLE);
+    // Exactly the cap is still assessable.
+    const atCap = Array.from({ length: 512 }, (_, i) => run(`c${i}`));
+    expect(await facts(atCap, {})).toEqual({ gatingRuns: [], activeRuns: 512 });
+  });
+
+  it('is unavailable for a store over the whole-store bound even when every run is terminal', async () => {
+    const many = Array.from({ length: 4097 }, (_, i) => run(`t${i}`));
     expect(await facts(many, {})).toEqual(UNAVAILABLE);
+  });
+
+  it('is unavailable for a run store file over the adapter byte cap, without reading it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'inv-cap-'));
+    try {
+      await writeFile(join(dir, 'lane-runs.json'), Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20));
+      const runRepo = new LaneRunRepositoryAdapter({ stateDir: dir, readOnly: true });
+      const out = await readInvariantRunFacts({ runRepo, runJournal: { listForRun: async () => [] } }, 5000);
+      expect(out).toEqual(UNAVAILABLE);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is unavailable for an array hole', async () => {
     const holey: unknown[] = [run('r1')];
     holey[2] = run('r2');
     expect(await facts(holey, {})).toEqual(UNAVAILABLE);

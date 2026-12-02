@@ -32,6 +32,7 @@ import {
   type InvariantVerdict,
 } from '../../domain/invariant-checks.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { DEFAULT_BLIND_AFTER_RUNS, MAX_BLIND_AFTER_RUNS, findBlindChecks, isValidBlindAfterRuns } from '../../domain/invariant-blindness.js';
 import type {
   RunInvariantChecksPort,
   RunInvariantChecksRefusalReason,
@@ -74,7 +75,7 @@ const JOURNAL_LIMITS: PlainDataLimits = {
 };
 
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
-const REQUEST_KEYS: readonly string[] = ['nowIso', 'deadlineMs', 'thresholds'];
+const REQUEST_KEYS: readonly string[] = ['nowIso', 'deadlineMs', 'thresholds', 'blindAfterRuns'];
 const SNAPSHOT_FAILURES: Readonly<Record<string, RunInvariantChecksRefusalReason>> = {
   timeout: 'snapshot-timeout',
   unavailable: 'snapshot-unavailable',
@@ -181,6 +182,11 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse('invalid-request');
     }
 
+    const blindAfterRuns = own(request, 'blindAfterRuns');
+    if (blindAfterRuns !== undefined && !isValidBlindAfterRuns(blindAfterRuns)) {
+      return refuse('invalid-request');
+    }
+
     const startedAt = this.now();
     const snapshot = await this.readSnapshot(deadlineMs);
     if (!('snapshot' in snapshot)) {
@@ -209,7 +215,20 @@ export class RunInvariantChecksUseCase implements RunInvariantChecksPort {
       return refuse(appended, results);
     }
     const allOk = results.every((result) => result.verdict === 'ok');
-    return { outcome: 'ok', exitCode: allOk ? 0 : 1, results };
+    const blind = await this.blindChecks(typeof blindAfterRuns === 'number' ? blindAfterRuns : DEFAULT_BLIND_AFTER_RUNS);
+    return { outcome: 'ok', exitCode: allOk ? 0 : 1, results, ...(blind.length === 0 ? {} : { blind }) };
+  }
+
+  /** The checks unknown for `blindAfterRuns` runs in a row, latest run included. Unreadable history is none. */
+  private async blindChecks(blindAfterRuns: number): Promise<ReturnType<typeof findBlindChecks>> {
+    try {
+      const port = this.deps.journalPort;
+      if (typeof port?.readRecent !== 'function') return [];
+      const read = await port.readRecent(MAX_BLIND_AFTER_RUNS);
+      return read.ok ? findBlindChecks(read.runs, blindAfterRuns) : [];
+    } catch {
+      return [];
+    }
   }
 
   private async readSnapshot(

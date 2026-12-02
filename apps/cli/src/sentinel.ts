@@ -39,9 +39,11 @@ import {
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantSeatStats,
+  withBlindFailures,
   withFileLock,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
+  type BlindCheck,
   type InvariantProbeReader,
   type InvariantThresholds,
   type RunInvariantChecksRequest,
@@ -237,8 +239,7 @@ export function composeSentinelRun(
   return (request) => useCase.runInvariantChecks(request);
 }
 
-/** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
-export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
+function resolvedInvariantsPolicy(options: SentinelCliOptions): ReturnType<typeof resolveSentinelPolicy>['invariants'] {
   let policy: unknown;
   try {
     const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
@@ -246,7 +247,17 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
   } catch {
     policy = undefined;
   }
-  const p = resolveSentinelPolicy(policy).invariants;
+  return resolveSentinelPolicy(policy).invariants;
+}
+
+/** Consecutive unknown runs before a check is reported blind: `policy.sentinel.invariants.blindAfterRuns`, default 6. */
+export function sentinelBlindAfterRuns(options: SentinelCliOptions): number {
+  return resolvedInvariantsPolicy(options).blindAfterRuns;
+}
+
+/** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
+export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
+  const p = resolvedInvariantsPolicy(options);
   return {
     gatingStallMinutes: p.gatingStallMinutes,
     gatingStallMinCount: p.gatingStallMinCount,
@@ -365,9 +376,12 @@ async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
   nowIso: string,
+  blind: readonly BlindCheck[] = [],
 ): Promise<DoctorSummary> {
   try {
-    const failed = (results ?? []).some((r) => r.verdict === 'fail');
+    // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
+    const doctorResults = withBlindFailures(results ?? [], blind);
+    const failed = doctorResults.some((r) => r.verdict === 'fail');
     if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
     if (run === undefined) {
@@ -377,7 +391,7 @@ async function runDoctor(
     }
     const request: DiagnoseInvariantFailureRequest = {
       projectId: doctorProjectId(options),
-      results: results ?? [],
+      results: doctorResults,
       deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
       ...doctorDebounce(options),
     };
@@ -385,6 +399,10 @@ async function runDoctor(
   } catch {
     return { status: 'refused', reason: 'doctor-failed' };
   }
+}
+
+function blindOf(result: RunInvariantChecksResult): readonly BlindCheck[] {
+  return result.outcome === 'ok' ? (result.blind ?? []) : [];
 }
 
 function formatText(result: RunInvariantChecksResult): string {
@@ -395,9 +413,11 @@ function formatText(result: RunInvariantChecksResult): string {
     }
     return `${lines.join('\n')}\n`;
   }
-  return `${result.results
-    .map((r) => `${r.id} ${r.verdict} ${r.evidence.map((e) => safeText(e, SAFE_EVIDENCE, '?')).join(' ')}`.trimEnd())
-    .join('\n')}\n`;
+  const lines = result.results.map((r) =>
+    `${r.id} ${r.verdict} ${r.evidence.map((e) => safeText(e, SAFE_EVIDENCE, '?')).join(' ')}`.trimEnd(),
+  );
+  for (const entry of blindOf(result)) lines.push(`sentinel-blind ${entry.id} consecutive-unknown=${entry.consecutive}`);
+  return `${lines.join('\n')}\n`;
 }
 
 function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
@@ -413,6 +433,7 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor
     ...(result.outcome === 'refused' ? { reason: safeText(result.reason, SAFE_CODE, 'unknown') } : {}),
     results,
     observedAt,
+    ...(blindOf(result).length === 0 ? {} : { blind: blindOf(result).map((b) => ({ id: b.id, consecutive: b.consecutive })) }),
     ...(doctor === undefined ? {} : { doctor }),
   })}\n`;
 }
@@ -438,8 +459,8 @@ export async function sentinelCommand(
 
     const nowIso = (options.now ?? (() => new Date().toISOString()))();
     const run = options.run ?? composeSentinelRun(options);
-    const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options) });
-    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso) : undefined;
+    const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
+    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result)) : undefined;
     io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
