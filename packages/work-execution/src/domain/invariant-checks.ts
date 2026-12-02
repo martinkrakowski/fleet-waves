@@ -252,15 +252,15 @@ function inv3(p: unknown, t: Thresholds): Outcome {
     const min = Object.hasOwn(t.minFreeDiskGiB, root)
       ? t.minFreeDiskGiB[root]
       : 0;
-    if (free < (min ?? 0)) low.push(`low-root=${safeLabel(root)}`);
+    if (free < (min ?? 0)) low.push(`below-min=${low.length + 1}`);
   }
-  if (low.length > 0) return { verdict: "fail", evidence: low };
+  // Evidence carries counts, never the root paths.
+  if (low.length > 0) {
+    return { verdict: "fail", evidence: [`roots-below-min=${low.length}`] };
+  }
   const missing = Object.keys(t.minFreeDiskGiB).filter((r) => !seen.has(r));
   if (missing.length > 0) {
-    return {
-      verdict: "unknown",
-      evidence: missing.map((r) => `missing-root=${safeLabel(r)}`),
-    };
+    return { verdict: "unknown", evidence: [`roots-missing=${missing.length}`] };
   }
   return { verdict: "ok", evidence: [`roots=${seen.size}`] };
 }

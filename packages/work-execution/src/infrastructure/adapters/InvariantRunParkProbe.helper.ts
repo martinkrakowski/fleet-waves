@@ -109,7 +109,7 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
   const gatingRuns: { runId: string; gatingSinceIso: string; gateHost: string }[] = [];
   let activeRuns = 0;
   for (const run of runs) {
-    const entries = denseArray(journals.get(run.runId) ?? [], 100_000);
+    const entries = denseArray(journals.get(run.runId), 100_000);
     if (entries === null) return UNAVAILABLE;
     const conduct = latestConduct(entries);
     if (conduct === 'malformed') return UNAVAILABLE;
@@ -131,7 +131,9 @@ async function readJournals(
   const { listForRuns } = deps.runJournal;
   if (typeof listForRuns === 'function') {
     const read: unknown = await listForRuns.call(deps.runJournal, runIds);
-    return read instanceof Map ? (read as ReadonlyMap<string, readonly unknown[]>) : null;
+    if (!(read instanceof Map)) return null;
+    // A batch that omits a requested run is unreadable, never an empty journal.
+    return runIds.every((runId) => read.has(runId)) ? (read as ReadonlyMap<string, readonly unknown[]>) : null;
   }
   if (typeof deps.runJournal.listForRun !== 'function') return null;
   const map = new Map<string, readonly unknown[]>();

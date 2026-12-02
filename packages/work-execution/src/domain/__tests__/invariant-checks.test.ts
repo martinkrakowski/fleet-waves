@@ -77,6 +77,8 @@ describe("evaluateInvariants shape", () => {
     const r = run({ diskFreeGiB: roots }, { minFreeDiskGiB });
     const inv3 = r[2]!;
     expect(inv3.verdict).toBe("fail");
+    expect(inv3.evidence).toEqual(["roots-below-min=30"]);
+    expect(JSON.stringify(inv3.evidence)).not.toContain("xxxx");
     expect(inv3.evidence.length).toBeLessThanOrEqual(8);
     for (const r2 of r)
       for (const e of r2.evidence) expect(e.length).toBeLessThanOrEqual(200);
@@ -170,6 +172,18 @@ describe("INV3 free disk", () => {
     expect(
       verdictOf("INV3", { diskFreeGiB: [{ root: "/a", freeGiB: 19.99 }] }, thr),
     ).toBe("fail");
+  });
+  it("names counts, never root paths, in the evidence", () => {
+    const r = run(
+      { diskFreeGiB: [{ root: "/secret/path", freeGiB: 1 }] },
+      { minFreeDiskGiB: { "/secret/path": 20, "/other": 5 } },
+    );
+    expect(r[2]!.evidence).toEqual(["roots-below-min=1"]);
+    const m = run(
+      { diskFreeGiB: [{ root: "/a", freeGiB: 100 }] },
+      { minFreeDiskGiB: { "/a": 20, "/secret/other": 5 } },
+    );
+    expect(m[2]).toMatchObject({ verdict: "unknown", evidence: ["roots-missing=1"] });
   });
   it("is unknown when a configured root is missing from the reading", () => {
     expect(

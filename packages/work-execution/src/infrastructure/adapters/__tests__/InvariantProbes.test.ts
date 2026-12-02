@@ -114,6 +114,20 @@ describe('readInvariantRunFacts (INV1 and INV7 inputs)', () => {
     expect(out).toEqual({ gatingRuns: [], activeRuns: 1 });
   });
 
+  it('is unavailable when a batched journal read omits a requested run', async () => {
+    const out = await readInvariantRunFacts(
+      {
+        runRepo: { list: async () => [run('r1'), run('r2')] as never },
+        runJournal: {
+          listForRun: async () => [] as never,
+          listForRuns: async () => new Map([['r1', [conduct('r1', 'running')]]]) as never,
+        },
+      },
+      1000,
+    );
+    expect(out).toEqual(UNAVAILABLE);
+  });
+
   it('falls back to per-run journal reads and is unavailable when neither read is a function', async () => {
     expect(await readInvariantRunFacts({ runRepo: { list: async () => [run('r1')] as never }, runJournal: {} as never }, 1000)).toEqual(UNAVAILABLE);
   });

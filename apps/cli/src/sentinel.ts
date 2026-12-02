@@ -29,9 +29,12 @@ import {
   readInvariantRunFacts,
   readInvariantSeatStats,
   type InvariantProbeReader,
+  type InvariantThresholds,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
 } from '@fleet/work-execution';
+
+import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet/installation';
 
 import type { CliIo } from './index.js';
 
@@ -56,6 +59,8 @@ export interface SentinelCliOptions {
   /** Replaces the composed pass (tests only). */
   readonly run?: (request: RunInvariantChecksRequest) => Promise<RunInvariantChecksResult>;
   /** The credit transport (tests only); production reads the key proxy named by FLEET_REVIEW_API_BASE_URL. */
+  /** Replaces the installation loader (tests only). */
+  readonly loadInstallation?: () => LoadResult;
   readonly creditTransport?: (timeoutMs: number) => Promise<unknown>;
 }
 
@@ -166,9 +171,10 @@ export function composeSentinelRun(
     // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
     journalIntegrity: async (ms) => {
       if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
-      const results = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
-      const corrupt = results.filter((r) => r.status === 'rejected').length;
-      return { corruptCount: corrupt };
+      const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
+      // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
+      if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
+      return { corruptCount: attempts.status === 'rejected' ? 1 : 0 };
     },
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
@@ -191,6 +197,27 @@ export function composeSentinelRun(
     isProxy: types.isProxy,
   });
   return (request) => useCase.runInvariantChecks(request);
+}
+
+/** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
+export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
+  let policy: unknown;
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+  } catch {
+    policy = undefined;
+  }
+  const p = resolveSentinelPolicy(policy).invariants;
+  return {
+    gatingStallMinutes: p.gatingStallMinutes,
+    gatingStallMinCount: p.gatingStallMinCount,
+    worktreeMargin: p.worktreeMargin,
+    minFreeDiskGiB: p.minFreeDiskGiB,
+    creditMinUsd: p.creditMinUsd,
+    seatErrorRateMax: p.seatErrorRateMax,
+    driverRestartWindow: { windowMinutes: p.driverRestartWindow, maxRestarts: 3 },
+  };
 }
 
 function formatText(result: RunInvariantChecksResult): string {
@@ -240,7 +267,7 @@ export async function sentinelCommand(
 
     const nowIso = (options.now ?? (() => new Date().toISOString()))();
     const run = options.run ?? composeSentinelRun(options);
-    const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS });
+    const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options) });
     io.stdout(json ? formatJson(result, nowIso) : formatText(result));
     return result.exitCode === 0 ? 0 : 1;
   } catch {

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { InvariantResult, RunInvariantChecksRequest, RunInvariantChecksResult } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, sentinelCommand, sentinelHelpRequested } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9'] as const;
@@ -80,8 +80,43 @@ describe('fleet-v2 sentinel invariants', () => {
         return { outcome: 'ok', exitCode: 0, results: results() };
       },
     });
-    expect(seen).toEqual({ nowIso: NOW, deadlineMs: 60_000 });
+    expect(seen).toMatchObject({ nowIso: NOW, deadlineMs: 60_000 });
     expect(SENTINEL_DEADLINE_MS).toBe(60_000);
+  });
+
+  it('passes the policy defaults as thresholds when the installation is invalid or absent', async () => {
+    const t = sentinelThresholds({ loadInstallation: () => ({ status: 'invalid' }) as never });
+    expect(t).toEqual({
+      gatingStallMinutes: 30,
+      gatingStallMinCount: 5,
+      worktreeMargin: 2,
+      minFreeDiskGiB: {},
+      creditMinUsd: 5,
+      seatErrorRateMax: 0.5,
+      driverRestartWindow: { windowMinutes: 60, maxRestarts: 3 },
+    });
+    expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); } })).toEqual(t);
+  });
+
+  it('passes the configured policy.sentinel.invariants thresholds to the pass', async () => {
+    const loaded = {
+      status: 'loaded',
+      installation: { policy: { sentinel: { invariants: { creditMinUsd: 9, driverRestartWindow: 15, minFreeDiskGiB: { '/pool': 40 } } } } },
+    };
+    let seen: RunInvariantChecksRequest | null = null;
+    await sentinelCommand(['invariants'], capture().io, {
+      now: () => NOW,
+      loadInstallation: () => loaded as never,
+      run: async (request) => {
+        seen = request;
+        return { outcome: 'ok', exitCode: 0, results: results() };
+      },
+    });
+    expect((seen as unknown as RunInvariantChecksRequest).thresholds).toMatchObject({
+      creditMinUsd: 9,
+      minFreeDiskGiB: { '/pool': 40 },
+      driverRestartWindow: { windowMinutes: 15, maxRestarts: 3 },
+    });
   });
 
   it('cli-sentinel-60s-deadline: a pass that never answers is the use case budget, not a hang in the command', async () => {
