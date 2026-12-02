@@ -172,7 +172,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: false,
     });
-    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: expect.stringMatching(/^sweep-threw:/) });
     expect(summary.retrySoon).toBe(true);
   });
 });
@@ -310,7 +310,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
       const pending = sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() + 1_000 });
       await vi.advanceTimersByTimeAsync(20_000);
       const s = await pending;
-      expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw' });
+      expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: expect.stringMatching(/^sweep-threw:/) });
       expect(s.idleWorktrees).toBeNull(); // no idle pass beside a reap that may still run
     } finally {
       vi.useRealTimers();
