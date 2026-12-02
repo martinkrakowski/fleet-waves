@@ -1,0 +1,145 @@
+/**
+ * Read-only run facts for the sentinel invariants: which runs sit in the gating stage and since when, how many
+ * runs are actively driven, and whether a run store could be read at all. It reads through the read-only
+ * run and journal stores only, never takes a lease and never writes. A store that is unreadable, a record
+ * that is malformed, or a read that outlasts the deadline is `{ unavailable: true }`, never an empty fact.
+ *
+ * Hostile-input rule: every record is read through own data properties only (a getter is never run), a
+ * list must be a dense array, and at most `INVARIANT_RUN_FACTS_MAX_RUNS` live runs are read.
+ *
+ * Cost bound: one run list, one journal read per live run (or one batched read), linear in the live runs.
+ */
+
+import { types } from 'node:util';
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
+import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
+import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
+
+export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
+
+export interface InvariantRunFacts {
+  /** Runs in the gating stage, with the time of their latest conduct entry. */
+  readonly gatingRuns: readonly { readonly runId: string; readonly gatingSinceIso: string; readonly gateHost: string }[];
+  /** Live runs that are being driven: not terminal and not parked. */
+  readonly activeRuns: number;
+}
+
+export type InvariantRunFactsReading = InvariantRunFacts | { readonly unavailable: true };
+
+export interface InvariantRunFactsDeps {
+  readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
+  /** The gate host name every gating run is reported on. Absent: a gating run is unavailable, never guessed. */
+  readonly gateHost?: string;
+}
+
+const UNAVAILABLE = Object.freeze({ unavailable: true as const });
+const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function ownValue(record: unknown, key: string): unknown {
+  if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function denseArray(value: unknown, max: number): readonly unknown[] | null {
+  if (!Array.isArray(value) || types.isProxy(value) || value.length > max) return null;
+  const out: unknown[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, i);
+    if (descriptor === undefined || !('value' in descriptor)) return null;
+    out.push(descriptor.value);
+  }
+  return out;
+}
+
+/** The state of the latest conduct entry and its time, from one run's journal entries. */
+function latestConduct(entries: readonly unknown[]): { state: string; recordedAtIso: string } | null | 'malformed' {
+  let latest: { state: string; recordedAtIso: string } | null = null;
+  for (const entry of entries) {
+    if (ownValue(entry, 'kind') !== 'conduct') continue;
+    const state = ownValue(entry, 'state');
+    const at = ownValue(entry, 'recordedAtIso');
+    if (typeof state !== 'string' || !isZonedIsoDateTime(at)) return 'malformed';
+    latest = { state, recordedAtIso: at };
+  }
+  return latest;
+}
+
+/** Reads the run facts. Never throws; a read that outlasts `deadlineMs` is unavailable. */
+export async function readInvariantRunFacts(
+  deps: InvariantRunFactsDeps,
+  deadlineMs: number,
+): Promise<InvariantRunFactsReading> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!(deadlineMs > 0)) return UNAVAILABLE;
+    const timeout = new Promise<typeof UNAVAILABLE>((resolve) => {
+      timer = setTimeout(() => resolve(UNAVAILABLE), deadlineMs);
+    });
+    const work = collect(deps).catch(() => UNAVAILABLE);
+    return await Promise.race([work, timeout]);
+  } catch {
+    return UNAVAILABLE;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsReading> {
+  const listed = denseArray(await deps.runRepo.list(), 100_000);
+  if (listed === null) return UNAVAILABLE;
+  const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
+  const runs: { runId: string; parked: boolean }[] = [];
+  for (const record of listed) {
+    const runId = ownValue(record, 'runId');
+    if (typeof runId !== 'string' || !RUN_ID.test(runId)) return UNAVAILABLE;
+    const parked = ownValue(record, 'parked');
+    runs.push({ runId, parked: parked !== null && parked !== undefined });
+  }
+  // A terminal run needs no journal read to know it is not live, but only the journal knows a run's state,
+  // so every run is read; the bound keeps that linear and refuses a store too large to assess.
+  if (runs.length > INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
+  const runIds = runs.map((run) => run.runId);
+  const journals = await readJournals(deps, runIds);
+  if (journals === null) return UNAVAILABLE;
+  const gateHost = deps.gateHost;
+  const gatingRuns: { runId: string; gatingSinceIso: string; gateHost: string }[] = [];
+  let activeRuns = 0;
+  for (const run of runs) {
+    const entries = denseArray(journals.get(run.runId) ?? [], 100_000);
+    if (entries === null) return UNAVAILABLE;
+    const conduct = latestConduct(entries);
+    if (conduct === 'malformed') return UNAVAILABLE;
+    const state = conduct?.state ?? 'ready';
+    if (terminal.includes(state) || run.parked || state === 'parked') continue;
+    activeRuns += 1;
+    if (state === 'gating') {
+      if (conduct === null || gateHost === undefined || !HOST_NAME.test(gateHost)) return UNAVAILABLE;
+      gatingRuns.push({ runId: run.runId, gatingSinceIso: conduct.recordedAtIso, gateHost });
+    }
+  }
+  return { gatingRuns, activeRuns };
+}
+
+async function readJournals(
+  deps: InvariantRunFactsDeps,
+  runIds: readonly string[],
+): Promise<ReadonlyMap<string, readonly unknown[]> | null> {
+  const { listForRuns } = deps.runJournal;
+  if (typeof listForRuns === 'function') {
+    const read: unknown = await listForRuns.call(deps.runJournal, runIds);
+    return read instanceof Map ? (read as ReadonlyMap<string, readonly unknown[]>) : null;
+  }
+  if (typeof deps.runJournal.listForRun !== 'function') return null;
+  const map = new Map<string, readonly unknown[]>();
+  for (const runId of runIds) {
+    const entries: unknown = await deps.runJournal.listForRun(runId);
+    const dense = denseArray(entries, 100_000);
+    if (dense === null) return null;
+    map.set(runId, dense);
+  }
+  return map;
+}

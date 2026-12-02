@@ -69,6 +69,13 @@ runner environment allowlist to smuggle a setting through.
   half that goes missing is the declaration. A set-but-invalid value is reported in the seat's
   refusal rather than treated as absent.
 
+- `FLEET_SENTINEL_DRIVER_UNIT`, `FLEET_SENTINEL_WORKTREE_CLONE`, `FLEET_SENTINEL_WORKTREE_LIMIT`,
+  `FLEET_SENTINEL_WORKTREE_FS` (optional), `FLEET_SENTINEL_GATE_HOST` (optional; `local` or an ssh
+  destination) — the operator-host configuration of `fleet-v2 sentinel invariants`. The command is
+  read-only, never takes the conductor driver lock, and reports a probe without its configuration as
+  `unknown`, never `ok`. The provider credit read goes through the key proxy named by
+  `FLEET_REVIEW_API_BASE_URL`.
+
 - `FLEET_API_URL` — the server-side base URL for `@fleet/api`. The web client
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.
