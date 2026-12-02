@@ -243,7 +243,7 @@ export function composeSentinelRun(
     worktreeLimit: limit,
     worktreeFilesystemPath: fsPath as string,
     // The clone and filesystem paths are on the gate/lane host when one is configured.
-    ...(gateName === undefined || gateExecutor === undefined ? {} : { worktreeHostName: gateName }),
+    ...(gateName === undefined ? {} : { worktreeHostName: gateName }),
     driverUnitEnv: driverUnitEnv(env),
     readers,
   });
