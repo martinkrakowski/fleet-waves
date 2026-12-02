@@ -93,7 +93,7 @@ describe('BundleArchiveRefsUseCase', () => {
     const { port, calls } = fake({ writePartial: vi.fn(async () => ({ outcome: 'nothing-to-bundle' as const })) });
     const { useCase, entries, attention } = setup(port);
     const result = await useCase.bundleArchiveRefs(request());
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['list']); // only the stale-partial sweep; nothing written or published
     expect(result).toMatchObject({ projects: [{ status: 'nothing-to-bundle' }] });
     expect(entries[0]).toMatchObject({ status: 'nothing-to-bundle' });
     expect(attention).not.toHaveBeenCalled();
