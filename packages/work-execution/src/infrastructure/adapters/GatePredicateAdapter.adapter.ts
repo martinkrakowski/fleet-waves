@@ -51,6 +51,22 @@ import type {
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFile } from './GateFailingFile.helper.js';
+import {
+  DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
+  HOST_ROUND_TAGS,
+  HOST_ROUND_TIMEOUT_MS,
+  TURBO_JSON_MAX_BYTES as BATCH_TURBO_JSON_MAX_BYTES,
+  VERSION_PROBE_MAX_BYTES as BATCH_VERSION_PROBE_MAX_BYTES,
+  WORKTREE_ROUND_TAGS,
+  WORKTREE_ROUND_TIMEOUT_MS,
+  WorktreeProbeCache,
+  digestOf,
+  hostRoundArgv,
+  runProbeRound,
+  singleRecord,
+  worktreeRoundArgv,
+} from './WorktreeProbeBatch.helper.js';
+import type { ProbeRecord } from './WorktreeProbeBatch.helper.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
@@ -118,6 +134,20 @@ export interface GateReceiptReuseWiring {
   readonly port: GateReceiptReusePort;
   readonly toolchainVersions: (executor: CommandExecutorPort, worktreePath: string) => Promise<unknown>;
   readonly declaredEnvironmentDigest: (executor: CommandExecutorPort, worktreePath: string) => Promise<unknown>;
+}
+
+/**
+ * The key of the machine a request runs on. The ssh alias names the machine for both a v2 record and a legacy
+ * one, so it wins; the host name is the key only for a host with no alias (a local one).
+ */
+function hostKeyFor(request: EvaluateGatePredicatesRequest): string {
+  const hostName = request.runner?.hostName;
+  const alias = request.runner?.host;
+  return typeof alias === 'string' && alias.length > 0
+    ? 'alias:' + alias
+    : typeof hostName === 'string' && hostName.length > 0
+      ? 'name:' + hostName
+      : 'legacy';
 }
 
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
@@ -976,6 +1006,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
+  /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
+  private readonly probeCache = new WorktreeProbeCache();
   /** Passing runs in flight by receipt key, so an identical predicate on another lane waits instead of running twice. */
   private readonly inFlight = new Map<string, Promise<GatePredicateResult>>();
 
@@ -1016,16 +1048,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
     const capacity =
       this.maxConcurrentPredicates === undefined ? declared : Math.min(declared, this.maxConcurrentPredicates);
-    const hostName = request.runner?.hostName;
-    // The ssh alias names the machine for both a v2 record and a legacy one, so it wins; the host name is
-    // the key only for a host with no alias (a local one).
-    const alias = request.runner?.host;
-    const id =
-      typeof alias === 'string' && alias.length > 0
-        ? 'alias:' + alias
-        : typeof hostName === 'string' && hostName.length > 0
-          ? 'name:' + hostName
-          : 'legacy';
+    const id = hostKeyFor(request);
     const existing = this.budgets.get(id);
     if (existing !== undefined) {
       existing.reconcile(capacity);
@@ -1434,6 +1457,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return null;
     }
     const read = await budget.run(async () => {
+      if (
+        wiring.toolchainVersions === readGateToolchainVersions &&
+        wiring.declaredEnvironmentDigest === readGateDeclaredEnvironmentDigest
+      ) {
+        // PF1: the stock readers are served by one batched round per worktree and one per host on a cache miss.
+        return readGateReceiptInputsBatched(
+          executor,
+          request.worktreePath,
+          request.candidateHeadSha,
+          hostKeyFor(request),
+          this.probeCache,
+          this.nowMs,
+        );
+      }
       const tree = await this.runGit(executor, request.worktreePath, [
         'rev-parse',
         '--verify',
@@ -2397,5 +2434,166 @@ export async function readGateDeclaredEnvironmentDigest(
       .digest('hex');
   } catch {
     return undefined;
+  }
+}
+
+/** The receipt-key inputs read with the batched probes. Each part is undefined when unreadable (a receipt miss). */
+export interface BatchedReceiptInputs {
+  readonly treeHash: string | undefined;
+  readonly toolchainVersions: GateReceiptToolchainVersions | undefined;
+  readonly declaredEnvironmentDigest: string | undefined;
+}
+
+type ToolVersions = Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>>;
+
+function versionOf(record: ProbeRecord | undefined): string | undefined {
+  if (record === undefined || record.rc !== 0 || record.bytes > BATCH_VERSION_PROBE_MAX_BYTES) {
+    return undefined;
+  }
+  return parseToolchainVersion(record.text);
+}
+
+/**
+ * The same three receipt inputs as the per-call path (candidate tree, toolchain versions, declared
+ * environment digest), from ONE remote round per worktree plus at most one per host on a cold cache.
+ * Worktree values are cached while the key read in the same round matches (the lock files for the
+ * toolchain, HEAD plus the digest of `turbo.json` for its declared names); host values (`node`, the
+ * declared variables) for five minutes. A failure is never cached, and any failure is undefined.
+ * Never throws.
+ */
+export async function readGateReceiptInputsBatched(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  candidateHeadSha: string,
+  hostKey: string,
+  cache: WorktreeProbeCache,
+  nowMs: () => number,
+): Promise<BatchedReceiptInputs> {
+  const unreadable: BatchedReceiptInputs = {
+    treeHash: undefined,
+    toolchainVersions: undefined,
+    declaredEnvironmentDigest: undefined,
+  };
+  try {
+    const records = await runProbeRound(
+      executor,
+      worktreeRoundArgv({
+        worktreePath,
+        receipt: {
+          candidateRevision: candidateHeadSha,
+          lockDigest: cache.expectedLockDigest(worktreePath),
+          turboKey: cache.expectedTurboKey(worktreePath),
+        },
+      }),
+      WORKTREE_ROUND_TAGS,
+      WORKTREE_ROUND_TIMEOUT_MS,
+      worktreePath,
+    );
+    if (records === null) {
+      return unreadable;
+    }
+    const tree = singleRecord(records, 'TR');
+    const treeHash = tree !== undefined && tree.rc === 0 ? tree.text.trim() : undefined;
+
+    // Toolchain (yarn, hexagen, turbo): served from the cache only while the lock digest read now matches it.
+    const lock = digestOf(singleRecord(records, 'LK'));
+    let tools: ToolVersions | undefined;
+    if (singleRecord(records, 'TH') !== undefined) {
+      tools = lock === undefined ? undefined : cache.toolchain(worktreePath, lock);
+    } else {
+      const yarn = versionOf(singleRecord(records, 'YV'));
+      const hexagen = versionOf(singleRecord(records, 'HV'));
+      const turbo = versionOf(singleRecord(records, 'TV'));
+      if (yarn !== undefined && hexagen !== undefined && turbo !== undefined) {
+        tools = { yarn, hexagen, turbo };
+        if (lock !== undefined) {
+          cache.setToolchain(worktreePath, lock, tools);
+        }
+      }
+    }
+
+    // turbo.json's declared names: keyed on HEAD and the digest of the bytes read in the same round.
+    const head = singleRecord(records, 'HD');
+    const turboDigest = digestOf(singleRecord(records, 'TD'));
+    const headSha = head !== undefined && head.rc === 0 ? head.text.trim() : undefined;
+    const turboKey =
+      headSha !== undefined && COMMIT_PATTERN.test(headSha) && turboDigest !== undefined
+        ? headSha + ':' + turboDigest
+        : undefined;
+    let names: readonly string[] | undefined;
+    if (singleRecord(records, 'TX') !== undefined) {
+      names = turboKey === undefined ? undefined : cache.turboNames(worktreePath, turboKey);
+    } else {
+      const turboJson = singleRecord(records, 'TJ');
+      if (turboJson !== undefined && turboJson.rc === 0 && turboJson.bytes <= BATCH_TURBO_JSON_MAX_BYTES) {
+        names = declaredEnvironmentNames(turboJson.text);
+        if (names !== undefined && turboKey !== undefined) {
+          cache.setTurboNames(worktreePath, turboKey, names);
+        }
+      }
+    }
+
+    // Host values: live cache entries first, then one round for whatever is missing.
+    const values = new Map<string, string>();
+    let node = cache.hostValue(hostKey, 'node', nowMs());
+    const missing: string[] = [];
+    for (const name of names ?? []) {
+      const cached = cache.hostValue(hostKey, 'env:' + name, nowMs());
+      if (cached === undefined) {
+        missing.push(name);
+      } else {
+        values.set(name, cached);
+      }
+    }
+    if (node === undefined || missing.length > 0) {
+      const argv = hostRoundArgv(node === undefined, missing);
+      const host =
+        argv === null ? null : await runProbeRound(executor, argv, HOST_ROUND_TAGS, HOST_ROUND_TIMEOUT_MS, worktreePath);
+      if (host !== null) {
+        if (node === undefined) {
+          const nodeVersion = versionOf(singleRecord(host, 'NV'));
+          if (nodeVersion !== undefined) {
+            node = nodeVersion;
+            cache.setHostValue(hostKey, 'node', nodeVersion, nowMs());
+          }
+        }
+        const answers = host.get('EV') ?? [];
+        if (answers.length === missing.length) {
+          missing.forEach((name, index) => {
+            const answer = answers[index];
+            // printenv exits 1 for a variable that is not set: its value is the empty string.
+            if (answer === undefined || (answer.rc !== 0 && answer.rc !== 1)) {
+              return;
+            }
+            if (answer.bytes > BATCH_DECLARED_VALUE_MAX_BYTES) {
+              return;
+            }
+            const value = answer.rc === 1 ? '' : answer.text.replace(/\n$/, '');
+            if (Buffer.byteLength(value, 'utf8') > BATCH_DECLARED_VALUE_MAX_BYTES) {
+              return;
+            }
+            values.set(name, value);
+            cache.setHostValue(hostKey, 'env:' + name, value, nowMs());
+          });
+        }
+      }
+    }
+
+    const toolchainVersions: GateReceiptToolchainVersions | undefined =
+      tools === undefined || node === undefined ? undefined : { node, ...tools };
+    let declaredEnvironmentDigest: string | undefined;
+    if (names !== undefined && names.every((name) => values.has(name))) {
+      declaredEnvironmentDigest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            names,
+            values: Object.fromEntries(names.map((name): [string, string] => [name, values.get(name) ?? ''])),
+          }),
+        )
+        .digest('hex');
+    }
+    return { treeHash, toolchainVersions, declaredEnvironmentDigest };
+  } catch {
+    return unreadable;
   }
 }
