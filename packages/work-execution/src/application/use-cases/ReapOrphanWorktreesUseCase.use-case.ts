@@ -91,6 +91,15 @@ const HELPER_PREFIX_RE = /^(?:brief-main|hand-|salv|review-|h[0-9]+-|doc-|pf|aa|
 const FINISHED_ATTEMPT_STATES: ReadonlySet<string> = new Set(['ended', 'collected', 'cancelled']);
 const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set(LANE_RUN_TERMINAL_STATES as readonly string[]);
 
+/** True when a live run, unfinished attempt or held reservation owns the worktree, by path, name or branch. */
+function ownedByLive(live: LiveSet, worktree: { readonly path: string; readonly name: string; readonly branch: string | null }): boolean {
+  return (
+    live.paths.has(worktree.path) ||
+    live.names.has(worktree.name) ||
+    (worktree.branch !== null && live.names.has(worktree.branch.replace(/^fleet\//, '')))
+  );
+}
+
 class CallTimeoutError extends Error {}
 
 async function withBudget<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -386,7 +395,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         counts.registered += 1;
         if (HELPER_PREFIX_RE.test(worktree.name)) {
           counts.helperPrefixed += 1;
-        } else if (live.value.paths.has(worktree.path) || live.value.names.has(worktree.name)) {
+        } else if (ownedByLive(live.value, worktree)) {
           counts.liveReferenced += 1;
         } else if (worktree.prunable) {
           counts.prunable += 1;
@@ -394,10 +403,6 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           counts.detachedHead += 1;
         } else if (worktree.locked) {
           counts.dirtyOrBusy += 1;
-        } else if (
-          live.value.names.has(worktree.branch.replace(/^fleet\//, ''))
-        ) {
-          counts.liveReferenced += 1;
         } else {
           candidates.push(worktree);
         }
@@ -456,13 +461,19 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
               counts.unknown += 1;
               continue;
             }
-            if (again.value.paths.has(worktree.path) || again.value.names.has(worktree.name)) {
+            if (ownedByLive(again.value, worktree)) {
               counts.liveReferenced += 1;
               continue;
             }
           }
-          const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget);
-          if (decided === 'eligible') {
+          const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget, expired);
+          if (decided === 'timeout') {
+            // An unanswered destructive call may still be running: nothing further is started.
+            return { outcome: 'unknown', reason: 'timeout', removedPaths };
+          }
+          if (decided === 'deferred') {
+            capped = true;
+          } else if (decided === 'eligible') {
             counts.eligible += 1;
             wouldRemove.push(worktree.path);
           } else if (decided === 'removed') {
@@ -798,7 +809,8 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     facts: Facts,
     dryRun: boolean,
     budget: number,
-  ): Promise<'eligible' | 'removed' | 'refused' | 'unknown'> {
+    expired: () => boolean,
+  ): Promise<'eligible' | 'removed' | 'refused' | 'unknown' | 'deferred' | 'timeout'> {
     const workspace = this.deps.workspace as NonNullable<ReapOrphanWorktreesDependencies['workspace']>;
     const recordedHost = hostBlock(clone.hostName);
     const archiveCall = await this.guarded(
@@ -830,6 +842,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     if (!archived || facts.branch === null) {
       return archive.outcome === 'unpublished' ? 'refused' : 'unknown';
     }
+    // The archive may have run past the deadline: no removal starts after it.
+    if (expired()) {
+      return 'deferred';
+    }
     const removeCall = await this.guarded(
       () =>
         (workspace.removeOrphanWorktree as NonNullable<WorkspacePort['removeOrphanWorktree']>).call(workspace, {
@@ -841,10 +857,11 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           expectedLastActivityIso: facts.activityIso,
           recordedHost,
         }),
-      budget,
+      // A removal runs git over ssh and may legitimately outlast an ordinary read.
+      budget * 6,
     );
     if (!removeCall.ok) {
-      return 'unknown';
+      return removeCall.failure === 'timeout' ? 'timeout' : 'unknown';
     }
     const result = snapshotPlainDataRecord(removeCall.value);
     if (result === null) {

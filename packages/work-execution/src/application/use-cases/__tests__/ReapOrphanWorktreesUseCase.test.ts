@@ -344,6 +344,30 @@ describe('ReapOrphanWorktreesUseCase', () => {
     expect(broken.removeCalls).toEqual([]);
   });
 
+  it('keeps a worktree whose branch a live run names, at the re-read too, and starts no removal after the deadline passed during the archive', async () => {
+    const branchRun = { runId: RUN_LIVE, attemptIds: [], branchName: 'fleet/some-branch' };
+    const byBranch = harness({ worktrees: [wt('xa1111', { branch: 'fleet/some-branch' })], runs: [branchRun] });
+    expect(completed(await byBranch.useCase.reapOrphanWorktrees({ dryRun: false })).counts).toMatchObject({ liveReferenced: 1, removed: 0 });
+    let reads = 0;
+    const late = harness({ worktrees: [wt('xa1111', { branch: 'fleet/late-branch' })] });
+    (late.useCase as unknown as { deps: { runRepo: { list: () => Promise<unknown> } } }).deps.runRepo.list = async () => {
+      reads += 1;
+      return reads >= 2 ? [{ runId: RUN_LIVE, attemptIds: [], branchName: 'fleet/late-branch' }] : [];
+    };
+    expect(completed(await late.useCase.reapOrphanWorktrees({ dryRun: false })).counts).toMatchObject({ liveReferenced: 1, removed: 0 });
+    expect(late.removeCalls).toEqual([]);
+    const slowArchive = harness({
+      worktrees: [wt('xa1111')],
+      archive: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return { outcome: 'published' };
+      },
+    });
+    const result = completed(await slowArchive.useCase.reapOrphanWorktrees({ dryRun: false, deadlineAtMs: Date.now() + 15 }));
+    expect(result).toMatchObject({ capped: true, removedPaths: [] });
+    expect(slowArchive.removeCalls).toEqual([]);
+  });
+
   it('an already expired deadline makes no outbound call at all', async () => {
     const h = harness({ worktrees: [wt('xa1111')] });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false, deadlineAtMs: Date.now() - 1 }));
@@ -457,8 +481,10 @@ describe('ReapOrphanWorktreesUseCase', () => {
     const archive = harness({ worktrees: [wt('xa1111')], storeCallTimeoutMs: 5, archive: never });
     expect(completed(await archive.useCase.reapOrphanWorktrees({ dryRun: false })).counts).toMatchObject({ unknown: 1, removed: 0 });
     expect(archive.removeCalls).toEqual([]);
-    const remove = harness({ worktrees: [wt('xa1111')], storeCallTimeoutMs: 5, remove: never });
-    expect(completed(await remove.useCase.reapOrphanWorktrees({ dryRun: false })).counts).toMatchObject({ unknown: 1, removed: 0 });
+    // A removal that never answered may still be running: the pass stops and starts nothing further.
+    const remove = harness({ worktrees: [wt('xa1111'), wt('xb2222')], storeCallTimeoutMs: 5, remove: never });
+    expect(await remove.useCase.reapOrphanWorktrees({ dryRun: false })).toEqual({ outcome: 'unknown', reason: 'timeout', removedPaths: [] });
+    expect(remove.removeCalls).toHaveLength(1);
   });
 
   it('fails closed on failed, empty, or unparseable workspace commands', async () => {
