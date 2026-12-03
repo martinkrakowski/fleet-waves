@@ -81,14 +81,16 @@ export async function manifestVerdictOf(
 export async function collectionFactOf(
   latest: AttemptRecord,
   prior: AttemptRecord | null,
-  artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  artifactPort: AdvanceLaneRunDependencies['artifactPort'] | null,
 ): Promise<LaneRunAttemptFact['collection']> {
   if (latest.state !== 'collected' || latest.artifacts === null) {
     return null;
   }
   return {
     commits: latest.artifacts.commitsSinceBase.length,
-    manifest: await manifestVerdictOf(latest, artifactPort),
+    // PF8: a null port skips the remote verify (parked run, no pending intent):
+    // the verdict reads `missing`, which no parked-state rule consults.
+    manifest: artifactPort === null ? 'missing' : await manifestVerdictOf(latest, artifactPort),
     // A fix attempt collected at its prior's head made no change: never park on a guess,
     // so a missing prior (null) reads false.
     headUnchanged:
@@ -106,7 +108,7 @@ export async function attemptFactOf(
   latestId: string,
   latest: AttemptRecord | null,
   prior: AttemptRecord | null,
-  artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  artifactPort: AdvanceLaneRunDependencies['artifactPort'] | null,
   deadlineIso: string | null,
 ): Promise<LaneRunAttemptFact> {
   const placement = laneRunAttemptPlacement(entries, record.runId, latestId);
@@ -226,7 +228,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
           latest !== null && latest.priorAttemptId !== null
             ? await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId)
             : null,
-          ctx.deps.artifactPort,
+          // PF8: a parked run with a pending intent keeps the verify: G3a
+          // reconciles an unread gate intent in any state, and its pre-check
+          // reads the verdict.
+          state !== 'parked' || laneRunJournalPendingIntent(entries, record.runId) !== null
+            ? ctx.deps.artifactPort
+            : null,
           deadlineIso,
         );
 
