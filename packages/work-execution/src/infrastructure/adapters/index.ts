@@ -62,6 +62,7 @@ export * from "./GhReviewThreadHelperAdapter.adapter.js";
 export * from "./GitMirrorPatchIdentityAdapter.adapter.js";
 export * from "./GitMirrorReceiptCarryEvidenceAdapter.adapter.js";
 export * from "./HeldWorkOrderRepositoryAdapter.adapter.js";
+export * from "./HostdExecutor.adapter.js";
 export * from "./HostPressureAdapter.adapter.js";
 export * from "./HostPressureParser.helper.js";
 export * from "./InMemoryReaperFindingRepositoryAdapter.adapter.js";
