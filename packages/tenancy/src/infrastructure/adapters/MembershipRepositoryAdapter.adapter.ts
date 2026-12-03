@@ -42,12 +42,14 @@ import {
 import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
+  decideCasRevision,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
   withFileLock,
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { isNonNegativeSafeInteger, isProxy } from './adapter-guards.js';
 
 /** The schema-version policy of `membership.json` (Q5a/Q5b). */
 export const MEMBERSHIP_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('membership.json', {
@@ -84,19 +86,6 @@ export class UnsafeMembershipFileNameError extends Error {
     super(`MembershipRepositoryAdapter refuses the state file name: ${reason}`);
     this.name = 'UnsafeMembershipFileNameError';
   }
-}
-
-function isProxy(value: unknown): boolean {
-  return types.isProxy(value as object);
-}
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER
-  );
 }
 
 /**
@@ -319,33 +308,39 @@ export class MembershipRepositoryAdapter implements MembershipRepositoryPort {
   ): MembershipApplyResult {
     const stored = this.inMemoryMemberships.get(organizationId);
     const current = stored ?? { revision: 0, members: [] as readonly MembershipRecord[] };
-    if (current.revision !== expectedRevision) {
-      return {
-        outcome: 'stale-revision',
-        expectedRevision,
-        actualRevision: current.revision,
-      };
+    // An absent key reads as revision 0 and there is no create path, so the
+    // shared decision can only refuse with stale-revision or (via the
+    // overflow guard) revision-overflow here.
+    const cas = decideCasRevision({
+      create: false,
+      storedRevision: current.revision,
+      expectedRevision,
+      overflowGuard: true,
+    });
+    if (cas.status === 'refused') {
+      if (cas.reason === 'stale-revision') {
+        return {
+          outcome: 'stale-revision',
+          expectedRevision,
+          actualRevision: cas.actualRevision ?? current.revision,
+        };
+      }
+      return invalidRecord(cas.reason);
     }
-    if (expectedRevision === Number.MAX_SAFE_INTEGER) {
-      // Overflow guard: the next revision would leave the safe-integer range
-      // and be persisted but rejected on read. Refused only on a matching
-      // revision, so a mismatch still reports stale-revision. Cost bound: O(1).
-      return invalidRecord('revision-overflow');
+    const decided = decideMembershipChange(current.members, change, nowIso);
+    if (!decided.ok) {
+      return { outcome: 'refused', reason: decided.reason };
     }
-    const decision = decideMembershipChange(current.members, change, nowIso);
-    if (!decision.ok) {
-      return { outcome: 'refused', reason: decision.reason };
-    }
-    const revision = expectedRevision + 1;
+    const revision = cas.nextRevision;
     // Store copies so a caller retaining a mutable alias cannot change the
     // stored list without going through the store.
-    const storedMembers = freshMembers(decision.members);
+    const storedMembers = freshMembers(decided.members);
     this.inMemoryMemberships.set(organizationId, { organizationId, revision, members: storedMembers });
     return {
       outcome: 'saved',
       revision,
       members: freshMembers(storedMembers),
-      ...changedMemberKey(decision.members, change),
+      ...changedMemberKey(decided.members, change),
     };
   }
 
@@ -364,26 +359,33 @@ export class MembershipRepositoryAdapter implements MembershipRepositoryPort {
         const records = await this.readMembershipsFromDisk(true);
         const stored = records.get(organizationId);
         const current = stored ?? { revision: 0, members: [] as readonly MembershipRecord[] };
-        if (current.revision !== expectedRevision) {
-          outcome = {
-            outcome: 'stale-revision',
-            expectedRevision,
-            actualRevision: current.revision,
-          };
+        // An absent key reads as revision 0 and there is no create path —
+        // see writeInMemory for the outcome mapping.
+        const cas = decideCasRevision({
+          create: false,
+          storedRevision: current.revision,
+          expectedRevision,
+          overflowGuard: true,
+        });
+        if (cas.status === 'refused') {
+          if (cas.reason === 'stale-revision') {
+            outcome = {
+              outcome: 'stale-revision',
+              expectedRevision,
+              actualRevision: cas.actualRevision ?? current.revision,
+            };
+            return;
+          }
+          outcome = invalidRecord(cas.reason);
           return;
         }
-        if (expectedRevision === Number.MAX_SAFE_INTEGER) {
-          // Overflow guard: see writeInMemory; refused before touching disk.
-          outcome = invalidRecord('revision-overflow');
+        const decided = decideMembershipChange(current.members, change, nowIso);
+        if (!decided.ok) {
+          outcome = { outcome: 'refused', reason: decided.reason };
           return;
         }
-        const decision = decideMembershipChange(current.members, change, nowIso);
-        if (!decision.ok) {
-          outcome = { outcome: 'refused', reason: decision.reason };
-          return;
-        }
-        const revision = expectedRevision + 1;
-        const storedMembers = freshMembers(decision.members);
+        const revision = cas.nextRevision;
+        const storedMembers = freshMembers(decided.members);
         const next = new Map(records);
         next.set(organizationId, { organizationId, revision, members: storedMembers });
         const payload = [...next.values()].map((item) => ({
@@ -397,7 +399,7 @@ export class MembershipRepositoryAdapter implements MembershipRepositoryPort {
           outcome: 'saved',
           revision,
           members: freshMembers(storedMembers),
-          ...changedMemberKey(decision.members, change),
+          ...changedMemberKey(decided.members, change),
         };
       },
       { timeoutMs: this.lockTimeoutMs },

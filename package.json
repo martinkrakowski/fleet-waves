@@ -1,6 +1,6 @@
 {
   "name": "fleet",
-  "license": "MIT",
+  "license": "FSL-1.1-ALv2",
   "private": true,
   "type": "module",
   "packageManager": "yarn@4.12.0",
@@ -21,6 +21,9 @@
     "sync:check": "hexagen sync --check --allow-dirty",
     "lint:arch": "hexagen arch validate",
     "check:hostile-input": "node scripts/check-hostile-input-ratchet.mjs",
+    "check:model-family-fixtures": "sh scripts/check-model-family-fixtures.sh",
+    "check:turbo-env": "node scripts/check-turbo-env.mjs",
+    "test:e2e": "FLEET_E2E_SSH=1 sh tests/e2e-ssh-fixture.test.sh && cd apps/cli && FLEET_E2E_SSH=1 ../../node_modules/.bin/vitest run src/__tests__/e2e/",
     "format": "prettier --write \"**/*.{ts,tsx,json,yaml,md}\""
   },
   "devDependencies": {
@@ -34,6 +37,8 @@
   },
   "resolutions": {
     "cli-truncate@npm:^6.0.0": "6.1.1",
-    "es-toolkit@npm:^1.52.0": "1.52.0"
+    "es-toolkit@npm:^1.52.0": "1.52.0",
+    "cross-spawn@npm:^7.0.5": "7.1.0",
+    "cross-spawn@npm:^7.0.6": "7.1.0"
   }
 }

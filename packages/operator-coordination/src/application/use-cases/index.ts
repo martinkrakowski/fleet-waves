@@ -22,6 +22,7 @@ export * from "./ListOwnerItemsUseCase.use-case.js";
 export * from "./ListOwnerQuestionsUseCase.use-case.js";
 export * from "./ListProjectProfilesUseCase.use-case.js";
 export * from "./NotifyOwnerUseCase.use-case.js";
+export * from "./orchestrator-request-notices.js";
 export * from "./policy-grant-cancel.js";
 export * from "./profile-write-checks.js";
 export * from "./PublishProjectObservationUseCase.use-case.js";

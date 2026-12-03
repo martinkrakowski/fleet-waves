@@ -163,7 +163,9 @@ describe('coordination sign-decision (KEY1a)', () => {
 
     // The same preview prints the optional details a request carries: a
     // standing shadow import grant binds a repository and a capped expiry.
-    const expiresAtIso = '2026-12-01T00:00:00.000Z';
+    // Relative to the real clock: a fixed date stopped working the day it passed (2026-12-01). The expiry cap is
+    // days, so seven days ahead stays inside it.
+    const expiresAtIso = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
     const shadow = await runCoordination(
       runtime,
       [

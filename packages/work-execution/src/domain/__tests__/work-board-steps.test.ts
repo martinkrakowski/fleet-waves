@@ -477,12 +477,13 @@ describe('S3.3 linked PR step', () => {
 describe('S3.4 declaration step', () => {
   it('a live declaration is declared, not observed', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' }],
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.step).toEqual({
       kind: 'declared',
       step: 'code-review',
+      outcome: null,
       seatRole: 'review',
       model: 'model-r',
       declaredAtIso: '2026-10-27T09:30:00.000Z',
@@ -492,12 +493,60 @@ describe('S3.4 declaration step', () => {
 
   it('a lapsed declaration shows state unknown and stays in-flight', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T08:29:00.000Z' }],
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T08:29:00.000Z', outcome: null }],
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.placement).toBe('in-flight');
     expect(a1?.step?.kind).toBe('declaration-lapsed');
     expect(a1?.stepText).toBe('state unknown (declaration lapsed)');
+  });
+
+  it('a declaration with an outcome renders the outcome token in the step text', () => {
+    const board = boardOf({
+      declarations: [{ lane: A1, step: 'brief', seatRole: 'author', model: 'model-a', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: 'reviewed' }],
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.step).toEqual({
+      kind: 'declared',
+      step: 'brief',
+      outcome: 'reviewed',
+      seatRole: 'author',
+      model: 'model-a',
+      declaredAtIso: '2026-10-27T09:30:00.000Z',
+    });
+    expect(a1?.stepText).toBe('declared, not observed: brief (reviewed) as of 2026-10-27T09:30:00.000Z');
+  });
+
+  it('the brief, train and pr steps are declared, not observed, and clear no guard', () => {
+    for (const [step, outcome] of [['brief', 'written'], ['train', 'at-head'], ['pr', 'opened']] as const) {
+      const board = boardOf({
+        declarations: [{ lane: A1, step, seatRole: 'builder', model: 'model-e', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome }],
+      });
+      const a1 = board.lanes.find((l) => l.key === A1_KEY);
+      expect(a1?.step?.kind).toBe('declared');
+      if (a1?.step?.kind !== 'declared') return;
+      expect(a1.step.step).toBe(step);
+      expect(a1.step.outcome).toBe(outcome);
+      expect(a1.stepText).toBe(`declared, not observed: ${step} (${outcome}) as of 2026-10-27T09:30:00.000Z`);
+      expect(a1.waitsOn).toEqual([]);
+    }
+  });
+
+  it('a declaration with an unknown step or disallowed outcome (a newer writer) renders no guessed step', () => {
+    const unknownStep = boardOf({
+      declarations: [{ lane: A1, step: 'merge' as unknown as 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
+    });
+    const unknownOutcome = boardOf({
+      declarations: [{ lane: A1, step: 'brief', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: 'shipped' }],
+    });
+    const disallowedOutcome = boardOf({
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: 'reviewed' }],
+    });
+    for (const board of [unknownStep, unknownOutcome, disallowedOutcome]) {
+      const a1 = board.lanes.find((l) => l.key === A1_KEY);
+      expect(a1?.step).toBeNull();
+      expect(a1?.badges.some((badge) => badge.kind === 'declaration')).toBe(false);
+    }
   });
 });
 
@@ -541,7 +590,8 @@ describe('S4 step text', () => {
       kind: 'pr-merge-not-observed',
       pr: { repository: REPO, number: 7, state: 'not-read', source: 'none', asOfIso: null, ciState: null, title: null, stale: false },
     })).toBe('linked PR #7: merge not yet observed');
-    expect(boardStepText({ kind: 'declared', step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' })).toBe('declared, not observed: code-review as of 2026-10-27T09:30:00.000Z');
+    expect(boardStepText({ kind: 'declared', step: 'code-review', outcome: null, seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' })).toBe('declared, not observed: code-review as of 2026-10-27T09:30:00.000Z');
+    expect(boardStepText({ kind: 'declared', step: 'brief', outcome: 'reviewed', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' })).toBe('declared, not observed: brief (reviewed) as of 2026-10-27T09:30:00.000Z');
     expect(boardStepText({ kind: 'declaration-lapsed', declaredAtIso: '2026-10-27T08:29:00.000Z' })).toBe('state unknown (declaration lapsed)');
     expect(boardStepText({
       kind: 'dropped-after-start',
@@ -578,7 +628,7 @@ describe('S5/S6 seat, round, PR list and review counts', () => {
 
   it('seat comes from a declaration and round is null', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' }],
+      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.seat).toEqual({ role: 'review', model: 'model-r', source: 'declaration' });
@@ -737,7 +787,7 @@ describe('S7 badges', () => {
       workOrders: [wo('wo-example-1')],
       attempts: [attempt('attempt-example-1', { createdAtIso: '2026-10-27T08:00:00.000Z' })],
       links: [link(7)],
-      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' }],
+      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'review', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
       forgeObservations: [forgeObs([openPr(7)])],
       ownerItems: [item('item-example-1', { kind: 'backup', subject: 'backup', refs: [refLane('A1')] })],
       linkConflicts: [conflict(7)],
@@ -746,6 +796,22 @@ describe('S7 badges', () => {
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     const kinds = a1?.badges.map((b) => b.kind) ?? [];
     expect(kinds).toEqual(['pr', 'owner-item', 'link-conflict', 'merge-integrity', 'declaration']);
+  });
+
+  it('the declaration badge carries the declaration outcome token', () => {
+    const board = boardOf({
+      workOrders: [wo('wo-example-1')],
+      attempts: [attempt('attempt-example-1', { createdAtIso: '2026-10-27T08:00:00.000Z' })],
+      declarations: [{ lane: A1, step: 'brief', seatRole: 'author', model: 'model-a', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: 'reviewed' }],
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.badges.find((b) => b.kind === 'declaration')).toEqual({
+      kind: 'declaration',
+      step: 'brief',
+      outcome: 'reviewed',
+      declaredAtIso: '2026-10-27T09:30:00.000Z',
+      lapsed: false,
+    });
   });
 });
 
@@ -795,7 +861,7 @@ describe('S4 rendered times (WB2a-2 fix 1)', () => {
 
   it('a parseable non-ISO declaredAtIso renders from its parsed milliseconds', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: BIDI_AS_OF }],
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: BIDI_AS_OF, outcome: null }],
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.stepText).toBe('declared, not observed: code-review as of 2026-10-27T09:30:00.000Z');
@@ -803,7 +869,7 @@ describe('S4 rendered times (WB2a-2 fix 1)', () => {
   });
 
   it('an unparseable declaredAtIso renders "an unreadable time"', () => {
-    expect(boardStepText({ kind: 'declared', step: 'code-review', seatRole: 'review', model: 'model-r', declaredAtIso: 'not a time' }))
+    expect(boardStepText({ kind: 'declared', step: 'code-review', outcome: null, seatRole: 'review', model: 'model-r', declaredAtIso: 'not a time' }))
       .toBe('declared, not observed: code-review as of an unreadable time');
   });
 });
@@ -831,7 +897,7 @@ describe('S5 seat plain text (WB2a-2 fix 1)', () => {
     expect(b1?.badges.find((b) => b.kind === 'attempt-running')).toMatchObject({ attemptId: 'attempt-example-1', seatRole: 'first-pass', model: 'Unnamed seat' });
 
     const declaredBoard = boardOf({
-      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: BIDI_MODEL, declaredAtIso: '2026-10-27T09:30:00.000Z' }],
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review', model: BIDI_MODEL, declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
     });
     const d1 = declaredBoard.lanes.find((l) => l.key === A1_KEY);
     expect(d1?.step).toMatchObject({ kind: 'declared', model: 'Unnamed seat' });
@@ -840,7 +906,7 @@ describe('S5 seat plain text (WB2a-2 fix 1)', () => {
 
   it('a role that is not plain text becomes unknown role, never null', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review\u202E', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z' }],
+      declarations: [{ lane: A1, step: 'code-review', seatRole: 'review\u202E', model: 'model-r', declaredAtIso: '2026-10-27T09:30:00.000Z', outcome: null }],
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.step).toMatchObject({ kind: 'declared', seatRole: 'unknown role' });

@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-11-02_feature-progress-view",
+  "revision": 1,
+  "doc": "docs/planning/2026-11-02_feature-progress-view-plan.md",
+  "featureSet": {
+    "id": "feature-progress",
+    "title": "Feature progress"
+  },
+  "lanes": [
+    {
+      "laneId": "PV1",
+      "scope": "Sidecar featureSet, rollupOf, validation and caps",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-27_work-board/WB1a",
+        "2026-10-27_work-board/WB1b"
+      ]
+    },
+    {
+      "laneId": "PV2",
+      "scope": "deriveFeatureProgress: the numbers of section 3, including every \"not read\" and \"no units\" case",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "PV1",
+        "2026-10-27_work-board/WB2a"
+      ]
+    },
+    {
+      "laneId": "PV3",
+      "scope": "ReadFeatureProgressUseCase and GET /v1/progress with its route snapshot",
+      "packages": [
+        "work-execution",
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "PV2",
+        "2026-10-27_work-board/WB6"
+      ]
+    },
+    {
+      "laneId": "PV4",
+      "scope": "fleet-v2 progress",
+      "packages": [
+        "cli"
+      ],
+      "tier": 1,
+      "after": [
+        "PV3"
+      ]
+    },
+    {
+      "laneId": "PV5",
+      "scope": "/progress page and its empty, stale and not-read states",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "PV3"
+      ]
+    },
+    {
+      "laneId": "PV6",
+      "scope": "plan backfill-links",
+      "packages": [
+        "cli",
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-27_work-board/WB7a"
+      ]
+    },
+    {
+      "laneId": "PV7",
+      "scope": "Sidecars and accepted links for the open plans",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": [
+        "PV1",
+        "PV6"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D-PV1",
+      "question": "Weighting",
+      "default": "Lane count, with counts always shown",
+      "state": "open"
+    },
+    {
+      "id": "D-PV2",
+      "question": "Does in-flight work count partly?",
+      "default": "No, only merged counts",
+      "state": "open"
+    },
+    {
+      "id": "D-PV3",
+      "question": "Scope of a percentage",
+      "default": "The lanes planned today, so it can go down when a plan grows",
+      "state": "open"
+    },
+    {
+      "id": "D-PV4",
+      "question": "Who assigns feature sets",
+      "default": "The plan's author, in the sidecar",
+      "state": "open"
+    }
+  ]
+}

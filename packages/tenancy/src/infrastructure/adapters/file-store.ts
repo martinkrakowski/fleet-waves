@@ -1035,6 +1035,59 @@ export function sameStoreBytes(left: Buffer | null, right: Buffer | null): boole
   return left.equals(right);
 }
 
+/**
+ * The neutral revision decision of one compare-and-swap write attempt, shared
+ * by the repository adapters' in-memory and on-disk write paths. `undefined`
+ * `storedRevision` means the store key is absent. A create refuses with
+ * `already-exists` when the key exists and stores at revision 0; a save
+ * refuses with `not-found` when the key is absent, with `stale-revision`
+ * (carrying the actual revision) on a mismatch, and — only when
+ * `overflowGuard` is set — with `revision-overflow` when the stored revision
+ * equals `Number.MAX_SAFE_INTEGER` (the next revision would leave the
+ * safe-integer range and be persisted but rejected on read; the guard is
+ * checked after the mismatch so a mismatched save still reports
+ * stale-revision). Pure and O(1); every adapter builds its own outcome shape
+ * from this decision so each store's refusal semantics stay its own.
+ */
+export type CasRevisionDecision =
+  | { readonly status: 'ok'; readonly nextRevision: number }
+  | {
+      readonly status: 'refused';
+      readonly reason: 'already-exists' | 'not-found' | 'stale-revision' | 'revision-overflow';
+      readonly actualRevision?: number;
+    };
+
+export function decideCasRevision(options: {
+  /** True for a create (store only when the key is absent, at revision 0). */
+  readonly create: boolean;
+  /** The stored revision, or `undefined` when the store key is absent. */
+  readonly storedRevision: number | undefined;
+  readonly expectedRevision: number;
+  /** Refuse a save at `Number.MAX_SAFE_INTEGER` instead of storing `expectedRevision + 1`. */
+  readonly overflowGuard: boolean;
+}): CasRevisionDecision {
+  if (options.create) {
+    if (options.storedRevision !== undefined) {
+      return { status: 'refused', reason: 'already-exists' };
+    }
+    return { status: 'ok', nextRevision: 0 };
+  }
+  if (options.storedRevision === undefined) {
+    return { status: 'refused', reason: 'not-found' };
+  }
+  if (options.storedRevision !== options.expectedRevision) {
+    return {
+      status: 'refused',
+      reason: 'stale-revision',
+      actualRevision: options.storedRevision,
+    };
+  }
+  if (options.overflowGuard && options.expectedRevision === Number.MAX_SAFE_INTEGER) {
+    return { status: 'refused', reason: 'revision-overflow' };
+  }
+  return { status: 'ok', nextRevision: options.expectedRevision + 1 };
+}
+
 function errorCodeOf(error: unknown): string {
   if (
     typeof error === 'object' &&

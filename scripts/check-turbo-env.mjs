@@ -49,6 +49,17 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Lane Doctor operator configuration, read once at the sentinel CLI boundary; no build or test output depends on them.
+  "FLEET_DOCTOR_IMPLEMENTER_MODELS",
+  "FLEET_DOCTOR_MODEL",
+  "FLEET_DOCTOR_NTFY_ENDPOINT",
+  // Operator probe configuration for `fleet-v2 sentinel invariants` (apps/cli/src/sentinel.ts): read once at the CLI
+  // boundary to locate the worktree clone and filesystem; they change no build or test output, so they are not task inputs.
+  "FLEET_SENTINEL_DRIVER_UNIT",
+  "FLEET_SENTINEL_GATE_HOST",
+  "FLEET_SENTINEL_WORKTREE_CLONE",
+  "FLEET_SENTINEL_WORKTREE_FS",
+  "FLEET_SENTINEL_WORKTREE_LIMIT",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
@@ -65,6 +76,9 @@ const RUNTIME_ONLY = new Set([
   // result depends on the ambient value, because every test that reads them sets them itself.
   "FLEET_REVIEW_API_BASE_URL",
   "FLEET_REVIEW_API_SCHEMA",
+  // Opt-in switch for the gated peak-RSS suite in status-memory-budget.test.ts (SB1): set by hand when
+  // running vitest directly; it only enables extra tests, so no task result depends on it. SB7 may declare it.
+  "FLEET_STATUS_BUDGET",
   "FLEET_API_ALLOWED_ORIGINS",
   "FLEET_API_ALLOW_REMOTE",
   "FLEET_TELEMETRY_ENDPOINT",
@@ -79,6 +93,14 @@ const RUNTIME_ONLY = new Set([
   "FLEET_PR_TITLE",
   "FLEET_PR_BODY",
   "FLEET_PR_DELETE_BRANCH",
+  // The setup-mode API's runtime switches and listener address: read by the API
+  // composition root at runtime only; no task's result depends on the ambient
+  // value, because setup mode is started by an operator, never by a task.
+  "FLEET_SETUP_MODE",
+  "FLEET_DEPLOYMENT",
+  "NITRO_PORT",
+  "PORT",
+  "NITRO_UNIX_SOCKET",
   // The runner tunnel, read by the runner adapters and bin/ocm-run at runtime.
   "OCM_HOST",
   "OCM_REMOTE_PORT",
@@ -117,6 +139,8 @@ const RUNTIME_ONLY = new Set([
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never
 // hashed and never passed into a task. Code reads them only at runtime; tests plant fakes.
 const CREDENTIAL = new Set([
+  // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
+  "FLEET_DOCTOR_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",
   "GH_ENTERPRISE_TOKEN",
   "GITHUB_ENTERPRISE_TOKEN",
@@ -126,6 +150,9 @@ const CREDENTIAL = new Set([
   "OPENROUTER_API_KEY",
   "OPENCODE_AUTH_FILE",
   "FLEET_API_TOKEN_FILE",
+  // The setup-mode token file: read once by the API bootstrap at runtime and
+  // scrubbed from the environment; never passed into a task.
+  "FLEET_SETUP_TOKEN_FILE",
   "FLEET_TELEMETRY_TOKEN_FILE",
   "FLEET_CONDUCTOR_WAKE_TOKEN_FILE",
   "FLEET_TEST_SECRET",

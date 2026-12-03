@@ -190,7 +190,7 @@ interface Harness {
 
 async function makeHarness(): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const reviewRequests: ReviewRequest[] = [];
   let verdictOf: (request: ReviewRequest) => 'passed' | 'unknown' = () => 'unknown';

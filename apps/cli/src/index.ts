@@ -11,7 +11,16 @@
 
 import { resolve } from 'node:path';
 
-import { resolveInstallationHostForRole } from '@fleet/work-execution';
+import {
+  ContainerDiskQuotaAdapter,
+  executorForHost,
+  isSafeSshHost,
+  resolveInstallationHostForRole,
+  sshArgvFor,
+  type CommandExecutorPort,
+  type CommandRunResult,
+  type ContainerDiskQuotaPort,
+} from '@fleet/work-execution';
 
 import {
   loadInstallation,
@@ -28,7 +37,9 @@ import {
   boundDoctorDetail,
   createNodeDoctorExecutor,
   createNodeDoctorProbes,
+  DISK_QUOTA_MIN_HEADROOM,
   doctorExitCode,
+  evaluateDiskQuotaHeadroom,
   probeHost,
   runDoctor,
 } from '@fleet/onboarding';
@@ -43,10 +54,18 @@ import { seatsCommand, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
 import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
+import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
-import { conductorCommand, type ConductorCliOptions } from './conductor.js';
+import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
+import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
+import {
+  orchestratorCommand,
+  orchestratorHelpRequested,
+  ORCHESTRATOR_HELP,
+  type OrchestratorCliOptions,
+} from './orchestrator.js';
 import { killallCommand, type KillallCliOptions } from './commands/killall.js';
 import { reportCommand, type ReportCliOptions } from './report.js';
 import {
@@ -67,13 +86,13 @@ import { knowledgeCommands } from './commands/knowledge.js';
 import { coordinationCommands } from './commands/coordination.js';
 import { ownerKeyCommand } from './commands/owner-key.js';
 import { questionsCommands } from './commands/questions.js';
-import { ownerItemsCommands } from './commands/owner-items.js';
+import { ownerItemsCommands, withdrawOwnerItem, type OwnerItemsCliOptions } from './commands/owner-items.js';
 import { mergeCommands } from './merge.js';
 import { relaunchCommands } from './relaunch.js';
 import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { laneCommand } from './commands/lane.js';
-import { tuiCommand } from './tui/command.js';
+import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 
 export { resolveRunnerSettings };
 
@@ -335,6 +354,17 @@ export interface DoctorCliOptions {
    * leftover-forward check); the node doctor executor composes when omitted.
    */
   readonly hostProbeExecutor?: HostProbeExecutor;
+  /**
+   * Container disk-quota port for the `container-disk-quota` line of a
+   * lane-runner host that declares a container (AB-OP1B); the adapter over
+   * the probe executor composes when omitted.
+   */
+  readonly containerDiskQuota?: ContainerDiskQuotaPort;
+  /**
+   * Minimum free fraction of the container's root quota; absent means
+   * `DISK_QUOTA_MIN_HEADROOM` (10%) from @fleet/onboarding.
+   */
+  readonly diskQuotaMinHeadroom?: number;
   /** The resolved state directory; when set, doctor adds one state-files line. */
   readonly stateDir?: string;
 }
@@ -487,6 +517,153 @@ async function unownedForwardLine(
 }
 
 /**
+ * A non-negative safe integer read as an own data property of a plain
+ * non-array record; a getter is refused, never invoked. `undefined` on
+ * anything else, without throwing (AB-OP1B).
+ */
+function ownNonNegativeSafeInteger(source: unknown, key: string): number | undefined {
+  try {
+    if (typeof source !== 'object' || source === null || Array.isArray(source)) {
+      return undefined;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined || !('value' in descriptor) || 'get' in descriptor || 'set' in descriptor) {
+      return undefined;
+    }
+    const value = descriptor.value;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      return undefined;
+    }
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The byte counts of a `ok` container-quota result, own data descriptors only. */
+function readQuotaResultNumbers(result: unknown): { readonly usedBytes: number; readonly totalBytes: number } | undefined {
+  try {
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+      return undefined;
+    }
+    const proto: unknown = Object.getPrototypeOf(result);
+    if (proto !== Object.prototype && proto !== null) {
+      return undefined;
+    }
+    const outcomeDescriptor = Object.getOwnPropertyDescriptor(result, 'outcome');
+    if (outcomeDescriptor === undefined || !('value' in outcomeDescriptor) || outcomeDescriptor.value !== 'ok') {
+      return undefined;
+    }
+    const usedBytes = ownNonNegativeSafeInteger(result, 'usedBytes');
+    const totalBytes = ownNonNegativeSafeInteger(result, 'totalBytes');
+    if (usedBytes === undefined || totalBytes === undefined || totalBytes <= 0 || usedBytes > totalBytes) {
+      return undefined;
+    }
+    return { usedBytes, totalBytes };
+  } catch {
+    return undefined;
+  }
+}
+
+/** GiB, one decimal, from a byte count. */
+function gib(bytes: number): string {
+  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
+}
+
+/**
+ * The `container-disk-quota` line of a lane-runner host (AB-OP1B): the
+ * declared container's root quota headroom, read on the parent host through
+ * the injected port. A host with no declared container is `not-checked` and
+ * passes; every unreadable, malformed or hostile state is `quota-unknown`;
+ * only a readable low value fails. Details carry numbers only — raw command
+ * output never reaches a detail line.
+ */
+async function containerDiskQuotaLine(
+  hostName: string,
+  hostEntry: HostSection,
+  options: DoctorCliOptions,
+): Promise<DoctorLine> {
+  const container = hostEntry.container;
+  if (container === undefined) {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'PASS', detail: 'not-checked' };
+  }
+  // The port is read through its own data descriptor inside try/catch, so a
+  // getter on `options.containerDiskQuota` is refused without ever running.
+  let port: ContainerDiskQuotaPort | undefined;
+  let supplied = false;
+  let minHeadroom: unknown = DISK_QUOTA_MIN_HEADROOM;
+  try {
+    const portDescriptor = Object.getOwnPropertyDescriptor(options, 'containerDiskQuota');
+    if (portDescriptor !== undefined) {
+      supplied = !('value' in portDescriptor) || portDescriptor.value !== undefined;
+      const candidate = 'value' in portDescriptor ? portDescriptor.value : undefined;
+      if (typeof candidate === 'object' && candidate !== null) {
+        const method = Object.getOwnPropertyDescriptor(candidate, 'readContainerDiskQuota');
+        port =
+          method !== undefined && 'value' in method && typeof method.value === 'function'
+            ? (candidate as ContainerDiskQuotaPort)
+            : undefined;
+      }
+    }
+    const minDescriptor = Object.getOwnPropertyDescriptor(options, 'diskQuotaMinHeadroom');
+    if (minDescriptor !== undefined) {
+      minHeadroom = 'value' in minDescriptor ? (minDescriptor.value ?? DISK_QUOTA_MIN_HEADROOM) : Number.NaN;
+    }
+  } catch {
+    port = undefined;
+    supplied = true;
+    minHeadroom = Number.NaN;
+  }
+  let result: unknown;
+  try {
+    if (port === undefined && !supplied) {
+      const executor =
+        options.hostProbeExecutor !== undefined
+          ? hostProbeContainerExecutor(hostEntry, options.hostProbeExecutor)
+          : executorForHost(hostEntry);
+      port = new ContainerDiskQuotaAdapter({ executor });
+    }
+    result = port === undefined ? undefined : await port.readContainerDiskQuota({ instanceName: container });
+  } catch {
+    result = undefined;
+  }
+  const evaluated = evaluateDiskQuotaHeadroom(readQuotaResultNumbers(result), minHeadroom as number);
+  if (evaluated.status === 'UNKNOWN') {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'UNKNOWN', detail: 'quota-unknown' };
+  }
+  const body = `${gib(evaluated.freeBytes)} GiB (${evaluated.headroomPct.toFixed(1)}%) free of ${gib(evaluated.totalBytes)} GiB`;
+  if (evaluated.status === 'FAIL') {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'FAIL', detail: `quota-low: ${body}` };
+  }
+  return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'PASS', detail: body };
+}
+
+/**
+ * The container-quota executor built over an injected probe executor: for an
+ * ssh host the argv travels wrapped as `ssh <alias> -- sh -c '<quoted argv>'`
+ * after the safe-host rule; for a local host it runs as-is. An unsafe alias
+ * refuses before any spawn.
+ */
+function hostProbeContainerExecutor(
+  hostEntry: HostSection,
+  probeExecutor: HostProbeExecutor,
+): CommandExecutorPort {
+  const runThroughProbe = async (
+    argv: readonly string[],
+    runOptions?: { readonly timeoutMs?: number; readonly maxBufferBytes?: number },
+  ): Promise<CommandRunResult> => {
+    if (hostEntry.transport === 'ssh') {
+      if (hostEntry.sshAlias === undefined || !isSafeSshHost(hostEntry.sshAlias)) {
+        return { exitCode: null, signal: null, stdout: '', stderr: '', error: 'unsafe ssh host' };
+      }
+      return await probeExecutor.run(['ssh', ...sshArgvFor(hostEntry.sshAlias, argv)], runOptions);
+    }
+    return await probeExecutor.run(argv, runOptions);
+  };
+  return { run: runThroughProbe };
+}
+
+/**
  * `doctor --host <name>` (plan section 4): the named host's own probe subset
  * through the engine's probe plan, plus the leftover-forward check. The exit
  * code is doctor's own: 0 only when every line passed.
@@ -497,6 +674,7 @@ async function doctorHostCommand(
   io: CliIo,
   json: boolean,
   executor: HostProbeExecutor,
+  options: DoctorCliOptions = {},
 ): Promise<number> {
   const installation = loadResult.installation;
   if (installation.schemaVersion !== 2 || installation.hosts === undefined) {
@@ -544,6 +722,9 @@ async function doctorHostCommand(
       : {}),
   };
   const lines = await probeHost(spec, executor);
+  if (hostEntry.roles.includes('lane-runner')) {
+    lines.push(await containerDiskQuotaLine(hostName, hostEntry, options));
+  }
   const unowned = await unownedForwardLine(hostName, hosts, executor);
   if (unowned !== undefined) {
     lines.push(unowned);
@@ -590,7 +771,7 @@ export async function doctorCommand(
     // One host's own probe subset, never the seat probes: those belong to
     // the full sweep and run from the operator's machine.
     const executor = options.hostProbeExecutor ?? createNodeDoctorExecutor();
-    return doctorHostCommand(host, loadResult, io, json, executor);
+    return doctorHostCommand(host, loadResult, io, json, executor, options);
   }
   const probes =
     options.probes ??
@@ -605,6 +786,9 @@ export async function doctorCommand(
     // H3b: the routing check inspects the operator's environment; the engine
     // itself never reads process.env.
     env: process.env,
+    // E4-1: the notifications check reports for this platform; the engine
+    // itself never reads process.platform.
+    platform: process.platform,
   })) {
     lines.push(doctorLine);
     io.stdout(json ? `${JSON.stringify(doctorLine)}\n` : `${formatDoctorLine(doctorLine)}\n`);
@@ -716,6 +900,10 @@ The telemetry group exports run telemetry spans (a run, a work order or a
 time window) to the collector route, or prints them with a dry run, and shows
 the configuration status. Run 'fleet-v2 telemetry --help'.
 
+The orchestrator group registers an orchestrator session (attach), lists the
+sessions (status) and lists queued web requests as data (pending). Run
+'fleet-v2 orchestrator --help'.
+
 The killall group stops every running lane, pauses the merge train and sets the
 killall halt marker; --lift clears the pause then the marker. Run
 'fleet-v2 killall --help'.
@@ -740,7 +928,7 @@ it reports what the stored plan would do and mutates nothing; --apply
 --grant <id> applies one wave, with --save-inputs and --adopt-inputs as JSON
 arrays of per-lane facts and --now / --deadline as ISO instants.
 
-The tui group opens the shared terminal shell: screens are read in-process from the local state stores and the shell never writes. Run 'fleet-v2 tui --help'.
+The tui group opens the shared terminal shell: Runs is read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set. Run 'fleet-v2 tui --help'.
 
 The lane group runs the lane diff check over one worktree (read-only, findings
 carry path, line and rule name only): lane diff-check <worktree>
@@ -760,7 +948,9 @@ Commands:
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
+  sentinel invariants [--json] [--doctor]
   telemetry export|status
+  orchestrator attach|status|pending
   killall [--lift]
   report weekly
   relaunch inventory [--host <name>]
@@ -776,8 +966,8 @@ Commands:
   cutover switch --expected-revision <n> --operation-id <id> --relaunch-plan-digest <64 hex> [--now-iso <iso>] [--deadline-iso <iso>]
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
-  tui
-  brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation]
+  tui [--thread-id <id>]
+  brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
   capacity reserve
   attempt dispatch|reconcile|stop|collect|usage|fix|next-seat|accept|auto-merge|cancel-prepared|explain
   forge execute
@@ -789,7 +979,8 @@ Commands:
     (sign-decision --pre-sign --action-scope merge:import-shadow --repository <owner/repo> --project <id> --expires-at <iso> --key <path> --yes pre-signs the standing grant before request-decision)
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|answer|sync|expire|acknowledge|wait
-  owner-items add|list|resolve
+  owner-items add|list|resolve|withdraw
+  plan import|check|link-pr|declare|brief-check|list
   help | --help
 
 Exit codes: 0 completed, 1 refused/rejected/blocked/unknown result, 2 usage error.`;
@@ -852,6 +1043,11 @@ export async function runCli(
   reportOptions?: ReportCliOptions,
   killallOptions?: KillallCliOptions,
   daemonOptions?: DaemonCliOptions,
+  tuiOptions?: TuiCommandOptions,
+  planOptions?: PlanCliOptions,
+  ownerItemsOptions?: OwnerItemsCliOptions,
+  orchestratorOptions?: OrchestratorCliOptions,
+  sentinelOptions?: SentinelCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(argv, process.env.FLEET_STATE_DIR);
@@ -910,6 +1106,11 @@ export async function runCli(
       io.stdout(`${QUESTIONS_HELP}\n`);
       return 0;
     }
+    // The orchestrator group answers help before anything is loaded.
+    if (group === 'orchestrator' && orchestratorHelpRequested(restArgv.slice(1))) {
+      io.stdout(`${ORCHESTRATOR_HELP}\n`);
+      return 0;
+    }
     // `killall` halts active lane workers and pauses the train directly
     // through its state-backed stores; it never composes the runtime or
     // loads the installation.
@@ -917,6 +1118,17 @@ export async function runCli(
       return await killallCommand(restArgv.slice(1), io, {
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
+      });
+    }
+    // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
+    if (group === 'sentinel') {
+      if (sentinelHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${SENTINEL_HELP}\n`);
+        return 0;
+      }
+      return await sentinelCommand(restArgv.slice(1), io, {
+        ...sentinelOptions,
+        stateDir: sentinelOptions?.stateDir ?? stateDir,
       });
     }
     // The daemon group answers help before anything is loaded, and resolves its
@@ -957,6 +1169,14 @@ export async function runCli(
     if (group === 'coordination' && restArgv[1] === 'owner-key') {
       return await ownerKeyCommand(restArgv.slice(2), io, stateDir);
     }
+    // `plan --help` needs no runtime: answer it before composing one, so a bad
+    // installation cannot turn a help request into a usage error.
+    if (group === 'plan') {
+      const planHelpExit = planHelpOnly(restArgv.slice(1), io);
+      if (planHelpExit !== undefined) {
+        return planHelpExit;
+      }
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
     let activeRuntime: FleetCliRuntime;
@@ -990,8 +1210,15 @@ export async function runCli(
         recordSeatObservation: activeRuntime.execution.recordSeatObservation,
       });
     }
+    // The plan group manages imported lane plans through the composed runtime
+    // (the state-backed pattern); its writes are confirmed like projects'.
+    if (group === 'plan') {
+      return await planCommand(restArgv.slice(1), io, activeRuntime, planOptions ?? {});
+    }
     if (group === 'conductor') {
       return await conductorCommand(restArgv.slice(1), io, activeRuntime, {
+        // PF4: a real driver re-reads the installation's trust state every pass; tests inject their own check.
+        ...(runtime === undefined ? { checkInstallationTrust: installationTrustState } : {}),
         ...conductorOptions,
         stateDir: conductorOptions?.stateDir ?? stateDir,
       });
@@ -999,11 +1226,28 @@ export async function runCli(
     if (group === 'telemetry') {
       return await telemetryCommand(restArgv.slice(1), io, activeRuntime, telemetryOptions ?? {});
     }
+    if (group === 'orchestrator') {
+      // A real `attach` retires its session when standard input closes (its parent went away).
+      return await orchestratorCommand(restArgv.slice(1), io, activeRuntime, { attachStdinClose: true, ...orchestratorOptions });
+    }
     if (group === 'report') {
       return await reportCommand(restArgv.slice(1), io, activeRuntime, reportOptions ?? {});
     }
     if (group === 'tui') {
-      return await tuiCommand(restArgv.slice(1), io, activeRuntime);
+      return await tuiCommand(restArgv.slice(1), io, activeRuntime, {
+        apiUrl: tuiOptions?.apiUrl ?? process.env.FLEET_API_URL,
+        // The token, session secret and thread id come from the host's own wiring (`tuiOptions`) and
+        // `--thread-id`; reading them from the environment needs `scripts/check-turbo-env.mjs` to
+        // allow-list the names first (a follow-up the lane cannot make: scripts/ is protected).
+        ...(tuiOptions?.token !== undefined ? { token: tuiOptions.token } : {}),
+        ...(tuiOptions?.sessionSecret !== undefined ? { sessionSecret: tuiOptions.sessionSecret } : {}),
+        ...(tuiOptions?.threadId !== undefined ? { threadId: tuiOptions.threadId } : {}),
+        ...(tuiOptions?.interactive !== undefined ? { interactive: tuiOptions.interactive } : {}),
+        ...(tuiOptions?.render !== undefined ? { render: tuiOptions.render } : {}),
+        ...(tuiOptions?.nowIso !== undefined ? { nowIso: tuiOptions.nowIso } : {}),
+        ...(tuiOptions?.fetchImpl !== undefined ? { fetchImpl: tuiOptions.fetchImpl } : {}),
+        ...(tuiOptions?.timeoutMs !== undefined ? { timeoutMs: tuiOptions.timeoutMs } : {}),
+      });
     }
     if (group === 'help' || group === '--help' || group === '-h') {
       io.stdout(`${HELP_TEXT}\n`);
@@ -1038,13 +1282,20 @@ export async function runCli(
       (group === 'knowledge' && subcommand === 'candidates') ||
       (group === 'cutover' && subcommand === 'shadow') ||
       (group === 'forge' && subcommand === 'threads') ||
-      (group === 'owner-items' && subcommand === 'resolve');
+      (group === 'owner-items' && (subcommand === 'resolve' || subcommand === 'withdraw'));
     const payload = parseFlags(rest, {
       allowPositional,
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
         : {}),
     });
+    // `owner-items withdraw` is intercepted before the table handler so it
+    // can receive the `CliIo` and the injected confirm gate directly.
+    if (group === 'owner-items' && subcommand === 'withdraw') {
+      const result = await withdrawOwnerItem(payload, activeRuntime, io, ownerItemsOptions ?? {});
+      io.stdout(`${JSON.stringify(result)}\n`);
+      return exitCodeForResult(result, group, subcommand);
+    }
     const result = await handler(payload, activeRuntime, io);
     // Line-oriented outputs (`knowledge candidates`, `decisions report`)
     // print one line per record instead of one JSON document; a refusal

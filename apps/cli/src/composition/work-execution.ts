@@ -4,6 +4,7 @@
  * composition root.
  */
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import { join } from 'node:path';
 
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
@@ -21,6 +22,8 @@ import {
   CancelPreparedAttemptUseCase,
   CollectAttemptArtifactsUseCase,
   CommitEditOnlyAttemptUseCase,
+  CommitSeatSelectionUseCase,
+  ConductorHaltAdapter,
   CutoverJournalAdapter,
   DispatchAttemptUseCase,
   ExecuteAuthorizedForgeActionUseCase,
@@ -32,10 +35,21 @@ import {
   HeldWorkOrderRepositoryAdapter,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
+  WorktreeExistenceAdapter,
+  BriefReadRepositoryAdapter,
+  DeclarationRepositoryAdapter,
+  DeclareLaneActivityUseCase,
+  DEFAULT_BOARD_POLICY,
   ImportLanePlanUseCase,
   ImportTrainStateUseCase,
+  LinkPullRequestUseCase,
+  OwnerItemsWriteAdapter,
+  RecordBriefReadUseCase,
+  SyncPlanDecisionsUseCase,
   InspectAttemptUseCase,
   InspectWorkOrderUseCase,
+  KillallHaltMarkerAdapter,
+  KillallTrainPauseAdapter,
   LaneDiffCheckAdapter,
   LanePlanRepositoryAdapter,
   MergeRecordRepositoryAdapter,
@@ -55,6 +69,10 @@ import {
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
+  SeatCatalogAdapter,
+  SeatObservationRepositoryAdapter,
+  SeatTicketRepositoryAdapter,
+  SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
   forgeActionScope,
@@ -89,6 +107,8 @@ import {
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
+  isSameModelFamily,
+  underlyingModelFamily,
   type AttemptOwnerDecisionAdapter,
   type OwnerDecisionAdapter,
 } from '@fleet/evidence-and-acceptance';
@@ -99,6 +119,7 @@ import {
 import {
   type FleetInstallationModel,
   type LoadResult,
+  resolveSeatsPolicy,
 } from '@fleet/installation';
 
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
@@ -552,6 +573,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     policy: installationModel?.policy,
   });
 
+  // CL2: one spend ledger instance records a row per collected attempt.
+  const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
+
   // GP-wire: the frozen gate for auto-merge and the conductor. It runs the predicates on the attempt's recorded
   // host through the same recorded-host executor as artifact reads, journals each predicate, and checks the
   // frozen brief's digest with the same SHA-256 prepare uses. `attempt accept` keeps its own instance.
@@ -563,6 +587,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     allowedSeats,
     gatePredicates: new GatePredicateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+      // ASYNC-GATE: the conductor's gate step runs its commands as detached host jobs (it asks with
+      // `allowPending`); `attempt accept` and auto-merge never do, so they stay synchronous.
+      detachedGateJobs: true,
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
@@ -579,9 +606,32 @@ export function composeExecution(input: ComposeExecutionInput) {
   // PK-1: stop, the dispatch conflict stops and collect kill the attempt's
   // process tree on its recorded host (a legacy record is refused by the adapter).
   const processTreeTermination = new ProcessTreeTerminationAdapter({ executorForHost });
+  // PF2: the conductor pass's phantom-run guard asks the recorded host whether a run's worktree exists.
+  const worktreeExistence = new WorktreeExistenceAdapter({
+    executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+  });
 
   const mergeQueueRepository = new MergeQueueRepositoryAdapter({ stateDir });
-  const enqueueMerge = new EnqueueMergeUseCase({ queue: mergeQueueRepository });
+  // KA3-1: the enqueue guard's halt and pause reads. Durable state gets
+  // read-only handles (a CLI enqueue never quarantines or rewrites the
+  // markers); without a durable state directory they stay in-memory.
+  const enqueueDurable = stateDir !== undefined && stateDir.trim().length > 0;
+  const conductorHalt = enqueueDurable
+    ? new ConductorHaltAdapter({ stateDir, readOnly: true })
+    : new ConductorHaltAdapter();
+  const killallHalt = enqueueDurable
+    ? new KillallHaltMarkerAdapter({ stateDir, readOnly: true })
+    : new KillallHaltMarkerAdapter();
+  const killallTrainPause = enqueueDurable
+    ? new KillallTrainPauseAdapter({ stateDir, readOnly: true })
+    : new KillallTrainPauseAdapter();
+  const enqueueMerge = new EnqueueMergeUseCase({
+    queue: mergeQueueRepository,
+    halt: conductorHalt,
+    killallHalt,
+    killallTrainPause,
+    isProxy: types.isProxy,
+  });
   const listMergeQueue = new ListMergeQueueUseCase({ queue: mergeQueueRepository });
   const legacyTrainState = new LegacyTrainStateReadAdapter();
   // GR1b: the shadow-intake journal is built here, inside composeExecution,
@@ -615,6 +665,34 @@ export function composeExecution(input: ComposeExecutionInput) {
   // stateDir is omitted, lane-plans.json otherwise). Its change signal
   // defaults to a no-op, exactly as the work-order adapter's does.
   const lanePlanRepository = new LanePlanRepositoryAdapter({ stateDir });
+  // WB7a: the lane-activity stores and the use cases that write them. The
+  // owner-item writer delegates in-process to the coordination root's use
+  // cases, so a plan import can open and resolve decision items.
+  const declarationRepository = new DeclarationRepositoryAdapter({ stateDir });
+  const briefReadRepository = new BriefReadRepositoryAdapter({ stateDir });
+  const ownerItemsWrite = new OwnerItemsWriteAdapter({
+    recordOwnerItem: (body, actor) => coordination.recordOwnerItem.recordOwnerItem(body, actor),
+    resolveOwnerItem: (req, actor) => coordination.resolveOwnerItem.resolveOwnerItem(req, actor),
+  });
+  const linkPullRequest = new LinkPullRequestUseCase({
+    lanePlanRepo: lanePlanRepository,
+    nowIso: () => new Date().toISOString(),
+  });
+  const declareLaneActivity = new DeclareLaneActivityUseCase({
+    declarations: declarationRepository,
+    nowIso: () => new Date().toISOString(),
+    ttlMinutes: DEFAULT_BOARD_POLICY.declarationTtlMinutes,
+    isProxy: types.isProxy,
+  });
+  const recordBriefRead = new RecordBriefReadUseCase({
+    briefReads: briefReadRepository,
+    nowIso: () => new Date().toISOString(),
+  });
+  const syncPlanDecisions = new SyncPlanDecisionsUseCase({
+    plans: lanePlanRepository,
+    ownerItems: ownerItemsWrite,
+    nowIso: () => new Date().toISOString(),
+  });
   // WB5b: a completed merge saves its record (merge-records.json) beside the
   // other work-execution stores; without it `merge-pr` refuses.
   const mergeRecordRepository = new MergeRecordRepositoryAdapter({ stateDir });
@@ -623,12 +701,54 @@ export function composeExecution(input: ComposeExecutionInput) {
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });
   const listHeldWorkOrders = new ListHeldWorkOrdersUseCase({ heldRepo: heldWorkOrderRepository });
 
+  // SR5a: the seat commit for `brief prepare --firstPassSeat auto`. The
+  // ticket store and the observation store persist beside the other
+  // work-execution stores (in memory without a state directory); the
+  // catalogue is the installation's structural read.
+  const seatTicketRepository = new SeatTicketRepositoryAdapter({ stateDir });
+  const commitSeatObservationRepository = new SeatObservationRepositoryAdapter({ stateDir });
+  const commitSeatSelection = new CommitSeatSelectionUseCase({
+    seatTicketRepo: seatTicketRepository,
+    seatObservationRepo: commitSeatObservationRepository,
+    seatCatalog: new SeatCatalogAdapter(installationModel),
+    workOrderRepo: workOrderRepository,
+    attemptRepo: attemptRepository,
+    // The review and pre-merge selection needs the installation's model-family
+    // comparator; without it those paths would always answer exhausted with
+    // same-model-family-required even when eligible seats exist.
+    sameModelFamily: (left, right) =>
+      isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
+    seatsPolicy: resolveSeatsPolicy(installationModel?.policy),
+    nowIso: () => new Date().toISOString(),
+    // The corrupt-ticket-store attention item goes through the coordination
+    // root's recorder; a failed raise never changes the refusal.
+    recordAttentionItem: (body, actor) =>
+      coordination.recordAttentionItem.recordAttentionItem(
+        {
+          projectId: body.projectId,
+          kind: body.kind,
+          subject: { kind: 'seat-ticket-store', ref: body.key },
+          workOrderId: null,
+          summary: body.subject,
+        },
+        actor,
+      ),
+  });
+
   const execution = {
     lanePlanRepository,
+    declarationRepository,
+    briefReadRepository,
+    linkPullRequest,
+    declareLaneActivity,
+    recordBriefRead,
+    syncPlanDecisions,
     heldWorkOrderRepository,
     listHeldWorkOrders,
     workOrderRepository,
     attemptRepository,
+    worktreeExistence,
+    commitSeatSelection,
     executionJournal,
     mergeRecordRepository,
     workspace,
@@ -701,6 +821,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       briefKnowledge,
       computeDigest: sha256HexDigest,
+      // SR5a: `firstPassSeat auto` commits the first-pass seat and its ticket
+      // through the installation's seat policy before the brief is placed.
+      commitSeatSelection,
     }),
     reserveExecutionCapacity: new ReserveExecutionCapacityUseCase({
       journal: executionJournal,
@@ -785,6 +908,8 @@ export function composeExecution(input: ComposeExecutionInput) {
       runnerForAttempt,
       usage: opencodeUsage,
       processTreeTermination,
+      spendLedger,
+      isProxy: types.isProxy,
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({

@@ -122,6 +122,14 @@ export default defineEventHandler((event) => {
 
   const requestPath = requestPathOf(event);
 
+  // Second line of the setup-mode 404: the setup guard (00.setup-guard.ts)
+  // runs first, but the runtime-configured path must also refuse /setup/*.
+  if (requestPath === "/setup" || requestPath.startsWith("/setup/")) {
+    setResponseStatus(event, 404);
+    setResponseHeader(event, "content-type", "application/json");
+    return { error: "Not Found" };
+  }
+
   if (ALLOWED_UNAUTHENTICATED_PATHS.has(requestPath)) {
     return;
   }

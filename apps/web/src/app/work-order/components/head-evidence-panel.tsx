@@ -10,6 +10,7 @@ import {
   RouteChip,
 } from "@fleet/ui";
 import { relativeTime } from "../../attempt/live-view";
+import { FindingDispositionControl } from "./finding-disposition-control";
 import {
   assessmentTone,
   coverageText,
@@ -110,6 +111,12 @@ function FoundEvidenceBody({
                     <li key={finding.findingId}>
                       {finding.severity} · {finding.state}
                       <p className={styles.findingText}>{finding.summary}</p>
+                      <FindingDispositionControl
+                        assessmentId={evidence.assessmentId}
+                        candidateHeadSha={evidence.candidateHeadSha}
+                        assessmentState={evidence.state}
+                        findingId={finding.findingId}
+                      />
                     </li>
                   ))}
                 </ul>
@@ -210,7 +217,7 @@ export function HeadEvidencePanel({
     <Card>
       <CardHeader
         title="Head evidence"
-        subtitle="recorded at the attempt's collected head · read-only"
+        subtitle="recorded at the attempt's collected head · dispositions write via POST /v1/findings/:id/disposition"
         actions={actions}
       />
       <CardBody>{body}</CardBody>

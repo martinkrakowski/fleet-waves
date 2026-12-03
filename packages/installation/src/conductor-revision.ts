@@ -22,6 +22,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
   return JSON.stringify({
     enabled: policy.enabled,
     stopGraceMinutes: policy.stopGraceMinutes,
+    // PF2: hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.phantomRunGraceMinutes === 15 ? {} : { phantomRunGraceMinutes: policy.phantomRunGraceMinutes }),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
     reaper: {
       enabled: policy.reaper.enabled,

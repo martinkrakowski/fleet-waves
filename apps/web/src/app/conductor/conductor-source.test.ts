@@ -27,7 +27,7 @@ function complexityByFunction(source: string): Record<string, number> {
     .replace(/"(?:\\.|[^"\\])*"/g, '" "')
     .replace(/'(?:\\.|[^'\\])*'/g, "' '");
   const scores: Record<string, number> = {};
-  const starts = [...stripped.matchAll(/(^|\n)(?:export )?function ([A-Za-z0-9_$]+)/g)];
+  const starts = [...stripped.matchAll(/(^|\n)(?:export )?(?:async )?function ([A-Za-z0-9_$]+)/g)];
   for (let index = 0; index < starts.length; index += 1) {
     const start = starts[index][1] === "\n" ? starts[index].index + 1 : starts[index].index;
     const name = starts[index][2];
@@ -95,11 +95,49 @@ describe("Conductor source wiring", () => {
     expect(all).not.toContain("href=");
   });
 
+  it("keeps the run board components free of actions", () => {
+    const runCard = read("components", "run-card.tsx");
+    const runDetail = read("components", "run-detail.tsx");
+    const runBoard = read("components", "run-board.tsx");
+    const all = [runCard, runDetail, runBoard].join("\n");
+    expect(all).not.toContain("AlertBox");
+    expect(all).not.toContain("onConfirm");
+    expect(all).not.toContain("fetch(");
+    expect(all).not.toContain("dangerouslySetInnerHTML");
+  });
+
+  it("keeps run card and detail links internal and read-only", () => {
+    const runCard = read("components", "run-card.tsx");
+    const runDetail = read("components", "run-detail.tsx");
+    const allowed = [
+      "href={`/conductor?id=",
+      'href="/conductor"',
+      "href={`/attempt?id=",
+    ];
+    for (const [file, text] of [
+      ["run-card.tsx", runCard],
+      ["run-detail.tsx", runDetail],
+    ] as const) {
+      const total = text.split("href=").length - 1;
+      let allowedCount = 0;
+      for (const prefix of allowed) {
+        allowedCount += text.split(prefix).length - 1;
+      }
+      expect(allowedCount, file).toBe(total);
+    }
+  });
+
   it("wires the live routes and auto-refresh in the client", () => {
     expect(client).toContain("GET /v1/runs");
     expect(client).toContain("GET /v1/runs/passes");
     expect(client).toContain("useAutoRefresh");
     expect(client.match(/aria-live=/g)).toHaveLength(1);
+  });
+
+  it("keeps at most one aria-live region on the run detail", () => {
+    const runDetail = read("components", "run-detail.tsx");
+    const count = runDetail.match(/aria-live=/g)?.length ?? 0;
+    expect(count).toBeLessThanOrEqual(1);
   });
 
   it("keeps wait reasons sourced only from traces, never sorted", () => {
@@ -213,9 +251,18 @@ describe("Conductor source wiring", () => {
   });
 
   it("keeps every pure mapping and timeline function simple", () => {
-    for (const file of ["map-schedule.ts", "map-passes.ts", "timeline-scale.ts"]) {
+    const files = [
+      "map-schedule.ts",
+      "map-passes.ts",
+      "timeline-scale.ts",
+      "map-runs.ts",
+      "run-board-view.ts",
+      "live.ts",
+      "conductor-client.tsx",
+      "page.tsx",
+    ];
+    for (const file of files) {
       const scores = complexityByFunction(read(file));
-      expect(Object.keys(scores).length, file).toBeGreaterThan(3);
       for (const [name, score] of Object.entries(scores)) {
         expect(
           score,

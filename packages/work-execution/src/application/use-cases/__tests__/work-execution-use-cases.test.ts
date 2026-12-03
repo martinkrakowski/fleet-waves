@@ -2025,7 +2025,7 @@ describe('DispatchAttemptUseCase', () => {
     expect(result.attempt.sessionId).toBeNull();
     expect(setup.journal.heldFor('attempt-1')).toBe(true);
     expect(setup.journal.entries).toHaveLength(2);
-    expect(setup.journal.entries[1]).toMatchObject({ action: 'dispatch', status: 'ambiguous' });
+    expect(setup.journal.entries[1]).toMatchObject({ action: 'dispatch', status: 'uncertain' });
     expect(setup.attemptRepo.attempts.get('attempt-1')?.state).toBe('reconciling');
   });
 
@@ -2043,6 +2043,31 @@ describe('DispatchAttemptUseCase', () => {
     expect(setup.journal.heldFor('attempt-1')).toBe(false);
     expect(setup.journal.entries).toHaveLength(2);
     expect(setup.journal.entries[1]).toMatchObject({ action: 'dispatch', status: 'refused' });
+  });
+
+  it('cancels with stopReason runner-unavailable, journals it and releases capacity on a runner-unavailable start', async () => {
+    const setup = makeDispatchSetup({
+      runnerOptions: { startResult: { outcome: 'runner-unavailable', reason: 'HTTP 429 from the runner' } },
+    });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'HTTP 429 from the runner' });
+    expect(setup.attemptRepo.attempts.get('attempt-1')).toMatchObject({
+      state: 'cancelled',
+      stopReason: 'runner-unavailable',
+    });
+    expect(setup.journal.heldFor('attempt-1')).toBe(false);
+    expect(setup.journal.releaseCount).toBe(1);
+    expect(setup.journal.entries[1]).toMatchObject({
+      action: 'dispatch',
+      status: 'refused',
+      sessionId: null,
+      detail: 'HTTP 429 from the runner',
+      stopReason: 'runner-unavailable',
+    });
   });
 
   it('reuses an existing attempt identity when dispatching a prepared fix attempt', async () => {
@@ -4716,7 +4741,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(journal.heldFor('attempt-1')).toBe(true);
   });
 
-  it('dispatch with an unknown start whose reconciling save conflicts still journals the ambiguous start', async () => {
+  it('dispatch with an unknown start whose reconciling save conflicts still journals the uncertain start', async () => {
     const attemptRepo = makeFailingSaveAttemptRepo({ conflictOnSave: 2 });
     const workOrderRepo = makeWorkOrderRepo();
     workOrderRepo.orders.set('wo-1', storedWorkOrder({ id: 'wo-1', state: 'implementing' }));
@@ -4741,7 +4766,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(runner.startCalls).toHaveLength(1);
     expect(result.outcome).toBe('unknown');
     const ambiguous = journal.entries.filter(
-      (entry) => entry.status === 'ambiguous' && entry.detail === 'start was ambiguous',
+      (entry) => entry.status === 'uncertain' && entry.detail === 'start was ambiguous',
     );
     expect(ambiguous).toHaveLength(1);
     expect(journal.heldFor('attempt-1')).toBe(true);
@@ -4871,7 +4896,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(stored?.stopReason).toBe('rate-limited');
   });
 
-  it('dispatch with running and rebuilt saves both conflicting stops the started session once and journals completed then ambiguous', async () => {
+  it('dispatch with running and rebuilt saves both conflicting stops the started session once and journals completed then uncertain', async () => {
     const attemptRepo = makeFailingSaveAttemptRepo({
       conflictOnSaves: [2, 3],
       freshAfterConflict: storedAttempt({ state: 'reconciling', sessionId: null, revision: 5 }),
@@ -4908,7 +4933,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(completed).toHaveLength(1);
     const ambiguous = journal.entries.filter(
       (entry) =>
-        entry.status === 'ambiguous' &&
+        entry.status === 'uncertain' &&
         entry.sessionId === 'session-1' &&
         (entry.detail ?? '').includes('second revision conflict') &&
         (entry.detail ?? '').includes('session-1'),
@@ -4917,7 +4942,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(journal.heldFor('attempt-1')).toBe(true);
   });
 
-  it('dispatch with running and preserved saves both conflicting stops the started session once and journals completed then ambiguous', async () => {
+  it('dispatch with running and preserved saves both conflicting stops the started session once and journals completed then uncertain', async () => {
     const attemptRepo = makeFailingSaveAttemptRepo({
       conflictOnSaves: [2, 3],
       freshAfterConflict: storedAttempt({ state: 'running', sessionId: null, revision: 5 }),
@@ -4954,7 +4979,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(completed).toHaveLength(1);
     const ambiguous = journal.entries.filter(
       (entry) =>
-        entry.status === 'ambiguous' &&
+        entry.status === 'uncertain' &&
         entry.sessionId === 'session-1' &&
         (entry.detail ?? '').includes('second revision conflict') &&
         (entry.detail ?? '').includes('session-1'),
@@ -4963,7 +4988,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(journal.heldFor('attempt-1')).toBe(true);
   });
 
-  it('dispatch with both saves conflicting terminates the process tree of the stopped session and journals it before the ambiguous entry', async () => {
+  it('dispatch with both saves conflicting terminates the process tree of the stopped session and journals it before the uncertain entry', async () => {
     const attemptRepo = makeFailingSaveAttemptRepo({
       conflictOnSaves: [2, 3],
       freshAfterConflict: storedAttempt({ state: 'reconciling', sessionId: null, revision: 5 }),
@@ -5008,7 +5033,7 @@ describe('attempt revision compare-and-swap retry', () => {
     );
     const ambiguous = journal.entries.find(
       (entry) =>
-        entry.status === 'ambiguous' &&
+        entry.status === 'uncertain' &&
         (entry.detail ?? '').includes('second revision conflict'),
     );
     expect(termination).toBeDefined();
@@ -5058,7 +5083,7 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(journal.entries.some((entry) => (entry.detail ?? '').startsWith('Process tree'))).toBe(false);
   });
 
-  it('dispatch whose started session loses to a foreign state terminates the process tree and journals the ambiguous outcome', async () => {
+  it('dispatch whose started session loses to a foreign state terminates the process tree and journals the uncertain outcome', async () => {
     const seed = storedAttempt({ state: 'ended', sessionId: null, revision: 5 });
     const attemptRepo = makeFailingSaveAttemptRepo({
       seed,
@@ -5101,16 +5126,18 @@ describe('attempt revision compare-and-swap retry', () => {
       gracePeriodSeconds: 10,
     });
     const ambiguous = journal.entries.filter((entry) => entry.status === 'ambiguous');
-    expect(ambiguous).toHaveLength(2);
+    expect(ambiguous).toHaveLength(1);
     expect(ambiguous[0]).toMatchObject({
       action: 'dispatch',
       status: 'ambiguous',
       sessionId: 'session-1',
       detail: 'Process tree termination refused: kill script missing',
     });
-    expect(ambiguous[1]).toMatchObject({
+    const uncertain = journal.entries.filter((entry) => entry.status === 'uncertain');
+    expect(uncertain).toHaveLength(1);
+    expect(uncertain[0]).toMatchObject({
       action: 'dispatch',
-      status: 'ambiguous',
+      status: 'uncertain',
       sessionId: 'session-1',
     });
   });
@@ -5187,6 +5214,50 @@ describe('attempt revision compare-and-swap retry', () => {
     journal.reservations.set('res-1', storedReservation({ id: 'res-1', attemptId: 'attempt-1' }));
     const runner = makeRunner({
       startResult: { outcome: 'refused', reason: 'no seat available' },
+    });
+    const workspace = makeWorkspace();
+    const observation = makeObservation();
+    const useCase = new DispatchAttemptUseCase({
+      workOrderRepo,
+      attemptRepo,
+      journal,
+      workspace: workspace.port,
+      runner: runner.port,
+      observation: observation.port,
+    });
+
+    const result = await useCase.dispatchAttempt(
+      validDispatchRequest() as Parameters<DispatchAttemptUseCase['dispatchAttempt']>[0],
+    );
+
+    expect(runner.startCalls).toHaveLength(1);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Attempt attempt-1 changed to running while refusing dispatch; capacity not released',
+    });
+    expect(attemptRepo.saveCalls).toBe(2);
+    expect(attemptRepo.attempts.get('attempt-1')).toEqual(freshRunning);
+    expect(journal.releaseCount).toBe(0);
+    expect(journal.heldFor('attempt-1')).toBe(true);
+    const refusedEntries = journal.entries.filter((entry) => entry.status === 'refused');
+    expect(refusedEntries).toHaveLength(1);
+    expect(refusedEntries[0]?.detail).toContain('state running');
+  });
+
+  it('dispatch runner-unavailable start conflicts with a fresh running record holding a session: no save, no release, refused naming the fresh state', async () => {
+    const freshRunning = storedAttempt({
+      state: 'running',
+      sessionId: 'session-9',
+      revision: 5,
+      updatedAtIso: '2026-10-15T08:06:00.000Z',
+    });
+    const attemptRepo = makeFailingSaveAttemptRepo({ conflictOnSave: 2, freshAfterConflict: freshRunning });
+    const workOrderRepo = makeWorkOrderRepo();
+    workOrderRepo.orders.set('wo-1', storedWorkOrder({ id: 'wo-1', state: 'implementing' }));
+    const journal = makeJournal();
+    journal.reservations.set('res-1', storedReservation({ id: 'res-1', attemptId: 'attempt-1' }));
+    const runner = makeRunner({
+      startResult: { outcome: 'runner-unavailable', reason: 'no seat available' },
     });
     const workspace = makeWorkspace();
     const observation = makeObservation();

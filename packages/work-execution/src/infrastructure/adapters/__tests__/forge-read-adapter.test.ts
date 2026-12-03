@@ -10,14 +10,20 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import type { GhInvocationResult } from '../ForgeActionAdapter.adapter.js';
 import { classifyGhRefusal } from '../ForgeActionAdapter.adapter.js';
+import type { ReadBaseBranchCiStateRequest, ReadBaseBranchCiStateResult } from '../../../application/ports/out/ForgeReadPort.out-port.js';
 import {
   ForgeReadAdapter,
   PULL_REQUEST_VIEW_FIELDS,
   parsePullRequestView,
   type ForgeReadAdapterOptions,
+  emptyBaseBranchCiFoldState,
+  foldBaseBranchCiPage,
+  MAX_BASE_CI_PAGES,
+  MAX_REQUIRED_BASE_CHECKS,
 } from '../ForgeReadAdapter.adapter.js';
 
 const MERGED_FIXTURE = JSON.stringify({
@@ -82,6 +88,20 @@ function makeAdapter(overrides: Partial<ForgeReadAdapterOptions> = {}) {
     repo: 'example-repo',
     ...overrides,
   });
+}
+
+/** A runGh that answers each call with the next scripted result. */
+function makeSequentialRunGh(results: { exitCode: number; stdout: string; stderr: string }[]) {
+  const calls: string[][] = [];
+  const runGh = async (args: readonly string[]) => {
+    calls.push([...args]);
+    const next = results.shift();
+    if (next === undefined) {
+      throw new Error('unexpected extra gh call');
+    }
+    return next;
+  };
+  return { calls, runGh };
 }
 
 describe('ForgeReadAdapter.readPullRequest', () => {
@@ -870,5 +890,489 @@ describe('ForgeReadAdapter.readPullRequestChangedFiles', () => {
       });
     }
     expect(calls).toEqual([]);
+  });
+});
+
+// --- Base-branch CI state (AB-TP6A2) -----------------------------------------
+
+const BASE_HEAD = 'c'.repeat(40);
+
+interface BaseCiPageShape {
+  nodes?: unknown[];
+  hasNextPage?: boolean;
+  endCursor?: string | null;
+  ref?: unknown;
+  oid?: string;
+  rollup?: unknown;
+}
+
+function checkRunNode(name: string, status: string, conclusion: string | null): Record<string, unknown> {
+  return { __typename: 'CheckRun', name, status, conclusion };
+}
+
+function statusContextNode(context: string, state: string): Record<string, unknown> {
+  return { __typename: 'StatusContext', context, state };
+}
+
+function baseCiStdout(shape: BaseCiPageShape = {}): string {
+  const rollup =
+    shape.rollup === null
+      ? null
+      : (shape.rollup ?? {
+          contexts: {
+            pageInfo: { hasNextPage: shape.hasNextPage ?? false, endCursor: shape.endCursor ?? null },
+            nodes: shape.nodes ?? [],
+          },
+        });
+  const target = { oid: shape.oid ?? BASE_HEAD, statusCheckRollup: rollup };
+  const ref = shape.ref === undefined ? { target } : shape.ref;
+  return JSON.stringify({ data: { repository: { ref } } });
+}
+
+const BASE_REQUEST: Record<string, unknown> = { baseBranch: 'main', requiredChecks: ['ci'] };
+
+async function readBaseCi(
+  overrides: Partial<ForgeReadAdapterOptions> & { request?: unknown } = {},
+): Promise<ReadBaseBranchCiStateResult> {
+  const request = overrides.request === undefined ? BASE_REQUEST : overrides.request;
+  const runGh =
+    'runGh' in overrides
+      ? overrides.runGh
+      // Default stub: the validation refusals must never reach the forge.
+      : (async () => {
+          throw new Error('unexpected gh call');
+        }) as unknown as NonNullable<ForgeReadAdapterOptions['runGh']>;
+  const adapter = makeAdapter({ ...overrides, runGh });
+  return adapter.readBaseBranchCiState(request as Parameters<typeof adapter.readBaseBranchCiState>[0]);
+}
+
+describe('readBaseBranchCiState', () => {
+  it('returns red when a required CheckRun concluded FAILURE and sends the qualified ref', async () => {
+    const { calls, runGh } = makeRunGh({
+      exitCode: 0,
+      stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'FAILURE')] }),
+      stderr: '',
+    });
+    const result = await new ForgeReadAdapter({ owner: 'o', repo: 'r', runGh }).readBaseBranchCiState(
+      BASE_REQUEST as unknown as ReadBaseBranchCiStateRequest,
+    );
+    expect(result).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'red' });
+    expect(calls[0]).toContain('qualifiedName=refs/heads/main');
+  });
+
+  it('returns red for CANCELLED and TIMED_OUT CheckRuns and FAILURE or ERROR StatusContexts', async () => {
+    expect(
+      await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'CANCELLED')] }), stderr: '' }).runGh }),
+    ).toMatchObject({ state: 'red' });
+    expect(
+      await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'TIMED_OUT')] }), stderr: '' }).runGh }),
+    ).toMatchObject({ state: 'red' });
+    expect(
+      await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [statusContextNode('ci', 'FAILURE')] }), stderr: '' }).runGh }),
+    ).toMatchObject({ state: 'red' });
+    expect(
+      await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [statusContextNode('ci', 'ERROR')] }), stderr: '' }).runGh }),
+    ).toMatchObject({ state: 'red' });
+  });
+
+  it('returns green when every required check succeeded and ignores SKIPPED, NEUTRAL, and non-required checks', async () => {
+    const nodes = [
+      checkRunNode('ci', 'COMPLETED', 'SUCCESS'),
+      statusContextNode('lint', 'SUCCESS'),
+      checkRunNode('extra', 'COMPLETED', 'FAILURE'),
+      checkRunNode('skipped', 'COMPLETED', 'SKIPPED'),
+      checkRunNode('neutral', 'COMPLETED', 'NEUTRAL'),
+    ];
+    const result = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes }), stderr: '' }).runGh,
+      request: { baseBranch: 'main', requiredChecks: ['ci', 'lint'] },
+    });
+    expect(result).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'green' });
+  });
+
+  it('returns pending rather than green when any required check is missing from the rollup', async () => {
+    const onlyCi = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'SUCCESS')] }), stderr: '' }).runGh,
+      request: { baseBranch: 'main', requiredChecks: ['ci', 'lint'] },
+    });
+    expect(onlyCi).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'pending' });
+    // A required check that only ever read SKIPPED never counts as green either.
+    const onlySkipped = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'SKIPPED')] }), stderr: '' }).runGh,
+    });
+    expect(onlySkipped).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'pending' });
+  });
+
+  it('returns pending when a required check is in progress or the rollup is null', async () => {
+    const inProgress = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'IN_PROGRESS', null)] }), stderr: '' }).runGh,
+    });
+    expect(inProgress).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'pending' });
+    const noRollup = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ rollup: null }), stderr: '' }).runGh,
+    });
+    expect(noRollup).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'pending' });
+    const expectedStatus = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [statusContextNode('ci', 'EXPECTED')] }), stderr: '' }).runGh,
+    });
+    expect(expectedStatus).toMatchObject({ state: 'pending' });
+  });
+
+  it('returns unreadable-ci for an in-flight check carrying a conclusion or an unknown status, never pending', async () => {
+    for (const [status, conclusion] of [
+      ['IN_PROGRESS', 'FAILURE'],
+      ['QUEUED', 'SUCCESS'],
+      ['MYSTERY', null],
+    ] as const) {
+      const result = await readBaseCi({
+        runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', status, conclusion)] }), stderr: '' }).runGh,
+      });
+      expect(result).toEqual({ outcome: 'unavailable', reason: 'unreadable-ci' });
+    }
+    // A queued check with no conclusion is still pending.
+    const queued = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'QUEUED', null)] }), stderr: '' }).runGh,
+    });
+    expect(queued).toMatchObject({ state: 'pending' });
+  });
+
+  it('returns not-found when the ref is missing on page 0', async () => {
+    const result = await readBaseCi({
+      runGh: makeRunGh({ exitCode: 0, stdout: baseCiStdout({ ref: null }), stderr: '' }).runGh,
+    });
+    expect(result).toEqual({ outcome: 'not-found' });
+  });
+
+  it('returns partial-ci when the ref disappears on a later page', async () => {
+    const { runGh } = makeSequentialRunGh([
+      { exitCode: 0, stdout: baseCiStdout({ hasNextPage: true, endCursor: 'cursor-1' }), stderr: '' },
+      { exitCode: 0, stdout: baseCiStdout({ ref: null }), stderr: '' },
+    ]);
+    const result = await readBaseCi({ runGh });
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'partial-ci' });
+  });
+
+  it('folds red across pages and reports green only when every required check was seen', async () => {
+    const { runGh } = makeSequentialRunGh([
+      {
+        exitCode: 0,
+        stdout: baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'SUCCESS')], hasNextPage: true, endCursor: 'cursor-1' }),
+        stderr: '',
+      },
+      { exitCode: 0, stdout: baseCiStdout({ nodes: [checkRunNode('lint', 'COMPLETED', 'FAILURE')] }), stderr: '' },
+    ]);
+    const result = await readBaseCi({ runGh, request: { baseBranch: 'main', requiredChecks: ['ci', 'lint'] } });
+    expect(result).toEqual({ outcome: 'found', baseBranch: 'main', headSha: BASE_HEAD, state: 'red' });
+  });
+
+  it('returns forge-not-configured when runGh is absent', async () => {
+    const result = await readBaseCi({ runGh: undefined });
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'forge-not-configured' });
+  });
+
+  it('returns invalid-repository on invalid owner or repo', async () => {
+    expect(
+      await readBaseCi({
+        owner: 'bad owner',
+        repo: 'r',
+        request: { baseBranch: 'main', requiredChecks: ['ci'], repository: { owner: 'bad owner', repo: 'r' } },
+      }),
+    ).toEqual({ outcome: 'unavailable', reason: 'invalid-repository' });
+    expect(await readBaseCi({ owner: 'bad owner', repo: 'r' })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-repository',
+    });
+  });
+
+  it('returns invalid-request on invalid baseBranch, absent/empty/oversized requiredChecks, or extra keys', async () => {
+    expect(await readBaseCi({ request: { baseBranch: 'release/x', requiredChecks: ['ci'] } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: undefined } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: [] } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+    expect(
+      await readBaseCi({
+        request: {
+          baseBranch: 'main',
+          requiredChecks: Array.from({ length: MAX_REQUIRED_BASE_CHECKS + 1 }, () => 'ci'),
+        },
+      }),
+    ).toEqual({ outcome: 'unavailable', reason: 'invalid-request' });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: [''] } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: ['ci'], extra: 1 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+    expect(
+      await readBaseCi({
+        request: { baseBranch: 'main', requiredChecks: ['ci'], repository: { owner: 'o', repo: 'r', extra: 1 } },
+      }),
+    ).toEqual({ outcome: 'unavailable', reason: 'invalid-request' });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: ['ci'], timeoutMs: 1.5 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-request',
+    });
+  });
+
+  it('returns ci-timed-out on non-positive timeoutMs or deadline expiry', async () => {
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: ['ci'], timeoutMs: 0 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'ci-timed-out',
+    });
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: ['ci'], timeoutMs: -5 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'ci-timed-out',
+    });
+    // An adapter-level deadline of zero expires before any gh call runs.
+    expect(await readBaseCi({ timeoutMs: 0 })).toEqual({ outcome: 'unavailable', reason: 'ci-timed-out' });
+  });
+
+  it('returns ci-failed on non-zero gh exit or rejected runner', async () => {
+    expect(
+      await readBaseCi({ runGh: makeRunGh({ exitCode: 1, stdout: '', stderr: 'boom' }).runGh }),
+    ).toEqual({ outcome: 'unavailable', reason: 'ci-failed' });
+    const rejecting = async () => {
+      throw new Error('runner rejected');
+    };
+    expect(await readBaseCi({ runGh: rejecting as unknown as ForgeReadAdapterOptions['runGh'] })).toEqual({
+      outcome: 'unavailable',
+      reason: 'ci-failed',
+    });
+  });
+
+  it('returns unreadable-ci on empty or non-JSON stdout', async () => {
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: '', stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: 'not json', stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+  });
+
+  it('returns unreadable-ci on GraphQL errors, non-array nodes, mismatched oid, unknown conclusion, or reserved own keys in response', async () => {
+    const errors = JSON.stringify({ errors: [{ message: 'boom' }], data: { repository: null } });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: errors, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    const nonArrayNodes = baseCiStdout({ nodes: 'nope' as unknown as undefined });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: nonArrayNodes, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    const mismatched = [
+      { exitCode: 0, stdout: baseCiStdout({ hasNextPage: true, endCursor: 'cursor-1' }), stderr: '' },
+      { exitCode: 0, stdout: baseCiStdout({ oid: 'd'.repeat(40) }), stderr: '' },
+    ];
+    expect(await readBaseCi({ runGh: makeSequentialRunGh(mismatched).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    const unknownConclusion = baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'MYSTERY')] });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: unknownConclusion, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    const unknownStatusState = baseCiStdout({ nodes: [statusContextNode('ci', 'RUNNING')] });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: unknownStatusState, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+    // `JSON.parse` materialises a "__proto__" key as an own property, which the
+    // reserved-key check must refuse.
+    const reserved = '{"data":{"repository":{"ref":{"target":{"oid":"' + BASE_HEAD + '","__proto__":{},"statusCheckRollup":null}}}}}';
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: reserved, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-ci',
+    });
+  });
+
+  it('returns ci-too-large when stdout exceeds READ_MAX_STDOUT_BYTES', async () => {
+    const oversized = '{"data":{"repository":{"ref":null,"pad":"' + 'a'.repeat(1_100_000) + '"}}}';
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: oversized, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'ci-too-large',
+    });
+  });
+
+  it('returns partial-ci when pagination exceeds MAX_BASE_CI_PAGES or the cursor is null', async () => {
+    const endless: { exitCode: number; stdout: string; stderr: string }[] = Array.from(
+      { length: MAX_BASE_CI_PAGES },
+      (_, index) => ({
+        exitCode: 0,
+        stdout: baseCiStdout({ hasNextPage: true, endCursor: `cursor-${index}` }),
+        stderr: '',
+      }),
+    );
+    const endlessRun = makeSequentialRunGh(endless);
+    expect(await readBaseCi({ runGh: endlessRun.runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'partial-ci',
+    });
+    // The cap is a literal ten pages, not whatever the constant currently says.
+    expect(MAX_BASE_CI_PAGES).toBe(10);
+    expect(endlessRun.calls).toHaveLength(10);
+    const nullCursor = baseCiStdout({ hasNextPage: true, endCursor: null });
+    expect(await readBaseCi({ runGh: makeRunGh({ exitCode: 0, stdout: nullCursor, stderr: '' }).runGh })).toEqual({
+      outcome: 'unavailable',
+      reason: 'partial-ci',
+    });
+  });
+
+  it('rejects hostile request shapes with invalid-request without throwing', async () => {
+    const invalidRequest: ReadBaseBranchCiStateResult = { outcome: 'unavailable', reason: 'invalid-request' };
+    expect(await readBaseCi({ request: null as unknown as Record<string, unknown> })).toEqual(invalidRequest);
+    expect(await readBaseCi({ request: 42 as unknown as Record<string, unknown> })).toEqual(invalidRequest);
+    expect(await readBaseCi({ request: 'main' as unknown as Record<string, unknown> })).toEqual(invalidRequest);
+    // A non-iterable array-like is not a valid requiredChecks list.
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: { length: 2, 0: 'ci', 1: 'lint' } as unknown as string[] } })).toEqual(invalidRequest);
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: 42 as unknown as string[] } })).toEqual(invalidRequest);
+    const sparse: string[] = [];
+    sparse[10] = 'ci';
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: sparse } })).toEqual(invalidRequest);
+    const enormous: string[] = [];
+    enormous.length = 1_000_000_000;
+    expect(await readBaseCi({ request: { baseBranch: 'main', requiredChecks: enormous } })).toEqual(invalidRequest);
+    const { proxy: revoked, revoke } = Proxy.revocable({ ...BASE_REQUEST }, {});
+    revoke();
+    expect(await readBaseCi({ request: revoked as unknown as Record<string, unknown> })).toEqual(invalidRequest);
+    expect(
+      await readBaseCi({
+        request: new Proxy({ ...BASE_REQUEST }, { get() { throw new Error('trap'); } }) as unknown as Record<string, unknown>,
+      }),
+    ).toEqual(invalidRequest);
+    const getterRequest: Record<string, unknown> = { ...BASE_REQUEST };
+    Object.defineProperty(getterRequest, 'baseBranch', { enumerable: true, get() { throw new Error('getter'); } });
+    expect(await readBaseCi({ request: getterRequest })).toEqual(invalidRequest);
+    const iteratorObject: Record<string, unknown> = { ...BASE_REQUEST };
+    Object.defineProperty(iteratorObject, Symbol.iterator, { value: function* () { yield 1; }, configurable: true });
+    expect(await readBaseCi({ request: iteratorObject })).toEqual(invalidRequest);
+    const iteratorArray: Record<string, unknown> = { ...BASE_REQUEST, requiredChecks: ['ci'] };
+    const requiredArray = ['ci'];
+    Object.defineProperty(requiredArray, Symbol.iterator, { value: () => 1, configurable: true });
+    iteratorArray.requiredChecks = requiredArray;
+    expect(await readBaseCi({ request: iteratorArray })).toEqual(invalidRequest);
+    const reserved: Record<string, unknown> = { ...BASE_REQUEST };
+    Object.defineProperty(reserved, '__proto__', { value: 'x', enumerable: true, configurable: true, writable: true });
+    expect(await readBaseCi({ request: reserved })).toEqual(invalidRequest);
+    const reservedNested: Record<string, unknown> = {
+      ...BASE_REQUEST,
+      repository: { owner: 'o', repo: 'r' },
+    };
+    Object.defineProperty(reservedNested.repository, 'constructor', {
+      value: 'x',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(await readBaseCi({ request: reservedNested })).toEqual(invalidRequest);
+  });
+});
+
+describe('foldBaseBranchCiPage (response hostile shapes)', () => {
+  const required = new Set(['ci']);
+
+  function fold(page: unknown) {
+    return foldBaseBranchCiPage(page, types.isProxy, required, 0, emptyBaseBranchCiFoldState());
+  }
+
+  it('folds a well-formed page and reports the cursor', () => {
+    const page = JSON.parse(
+      baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'SUCCESS')], hasNextPage: true, endCursor: 'c9' }),
+    );
+    const state = emptyBaseBranchCiFoldState();
+    expect(foldBaseBranchCiPage(page, types.isProxy, required, 0, state)).toEqual({
+      kind: 'folded',
+      hasMore: true,
+      endCursor: 'c9',
+    });
+    expect(state).toMatchObject({ hasRed: false, headSha: BASE_HEAD });
+    expect([...state.greenChecks]).toEqual(['ci']);
+  });
+
+  it('rejects Proxy and revoked Proxy without invoking traps', () => {
+    const page = JSON.parse(baseCiStdout()) as Record<string, unknown>;
+    const proxy = new Proxy(page, { get() { throw new Error('trap'); } });
+    expect(fold(proxy).kind).toBe('fail');
+    const { proxy: revoked, revoke } = Proxy.revocable(page, {});
+    revoke();
+    expect(fold(revoked).kind).toBe('fail');
+  });
+
+  it('rejects own and inherited getters without invoking them', () => {
+    let ran = false;
+    const ownGetter: Record<string, unknown> = { data: { repository: { ref: { target: { oid: BASE_HEAD } } } } };
+    Object.defineProperty(ownGetter, 'extra', { enumerable: true, get() { ran = true; return 1; } });
+    expect(fold(ownGetter).kind).toBe('fail');
+    expect(ran).toBe(false);
+    const inherited = Object.create(
+      { get data() { ran = true; return {}; } },
+      {},
+    );
+    expect(fold(inherited).kind).toBe('fail');
+    expect(ran).toBe(false);
+  });
+
+  it('rejects Symbol.iterator overrides on objects and arrays', () => {
+    const page = JSON.parse(baseCiStdout()) as Record<string, unknown>;
+    Object.defineProperty(page, Symbol.iterator, { value: function* () { yield 1; }, configurable: true });
+    expect(fold(page).kind).toBe('fail');
+    const arrayPage: unknown = [page];
+    Object.defineProperty(arrayPage, Symbol.iterator, { value: () => 1, configurable: true });
+    expect(fold(arrayPage).kind).toBe('fail');
+  });
+
+  it('rejects null, wrong primitives, array-like, sparse arrays, and enormous length', () => {
+    expect(fold(null).kind).toBe('fail');
+    expect(fold(42).kind).toBe('fail');
+    expect(fold('page').kind).toBe('fail');
+    expect(fold({ length: 2, 0: 'a', 1: 'b' }).kind).toBe('fail');
+    const sparse: unknown[] = [JSON.parse(baseCiStdout())];
+    sparse.length = 5;
+    expect(fold(sparse).kind).toBe('fail');
+    const enormous: unknown[] = [];
+    enormous.length = 1_000_000_000;
+    expect(fold(enormous).kind).toBe('fail');
+  });
+
+  it('rejects reserved own keys at the root and in nested nodes', () => {
+    const reservedRoot = JSON.parse(baseCiStdout()) as Record<string, unknown>;
+    Object.defineProperty(reservedRoot, 'constructor', { value: 'x', enumerable: true, configurable: true, writable: true });
+    expect(fold(reservedRoot).kind).toBe('fail');
+    const reservedNode = JSON.parse(
+      baseCiStdout({ nodes: [checkRunNode('ci', 'COMPLETED', 'SUCCESS')] }),
+    ) as { data: { repository: { ref: { target: { statusCheckRollup: { contexts: { nodes: unknown[] } } } } } } };
+    Object.defineProperty(reservedNode.data.repository.ref.target.statusCheckRollup.contexts.nodes[0], 'prototype', {
+      value: 'x',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(fold(reservedNode).kind).toBe('fail');
+  });
+
+  it('rejects extra keys on the exact-contract node records', () => {
+    const extraField = baseCiStdout({ nodes: [{ ...checkRunNode('ci', 'COMPLETED', 'SUCCESS'), extra: 1 }] });
+    expect(
+      foldBaseBranchCiPage(
+        JSON.parse(extraField),
+        types.isProxy,
+        required,
+        0,
+        emptyBaseBranchCiFoldState(),
+      ).kind,
+    ).toBe('fail');
   });
 });

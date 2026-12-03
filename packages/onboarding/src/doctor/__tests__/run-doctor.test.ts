@@ -5,6 +5,10 @@ import type {
   HostModel,
   SeatModel,
 } from '@fleet/installation';
+import {
+  DEFAULT_RUNNER_AVAILABILITY,
+  DEFAULT_RUNNER_RANK,
+} from '@fleet/installation';
 
 import type { DoctorProbes, PinnedBuildProbeResult, SeatProbeResult } from '../probes.js';
 import type { DoctorLine } from '../types.js';
@@ -458,6 +462,81 @@ describe('runDoctor', () => {
     expect(lines.filter((line) => line.check === 'gate-slot')).toEqual([]);
   });
 
+  it('reports the runner-optional line for optional true, optional false and an absent flag (IH1a)', async () => {
+    const withOptional = (optional: boolean | undefined) =>
+      sampleModel({
+        host: {
+          runner: {
+            kind: 'opencode',
+            port: 4096,
+            capabilities: {
+              source: 'declared',
+              filesystemScope: 'scoped-worktree',
+              networkEgressRestricted: true,
+              cpuAndMemoryLimited: true,
+              processTreeTermination: true,
+            },
+            gateSlot: { path: '/usr/local/bin/gate-slot', slots: 8 },
+            ...(optional !== undefined ? { optional } : {}),
+          },
+        },
+      });
+    const expected: readonly [boolean | undefined, string][] = [
+      [true, 'optional (runner.optional true)'],
+      [false, 'required (runner.optional false)'],
+      [undefined, 'required (runner.optional absent; absent means required)'],
+    ];
+    for (const [optional, detail] of expected) {
+      const { probes } = fakeProbes();
+      const lines = await collect(loadedResult(withOptional(optional)), probes);
+      expect(lines.filter((line) => line.check === 'runner-optional')).toEqual([
+        { scope: 'host', subject: 'main', check: 'runner-optional', status: 'PASS', detail },
+      ]);
+    }
+  });
+
+  it('reports runner-rank and runner-availability lines with explicit values and defaults (AB-TP3A)', async () => {
+    const withRunner = (
+      extra: Record<string, unknown> | undefined,
+    ) =>
+      sampleModel({
+        host: {
+          runner: {
+            kind: 'opencode',
+            port: 4096,
+            capabilities: {
+              source: 'declared',
+              filesystemScope: 'scoped-worktree',
+              networkEgressRestricted: true,
+              cpuAndMemoryLimited: true,
+              processTreeTermination: true,
+            },
+            ...(extra ?? {}),
+          },
+        },
+      });
+    const cases: readonly [Record<string, unknown> | undefined, string, string][] = [
+      [{ rank: 250, availability: 'draining' }, 'rank 250', 'availability draining'],
+      [undefined, `rank ${DEFAULT_RUNNER_RANK}`, `availability ${DEFAULT_RUNNER_AVAILABILITY}`],
+    ];
+    for (const [extra, rankDetail, availabilityDetail] of cases) {
+      const { probes } = fakeProbes();
+      const lines = await collect(loadedResult(withRunner(extra)), probes);
+      expect(lines.filter((line) => line.check === 'runner-rank')).toEqual([
+        { scope: 'host', subject: 'main', check: 'runner-rank', status: 'PASS', detail: rankDetail },
+      ]);
+      expect(lines.filter((line) => line.check === 'runner-availability')).toEqual([
+        {
+          scope: 'host',
+          subject: 'main',
+          check: 'runner-availability',
+          status: 'PASS',
+          detail: availabilityDetail,
+        },
+      ]);
+    }
+  });
+
   it('reports UNKNOWN with the source in detail for a legacy-asserted runner', async () => {
     const legacy: FleetInstallationModel = {
       ...sampleModel(),
@@ -692,7 +771,13 @@ describe('runDoctor', () => {
         line.check !== 'runner-capabilities' &&
         line.check !== 'free-tier' &&
         line.check !== 'auto-merge' &&
-        line.check !== 'gate-slot',
+        line.check !== 'notifications' &&
+        line.check !== 'gate-slot' &&
+        line.check !== 'worktree-gc' &&
+        line.check !== 'seat-chains' &&
+        line.check !== 'runner-optional' &&
+        line.check !== 'runner-rank' &&
+        line.check !== 'runner-availability',
     );
     const unknownLines = lines.filter((line) => line.status === 'UNKNOWN');
     expect(unknownLines).toHaveLength(expectedUnknown.length);
@@ -2002,8 +2087,12 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'worktree-root-writable:UNKNOWN',
       'runner-capabilities:PASS',
       'gate-slot:PASS',
+      'runner-optional:PASS',
+      'runner-rank:PASS',
+      'runner-availability:PASS',
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
+      'gate-toolchain:UNKNOWN',
       // The runner host's opencode server answer is not gated by the canary
       // (that is SHP1b); it is a host line for `main` and follows the slots.
       'server-answers:PASS',
@@ -2546,5 +2635,66 @@ describe('runDoctor refused ssh alias (SD6c3)', () => {
     expect(detailOf(lines, 'main', 'login-shell')?.status).toBe('UNKNOWN');
     expect(argvs.some((argv) => argv.some((word) => word.includes('evil')))).toBe(false);
     expect(JSON.stringify(lines)).not.toContain('evil');
+  });
+});
+
+describe('runDoctor configuration health (PF4)', () => {
+  const seat = (id: string, extra: Partial<SeatModel> = {}): SeatModel => ({
+    id,
+    tool: 'opencode',
+    model: `acme/${id}`,
+    roles: ['implementer'],
+    costClass: 'paid',
+    ...extra,
+  });
+  const v2 = (model: FleetInstallationModel): DoctorableInstallation => ({
+    ...loadedResult(model),
+    installation: { schemaVersion: 2 },
+  });
+  const healthLines = (lines: readonly DoctorLine[]) =>
+    lines.filter((line) => line.check === 'seat-chains' || line.check === 'worktree-gc');
+  const withReaper = { conductor: { enabled: true, reaper: { enabled: true } } } as unknown as FleetInstallationModel['policy'];
+
+  it('prints nothing for healthy chains and an enabled reaper', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a')], tools: ['opencode'] }),
+      chains: { implementer: [{ seatId: 'a' }] },
+      policy: withReaper,
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    expect(healthLines(await collect(v2(model), probes))).toEqual([]);
+  });
+
+  it('warns without failing the exit code when a chain keeps an unhealthy seat and the reaper is absent', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a'), seat('b', { health: 'unhealthy' })], tools: ['opencode'] }),
+      chains: { fix: [{ seatId: 'a' }, { seatId: 'b' }] },
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    const lines = healthLines(await collect(v2(model), probes));
+    expect(lines.map((line) => [line.check, line.status])).toEqual([
+      ['seat-chains', 'PASS'],
+      ['worktree-gc', 'PASS'],
+    ]);
+    expect(lines[0]?.detail).toContain('warning: chains.fix: unavailable seat b(unhealthy)');
+    expect(lines[1]?.detail).toContain('worktree GC is off');
+  });
+
+  it('fails when no seat of a chain is usable', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a', { health: 'unhealthy' })], tools: ['opencode'] }),
+      chains: { implementer: [{ seatId: 'a' }] },
+      policy: withReaper,
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    const lines = healthLines(await collect(v2(model), probes));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ status: 'FAIL', check: 'seat-chains' });
+  });
+
+  it('reports nothing for a v1 installation', async () => {
+    const { probes } = fakeProbes();
+    const result: DoctorableInstallation = { ...loadedResult(sampleModel()), installation: { schemaVersion: 1 } };
+    expect(healthLines(await collect(result, probes))).toEqual([]);
   });
 });

@@ -20,6 +20,7 @@ import type {
   CiRunnerSlotSection,
   ConductorPolicy,
   ConductorPremergeMode,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperRepairs,
@@ -52,12 +53,22 @@ import type {
   ProcedureCoverage,
   ReviewerSection,
   ReviewerTool,
+  RunnerAvailability,
   RunnerCapabilityDeclaration,
   RunnerSection,
+} from './types.js';
+
+import {
+  MAX_RUNNER_RANK,
+  RUNNER_AVAILABILITY_VALUES,
+} from './types.js';
+
+import type {
   SeatHealth,
   SeatSection,
   SeatRole,
   SeatsPolicy,
+  SentinelPolicy,
   ShelfSection,
   ShelfSectionV2,
   VerificationProcedure,
@@ -70,7 +81,10 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
+  CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
+  isArchiveDestination,
+  isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
   MERGE_POLICY_BOUNDS,
@@ -78,8 +92,9 @@ import {
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
+  readSentinelPolicyBlock,
 } from './policy.js';
-import { readOwnDataProperty } from './policy-read.js';
+import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_HOST_RUNNER_KEYS,
@@ -93,6 +108,7 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -119,6 +135,7 @@ import {
   NO_FORGE_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
+  PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   REVIEWER_KEYS,
@@ -1322,6 +1339,95 @@ function parseRunnerTunnelOffset(
   return value;
 }
 
+/**
+ * The optional `hosts.<name>.runner.optional` flag: absent means required.
+ * Read without running a getter; an accessor or a non-boolean is refused.
+ */
+function parseRunnerOptional(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): boolean | undefined {
+  const fieldPath = `${runnerPath}.optional`;
+  const field = readOptionalDataField(runner, 'optional');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  if (typeof field.value !== 'boolean') {
+    errors.push(`${fieldPath}: must be a boolean`);
+    return undefined;
+  }
+  return field.value;
+}
+
+/**
+ * The optional `hosts.<name>.runner.rank` field (AB-TP3A): scheduling rank
+ * among comparable runners. Read without running a getter; an accessor or a
+ * number outside the documented range is refused.
+ */
+function parseRunnerRank(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): number | undefined {
+  const fieldPath = `${runnerPath}.rank`;
+  const field = readOptionalDataField(runner, 'rank');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_RUNNER_RANK
+  ) {
+    errors.push(`${fieldPath}: must be an integer from 0 to ${MAX_RUNNER_RANK}`);
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * The optional `hosts.<name>.runner.availability` field (AB-TP3A): the
+ * declared availability of the runner. Read without running a getter; an
+ * accessor or a value outside the documented set is refused.
+ */
+function parseRunnerAvailability(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): RunnerAvailability | undefined {
+  const fieldPath = `${runnerPath}.availability`;
+  const field = readOptionalDataField(runner, 'availability');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (
+    typeof value !== 'string' ||
+    !RUNNER_AVAILABILITY_VALUES.includes(value as RunnerAvailability)
+  ) {
+    errors.push(
+      `${fieldPath}: must be one of ${RUNNER_AVAILABILITY_VALUES.join(', ')}`,
+    );
+    return undefined;
+  }
+  return value as RunnerAvailability;
+}
+
 function parseHostRunner(
   runner: JsonObject,
   runnerPath: string,
@@ -1364,6 +1470,9 @@ function parseHostRunner(
     errors,
   );
   const gateSlot = parseGateSlot(runner, runnerPath, errors);
+  const optional = parseRunnerOptional(runner, runnerPath, errors);
+  const rank = parseRunnerRank(runner, runnerPath, errors);
+  const availability = parseRunnerAvailability(runner, runnerPath, errors);
   let agyMode: 'edit-only' | 'full' | undefined;
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
@@ -1409,6 +1518,9 @@ function parseHostRunner(
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(maxLanes !== undefined ? { maxLanes } : {}),
     ...(gateSlot !== undefined ? { gateSlot } : {}),
+    ...(optional !== undefined ? { optional } : {}),
+    ...(rank !== undefined ? { rank } : {}),
+    ...(availability !== undefined ? { availability } : {}),
   };
   if (kind === 'agy') {
     if (agyMode === undefined) {
@@ -2207,6 +2319,7 @@ function parseV2Policy(
     }
   }
   let perLaneCostCeiling: number | undefined;
+  const providerBudgets = parseProviderBudgets(section, errors);
   if (Object.hasOwn(section, 'perLaneCostCeiling')) {
     const ceiling = section.perLaneCostCeiling;
     if (
@@ -2228,27 +2341,117 @@ function parseV2Policy(
       useFreeSeats = value;
     }
   }
+  let notifications: boolean | undefined;
+  if (Object.hasOwn(section, 'notifications')) {
+    const value = section.notifications;
+    if (typeof value !== 'boolean') {
+      errors.push('policy.notifications: must be a boolean');
+    } else {
+      notifications = value;
+    }
+  }
   const liveTail = parseLiveTailPolicy(section, errors);
   const autoMerge = parseAutoMergePolicy(section, errors);
   const conductor = parseConductorPolicy(section, errors);
   const board = parseBoardPolicy(section, errors);
   const telemetry = parsePolicyBlock(section, 'telemetry', readTelemetryPolicyBlock, errors);
   const seats: SeatsPolicy | undefined = parsePolicyBlock(section, 'seats', readSeatsPolicyBlock, errors);
+  const sentinel: SentinelPolicy | undefined = parsePolicyBlock(section, 'sentinel', readSentinelPolicyBlock, errors);
   const merge = parseMergePolicy(section, errors);
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
+    ...(providerBudgets !== undefined ? { providerBudgets } : {}),
     ...(perLaneCostCeiling !== undefined ? { perLaneCostCeiling } : {}),
     ...(useFreeSeats !== undefined ? { useFreeSeats } : {}),
+    ...(notifications !== undefined ? { notifications } : {}),
     ...(liveTail !== undefined ? { liveTail } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
     ...(conductor !== undefined ? { conductor } : {}),
     ...(board !== undefined ? { board } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     ...(seats !== undefined ? { seats } : {}),
+    ...(sentinel !== undefined ? { sentinel } : {}),
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
   };
+}
+
+/** The largest number of provider budgets one policy may declare (CL2). */
+const MAX_PROVIDER_BUDGETS = 16;
+
+const PROVIDER_BUDGET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * `policy.providerBudgets` (CL2): absent means no cap anywhere. Every entry
+ * is read through its own data properties, so a getter never runs; a
+ * non-array, an array hole, more than 16 entries, an unknown key, an
+ * accessor, a non-positive or non-finite `monthlyUsd`, an invalid or
+ * secret-shaped `provider`, or a duplicate `provider` is refused with an
+ * error that names the field and never echoes the value.
+ */
+function parseProviderBudgets(
+  section: JsonObject,
+  errors: string[],
+): PolicySection['providerBudgets'] {
+  if (!Object.hasOwn(section, 'providerBudgets')) {
+    return undefined;
+  }
+  const raw = readOwnDataProperty(section, 'providerBudgets');
+  if (!Array.isArray(raw)) {
+    errors.push('policy.providerBudgets: must be an array');
+    return undefined;
+  }
+  if (raw.length > MAX_PROVIDER_BUDGETS) {
+    errors.push(`policy.providerBudgets: at most ${MAX_PROVIDER_BUDGETS} entries`);
+    return undefined;
+  }
+  const budgets: { provider: string; monthlyUsd: number }[] = [];
+  const seenProviders = new Set<string>();
+  let hadError = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const entryPath = `policy.providerBudgets[${index}]`;
+    if (!Object.hasOwn(raw, String(index))) {
+      errors.push(`${entryPath}: must be present (no array hole)`);
+      hadError = true;
+      continue;
+    }
+    const entry = readOwnDataProperty(raw as unknown as Record<string, unknown>, String(index));
+    if (!isPlainRecord(entry)) {
+      errors.push(`${entryPath}: must be an object`);
+      hadError = true;
+      continue;
+    }
+    if (hasUnknownKeys(entry, PROVIDER_BUDGET_KEYS)) {
+      errors.push(`${entryPath}: has an unknown key`);
+      hadError = true;
+      continue;
+    }
+    const provider = readOwnDataProperty(entry, 'provider');
+    if (
+      typeof provider !== 'string' ||
+      !PROVIDER_BUDGET_ID_PATTERN.test(provider) ||
+      containsSecretShape(provider)
+    ) {
+      errors.push(`${entryPath}.provider: must be a provider identifier`);
+      hadError = true;
+      continue;
+    }
+    const monthlyUsd = readOwnDataProperty(entry, 'monthlyUsd');
+    if (typeof monthlyUsd !== 'number' || !Number.isFinite(monthlyUsd) || monthlyUsd <= 0) {
+      errors.push(`${entryPath}.monthlyUsd: must be a positive number`);
+      hadError = true;
+      continue;
+    }
+    if (seenProviders.has(provider)) {
+      errors.push(`${entryPath}.provider: duplicate provider`);
+      hadError = true;
+      continue;
+    }
+    seenProviders.add(provider);
+    budgets.push({ provider, monthlyUsd });
+  }
+  return hadError ? undefined : budgets;
 }
 
 function parseLiveTailPolicy(
@@ -2482,10 +2685,18 @@ function parseConductorWorktrees(
     CONDUCTOR_REAPER_WORKTREE_BOUNDS.passBudgetSeconds,
     errors,
   );
+  const gateJobRetentionDays = readConductorReaperNumber(
+    value,
+    'gateJobRetentionDays',
+    'policy.conductor.reaper.worktrees',
+    CONDUCTOR_REAPER_WORKTREE_BOUNDS.gateJobRetentionDays,
+    errors,
+  );
   return {
     ...(retentionHours !== undefined ? { retentionHours } : {}),
     ...(maxRemovalsPerPass !== undefined ? { maxRemovalsPerPass } : {}),
     ...(passBudgetSeconds !== undefined ? { passBudgetSeconds } : {}),
+    ...(gateJobRetentionDays !== undefined ? { gateJobRetentionDays } : {}),
   };
 }
 
@@ -2530,6 +2741,55 @@ function parseConductorDisk(
   };
 }
 
+function parseConductorArchive(
+  reaper: JsonObject,
+  errors: string[],
+): ConductorReaperArchivePolicy | undefined {
+  if (!Object.hasOwn(reaper, 'archive')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(reaper as Record<string, unknown>, 'archive');
+  if (!isJsonObject(value)) {
+    errors.push('policy.conductor.reaper.archive: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REAPER_ARCHIVE_KEYS, 'policy.conductor.reaper.archive', errors);
+  let destination: string | undefined;
+  if (Object.hasOwn(value, 'destination')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'destination');
+    if (isArchiveDestination(raw)) {
+      destination = raw;
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment',
+      );
+    }
+  }
+  const retentionDays = readConductorReaperNumber(
+    value,
+    'retentionDays',
+    'policy.conductor.reaper.archive',
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.retentionDays,
+    errors,
+  );
+  let excludeProjects: readonly string[] | undefined;
+  if (Object.hasOwn(value, 'excludeProjects')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'excludeProjects');
+    if (isArchiveProjectIdList(raw)) {
+      excludeProjects = [...raw];
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)',
+      );
+    }
+  }
+  return {
+    ...(destination !== undefined ? { destination } : {}),
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
+    ...(excludeProjects !== undefined ? { excludeProjects } : {}),
+  };
+}
+
 function parseConductorReaper(
   conductor: JsonObject,
   errors: string[],
@@ -2569,6 +2829,7 @@ function parseConductorReaper(
   const repairs = parseConductorRepairs(value, errors);
   const worktrees = parseConductorWorktrees(value, errors);
   const disk = parseConductorDisk(value, errors);
+  const archive = parseConductorArchive(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -2580,6 +2841,7 @@ function parseConductorReaper(
     ...(repairs !== undefined ? { repairs } : {}),
     ...(worktrees !== undefined ? { worktrees } : {}),
     ...(disk !== undefined ? { disk } : {}),
+    ...(archive !== undefined ? { archive } : {}),
   };
 }
 
@@ -2605,6 +2867,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.stopGraceMinutes,
     errors,
   );
+  const phantomRunGraceMinutes = readConductorMinutes(
+    value,
+    'phantomRunGraceMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
+    errors,
+  );
   const premergeMode = readConductorPremergeMode(value, errors);
   const reaper = parseConductorReaper(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -2613,6 +2882,7 @@ function parseConductorPolicy(
   return {
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
+    ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
   };

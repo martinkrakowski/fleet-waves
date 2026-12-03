@@ -1,6 +1,7 @@
 /** The `act collect` and `act gate` steps of AdvanceLaneRunUseCase (AL-2). */
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
+import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckResult } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
@@ -459,6 +460,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     attemptId: latest.id,
     candidateHeadSha: latest.artifacts.headCommit,
     ...(gateRun === undefined ? {} : { gateRun }),
+    // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
+    // answers `pending` instead of holding the pass while they run.
+    allowPending: true,
   }).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
@@ -474,7 +478,34 @@ export async function runGateBody(ctx: AdvanceStepContext,
     throw settled.error;
   }
   const verdict = settled.value;
+  if (verdict.verdict === 'pending') {
+    // Nothing is journalled: the intent stays pending, so the next pass
+    // reconciles this gate by polling the same jobs (never a second run).
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
+  // AB-CB17B (fix round 2): the infrastructure classifier runs BEFORE any
+  // receipt is recorded. The receipts inspect `verdict.results` as given,
+  // so a malformed results array (a throwing Proxy above all) used to make
+  // the receipt recording fail first and fail the whole gate to
+  // `ambiguous` / `gate-unknown`; the required path for malformed results
+  // is the ordinary `gate-failed`, and nothing trustworthy can be
+  // receipted from them. A failed verdict with an unwired `isProxy`
+  // detector cannot be told apart from a malformed one, so it takes the
+  // same ordinary `gate-failed` path and no receipts are read from it.
+  const isProxy = ctx.deps.isProxy;
+  const infra: GateInfrastructureCheckResult | null = verdict.verdict !== 'failed'
+    ? null
+    : isProxy === undefined
+      ? { ok: false, error: 'invalid-input' }
+      : classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy);
   if (verdict.verdict === 'passed' || verdict.verdict === 'failed') {
+    if (infra !== null && !infra.ok) {
+      const malformedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+      if (malformedRefusal !== null) {
+        return refusedResult(malformedRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+    }
     // KF-13a: record one verification receipt per acceptance check before the
     // run-result is appended; any failure fails closed to `gate-unknown`.
     const recorded = await recordGateReceipts(ctx, record, latest, key, request, verdict.results ?? []);
@@ -494,6 +525,20 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-passed' };
   }
   if (verdict.verdict === 'failed') {
+    // AB-CB17B: an exit-127 gate failure is a missing gate toolchain, not a
+    // code failure. When the first acceptance command (the install step)
+    // exited 127, or every command exited 127, the run parks immediately
+    // from `gating` without advancing round or cursors; a later command's
+    // 127 after an earlier command passed stays an ordinary `gate-failed`.
+    // A malformed results array (`!infra.ok`) already took the ordinary
+    // path above — unknown is never treated as infrastructure failure.
+    if (infra !== null && infra.ok && infra.infrastructureFailure) {
+      const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found');
+      if (infraRefusal !== null) {
+        return refusedResult(infraRefusal);
+      }
+      return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
+    }
     const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -510,9 +555,53 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-congested' };
   }
-  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+  // GC2: a refused explicit run ran nothing. Two stored failures take the
+  // failure path (the stored runs are real failures); any other refusal gets its
+  // own reason code, which is no unknown retry and burns no retry budget.
+  if (verdict.verdict === 'unknown' && verdict.refused !== undefined) {
+    if (verdict.refused === 'failures-exhausted') {
+      const exhaustedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'gate-failures-exhausted');
+      if (exhaustedRefusal !== null) {
+        return refusedResult(exhaustedRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+    }
+    const refusedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-run-refused', 'prior-run-ineligible');
+    if (refusedRefusal !== null) {
+      return refusedResult(refusedRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-run-refused' };
+  }
+  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', gateDetailCode(verdict));
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+const GATE_DETAIL_CODES: readonly (readonly [RegExp, string])[] = [
+  [/unfinished intent/i, 'gate-intent-unfinished'],
+  [/requires a stored/i, 'prior-run-ineligible'],
+  [/out of range/i, 'run-out-of-range'],
+  [/slot wait|congest/i, 'gate-slot-wait'],
+  [/time(?:d)? ?out/i, 'gate-timeout'],
+  [/diff-check/i, 'diff-check'],
+  [/\bssh\b/i, 'ssh'],
+  [/exit code/i, 'command-exit'],
+  [/receipt|assessment/i, 'receipt-unavailable'],
+];
+
+/**
+ * GC2: the journal detail for an unknown gate verdict. The free text reason can
+ * carry paths or values, so it is never copied: it is mapped to a fixed code
+ * from this allow-list, and anything unrecognised is `gate-reason-unclassified`.
+ */
+export function gateDetailCode(verdict: { readonly verdict: string; readonly reason?: unknown }): string {
+  const reason = typeof verdict.reason === 'string' ? verdict.reason : '';
+  for (const [pattern, code] of GATE_DETAIL_CODES) {
+    if (pattern.test(reason)) {
+      return code;
+    }
+  }
+  return 'gate-reason-unclassified';
 }

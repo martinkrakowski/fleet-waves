@@ -1,7 +1,7 @@
 {
   "name": "@fleet/api",
   "version": "0.1.0",
-  "license": "MIT",
+  "license": "FSL-1.1-ALv2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,7 +17,9 @@
     "@fleet/brief-knowledge": "workspace:*",
     "@fleet/evidence-and-acceptance": "workspace:*",
     "@fleet/installation": "workspace:*",
+    "@fleet/onboarding": "workspace:*",
     "@fleet/operator-coordination": "workspace:*",
+    "@fleet/tooling": "workspace:*",
     "@fleet/work-execution": "workspace:*",
     "h3": "^1.15.11",
     "nitropack": "^2.13.0"

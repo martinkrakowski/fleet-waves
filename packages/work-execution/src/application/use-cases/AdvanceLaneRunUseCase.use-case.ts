@@ -57,6 +57,7 @@ import type { ExecuteAuthorizedForgeActionPort } from '../ports/in/ExecuteAuthor
 import type { CollectAttemptArtifactsPort } from '../ports/in/CollectAttemptArtifactsPort.in-port.js';
 import type { CommitEditOnlyAttemptPort } from '../ports/in/CommitEditOnlyAttemptPort.in-port.js';
 import type { EvaluateAttemptGatePort } from '../ports/in/EvaluateAttemptGatePort.in-port.js';
+import type { ReceiptCarryEvidencePort } from '../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import type { EvidenceArchivePort } from '@fleet/evidence-and-acceptance';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ConductorForgeGrantPort } from '../ports/out/ConductorForgeGrantPort.out-port.js';
@@ -107,6 +108,8 @@ import { performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
 import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import { latestKeyResultIsUncertain } from './advance-lane-run/uncertain-guard.js';
+import type { IsProxy } from '@fleet/shared';
 
 export interface AdvanceLaneRunDependencies {
   readonly runRepo: LaneRunRepositoryPort;
@@ -215,6 +218,14 @@ export interface AdvanceLaneRunDependencies {
   /** PT1a: read the file the failing gate check named, to class a gate park; absent → a gate park classes `other`. */
   readonly gateFailingFile?: GateFailingFilePort;
   /**
+   * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
+   * classifier requires (production: `types.isProxy` from `node:util`,
+   * injected from the composition root — the domain layer refuses node
+   * builtins). Absent → every gate-failure read fails closed to the
+   * ordinary `gate-failed` path, never to a `gate-infrastructure` park.
+   */
+  readonly isProxy?: IsProxy;
+  /**
    * GD1: read a fix attempt's worktree clean/dirty state (read-only) so a
    * clean gate-driven fix round may be re-gated once; absent → the fix round
    * is never clean and keeps today's `fix-no-progress` park.
@@ -226,6 +237,14 @@ export interface AdvanceLaneRunDependencies {
    * tail and keeps the predicate name and exit code.
    */
   readonly evidenceArchive?: EvidenceArchivePort;
+  /**
+   * U6: the git evidence that lets a Tier 2 premerge release carry across a
+   * base-merge head move (read-only bare mirror); absent → such a move keeps
+   * waiting `premerge-pending`, as before.
+   */
+  readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
+  /** U6: the 12-hex digest naming the bare mirror of the forge repository; absent → no carry. */
+  readonly repositoryDigest?: string;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -258,6 +277,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     }
     const halted = read('halted');
     if (halted !== undefined && typeof halted !== 'boolean') {
+      return 'invalid-request';
+    }
+    const phantom = read('worktreePhantom');
+    if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
     }
     const nowIso = read('nowIso');
@@ -431,6 +454,18 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       if (decision.step === 'prepare') {
         return performPrepare(this.ctx, record, gathered, decision, request);
+      }
+      // UN2: a one-way forge step whose key family's latest result is
+      // `uncertain` is never executed again, even when the decider asks for
+      // it: the uncertainty forbids the retry, and the run parks for the
+      // owner. A journal listing that cannot be read safely leaves the step's
+      // state unestablishable — the step is parked there too, never executed
+      // on a guess that no uncertain result exists. No acting port is called
+      // and no new intent is appended in either case.
+      if (decision.step === 'push' || decision.step === 'merge-enqueue' || decision.step === 'premerge') {
+        if ((await latestKeyResultIsUncertain(this.ctx, decision.key)) !== 'clear') {
+          return performPark(this.ctx, record, 'step-refused', decision.step, facts.state, request);
+        }
       }
       if (decision.step === 'dispatch') {
         return performDispatch(this.ctx, record, gathered, decision, request);

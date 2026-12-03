@@ -1,0 +1,153 @@
+/**
+ * Unit tests for the write-operation map skeleton (UI-T6b).
+ *
+ * The production map holds the W5a attempt actions and the W8b finding
+ * disposition action; every other lookup is refused. The safe-path helpers
+ * are tested against the exact refusal table of the brief.
+ */
+
+import { describe, expect, it } from "vitest";
+import {
+  WRITE_OPERATIONS,
+  isSafePathParam,
+  isSafeTargetPath,
+  lookupWriteOperation,
+  type WriteOperationSpec,
+} from "./write-operations";
+
+describe("WRITE_OPERATIONS", () => {
+  it("is a frozen map whose entries are the W5a attempt actions and the W8b disposition action", () => {
+    expect(Object.keys(WRITE_OPERATIONS)).toEqual([
+      "reconcile",
+      "stop",
+      "collect",
+      "recordFindingDisposition",
+    ]);
+    expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
+    for (const spec of Object.values(WRITE_OPERATIONS)) {
+      expect(spec.method).toBe("POST");
+      expect(spec.scope).toBe("operate");
+    }
+  });
+
+  it("maps the W5a entries to their fixed /v1/attempts/:id paths", () => {
+    const params = { attemptId: "attempt-1" };
+    expect(WRITE_OPERATIONS["reconcile"].buildPath(params)).toBe("/v1/attempts/attempt-1/reconcile");
+    expect(WRITE_OPERATIONS["stop"].buildPath(params)).toBe("/v1/attempts/attempt-1/stop");
+    expect(WRITE_OPERATIONS["collect"].buildPath(params)).toBe("/v1/attempts/attempt-1/artifacts");
+    expect(WRITE_OPERATIONS["reconcile"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["stop"].buildPath({ attemptId: "../escape" })).toBe(null);
+  });
+
+  it("maps the W8b entry to its fixed /v1/findings/:id/disposition path", () => {
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({ id: "finding-1" })).toBe(
+      "/v1/findings/finding-1/disposition",
+    );
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["recordFindingDisposition"].buildPath({ id: "../escape" })).toBe(null);
+  });
+});
+
+describe("isSafePathParam", () => {
+  it("accepts ordinary identifiers of 1..128 safe characters", () => {
+    expect(isSafePathParam("a")).toBe(true);
+    expect(isSafePathParam("attempt-123.json")).toBe(true);
+    expect(isSafePathParam("A_b.c-9")).toBe(true);
+    expect(isSafePathParam("x".repeat(128))).toBe(true);
+  });
+
+  it("refuses non-strings and empty strings", () => {
+    expect(isSafePathParam(undefined)).toBe(false);
+    expect(isSafePathParam(null)).toBe(false);
+    expect(isSafePathParam(123)).toBe(false);
+    expect(isSafePathParam({})).toBe(false);
+    expect(isSafePathParam(["a"])).toBe(false);
+    expect(isSafePathParam("")).toBe(false);
+  });
+
+  it("refuses traversal and separator characters", () => {
+    expect(isSafePathParam(".")).toBe(false);
+    expect(isSafePathParam("..")).toBe(false);
+    expect(isSafePathParam("a/b")).toBe(false);
+    expect(isSafePathParam("a\\b")).toBe(false);
+    expect(isSafePathParam("a?b")).toBe(false);
+    expect(isSafePathParam("a#b")).toBe(false);
+    expect(isSafePathParam("a b")).toBe(false);
+    expect(isSafePathParam("a\tb")).toBe(false);
+    expect(isSafePathParam("a\nb")).toBe(false);
+    expect(isSafePathParam("a\u0000b")).toBe(false);
+  });
+
+  it("refuses strings longer than 128 characters", () => {
+    expect(isSafePathParam("x".repeat(129))).toBe(false);
+  });
+});
+
+describe("isSafeTargetPath", () => {
+  it("accepts /v1/ paths with safe segments", () => {
+    expect(isSafeTargetPath("/v1/attempts")).toBe(true);
+    expect(isSafeTargetPath("/v1/projects/p1/attempts/a1/evidence.json")).toBe(true);
+    // Long, but every segment stays within the 128-character parameter limit.
+    expect(isSafeTargetPath(`/v1/${("a".repeat(120) + "/").repeat(4) + "b"}`)).toBe(true);
+  });
+
+  it("refuses non-strings and non-/v1/ paths", () => {
+    expect(isSafeTargetPath(undefined)).toBe(false);
+    expect(isSafeTargetPath(null)).toBe(false);
+    expect(isSafeTargetPath(42)).toBe(false);
+    expect(isSafeTargetPath("")).toBe(false);
+    expect(isSafeTargetPath("/v1")).toBe(false);
+    expect(isSafeTargetPath("/v1/")).toBe(false);
+    expect(isSafeTargetPath("/v2/attempts")).toBe(false);
+    expect(isSafeTargetPath("v1/attempts")).toBe(false);
+    expect(isSafeTargetPath("//v1/attempts")).toBe(false);
+    expect(isSafeTargetPath("/v1//attempts")).toBe(false);
+  });
+
+  it("refuses traversal, dot segments, trailing slashes and separators", () => {
+    expect(isSafeTargetPath("/v1/..")).toBe(false);
+    expect(isSafeTargetPath("/v1/a/../b")).toBe(false);
+    expect(isSafeTargetPath("/v1/.")).toBe(false);
+    expect(isSafeTargetPath("/v1/./a")).toBe(false);
+    expect(isSafeTargetPath("/v1/a/.")).toBe(false);
+    expect(isSafeTargetPath("/v1/a/")).toBe(false);
+    expect(isSafeTargetPath("/v1/a?b")).toBe(false);
+    expect(isSafeTargetPath("/v1/a#b")).toBe(false);
+    expect(isSafeTargetPath("/v1/a\\b")).toBe(false);
+    expect(isSafeTargetPath("/v1/a b")).toBe(false);
+  });
+
+  it("refuses paths longer than 512 characters", () => {
+    expect(
+      isSafeTargetPath(`/v1/${("a".repeat(120) + "/").repeat(4) + "b".repeat(25)}`),
+    ).toBe(false);
+    expect(isSafeTargetPath(`/v1/${"a".repeat(505)}`)).toBe(false);
+  });
+});
+
+describe("lookupWriteOperation", () => {
+  it("returns null for ids the production map does not own", () => {
+    expect(lookupWriteOperation("attempt-append")).toBeNull();
+    expect(lookupWriteOperation("")).toBeNull();
+    expect(lookupWriteOperation(undefined)).toBeNull();
+    expect(lookupWriteOperation(null)).toBeNull();
+    expect(lookupWriteOperation(123)).toBeNull();
+    expect(lookupWriteOperation({})).toBeNull();
+  });
+
+  it("refuses prototype-polluting ids even against a populated registry", () => {
+    const registry = Object.freeze({
+      "append-evidence": {
+        id: "append-evidence",
+        method: "POST",
+        scope: "message",
+        buildPath: () => "/v1/evidence",
+      } satisfies WriteOperationSpec,
+    });
+    expect(lookupWriteOperation("append-evidence", registry)).not.toBeNull();
+    expect(lookupWriteOperation("__proto__", registry)).toBeNull();
+    expect(lookupWriteOperation("constructor", registry)).toBeNull();
+    expect(lookupWriteOperation("prototype", registry)).toBeNull();
+    expect(lookupWriteOperation("", registry)).toBeNull();
+  });
+});

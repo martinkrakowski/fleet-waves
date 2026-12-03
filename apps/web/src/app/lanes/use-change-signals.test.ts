@@ -10,9 +10,18 @@ import {
   CHANGE_SIGNAL_DEBOUNCE_MS,
   CHANGE_SIGNAL_PATH,
   CHANGE_SIGNAL_RETRY_MS,
+  TODO_SIGNAL_KINDS,
+  matchesSignalKind,
   parseSignalData,
   refreshDelayMs,
+  resolveChangeSignalOptions,
 } from "./use-change-signals";
+
+function holey(): unknown[] {
+  const a: unknown[] = ["a", "a"];
+  delete a[0];
+  return a;
+}
 
 describe("change-signal helpers", () => {
   it("parses an SSE data payload and rejects garbage", () => {
@@ -31,6 +40,122 @@ describe("change-signal helpers", () => {
   });
 });
 
+function revokedProxy(target: object): object {
+  const { proxy, revoke } = Proxy.revocable(target, {});
+  revoke();
+  return proxy;
+}
+
+describe("parseSignalData hostile payloads", () => {
+  it("refuses malformed and hostile signal payloads", () => {
+    for (const text of [
+      "{",
+      "null",
+      "1",
+      "[]",
+      '{"seq":1,"kind":"a","extra":1}',
+      '{"seq":1,"kind":"a","__proto__":{"x":1}}',
+      '{"seq":"1","kind":"a"}',
+      '{"seq":1,"kind":2}',
+      '{"seq":1,"kind":"a","id":3}',
+      '{"kind":"a"}',
+    ]) {
+      expect(parseSignalData(text), text).toBeNull();
+    }
+    expect(parseSignalData(undefined as unknown as string)).toBeNull();
+    expect(parseSignalData('{"seq":1,"kind":"a"}')).toEqual({
+      seq: 1,
+      kind: "a",
+      id: null,
+    });
+    expect(parseSignalData('{"seq":1,"kind":"a","id":null}')?.id).toBeNull();
+  });
+});
+
+describe("resolveChangeSignalOptions", () => {
+  const off = { enabled: false, kinds: [] };
+
+  it("keeps the default when there are no options", () => {
+    expect(resolveChangeSignalOptions(undefined)).toEqual({
+      enabled: true,
+      kinds: undefined,
+    });
+    expect(resolveChangeSignalOptions({})).toEqual({
+      enabled: true,
+      kinds: undefined,
+    });
+    expect(
+      resolveChangeSignalOptions({ kinds: ["a"], enabled: true }),
+    ).toEqual({ enabled: true, kinds: ["a"] });
+    expect(resolveChangeSignalOptions({ enabled: false })).toEqual(off);
+  });
+
+  it("refuses hostile options with getter, extra key, __proto__ key, non-string kind element, or hole in kinds", () => {
+    let calls = 0;
+    const getter = {
+      get enabled() {
+        calls += 1;
+        return true;
+      },
+    };
+    const protoKey = JSON.parse('{"__proto__":{"x":1}}') as unknown;
+    const cases: unknown[] = [
+      null,
+      1,
+      "x",
+      [],
+      revokedProxy({}),
+      getter,
+      { extra: 1 },
+      protoKey,
+      { enabled: "yes" },
+      { kinds: "a" },
+      { kinds: [1] },
+      { kinds: holey() },
+      { kinds: new Array(1025).fill("a") },
+      { kinds: { length: 0 } },
+    ];
+    for (const c of cases) {
+      expect(resolveChangeSignalOptions(c)).toEqual(off);
+    }
+    expect(calls).toBe(0);
+  });
+});
+
+describe("matchesSignalKind", () => {
+  const sig = (kind: string) => ({ seq: 1, kind, id: null });
+
+  it("filters signal kinds, always allows resync, and refuses hostile signal or kinds", () => {
+    expect(matchesSignalKind(sig("owner-item"), ["owner-item"])).toBe(true);
+    expect(matchesSignalKind(sig("attempt"), ["owner-item"])).toBe(false);
+    expect(matchesSignalKind(sig("resync"), ["owner-item"])).toBe(true);
+    expect(matchesSignalKind(sig("attempt"))).toBe(true);
+    let calls = 0;
+    const getter = {
+      seq: 1,
+      get kind() {
+        calls += 1;
+        return "resync";
+      },
+    };
+    expect(matchesSignalKind(getter, undefined)).toBe(false);
+    expect(calls).toBe(0);
+    expect(matchesSignalKind(null)).toBe(false);
+    expect(matchesSignalKind({ seq: NaN, kind: "resync" })).toBe(false);
+    expect(matchesSignalKind({ seq: 1, kind: 1 })).toBe(false);
+    expect(matchesSignalKind(revokedProxy({}), [])).toBe(false);
+    expect(matchesSignalKind(sig("a"), ["a", 1])).toBe(false);
+    expect(matchesSignalKind(sig("a"), holey())).toBe(false);
+    expect(matchesSignalKind(sig("a"), null)).toBe(false);
+    expect(matchesSignalKind(sig("a"), "a")).toBe(false);
+  });
+
+  it("lists the to-do kinds and always includes resync", () => {
+    expect(TODO_SIGNAL_KINDS).toContain("resync");
+    expect(TODO_SIGNAL_KINDS).toContain("owner-item");
+  });
+});
+
 describe("change-signal source wiring", () => {
   const LANES_DIR = join(import.meta.dirname);
   const read = (...parts: string[]) =>
@@ -45,6 +170,7 @@ describe("change-signal source wiring", () => {
     // `onmessage`, so the hook must listen for the named event as well.
     expect(hook).toContain('addEventListener("change", onSignal)');
     expect(hook).toContain("router.refresh()");
+    expect(hook).toContain("matchesSignalKind(signal, kinds)");
     expect(hook).toContain("document.visibilityState");
     expect(hook).toContain("CHANGE_SIGNAL_RETRY_MS");
     expect(hook).toContain(".close()");

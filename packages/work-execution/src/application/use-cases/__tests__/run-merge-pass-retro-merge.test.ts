@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 // EV2: the shadow retro `would-merge` on the first `already-merged`
 // observation. Two layers are pinned here: the pure decider helper
 // `isMergedHeadRetroMergeEligible` (hostile-input refusals and every
@@ -199,7 +200,7 @@ function makeUseCase(
   records: readonly MergeQueueEntryRecord[] = [makeEntry()],
   options: { spendClockOnKey?: string } = {},
 ): { useCase: RunMergePassUseCase; journal: LaneRunJournalAdapter; request: RunMergePassRequest } {
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   let ulid = 0;
   // The budget test flips the pass clock the moment the already-merged key
   // is looked up, so only the lookup's own guard can still see a spent
@@ -215,7 +216,7 @@ function makeUseCase(
       return journal.listForKey(key);
     },
   };
-  const useCase = new RunMergePassUseCase({
+  const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
     queue: makeQueue(records),
     forgeRead: forgeReadFake(forgeResult),
     verification: verificationFake,
@@ -957,9 +958,9 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
         return true;
       },
     };
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
-    const useCase = new RunMergePassUseCase({
+    const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
       forgeRead: forgeRead as unknown as ForgeMergeReadPort,
       verification: verificationFake,
@@ -1045,9 +1046,9 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action entry-failed when the journal read throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
-    const useCase = new RunMergePassUseCase({
+    const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
       forgeRead: forgeReadFake(retroForge()),
       verification: verificationFake,
@@ -1079,9 +1080,9 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action with the refusal reason when the would-merge append is refused', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
-    const useCase = new RunMergePassUseCase({
+    const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
       forgeRead: forgeReadFake(retroForge()),
       verification: verificationFake,
@@ -1118,9 +1119,9 @@ describe('RunMergePassUseCase retro would-merge (EV2)', () => {
   });
 
   it('returns no-action entry-failed when the journal append throws', async () => {
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     let ulid = 0;
-    const useCase = new RunMergePassUseCase({
+    const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
       queue: makeQueue([makeEntry()]),
       forgeRead: forgeReadFake(retroForge()),
       verification: verificationFake,

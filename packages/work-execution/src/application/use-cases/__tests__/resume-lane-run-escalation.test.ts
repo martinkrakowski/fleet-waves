@@ -165,7 +165,7 @@ interface SeedOptions {
 
 async function seededEscalation(options: SeedOptions = {}): Promise<EscalationFixture> {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const round = options.round ?? 0;
   const attemptIds = [ATTEMPT_ID];
   while (attemptIds.length < round + 1) {

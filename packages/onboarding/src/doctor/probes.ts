@@ -8,6 +8,7 @@
  */
 
 import type { GhAuthObservation } from './gh-binary.js';
+import type { GateToolchainProbeResult } from './gate-toolchain.js';
 
 import type { SeatModel } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
@@ -137,4 +138,13 @@ export interface DoctorProbes {
    * that declares a runner.
    */
   diskQuotaUsage?(host: string): Promise<DiskQuotaUsage | undefined>;
+  /**
+   * The non-interactive gate toolchain of one ssh host: one bounded remote
+   * command inside the host's `worktreeRoot` that checks both `node` and
+   * `yarn` answer `--version`. Missing tool is `FAIL` naming the tool; any
+   * transport, timeout or malformed-result failure is `UNKNOWN`. Optional so
+   * existing `DoctorProbes` fakes stay compatible; a missing probe reports
+   * `UNKNOWN` per ssh lane-runner host that declares a worktree root.
+   */
+  gateToolchain?(host: string, worktreeRoot: string): Promise<GateToolchainProbeResult>;
 }

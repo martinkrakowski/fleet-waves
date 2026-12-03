@@ -58,6 +58,7 @@ const MERGE_READ_QUERY = `
         mergeStateStatus
         baseRefName
         mergedAt
+        mergeCommit { oid }
         statusCheckRollup {
           contexts(first: ${PAGE_SIZE}, after: $contextsAfter) {
             pageInfo { hasNextPage endCursor }
@@ -117,7 +118,7 @@ export type MergeThreadsPageResult =
   | { readonly kind: 'unknown'; readonly reason: string };
 
 export type MergePrMetaResult =
-  | { readonly kind: 'ok'; readonly prState: ForgePrState; readonly liveHeadSha: string; readonly mergeState: ForgeMergeState; readonly baseRef: string; readonly mergedAtIso: string | null }
+  | { readonly kind: 'ok'; readonly prState: ForgePrState; readonly liveHeadSha: string; readonly mergeState: ForgeMergeState; readonly baseRef: string; readonly mergedAtIso: string | null; readonly mergeCommitOid: string | null }
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'unknown'; readonly reason: string };
 
@@ -127,6 +128,7 @@ interface MergePrMetaPayload {
   readonly mergeState: ForgeMergeState;
   readonly baseRef: string;
   readonly mergedAtIso: string | null;
+  readonly mergeCommitOid: string | null;
 }
 
 function isValidRepository(repository: { readonly owner?: unknown; readonly repo?: unknown }): boolean {
@@ -363,7 +365,15 @@ export function parseMergePrMeta(stdout: string): MergePrMetaResult {
   // EV2: the merge-commit time; null when absent or unparsable (the retro
   // check refuses an unobservable merge time rather than the whole read).
   const mergedAtIso = parseCreatedAtIso(pullRequest.mergedAt);
-  return { kind: 'ok', prState, liveHeadSha: headRefOid, mergeState, baseRef, mergedAtIso };
+  // The external-merge reconciliation reads the merge-commit oid; null when
+  // absent or not a 40-hex oid — a null never fails the whole read (the
+  // caller leaves the entry untouched for the pass, fail closed).
+  const mergeCommit = pullRequest.mergeCommit;
+  const mergeCommitOid =
+    isRecord(mergeCommit) && typeof mergeCommit.oid === 'string' && HEX_40.test(mergeCommit.oid)
+      ? mergeCommit.oid
+      : null;
+  return { kind: 'ok', prState, liveHeadSha: headRefOid, mergeState, baseRef, mergedAtIso, mergeCommitOid };
 }
 
 function guardRequest(
@@ -610,6 +620,7 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
       mergeState: meta.mergeState,
       baseRef: meta.baseRef,
       mergedAtIso: meta.mergedAtIso,
+      mergeCommitOid: meta.mergeCommitOid,
       contexts: resolvedContexts,
       unresolvedThreads: threads.unknown ? 'unknown' : threads.unresolved,
     };

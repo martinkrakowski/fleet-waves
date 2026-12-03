@@ -1,14 +1,14 @@
 {
   "name": "@fleet/web",
   "version": "0.0.0",
-  "license": "MIT",
+  "license": "FSL-1.1-ALv2",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "next build",
     "dev": "next dev",
     "lint": "eslint src --ext .ts,.tsx",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "next typegen && tsc --noEmit --incremental false",
     "test": "../../node_modules/.bin/vitest run --passWithNoTests --exclude '**/dist/**'"
   },
   "dependencies": {

@@ -13,6 +13,20 @@
  * Like `plain-record.ts`, every bound comes from the exported limits, a
  * hostile Proxy trap or a throwing descriptor is a typed refusal (`hostile`),
  * and no input value or over-long key text is ever echoed into a refusal.
+ *
+ * Key-count bounds are enforced DURING enumeration, not after it: `snapRecord`
+ * counts the own enumerable string keys with a `for...in` walk that exits at
+ * `maxKeys + 1`, so an over-wide object is refused before any key list is
+ * materialised. Only an object already known to carry at most `maxKeys`
+ * enumerable string keys reaches the single `Reflect.ownKeys` read that
+ * classifies hidden keys (symbols, non-enumerables) and the exact total —
+ * detecting those is impossible without enumerating them. (`snapArray` checks
+ * its `length` bound before its `Reflect.ownKeys` call.)
+ *
+ * Refusal paths are bounded by `boundPath`: control characters (including
+ * CR, LF, and TAB) are replaced with `?`, and a path longer than
+ * `MAX_REFUSAL_PATH_LENGTH` (256) is truncated to 253 characters plus
+ * `'...'`.
  */
 
 export type IsProxy = (value: unknown) => boolean;
@@ -85,8 +99,24 @@ interface NodeCount {
   nodes: number;
 }
 
+const MAX_REFUSAL_PATH_LENGTH = 256;
+
+/** Sanitizes a refusal path: control characters become `?`, over-long paths
+ * are truncated to keep the result at or under 256 characters. */
+function boundPath(path: string | null): string | null {
+  if (path === null) {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex -- the sanitizer's job is replacing control characters, not matching text containing them
+  const sanitized = path.replace(/[\u0000-\u001f\u007f]/g, '?');
+  if (sanitized.length > MAX_REFUSAL_PATH_LENGTH) {
+    return `${sanitized.slice(0, MAX_REFUSAL_PATH_LENGTH - 3)}...`;
+  }
+  return sanitized;
+}
+
 function refusal(reason: PlainDataRefusalReason, path: string | null): PlainDataSnapshot {
-  return { ok: false, reason, path };
+  return { ok: false, reason, path: boundPath(path) };
 }
 
 export function snapshotPlainData(
@@ -110,7 +140,7 @@ export function snapshotPlainData(
     const count: NodeCount = { nodes: 0 };
     return snap(value, isProxy, resolvedLimits, 0, null, new Set<object>(), state, count);
   } catch {
-    return { ok: false, reason: 'hostile', path: state.inFlight };
+    return { ok: false, reason: 'hostile', path: boundPath(state.inFlight) };
   }
 }
 
@@ -268,11 +298,42 @@ function snapRecord(
   state: SnapshotState,
   count: NodeCount,
 ): PlainDataSnapshot {
+  // The `maxKeys` bound is enforced during enumeration, never after: the own
+  // enumerable string keys are counted with a `for...in` walk that exits as
+  // soon as the bound is exceeded, so an over-wide object is refused without
+  // ever materialising its key list. `Object.prototype` carries no enumerable
+  // properties and the prototype has already been checked, so the walk sees
+  // own enumerable string keys; a key that is not an own property (possible
+  // only through a polluted `Object.prototype`) is skipped, not counted.
+  // Cost: O(maxKeys + 1) walk steps, no retained key list.
+  //
+  // If the walk itself throws — a lying detector let a hostile Proxy through,
+  // and its enumerability probe threw — the full own-key read below runs and
+  // surfaces the same typed refusal with the same in-flight path as before.
+  let seen = 0;
+  try {
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        continue;
+      }
+      seen += 1;
+      if (seen > limits.maxKeys) {
+        return refusal('too-many-keys', path);
+      }
+    }
+  } catch {
+    // Fall through to the full own-key read below; it owns the classification.
+  }
+  // Hidden keys (symbols, non-enumerables) are invisible to `for...in`, so the
+  // exact classification needs one full own-key read. It runs only on an
+  // object already known to hold at most `maxKeys` enumerable string keys (or
+  // on a value whose bounded walk threw), and the loop below still exits at
+  // the first offending key. O(maxKeys) here.
   const keys = Reflect.ownKeys(value);
   if (keys.length > limits.maxKeys) {
     return refusal('too-many-keys', path);
   }
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const key of keys) {
     // `Reflect.ownKeys` yields only string and symbol keys, so a non-string
     // key is a symbol key.
