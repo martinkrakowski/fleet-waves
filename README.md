@@ -158,4 +158,8 @@ Every pull request description ends with three sections after "What" and "Proof"
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 Martin Krakowski. See [LICENSING.md](LICENSING.md).
+[![Product: FSL-1.1-ALv2](https://img.shields.io/badge/product-FSL--1.1--ALv2-blue)](LICENSE)
+[![Integration surface: Apache-2.0](https://img.shields.io/badge/integration-Apache--2.0-green)](LICENSES/Apache-2.0.txt)
+[![Hosted operations: proprietary](https://img.shields.io/badge/hosted%20ops-proprietary-lightgrey)](LICENSING.md)
+
+Three tiers, new versions only: the product is [FSL-1.1-ALv2](LICENSE) (each version converts to Apache-2.0 after two years), the integration surface is [Apache-2.0](LICENSES/Apache-2.0.txt), and hosted operations are proprietary. Versions published before 2026-12-03 stay MIT. Copyright (c) 2026 Martin Krakowski. See [LICENSING.md](LICENSING.md) for the package map.
