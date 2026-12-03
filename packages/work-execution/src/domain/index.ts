@@ -35,6 +35,7 @@ export * from "./gate-receipt-key.js";
 export * from "./held-work-order.js";
 export * from "./host-lifecycle.js";
 export * from "./host-placement.js";
+export * from "./host-pressure-reading.js";
 export * from "./invariant-blindness.js";
 export * from "./invariant-checks.js";
 export * from "./invariant-doctor.js";
