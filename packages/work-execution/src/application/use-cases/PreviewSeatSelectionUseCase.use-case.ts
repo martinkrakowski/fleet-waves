@@ -297,7 +297,9 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (gathered.outcome === 'refused') {
       return refusal(request, gathered.reason, request.nowIso ?? '');
     }
-    const { facts, pin, exhaustedSeatIndexes } = gathered;
+    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes } = gathered;
+    // PF7: an unavailable seat is skipped like a spent one while another seat remains.
+    const exhaustedSeatIndexes: ReadonlySet<number> = new Set([...spentSeatIndexes, ...unavailableSeatIndexes]);
     const costClassOf = (seatId: string): PreviewSeatCostClass | undefined => deps.seatCostClasses?.get(seatId);
     const seats = facts.plan.getSeats(request.role);
     const base = {
@@ -349,7 +351,11 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (request.role === 'review' && deps.sameModelFamily === undefined) {
       return refusal(request, 'same-model-family-required', facts.asOfIso);
     }
-    const selected: SeatPick = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
+    let selected: SeatPick = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
+    if (!selected.ok && unavailableSeatIndexes.size > 0) {
+      // Every remaining seat is unavailable: choose as the conductor does, without that skip.
+      selected = selectSeatFor(request, facts, deps, seats, spentSeatIndexes);
+    }
     if (!selected.ok) {
       return exhaustedAnswer(request, base, seats, selected.reason, costClassOf);
     }

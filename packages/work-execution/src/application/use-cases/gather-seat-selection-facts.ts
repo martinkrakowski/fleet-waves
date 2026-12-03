@@ -245,6 +245,8 @@ export type GatherSeatSelectionFactsResult =
       readonly pin: SeatSelectionPin | null;
       /** RM2: seats spent at this head (review kinds only); a pin on one yields. */
       readonly exhaustedSeatIndexes: ReadonlySet<number>;
+      /** PF7: review seats with an unavailable result at this head (skipped while another seat remains). */
+      readonly unavailableSeatIndexes: ReadonlySet<number>;
     }
   | { readonly outcome: 'refused'; readonly reason: string };
 
@@ -684,14 +686,17 @@ export async function gatherSeatSelectionFacts(
   // Review pins (§3.5.7): the run journal first, then the receipts at the head.
   let pin: SeatSelectionPin | null = null;
   let exhaustedSeatIndexes: ReadonlySet<number> = new Set();
+  let unavailableSeatIndexes: ReadonlySet<number> = new Set();
   let headReviewFail = false;
   if (request.role === 'review') {
     const kind = request.kind ?? 'code-review';
     if (journalWired && head12 !== null) {
-      exhaustedSeatIndexes = new Set([
-        ...laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
-        ...laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12).excludedSeatIndexes,
-      ]);
+      exhaustedSeatIndexes = new Set(
+        laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
+      );
+      unavailableSeatIndexes = new Set(
+        laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12).excludedSeatIndexes,
+      );
     }
     if (journalWired) {
       const pinned = pinnedReviewSeatIndex(entries, deps.runId!, kind);
@@ -815,6 +820,7 @@ export async function gatherSeatSelectionFacts(
     },
     pin,
     exhaustedSeatIndexes,
+    unavailableSeatIndexes,
   };
 }
 
