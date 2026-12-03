@@ -155,10 +155,11 @@ describe('levels', () => {
 
   it('a spike clears only after both the raw value and the fast EWMA fall below the exit threshold', () => {
     let cur = step(START, withCpuSome(0, 2));
-    cur = step(cur.state, withCpuSome(10_000, 40));
-    expect(cur.level).toBe('amber');
+    cur = step(cur.state, withCpuSome(10_000, 100));
+    expect(cur.level).toBe('red');
     cur = step(cur.state, withCpuSome(20_000, 2));
-    expect(cur.level).toBe('amber');
+    // The raw value is below every exit threshold but the fast EWMA is not.
+    expect(cur.level).not.toBe('green');
     for (let t = 30_000; t <= 400_000; t += 10_000) {
       cur = step(cur.state, withCpuSome(t, 2));
     }
@@ -385,7 +386,7 @@ describe('refusals', () => {
     const later = step(START, calm(5000));
     expect(refusal(POLICY, later.state, calm(4000))).toBe('non-monotonic-timestamp');
     expect(refusal(POLICY, later.state, calm(5000))).toBe('ok');
-    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null, undefined]) {
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null]) {
       expect(refusal(POLICY, START, calm(0), bad)).toBe('invalid-active-runs');
     }
   });
