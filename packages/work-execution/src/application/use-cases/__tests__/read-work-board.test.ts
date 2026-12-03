@@ -587,8 +587,12 @@ describe('ReadWorkBoardUseCase', () => {
         ...base,
         plans: { ...base.plans, listLanePlans: async () => [PLAN_RECORD, otherPlan] },
         merges: {
+          // The plain example-repo#7 merge is deliberately absent: it would
+          // mark the kept lane done, and a done lane is no longer waiting on
+          // anything, so `item-other-gates` would derive with empty
+          // `gatesLanes` and the filter could no longer see it gating a kept
+          // lane. old-repo#12 stays for the installation-wide hiddenByWindow.
           listMergeRecords: async () => [
-            MERGE_RECORD,
             { ...MERGE_RECORD, repository: 'nowhere-repo', number: 9 },
             { ...MERGE_RECORD, repository: 'other-repo', number: 11 },
             { ...MERGE_RECORD, repository: 'old-repo', number: 12, mergedAtIso: OLD, firstSeenAtIso: OLD },
