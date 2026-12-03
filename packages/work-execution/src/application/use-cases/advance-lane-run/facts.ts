@@ -82,13 +82,17 @@ export async function collectionFactOf(
   latest: AttemptRecord,
   prior: AttemptRecord | null,
   artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  verifyManifest = true,
 ): Promise<LaneRunAttemptFact['collection']> {
   if (latest.state !== 'collected' || latest.artifacts === null) {
     return null;
   }
   return {
     commits: latest.artifacts.commitsSinceBase.length,
-    manifest: await manifestVerdictOf(latest, artifactPort),
+    // PF8: the verdict is read only by the collecting rules and the collect
+    // gate; a parked run skips the remote verify and reads `missing`, which
+    // no parked-state rule consults.
+    manifest: verifyManifest ? await manifestVerdictOf(latest, artifactPort) : 'missing',
     // A fix attempt collected at its prior's head made no change: never park on a guess,
     // so a missing prior (null) reads false.
     headUnchanged:
@@ -108,6 +112,7 @@ export async function attemptFactOf(
   prior: AttemptRecord | null,
   artifactPort: AdvanceLaneRunDependencies['artifactPort'],
   deadlineIso: string | null,
+  verifyManifest = true,
 ): Promise<LaneRunAttemptFact> {
   const placement = laneRunAttemptPlacement(entries, record.runId, latestId);
   if (latest === null) {
@@ -137,7 +142,7 @@ export async function attemptFactOf(
     deadlineIso,
     stopsIssued: laneRunStopsIssued(entries, record.runId, placementOfRecord.round, placementOfRecord.seatIndex),
     dispatchResult: laneRunAttemptDispatchResult(entries, record.runId, latest.id),
-    collection: await collectionFactOf(latest, prior, artifactPort),
+    collection: await collectionFactOf(latest, prior, artifactPort, verifyManifest),
   };
 }
 
@@ -228,6 +233,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
             : null,
           ctx.deps.artifactPort,
           deadlineIso,
+          state !== 'parked',
         );
 
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
