@@ -438,9 +438,16 @@ describe("INV11 slow pass", () => {
     expect(inv11([pass(120), pass(120), pass(900)]).verdict).toBe("ok");
   });
 
-  it("judges a window under three passes by the hard limit only", () => {
-    expect(inv11([pass(500)]).verdict).toBe("ok");
-    expect(inv11([pass(500), pass(901)]).verdict).toBe("fail");
+  it("judges a short window by its median too, so one slow pass fails", () => {
+    expect(inv11([pass(500)]).verdict).toBe("fail");
+    expect(inv11([pass(100), pass(900)]).verdict).toBe("fail");
+    expect(inv11([pass(100)]).verdict).toBe("ok");
+  });
+
+  it("uses the mean of the two middle values for an even window", () => {
+    const r = inv11([pass(10), pass(10), pass(130), pass(130)], { minFreeDiskGiB: { "/a": 10 }, slowPassP50Seconds: 60 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("p50s=70 max=60");
   });
 
   it("reads only the last window of passes", () => {

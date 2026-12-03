@@ -397,9 +397,6 @@ function inv9(p: unknown): Outcome {
 /** Phase names are fixed tokens; anything else in evidence is refused as malformed. */
 const PHASE_TOKEN = /^[a-z][a-z-]{0,31}$/;
 
-/** The sample below which the median is not trusted: a lone slow pass is judged by the hard limit only. */
-const SLOW_PASS_MIN_SAMPLE = 3;
-
 function inv11(p: unknown, t: Thresholds): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
   const rows: { readonly ms: number; readonly phase: string | null; readonly calls: number }[] = [];
@@ -423,13 +420,15 @@ function inv11(p: unknown, t: Thresholds): Outcome {
   }
   const window = rows.slice(-t.slowPassWindow);
   const sorted = window.map((r) => r.ms).sort((a, b) => a - b);
-  const p50Seconds = (sorted[Math.floor((sorted.length - 1) / 2)] ?? 0) / 1000;
+  const mid = sorted.length >> 1;
+  const medianMs = sorted.length % 2 === 1 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+  const p50Seconds = medianMs / 1000;
   let slowest = window[0] as (typeof window)[number];
   for (const row of window) {
     if (row.ms > slowest.ms) slowest = row;
   }
   const maxSeconds = slowest.ms / 1000;
-  const overP50 = window.length >= SLOW_PASS_MIN_SAMPLE && p50Seconds > t.slowPassP50Seconds;
+  const overP50 = p50Seconds > t.slowPassP50Seconds;
   const overMax = maxSeconds > t.slowPassMaxSeconds;
   return {
     verdict: overP50 || overMax ? "fail" : "ok",

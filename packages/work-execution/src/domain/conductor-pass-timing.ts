@@ -119,11 +119,12 @@ export function slowestPhaseOf(timing: ConductorPassTiming): ConductorPassPhaseT
   return best;
 }
 
-/** Median of a non-empty list of numbers (lower middle for an even count); null when empty. */
+/** Median of a list of numbers (the mean of the two middle values for an even count); null when empty. */
 export function medianOf(values: readonly number[]): number | null {
   if (values.length === 0) {
     return null;
   }
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor((sorted.length - 1) / 2)] ?? null;
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? (sorted[mid] ?? null) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
 }
