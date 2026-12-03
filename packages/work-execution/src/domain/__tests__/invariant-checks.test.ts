@@ -820,9 +820,11 @@ describe("INV12 seat chains", () => {
     expect(inv12("fix").verdict).toBe("unknown");
     expect(inv12([chain({ role: "Bad Role!" })]).verdict).toBe("unknown");
     expect(inv12([chain({ usable: 3 })]).verdict).toBe("unknown");
+    expect(inv12([chain({ steps: 2, usable: 1, unavailable: [] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ steps: 1, usable: 1, unavailable: [{ seatId: "a", reason: "unhealthy" }] })]).verdict).toBe("unknown");
     expect(inv12([chain({ steps: 1.5 })]).verdict).toBe("unknown");
-    expect(inv12([chain({ unavailable: [{ seatId: "a b", reason: "unhealthy" }] })]).verdict).toBe("unknown");
-    expect(inv12([chain({ unavailable: [{ seatId: "a", reason: "free text" }] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ usable: 1, unavailable: [{ seatId: "a b", reason: "unhealthy" }] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ usable: 1, unavailable: [{ seatId: "a", reason: "free text" }] })]).verdict).toBe("unknown");
     expect(inv12([chain({ unavailable: "x" })]).verdict).toBe("unknown");
     expect(inv12([null]).verdict).toBe("unknown");
   });

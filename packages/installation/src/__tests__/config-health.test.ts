@@ -48,6 +48,20 @@ describe('assessConfigHealth chains', () => {
     expect(health.chains.every((c) => c.severity === 'ok')).toBe(true);
   });
 
+  it('fails closed when the tools declaration is present but unreadable', () => {
+    for (const tools of ['invalid', [1], [undefined], { 0: 'opencode' }]) {
+      const health = assessConfigHealth(model({ tools }));
+      expect(health.chains.every((c) => c.severity === 'error' && c.unavailable.every((u) => u.reason === 'unreadable'))).toBe(true);
+    }
+  });
+
+  it('reports every role as an error when the chains container is not a record', () => {
+    for (const chains of ['x', [], 3, null]) {
+      const health = assessConfigHealth(model({ chains }));
+      expect(health.chains.map((c) => c.severity)).toEqual(['error', 'error', 'error', 'error']);
+    }
+  });
+
   it('treats a non-array chain, a hole, a getter and a non-record seat as unreadable, never ok', () => {
     expect(assessConfigHealth(model({ chains: { fix: 'a' } })).chains[0]?.severity).toBe('error');
     expect(assessConfigHealth(model({ chains: { fix: [undefined] } })).chains[0]?.severity).toBe('error');

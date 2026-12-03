@@ -102,27 +102,39 @@ function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
   return seats;
 }
 
-/** The declared tools, or undefined when the model declares none (reachability then cannot be judged). */
-function readTools(model: unknown): ReadonlySet<string> | undefined {
-  const items = readIdArray(readRecord(model, 'tools'));
-  if (items === undefined || items.length === 0) {
+/**
+ * The declared tools: `undefined` when the model declares none (reachability then cannot be judged),
+ * `'unreadable'` when a declaration is present but is not a dense list of strings (every seat is then
+ * unavailable, never usable), else the set.
+ */
+function readTools(model: unknown): ReadonlySet<string> | 'unreadable' | undefined {
+  const raw = readRecord(model, 'tools');
+  if (raw === undefined) {
     return undefined;
   }
-  return new Set(items.filter((item): item is string => typeof item === 'string'));
+  const items = readIdArray(raw);
+  if (items === undefined || items.some((item) => typeof item !== 'string')) {
+    return 'unreadable';
+  }
+  return items.length === 0 ? undefined : new Set(items as string[]);
+}
+
+function unreadableChain(role: ConfigHealthChainRole): ChainHealth {
+  return { role, severity: 'error', steps: 1, usable: 0, unavailable: [{ seatId: 'unreadable', reason: 'unreadable' }] };
 }
 
 function assessChain(
   role: ConfigHealthChainRole,
   rawSteps: unknown,
   seats: ReadonlyMap<string, SeatFacts> | undefined,
-  tools: ReadonlySet<string> | undefined,
+  tools: ReadonlySet<string> | 'unreadable' | undefined,
 ): ChainHealth | undefined {
   if (rawSteps === undefined) {
     return undefined;
   }
   const steps = readIdArray(rawSteps);
   if (steps === undefined) {
-    return { role, severity: 'error', steps: 0, usable: 0, unavailable: [{ seatId: 'unreadable', reason: 'unreadable' }] };
+    return unreadableChain(role);
   }
   if (steps.length === 0) {
     return undefined;
@@ -140,6 +152,8 @@ function assessChain(
       unavailable.push({ seatId, reason: 'unknown-seat' });
     } else if (seat.unhealthy) {
       unavailable.push({ seatId, reason: 'unhealthy' });
+    } else if (tools === 'unreadable') {
+      unavailable.push({ seatId, reason: 'unreadable' });
     } else if (tools !== undefined && (seat.tool === undefined || !tools.has(seat.tool))) {
       unavailable.push({ seatId, reason: 'no-provider' });
     } else {
@@ -185,7 +199,12 @@ export function assessConfigHealth(model: unknown): ConfigHealth {
   const tools = readTools(model);
   const chainsRaw = readOwnDataProperty(model, 'chains');
   const chains: ChainHealth[] = [];
-  if (chainsRaw !== undefined) {
+  if (chainsRaw !== undefined && !isPlainRecord(chainsRaw)) {
+    // A present but unreadable `chains` container is an error on every role, never an empty healthy list.
+    for (const role of CONFIG_HEALTH_CHAIN_ROLES) {
+      chains.push(unreadableChain(role));
+    }
+  } else if (chainsRaw !== undefined) {
     for (const role of CONFIG_HEALTH_CHAIN_ROLES) {
       const health = isPlainRecord(chainsRaw)
         ? assessChain(role, readOwnDataProperty(chainsRaw, role), seats, tools)

@@ -491,6 +491,8 @@ function inv12(p: unknown): Outcome {
     ) {
       return MALFORMED;
     }
+    // The counts must agree: every step is either usable or named as unavailable.
+    if ((unavailable as unknown[]).length !== steps - usable) return MALFORMED;
     const names: string[] = [];
     for (const entry of unavailable as unknown[]) {
       if (!isRec(entry)) return MALFORMED;
