@@ -231,7 +231,10 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   }
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
+  // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
+  // composition that never configured one, makes no host call from this sweep.
   if (
+    reaper.enabled &&
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {

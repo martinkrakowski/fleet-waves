@@ -144,6 +144,13 @@ describe('sweepWorktrees gate-job directories', () => {
     expect(gateSweep).toHaveBeenCalledWith(expect.objectContaining({ keepGoing: renew }));
   });
 
+  it('makes no gate-job call while the reaper is disabled', async () => {
+    const gateSweep = vi.fn(async () => swept());
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(gateSweep).not.toHaveBeenCalled();
+    expect(summary.gateJobs).toBeNull();
+  });
+
   it('no gate-job sweep starts once the lease is gone', async () => {
     const gateSweep = vi.fn(async () => swept());
     const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep }), reaper: REAPER, nowIso: NOW, dryRun: false, renew: async () => false });
@@ -585,7 +592,7 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
     await settle();
     expect(out).toEqual([
-      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', gateJobs: { removed: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0, capped: false } } }),
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', gateJobs: 'not-run' } }),
     ]);
   });
 
