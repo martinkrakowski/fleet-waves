@@ -368,6 +368,24 @@ describe('ReapOrphanWorktreesUseCase', () => {
     expect(slowArchive.removeCalls).toEqual([]);
   });
 
+  it('routes every workspace call through the host block the composition resolves', async () => {
+    const h = harness({ worktrees: [wt('xa1111')] });
+    const blocks: unknown[] = [];
+    const deps = (h.useCase as unknown as { deps: Record<string, unknown> }).deps;
+    deps['recordedHostFor'] = (hostName: string) => ({ kind: 'opencode', remotePort: 4166, host: 'sol', hostName, agent: null, model: null, variant: null });
+    for (const method of ['listWorktrees', 'listWorktreeRootEntries', 'inspectWorktreeForRemoval', 'archiveWorktreeHead', 'removeOrphanWorktree']) {
+      const workspace = deps['workspace'] as Record<string, (request: { recordedHost: unknown }) => Promise<unknown>>;
+      const original = workspace[method]!;
+      workspace[method] = async (request) => {
+        blocks.push(request.recordedHost);
+        return original(request);
+      };
+    }
+    completed(await h.useCase.reapOrphanWorktrees({ dryRun: false }));
+    expect(blocks).toHaveLength(5);
+    expect(blocks.every((block) => (block as { host: string; remotePort: number }).host === 'sol' && (block as { remotePort: number }).remotePort === 4166)).toBe(true);
+  });
+
   it('an already expired deadline makes no outbound call at all', async () => {
     const h = harness({ worktrees: [wt('xa1111')] });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false, deadlineAtMs: Date.now() - 1 }));

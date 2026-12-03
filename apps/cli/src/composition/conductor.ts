@@ -56,6 +56,7 @@ import {
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
   type ProjectProfileReadPort,
+  type ProjectProfileView,
   type ReconcileAttemptUseCase,
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
@@ -490,8 +491,33 @@ export function composeConductor(input: ComposeConductorInput) {
       runJournal: laneRunJournal,
       attemptRepo: attemptRepository,
       executionJournal,
-      profileRead,
+      // The sweep lists every active profile's clones; the shared read adapter only inspects one.
+      profileRead: {
+        readProjectProfile: (projectId) => profileRead.readProjectProfile(projectId),
+        listActiveProfiles: async () => {
+          const listed = await coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
+          if (listed.outcome !== 'listed') {
+            throw new Error('project profiles could not be listed');
+          }
+          return listed.profiles as unknown as readonly ProjectProfileView[];
+        },
+      },
       workspace,
+      // The recorded-host resolver confirms the alias and runner port against the installation.
+      recordedHostFor: (hostName) => {
+        const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
+        const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
+        const kind = spec?.runner?.kind ?? 'opencode';
+        return {
+          kind,
+          remotePort: kind === 'agy' ? null : (spec?.runner?.port ?? null),
+          host: alias === '' ? null : alias,
+          hostName,
+          agent: null,
+          model: null,
+          variant: null,
+        };
+      },
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.

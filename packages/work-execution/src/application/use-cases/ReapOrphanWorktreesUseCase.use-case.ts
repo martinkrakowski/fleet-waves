@@ -60,6 +60,12 @@ export interface ReapOrphanWorktreesDependencies {
     | 'archiveWorktreeHead'
     | 'removeOrphanWorktree'
   >;
+  /**
+   * The routing block that names a clone's host for the workspace's calls. The
+   * composition root fills in the alias and runner port the installation
+   * confirms; absent, a bare block that names only the host is used.
+   */
+  readonly recordedHostFor?: (hostName: string) => AttemptRunnerRecord;
   /** Clock override; production uses the system clock. */
   readonly now?: () => string;
   /** The deadline of one outbound call. Default 15 s. */
@@ -502,6 +508,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     };
   }
 
+  private hostBlock(hostName: string): AttemptRunnerRecord {
+    return this.deps.recordedHostFor !== undefined ? this.deps.recordedHostFor(hostName) : bareHostBlock(hostName);
+  }
+
   /** One call under the deadline: its answer, or the way it failed. */
   private async guarded<T>(call: () => Promise<T>, budget: number): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly failure: StoreFailure }> {
     try {
@@ -693,7 +703,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     | { readonly ok: false; readonly reason: 'listing-unreadable' | 'timeout' | 'record-malformed' }
   > {
     const workspace = this.deps.workspace as NonNullable<ReapOrphanWorktreesDependencies['workspace']>;
-    const recordedHost = hostBlock(clone.hostName);
+    const recordedHost = this.hostBlock(clone.hostName);
     const listCall = await this.guarded(
       () =>
         (workspace.listWorktrees as NonNullable<WorkspacePort['listWorktrees']>).call(workspace, {
@@ -784,7 +794,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           repositoryRoot: clone.path,
           worktreePath: worktree.path,
           defaultRef: 'origin/main',
-          recordedHost: hostBlock(clone.hostName),
+          recordedHost: this.hostBlock(clone.hostName),
         }),
       budget,
     );
@@ -812,7 +822,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     expired: () => boolean,
   ): Promise<'eligible' | 'removed' | 'refused' | 'unknown' | 'deferred' | 'timeout'> {
     const workspace = this.deps.workspace as NonNullable<ReapOrphanWorktreesDependencies['workspace']>;
-    const recordedHost = hostBlock(clone.hostName);
+    const recordedHost = this.hostBlock(clone.hostName);
     const archiveCall = await this.guarded(
       () =>
         (workspace.archiveWorktreeHead as NonNullable<WorkspacePort['archiveWorktreeHead']>).call(workspace, {
@@ -875,6 +885,6 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
 }
 
 /** The routing block for a registered clone's calls: it names the clone's host, never a local fallback. */
-function hostBlock(hostName: string): AttemptRunnerRecord {
+function bareHostBlock(hostName: string): AttemptRunnerRecord {
   return { kind: 'opencode', remotePort: null, host: null, hostName, agent: null, model: null, variant: null };
 }
