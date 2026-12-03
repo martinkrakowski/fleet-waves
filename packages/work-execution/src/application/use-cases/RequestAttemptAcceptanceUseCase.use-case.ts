@@ -66,7 +66,10 @@ import type {
   GatePredicateResult,
   GatePredicateVerdict,
 } from '../ports/out/GatePredicatePort.out-port.js';
-import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import {
+  DuplicateJournalEntryError,
+  type ExecutionJournalPort,
+} from '../ports/out/ExecutionJournalPort.out-port.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 function isNonEmptyString(value: unknown): value is string {
@@ -1377,8 +1380,12 @@ export class RequestAttemptAcceptanceUseCase
               status: 'intent-recorded',
               detail: record.detail,
             });
-          } catch {
-            // Already journalled by an earlier poll of the same job.
+          } catch (error: unknown) {
+            // Already journalled by an earlier poll of the same job. Any other failure
+            // (for example a lock timeout) must propagate so the pass fails and retries.
+            if (!(error instanceof DuplicateJournalEntryError)) {
+              throw error;
+            }
           }
         }
         return { verdict: 'pending', reason: 'gate jobs are running for head ' + candidateHeadSha };

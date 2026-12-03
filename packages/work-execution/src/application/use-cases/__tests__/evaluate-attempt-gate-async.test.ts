@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { DuplicateJournalEntryError } from '../../ports/out/ExecutionJournalPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -61,9 +62,14 @@ class Attempts implements AttemptRepositoryPort {
 
 class Journal {
   readonly entries: ActionJournalEntryRecord[] = [];
+  /** When set, appends of gate job records (ids containing ':job:') fail with this error. */
+  failJobAppendWith: Error | null = null;
   async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+    if (this.failJobAppendWith !== null && entry.id.includes(':job:')) {
+      throw this.failJobAppendWith;
+    }
     if (this.entries.some((existing) => existing.id === entry.id)) {
-      throw new Error('duplicate ' + entry.id);
+      throw new DuplicateJournalEntryError(entry.id);
     }
     this.entries.push(entry);
   }
@@ -280,5 +286,24 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     const result = await useCaseOver(journal, gate).evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: HEAD });
     expect(result.verdict).toBe('passed');
     expect(gate.requests[0]?.jobKey).toBeUndefined();
+  });
+
+  it('propagates a non-duplicate failure appending a gate job record instead of treating it as already journalled', async () => {
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const useCase = useCaseOver(journal, new ScriptedGate(1));
+
+    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('File lock timeout');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(0);
+  });
+
+  it('still swallows a duplicate-entry failure appending a gate job record (an earlier poll already journalled it)', async () => {
+    const journal = new Journal();
+    const useCase = useCaseOver(journal, new ScriptedGate(2));
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    journal.failJobAppendWith = new DuplicateJournalEntryError('already-there');
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
   });
 });

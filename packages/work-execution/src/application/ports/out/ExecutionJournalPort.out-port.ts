@@ -179,3 +179,15 @@ export interface ExecutionJournalPort {
     attemptId: string,
   ): Promise<{ outcome: 'listed'; facts: readonly StartIncompleteFact[] } | { outcome: 'unreadable' }>;
 }
+
+/**
+ * Raised by `appendJournalEntry` when an entry with the same id already exists.
+ * Callers that treat "already journalled" as success match this type only; any
+ * other append failure (for example a lock timeout) is a real failure.
+ */
+export class DuplicateJournalEntryError extends Error {
+  constructor(readonly entryId: string) {
+    super(`Duplicate journal entry id: ${entryId}`);
+    this.name = 'DuplicateJournalEntryError';
+  }
+}
