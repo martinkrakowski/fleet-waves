@@ -7,7 +7,14 @@
  * control characters; every reader refuses instead of throwing.
  */
 
-import { billingOf, containsSecretShape, type SeatBilling } from '@fleet/shared';
+import {
+  billingOf,
+  containsSecretShape,
+  snapshotPlainData,
+  type IsProxy,
+  type PlainDataRefusalReason,
+  type SeatBilling,
+} from '@fleet/shared';
 
 import type {
   AttemptKind,
@@ -426,6 +433,78 @@ export function parseLaneUsageLogRow(value: unknown): LaneUsageLogRow | null {
 export function serializeLaneUsageLogHeader(): string {
   return '{"schemaVersion":1}';
 }
+
+/**
+ * FC10B: host-minted usage rows only. The acceptance result for
+ * `acceptUsageRow`: either a freshly minted `LaneUsageLogRow`, or a typed
+ * refusal that never echoes the rejected value.
+ */
+export type AcceptUsageRowRefusalReason = 'invalid-input' | 'sandbox-posted' | 'invalid-row';
+
+export type AcceptUsageRowResult =
+  | { readonly ok: true; readonly row: LaneUsageLogRow }
+  | { readonly ok: false; readonly reason: AcceptUsageRowRefusalReason };
+
+/**
+ * Map a `snapshotPlainData` refusal `(path, reason)` to the acceptance
+ * refusal reason (FC10B table): the `source` leaf accessor/non-enumerable is
+ * an input-shape problem, any other `source`-subtree hostility is provenance
+ * a sandbox must not post, and any `row`-subtree hostility is a bad row.
+ */
+function mapSnapshotRefusal(path: string | null, reason: PlainDataRefusalReason): AcceptUsageRowRefusalReason {
+  if (path === null) {
+    return 'invalid-input';
+  }
+  if (path === 'row' || path.startsWith('row.') || path.startsWith('row[')) {
+    return 'invalid-row';
+  }
+  if (path === 'source' || path.startsWith('source.') || path.startsWith('source[')) {
+    return reason === 'accessor' || reason === 'not-enumerable' ? 'invalid-input' : 'sandbox-posted';
+  }
+  return 'invalid-input';
+}
+
+/**
+ * Accept a usage row posted to the host lane usage log (FC10B): only the
+ * wrapper `source === 'host'` is accepted (`'attempt'` or anything else
+ * refuses with `sandbox-posted`), and an accepted row is re-minted as a new
+ * host-owned object from validated fields — never the caller's reference.
+ *
+ * Pure domain: no I/O, no clock, no randomness, never throws, never mutates
+ * or echoes a rejected value. `input` is read exactly once through
+ * `snapshotPlainData` with domain-sized bounds, so no getter ever runs and a
+ * Proxy is refused through the injected `isProxy` detector (infrastructure
+ * passes `types.isProxy`; the default accepts everything plain).
+ */
+export function acceptUsageRow(input: unknown, isProxy?: IsProxy): AcceptUsageRowResult {
+  const snap = snapshotPlainData(input, isProxy ?? (() => false), {
+    maxDepth: 2,
+    maxKeys: 27,
+    maxArrayLength: 0,
+    maxNodes: 32,
+    maxStringLength: 512,
+  });
+  if (!snap.ok) {
+    return { ok: false, reason: mapSnapshotRefusal(snap.path, snap.reason) };
+  }
+  // The snapshot accepts root non-objects and own `__proto__` keys as data;
+  // the exact-record read refuses them, and missing or extra wrapper keys.
+  const record = readExactPlainRecord(snap.value, ['row', 'source']);
+  if (record === null) {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  // Submission provenance, distinct from `row.source` (`opencode-db` |
+  // `opencode-api` | `unavailable`): only the wrapper 'host' may post.
+  if (record.source !== 'host') {
+    return { ok: false, reason: 'sandbox-posted' };
+  }
+  const parsed = parseLaneUsageLogRow(record.row);
+  if (parsed === null) {
+    return { ok: false, reason: 'invalid-row' };
+  }
+  return { ok: true, row: parsed };
+}
+
 
 /**
  * The JSONL line for one row, or `null` when the value is not exactly a row.
