@@ -2,6 +2,7 @@
 
 - **Date:** 2026-10-31
 - **Status:** decided. On 2026-10-31 the owner accepted D-JV1 to D-JV5 (§7) as recommended. Shadow mode starts on the bridge merge train the same day.
+- **Retired 2026-12-02 (evaluation found no predictive value).** The shadow was withdrawn on the owner's decision after a private evaluation. The veto port and adapter described here have no live caller, and the merge train no longer queries Jev. This record stays as history.
 - **Builds on:**
   - `2026-10-16_decision-port.md`: invariants 1–6, the Jev mapping and the budget ledger. Its "Later consumers" names "an escalation-only risk gate"; this is that consumer.
   - `2026-10-31_daemon-tick-plan.md`, in draft: the merge pass that this hook belongs to.
