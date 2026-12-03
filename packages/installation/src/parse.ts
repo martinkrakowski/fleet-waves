@@ -2867,6 +2867,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.stopGraceMinutes,
     errors,
   );
+  const phantomRunGraceMinutes = readConductorMinutes(
+    value,
+    'phantomRunGraceMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
+    errors,
+  );
   const premergeMode = readConductorPremergeMode(value, errors);
   const reaper = parseConductorReaper(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -2875,6 +2882,7 @@ function parseConductorPolicy(
   return {
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
+    ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
   };

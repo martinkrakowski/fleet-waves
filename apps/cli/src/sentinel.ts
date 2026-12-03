@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9 and INV11..INV13.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV13.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -39,6 +39,10 @@ import {
   createFetchDoctorGenerate,
   readInvariantCredit,
   readInvariantRunFacts,
+  readInvariantActiveRunWorktrees,
+  WorktreeExistenceAdapter,
+  ExecutorForHost,
+  type WorktreeExistencePort,
   latestGateJobKey,
   gateJobKeyHash,
   ExecutionJournalAdapter,
@@ -55,7 +59,7 @@ import {
   type RunInvariantChecksResult,
 } from '@fleet/work-execution';
 
-import { assessConfigHealth, loadInstallation, resolveSentinelPolicy, type ConfigHealth, type LoadResult } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult } from '@fleet/installation';
 
 import type { CliIo } from './index.js';
 
@@ -95,6 +99,8 @@ export interface SentinelCliOptions {
   /** Replaces the installation loader (tests only). */
   readonly loadInstallation?: () => LoadResult;
   readonly creditTransport?: (timeoutMs: number) => Promise<unknown>;
+  /** INV10's existence probe (tests only); production resolves each recorded host through the installation. */
+  readonly worktreeExistence?: WorktreeExistencePort;
 }
 
 function isValidArgv(argv: unknown): argv is readonly string[] {
@@ -190,6 +196,7 @@ export function composeSentinelRun(
   const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
   const nowMs = (): number => Date.now();
   const unavailable = { unavailable: true } as const;
+  const existence = composeWorktreeExistence(options, executor);
 
   const runFacts = async (ms: number) =>
     runRepo === undefined || runJournal === undefined
@@ -254,6 +261,17 @@ export function composeSentinelRun(
         }
       }
       return { corruptCount: 0 };
+    },
+    // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
+    // through the installation's own host resolution; without an installation the reading is unavailable.
+    activeRunWorktrees: async (ms) => {
+      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined || existence === undefined) {
+        return unavailable;
+      }
+      return readInvariantActiveRunWorktrees(
+        { runRepo, runJournal, attemptRepo, worktreeExistence: existence },
+        ms,
+      );
     },
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
@@ -328,6 +346,35 @@ export function composeSentinelRun(
   return (request) => useCase.runInvariantChecks(request);
 }
 
+/**
+ * INV10's existence probe: each recorded host is resolved through the installation's own hosts, exactly as the
+ * conductor resolves it. Without a valid installation there is no host to ask, so the reading is unavailable.
+ */
+function composeWorktreeExistence(options: SentinelCliOptions, legacyExecutor: LocalExecutor): WorktreeExistencePort | undefined {
+  if (options.worktreeExistence !== undefined) return options.worktreeExistence;
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    if (loaded.status === 'invalid') return undefined;
+    const hosts = (loaded.installation as { hosts?: ConstructorParameters<typeof ExecutorForHost>[0]['hosts'] }).hosts;
+    if (hosts === undefined) return undefined;
+    const resolver = new ExecutorForHost({ hosts, legacyExecutor });
+    return new WorktreeExistenceAdapter({ executorForRecordedHost: (recorded) => resolver.executorForRecordedHost(recorded) });
+  } catch {
+    return undefined;
+  }
+}
+
+/** INV10 judges a run with no recorded worktree by the conductor's own grace window, so the two never disagree. */
+function conductorPhantomGraceMinutes(options: SentinelCliOptions): number {
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    const policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+    return resolveConductorPolicy(policy as Parameters<typeof resolveConductorPolicy>[0]).phantomRunGraceMinutes;
+  } catch {
+    return resolveConductorPolicy(undefined).phantomRunGraceMinutes;
+  }
+}
+
 function resolvedInvariantsPolicy(options: SentinelCliOptions): ReturnType<typeof resolveSentinelPolicy>['invariants'] {
   let policy: unknown;
   try {
@@ -363,6 +410,7 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
     driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
     seatMinSample: p.seatMinSample,
     missingJobGraceMinutes: p.missingJobGraceMinutes,
+    phantomRunGraceMinutes: conductorPhantomGraceMinutes(options),
     slowPassP50Seconds: p.slowPassP50Seconds,
     slowPassMaxSeconds: p.slowPassMaxSeconds,
     slowPassWindow: p.slowPassWindow,

@@ -43,7 +43,7 @@ describe('RunInvariantChecksUseCase evaluation validation', () => {
   it('refuses results that are short, out of order, mislabelled or over the evidence bounds', async () => {
     const ids = [...INVARIANT_IDS];
     const cases: unknown[] = [
-      ids.slice(0, 8).map((id) => good(id)),
+      ids.slice(0, 9).map((id) => good(id)),
       [...ids].reverse().map((id) => good(id)),
       ids.map((id, i) => good(id, i === 4 ? { verdict: 'maybe' } : {})),
       ids.map((id, i) => good(id, i === 4 ? { evidence: Array(9).fill('x') } : {})),
@@ -59,7 +59,7 @@ describe('RunInvariantChecksUseCase evaluation validation', () => {
     }
   });
 
-  it('accepts exactly nine well-formed results', async () => {
+  it('accepts exactly ten well-formed results', async () => {
     evaluate.mockReturnValueOnce(INVARIANT_IDS.map((id) => good(id)));
     const { useCase, appended } = run();
     const r = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 1000 });

@@ -27,6 +27,7 @@ import {
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
+import { readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
@@ -317,6 +318,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     gateFailed,
     fixRoundGateDriven,
     worktreeCleanForReGate,
+    worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
     codeReview: review.codeReview,
     preMergeReview: review.preMergeReview,
@@ -340,6 +342,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+}
+
+/** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */
+function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunRequest): boolean {
+  const read = readDataProperty(request, 'worktreePhantom', ctx.deps.isProxy ?? (() => false));
+  return read.ok && read.value === true;
 }
 
 /**

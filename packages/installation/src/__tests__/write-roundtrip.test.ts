@@ -194,6 +194,7 @@ const fullV2File = {
     conductor: {
       enabled: true,
       stopGraceMinutes: 5,
+      phantomRunGraceMinutes: 20,
       premergeMode: 'auto-attest',
       reaper: {
         enabled: true,

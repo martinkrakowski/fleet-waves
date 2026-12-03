@@ -152,12 +152,53 @@ printf 'END\n'
 exit 0
 `;
 
+/**
+ * The existence round (PF2). `$@` are absolute worktree paths (validated by the
+ * caller); one `WX` record per path, in order: rc 0 the path holds a git
+ * worktree (`.git` exists), rc 1 the path is definitely missing under a
+ * readable parent directory, rc 2 anything else (an unreadable parent, a
+ * dangling link, a directory without `.git`): unknown, never absent.
+ */
+export const EXISTENCE_ROUND_SCRIPT: string =
+  PREAMBLE +
+  String.raw`for p in "$@"; do
+  par=$(dirname -- "$p") || par=
+  if [ -e "$p/.git" ]; then
+    none WX 0
+  elif [ -n "$par" ] && [ -d "$par" ] && [ -r "$par" ] && [ -x "$par" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; then
+    none WX 1
+  else
+    none WX 2
+  fi
+done
+printf 'END\n'
+exit 0
+`;
+
+export const EXISTENCE_ROUND_TAGS: ReadonlySet<string> = new Set(['WX']);
+/** Most paths one existence round carries. */
+export const EXISTENCE_ROUND_MAX_PATHS = 64;
+export const EXISTENCE_ROUND_TIMEOUT_MS = 30_000;
+const EXISTENCE_PATH = /^\/[A-Za-z0-9_@%+=:,./-]{0,1022}$/;
+
+/** A recorded worktree path the existence round will accept: absolute, plain characters, no `..` segment. */
+export function isProbeablePath(path: unknown): path is string {
+  return typeof path === 'string' && EXISTENCE_PATH.test(path) && !path.split('/').includes('..');
+}
+
+/** The argv of one existence round, or null when a path is not probeable or there are too many. */
+export function existenceRoundArgv(paths: readonly string[]): string[] | null {
+  if (paths.length === 0 || paths.length > EXISTENCE_ROUND_MAX_PATHS) return null;
+  if (!paths.every((path) => isProbeablePath(path))) return null;
+  return ['sh', '-c', EXISTENCE_ROUND_SCRIPT, 'sh', ...paths];
+}
+
 export const WORKTREE_ROUND_TAGS: ReadonlySet<string> = new Set([
   'TR', 'HD', 'LK', 'TH', 'YV', 'HV', 'TV', 'TD', 'TX', 'TJ', 'ML', 'ME', 'MS', 'MF', 'MC', 'RP',
 ]);
 export const HOST_ROUND_TAGS: ReadonlySet<string> = new Set(['NV', 'EV']);
 const FIELD_COUNTS: Readonly<Record<string, number>> = {
-  TR: 2, HD: 2, LK: 2, TH: 2, YV: 2, HV: 2, TV: 2, TD: 2, TX: 2, TJ: 2, ML: 2, ME: 2, MS: 2, MF: 2, MC: 2, RP: 2, NV: 2, EV: 2,
+  WX: 2, TR: 2, HD: 2, LK: 2, TH: 2, YV: 2, HV: 2, TV: 2, TD: 2, TX: 2, TJ: 2, ML: 2, ME: 2, MS: 2, MF: 2, MC: 2, RP: 2, NV: 2, EV: 2,
 };
 
 /** A declared name is passed to `printenv` as an argument, so it can never look like an option or a pattern. */

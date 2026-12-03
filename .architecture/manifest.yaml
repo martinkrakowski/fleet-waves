@@ -537,6 +537,7 @@ bounded_contexts:
             - ContainerDiskQuotaPort
             - HostPressurePort
             - WorkspacePort
+            - WorktreeExistencePort
             - AttemptArtifactPort
             - ForgeActionPort
             - ForgeReadPort
@@ -698,6 +699,7 @@ bounded_contexts:
       HostPressurePort: "Sample one lane host's pressure signals (kernel pressure-stall, available memory, free bytes of named paths, btrfs commit statistics, gate-slot occupancy) through one bounded argv command without taking a gate slot; a signal that cannot be read is unknown per field and a failed read is a named unavailable result, never a healthy default; raw command output never crosses the port."
       ContainerDiskQuotaPort: "Read one LXD instance's root disk-quota usage through one bounded argv command on the instance's parent host and report it as two numbers or a named unavailable result; raw command output never crosses the port."
       WorkspacePort: "Prepare scoped Git worktrees and inspect base/head commits and commit deltas and, for a conducted recovery only, resets a worktree after saving its edits.; remove a finished lane's clean worktree on explicit request, keeping its branch.; list one registered clone's worktrees and read one worktree's removal facts (branch, ancestor answer, status counts, lock, in-progress operations, last activity, size), all read-only.; read the free and total bytes of the filesystem holding a path; remove one worktree only after re-reading its HEAD, branch, status, lock and in-progress operations in the same call (removeWorktree, KW3'), keeping its branch and never forcing."
+      WorktreeExistencePort: "Answer, for a batch of recorded worktree paths on their recorded hosts, whether each worktree exists, in one read-only existence round per host; one answer per request in request order, absent only when the host answered and the path is definitely missing under a readable parent, and any failed, short or malformed read is unknown, never present or absent."
       AttemptArtifactPort: "Place frozen briefs and templates under verified ignored paths and collect bounded immutable artifacts after lane completion."
       ForgeActionPort: "Perform permitted credential-bearing PR and merge operations through stable action IDs and explicit expected-head checks."
       ForgeReadPort: "Read one pull request's state by number or branch (open, merged or closed; head, base, merge time and merge commit) without mutating anything; a forge that cannot be read or a response that cannot be verified is unavailable, never a guess and never absence; also list the open pull requests against one base branch (number, head and base only, fully paginated), read one merged pull request's CI cost (check runs and billed minutes per workflow), and read the state of one named check context at one exact commit (fully paginated, a code only), where an unreadable or partial answer is unavailable, never an empty list, zero or a missing context."
@@ -833,7 +835,7 @@ bounded_contexts:
       WatchTrainHealthPort: "One bounded pass reads the train state, evaluates the pure CO-WD1 rules and raises one attention item per finding; an unreadable or unevaluable state is reported as blind and never as healthy, nothing is cleared on unknown, and a cut finding list or a queue over 500 entries raises its own item."
       DiagnoseInvariantFailurePort: "One bounded, suggest-only Lane Doctor pass: only fail verdicts are diagnosed, a debounced failure makes no diagnosis call, and an unreadable findings log, a failed diagnosis or an out-of-menu answer is an escalation with action none, never an action; no code path changes run state or a process."
       TrainHealthStateReadPort: "Read-only; live entries only, oldest first, never unavailable only because the queue is long."
-      RunInvariantChecksPort: "One bounded read-only pass reads one snapshot of host and train probes through InvariantSnapshotPort, evaluates the pure INV1..INV9 checks and journals one fact per check; a probe that is unavailable or malformed is unknown and never ok, and exit code 0 means all nine checks are ok. The snapshot, request and every port answer are decoded once at the boundary and a refusal carries only a fixed reason."
+      RunInvariantChecksPort: "One bounded read-only pass reads one snapshot of host and train probes through InvariantSnapshotPort, evaluates the pure INV1..INV10 checks and journals one fact per check; a probe that is unavailable or malformed is unknown and never ok, and exit code 0 means all ten checks are ok. The snapshot, request and every port answer are decoded once at the boundary and a refusal carries only a fixed reason."
       InvariantSnapshotPort: "Read-only; one bounded reading of every invariant probe within a deadline; a probe that cannot be read is reported unavailable for that field, never as a healthy value, and no reading takes the conductor driver lock."
       InvariantJournalPort: "Append one fact per invariant check per run and read back the last journalled results; append-only, ids, counts, codes and ISO times only, never log text or secrets."
       TrainHealthAttentionPort: "Raise, clear or list the seven train-health item codes keyed by project, repository, rule and pull request; every request carries the pass deadline and the caller bounds each await with the remaining call budget."
@@ -890,6 +892,7 @@ bounded_contexts:
       - { adapter: ContainerDiskQuotaAdapter, implements: ContainerDiskQuotaPort, integration: bounded-subprocess-lxd-instance-state }
       - { adapter: HostPressureAdapter, implements: HostPressurePort, integration: bounded-read-only-probe-argv }
       - { adapter: WorkspaceAdapter, implements: WorkspacePort, integration: reviewed-git-worktree-subprocess }
+      - { adapter: WorktreeExistenceAdapter, implements: WorktreeExistencePort, integration: batched-fixed-script-existence-round-per-host }
       - { adapter: AttemptArtifactAdapter, implements: AttemptArtifactPort, integration: bounded-filesystem-and-approved-remote-artifact-access }
       - { adapter: ForgeActionAdapter, implements: ForgeActionPort, integration: reviewed-github-cli-subprocess }
       - { adapter: ForgeReadAdapter, implements: ForgeReadPort, integration: reviewed-github-cli-subprocess-read-only }

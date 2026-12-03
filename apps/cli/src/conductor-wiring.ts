@@ -177,6 +177,8 @@ function buildConductorDriver(parts: {
     ConstructorParameters<typeof RunConductorPassUseCase>[0],
     'stallAttention' | 'workOrderRepo' | 'stallAfterMinutes' | 'orphanPullRequests'
   >;
+  /** PF2: the phantom-run guard wiring; absent in the dry-run driver, which probes no host. */
+  readonly phantomGuard?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['phantomGuard'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -190,6 +192,7 @@ function buildConductorDriver(parts: {
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
+    ...(parts.phantomGuard === undefined ? {} : { phantomGuard: parts.phantomGuard }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -408,6 +411,12 @@ export function buildLiveConductorDriver(
         workOrderRepo: execution.workOrderRepository,
         stallAfterMinutes: conductor.stallAfterMinutes,
         ...(conductor.orphanPullRequests === undefined ? {} : { orphanPullRequests: conductor.orphanPullRequests }),
+      },
+      // PF2: one batched existence probe per pass over each active run's recorded worktree host.
+      phantomGuard: {
+        attemptRepo: execution.attemptRepository,
+        worktreeExistence: execution.worktreeExistence,
+        graceMinutes: policy.phantomRunGraceMinutes,
       },
     }),
     passTrace,

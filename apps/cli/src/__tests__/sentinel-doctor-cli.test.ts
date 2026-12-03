@@ -12,7 +12,7 @@ import type {
 import { composeSentinelDoctor, sentinelCommand } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10'] as const;
 const FAKE_KEY = `sk-${'a1B2c3D4'.repeat(4)}`;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {

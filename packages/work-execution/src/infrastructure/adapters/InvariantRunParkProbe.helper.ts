@@ -15,10 +15,16 @@
 
 import { types } from 'node:util';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { gateJobKey } from '../../domain/execution-records.js';
+import { gateJobKey, runnerHasHostName } from '../../domain/execution-records.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
+import type { AttemptRepositoryPort } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
+import type {
+  WorktreeExistencePort,
+  WorktreeExistenceRequest,
+} from '../../application/ports/out/WorktreeExistencePort.out-port.js';
+import { isPhantomGuardState } from '../../domain/phantom-run-guard.js';
 
 /** The most live (non-terminal) runs the invariants will assess. */
 export const INVARIANT_RUN_FACTS_MAX_RUNS = 512;
@@ -250,4 +256,129 @@ export function latestGateJobKey(entries: readonly unknown[], attemptId: string)
     }
   }
   return best === null ? null : gateJobKey(attemptId, best.head, best.run);
+}
+
+/** One active run's worktree placement, for INV10: ids, codes and an ISO time only. */
+export interface InvariantActiveRunWorktree {
+  readonly runId: string;
+  readonly state: string;
+  readonly enteredAtIso: string;
+  readonly hasPlacement: boolean;
+  readonly existence?: 'present' | 'absent' | 'unknown';
+}
+
+export interface InvariantActiveRunWorktreeDeps {
+  readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
+  readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById'>;
+  readonly worktreeExistence: WorktreeExistencePort;
+}
+
+/**
+ * INV10's reading: every run in an active state (running, gating, collecting, fixing) with whether its
+ * latest attempt records a worktree and a host, and one batched existence answer for the recorded ones.
+ * A parked or terminal run is not read. An attempt that cannot be read, or an existence answer that does
+ * not come back one-for-one, is `unknown` for that run, never present and never absent. Any store that is
+ * unreadable makes the whole reading `{ unavailable: true }`. Never throws.
+ */
+export async function readInvariantActiveRunWorktrees(
+  deps: InvariantActiveRunWorktreeDeps,
+  deadlineMs: number,
+): Promise<readonly InvariantActiveRunWorktree[] | { readonly unavailable: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!(deadlineMs > 0)) return UNAVAILABLE;
+    const timeout = new Promise<typeof UNAVAILABLE>((resolve) => {
+      timer = setTimeout(() => resolve(UNAVAILABLE), deadlineMs);
+    });
+    const work = collectActiveRunWorktrees(deps).catch(() => UNAVAILABLE);
+    return await Promise.race([work, timeout]);
+  } catch {
+    return UNAVAILABLE;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function collectActiveRunWorktrees(
+  deps: InvariantActiveRunWorktreeDeps,
+): Promise<readonly InvariantActiveRunWorktree[] | typeof UNAVAILABLE> {
+  const listed = denseArray(await deps.runRepo.list(), 100_000);
+  if (listed === null || listed.length > INVARIANT_RUN_STORE_MAX_RUNS) return UNAVAILABLE;
+  const runs: { runId: string; parked: boolean; latestAttemptId?: string }[] = [];
+  for (const record of listed) {
+    const runId = ownValue(record, 'runId');
+    if (typeof runId !== 'string' || !RUN_ID.test(runId)) return UNAVAILABLE;
+    const parked = ownValue(record, 'parked');
+    const attemptIds = ownValue(record, 'attemptIds');
+    const last = Array.isArray(attemptIds) ? Object.getOwnPropertyDescriptor(attemptIds, attemptIds.length - 1)?.value : undefined;
+    runs.push({
+      runId,
+      parked: parked !== null && parked !== undefined,
+      ...(typeof last === 'string' && ATTEMPT_ID.test(last) ? { latestAttemptId: last } : {}),
+    });
+  }
+  const journals = await readJournals(deps, runs.map((run) => run.runId));
+  if (journals === null) return UNAVAILABLE;
+  const active: { run: (typeof runs)[number]; state: string; enteredAtIso: string }[] = [];
+  for (const run of runs) {
+    const entries = denseArray(journals.get(run.runId), 100_000);
+    if (entries === null) return UNAVAILABLE;
+    const conduct = latestConduct(entries);
+    if (conduct === 'malformed') return UNAVAILABLE;
+    if (conduct === null || run.parked || !isPhantomGuardState(conduct.state)) continue;
+    if (active.length >= INVARIANT_RUN_FACTS_MAX_RUNS) return UNAVAILABLE;
+    active.push({ run, state: conduct.state, enteredAtIso: conduct.recordedAtIso });
+  }
+  const readings: InvariantActiveRunWorktree[] = [];
+  const requests: WorktreeExistenceRequest[] = [];
+  const requestIndex: number[] = [];
+  for (const entry of active) {
+    let hasPlacement = false;
+    let unreadable = false;
+    if (entry.run.latestAttemptId !== undefined) {
+      try {
+        const attempt = await deps.attemptRepo.findAttemptById(entry.run.latestAttemptId);
+        if (attempt === null || typeof attempt !== 'object') {
+          unreadable = true;
+        } else if (
+          runnerHasHostName(attempt.runner) &&
+          attempt.runner !== null &&
+          attempt.runner !== undefined &&
+          typeof attempt.worktreePath === 'string' &&
+          attempt.worktreePath.trim() !== ''
+        ) {
+          hasPlacement = true;
+          requestIndex.push(readings.length);
+          requests.push({ runner: attempt.runner, worktreePath: attempt.worktreePath });
+        }
+      } catch {
+        unreadable = true;
+      }
+    }
+    readings.push({
+      runId: entry.run.runId,
+      state: entry.state,
+      enteredAtIso: entry.enteredAtIso,
+      hasPlacement: hasPlacement || unreadable,
+      ...(unreadable ? { existence: 'unknown' as const } : {}),
+    });
+  }
+  if (requests.length > 0) {
+    let answers: unknown = [];
+    try {
+      answers = await deps.worktreeExistence.probeExistence(requests);
+    } catch {
+      answers = [];
+    }
+    for (let i = 0; i < requestIndex.length; i += 1) {
+      const answer = Array.isArray(answers) && answers.length === requests.length ? (answers as unknown[])[i] : undefined;
+      const at = requestIndex[i] as number;
+      readings[at] = {
+        ...(readings[at] as InvariantActiveRunWorktree),
+        existence: answer === 'present' || answer === 'absent' ? answer : 'unknown',
+      };
+    }
+  }
+  return readings;
 }

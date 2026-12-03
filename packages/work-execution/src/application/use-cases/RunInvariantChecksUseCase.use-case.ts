@@ -2,7 +2,7 @@
 /**
  * RunInvariantChecksUseCase implements RunInvariantChecksPort: one bounded,
  * read-only pass. It reads one snapshot through InvariantSnapshotPort,
- * evaluates the pure INV1..INV9 and INV11..INV13 checks and journals one fact per check
+ * evaluates the pure INV1..INV13 checks and journals one fact per check
  * through InvariantJournalPort. It never takes a lock and never throws.
  *
  * Unknown is never success: a refused pass, an unavailable probe and a failed
@@ -17,7 +17,7 @@
  * Cost bounds: the request copy visits at most 64 nodes; the snapshot answer
  * at most 4096 nodes (arrays of at most 512 items); the journal answer at
  * most 4 nodes. The evaluation is linear in the snapshot. The returned
- * results are validated in O(9 * 8) and are never more than 9 entries.
+ * results are validated in O(10 * 8) and are never more than 10 entries.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';

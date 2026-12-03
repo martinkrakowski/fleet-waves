@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV9 and INV11..INV13). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV13). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -13,6 +13,7 @@
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
+import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
   "INV1",
@@ -24,6 +25,7 @@ export const INVARIANT_IDS = [
   "INV7",
   "INV8",
   "INV9",
+  "INV10",
   "INV11",
   "INV12",
   "INV13",
@@ -68,6 +70,8 @@ export interface InvariantThresholds {
   readonly seatMinSample: number;
   /** A gating run with no job counts as stalled only after this many minutes of gating. */
   readonly missingJobGraceMinutes: number;
+  /** INV10: an active run that records no worktree counts as a phantom only after this many minutes in its state. */
+  readonly phantomRunGraceMinutes: number;
   /** INV11: the median duration (seconds) of the last `slowPassWindow` passes above which the check fails. */
   readonly slowPassP50Seconds: number;
   /** INV11: any single pass in the window longer than this (seconds) fails the check. */
@@ -87,6 +91,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   driverLeaseLapseMinutes: 15,
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
+  phantomRunGraceMinutes: PHANTOM_GRACE_MINUTES_DEFAULT,
   slowPassP50Seconds: 120,
   slowPassMaxSeconds: 900,
   slowPassWindow: 10,
@@ -127,6 +132,19 @@ export interface InvariantSnapshot {
     readonly state: "clear" | "halted" | "unreadable";
   }>;
   readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  /**
+   * INV10: the runs in an active state (running, gating, collecting, fixing) with whether each records a
+   * worktree and host, and the existence probe's answer for a recorded one. Run ids and codes only.
+   */
+  readonly activeRunWorktrees: InvariantProbe<
+    readonly {
+      readonly runId: string;
+      readonly state: string;
+      readonly enteredAtIso?: string;
+      readonly hasPlacement: boolean;
+      readonly existence?: "present" | "absent" | "unknown";
+    }[]
+  >;
   /** INV11: the timed conductor passes, oldest first; the check reads the last `slowPassWindow`. */
   readonly passTimings: InvariantProbe<
     readonly {
@@ -176,6 +194,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV7: "driverLease",
   INV8: "haltMarker",
   INV9: "journalIntegrity",
+  INV10: "activeRunWorktrees",
   INV11: "passTimings",
   INV12: "seatChains",
   INV13: "worktreeGc",
@@ -415,6 +434,49 @@ function inv9(p: unknown): Outcome {
   return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
 }
 
+function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  let phantoms = 0;
+  let unknown = 0;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const runId = own(raw, "runId");
+    const state = own(raw, "state");
+    const hasPlacement = own(raw, "hasPlacement");
+    const entered = own(raw, "enteredAtIso");
+    const existence = own(raw, "existence");
+    if (typeof runId !== "string" || typeof state !== "string" || typeof hasPlacement !== "boolean") {
+      return MALFORMED;
+    }
+    if (entered !== undefined && !isZonedIsoDateTime(entered)) return MALFORMED;
+    if (existence !== undefined && existence !== "present" && existence !== "absent" && existence !== "unknown") {
+      return MALFORMED;
+    }
+    // A run with no recorded placement needs its state time to be judged at all.
+    if (!hasPlacement && entered === undefined) return MALFORMED;
+    const verdict = decidePhantomRun({
+      state,
+      enteredAtIso: entered === undefined ? null : entered,
+      nowIso,
+      hasPlacement,
+      existence: existence === undefined ? null : existence,
+      graceMinutes: t.phantomRunGraceMinutes,
+      priorUnknowns: 0,
+      maxUnknowns: 1,
+    });
+    if (verdict === "park") phantoms += 1;
+    else if (verdict === "unknown-retry" || verdict === "unknown-attention") unknown += 1;
+  }
+  const evidence = [
+    `phantoms=${phantoms}`,
+    `unknown=${unknown}`,
+    `active=${p.length}`,
+    `grace=${t.phantomRunGraceMinutes}`,
+  ];
+  // A phantom is a finding even beside unreadable probes; unreadable alone is never ok.
+  return { verdict: phantoms > 0 ? "fail" : unknown > 0 ? "unknown" : "ok", evidence };
+}
+
 /** Phase names are fixed tokens; anything else in evidence is refused as malformed. */
 const PHASE_TOKEN = /^[a-z][a-z-]{0,31}$/;
 
@@ -577,6 +639,12 @@ function readThresholds(raw: unknown): Thresholds | null {
   const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
   const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
   const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
+  const phantomGrace = int(
+    pick("phantomRunGraceMinutes"),
+    PHANTOM_GRACE_MINUTES_DEFAULT,
+    PHANTOM_GRACE_MINUTES_BOUNDS.min,
+    PHANTOM_GRACE_MINUTES_BOUNDS.max,
+  );
   const slowPassP50Seconds = int(pick("slowPassP50Seconds"), 120, 1, 86_400);
   const slowPassMaxSeconds = int(pick("slowPassMaxSeconds"), 900, 1, 86_400);
   const slowPassWindow = int(pick("slowPassWindow"), 10, 1, 32);
@@ -584,6 +652,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     leaseLapse === null ||
     seatMinSample === null ||
     missingJobGrace === null ||
+    phantomGrace === null ||
     slowPassP50Seconds === null ||
     slowPassMaxSeconds === null ||
     slowPassWindow === null
@@ -619,6 +688,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     driverLeaseLapseMinutes: leaseLapse,
     seatMinSample,
     missingJobGraceMinutes: missingJobGrace,
+    phantomRunGraceMinutes: phantomGrace,
     slowPassP50Seconds,
     slowPassMaxSeconds,
     slowPassWindow,
@@ -692,6 +762,9 @@ export function evaluateInvariants(
             break;
           case "INV9":
             outcome = inv9(probe);
+            break;
+          case "INV10":
+            outcome = inv10(probe, t, nowIso);
             break;
           case "INV11":
             outcome = inv11(probe, t);

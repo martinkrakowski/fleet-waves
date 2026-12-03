@@ -8,7 +8,7 @@ import { runCli } from '../index.js';
 import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV11', 'INV12', 'INV13'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -39,7 +39,8 @@ describe('fleet-v2 sentinel invariants', () => {
     expect(lines).toHaveLength(IDS.length);
     expect(lines[0]).toBe('INV1 ok code=INV1');
     expect(lines[8]).toBe('INV9 ok code=INV9');
-    expect(lines[9]).toBe('INV11 ok code=INV11');
+    expect(lines[9]).toBe('INV10 ok code=INV10');
+    expect(lines[10]).toBe('INV11 ok code=INV11');
     expect(c.err).toEqual([]);
   });
 
@@ -98,11 +99,17 @@ describe('fleet-v2 sentinel invariants', () => {
       driverLeaseLapseMinutes: 15,
       seatMinSample: 10,
       missingJobGraceMinutes: 2,
+      phantomRunGraceMinutes: 15,
       slowPassP50Seconds: 120,
       slowPassMaxSeconds: 900,
       slowPassWindow: 10,
     });
     expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); } })).toEqual(t);
+  });
+
+  it('INV10 uses the conductor policy grace window, so the sentinel and the conductor agree', () => {
+    const loaded = { status: 'loaded', installation: { policy: { conductor: { enabled: true, phantomRunGraceMinutes: 40 } } } };
+    expect(sentinelThresholds({ loadInstallation: () => loaded as never }).phantomRunGraceMinutes).toBe(40);
   });
 
   it('passes the configured policy.sentinel.invariants thresholds to the pass', async () => {
