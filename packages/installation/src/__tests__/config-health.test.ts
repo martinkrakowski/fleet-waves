@@ -48,6 +48,11 @@ describe('assessConfigHealth chains', () => {
     expect(health.chains.every((c) => c.severity === 'ok')).toBe(true);
   });
 
+  it('treats a declared empty tools list as no reachable provider, not as undeclared', () => {
+    const health = assessConfigHealth(model({ tools: [] }));
+    expect(health.chains.every((c) => c.severity === 'error' && c.unavailable.every((u) => u.reason === 'no-provider'))).toBe(true);
+  });
+
   it('fails closed when the tools declaration is present but unreadable', () => {
     for (const tools of ['invalid', [1], [undefined], { 0: 'opencode' }]) {
       const health = assessConfigHealth(model({ tools }));

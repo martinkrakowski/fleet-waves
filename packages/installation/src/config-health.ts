@@ -103,7 +103,7 @@ function readSeats(model: unknown): ReadonlyMap<string, SeatFacts> | undefined {
 }
 
 /**
- * The declared tools: `undefined` when the model declares none (reachability then cannot be judged),
+ * The declared tools: `undefined` when the model does not declare the key (reachability then cannot be judged),
  * `'unreadable'` when a declaration is present but is not a dense list of strings (every seat is then
  * unavailable, never usable), else the set.
  */
@@ -116,7 +116,8 @@ function readTools(model: unknown): ReadonlySet<string> | 'unreadable' | undefin
   if (items === undefined || items.some((item) => typeof item !== 'string')) {
     return 'unreadable';
   }
-  return items.length === 0 ? undefined : new Set(items as string[]);
+  // A declared empty list is a declaration: no tool is reachable, so every seat is unavailable.
+  return new Set(items as string[]);
 }
 
 function unreadableChain(role: ConfigHealthChainRole): ChainHealth {
