@@ -389,7 +389,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
 
     const verdict = await useCase.evaluateAttemptGate(REQUEST);
     expect(verdict.verdict).toBe('pending');
-    expect(reasonOf(verdict)).toContain('budget spent');
+    expect(reasonOf(verdict)).toContain('could not be written');
     expect(given).toEqual([120_000, 50_000]);
   });
 
