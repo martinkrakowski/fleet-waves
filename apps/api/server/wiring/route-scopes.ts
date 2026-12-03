@@ -38,6 +38,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/projects/:id",
   "/v1/orchestrators",
   "/v1/heads/:sha/evidence",
+  "/v1/todo",
 ];
 
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */
@@ -72,6 +73,7 @@ const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["POST", "/v1/attempts/:id/cancel-prepared", "operate"],
   ["POST", "/v1/attempts/:id/artifacts", "operate"],
   ["POST", "/v1/attempts/:id/notes", "operate"],
+  ["POST", "/v1/owner-items", "operate"],
   ["POST", "/v1/owner-items/:id/resolution", "operate"],
   ["POST", "/v1/verifications", "operate"],
   ["POST", "/v1/verifications/:id/receipt", "operate"],

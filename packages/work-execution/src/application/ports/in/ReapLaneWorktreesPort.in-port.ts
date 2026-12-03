@@ -19,6 +19,22 @@ export interface ReapLaneWorktreesRequest {
   readonly forceUnsealed?: boolean;
   /** Clock override for tests; absent falls back to the system clock. */
   readonly nowIso?: string;
+  /**
+   * Bound on one pass: the scan stops after this many removals (or, on a dry
+   * run, listed candidates), so a scheduled sweep never holds the driver for a
+   * whole backlog. An integer from 1 to 1000; absent means unbounded.
+   */
+  readonly maxRemovals?: number;
+  /** Epoch ms after which the scan starts no further run; absent means no limit. */
+  readonly deadlineAtMs?: number;
+  /** Run ids to pass over without evaluating (a previous sweep refused them); at most 4096. */
+  readonly skipRunIds?: readonly string[];
+  /**
+   * The last run id evaluated by a previous bounded scan; the scan resumes
+   * after it. Absent or null starts from the beginning; an id no longer in the
+   * list also starts from the beginning.
+   */
+  readonly cursor?: string | null;
 }
 
 /** One removed worktree: the run id and the kept branch's tip (null on a dry run). */
@@ -60,6 +76,10 @@ export type ReapLaneWorktreesResult =
       readonly skipped: readonly RefusedOrSkippedRunEntry[];
       /** Removals whose post-removal journal append failed, one entry per removal with the failure reason. */
       readonly journalFailed: readonly ReapWorktreeJournalFailureEntry[];
+      /** The last run id evaluated when the scan stopped early (budget or bound); absent or null when it reached the end of the run list. */
+      readonly nextCursor?: string | null;
+      /** Present only when above zero: runs the scan passed over because the request's `skipRunIds` (the sweeps' refused-run memo) named them; absent on older callers. */
+      readonly memoSkipped?: number;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };

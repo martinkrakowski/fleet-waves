@@ -23,18 +23,27 @@ import type { AcceptanceSpecProps } from '../../../domain/value-objects/Acceptan
 export type GatePredicateKind = 'commit' | 'diff-check' | 'command';
 export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped';
 /**
- * Why a command verdict is `unknown` without being the command's own result:
- * `gate-slot-wait-limit` is host congestion (exit 75 with the fixed gate-slot
- * stderr line); `resource-exhausted` is the OS or cgroup killing the command
- * (exit 137 SIGKILL or 143 SIGTERM); `environment-not-installed` is the
- * worktree's dependencies being missing (no `node_modules/.yarn-state.yml`
- * and a failed or ineffective `yarn install --immutable`), or a command whose
- * output names a missing module while the state file is absent.
+ * Why a command verdict is `unknown` without being the command's own result,
+ * or why a `fail` is a typed host-side classification rather than the
+ * command's own verdict: `gate-slot-wait-limit` is host congestion (exit 75
+ * with the fixed gate-slot stderr line); `resource-exhausted` is the OS or
+ * cgroup killing the command (exit 137 SIGKILL or 143 SIGTERM);
+ * `environment-not-installed` is the worktree's dependencies being missing
+ * (no `node_modules/.yarn-state.yml` and a failed or ineffective `yarn
+ * install --immutable`), or a command whose output names a missing module
+ * while the state file is absent. `missing-generated-types` is a failing
+ * `typecheck` whose worktree host probe confirms the generated Next.js
+ * types (`apps/web/.next/types`) are absent — a generated-artifact gap, not
+ * a source error. `lint-arch-timeout` is a `lint:arch` command whose
+ * executor reports the typed `errorCode: 'timeout'` — the architecture
+ * budget, not a finding.
  */
 export type GatePredicateCause =
   | 'gate-slot-wait-limit'
   | 'resource-exhausted'
-  | 'environment-not-installed';
+  | 'environment-not-installed'
+  | 'missing-generated-types'
+  | 'lint-arch-timeout';
 
 export interface GatePredicateResult {
   /** 'commit', 'diff-check', or 'command <n>: <argv joined by spaces, cut to 120 characters>'. */
@@ -47,14 +56,17 @@ export interface GatePredicateResult {
   /** One short line; never command output. */
   readonly detail: string;
   /**
-   * Set only when an `unknown` command verdict is not the command's own
-   * result (KF-30c): `gate-slot-wait-limit` is host congestion (exit 75 with
+   * Set only when a command verdict is not the command's own unclassified
+   * result (KF-30c and TP5A1): `gate-slot-wait-limit` is host congestion (exit 75 with
    * the fixed gate-slot stderr line); `resource-exhausted` is the command
    * terminated by the OS or cgroup with exit 137 (SIGKILL) or 143 (SIGTERM);
    * `environment-not-installed` is the worktree's dependencies missing (no
    * `node_modules/.yarn-state.yml` after one bounded `yarn install
    * --immutable`, or a missing-module failure while the state file is
-   * absent). Any other result omits it.
+   * absent); `missing-generated-types` is a failing `typecheck` whose host
+   * probe confirms `apps/web/.next/types` is absent (verdict `fail`);
+   * `lint-arch-timeout` is a `lint:arch` command the executor classified as
+   * `errorCode: 'timeout'` (verdict `fail`). Any other result omits it.
    */
   readonly cause?: GatePredicateCause;
   /** Commands with a coverage declaration that ran. */
@@ -96,11 +108,34 @@ export interface EvaluateGatePredicatesRequest {
   readonly candidateHeadSha: string;
   readonly allowedPathPrefixes: readonly string[];
   readonly spec: AcceptanceSpecProps;
+  /**
+   * ASYNC-GATE opt-in: a stable key of this gate run (attempt, head, run). With it
+   * the adapter may start the long commands as detached host jobs and answer
+   * `pending` instead of waiting for them; every later call with the same key
+   * polls the same jobs and never starts a second one. Absent: the gate runs
+   * synchronously, exactly as before.
+   */
+  readonly jobKey?: string;
+  /** Jobs a previous call already reported (journalled). A reported job whose record is gone is lost, never re-run. */
+  readonly knownJobs?: readonly GateJobRecord[];
+}
+
+/** One detached gate job the host is (or was) running; durable on the host and in the journal. */
+export interface GateJobRecord {
+  readonly jobRef: string;
+  /** The ssh alias or host name the job runs on; never a credential. */
+  readonly host: string;
+  readonly startedAtIso: string;
+  readonly deadlineIso: string;
+  /** Per-job secret that authenticates the job's result; kept in conductor state only, never put on the host's disk. */
+  readonly key: string;
 }
 
 export type EvaluateGatePredicatesResult =
   | { readonly outcome: 'evaluated'; readonly results: readonly GatePredicateResult[] }
-  | { readonly outcome: 'unavailable'; readonly reason: string };
+  | { readonly outcome: 'unavailable'; readonly reason: string }
+  /** Only for a request carrying `jobKey`: at least one detached job is still running. Nothing is decided yet. */
+  | { readonly outcome: 'pending'; readonly jobs: readonly GateJobRecord[] };
 
 export interface GatePredicatePort {
   evaluateGatePredicates(request: EvaluateGatePredicatesRequest): Promise<EvaluateGatePredicatesResult>;

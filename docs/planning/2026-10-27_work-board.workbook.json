@@ -1,0 +1,326 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-27_work-board",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-27_work-board-plan.md",
+  "featureSet": {
+    "id": "work-board",
+    "title": "Work board"
+  },
+  "lanes": [
+    {
+      "laneId": "WB0",
+      "scope": "This plan and the owner's decisions (§6)",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "WB1a",
+      "scope": "Sidecar schemaVersion: 1 validation into a typed, normalized sidecar (unknown fields, plain-text caps, secret patterns, unique ids, after forms, renamedFrom, mergedPr, brief, exclusiveOrder) and its canonical JSON; planRef { projectId, planId, laneId } on WorkOrderRecord",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB0"]
+    },
+    {
+      "laneId": "WB1b",
+      "scope": "LanePlan record keyed (projectId, planId), PlannedLane child (status, aliases), PullRequestLink and the one-lane-per-PR decision",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB1a"]
+    },
+    {
+      "laneId": "WB1c",
+      "scope": "The pure cycle check over a set of plans (after and exclusiveOrder edges, aliases resolved)",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB1a"]
+    },
+    {
+      "laneId": "WB3a",
+      "scope": "OwnerItem record, kinds, typed refs, gating rule, resolution and withdraw rules per kind (§3.3), plain-text subject; file and memory stores with CAS and the owner-item signal",
+      "packages": ["operator-coordination"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "decisions": ["D1", "D11"],
+      "tier": 2,
+      "after": ["WB0"]
+    },
+    {
+      "laneId": "WB2a",
+      "scope": "deriveWorkBoard: \"started\", column precedence, badges (closed PR, link conflict, merge integrity), the identity rule for items and questions (an item gating several lanes is the reason on each), Done from merge records with the display window, In flight steps (§3.5: closed PR before between steps",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB1b", "WB1c"]
+    },
+    {
+      "laneId": "WB3b",
+      "scope": "RecordOwnerItem, ResolveOwnerItem (closes decision only on a recorded choice; refuses owner resolution and withdraw of merge and decision; reopens a pr-closed merge item only on a forge observation of open, keeping both history entries), ListOwnerItems (one entry per item id)",
+      "packages": ["operator-coordination"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB3a"]
+    },
+    {
+      "laneId": "WB2b",
+      "scope": "waitsOn: every WaitReason of §3.6 including after-unresolved and after-dropped, guard values under §3.7's \"blocked by records beats unknown\" rule, lapsed declarations making the package guard unknown, readiness, \"nothing blocks it but unchecked guards\"; one test per row",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB2a"]
+    },
+    {
+      "laneId": "WB-S",
+      "scope": "Sidecars for the conductor, web UI interactivity, auto-merge and this plan, with mergedPr for lanes already merged; plan check run by hand",
+      "packages": ["docs"],
+      "tier": 0,
+      "after": ["WB1a"]
+    },
+    {
+      "laneId": "WB4a",
+      "scope": "LanePlanRepositoryPort, file and memory stores, plan signal; ImportLanePlanUseCase: project match, revision rule, digest idempotency, the cycle check across every stored plan, dropped rows kept; registration's --plan/--lane, project taken from the work order and a mismatch refused",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB2b", "WB3b"]
+    },
+    {
+      "laneId": "WB4b",
+      "scope": "Renames (renamedFrom moves links, planRefs and declarations; aliases resolve); LinkPullRequestUseCase with the one-lane-per-PR refusal; mergedPr backfill as links",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB4a"]
+    },
+    {
+      "laneId": "WB4c",
+      "scope": "Decisions to owner items through OwnerItemsWritePort (open, plan-decided, decision-removed); DeclareLaneActivityUseCase with its TTL; RecordBriefReadUseCase and its store",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB4b", "WB3b"]
+    },
+    {
+      "laneId": "WB5a",
+      "scope": "MergeRecord and its store (merge signal): the merge fact create-if-absent, the one-way merger upgrade from unknown to fleet, a differing later read kept out of the record and reported as a merge-integrity finding; tests for each",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB4c"]
+    },
+    {
+      "laneId": "WB5b",
+      "scope": "The fleet merge path: typed pullRequest { repository, number } on forge journal entries; then the PullRequestLink, then the merge record (merger: fleet); on pr-already-linked the merge record is still written and the conflict is recorded for the badge; tests for both orders against forge sync",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB5a"]
+    },
+    {
+      "laneId": "WB5c",
+      "scope": "ForgeObservation record and store; listPullRequests on AM4b's forge-read port with recorded gh outputs; linked PRs read by number beyond the window; RecordForgeObservationUseCase writing merge records on first sight and reopening pr-closed merge items on a later open; title rules",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["2026-10-20_auto-merge-policy/AM4b", "WB5b"]
+    },
+    {
+      "laneId": "WB6",
+      "scope": "ReadWorkBoardUseCase: gathers every source with its read status, OwnerItemsReadPort and listActiveProfiles adapters, review counts through AcceptanceEvidencePort, policy.board as input",
+      "packages": ["work-execution"],
+      "sharedFiles": [".architecture/manifest.yaml"],
+      "tier": 2,
+      "after": ["WB5c", "WB2b"]
+    },
+    {
+      "laneId": "WB6p",
+      "scope": "policy.board (forgeStaleMinutes, declarationTtlMinutes, doneWindowDays, forgeSyncMinutes)",
+      "packages": ["installation"],
+      "tier": 1,
+      "after": ["2026-10-27_conductor/K2"]
+    },
+    {
+      "laneId": "WB7a",
+      "scope": "plan import|check|link-pr|declare|brief-check|list, owner-items add|resolve|withdraw|list, confirmations, exit codes",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["WB4c", "WB3b"]
+    },
+    {
+      "laneId": "WB7b",
+      "scope": "forge sync [--pr]; board and board lane (table with badges, --json), exit codes; a test that board composes no forge adapter",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["WB7a", "WB6", "WB6p"]
+    },
+    {
+      "laneId": "WB7c",
+      "scope": "The conductor driver runs forge sync every policy.board.forgeSyncMinutes (default 10), journalled; skipped while halted",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts", "apps/cli/src/composition.ts"],
+      "tier": 2,
+      "after": ["WB7b", "2026-10-27_conductor/K7"]
+    },
+    {
+      "laneId": "WB10",
+      "scope": "board --watch over the local state-file watcher; --api with /v1/changes behind T3a's read scope",
+      "packages": ["cli"],
+      "tier": 1,
+      "after": ["WB7b", "2026-10-18_orchestrator-interaction/T3a", "2026-10-24_live-updates-and-state-resilience/E3b"]
+    },
+    {
+      "laneId": "WB8",
+      "scope": "GET /v1/board, GET /v1/plans, GET /v1/owner-items; feed kinds plan, owner-item, merge, forge-observation in DATA_KINDS",
+      "packages": ["api"],
+      "sharedFiles": ["apps/api/server/wiring/changes/change-feed.ts", "apps/api/server/wiring/runtime.ts"],
+      "tier": 2,
+      "after": ["WB6", "WB3b"]
+    },
+    {
+      "laneId": "WB9a",
+      "scope": "/board read: four columns, cards with badges, sources header, not-read, \"as of\" and stale states, plain-text rendering, links; sidebar entry",
+      "packages": ["web"],
+      "sharedFiles": ["apps/web/src/shell/view-nav.tsx"],
+      "tier": 2,
+      "after": ["WB8"]
+    },
+    {
+      "laneId": "WB9b",
+      "scope": "Filters (project, plan, package, tier), the 720 px tab layout, \"the filter hides N\", visible-tab poll; E3c signals when served",
+      "packages": ["web"],
+      "tier": 1,
+      "after": ["WB9a"]
+    },
+    {
+      "laneId": "WB11",
+      "scope": "In flight from lane runs: state, round, seat per role, park reasons, stopping, stopped; parks and attention as badges; PR links from prNumber; K6's owner-merge item through OwnerItemsWritePort if K6 has merged without it",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["2026-10-27_conductor/K3", "2026-10-27_conductor/K1-2c", "WB6"]
+    },
+    {
+      "laneId": "WB12a",
+      "scope": "Lane history read model: attempts in order with seat, stopReason, usage; review rounds per head with finding counts",
+      "packages": ["work-execution"],
+      "tier": 2,
+      "after": ["WB11", "2026-10-27_conductor/RW1"]
+    },
+    {
+      "laneId": "WB12b",
+      "scope": "board lane prints the history",
+      "packages": ["cli"],
+      "sharedFiles": ["apps/cli/src/index.ts"],
+      "tier": 1,
+      "after": ["WB12a", "WB7b"]
+    },
+    {
+      "laneId": "WB12c",
+      "scope": "Lane history drawer on /board",
+      "packages": ["web"],
+      "tier": 2,
+      "after": ["WB12a", "WB9b"]
+    },
+    {
+      "laneId": "WB13a",
+      "scope": "POST /v1/owner-items/:id/resolution under operate; refuses merge and decision kinds",
+      "packages": ["api"],
+      "sharedFiles": ["apps/api/server/middleware/security.ts"],
+      "tier": 2,
+      "after": ["2026-10-18_orchestrator-interaction/T6", "WB8"]
+    },
+    {
+      "laneId": "WB13b",
+      "scope": "Board actions: resolve behind AlertBox; dispatch through O8's request card for registered lanes; copyable work-order register --plan for planned ones",
+      "packages": ["web", "ui"],
+      "tier": 2,
+      "after": ["WB13a", "2026-10-27_web-ui-interactivity/O8", "2026-10-27_web-ui-interactivity/O9", "WB9b"]
+    },
+    {
+      "laneId": "WB14",
+      "scope": "Board screen in the shared fleet-v2 tui shell",
+      "packages": ["cli"],
+      "decisions": ["D8"],
+      "tier": 2,
+      "after": ["2026-10-24_project-onboarding-and-config-ui/P9", "2026-10-18_orchestrator-interaction/T8a", "WB7b"]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "Owner to-dos: a new record, or reuse owner questions or AM3b attention?",
+      "default": "Decided (owner, 2026-10-27). A new OwnerItem in operator-coordination (merge, secret, decision, backup, other): the one wait the board computes from. Questions fold into it by one identity rule; attention notices and parks are badges (§3.1, §3.3)",
+      "state": "decided"
+    },
+    {
+      "id": "D2",
+      "question": "How do workbook rows become records?",
+      "default": "Decided (owner, 2026-10-27). A JSON sidecar per plan, imported by fleet-v2 plan import, keyed (projectId, planId) with an increasing revision and a cross-plan cycle check; plan check warns on drift from the markdown table; no markdown parsing as a source",
+      "state": "decided"
+    },
+    {
+      "id": "D3",
+      "question": "May an orchestrator declare a hand-run lane in flight?",
+      "default": "Yes, typed (step enum, seat role, model), shown as \"declared, not observed\", lapsing after 90 minutes to \"state unknown\" in In flight; it clears no guard",
+      "state": "open"
+    },
+    {
+      "id": "D4",
+      "question": "How is a PR tied to a lane?",
+      "default": "Only by a recorded link, unique per PR: fleet's merge path (typed journal entry and link, WB5b), the run's prNumber, a sidecar mergedPr, or plan link-pr. No title, branch or free-text parsing; unlinked merges show \"no lane recorded\"",
+      "state": "open"
+    },
+    {
+      "id": "D5",
+      "question": "Who reads the forge, and how often?",
+      "default": "forge sync on demand; the conductor driver every 10 minutes once K7 runs (WB7c). The board and the web never call the forge",
+      "state": "open"
+    },
+    {
+      "id": "D6",
+      "question": "How far back does Done go?",
+      "default": "14 days on display (policy.board.doneWindowDays), --since for more. The window never removes a merge record or changes a lane's column",
+      "state": "open"
+    },
+    {
+      "id": "D7",
+      "question": "What drives board --watch?",
+      "default": "The local state-file watcher; /v1/changes only for --api and only after T3a's read scope",
+      "state": "open"
+    },
+    {
+      "id": "D8",
+      "question": "Is a full-screen TUI worth building for the board?",
+      "default": "Decided (owner, 2026-10-27). Not on its own. A Board screen in the shared fleet-v2 tui shell (onboarding P9, orchestrator T8a; Ink per onboarding D3) when that shell exists; board --watch until then",
+      "state": "decided"
+    },
+    {
+      "id": "D9",
+      "question": "Which board actions, and through what?",
+      "default": "Decided (owner, 2026-10-27). Read-only first. Then dispatch only through the request channel's existing kinds for a registered lane, and owner-item resolve as a direct route under operate after T6, never for merge or decision. Promotion of a planned lane stays in the CLI",
+      "state": "decided"
+    },
+    {
+      "id": "D10",
+      "question": "Where does a plan's sidecar live?",
+      "default": "In the repository that holds the plan; plan import reads a local file and never fetches from a forge, so private plans stay private",
+      "state": "open"
+    },
+    {
+      "id": "D11",
+      "question": "May the owner withdraw a merge or decision item?",
+      "default": "No. A merge item ends on an observed merge or close; a decision item on a recorded choice or the plan's decided or removed row. secret, backup and other may be withdrawn with a typed reason the board shows",
+      "state": "open"
+    },
+    {
+      "id": "D12",
+      "question": "What does a dropped dependency do to its dependants?",
+      "default": "Blocks them with after-dropped, naming it, until the dependant's after is edited. It is never read as Done",
+      "state": "open"
+    }
+  ],
+  "exclusiveOrder": [
+    {
+      "file": ".architecture/manifest.yaml",
+      "lanes": ["WB1b", "WB3a", "WB3b", "WB4a", "WB5a", "WB5c", "WB6"]
+    }
+  ]
+}

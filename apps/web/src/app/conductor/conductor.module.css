@@ -276,3 +276,170 @@
     animation: none;
   }
 }
+
+/* Read-only six-column run board. */
+
+.runBoardSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.runBoard {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.runBoardColumn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.runBoardColumnTitle {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin: 0;
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+}
+
+.runBoardCount {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+}
+
+.runBoardColumnBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.runCard {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.runCardState {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.stateIcon {
+  flex: none;
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.2;
+}
+
+.stateChip {
+  color: var(--text);
+}
+
+.state_parked {
+  color: var(--yellow);
+}
+
+.runCardRound {
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+.runCardMeta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.runCardId {
+  color: var(--text);
+}
+
+.runCardLinks {
+  display: flex;
+  gap: var(--space-3);
+  margin: 0;
+  font-size: 0.72rem;
+}
+
+.wouldActList {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-sm);
+}
+
+.wouldActItem {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-1);
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+}
+
+.wouldActLabel {
+  color: var(--text);
+}
+
+.wouldActReason {
+  color: var(--text-faint);
+}
+
+.journalList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.journalEntry {
+  border-left: 2px solid var(--border-color);
+  padding-left: var(--space-2);
+  font-size: 0.72rem;
+}
+
+.journalEntryWould {
+  border-left: 2px dashed var(--border-color);
+  padding-left: var(--space-2);
+  font-size: 0.72rem;
+}
+
+.journalLabel {
+  color: var(--text);
+  font-family: var(--font-mono);
+  margin-right: var(--space-2);
+}
+
+.journalDetail {
+  color: var(--text-muted);
+}
+
+@media (max-width: 960px) {
+  .runBoard {
+    grid-template-columns: 1fr;
+  }
+}

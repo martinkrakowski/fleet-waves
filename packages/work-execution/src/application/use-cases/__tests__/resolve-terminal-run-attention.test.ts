@@ -201,7 +201,7 @@ interface SeedRun {
 
 async function fixture(runs: readonly SeedRun[], options: { workOrderRepo?: boolean } = {}): Promise<Fixture> {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const store = new AttentionStore();
   const adapter = new StallAttentionAdapter(storeDelegate(store));
   for (const seed of runs) {
@@ -219,6 +219,7 @@ async function fixture(runs: readonly SeedRun[], options: { workOrderRepo?: bool
     adapter,
     pass: (nowIso) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,

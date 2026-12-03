@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadConductor } from "./live";
+import { loadConductor, loadRunDetail } from "./live";
 import type { LiveEndpointResult } from "../../lib/api-client";
 
 const FIXTURE_PATH = join(
@@ -90,6 +90,67 @@ function fakeClient(reply: Reply, passReply?: PassReply) {
         data: fallback,
         fallbackReason: passes.fallbackReason,
       };
+    },
+  };
+}
+
+type RunDetailReply =
+  | { readonly source: "api"; readonly data: unknown }
+  | {
+      readonly source: "fixture-fallback";
+      readonly fallbackReason: string;
+      readonly status: number | null;
+    };
+
+function apiDetailReply(data: unknown): RunDetailReply {
+  return { source: "api", data };
+}
+
+function fallbackDetailReply(
+  fallbackReason: string,
+  status: number | null,
+): RunDetailReply {
+  return { source: "fixture-fallback", fallbackReason, status };
+}
+
+function runDetailClient(reply: RunDetailReply) {
+  return {
+    fetchRunDetail: async <T>(
+      _runId: string,
+      fallback: T,
+    ): Promise<LiveEndpointResult<T>> => {
+      if (reply.source === "api") {
+        return {
+          source: "api",
+          status: 200,
+          data: reply.data as T,
+          fallbackReason: null,
+        };
+      }
+      return {
+        source: "fixture-fallback",
+        status: reply.status,
+        data: fallback,
+        fallbackReason: reply.fallbackReason,
+      };
+    },
+  };
+}
+
+const RUN_CARD = (
+  RECORDED as { result: { runs: Record<string, unknown>[] } }
+).result.runs[0];
+
+function detailEnvelope(): unknown {
+  return {
+    code: "OK",
+    result: {
+      outcome: "listed",
+      halt: "clear",
+      driverLeaseLapsed: false,
+      run: RUN_CARD,
+      journal: [],
+      journalTruncated: false,
     },
   };
 }
@@ -232,5 +293,149 @@ describe("loadConductor", () => {
         truncated: false,
       });
     }
+  });
+
+  it("lists the run board cards from the recorded envelope", async () => {
+    const data = await loadConductor(
+      fakeClient(apiReply(RECORDED)),
+      now,
+    );
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.runs).toHaveLength(3);
+      expect(data.runs[0]?.runId).toBe("run-01JB0000000000000000000000");
+      expect(data.runsTruncated).toBe(false);
+    }
+  });
+
+  it("surfaces unknown store outcome without falling back to empty", async () => {
+    const data = await loadConductor(
+      fakeClient(
+        apiReply({
+          code: "OK",
+          result: { outcome: "unknown", reason: "store-unreadable" },
+        }),
+      ),
+      now,
+    );
+    expect(data.view).toBe("unknown");
+    if (data.view === "unknown") {
+      expect(data.reason).toBe("store-unreadable");
+    }
+  });
+
+  it("reports an error when the run board is malformed", async () => {
+    const data = await loadConductor(
+      fakeClient(
+        apiReply({
+          code: "OK",
+          result: { outcome: "listed", runs: "nope" },
+        }),
+      ),
+      now,
+    );
+    expect(data.view).toBe("error");
+  });
+});
+
+describe("loadRunDetail", () => {
+  const now = () => new Date("2026-10-31T12:00:00Z");
+
+  it("refuses empty run id in loadRunDetail", async () => {
+    const data = await loadRunDetail("   ", runDetailClient(apiDetailReply(detailEnvelope())), now);
+    expect(data.view).toBe("error");
+    if (data.view === "error") {
+      expect(data.reason).toBe("run id is required");
+    }
+  });
+
+  it("reports not-configured for an empty-base-url fallback in loadRunDetail", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(
+        fallbackDetailReply("api boundary is not configured", null),
+      ),
+      now,
+    );
+    expect(data.view).toBe("not-configured");
+  });
+
+  it("reports not-configured when fetchRunDetail is absent", async () => {
+    const data = await loadRunDetail("run-1", {}, now);
+    expect(data.view).toBe("not-configured");
+  });
+
+  it("reports not-configured for 501 fallback in loadRunDetail", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(
+        fallbackDetailReply("api boundary returned 501 NOT_IMPLEMENTED", 501),
+      ),
+      now,
+    );
+    expect(data.view).toBe("not-configured");
+  });
+
+  it("reports error with fallbackReason on 500 or offline fallback in loadRunDetail", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(fallbackDetailReply("api boundary returned 500", 500)),
+      now,
+    );
+    expect(data.view).toBe("error");
+    if (data.view === "error") {
+      expect(data.reason).toBe("api boundary returned 500");
+    }
+  });
+
+  it("reports not-found when GET /v1/runs/:id returns HTTP 404", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(
+        fallbackDetailReply("api boundary returned 404 for /v1/runs/run-1", 404),
+      ),
+      now,
+    );
+    expect(data.view).toBe("not-found");
+  });
+
+  it("lists the run detail with its journal", async () => {
+    const data = await loadRunDetail(
+      "run-01JB0000000000000000000000",
+      runDetailClient(apiDetailReply(detailEnvelope())),
+      now,
+    );
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.run.runId).toBe("run-01JB0000000000000000000000");
+      expect(data.journal).toEqual([]);
+      expect(data.journalTruncated).toBe(false);
+    }
+  });
+
+  it("surfaces unknown store outcome for the detail", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(
+        apiDetailReply({
+          code: "OK",
+          result: { outcome: "unknown", reason: "store-unreadable" },
+        }),
+      ),
+      now,
+    );
+    expect(data.view).toBe("unknown");
+    if (data.view === "unknown") {
+      expect(data.reason).toBe("store-unreadable");
+    }
+  });
+
+  it("reports an error for a malformed detail envelope", async () => {
+    const data = await loadRunDetail(
+      "run-1",
+      runDetailClient(apiDetailReply({ code: "OK", result: {} })),
+      now,
+    );
+    expect(data.view).toBe("error");
   });
 });

@@ -16,6 +16,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunReviewFact,
+  laneRunReviewSeatAvailability,
   LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
 } from '../../../domain/lane-run-review-facts.js';
 import {
@@ -53,8 +54,9 @@ import type {
 import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '../../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentRequest } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
 import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
+import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
-import { appendRunIntent, appendRunResult } from '../advance-lane-run/step-context.js';
+import { appendRunIntent, appendRunResult, performEnter } from '../advance-lane-run/step-context.js';
 import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { SECRET_PATTERNS } from '@fleet/shared';
@@ -239,6 +241,13 @@ function reviewKey(step: 'brief-check' | 'code-review' | 'pre-merge', seatIndex:
   return built.key;
 }
 
+/** The latest journalled result entry of the run, or null when none exists. */
+async function lastResultEntryOf(harness: Harness) {
+  const entries = await harness.runJournal.listForRun(RUN_ID);
+  const results = entries.filter((entry) => entry.outcome !== null);
+  return results[results.length - 1] ?? null;
+}
+
 function acceptKey(): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -294,7 +303,7 @@ async function makeHarness(
   } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const reviewRequests: ReviewRequest[] = [];
@@ -1100,6 +1109,30 @@ describe('AdvanceLaneRunUseCase minors-only brief-check override (GB1)', () => {
 });
 
 describe('AdvanceLaneRunUseCase review reconcile (K5-4b)', () => {
+  it('AB-TP4B: a reconciled receipt clears an outstanding review-transport retry', async () => {
+    const retry = { step: 'brief-check', head12: HEAD12_A, count: 2, nextRetryAtIso: '2026-10-27T10:00:30.000Z' } as const;
+    const harness = await makeHarness(runRecord({ reviewTransportRetry: retry }), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    harness.setReviewAnswer(async () => {
+      throw new Error('delegate-failed');
+    });
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1',
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'passed',
+        findings: [],
+      },
+    }));
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'review-unknown' });
+    expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-passed' });
+    expect((await harness.runRepo.get(RUN_ID))?.reviewTransportRetry ?? null).toBeNull();
+  });
+
   it('a throwing request with a receipt already in evidence is reconciled from that receipt into review-passed, then code-review', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'brief-check', NOW);
@@ -1652,16 +1685,22 @@ describe('review cause codes reach the run journal (RV2)', () => {
       });
       // U3: transport proves the seat was never reached and journals seat-busy;
       // timeout means the seat ran to timeout and still journals review-no-receipt.
+      // AB-TP4B: a transport (unreachable) no-receipt answers `waiting`
+      // `review-seat-unavailable` and records the backoff retry state.
       const reasonCode = code === 'transport' ? 'seat-busy' : 'review-no-receipt';
       const result = await advance(harness);
-      expect(result).toEqual({
-        outcome: 'acted',
-        step: 'brief-check',
-        key: reviewKey('brief-check', 0, HEAD12_A),
-        result: 'completed',
-        reasonCode,
-        detail: code,
-      });
+      if (code === 'transport') {
+        expect(result).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      } else {
+        expect(result).toEqual({
+          outcome: 'acted',
+          step: 'brief-check',
+          key: reviewKey('brief-check', 0, HEAD12_A),
+          result: 'completed',
+          reasonCode,
+          detail: code,
+        });
+      }
       expect(await lastResultEntry(harness)).toMatchObject({
         outcome: 'completed',
         reasonCode,
@@ -1937,8 +1976,10 @@ describe('review cause codes reach the run journal (RV2)', () => {
     expect(result).toEqual({ outcome: 'unknown', reason: 'receipt-mismatch' });
   });
 
-  it('RV4: seat-busy is idempotent under the same key and opens the next free retry key', async () => {
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  it('RV4 (AB-TP4B): seat-busy journals `seat-busy`, waits out the backoff, and the retry on /retry1 clears the retry state', async () => {
+    // PF7: a one-seat review plan, so no next chain entry exists and the same seat is retried.
+    const oneSeatAttempt = { ...collectedAttempt(), seatPlan: { ...REVIEW_SEAT_PLAN, review: [REVIEW_SEAT_PLAN.review[0]!] } };
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt]);
     await conduct(harness, 'brief-check', NOW);
     // The seat is busy for the first review, then frees: the retry succeeds.
     let reviewCalls = 0;
@@ -1950,12 +1991,12 @@ describe('review cause codes reach the run journal (RV2)', () => {
       return { outcome: 'receipt', receipt: receiptFor(request, 'passed') };
     });
 
+    // The busy attempt journals `completed` / `seat-busy` on the base key and
+    // answers `waiting review-seat-unavailable` (never `acted`).
     const first = await advance(harness);
-    expect(first).toEqual({
-      outcome: 'acted',
-      step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A),
-      result: 'completed',
+    expect(first).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await lastResultEntryOf(harness)).toMatchObject({
+      outcome: 'completed',
       reasonCode: 'seat-busy',
       detail: 'seat-busy',
     });
@@ -1967,9 +2008,13 @@ describe('review cause codes reach the run journal (RV2)', () => {
     );
     expect(baseIntents).toHaveLength(1);
 
-    // The seat-busy result is not a second verdict: the next pass opens the
-    // next free retry key instead of parking or reusing the same key.
-    const second = await advance(harness);
+    // Inside the backoff window (15s from LATER) the step waits.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(reviewCalls).toBe(1);
+
+    // Past `nextRetryAtIso` the same review step retries: the next free retry
+    // key carries the pass, and the retry state clears on the receipt.
+    const second = await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' });
     expect(second).toEqual({
       outcome: 'acted',
       step: 'brief-check',
@@ -1982,6 +2027,109 @@ describe('review cause codes reach the run journal (RV2)', () => {
       (entry) => entry.kind === 'intent' && entry.key === reviewKey('brief-check', 0, HEAD12_A, 1),
     );
     expect(retryIntents).toHaveLength(1);
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.reviewTransportRetry ?? null).toBeNull();
+  });
+
+  describe('PF7: an unavailable review seat falls through to the next chain entry', () => {
+    const busy = (): ReviewRequestResult => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' });
+
+    it('first seat unavailable (429/402 class) -> the second seat reviews in the next pass, with no backoff wait', async () => {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async (request) =>
+        request.reviewerModel === 'review-model-1' ? busy() : { outcome: 'receipt', receipt: receiptFor(request, 'passed') },
+      );
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      // Same clock: no backoff, the next pass is the second seat and it passes.
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'brief-check',
+        key: reviewKey('brief-check', 1, HEAD12_A),
+        result: 'completed',
+        reasonCode: 'review-passed',
+      });
+      expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1', 'review-model-2']);
+      // Per-seat attempt counts are the journal's: one unavailable result on seat 0 only.
+      const availability = laneRunReviewSeatAvailability(await harness.runJournal.listForRun(RUN_ID), RUN_ID, 'brief-check', HEAD12_A);
+      expect(availability.unavailableBySeat).toEqual([{ seatIndex: 0, count: 1 }]);
+    });
+
+    it('every seat unavailable -> the run parks once the transport retry budget is spent (budget unchanged)', async () => {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async () => busy());
+      // Pass 1 falls through at once; once both seats are unavailable the backoff (30s, 60s) applies.
+      const passTimes = ['10:01:01', '10:01:02', '10:01:33', '10:02:35'];
+      let last: AdvanceLaneRunResult | null = null;
+      for (const time of passTimes) {
+        last = await advance(harness, { nowIso: '2026-10-27T' + time + '.000Z' });
+      }
+      expect(last).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+      const models = harness.reviewRequests.map((request) => request.reviewerModel);
+      expect(models.slice(0, 2)).toEqual(['review-model-1', 'review-model-2']);
+      expect(models).toHaveLength(LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
+    });
+
+    it('a seat pinned by a recorded fail stays pinned through an unavailable result (same seat, no fall-through)', () => {
+      const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+      const mint = makeUlidMinter();
+      const failedKey = reviewKey('code-review', 1, HEAD12_A);
+      const busyKey = reviewKey('code-review', 1, HEAD12_B);
+      const entries = [
+        laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, busyKey, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, busyKey, 'completed', 'seat-busy', NOW, 'seat-busy'),
+      ];
+      const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    });
+
+    it('a payload over the transport cap (transport-failed) is a refusal that never falls through', () => {
+      const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+      const mint = makeUlidMinter();
+      const key = reviewKey('code-review', 0, HEAD12_A);
+      const entries = [
+        laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, key, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, key, 'completed', 'review-no-receipt', NOW, 'transport-failed'),
+      ];
+      const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_A, [collectedAttempt()]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    });
+
+    it('a review verdict (failed) never falls through to another seat', async () => {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'failed') }));
+      await advance(harness);
+      await advance(harness);
+      expect(new Set(harness.reviewRequests.map((request) => request.reviewerModel))).toEqual(new Set(['review-model-1']));
+    });
+
+    it('a seat that shares the implementer model is skipped when the first seat is unavailable', async () => {
+      const attempt = {
+        ...collectedAttempt(),
+        seatPlan: {
+          ...REVIEW_SEAT_PLAN,
+          review: [
+            { id: 'rev-1', model: 'review-model-1', tool: 'opencode' },
+            { id: 'rev-impl', model: 'model-example-1', tool: 'opencode' },
+            { id: 'rev-3', model: 'review-model-3', tool: 'opencode' },
+          ],
+        },
+      };
+      const harness = await makeHarness(runRecord(), [attempt]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async (request) =>
+        request.reviewerModel === 'review-model-1' ? busy() : { outcome: 'receipt', receipt: receiptFor(request, 'passed') },
+      );
+      await advance(harness);
+      await advance(harness);
+      expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1', 'review-model-3']);
+    });
   });
 
   it('RV4: unknown worktree status does not dispatch and does not abort', async () => {
@@ -2082,32 +2230,79 @@ describe('review cause codes reach the run journal (RV2)', () => {
     expect(runningHarness.reviewRequests).toHaveLength(0);
     expect(await runningHarness.runJournal.listForRun(RUN_ID)).toHaveLength(1);
   });
+
+  it('RV4: a running session whose id does not match the collected attempt is not aborted', async () => {
+    const collected = { ...collectedAttempt(), sessionId: 'session-recorded' };
+    const harness = await makeHarness(runRecord(), [collected]);
+    await conduct(harness, 'brief-check', NOW);
+
+    let inspectCalls = 0;
+    let abortCalls = 0;
+    const deps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      runnerForAttempt: {
+        runnerForAttempt: () => ({
+          ok: true,
+          runner: {
+            inspectWorktreeRun: async () => {
+              inspectCalls += 1;
+              return { state: 'running', sessionId: 'session-other' };
+            },
+            abortWorktreeRun: async () => {
+              abortCalls += 1;
+              return { outcome: 'aborted', endedAtIso: LATER };
+            },
+          } as never,
+        }),
+      },
+    };
+    harness.setJournalBaseline((await harness.runJournal.listForRun(RUN_ID)).length);
+    const useCase = new AdvanceLaneRunUseCase(deps);
+    const result = await useCase.advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+
+    // A mismatched session id on a running worktree session is a fact worth
+    // recording, not an abort trigger: the review proceeds instead.
+    expect(result).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+    expect(inspectCalls).toBe(1);
+    expect(abortCalls).toBe(0);
+    expect(harness.reviewRequests).toHaveLength(1);
+  });
 });
 
 describe('transport no-receipt budget exemption and unreachable bound (U3 / F189)', () => {
-  it('transport no-receipts spend no retry budget and the run does not park', async () => {
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  // PF7: these tests pin same-seat retry semantics, which is what a one-seat review plan gets;
+  // with a second seat an unavailable result falls through instead (see the PF7 describe).
+  const oneSeatAttempt = (): AttemptRecord => ({ ...collectedAttempt(), seatPlan: { ...REVIEW_SEAT_PLAN, review: [REVIEW_SEAT_PLAN.review[0]!] } });
+  it('transport no-receipts spend no retry budget, wait out the backoff, and the run does not park', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     harness.setReviewAnswer(async () => ({
       outcome: 'no-receipt',
       reason: 'review-unavailable',
       detail: 'transport',
     }));
+    // First transport: journals `seat-busy` on the base key and waits.
     const first = await advance(harness);
-    expect(first).toEqual({
-      outcome: 'acted',
-      step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A),
-      result: 'completed',
+    expect(first).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await lastResultEntryOf(harness)).toMatchObject({
+      outcome: 'completed',
       reasonCode: 'seat-busy',
       detail: 'transport',
     });
-    const second = await advance(harness);
-    expect(second).toEqual({
-      outcome: 'acted',
-      step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A, 1),
-      result: 'completed',
+    // Inside the 15s backoff the step waits again without a second request.
+    const withinBackoff = await advance(harness);
+    expect(withinBackoff).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(harness.reviewRequests).toHaveLength(1);
+    // Past `nextRetryAtIso` the same step retries on /retry1.
+    const second = await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' });
+    expect(second).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await lastResultEntryOf(harness)).toMatchObject({
+      outcome: 'completed',
       reasonCode: 'seat-busy',
       detail: 'transport',
     });
@@ -2118,9 +2313,10 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: null,
       retries: 0,
     });
-    // A pass on /retry2 closes the brief-check with retries 0 and enters code-review.
+    // A pass on /retry2 (past the 30s backoff) closes the brief-check with
+    // retries 0 and clears the retry state.
     harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'passed') }));
-    const third = await advance(harness);
+    const third = await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' });
     expect(third).toEqual({
       outcome: 'acted',
       step: 'brief-check',
@@ -2134,13 +2330,15 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: 0,
       retries: 0,
     });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.reviewTransportRetry ?? null).toBeNull();
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'code-review' });
   });
 
   it('genuine no-receipts from a reached seat still spend the retry budget', async () => {
     // timeout, null and route-no-auth-file still journal review-no-receipt.
     for (const detail of ['timeout', null, 'route-no-auth-file'] as const) {
-      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
       await conduct(harness, 'brief-check', NOW);
       harness.setReviewAnswer(async () => ({
         outcome: 'no-receipt',
@@ -2157,13 +2355,15 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
         ...(detail !== null ? { detail } : {}),
       });
     }
-    // Even after a free transport attempt, two genuine timeouts still exhaust the budget.
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    // Even after a free transport attempt, two genuine timeouts still exhaust
+    // the budget. The transport waits out its own backoff (AB-TP4B) and the
+    // timeout result clears the retry state on the way through.
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     let calls = 0;
     harness.setReviewAnswer(async () => {
       calls += 1;
-      if (calls === 2) {
+      if (calls === 2 || calls === 3) {
         return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
       }
       return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' };
@@ -2176,11 +2376,13 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       reasonCode: 'review-no-receipt',
       detail: 'timeout',
     });
-    expect(await advance(harness)).toEqual({
-      outcome: 'acted',
-      step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A, 1),
-      result: 'completed',
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' })).toEqual({
+      outcome: 'waiting',
+      reason: 'review-seat-unavailable',
+    });
+    expect(await lastResultEntryOf(harness)).toMatchObject({
+      outcome: 'completed',
       reasonCode: 'seat-busy',
       detail: 'transport',
     });
@@ -2190,10 +2392,13 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: 0,
       retries: 0,
     });
-    expect(await advance(harness)).toEqual({
+    // Past the 30s backoff the third attempt is a genuine timeout again: it
+    // journals review-no-receipt on /retry3, clears the retry state, and the
+    // exhausted budget parks on the next pass.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' })).toEqual({
       outcome: 'acted',
       step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A, 2),
+      key: reviewKey('brief-check', 0, HEAD12_A, 3),
       result: 'completed',
       reasonCode: 'review-no-receipt',
       detail: 'timeout',
@@ -2205,42 +2410,58 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       retries: 1,
     });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
-    expect(calls).toBe(3);
+    expect(calls).toBe(4);
   });
 
-  it('an unreachable seat cannot retry unboundedly: four attempts hit the bound and park without a fifth request', async () => {
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  it('an unreachable seat parks ON the cap attempt: LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS requests, then a direct park', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     let reviewCalls = 0;
     harness.setReviewAnswer(async () => {
       reviewCalls += 1;
       return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
     });
-    for (let i = 0; i < LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS; i += 1) {
-      const result = await advance(harness);
-      expect(result).toEqual({
-        outcome: 'acted',
-        step: 'brief-check',
-        key: reviewKey('brief-check', 0, HEAD12_A, i === 0 ? null : i),
-        result: 'completed',
-        reasonCode: 'seat-busy',
-        detail: 'transport',
-      });
-    }
+    // Attempt 1 (base key) records count 1 with the 15s backoff.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(reviewCalls).toBe(1);
+    // Inside the window the step waits without a request.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    // Attempt 2 (/retry1) records count 2 with the 30s backoff.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' })).toEqual({
+      outcome: 'waiting', reason: 'review-seat-unavailable',
+    });
+    expect(reviewCalls).toBe(2);
+    // Attempt 3 (/retry2) records count 3 with the 60s backoff.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' })).toEqual({
+      outcome: 'waiting', reason: 'review-seat-unavailable',
+    });
+    expect(reviewCalls).toBe(3);
+    // Attempt 4 (/retry3) is the cap: it journals the last `seat-busy` and
+    // parks directly — no fifth request, no early park before it.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:03:30.000Z' })).toEqual({
+      outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null,
+    });
     expect(reviewCalls).toBe(LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
     const entries = await harness.runJournal.listForRun(RUN_ID);
+    for (const retry of [null, 1, 2, 3] as const) {
+      const key = reviewKey('brief-check', 0, HEAD12_A, retry);
+      expect(entries.filter((entry) => entry.kind === 'result' && entry.key === key)).toHaveLength(1);
+    }
     expect(laneRunReviewFact(entries, RUN_ID, 'brief-check', HEAD12_A)).toEqual({
       verdict: 'no-receipt',
       seatIndex: 0,
       retries: 1,
     });
-    // The fifth advance parks without calling requestReview a fifth time.
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
-    expect(reviewCalls).toBe(LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
+    // The park cleared the retry state and never advanced the seat plan.
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toMatchObject({ reason: 'review-seat-unavailable', qualifier: null, class: 'transport-busy' });
+    expect(record?.reviewTransportRetry ?? null).toBeNull();
+    expect(record?.round).toBe(0);
+    expect(record?.cursors).toEqual({ 'first-pass': 0, fix: null, review: null });
   });
 
-  it('the bound also stops a run with one reached timeout followed by four transport failures', async () => {
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  it('the bound also stops a run with one reached timeout followed by transports (AB-TP4B: backoff-gated, parked at the cap)', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     let calls = 0;
     harness.setReviewAnswer(async () => {
@@ -2258,10 +2479,21 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       reasonCode: 'review-no-receipt',
       detail: 'timeout',
     });
-    for (let i = 0; i < LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS; i += 1) {
-      const result = await advance(harness);
-      expect(result).toMatchObject({ result: 'completed', reasonCode: 'seat-busy', detail: 'transport' });
-    }
+    // Transport attempt 1 on /retry1 (count 1, 15s backoff).
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    // Transport attempt 2 on /retry2 (count 2, 30s backoff).
+    expect(await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' })).toEqual({
+      outcome: 'waiting', reason: 'review-seat-unavailable',
+    });
+    // Transport attempt 3 on /retry3 (count 3, 60s backoff).
+    expect(await advance(harness, { nowIso: '2026-10-27T10:02:30.000Z' })).toEqual({
+      outcome: 'waiting', reason: 'review-seat-unavailable',
+    });
+    // Transport attempt 4 is the cap: the run parks there.
+    expect(await advance(harness, { nowIso: '2026-10-27T10:03:30.000Z' })).toEqual({
+      outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null,
+    });
     expect(calls).toBe(1 + LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(laneRunReviewFact(entries, RUN_ID, 'brief-check', HEAD12_A)).toEqual({
@@ -2269,7 +2501,6 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: 0,
       retries: 1,
     });
-    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
   });
 
   it('a resumed / review-retry generation boundary resets the unreachable window', async () => {
@@ -2311,8 +2542,8 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
     });
   });
 
-  it('existing seat-busy behaviour is unchanged: free, and a later pass opens /retry1 with retries 0', async () => {
-    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  it('seat-busy stays free of the retry budget: a pass after the backoff opens /retry1 with retries 0', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     harness.setReviewAnswer(async () => ({
       outcome: 'no-receipt',
@@ -2320,11 +2551,9 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       detail: 'seat-busy',
     }));
     const first = await advance(harness);
-    expect(first).toEqual({
-      outcome: 'acted',
-      step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A),
-      result: 'completed',
+    expect(first).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    expect(await lastResultEntryOf(harness)).toMatchObject({
+      outcome: 'completed',
       reasonCode: 'seat-busy',
       detail: 'seat-busy',
     });
@@ -2334,8 +2563,10 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: null,
       retries: 0,
     });
+    // Inside the 15s backoff the step waits; past it the retry runs.
     harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'passed') }));
-    const second = await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    const second = await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' });
     expect(second).toEqual({
       outcome: 'acted',
       step: 'brief-check',
@@ -2349,6 +2580,48 @@ describe('transport no-receipt budget exemption and unreachable bound (U3 / F189
       seatIndex: 0,
       retries: 0,
     });
+  });
+
+  it('AB-TP4B: busy then success charges zero fix rounds, keeps the cursors and the seat, and clears the retry state', async () => {
+    const harness = await makeHarness(runRecord(), [oneSeatAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    let calls = 0;
+    harness.setReviewAnswer(async (request) => {
+      calls += 1;
+      if (calls === 1) {
+        return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
+      }
+      return { outcome: 'receipt', receipt: receiptFor(request, 'passed') };
+    });
+    // The busy attempt waits; the retry after the backoff passes on the SAME seat.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+    const passed = await advance(harness, { nowIso: '2026-10-27T10:01:30.000Z' });
+    expect(passed).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+    expect(harness.reviewRequests).toHaveLength(2);
+    expect(harness.reviewRequests[0]!.reviewerModel).toBe('review-model-1');
+    expect(harness.reviewRequests[1]!.reviewerModel).toBe('review-model-1');
+    // Zero fix rounds charged, cursors untouched, retry state cleared.
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.round).toBe(0);
+    expect(record?.cursors).toEqual({ 'first-pass': 0, fix: null, review: null });
+    expect(record?.reviewTransportRetry ?? null).toBeNull();
+    expect(record?.parked).toBeNull();
+  });
+
+  it('AB-TP4B: entering the retried step keeps its retry state; entering another step clears it', async () => {
+    const retry = { step: 'brief-check', head12: HEAD12_A, count: 2, nextRetryAtIso: '2026-10-27T10:05:00.000Z' } as const;
+    for (const [from, target, expected] of [['gating', 'brief-check', retry], ['brief-check', 'code-review', null]] as const) {
+      const harness = await makeHarness(runRecord({ reviewTransportRetry: retry }), [oneSeatAttempt()]);
+      await conduct(harness, from, NOW);
+      const record = (await harness.runRepo.get(RUN_ID))!;
+      const ctx: AdvanceStepContext = { deps: harness.deps };
+      const entered = await performEnter(ctx, record, from, target, {
+        runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+      });
+      expect(entered).toEqual({ outcome: 'entered', state: target });
+      const after = await harness.runRepo.get(RUN_ID);
+      expect(after?.reviewTransportRetry ?? null).toEqual(expected);
+    }
   });
 });
 
@@ -2627,7 +2900,7 @@ describe('fix prepare reads the archived failed gate tails (GD2)', () => {
 
   async function makeFixHarness(archive: EvidenceArchivePort | undefined): Promise<FixPrepareDeps> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const runJournal = new LaneRunJournalAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const minter = makeUlidMinter();
@@ -2779,5 +3052,178 @@ describe('fix prepare reads the archived failed gate tails (GD2)', () => {
       expect(harness.briefProse[0]).not.toContain('Failed gate output tail');
       expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[gate] command 1: corepack yarn build — fail, exit 1']);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SR4a2: the review seat fact over the shared seat gathering
+// (gather-seat-selection-facts.ts) keeps D10, RM2 and PMR1, and the preview
+// derives the same seat from the same records.
+// ---------------------------------------------------------------------------
+
+describe('SR4a2 — reviewFactsOf over the shared seat gathering', () => {
+  it('an agy fix round counts by its bound seat model, blocking a same-family review seat (§3.5.6)', () => {
+    const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+    const agyFix: AttemptRecord = {
+      ...collectedAttempt(COMMIT_B),
+      id: 'attempt-fix-agy',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      runner: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'review-model-1',
+        tool: 'agy',
+        variant: null,
+        agent: null,
+      },
+    };
+    // review-model-1 shares a family with the agy fix round's bound model, so
+    // the review seat moves past rev-1 to rev-2.
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', [], HEAD12_B, [
+      collectedAttempt(COMMIT_B),
+      agyFix,
+    ]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    // Without the agy round, rev-1 is eligible at round 0.
+    const without = reviewFactsOf(ctx, runRecord(), 'code-review', [], HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(without.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('keeps RM2 and the D10 pin yield: a pin on an exhausted seat yields to normal selection', () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const failedKey = reviewKey('code-review', 1, HEAD12_A);
+    const unknown1 = reviewKey('code-review', 1, HEAD12_B, 1);
+    const unknown2 = reviewKey('code-review', 1, HEAD12_B, 2);
+    const entries = [
+      laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown1, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown1, 'completed', 'review-unknown', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown2, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown2, 'completed', 'review-unknown', NOW),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    expect(facts.codeReview.exhaustedSeatIndexes).toEqual([1]);
+  });
+
+  it('keeps the PMR1 pre-merge re-check: a stale pin conflicts with a new same-family implementer', () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const preMergeKey = reviewKey('pre-merge', 0, HEAD12_A);
+    const entries = [
+      laneRunIntentEntry(mint(), RUN_ID, preMergeKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, preMergeKey, 'completed', 'review-failed', NOW),
+    ];
+    // The fix round added an implementer whose model is rev-1's family.
+    const agyFix: AttemptRecord = {
+      ...collectedAttempt(COMMIT_B),
+      id: 'attempt-fix-agy',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      runner: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'review-model-1',
+        tool: 'agy',
+        variant: null,
+        agent: null,
+      },
+    };
+    expect(
+      reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [
+        collectedAttempt(COMMIT_B),
+        agyFix,
+      ]).reviewSeat,
+    ).toEqual({ ok: false });
+    // The pin is fresh when no implementer shares rev-1's family.
+    expect(
+      reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [collectedAttempt(COMMIT_B)])
+        .reviewSeat,
+    ).toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('the preview and the review seat fact name the same seat at the same instant', async () => {
+    const sameFamily: SameModelFamily = (left, right) => left === right;
+    const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+    const mint = makeUlidMinter();
+    const attempt = collectedAttempt(COMMIT_B);
+    // Bounded lane state: D10 pins seat 1 (a review-failed on an earlier
+    // head), RM2 exhausts seat 1 at the current head, and a stop-timeout is
+    // journalled for the round. Rotation is off (policy.seats.rotate: []),
+    // nothing cools, nothing is unhealthy or busy.
+    const failedKey = reviewKey('code-review', 1, HEAD12_A);
+    const unknown1 = reviewKey('code-review', 1, HEAD12_B, 1);
+    const unknown2 = reviewKey('code-review', 1, HEAD12_B, 2);
+    const dispatchKey = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null, retry: null,
+    });
+    const stopKey = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'stop', seatIndex: 0, attemptOrdinal: null, head12: null, retry: null,
+    });
+    expect(dispatchKey.ok && stopKey.ok).toBe(true);
+    if (!dispatchKey.ok || !stopKey.ok) {
+      throw new Error('fixture must build step keys');
+    }
+    const entries = [
+      laneRunIntentEntry(mint(), RUN_ID, dispatchKey.key, attempt.id, NOW),
+      laneRunResultEntry(mint(), RUN_ID, dispatchKey.key, 'completed', 'dispatch-started', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, stopKey.key, attempt.id, NOW),
+      laneRunResultEntry(mint(), RUN_ID, stopKey.key, 'completed', 'stop-timeout', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown1, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown1, 'completed', 'review-unknown', NOW),
+      laneRunIntentEntry(mint(), RUN_ID, unknown2, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, unknown2, 'completed', 'review-unknown', NOW),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [attempt]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+
+    const preview = new PreviewSeatSelectionUseCase({
+      seatCatalog: {
+        readSeatCatalog: () => ({ outcome: 'ok', catalog: {} }),
+        readSeatPlan: () => ({ plan: REVIEW_SEAT_PLAN }),
+      },
+      workOrderRepo: {
+        findWorkOrderById: async (id) => (id === 'wo-example-1' ? WORK_ORDER : null),
+        listWorkOrdersByProject: async () => [WORK_ORDER],
+      },
+      attemptRepo: {
+        listAttemptsByWorkOrder: async () => [attempt],
+        listAllAttempts: async () => [attempt],
+      },
+      hosts: [],
+      nowIso: () => NOW,
+      laneRunJournal: { listForRun: async () => entries },
+      runId: RUN_ID,
+      sameModelFamily: sameFamily,
+    });
+    const result = await preview.execute({
+      projectId: 'project-example-1',
+      role: 'review',
+      kind: 'code-review',
+      workOrderId: 'wo-example-1',
+      round: 0,
+      nowIso: NOW,
+    });
+    // The D10 pin (seat 1) is RM2-exhausted at this head, so both readers
+    // yield to normal selection and name rev-1.
+    expect(result).toMatchObject({ outcome: 'selected', seatIndex: 0 });
+    expect(result.outcome === 'selected' && result.seat.id).toBe('rev-1');
+    expect(facts.reviewSeat.ok ? facts.reviewSeat.seatIndex : -1).toBe(
+      result.outcome === 'selected' ? result.seatIndex : -2,
+    );
   });
 });

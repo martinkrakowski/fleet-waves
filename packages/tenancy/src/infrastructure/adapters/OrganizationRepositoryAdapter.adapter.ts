@@ -15,7 +15,6 @@
  * unreadable store keeps a quarantine copy.
  */
 
-import { types } from 'node:util';
 import * as path from 'node:path';
 
 import {
@@ -26,7 +25,11 @@ import {
   type ProjectRecord,
   validateProjectRecord,
 } from '../../domain/entities/Project.js';
-import { ORGANIZATION_ID_PATTERN } from '../../domain/entities/record-guards.js';
+import {
+  ORGANIZATION_ID_PATTERN,
+  type ValidationResult,
+} from '../../domain/entities/record-guards.js';
+import type { IsProxy } from '@fleet/shared';
 import {
   UnsafeOrganizationIdError,
   type OrganizationRepositoryPort,
@@ -37,12 +40,15 @@ import {
 } from '../../application/ports/out/OrganizationRepositoryPort.out-port.js';
 import {
   assertValidSchemaVersionPolicy,
+  decideCasRevision,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
   withFileLock,
   writeJsonAtomically,
+  type StoreSchemaVersionPolicy,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { isNonNegativeSafeInteger, isProxy } from './adapter-guards.js';
 
 /** The schema-version policy of `organizations.json`. */
 export const ORGANIZATION_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('organizations.json', {
@@ -66,41 +72,29 @@ export const PROJECT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('proj
 /** `projects.json` — a separate store file from `organizations.json`. */
 const PROJECT_STORE_NAME = 'projects.json';
 
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER
-  );
-}
-
-/** A trusted `types.isProxy` adapted to the domain's `IsProxy` signature. */
-function isProxy(value: unknown): boolean {
-  return types.isProxy(value as object);
-}
-
 /**
- * Validate an untrusted create/save input. `validateOrganizationRecord`
- * snapshots it once through the shared `record-guards` reader, so no getter
- * and no Proxy trap ever runs, an extra key (including `revision`, which the
- * caller never supplies, and the prototype-polluting keys) is refused, and
- * the accepted record is a frozen copy. Cost bound: O(1) — one bounded
- * snapshot pass over at most the allowed keys.
+ * Validate an untrusted create/save input through the supplied domain
+ * validator. The validator snapshots the input once through the shared
+ * `record-guards` reader, so no getter and no Proxy trap ever runs, an
+ * extra key (including `revision`, which the caller never supplies, and
+ * the prototype-polluting keys) is refused, and the accepted record is a
+ * frozen copy. `schemaVersion` is a storage envelope concern: it is
+ * stripped here so a caller-supplied `schemaVersion: 1` is stored and
+ * returned identically in memory and on disk (where the envelope writes
+ * its own). Cost bound: O(1) — one bounded snapshot pass over at most the
+ * allowed keys.
  */
-function snapshotOrganizationInput(
+function snapshotRecordInput<T extends { readonly schemaVersion?: 1 }>(
   input: unknown,
-): { ok: true; record: OrganizationRecord } | { ok: false } {
-  const validated = validateOrganizationRecord(input, isProxy);
+  validate: (raw: unknown, isProxy?: IsProxy) => ValidationResult<T>,
+): { ok: true; record: T } | { ok: false } {
+  const validated = validate(input, isProxy);
   if (!validated.ok) {
     return { ok: false };
   }
-  // `schemaVersion` is a storage envelope concern: it is stripped here so a
-  // caller-supplied `schemaVersion: 1` is stored and returned identically in
-  // memory and on disk (where the envelope writes its own).
   const { schemaVersion: _envelope, ...record } = validated.value;
   void _envelope;
-  return { ok: true, record };
+  return { ok: true, record: record as T };
 }
 
 /**
@@ -135,19 +129,21 @@ function splitStoredEnvelope(
 }
 
 /**
- * The versioned reader's record parser, shared with the store's inspection:
- * the `schemaVersion` check runs first, then the envelope validation. Pure
- * and never throws. The returned record carries no `schemaVersion` key — it
- * was stripped before validation. An absent `revision` reads as 0.
+ * The versioned reader's record parser shared by both stores: the
+ * `schemaVersion` check runs first, then the envelope validation. Pure and
+ * never throws. The returned record carries no `schemaVersion` key — it was
+ * stripped before validation. An absent `revision` reads as 0.
  *
  * Cost bound: O(k) per record over its own keys (a persisted element is a
  * bounded JSON object), one bounded validation pass and one version check.
  */
-export function parseVersionedOrganizationStateRecord(
+function parseVersionedStateRecord<T>(
   raw: unknown,
-): VersionedRecordParseResult<StoredOrganization> {
+  policy: StoreSchemaVersionPolicy,
+  validate: (plain: Record<string, unknown>) => ValidationResult<T>,
+): VersionedRecordParseResult<{ readonly record: T; readonly revision: number }> {
   try {
-    const versionCheck = readStoreRecordSchemaVersion(raw, ORGANIZATION_STORE_VERSION_POLICY);
+    const versionCheck = readStoreRecordSchemaVersion(raw, policy);
     if (versionCheck.status !== 'ok') {
       return versionCheck;
     }
@@ -158,20 +154,31 @@ export function parseVersionedOrganizationStateRecord(
     if (envelope === null) {
       return { status: 'invalid' };
     }
-    const { plain, revision } = envelope;
-    const validated = validateOrganizationRecord(plain);
+    const validated = validate(envelope.plain);
     if (!validated.ok) {
       return { status: 'invalid' };
     }
     return {
       status: 'ok',
-      record: { record: validated.value, revision },
+      record: { record: validated.value, revision: envelope.revision },
       schemaVersion: versionCheck.schemaVersion,
     };
   } catch {
     // A hostile getter on `raw` must never throw out of the parser.
     return { status: 'invalid' };
   }
+}
+
+/**
+ * The versioned reader's organization record parser, shared with the store's
+ * inspection (see `parseVersionedStateRecord`).
+ */
+export function parseVersionedOrganizationStateRecord(
+  raw: unknown,
+): VersionedRecordParseResult<StoredOrganization> {
+  return parseVersionedStateRecord(raw, ORGANIZATION_STORE_VERSION_POLICY, (plain) =>
+    validateOrganizationRecord(plain),
+  );
 }
 
 /**
@@ -190,68 +197,15 @@ function duplicateOrganizationIdError(records: readonly StoredOrganization[]): s
 }
 
 /**
- * Validate an untrusted project create/save input. `validateProjectRecord`
- * snapshots it once through the shared `record-guards` reader, so no getter
- * and no Proxy trap ever runs, an extra key (including `revision`, which the
- * caller never supplies, and the prototype-polluting keys) is refused, and
- * the accepted record is a frozen copy. Cost bound: O(1) — one bounded
- * snapshot pass over at most the 7 allowed keys, depth 1, strings capped at
- * 4096 characters.
- */
-function snapshotProjectInput(
-  input: unknown,
-): { ok: true; record: ProjectRecord } | { ok: false } {
-  const validated = validateProjectRecord(input, isProxy);
-  if (!validated.ok) {
-    return { ok: false };
-  }
-  // `schemaVersion` is a storage envelope concern: it is stripped here so a
-  // caller-supplied `schemaVersion: 1` is stored and returned identically in
-  // memory and on disk (where the envelope writes its own).
-  const { schemaVersion: _envelope, ...record } = validated.value;
-  void _envelope;
-  return { ok: true, record };
-}
-
-/**
  * The versioned reader's project record parser, shared with the store's
- * inspection: the `schemaVersion` check runs first, then the envelope
- * validation. Pure and never throws. The returned record carries no
- * `schemaVersion` key — it was stripped before validation. An absent
- * `revision` reads as 0.
- *
- * Cost bound: O(k) per record over its own keys (a persisted element is a
- * bounded JSON object), one bounded validation pass and one version check.
+ * inspection (see `parseVersionedStateRecord`).
  */
 export function parseVersionedProjectStateRecord(
   raw: unknown,
 ): VersionedRecordParseResult<StoredProject> {
-  try {
-    const versionCheck = readStoreRecordSchemaVersion(raw, PROJECT_STORE_VERSION_POLICY);
-    if (versionCheck.status !== 'ok') {
-      return versionCheck;
-    }
-    // `raw` is a JSON-parsed element; the shared helper copies every own data
-    // property except the two storage keys, and the validator then refuses any
-    // extra key, accessor or hostile shape in its own single snapshot.
-    const envelope = splitStoredEnvelope(raw);
-    if (envelope === null) {
-      return { status: 'invalid' };
-    }
-    const { plain, revision } = envelope;
-    const validated = validateProjectRecord(plain);
-    if (!validated.ok) {
-      return { status: 'invalid' };
-    }
-    return {
-      status: 'ok',
-      record: { record: validated.value, revision },
-      schemaVersion: versionCheck.schemaVersion,
-    };
-  } catch {
-    // A hostile getter on `raw` must never throw out of the parser.
-    return { status: 'invalid' };
-  }
+  return parseVersionedStateRecord(raw, PROJECT_STORE_VERSION_POLICY, (plain) =>
+    validateProjectRecord(plain),
+  );
 }
 
 /**
@@ -286,6 +240,17 @@ function duplicateProjectKeyError(records: readonly StoredProject[]): string | u
  */
 function isUsableLookupId(value: unknown): value is string {
   return typeof value === 'string' && ORGANIZATION_ID_PATTERN.test(value);
+}
+
+/**
+ * Map the shared CAS refusal to this port's outcome reasons: this store
+ * reports the revision-overflow guard as `invalid-record` (its
+ * already-exists, not-found and stale-revision reasons carry over as-is).
+ */
+function casRefusalReason(
+  reason: 'already-exists' | 'not-found' | 'stale-revision' | 'revision-overflow',
+): 'already-exists' | 'not-found' | 'stale-revision' | 'invalid-record' {
+  return reason === 'revision-overflow' ? 'invalid-record' : reason;
 }
 
 export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort {
@@ -329,7 +294,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
   }
 
   async createOrganization(record: OrganizationRecord): Promise<OrganizationWriteOutcome> {
-    const snapshot = snapshotOrganizationInput(record);
+    const snapshot = snapshotRecordInput(record, validateOrganizationRecord);
     if (!snapshot.ok) {
       return { status: 'refused', reason: 'invalid-record' };
     }
@@ -345,7 +310,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
       // Cost bound: O(1) — fixed numeric checks.
       return { status: 'refused', reason: 'invalid-record' };
     }
-    const snapshot = snapshotOrganizationInput(record);
+    const snapshot = snapshotRecordInput(record, validateOrganizationRecord);
     if (!snapshot.ok) {
       return { status: 'refused', reason: 'invalid-record' };
     }
@@ -373,26 +338,25 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
     expectedRevision: number,
   ): OrganizationWriteOutcome {
     const stored = this.inMemoryRecords.get(record.organizationId);
-    if (expectedId === null) {
-      if (stored !== undefined) {
-        return { status: 'refused', reason: 'already-exists' };
-      }
-    } else {
-      if (stored === undefined) {
-        return { status: 'refused', reason: 'not-found' };
-      }
-      if (stored.revision !== expectedRevision) {
-        return { status: 'refused', reason: 'stale-revision' };
-      }
+    // Deliberately no overflow guard: `saveOrganization` has always stored
+    // `expectedRevision + 1` without one, and changing that refusal is not
+    // authorized here.
+    const decision = decideCasRevision({
+      create: expectedId === null,
+      storedRevision: stored?.revision,
+      expectedRevision,
+      overflowGuard: false,
+    });
+    if (decision.status === 'refused') {
+      return { status: 'refused', reason: casRefusalReason(decision.reason) };
     }
-    const revision = expectedId === null ? 0 : expectedRevision + 1;
     // Store copies so a caller retaining a mutable alias cannot change the
     // saved record or revision without going through the compare-and-swap.
     this.inMemoryRecords.set(record.organizationId, {
       record: { ...record },
-      revision,
+      revision: decision.nextRevision,
     });
-    return { status: 'saved', record: { ...record }, revision };
+    return { status: 'saved', record: { ...record }, revision: decision.nextRevision };
   }
 
   private async writeOnDisk(
@@ -407,25 +371,18 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
     await withFileLock(lockPath, async () => {
       const records = await this.readRecordsFromDisk(target, true);
       const stored = records.get(record.organizationId);
-      let revision: number;
-      if (expectedId === null) {
-        if (stored !== undefined) {
-          outcome = { status: 'refused', reason: 'already-exists' };
-          return;
-        }
-        revision = 0;
-      } else {
-        if (stored === undefined) {
-          outcome = { status: 'refused', reason: 'not-found' };
-          return;
-        }
-        if (stored.revision !== expectedRevision) {
-          outcome = { status: 'refused', reason: 'stale-revision' };
-          return;
-        }
-        revision = expectedRevision + 1;
+      // Deliberately no overflow guard — see writeInMemory.
+      const decision = decideCasRevision({
+        create: expectedId === null,
+        storedRevision: stored?.revision,
+        expectedRevision,
+        overflowGuard: false,
+      });
+      if (decision.status === 'refused') {
+        outcome = { status: 'refused', reason: casRefusalReason(decision.reason) };
+        return;
       }
-      const next: StoredOrganization = { record: { ...record }, revision };
+      const next: StoredOrganization = { record: { ...record }, revision: decision.nextRevision };
       records.set(record.organizationId, next);
       const payload = [...records.values()].map((item) => ({
         ...item.record,
@@ -433,7 +390,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
         schemaVersion: ORGANIZATION_STORE_VERSION_POLICY.writerVersion,
       }));
       await writeJsonAtomically(target, payload);
-      outcome = { status: 'saved', record: { ...record }, revision };
+      outcome = { status: 'saved', record: { ...record }, revision: decision.nextRevision };
     });
     return outcome;
   }
@@ -478,7 +435,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
   }
 
   async createProject(record: ProjectRecord): Promise<ProjectWriteOutcome> {
-    const snapshot = snapshotProjectInput(record);
+    const snapshot = snapshotRecordInput(record, validateProjectRecord);
     if (!snapshot.ok) {
       return { status: 'refused', reason: 'invalid-record' };
     }
@@ -495,7 +452,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
       // Cost bound: O(1) — fixed numeric checks.
       return { status: 'refused', reason: 'invalid-record' };
     }
-    const snapshot = snapshotProjectInput(record);
+    const snapshot = snapshotRecordInput(record, validateProjectRecord);
     if (!snapshot.ok) {
       return { status: 'refused', reason: 'invalid-record' };
     }
@@ -529,34 +486,20 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
       this.inMemoryProjects.set(record.organizationId, owned);
     }
     const stored = owned.get(record.projectId);
-    let revision: number;
-    if (expected === null) {
-      if (stored !== undefined) {
-        return { status: 'refused', reason: 'already-exists' };
-      }
-      revision = 0;
-    } else {
-      if (stored === undefined) {
-        return { status: 'refused', reason: 'not-found' };
-      }
-      if (stored.revision !== expectedRevision) {
-        return { status: 'refused', reason: 'stale-revision' };
-      }
-      if (expectedRevision === Number.MAX_SAFE_INTEGER) {
-        // Overflow guard: the compare-and-swap would store `expectedRevision + 1`,
-        // which leaves the safe-integer range — a revision that is persisted but
-        // rejected on read. Refuse only when the revision actually matches, so a
-        // mismatched revision still reports stale-revision. Cost bound: O(1) —
-        // one comparison.
-        return { status: 'refused', reason: 'invalid-record' };
-      }
-      revision = expectedRevision + 1;
+    const decision = decideCasRevision({
+      create: expected === null,
+      storedRevision: stored?.revision,
+      expectedRevision,
+      overflowGuard: true,
+    });
+    if (decision.status === 'refused') {
+      return { status: 'refused', reason: casRefusalReason(decision.reason) };
     }
     // Store copies so a caller retaining a mutable alias cannot change the
     // saved record or revision without going through the compare-and-swap.
-    const next: StoredProject = { record: { ...record }, revision };
+    const next: StoredProject = { record: { ...record }, revision: decision.nextRevision };
     owned.set(record.projectId, next);
-    return { status: 'saved', record: { ...record }, revision };
+    return { status: 'saved', record: { ...record }, revision: decision.nextRevision };
   }
 
   private async writeProjectOnDisk(
@@ -576,31 +519,17 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
         projects.set(record.organizationId, owned);
       }
       const stored = owned.get(record.projectId);
-      let revision: number;
-      if (expected === null) {
-        if (stored !== undefined) {
-          outcome = { status: 'refused', reason: 'already-exists' };
-          return;
-        }
-        revision = 0;
-      } else {
-        if (stored === undefined) {
-          outcome = { status: 'refused', reason: 'not-found' };
-          return;
-        }
-        if (stored.revision !== expectedRevision) {
-          outcome = { status: 'refused', reason: 'stale-revision' };
-          return;
-        }
-        if (expectedRevision === Number.MAX_SAFE_INTEGER) {
-          // Overflow guard: see writeProjectInMemory — refuse only on a
-          // matching revision, before touching disk. Cost bound: O(1).
-          outcome = { status: 'refused', reason: 'invalid-record' };
-          return;
-        }
-        revision = expectedRevision + 1;
+      const decision = decideCasRevision({
+        create: expected === null,
+        storedRevision: stored?.revision,
+        expectedRevision,
+        overflowGuard: true,
+      });
+      if (decision.status === 'refused') {
+        outcome = { status: 'refused', reason: casRefusalReason(decision.reason) };
+        return;
       }
-      const next: StoredProject = { record: { ...record }, revision };
+      const next: StoredProject = { record: { ...record }, revision: decision.nextRevision };
       owned.set(record.projectId, next);
       // The flat envelope: `schemaVersion` and `revision` beside the project
       // fields. `record` carries neither key (both were stripped before
@@ -613,7 +542,7 @@ export class OrganizationRepositoryAdapter implements OrganizationRepositoryPort
         })),
       );
       await writeJsonAtomically(target, payload);
-      outcome = { status: 'saved', record: { ...record }, revision };
+      outcome = { status: 'saved', record: { ...record }, revision: decision.nextRevision };
     });
     return outcome;
   }

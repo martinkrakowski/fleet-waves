@@ -75,6 +75,23 @@ monorepo:
             },
           },
           {
+            // Hostile input is handled once, at the boundary (docs/planning/2026-11-27_hostile-input-at-boundary-plan.md,
+            // D-HIB4). Warn-only until HIB13; scripts/check-hostile-input-ratchet.mjs fails CI on any increase.
+            files: ['**/domain/**/*.ts', '**/application/**/*.ts'],
+            ignores: ['**/__tests__/**', '**/*.test.ts', '**/*.test.tsx'],
+            rules: {
+              'no-restricted-syntax': [
+                'warn',
+                { selector: "CallExpression[callee.property.name='getOwnPropertyDescriptor']", message: 'Hostile input is decoded once at the boundary; do not hand-roll reflection here.' },
+                { selector: "CallExpression[callee.object.name='Reflect'][callee.property.name='ownKeys']", message: 'Hostile input is decoded once at the boundary; do not hand-roll reflection here.' },
+                { selector: "CallExpression[callee.property.name='getPrototypeOf']", message: 'Hostile input is decoded once at the boundary; do not hand-roll reflection here.' },
+                { selector: "NewExpression[callee.name='Proxy']", message: 'Hostile input is decoded once at the boundary; no Proxy in domain or application code.' },
+                { selector: "CallExpression[callee.name='structuredClone']", message: 'Hostile input is decoded once at the boundary; use the snapshot kernel in @fleet/shared.' },
+                { selector: "CallExpression[callee.object.name='JSON'][callee.property.name='parse']", message: 'JSON is parsed once at the boundary by the bounded reader, never in domain or application code.' },
+              ],
+            },
+          },
+          {
             files: ['**/*.in-port.ts', '**/*.out-port.ts'],
             rules: {
               '@typescript-eslint/no-empty-object-type': ['error', { allowInterfaces: 'always' }],
@@ -154,6 +171,7 @@ monorepo:
             "sync:dry": "hexagen sync --dry-run",
             "sync:check": "hexagen sync --check --allow-dirty",
             "lint:arch": "hexagen arch validate",
+            "check:hostile-input": "node scripts/check-hostile-input-ratchet.mjs",
             "format": "prettier --write \"**/*.{ts,tsx,json,yaml,md}\""
           },
           "devDependencies": {
@@ -342,7 +360,7 @@ bounded_contexts:
     layers:
       domain:
         entities: [WorkOrder, Attempt, ActionJournalEntry, CapacityReservation, LaneRun, LanePlan, PlannedLane, PullRequestLink, MergeRecord]
-        value_objects: [WorkOrderState, AttemptState, AttemptOutcome, ModelAssignment, BriefPackage, AcceptanceSpec, RunnerObservation, ExecutionLimits, StopReason, SeatPlan, LaneRunState, SpendCap]
+        value_objects: [WorkOrderState, AttemptState, AttemptOutcome, ModelAssignment, BriefPackage, AcceptanceSpec, RunnerObservation, ExecutionLimits, StopReason, SeatPlan, LaneRunState, SpendCap, LaneSessionEvent]
       application:
         use_cases:
           - RegisterWorkOrderUseCase
@@ -362,11 +380,15 @@ bounded_contexts:
           - ListAttemptsUseCase
           - ListAttemptJournalUseCase
           - ProbeProjectUseCase
+          - PublishSnapshotSectionUseCase
           - ListUnregisteredProjectsUseCase
           - ExportRunTelemetryUseCase
           - CloseWorkOrderUseCase
           - ListStaleWorkOrdersUseCase
           - ReapLaneWorktreesUseCase
+          - ReapOrphanWorktreesUseCase
+          - ReconcileOrphanPullRequestsUseCase
+          - BundleArchiveRefsUseCase
           - ListLaneRunsUseCase
           - ListConductorPassesUseCase
           - ReapOrphanSessionsUseCase
@@ -381,10 +403,13 @@ bounded_contexts:
           - RunDaemonTickUseCase
           - InspectDaemonStatusUseCase
           - WatchTrainHealthUseCase
+          - RunInvariantChecksUseCase
+          - DiagnoseInvariantFailureUseCase
           - ImportTrainStateUseCase
           - ExportLegacyTrainStateUseCase
           - InspectMergeReadinessUseCase
           - ManageDaemonSchedulerUseCase
+          - ManageConductorSupervisorUseCase
           - InventoryRelaunchUseCase
           - BuildFactPackUseCase
           - RefreshChainsUseCase
@@ -395,6 +420,7 @@ bounded_contexts:
           - VerifyBriefUseCase
           - AppendScorecardUseCase
           - CompareScorecardUseCase
+          - ReportSpendUseCase
           - PreparePullRequestFeedbackFixUseCase
           - SaveLaneEditsUseCase
           - AdoptLaneUseCase
@@ -403,6 +429,18 @@ bounded_contexts:
           - ManageCutoverUseCase
           - RecordShadowDayUseCase
           - AttestShadowFactUseCase
+          - RecordSeatCallUseCase
+          - RunAttemptEnvironmentUseCase
+          - RecordSeatObservationUseCase
+          - DeclareLaneActivityUseCase
+          - PreviewSeatSelectionUseCase
+          - CommitSeatSelectionUseCase
+          - ReadSeatCatalogUseCase
+          - ReadOwnerTodoUseCase
+          - WakeConductorFromWebhookUseCase
+          - ReadSeatAssignmentsUseCase
+          - BackfillPlanLinksUseCase
+          - ReadWorkBoardUseCase
         ports:
           in:
             - RegisterWorkOrderPort
@@ -422,11 +460,15 @@ bounded_contexts:
             - ListAttemptsPort
             - ListAttemptJournalPort
             - ProbeProjectPort
+            - PublishSnapshotSectionPort
             - ListUnregisteredProjectsPort
             - ExportRunTelemetryPort
             - CloseWorkOrderPort
             - ListStaleWorkOrdersPort
             - ReapLaneWorktreesPort
+            - ReapOrphanWorktreesPort
+            - ReconcileOrphanPullRequestsPort
+            - BundleArchiveRefsPort
             - ListLaneRunsPort
             - ListConductorPassesPort
             - ReapOrphanSessionsPort
@@ -434,6 +476,8 @@ bounded_contexts:
             - RunDaemonTickPort
             - InspectDaemonStatusPort
             - WatchTrainHealthPort
+            - RunInvariantChecksPort
+            - DiagnoseInvariantFailurePort
             - SetDaemonPausePort
             - EnqueueMergePort
             - ReapZombiesPort
@@ -446,6 +490,7 @@ bounded_contexts:
             - ExportLegacyTrainStatePort
             - InspectMergeReadinessPort
             - ManageDaemonSchedulerPort
+            - ManageConductorSupervisorPort
             - InventoryRelaunchPort
             - BuildFactPackPort
             - RefreshChainsPort
@@ -456,6 +501,7 @@ bounded_contexts:
             - VerifyBriefPort
             - AppendScorecardPort
             - CompareScorecardPort
+            - ReportSpendPort
             - PreparePullRequestFeedbackFixPort
             - SaveLaneEditsPort
             - AdoptLanePort
@@ -464,10 +510,23 @@ bounded_contexts:
             - ManageCutoverPort
             - RecordShadowDayPort
             - AttestShadowFactPort
+            - RecordSeatCallPort
+            - RunAttemptEnvironmentPort
+            - RecordSeatObservationPort
+            - DeclareLaneActivityPort
+            - PreviewSeatSelectionPort
+            - CommitSeatSelectionPort
+            - ReadSeatCatalogPort
+            - ReadOwnerTodoPort
+            - WakeConductorFromWebhookPort
+            - ReadSeatAssignmentsPort
+            - BackfillPlanLinksPort
+            - ReadWorkBoardPort
           out:
             - WorkOrderRepositoryPort
             - AttemptRepositoryPort
             - ExecutionJournalPort
+            - RunClaimPort
             - LaneRunRepositoryPort
             - LanePlanRepositoryPort
             - ConductorDriverLeasePort
@@ -475,7 +534,10 @@ bounded_contexts:
             - BriefAuthoringPort
             - ExecutionRunnerPort
             - CommandExecutorPort
+            - ContainerDiskQuotaPort
+            - HostPressurePort
             - WorkspacePort
+            - WorktreeExistencePort
             - AttemptArtifactPort
             - ForgeActionPort
             - ForgeReadPort
@@ -494,6 +556,7 @@ bounded_contexts:
             - LaneDiffCheckPort
             - AllowedSeatPort
             - UsagePort
+            - LaneSessionEventPort
             - GatePredicatePort
             - ProjectProbePort
             - ProjectProfileReadPort
@@ -523,6 +586,7 @@ bounded_contexts:
             - MergeForgeActionPort
             - MergeGrantPort
             - PatchIdentityPort
+            - ReceiptCarryEvidencePort
             - MergeVerificationPort
             - MergeVetoPort
             - MergeVetoStatePort
@@ -531,15 +595,22 @@ bounded_contexts:
             - KillallHaltMarkerPort
             - KillallTrainPausePort
             - KillallStopAgentPort
+            - KillallDrillRecordPort
             - LegacyTrainStateReadPort
+            - DeclarationRepositoryPort
             - DaemonSchedulerPort
+            - ConductorSupervisorPort
             - RepositoryFactsPort
             - GateReceiptReusePort
             - WorktreePoolPort
+            - ArchiveBundlePort
+            - ArchiveBundleJournalPort
             - MergeRecordRepositoryPort
             - ChainAttentionPort
             - LaneScorecardPort
             - LaneUsageLogPort
+            - SpendLedgerPort
+            - SpendBudgetPort
             - PullRequestFindingsReadPort
             - ReviewThreadHelperPort
             - LaneEditSavePort
@@ -554,16 +625,36 @@ bounded_contexts:
             - SeatObservationRepositoryPort
             - SeatCatalogPort
             - TrainHealthStateReadPort
+            - InvariantSnapshotPort
+            - InvariantJournalPort
             - TrainHealthAttentionPort
+            - DoctorDiagnosisPort
+            - AttentionRecordPort
+            - DoctorNotifierPort
+            - FindingsLogPort
+            - PullRequestOrphanMarkPort
+            - OrphanPullRequestNoticePort
             - HostAudibleAlertPort
             - MicroVmDriverPort
             - AuthorityEventSinkPort
             - CloudProviderPort
+            - LaneServerSessionReadPort
+            - SnapshotPushPort
+            - OwnerItemsReadPort
+            - WakeOrganizationPort
+            - WakeDeliveryLedgerPort
       infrastructure:
-        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, TrainHealthAttentionAdapter, AuthorityEventJournalAdapter]
+        adapters: [WorkOrderRepositoryAdapter, AttemptRepositoryAdapter, ExecutionJournalAdapter, BriefAuthoringAdapter, ExecutionRunnerAdapter, AgyRunnerAdapter, SandboxRunnerAdapter, WorkspaceAdapter, AttemptArtifactAdapter, ForgeActionAdapter, ForgeReadAdapter, PullRequestOrphanMarkAdapter, OrphanPullRequestNoticeAdapter, AcceptanceAssessmentAdapter, AcceptanceEvidenceAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, BriefKnowledgeAdapter, ActionAuthorizationAdapter, ExecutionObservationAdapter, RunnerSelectorAdapter, AllowedSeatAdapter, RunnerForAttemptAdapter, LaneDiffCheckAdapter, GatePredicateAdapter, OpencodeApiUsageAdapter, OpencodeSessionEventAdapter, ProjectProbeAdapter, ProjectProfileReadAdapter, ProjectProbeRecordAdapter, LocalExecutor, SshExecutor, ContainerDiskQuotaAdapter, HostPressureAdapter, NoopChangeSignalAdapter, LaneRunRepositoryAdapter, ConductorDriverLeaseAdapter, LaneRunJournalAdapter, ReviewRequestAdapter, CiStateAdapter, PolicyMergeGrantAdapter, MergeGrantAdapter, AutoMergeOwnerRoutingAdapter, ConductorForgeGrantAdapter, LaneRunParkNoticeAdapter, ReviewAssessmentAdapter, AcceptanceReceiptReadAdapter, TelemetryDispositionAdapter, NoopRunTelemetryMarkAdapter, InMemoryRunTelemetryMarkAdapter, NoopRunTelemetryAdapter, RecordingRunTelemetryAdapter, OtlpHttpRunTelemetryAdapter, ProcessTreeTerminationAdapter, ConductorPassTraceAdapter, DaemonLeaseAdapter, DaemonStatusFileAdapter, DaemonEventProjectionAdapter, DaemonPauseAdapter, MergeQueueRepositoryAdapter, GhForgeMergeReadAdapter, GhReviewThreadHelperAdapter, GitMirrorPatchIdentityAdapter, GitMirrorReceiptCarryEvidenceAdapter, MergeVerificationAdapter, JevMergeVetoAdapter, MergeNotificationAdapter, KillallHaltMarkerAdapter, KillallTrainPauseAdapter, KillallStopAgentUnavailableAdapter, KillallDrillRecordAdapter, LanePlanRepositoryAdapter, LegacyTrainStateReadAdapter, SystemdUserSchedulerAdapter, SystemdUserConductorSupervisorAdapter, RepositoryFactsAdapter, GateReceiptReuseAdapter, WorktreePoolAdapter, ArchiveBundleAdapter, ArchiveBundleJournalAdapter, ChainRepositoryAdapter, SeatTicketRepositoryAdapter, SeatObservationRepositoryAdapter, SeatCatalogAdapter, ReaperFindingRepositoryAdapter, InMemoryReaperFindingRepositoryAdapter, InMemoryRunClaimAdapter, MergePolicyAdapter, ReleaseStoreAdapter, ChainAttentionAdapter, LaneScorecardFileAdapter, LaneUsageLogFileAdapter, SpendLedgerFileAdapter, SpendBudgetAdapter, PullRequestFindingsReadAdapter, LaneEditSaveAdapter, CutoverJournalAdapter, RelaunchPlanRepositoryAdapter, CutoverRecordRepositoryAdapter, ShadowEvidenceAdapter, ShadowAttestationAdapter, MergeRecordRepositoryAdapter, GhMergeVetoStateAdapter, TrainHealthStateReadAdapter, SpdSayHostAudibleAlertAdapter, DeclarationRepositoryAdapter, TrainHealthAttentionAdapter, LunaDoctorDiagnosisAdapter, DoctorAttentionAdapter, DoctorNtfyAdapter, FindingsLogJsonlAdapter, AuthorityEventJournalAdapter, OwnerItemsReadAdapter, InMemoryWakeDeliveryLedgerAdapter, InvariantSnapshotAdapter, InvariantJournalAdapter]
     contracts:
+      ReadOwnerTodoPort: "Read the owner's to-do list: open owner items and unreferenced open owner questions gathered through the consumer-side read port, lane sources reported as not read; an unread source gives an incomplete list, never an empty one; it writes nothing."
+      ReadWorkBoardPort: "Read the work board in one pass: gather every board source through the read ports, map each store record to its typed board fact or skip the record and mark its source not-read with a reason (quarantined, unavailable, not-configured), then derive the board; a malformed request, clock, policy or slot budget is a typed refusal, and no forge transport is ever invoked."
+      ReadSeatAssignmentsPort: "Read, read-only, one work order's implementer seat assignments and review seats: every attempt as a first-pass or fix row with its seat, tool, model, variant, agent, billing (mismatched cost class surfaced per §3.5.8, never a guessed figure) and active cooling, and a review row only where a receipt or request exists at the attempt's candidate head; the reviewer-never-implementer model-family check is reported as pass, conflict or unknown and never treated as a pass on an unknown; an unreadable store or unknown work order is a typed refusal and nothing is ever written or invoked."
+      OwnerItemsReadPort: "Read open owner items and owner questions from the coordination context as board facts, each read reported as read or not-read with a reason; a truncated or malformed supplier answer is not-read, never a partial list."
+      DeclareLaneActivityPort: "Record one `plan declare` (work-board plan §3.5): the declared and lapse times come from the injected clock, never the body; the store keeps every declaration and the board judges lapse; a declaration is display-only, clears no guard and never creates a PR link; an unknown step or outcome is a typed refusal, never a guess."
+      DeclarationRepositoryPort: "Store lane declarations: every declaration kept, nothing deleted; reads validate every record and quarantine an unparsable file (fail closed), writes are atomic under an exclusive lock with a byte compare-and-swap, never a silent overwrite; records arrive already valid."
       RegisterWorkOrderPort: "Record an approved bounded work unit, base commit, owned paths, policy revision and prerequisite work; reject invalid or conflicting ownership."
       ImportLanePlanPort: "Import one validated plan sidecar revision per (projectId, planId): project match, greater-revision CAS with digest idempotency, the cycle check across every stored plan, dropped lanes kept; it authorizes nothing."
+      BackfillPlanLinksPort: "Propose lane links for a project's merged pull requests from branch names and exact unit-id tokens in titles (feature-progress view plan §5): a dry run lists one proposal per unambiguous pull request, every ambiguous match and the already-linked count, and writes nothing; applying goes one proposal at a time through the existing link rules and never links an ambiguous or unmatched pull request; an unreadable or unconfigured forge read, an unknown project or plan, a retired project or a store failure while reading is a typed refusal before anything is written, and a failure while applying is reported per pull request."
       PrepareBriefPackagePort: "Select applicable context, obtain a reviewed prose brief and freeze its manifest, revision references and digest before dispatch."
       ReserveExecutionCapacityPort: "Reserve configured slots and test workers atomically with attempt intent under the host's shared budget."
       DispatchAttemptPort: "Start one prepared authorised attempt after capacity and runner capabilities are verified; retain ambiguous dispatch outcomes for reconciliation."
@@ -579,9 +670,14 @@ bounded_contexts:
       ListAttemptJournalPort: "Return one attempt's action journal entries in recorded order, or a known absence for an unknown attempt; read-only, never contacts the runner, and carries no legality or next-action block."
       ListLaneRunsPort: "Return, read-only, the conductor schedule: every non-terminal lane run in creation order with its projected state, round, pending step, park, package keys and held slot, the held reservations by host, the admission count of active and in-flight runs, the halt marker and whether the driver lease has lapsed; the active-run cap is reported only from a recorded pass trace, never assumed; no lease holder, ssh alias, port, transport or worktree path crosses the port."
       ListConductorPassesPort: "Return, read-only, the most recent recorded conductor passes newest first, at most a bounded limit, each with its time, halt and progress flags, the recorded caps and each run's report in worker-take order; an unreadable or unknown-version trace store is reported unreadable, never an error and never guessed; no holder id crosses the port."
+      PublishSnapshotSectionPort: "Publish one token-only snapshot section (running, train or parks) of the lanes board: read the owning state only, build the section's tokens through the pure builders, and push them through the snapshot push port; running comes only from lane-server session lists, never from lane-run records; it never writes any lane, run, queue or park state, and an unreadable source, an unknown port answer or a refused push is a typed refusal or unavailable result, never a published one; ids and codes only."
+      LaneServerSessionReadPort: "Read, read-only, the sessions each lane server reports as running (session id, project id and the optional seat role and model); an unconfigured, unreachable, slow or unreadable server is a named unavailable result, never an empty list; no path, URL, credential or transport detail crosses the port."
+      SnapshotPushPort: "Push one token-only section snapshot (section, increasing revision, tokens, pushed-at time) to the snapshot receiver; pushed, refused (non-increasing revision, invalid, unauthorized) and unavailable (transport error, timeout, not configured) are named results, never guesses; no credential or endpoint crosses the port."
+      RunAttemptEnvironmentPort: "Drive the micro-VM driver port through one attempt's lifecycle against a fake driver only: an implementation environment (create, injectWorktree, seal, optional work, destroy in a finally) and then a fresh gate environment with a distinct environment id (create, injectWorktree, seal, gate, destroy in a finally); every driver and step outcome is snapshotted as plain data before any field is read, a step outcome that is malformed, hostile or not ok is a typed refusal, a create failure or a mismatched or reused handle never reaches a later step, and a refusal carries only a fixed reason, never an echoed value; the result declares the isolation as a fake-driver label and a disclaimer that a green run against the fake driver is not evidence of isolation."
       WorkOrderRepositoryPort: "Persist work-order revisions with optimistic concurrency and retrieve orders by project and dependency identity."
       AttemptRepositoryPort: "Persist immutable dispatch identity and guarded lifecycle updates; return known absence separately from unreadable state."
       ExecutionJournalPort: "Atomically record intent, capacity and action receipts; a host has one designated dispatcher until shared arbitration is implemented."
+      RunClaimPort: "Shared SKIP LOCKED arbitration for queued runs: multiple concurrent claimers contend without double-claiming — claim by queue position (lowest first, runId code-unit tiebreak), skip runs holding unexpired claims, release by the owning claimer or expire back to claimable, and refuse malformed or hostile input with a typed reason; no designated-dispatcher assumption."
       LaneRunRepositoryPort: "Persist lane runs: create at revision 1; save only at the stored revision plus one and only by the current, unexpired run-lease holder with its fence, never moving the lease, the run's identity or its earlier attempts; acquire the run lease by CAS on the fence, renew and release it without moving the revision; known absence is null."
       LanePlanRepositoryPort: "Persist lane-plan records keyed (projectId, planId) with revision CAS; known absence is null."
       ConductorDriverLeasePort: "Hold the one conductor driver lease of a state directory: acquire by CAS on the fence over a null or lapsed lease, renew and release by its holder with its fence, check and read without writing; the fence never goes back."
@@ -590,6 +686,7 @@ bounded_contexts:
       KillallHaltMarkerPort: "Read and set the killall halt marker of a state directory (plan §6): one record, halted or clear, always readable as halted, clear or unreadable; halting never fails on a bad file, lifting refuses one; no path or file content crosses the port."
       KillallTrainPausePort: "Read and set the killall train-pause record beside the verification pause (plan §6); a lift clears only this record, never any other pause or the marker; unreadable is a value, never a default."
       KillallStopAgentPort: "Ask the stop agent beside the lane servers (KA3, another repository) to stop every running lane and return its raw stop-report payload; unavailable, timeout and transport errors are named results, never guesses, and no supplied value is echoed."
+      KillallDrillRecordPort: "Read and write the killall drill record (KA3a, plan §6): one file `<stateDir>/killall-drill.json` per state directory; a read answers missing, present or unreadable without throwing, and a write refuses an invalid record or a failed write; no path or file content crosses the port."
       BriefAuthoringPort: "Obtain a project orchestrator's brief or a hand-written file without introducing provider inference into the control plane, or run one session of an installation brief-author seat per brief, read-only in a checkout pinned at the base commit, writing only into the ignored briefs directory and returning the raw answer as untrusted text; a session that ends without an answer is unavailable, never an empty brief."
       ExecutionRunnerPort: "Start, inspect and stop a matching attempt/session with explicit capabilities and strict per-lane directory isolation; a busy-worktree start is blocked and keeps its reservation until reconcile or stop resolves the worktree, and a worktree can be inspected or aborted by directory without a session id."
       RunnerSelectorPort: "Given the installation's lane-runner hosts and the attempt's seat tool, return the runner kind and host to use; a kind without an implemented adapter is refused as runner-not-available."
@@ -599,7 +696,10 @@ bounded_contexts:
       LaneDiffCheckPort: "Before any edit-only commit, collect a worktree's tracked and untracked changes against the base and run the pure lane diff check: allowed path prefixes from the frozen brief, fixed and policy protected paths, and secret patterns on added lines; findings carry path, line and rule name only, never a matched value."
       GatePredicatePort: "Evaluate a frozen acceptance spec on an attempt's worktree host: the commit since the base at the candidate head with a clean tree and the lane diff check first, then the fixed argv commands with their declared coverage, independent ones run concurrently within the gate slot budget; the verdict is the first predicate in declared order that does not pass, and results after it are discarded; results carry no command output."
       CommandExecutorPort: "Run one reviewed argv array without a shell through a local or ssh transport and report its completed outcome, never a launch as completion."
+      HostPressurePort: "Sample one lane host's pressure signals (kernel pressure-stall, available memory, free bytes of named paths, btrfs commit statistics, gate-slot occupancy) through one bounded argv command without taking a gate slot; a signal that cannot be read is unknown per field and a failed read is a named unavailable result, never a healthy default; raw command output never crosses the port."
+      ContainerDiskQuotaPort: "Read one LXD instance's root disk-quota usage through one bounded argv command on the instance's parent host and report it as two numbers or a named unavailable result; raw command output never crosses the port."
       WorkspacePort: "Prepare scoped Git worktrees and inspect base/head commits and commit deltas and, for a conducted recovery only, resets a worktree after saving its edits.; remove a finished lane's clean worktree on explicit request, keeping its branch.; list one registered clone's worktrees and read one worktree's removal facts (branch, ancestor answer, status counts, lock, in-progress operations, last activity, size), all read-only.; read the free and total bytes of the filesystem holding a path; remove one worktree only after re-reading its HEAD, branch, status, lock and in-progress operations in the same call (removeWorktree, KW3'), keeping its branch and never forcing."
+      WorktreeExistencePort: "Answer, for a batch of recorded worktree paths on their recorded hosts, whether each worktree exists, in one read-only existence round per host; one answer per request in request order, absent only when the host answered and the path is definitely missing under a readable parent, and any failed, short or malformed read is unknown, never present or absent."
       AttemptArtifactPort: "Place frozen briefs and templates under verified ignored paths and collect bounded immutable artifacts after lane completion."
       ForgeActionPort: "Perform permitted credential-bearing PR and merge operations through stable action IDs and explicit expected-head checks."
       ForgeReadPort: "Read one pull request's state by number or branch (open, merged or closed; head, base, merge time and merge commit) without mutating anything; a forge that cannot be read or a response that cannot be verified is unavailable, never a guess and never absence; also list the open pull requests against one base branch (number, head and base only, fully paginated), read one merged pull request's CI cost (check runs and billed minutes per workflow), and read the state of one named check context at one exact commit (fully paginated, a code only), where an unreadable or partial answer is unavailable, never an empty list, zero or a missing context."
@@ -627,17 +727,29 @@ bounded_contexts:
       ExecutionObservationPort: "Publish recorded lifecycle observations through coordination; preserve a delivery gap without failing the lane."
       ListUnregisteredProjectsPort: "List each project id that has work orders but no profile, with what its work orders say about it (repositories, base commits, owned paths, counts), so it can be adopted; read-only."
       ExportRunTelemetryPort: "For a selection of conducted runs and hand-run attempts, map the records to closed spans, apply sampling, record every span not yet final as pending before sending, send, and record each returned disposition; a span becomes final only on an HTTP result, a different salt fingerprint refuses the whole export before any send, and nothing outside the disposition store is written."
+      RecordSeatCallPort: "Record one plan-billed seat call (agy, grok or claude) as a single metadata-only seat-call span through the run telemetry port: tool, outcome, wall seconds and an optional salted digest of an opaque seat label, always billed as plan and never carrying tokens, cost, a model, a provider, a prompt, an output, a path, a branch or a session id; a dry run sends nothing, and an unconfigured use case, an invalid request, a failed span build or a failed send is a typed result, never a throw; ids and codes only."
       CloseWorkOrderPort: "Close one active work order as merged or stopped on the operator's explicit confirmation, releasing its owned paths; refused while any lane run naming it is not terminal, any of its attempts is outside the capacity-release states or holds a reservation, or it is already terminal; closing as merged needs a lane run naming it that ended merged; an unknown id is not-found; a stale revision is refused, never overwritten."
       ListStaleWorkOrdersPort: "List, read-only, the work orders whose state disagrees with their lane runs: active work orders whose every run is terminal, active work orders with no run, and non-terminal runs whose work order is terminal; never writes."
+      ReconcileOrphanPullRequestsPort: "One bounded, interval-limited, one-at-a-time pass lists the open pull requests of the conductor's repository and flags each fleet/<runId> one whose run is unknown, stopped, merged or superseded by a newer run of the same work order: an attention item per orphan and, when wired, a neutral comment and a label; never closes, merges or edits a pull request, never touches a pull request on another branch, and reports those; a forge that cannot list is unavailable and nothing is written."
+      PullRequestOrphanMarkPort: "Comment once and label one open conducted pull request as orphaned or superseded after verifying it is still open on the expected head branch; the label is the idempotence marker, the comment text is fixed from the cause code and a validated number, and it never closes, merges or edits a pull request."
+      OrphanPullRequestNoticePort: "Raise, clear or list the attention item of one orphan pull request, keyed by repository and number with a pr subject; a repeat refreshes the open item, the summary is fixed text from ids and codes, and a failed call is a value, never a throw."
       ReapLaneWorktreesPort: "On the operator's explicit request, list or remove the clean worktree of every lane run that is terminal and whose work order is terminal and whose attempts are all cancelled or collected with no held reservation; never removes a dirty, locked or unlisted worktree and never deletes a branch; a dry run removes nothing."
+      ReapOrphanWorktreesPort: "On the operator's explicit request, report and, with a live run, remove the registered worktrees no run owns: clean, unlocked, on a branch, idle past the retention, named by no live run, attempt or held reservation, with unpublished work archived under refs/archive/* and read back first; never touches a helper-prefixed or detached worktree, only reports unregistered directories and plain files under a worktree root, never deletes a branch, and a dry run writes and removes nothing; every unreadable answer is a typed outcome, never a removal."
+      BundleArchiveRefsPort: "Once per night, write each project's unpublished archive refs (refs/archive/*, minus commits already on the default branch) into one dated bundle under an operator-configured destination, verify the bundle before counting it written, and prune that project's bundles older than the retention only after the new one verified; a failure is journalled and raises an attention item and never throws or blocks a pass."
+      ArchiveBundlePort: "The git and file steps behind the nightly archive bundle on the project's recorded host: write a partial bundle of the unpublished archive refs, verify it, publish it under its final name, discard a partial, list and delete a project's bundles; plain file names and an absolute destination only; it pushes nothing and touches no branch."
+      ArchiveBundleJournalPort: "Append one entry per project per nightly archive bundle run (status, bundle name, prune counts, failed step) and list the newest entries; record never throws and an unwritable store is a not-recorded answer."
       ReapOrphanSessionsPort: "On the operator's explicit request, list worktrees whose latest attempt is finished (cancelled, collected or ended) but where the runner still reports a running session, and abort those by directory only with confirmation; never touches a worktree with a live attempt or a held reservation; a dry run aborts nothing."
       ReapOrphanReservationsPort: "On the operator's explicit request, classify every held capacity reservation and release only `terminal-run` orphans through the fenced release with intent before action; a reservation no run lists is never released and is reported only past the grace, and a dry run releases nothing."
       ProbeProjectPort: "Probe one registered project read-only: read its profile, check its repository and clones and that its gate procedures exist in the installation, and record the receipt only if the profile did not change while it was probed."
-      ProjectProfileReadPort: "Read one project profile and its revision from the coordination context; known absence is null."
+      ProjectProfileReadPort: "Read one project profile and its revision from the coordination context; known absence is null; list every active profile when the supplier declares the list, otherwise the list is not configured."
       ProjectProbeRecordPort: "Record a probe receipt on a profile at the revision the probe started from; a changed profile is a typed rejection, never an overwrite."
       ProjectProbePort: "Read-only check of a project before registration or after an edit: the repository answers, and on each named host the clone is a git work tree whose origin matches, the worktree root exists, .lane/ is ignored and an agent instruction file is tracked; an unreachable host is unknown, a failing check carries the command that would fix it and nothing is ever run to fix it."
       UsagePort: "Read what an attempt's recorded opencode session cost from the opencode server that ran it, through the same route and auth a dispatch uses (ocm-run --usage); an attempt with no session id or no route is unavailable with a named reason, and a failed read never changes collection."
+      LaneSessionEventPort: "Read, read-only, a bounded cursor-resumable page of one attempt's runner session events as L0 LaneSessionEvent records (summary by default, full only on request with per-line redaction): every emitted string is screened against the shared secret-pattern registry and a match is withheld by pattern name, never echoed; a cursor past the tail, a page overflow and every unreadable or refused source are reported as a gap event or a named unavailable result, never a guess, and the adapter never throws."
       ChangeSignalPort: "Announce, after a successful save, that a record of a kind changed; carries no record state; never fails or delays the save."
+      WakeConductorFromWebhookPort: "Accept FC7C's accepted webhook wake record by value, refuse hostile or payload-carrying input with a typed reason that never echoes a value, verify the organisation is known, deduplicate one wake per (organizationId, deliveryId) so one organisation cannot suppress another's wake, and post exactly one work-order change signal through the existing ChangeSignalPort; every failure path is a typed outcome (woken, already-woken, wake-failed, refused) that never throws or blocks, and polling stays the fallback."
+      WakeOrganizationPort: "Answer read-only whether one validated organisation id is known to the installation; unknown is false, never a guess."
+      WakeDeliveryLedgerPort: "Keep the bounded per-organisation wake ledger: claimDelivery is the atomic check-and-record of (organizationId, deliveryId) so concurrent wakes of the same pair yield exactly one claim, releaseDelivery rolls back a pending claim whose wake failed, commitDelivery marks a posted wake, and a pending claim is never evicted (a ledger full of pending claims rejects the new claim); the ledger is keyed per organisation so one organisation's entries never suppress another's wake."
       RunDaemonTickPort: "Run one bounded daemon tick: read the pause and halt markers, build the deterministic job list, take each job's lease by CAS, run it with nowIso and deadlineIso, release, then write status.json atomically and append the events projection."
       InspectDaemonStatusPort: "Return the recorded daemon status record v1 read-only (tick id, times, exit code, paused/halted/forge-reachable flags and per-job/per-repository summaries); never runs a tick or mutates state."
       SetDaemonPausePort: "Write or clear the daemon pause marker so ticks run no job except the notifier's paused line; an unreadable marker reads as paused."
@@ -657,6 +769,7 @@ bounded_contexts:
       MergeForgeActionPort: "Apply one repo-scoped forge action (merge-pr, update-branch, post-status, create-branch, merge-main-into-branch, open-pr or delete-branch) through a stable action id at the expected head, and read a branch's head; the request carries actionId, repository{owner,repo}, pullRequestNumber, branchName and expectedHeadSha, a status field is refused on any kind but post-status, and create-branch creates only a registered chain/<name> branch at the given commit, reporting an existing branch at that commit as already applied and one at another commit as a refusal; merge-main-into-branch merges main into a registered chain/<name> branch through the forge's merge API, reporting already up to date as already applied, a conflict as a refusal of kind conflict and a missing branch as branch-gone; open-pr opens chain/<name> into main, or adopts the one open pull request with that head and base and rewrites its title and body, and never pushes; delete-branch deletes only a chain/<name> or recorded link branch whose forge tip equals expectedHeadSha, reporting a missing branch as already applied and another tip as a refusal."
       MergeGrantPort: "Issue one merge policy grant bound to (repository, pull request, expected head sha) at policy:merge@<revision> through operator coordination; it never decides eligibility."
       PatchIdentityPort: "Decide whether an update-branch carry is allowed under the speed-plan file rule and patch-id guard against a bare mirror of the repository with allow-listed argv through the command executor; never touches the live checkout."
+      ReceiptCarryEvidencePort: "Read the git facts that qualify a Tier 2 premerge receipt carry across a base-merge head update (parents, whether the main parent is on main, the automatic merge tree versus the new head tree, files changed from the reviewed head, files changed on main over the range) from a bare mirror with allow-listed read-only argv through the command executor; never touches the live checkout."
       MergeVerificationPort: "Request and read the verification receipt for one exact head through the evidence context's procedure; a receipt naming another head is unknown."
       MergeVetoPort: "Ask one Jev veto question bound to the verified head over the shared decision client and record the answer, confidence, mode and decision receipt id; unknown never blocks."
       MergeVetoStatePort: "Read the veto state fields (tier, title, changed paths, additions, deletions, hard-to-undo, fix rounds, reviewer families, resolved threads, major blockers, head-changed flag) for one pull request at one exact head, read-only; unreadable or unconfigured state is reported as unavailable, never guessed."
@@ -668,6 +781,8 @@ bounded_contexts:
       ManageDaemonSchedulerPort: "Render, show and uninstall the user-scope scheduler units that run one daemon tick at a fixed interval (systemd service and timer, oneshot, no resident process); writing the unit files happens only on explicit apply, show and uninstall print keys only, and enabling the timer and lingering are printed for the operator, never run."
       LegacyTrainStateReadPort: "Read the shell merge train's state directory read-only (queue lines, parked list, in-progress head, chain records, batch state, the enabled-batch bases and, on request, the bounded events log) and return the raw lines with their source kind; an absent file is known absence, an unreadable or oversized one is reported; it never writes, locks or deletes, and no path or other file content crosses the port."
       DaemonSchedulerPort: "Write, read and remove one scheduler unit pair for the daemon tick under the operator's user scope from rendered text the caller supplies; it never enables a unit, starts a process, runs a command or reads a credential, and reports written, unchanged, absent or unreadable."
+      ManageConductorSupervisorPort: "Render, show and uninstall the user-scope systemd service unit that keeps one resident `conductor run --live` process supervised (restart always, a stop timeout above the pass window, a recovery-required refusal at start); writing the unit file happens only on explicit apply, show may print the rendered text, and facts that are not plain bounded values, or that carry a credential shape, are a typed refusal before anything is rendered, printed or passed to a port; an unknown port answer is unreadable, never success."
+      ConductorSupervisorPort: "Write, read and remove the one conductor supervisor service unit under the operator's user scope, or under a caller-chosen directory with the same fixed file name, from rendered text the caller supplies; it never enables a unit, starts a process, runs a command or reads a credential, and refuses a symlinked directory or target, a missing directory and an unreadable target as unreadable, never creating a directory."
       InventoryRelaunchPort: "Report, read-only, what a relaunch would find on each lane host: runner worktree state by directory, the registered clone's worktree listing, the conductor status, and each lane's population (conducted, attempt-recorded, unrecorded); risk flags as counts only and worktree paths only in the local CLI output; it writes nothing, journals nothing and mutates no worktree."
       BuildFactPackPort: "Build the fact pack a brief writer reads for one lane: read-only repository facts at a pinned commit, rendered into the authoring prompt with every repository-sourced text wrapped as untrusted input; a secret-shaped fact refuses the pack; it writes nothing and runs no command outside the read-only fact reads."
       RepositoryFactsPort: "Read repository facts at one pinned commit, read-only, through the command executor: file listings, file ranges, the manifest and plan rows a lane names; bounded sizes; an unreadable or oversized read is reported, never truncated silently; no write, no network, no credential path."
@@ -684,6 +799,9 @@ bounded_contexts:
       AppendScorecardPort: "Append one lane-performance row for one terminal conducted run to the versioned scorecard, derived only from read-only stores (run record, attempts, run journal, and acceptance receipts); a run already present is a no-op that returns the recorded row, a non-terminal or unreadable run is refused with a reason code, and nothing but the scorecard is written; ids, codes, counts and durations only."
       LaneScorecardPort: "Append and read scorecard rows under <stateDir>/scorecard/ as versioned JSONL whose first line is {\"schemaVersion\":1}: an append is atomic under the store's lock and refuses a duplicate run id; a read returns rows in append order and reports an unknown-version or malformed line by line number, never skipping or guessing it; an absent file is known absence and an unreadable one is unreadable."
       LaneUsageLogPort: "Append and read lane usage rows under <stateDir>/telemetry/lane-usage.jsonl as versioned JSONL whose first line is {\"schemaVersion\":1}: an append is atomic under the store's lock, refuses a duplicate attempt id and a log over its row or byte budget; a read returns rows in append order and reports a malformed line by line number, never skipping it; an absent file is known absence and an unreadable or symlinked one is unreadable."
+      SpendLedgerPort: "Append and read spend ledger rows, one store per UTC month under <stateDir>/telemetry/ as versioned JSONL whose first line is {\"schemaVersion\":1}: an append is atomic under the store's lock, answers duplicate for a repeated attempt id and refuses a month over its row or byte budget; a read of one month returns rows in append order and reports a malformed line by line number, never skipping it; an absent file is known absence and an unreadable or symlinked one is unreadable; no result carries a path, content or an error message."
+      SpendBudgetPort: "Decide whether a provider may start a new first-pass seat this UTC month: allowed without reading the ledger when the provider has no configured monthly budget, refused budget-exhausted once metered spend reaches the cap, refused budget-unknown when a budget is configured and the ledger cannot be read; read-only, never throws, never stops running work."
+      ReportSpendPort: "Report one UTC month of model spend per provider and per seat from the spend ledger, with each configured provider budget, spent and remaining, read-only; plan-estimate cost is reported apart and never counted as spend."
       CompareScorecardPort: "Compare scorecard rows before and after a split date within an optional from and to range, read-only: per period the counts of runs, first-pass completions, fix rounds, review findings by severity and escaped defects, and the CI cost of each merged pull request read from the forge; a row or CI cost that cannot be read is counted as unknown and named, never as zero; it writes nothing; ids, codes and counts only."
       PreparePullRequestFeedbackFixPort: "Turn one open pull request's review feedback into a fix round: read its unresolved review threads at the exact current head as typed fields, wrap every forge-sourced text as untrusted input, and prepare a fresh fix attempt through PrepareFixAttempt with those numbered findings, keyed pr-feedback/<pullRequest>@<head12>; the fixed head is pushed only through push-to-pr under the run's grant; a moved head, an unreadable forge or no unresolved thread refuses with a reason code; it never resolves a thread; ids and codes only."
       PullRequestFindingsReadPort: "Read, read-only, one pull request's unresolved review threads at one exact head as typed fields only (thread id, path, line, author kind and thread state), with any text returned for the caller to wrap as untrusted, fully paginated; an answer for another head, an unreadable forge or a partial page is unavailable, never an empty list; it never resolves or comments on anything, and no credential crosses the port."
@@ -700,6 +818,7 @@ bounded_contexts:
       RecordShadowDayPort: "Evaluate one completed UTC day of the cutover shadow period for one repository and record, in the shadow-evidence ledger by compare-and-set, each criterion that reached a definite pass or fail verdict; a criterion whose sources are unreadable, incomplete or not yet built is reported as unevaluated and recorded nowhere; it refuses the current day, a future day, a day whose grace period has not ended and a day older than seven days; it reads the shell train state and the fleet stores read-only and writes only the ledger; ids, digests and codes only."
 
       AttestShadowFactPort: "Record one owner-attested one-time shadow fact (s2-forge-error-backoff, s2-canary-parks, s3-wake-after-outage) into the installation's shadow-attestation ledger by compare-and-set on the caller's expected revision: the first attestation of a fact is kept and a later one is a no-op, nothing is removed and no revoke exists; the observed day and timestamp come from the daemon clock and never from the request, so a fact cannot be backdated and must be attested on or before the shadow day it counts for; the request's note, evidence and authority are hashed into the canonical digest and never stored; the write is keyed cutover/attest@<operationId> in the cutover journal with the intent durable before the compare-and-set and one final result after, so a replay with the same operation id and payload returns the stored record without writing, a replay with a different payload or after a refused result is refused, and a crash between intent and result is completed idempotently on a matching digest; a missing or blank authority label is refused; an unreadable or unknown-version ledger or journal is reported and nothing is written; ids, digests and codes only."
+      RecordSeatObservationPort: "Record one SeatObservationRecord for an existing attempt or review request whose committed seat matches the given seat id and which has no result or receipt yet: the attempt's committed seatSelection seat id, a review request's seat at the journal key's plan seat index (the installation's high-risk-reviewer chain order for a pre-merge step, which has no SeatPlan role), a review journal result other than review-no-receipt or a found review receipt refusing the subject; at most one cooling observation per seat per observation window, a repeat id or a window already open answered as a duplicate without a second write; a dry run validates and writes nothing; every invalid or hostile input is a typed refusal and the subject's attempts and installation health are never mutated."
       CutoverRecordRepositoryPort: "Store and read the one CutoverRecord v1 of an installation with compare-and-set on its revision; an absent version reads as 1, and an unknown version or an unreadable record is reported, never treated as absent; it performs no forge, host or git action."
       ShadowEvidencePort: "Store and read the one cutover shadow-evidence ledger v1 of an installation with compare-and-set on its revision: per UTC day the release sha, the merges compared and at most one verdict per criterion S1-S12 (pass or fail, a reason code and an input digest); a recorded day-and-criterion verdict is never changed, an identical repeat is a no-op and any other is refused; the newest 31 days are kept; an absent ledger is known absence, and an unknown version or an unreadable ledger is reported, never treated as absent and never overwritten; ids, digests and codes only."
       ShadowAttestationPort: "Store and read the one cutover shadow attestation ledger v1 of an installation with compare-and-set on its revision: at most one sticky observation per named one-time fact (the UTC day observed, the release sha then current or null, a reason code and an input digest); the first attestation of a fact is kept and a later one for the same fact is a no-op; nothing is removed; an absent ledger is known absence, and an unknown version or an unreadable ledger is reported, never treated as absent and never overwritten; ids, digests and codes only."
@@ -710,14 +829,29 @@ bounded_contexts:
       SeatTicketRepositoryPort: "Persist one seat rotation counter per (project, role): a compare-and-swap on revision writes the next ticket under the store's lock, the ticket never decreases, known absence is null and an unreadable store is an error."
       SeatObservationRepositoryPort: "Append seat observations to an append-only store: a stored observation is never rewritten or removed, a repeated observation id is refused as duplicate, and every observation reads back in append order."
       SeatCatalogPort: "Read the installation's seat catalogue and the seat plan it builds, as a structural subset of the installation: the seats with their tool, model, variant, agent and health, and the implementer, fix and reviewer chains; an absent catalogue is absent and an unreadable one is unknown, never an empty catalogue; it writes nothing and returns ids, models and codes only."
+      ReadSeatCatalogPort: "Read the installation's seat catalogue, the seat plan it builds and the seats rotation policy in one read-only answer: an absent catalogue is absent and an unreadable or unbuildable one is unknown, never an empty catalogue or a default plan; absent or invalid policy fields default to rotate [], cooldownMinutes 60 and observationCooldownMinutes 0; it writes nothing and returns ids, models, tools and codes only."
+      PreviewSeatSelectionPort: "Preview one seat selection read-only (plan §3.5.7): gather the lane's seat plan, history, rotation ticket, cooling, busy capacity and per-(reviewer, kind) receipt facts through the shared gather, then answer the seat the next commit would take as selected, pinned (recorded-fail or retry-once), exhausted or refused, each a typed result never a throw; the ticket answer is advisory, it writes no store and commits nothing."
+      CommitSeatSelectionPort: "Commit one seat selection for a (project, role): validate the request, gather the shared seat facts, refuse a corrupt ticket store (an attempt record whose ticket is at or above the stored counter) with one attention item and a never-rewound counter, take the next rotation ticket through one compare-and-swap with bounded retries, then select through the domain's pure selectors; a selection or an exhausted refusal is typed and the ticket stays consumed, and a request that is not plain, an absent catalogue, an unreadable store or a persistent CAS conflict is a typed refusal, never a throw."
       WatchTrainHealthPort: "One bounded pass reads the train state, evaluates the pure CO-WD1 rules and raises one attention item per finding; an unreadable or unevaluable state is reported as blind and never as healthy, nothing is cleared on unknown, and a cut finding list or a queue over 500 entries raises its own item."
+      DiagnoseInvariantFailurePort: "One bounded, suggest-only Lane Doctor pass: only fail verdicts are diagnosed, a debounced failure makes no diagnosis call, and an unreadable findings log, a failed diagnosis or an out-of-menu answer is an escalation with action none, never an action; no code path changes run state or a process."
       TrainHealthStateReadPort: "Read-only; live entries only, oldest first, never unavailable only because the queue is long."
+      RunInvariantChecksPort: "One bounded read-only pass reads one snapshot of host and train probes through InvariantSnapshotPort, evaluates the pure INV1..INV10 checks and journals one fact per check; a probe that is unavailable or malformed is unknown and never ok, and exit code 0 means all ten checks are ok. The snapshot, request and every port answer are decoded once at the boundary and a refusal carries only a fixed reason."
+      InvariantSnapshotPort: "Read-only; one bounded reading of every invariant probe within a deadline; a probe that cannot be read is reported unavailable for that field, never as a healthy value, and no reading takes the conductor driver lock."
+      InvariantJournalPort: "Append one fact per invariant check per run and read back the last journalled results; append-only, ids, counts, codes and ISO times only, never log text or secrets."
       TrainHealthAttentionPort: "Raise, clear or list the seven train-health item codes keyed by project, repository, rule and pull request; every request carries the pass deadline and the caller bounds each await with the remaining call budget."
+      DoctorDiagnosisPort: "Asks the read-only diagnosis seat about one redacted, byte-capped evidence bundle; the answer is untrusted and returned unparsed, and an empty or failed call is unavailable, never an empty answer."
+      AttentionRecordPort: "Raises one invariant-doctor attention item per project through operator coordination; a repeat refreshes the open item, and the item grants and blocks nothing."
+      DoctorNotifierPort: "One optional bland status notification per finding (ids and codes only); a missing port or method is skipped and a failed notice never fails the pass."
+      FindingsLogPort: "The append-only log of Lane Doctor findings, read back for the debounce window; an unreadable log is unreadable, never an empty list."
       HostAudibleAlertPort: "Speak one sentence on the operator host; the sentence is fixed text chosen by the pure announcement rule from codes and a validated pull request number, so the adapter treats it as untrusted: it validates it (120 characters at most, a fixed character set) and passes it as one argv element through the injected command executor, never a shell; a missing speech program is reported as unavailable, a failed or killed program as failed, never thrown; no credential and no output of the program crosses the port."
       MicroVmDriverPort: "Create, load, seal and destroy one per-attempt isolated environment (a micro VM or a user-space kernel) identified by (attemptId, environmentId) with a declared isolation kind: an unsupported isolation kind is refused, never silently downgraded, a worktree reference is injected before sealing, and every outcome is a typed result with a fixed failure reason (unavailable, refused, unsupported-isolation), never a throw and never a guessed state; no path, host, credential or vendor type crosses the port."
       AuthorityEventSinkPort: "Record one consumer-side stop authority event of the audit trail (FC12B), idempotent on its event id: a repeat of a recorded event writes nothing and answers recorded again; a failed or refused transport answers refused with unavailable, an event the supplier's own validation rejects answers refused with invalid-event, and neither is ever thrown; the event carries exactly the supplier context's seven authority-event fields with kind stop and both revisions null, and nothing else crosses this port — no grant, dispatch or merge emission, no storage contract and no supplier import."
       CloudProviderPort: "Provision, drain and terminate one execution host at a cloud provider, one typed result per call and never a throw: provisioning is idempotent on the caller's requestId (a repeat with the same host class replays the stored host without consuming more quota, a repeat with a different host class is refused as invalid-request), quota is refused without recording the request as provisioned, an unavailable provider refuses every provision, draining is idempotent and terminating requires a drained host, a terminated or unknown host answers unknown-host, and every malformed or hostile request (wrong shape, accessor, polluting key, out-of-pattern id, invalid host class) is refused as invalid-request; ids and host classes only, no vendor name, credential or network path crosses the port."
     adapter_bindings:
+      - adapter: OwnerItemsReadAdapter
+        implements: OwnerItemsReadPort
+        integration: in-process
+        delegates_to: [operator-coordination/ListOwnerItemsPort, operator-coordination/ListOwnerQuestionsPort]
       - { adapter: WorkOrderRepositoryAdapter, implements: WorkOrderRepositoryPort, integration: local-transactional-store }
       - { adapter: AttemptRepositoryAdapter, implements: AttemptRepositoryPort, integration: local-transactional-store }
       - { adapter: ExecutionJournalAdapter, implements: ExecutionJournalPort, integration: local-transactional-journal-and-capacity-arbitration }
@@ -743,18 +877,22 @@ bounded_contexts:
       - { adapter: LaneDiffCheckAdapter, implements: LaneDiffCheckPort, integration: injected-command-executor-git-collection }
       - { adapter: GatePredicateAdapter, implements: GatePredicatePort, integration: injected-command-executor-gate-predicates }
       - { adapter: OpencodeApiUsageAdapter, implements: UsagePort, integration: ocm-run-usage-read-over-the-dispatch-route }
+      - { adapter: OpencodeSessionEventAdapter, implements: LaneSessionEventPort, integration: ocm-run-usage-read-over-the-dispatch-route-summary-first-redacted }
       - { adapter: ProjectProbeAdapter, implements: ProjectProbePort, integration: injected-command-executor-read-only-git-probe }
       - adapter: ProjectProfileReadAdapter
         implements: ProjectProfileReadPort
         integration: in-process
-        delegates_to: [operator-coordination/InspectProjectProfilePort]
+        delegates_to: [operator-coordination/InspectProjectProfilePort, operator-coordination/ListProjectProfilesPort]
       - adapter: ProjectProbeRecordAdapter
         implements: ProjectProbeRecordPort
         integration: in-process
         delegates_to: [operator-coordination/RecordProjectProbePort]
       - { adapter: LocalExecutor, implements: CommandExecutorPort, integration: local-execfile-argv-no-shell }
       - { adapter: SshExecutor, implements: CommandExecutorPort, integration: batch-mode-ssh-quoted-argv }
+      - { adapter: ContainerDiskQuotaAdapter, implements: ContainerDiskQuotaPort, integration: bounded-subprocess-lxd-instance-state }
+      - { adapter: HostPressureAdapter, implements: HostPressurePort, integration: bounded-read-only-probe-argv }
       - { adapter: WorkspaceAdapter, implements: WorkspacePort, integration: reviewed-git-worktree-subprocess }
+      - { adapter: WorktreeExistenceAdapter, implements: WorktreeExistencePort, integration: batched-fixed-script-existence-round-per-host }
       - { adapter: AttemptArtifactAdapter, implements: AttemptArtifactPort, integration: bounded-filesystem-and-approved-remote-artifact-access }
       - { adapter: ForgeActionAdapter, implements: ForgeActionPort, integration: reviewed-github-cli-subprocess }
       - { adapter: ForgeReadAdapter, implements: ForgeReadPort, integration: reviewed-github-cli-subprocess-read-only }
@@ -840,14 +978,19 @@ bounded_contexts:
       - { adapter: KillallHaltMarkerAdapter, implements: KillallHaltMarkerPort, integration: local-transactional-store }
       - { adapter: KillallTrainPauseAdapter, implements: KillallTrainPausePort, integration: local-transactional-store }
       - { adapter: KillallStopAgentUnavailableAdapter, implements: KillallStopAgentPort, integration: in-process-unavailable }
+      - { adapter: KillallDrillRecordAdapter, implements: KillallDrillRecordPort, integration: local-transactional-store }
       - { adapter: LegacyTrainStateReadAdapter, implements: LegacyTrainStateReadPort, integration: read-only-shell-train-state-files }
       - { adapter: SystemdUserSchedulerAdapter, implements: DaemonSchedulerPort, integration: systemd-user-unit-files-no-activation }
+      - { adapter: SystemdUserConductorSupervisorAdapter, implements: ConductorSupervisorPort, integration: systemd-user-unit-file-no-activation }
       - { adapter: RepositoryFactsAdapter, implements: RepositoryFactsPort, integration: injected-command-executor-read-only-git }
       - { adapter: GateReceiptReuseAdapter, implements: GateReceiptReusePort, integration: local-transactional-store }
+      - { adapter: ArchiveBundleAdapter, implements: ArchiveBundlePort, integration: injected-command-executor-recorded-host-git }
+      - { adapter: ArchiveBundleJournalAdapter, implements: ArchiveBundleJournalPort, integration: local-transactional-store }
       - { adapter: WorktreePoolAdapter, implements: WorktreePoolPort, integration: injected-command-executor-recorded-host-git }
       - { adapter: MergeRecordRepositoryAdapter, implements: MergeRecordRepositoryPort, integration: local-transactional-store }
       - { adapter: ReaperFindingRepositoryAdapter, implements: ReaperFindingRepositoryPort, integration: local-transactional-store }
       - { adapter: InMemoryReaperFindingRepositoryAdapter, implements: ReaperFindingRepositoryPort, integration: in-process }
+      - { adapter: InMemoryRunClaimAdapter, implements: RunClaimPort, integration: in-process }
       - { adapter: MergePolicyAdapter, implements: MergePolicyPort, integration: installation-file-read-only }
       - { adapter: ReleaseStoreAdapter, implements: ReleaseStorePort, integration: local-filesystem-atomic-symlink }
       - { adapter: SeatTicketRepositoryAdapter, implements: SeatTicketRepositoryPort, integration: local-transactional-store }
@@ -858,12 +1001,26 @@ bounded_contexts:
         implements: ChainAttentionPort
         integration: in-process
         delegates_to: [operator-coordination/RecordAttentionItemPort, operator-coordination/ClearAttentionItemPort]
+      - adapter: OrphanPullRequestNoticeAdapter
+        implements: OrphanPullRequestNoticePort
+        integration: in-process
+        delegates_to: [operator-coordination/RecordAttentionItemPort, operator-coordination/ClearAttentionItemPort, operator-coordination/ListAttentionItemsPort]
+      - { adapter: PullRequestOrphanMarkAdapter, implements: PullRequestOrphanMarkPort, integration: reviewed-github-cli-subprocess }
       - adapter: TrainHealthAttentionAdapter
         implements: TrainHealthAttentionPort
         integration: in-process
         delegates_to: [operator-coordination/RecordAttentionItemPort, operator-coordination/ClearAttentionItemPort, operator-coordination/ListAttentionItemsPort]
+      - { adapter: LunaDoctorDiagnosisAdapter, implements: DoctorDiagnosisPort, integration: host-key-proxy-openai-compatible-chat }
+      - adapter: DoctorAttentionAdapter
+        implements: AttentionRecordPort
+        integration: in-process
+        delegates_to: [operator-coordination/RecordAttentionItemPort]
+      - { adapter: DoctorNtfyAdapter, implements: DoctorNotifierPort, integration: ntfy-http-bearer-token-file }
+      - { adapter: FindingsLogJsonlAdapter, implements: FindingsLogPort, integration: local-append-only-jsonl-store }
       - { adapter: LaneScorecardFileAdapter, implements: LaneScorecardPort, integration: local-versioned-jsonl-store }
       - { adapter: LaneUsageLogFileAdapter, implements: LaneUsageLogPort, integration: local-versioned-jsonl-store }
+      - { adapter: SpendLedgerFileAdapter, implements: SpendLedgerPort, integration: local-versioned-jsonl-store }
+      - { adapter: SpendBudgetAdapter, implements: SpendBudgetPort, integration: in-process }
       - { adapter: PullRequestFindingsReadAdapter, implements: PullRequestFindingsReadPort, integration: reviewed-github-cli-subprocess-read-only }
       - { adapter: GhMergeVetoStateAdapter, implements: MergeVetoStatePort, integration: reviewed-github-cli-subprocess-read-only }
       - { adapter: GhReviewThreadHelperAdapter, implements: ReviewThreadHelperPort, integration: reviewed-github-cli-subprocess }
@@ -873,9 +1030,14 @@ bounded_contexts:
       - { adapter: RelaunchPlanRepositoryAdapter, implements: RelaunchPlanRepositoryPort, integration: local-transactional-store }
       - { adapter: CutoverRecordRepositoryAdapter, implements: CutoverRecordRepositoryPort, integration: local-transactional-store }
       - { adapter: ShadowEvidenceAdapter, implements: ShadowEvidencePort, integration: local-transactional-store }
+      - { adapter: GitMirrorReceiptCarryEvidenceAdapter, implements: ReceiptCarryEvidencePort, integration: read-only-git-mirror }
       - { adapter: ShadowAttestationAdapter, implements: ShadowAttestationPort, integration: local-transactional-store }
       - { adapter: TrainHealthStateReadAdapter, implements: TrainHealthStateReadPort, integration: in-process-composed-ports-read-only }
+      - { adapter: InvariantSnapshotAdapter, implements: InvariantSnapshotPort, integration: bounded-read-only-host-probes-through-command-executor }
+      - { adapter: InvariantJournalAdapter, implements: InvariantJournalPort, integration: local-append-only-jsonl-journal }
       - { adapter: SpdSayHostAudibleAlertAdapter, implements: HostAudibleAlertPort, integration: local-speech-client-subprocess-fixed-argv }
+      - { adapter: DeclarationRepositoryAdapter, implements: DeclarationRepositoryPort, integration: local-transactional-store }
+      - { adapter: InMemoryWakeDeliveryLedgerAdapter, implements: WakeDeliveryLedgerPort, integration: in-process }
     domain_specification:
       aggregate_roots: [WorkOrder, Attempt, LaneRun, LanePlan, PullRequestLink, MergeRecord]
       child_ownership: { ActionJournalEntry: Attempt, CapacityReservation: Attempt, PlannedLane: LanePlan }
@@ -898,7 +1060,9 @@ bounded_contexts:
         - "A run lease and the state directory's driver lease are taken by CAS on the fence the taker read, only when the lease is null or lapsed, and each taking raises the fence by one; renewing keeps the fence, releasing keeps holder and fence, and the fence never goes back. A lease change never moves the run's revision."
         - "The run journal is append-only and keyed: an intent is durable before its action runs and its key is unique, a result pairs with its intent, and only ambiguous results may precede a key's one final result. A run has at most one stop per mode; a force may follow a graceful stop, never the reverse."
         - "A planned lane grants nothing and owns no path until registered: a lane plan is keyed (projectId, planId) and records each lane's status (planned, deferred or dropped; a dropped lane is kept, never deleted) and its former ids as aliases. A lane becomes a work order only through registration, which keeps the owned-path check; the work order's optional planRef names the plan lane, and its project is the work order's own."
+        - "The To-do list writes nothing; a derived row is never stored as an owner item."
         - "A PR links to at most one lane: a pull request link is keyed (repository, number); the same link again is a no-op and a link to a different lane is refused (pr-already-linked)."
+        - "A lane session event stream (LaneSessionEvent, schemaVersion 1) is tailed in seq order: a gap event carries the LAST missing seq and a required summary.missing >= 1 covering seq - missing + 1 .. seq, is valid only when the previous event's seq equals gap.seq - gap.missing, carries redaction 'none' and no text, and a non-gap event with a skipped seq or a non-increasing seq is refused (unreported-gap, non-monotonic-seq)."
       lifecycle_requirements:
         - "Dispatch intent is durable before start; ambiguous results enter reconciliation rather than blind retries."
         - "Only a matching ended observation permits artifact collection and capacity release."
@@ -1056,12 +1220,12 @@ bounded_contexts:
         entities: [ProjectProfile, CoordinationRequest, AuthorizationConsumption, RelayAcknowledgement, OwnerQuestion, OrchestratorSession, OrchestratorRequest, OwnerItem, PermissionRequest]
         value_objects: [CoordinationKind, CoordinationState, ActionAuthorization, PolicyReference, ObservationEnvelope, OwnerItemKind]
       application:
-        use_cases: [RegisterProjectProfileUseCase, UpdateProjectProfileUseCase, RetireProjectProfileUseCase, ListProjectProfilesUseCase, InspectProjectProfileUseCase, RecordProjectProbeUseCase, InspectConfiguredCapabilitiesUseCase, RequestScopedDecisionUseCase, ResolveActionAuthorizationUseCase, CheckOwnerDecisionUseCase, RecordAuthorizationConsumptionUseCase, PublishProjectObservationUseCase, ReadProjectAttentionUseCase, ReconcileOrchestratorRequestUseCase, SendFleetRelayUseCase, RecordRelayAcknowledgementUseCase, InspectOutstandingCoordinationUseCase, AskOwnerQuestionUseCase, AnswerOwnerQuestionUseCase, ExpireOwnerQuestionsUseCase, AcknowledgeOwnerAnswerUseCase, ListOwnerQuestionsUseCase, ReadOwnerQuestionUseCase, SyncOneWayOwnerQuestionsUseCase, RegisterOrchestratorSessionUseCase, HeartbeatOrchestratorSessionUseCase, RetireOrchestratorSessionUseCase, ListOrchestratorSessionsUseCase, IssuePolicyForgeGrantUseCase, IssueMergeGrantUseCase, CancelPolicyGrantsUseCase, RecordOwnerItemUseCase, ListOwnerItemsUseCase, ResolveOwnerItemUseCase, RecordAttentionItemUseCase, ClearAttentionItemUseCase, ListAttentionItemsUseCase, RequestToolPermissionUseCase, GiveToolPermissionVerdictUseCase]
+        use_cases: [RegisterProjectProfileUseCase, UpdateProjectProfileUseCase, RetireProjectProfileUseCase, ListProjectProfilesUseCase, InspectProjectProfileUseCase, RecordProjectProbeUseCase, InspectConfiguredCapabilitiesUseCase, RequestScopedDecisionUseCase, ResolveActionAuthorizationUseCase, CheckOwnerDecisionUseCase, RecordAuthorizationConsumptionUseCase, PublishProjectObservationUseCase, ReadProjectAttentionUseCase, ReconcileOrchestratorRequestUseCase, SendFleetRelayUseCase, RecordRelayAcknowledgementUseCase, InspectOutstandingCoordinationUseCase, AskOwnerQuestionUseCase, AnswerOwnerQuestionUseCase, ExpireOwnerQuestionsUseCase, AcknowledgeOwnerAnswerUseCase, ListOwnerQuestionsUseCase, ReadOwnerQuestionUseCase, SyncOneWayOwnerQuestionsUseCase, RegisterOrchestratorSessionUseCase, HeartbeatOrchestratorSessionUseCase, RetireOrchestratorSessionUseCase, ListOrchestratorSessionsUseCase, IssuePolicyForgeGrantUseCase, IssueMergeGrantUseCase, CancelPolicyGrantsUseCase, RecordOwnerItemUseCase, ListOwnerItemsUseCase, ResolveOwnerItemUseCase, RecordAttentionItemUseCase, ClearAttentionItemUseCase, ListAttentionItemsUseCase, RequestToolPermissionUseCase, GiveToolPermissionVerdictUseCase, NotifyOwnerUseCase]
         ports:
-          in: [RegisterProjectProfilePort, UpdateProjectProfilePort, RetireProjectProfilePort, ListProjectProfilesPort, InspectProjectProfilePort, RecordProjectProbePort, InspectConfiguredCapabilitiesPort, RequestScopedDecisionPort, ResolveActionAuthorizationPort, CheckOwnerDecisionPort, RecordAuthorizationConsumptionPort, PublishProjectObservationPort, ReadProjectAttentionPort, ReconcileOrchestratorRequestPort, SendFleetRelayPort, RecordRelayAcknowledgementPort, InspectOutstandingCoordinationPort, AskOwnerQuestionPort, AnswerOwnerQuestionPort, ExpireOwnerQuestionsPort, AcknowledgeOwnerAnswerPort, ListOwnerQuestionsPort, ReadOwnerQuestionPort, SyncOneWayOwnerQuestionsPort, RegisterOrchestratorSessionPort, HeartbeatOrchestratorSessionPort, RetireOrchestratorSessionPort, ListOrchestratorSessionsPort, IssuePolicyForgeGrantPort, IssueMergeGrantPort, CancelPolicyGrantsPort, RecordOwnerItemPort, ListOwnerItemsPort, ResolveOwnerItemPort, RecordAttentionItemPort, ClearAttentionItemPort, ListAttentionItemsPort, RequestToolPermissionPort, GiveToolPermissionVerdictPort]
-          out: [ProjectProfileRepositoryPort, InstallationReferencePort, CoordinationRequestRepositoryPort, OwnerQuestionRepositoryPort, DecisionTransportPort, ObservationPublicationPort, AttentionReadPort, RelayTransportPort, OrchestratorSessionRepositoryPort, OwnerItemRepositoryPort, ChangeSignalPort, PermissionRequestRepositoryPort, OrchestratorRequestJournalPort, OrchestratorRequestRepositoryPort, AttemptFactsReadPort]
+          in: [RegisterProjectProfilePort, UpdateProjectProfilePort, RetireProjectProfilePort, ListProjectProfilesPort, InspectProjectProfilePort, RecordProjectProbePort, InspectConfiguredCapabilitiesPort, RequestScopedDecisionPort, ResolveActionAuthorizationPort, CheckOwnerDecisionPort, RecordAuthorizationConsumptionPort, PublishProjectObservationPort, ReadProjectAttentionPort, ReconcileOrchestratorRequestPort, SendFleetRelayPort, RecordRelayAcknowledgementPort, InspectOutstandingCoordinationPort, AskOwnerQuestionPort, AnswerOwnerQuestionPort, ExpireOwnerQuestionsPort, AcknowledgeOwnerAnswerPort, ListOwnerQuestionsPort, ReadOwnerQuestionPort, SyncOneWayOwnerQuestionsPort, RegisterOrchestratorSessionPort, HeartbeatOrchestratorSessionPort, RetireOrchestratorSessionPort, ListOrchestratorSessionsPort, IssuePolicyForgeGrantPort, IssueMergeGrantPort, CancelPolicyGrantsPort, RecordOwnerItemPort, ListOwnerItemsPort, ResolveOwnerItemPort, RecordAttentionItemPort, ClearAttentionItemPort, ListAttentionItemsPort, RequestToolPermissionPort, GiveToolPermissionVerdictPort, OwnerNotificationPort]
+          out: [ProjectProfileRepositoryPort, InstallationReferencePort, CoordinationRequestRepositoryPort, OwnerQuestionRepositoryPort, DecisionTransportPort, ObservationPublicationPort, AttentionReadPort, RelayTransportPort, OrchestratorSessionRepositoryPort, OwnerItemRepositoryPort, ChangeSignalPort, PermissionRequestRepositoryPort, OrchestratorRequestJournalPort, OrchestratorRequestRepositoryPort, AttemptFactsReadPort, OwnerNotificationDeliveryPort]
       infrastructure:
-        adapters: [ProjectProfileRepositoryAdapter, InstallationReferenceAdapter, CoordinationRequestRepositoryAdapter, OwnerQuestionRepositoryAdapter, DecisionTransportAdapter, ObservationPublicationAdapter, AttentionReadAdapter, RelayTransportAdapter, OrchestratorSessionRepositoryAdapter, OwnerItemRepositoryAdapter, NoopChangeSignalAdapter, PermissionRequestRepositoryAdapter, OrchestratorRequestJournalAdapter, OrchestratorRequestRepositoryAdapter, OwnerKeyAdapter]
+        adapters: [ProjectProfileRepositoryAdapter, InstallationReferenceAdapter, CoordinationRequestRepositoryAdapter, OwnerQuestionRepositoryAdapter, DecisionTransportAdapter, ObservationPublicationAdapter, AttentionReadAdapter, RelayTransportAdapter, OrchestratorSessionRepositoryAdapter, OwnerItemRepositoryAdapter, NoopChangeSignalAdapter, PermissionRequestRepositoryAdapter, OrchestratorRequestJournalAdapter, OrchestratorRequestRepositoryAdapter, OwnerKeyAdapter, LocalDesktopNotificationAdapter]
     contracts:
       RegisterProjectProfilePort: "Validate installation references, designated dispatcher, runner capabilities and approved policy without persisting credential values."
       UpdateProjectProfilePort: "Change an active profile only when the caller names the revision it read; host, clone and gate procedure names are checked against the installation; a change of repository or clones clears the last probe."
@@ -1102,6 +1266,8 @@ bounded_contexts:
       ListAttentionItemsPort: "List attention items, optionally by project, state, kind and work order, one entry per item id, without mutating state."
       RequestToolPermissionPort: "Record one pending tool-permission request under an API-issued id with the tool input stored verbatim, then wait for the first verdict; no verdict before the deadline is an explicit deny, and the request never returns updatedInput."
       GiveToolPermissionVerdictPort: "Record the first verdict on one pending tool-permission request; the first verdict wins, the same decision again changes nothing, and a different decision is a conflict. A verdict grants nothing beyond the one tool call it names."
+      OwnerNotificationPort: "Raise one owner notification for a trigger and an id: the text is rendered from a fixed template per trigger, names only ids and kinds, is rate limited by (trigger, id) and honours the notification switch; it never carries lane output, brief text or a path."
+      OwnerNotificationDeliveryPort: "Deliver one rendered owner notification through the local desktop channel; a channel that cannot deliver is a value, never a throw."
       ReconcileOrchestratorRequestUseCase: "Reconciles request/<requestId> for start-lane-run, prepare-fix, request-review and resume-run: writes the intent carrying the full request digest before the action and the result after, and claims start-lane-run only for cliKind conductor."
       ReconcileOrchestratorRequestPort: "The inbound contract for journal-key reconciliation of orchestrator requests, in three closed actions; results carry fixed codes only and never paths, hosts or request text."
       OrchestratorRequestJournalPort: "Reports an unreadable journal as unknown; entries expose only entryId, kind, digest, outcome and reasonCode."
@@ -1134,6 +1300,7 @@ bounded_contexts:
       - { adapter: RelayTransportAdapter, implements: RelayTransportPort, integration: harness-notice-channel-or-local-outbox }
       - { adapter: NoopChangeSignalAdapter, implements: ChangeSignalPort, integration: in-process-noop }
       - { adapter: PermissionRequestRepositoryAdapter, implements: PermissionRequestRepositoryPort, integration: in-process-memory }
+      - { adapter: LocalDesktopNotificationAdapter, implements: OwnerNotificationDeliveryPort, integration: local-macos-osascript-or-headless-noop }
     domain_specification:
       aggregate_roots: [ProjectProfile, CoordinationRequest, OwnerQuestion, OrchestratorSession, OrchestratorRequest, OwnerItem, PermissionRequest]
       child_ownership: { AuthorizationConsumption: CoordinationRequest, RelayAcknowledgement: CoordinationRequest }
@@ -1190,19 +1357,23 @@ bounded_contexts:
     depends_on: []
     layers:
       domain:
-        entities: [Organization, Project, Membership, TenantDataKey]
+        entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
         value_objects: [Role]
       application:
-        use_cases: []
+        use_cases: [GrantOperatorAccessUseCase, CreateOrganizationUseCase, StoreTenantKeyUseCase]
         ports:
-          in: []
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort]
+          in: [CreateOrganizationPort, StoreTenantKeyPort]
+          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, AdmissionGateReaderPort, TenantDataKeyRepositoryPort]
       infrastructure:
-        adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter]
+        adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter, ForgeInstallationRepositoryAdapter]
     contracts:
+      KmsPort: "Wrap and unwrap one per-organisation data key without ever exposing key material: read the untrusted request once through snapshotPlainData (O(own keys), one enumeration, bounded strings) before touching health or key state and refuse null, non-plain roots, arrays, getters, Proxies, polluting own keys, extra keys, missing required keys and oversize strings with invalid-request, fail closed with unavailable whenever the health switch is missing, throws or reports anything other than healthy, and return the single uniform key-not-usable reason for a missing key, a key belonging to another organisation or a destroyed key so no cross-tenant existence oracle exists; wrap always issues active keys, unwrap still allows a rotated key so existing data wrapped under it stays readable, never default an organizationId to a default organisation, and carry key material only inside an OpaqueKeyHandle class whose #private field never appears in toJSON, toString, inspect or property enumeration."
       MembershipRepositoryPort: "Store per-organisation membership as one {schemaVersion: 1, organizationId, revision, members} record per organisation: under the store's guard verify the stored revision, refuse a change naming another organisation, re-run the pure FC3B membership decider and write only an accepted list at the stored revision plus one, so the store never holds a list the decider would refuse; read an absent schemaVersion as 1, refuse an unknown one without quarantining or echoing a stored value, treat an unreadable or cross-organisation mismatched store as a named error (quarantined when writable, refused without writing when read-only), refuse every write on a read-only store before locking, answer reads with fresh copies, answer an absent or hostile organisation id with an empty list or null, answer hostile arguments with a typed invalid-record without invoking a getter or a Proxy trap, and expose no raw list save that bypasses the decider."
+      CreateOrganizationPort: "Create one organisation through the admission gate: validate the untrusted input once through the bounded OrganizationRecord snapshot (O(1), zero getter and zero Proxy trap runs) and refuse invalid input with invalid-organization before any gate reader or repository call; create DEFAULT_ORGANIZATION_ID without ever reading the gate, and for any other id read AdmissionGateReaderPort exactly once per call (never cached) and decide through the pure FC3K decider before any repository call, so every gate, input and duplicate refusal is a typed result (gate-unreadable, gate-closed, gate-invalid with the decider reason, invalid-organization, already-exists) carrying zero writes and never echoing a rejected value."
+      AdmissionGateReaderPort: "Read the current admission gate record for the FC3K outside-tenant decision: read() is called exactly once per non-default createOrganization and never cached; returning null or undefined, throwing synchronously or rejecting is treated by the caller as gate-unreadable, and the returned raw gate is decided on by the decider's own bounded snapshot, never snapshotted or persisted by this port's caller."
     adapter_bindings:
       - { adapter: MembershipRepositoryAdapter, implements: MembershipRepositoryPort, integration: local-transactional-store }
+      - { adapter: ForgeInstallationRepositoryAdapter, implements: ForgeInstallationRepositoryPort, integration: local-transactional-store }
 
   - name: billing
     type: supporting
@@ -1242,9 +1413,12 @@ bounded_contexts:
         use_cases: []
         ports:
           in: []
-          out: []
+          out: [InstallationTokenBrokerPort, KmsSignerPort]
       infrastructure:
         adapters: []
+    contracts:
+      InstallationTokenBrokerPort: "Issue one short-lived forge installation token per request: read the untrusted request once through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys, oversized strings and malformed ISO instants with invalid-request, refuse a TTL above 3600 seconds with ttl-too-long, refuse a request whose organization, repository or permission sits outside the credential's scope with scope-denied and an already-expired credential with credential-expired; cap the computed expiresAtIso at the year-9999 instant so no expanded-year ISO string is ever emitted, mint a deterministic opaque token with no randomness and no ambient clock, keep the App private key out of every request, result and exported type, and expose fail-closed token-use verification."
+      KmsSignerPort: "Sign one bounded UTF-8 payload with one KMS-held key: read keyHandle and payload each at most once per call through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys and identifiers over 300 characters with invalid-request, fail closed with unavailable whenever keyHandle.health or the signer's configured health is a string other than healthy, refuse a payload over 65536 UTF-8 bytes with invalid-request, refuse an unregistered keyId or a mismatched algorithm with unknown-key, mint a deterministic opaque signature with no randomness and no ambient clock, and keep every key seed out of any result, serialisation and exported type."
 
 context_mappings:
   - { upstream: evidence-and-acceptance, downstream: work-execution, pattern: OHS, mechanism: in-process-application-contract, notes: "AcceptanceAssessmentAdapter delegates to supplier-owned application ports; AcceptanceReceiptReadAdapter (telemetry, OT2b) reads receipts through its own read-only InspectAcceptanceEvidenceUseCase instance; dependency is declared on work-execution." }

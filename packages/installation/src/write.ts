@@ -16,6 +16,7 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -38,9 +39,12 @@ import {
   OWNER_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
+  PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
   SEATS_POLICY_KEYS,
+  SENTINEL_INVARIANTS_KEYS,
+  SENTINEL_POLICY_KEYS,
   TELEMETRY_POLICY_KEYS,
   V2_ROOT_KEYS,
   V2_SEAT_KEYS,
@@ -55,6 +59,7 @@ import type {
   ChainsSection,
   CiRunnerSlotSection,
   ConductorPolicy,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperWorktreePolicy,
@@ -75,10 +80,13 @@ import type {
   MergeVetoPolicy,
   OwnerSection,
   PolicySection,
+  ProviderBudget,
   ProcedureCoverage,
   RunnerCapabilityDeclaration,
   SeatSection,
   SeatsPolicy,
+  SentinelInvariantsPolicy,
+  SentinelPolicy,
   ShelfSectionV2,
   TelemetryPolicy,
   VerificationProcedure,
@@ -224,6 +232,10 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
       (routes as readonly ForbiddenRouteRule[]).map((route) =>
         serializeByKeys(route, FORBIDDEN_ROUTE_KEYS),
       ),
+    providerBudgets: (budgets) =>
+      (budgets as readonly ProviderBudget[]).map((budget) =>
+        serializeByKeys(budget, PROVIDER_BUDGET_KEYS),
+      ),
     liveTail: (liveTail) => serializeByKeys(liveTail as LiveTailPolicy, LIVE_TAIL_KEYS),
     autoMerge: (autoMerge) => serializeByKeys(autoMerge as AutoMergePolicy, AUTO_MERGE_KEYS),
     conductor: (conductor) => serializeConductorPolicy(conductor as ConductorPolicy),
@@ -231,8 +243,16 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     telemetry: (telemetry) =>
       serializeByKeys(telemetry as TelemetryPolicy, TELEMETRY_POLICY_KEYS),
     seats: (seats) => serializeByKeys(seats as SeatsPolicy, SEATS_POLICY_KEYS),
+    sentinel: (sentinel) => serializeSentinelPolicy(sentinel as SentinelPolicy),
     merge: (merge) => serializeMergePolicy(merge as MergePolicySection),
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
+  });
+}
+
+function serializeSentinelPolicy(sentinel: SentinelPolicy): Record<string, unknown> {
+  return serializeByKeys(sentinel, SENTINEL_POLICY_KEYS, {
+    invariants: (invariants) =>
+      serializeByKeys(invariants as SentinelInvariantsPolicy, SENTINEL_INVARIANTS_KEYS),
   });
 }
 
@@ -289,6 +309,8 @@ function serializeConductorReaper(
       serializeByKeys(worktrees as ConductorReaperWorktreePolicy, CONDUCTOR_REAPER_WORKTREE_KEYS),
     disk: (disk) =>
       serializeByKeys(disk as ConductorReaperDiskPolicy, CONDUCTOR_REAPER_DISK_KEYS),
+    archive: (archive) =>
+      serializeByKeys(archive as ConductorReaperArchivePolicy, CONDUCTOR_REAPER_ARCHIVE_KEYS),
   });
 }
 

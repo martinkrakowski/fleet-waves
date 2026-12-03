@@ -53,7 +53,7 @@ Every boundary above that is not yet wired refuses or reports its own absence ra
 
 `apps/cli` is the operator entry point and a composition root. `apps/api` (Nitro, its own composition root), `apps/mcp` (an MCP server over the API) and `apps/web` (Next.js) are the operator surfaces. They call application ports and own no domain rules.
 
-Dependency direction, trust rules and the migration order are in [docs/architecture.md](docs/architecture.md). How the tree was generated is in [docs/scaffold-verification.md](docs/scaffold-verification.md). Runbooks are under [docs/runbooks](docs/runbooks): a first run, onboarding a project, reconciling an attempt, checking runner readiness, recovering a state file, and Hexagen verification procedures.
+Dependency direction, trust rules and the migration order are in [docs/architecture.md](docs/architecture.md). How the tree was generated is in [docs/scaffold-verification.md](docs/scaffold-verification.md). Runbooks are under [docs/runbooks](docs/runbooks): a first run, onboarding a project, reconciling an attempt, checking runner readiness, recovering a state file, answering owner questions, and Hexagen verification procedures.
 
 ## Quick start
 
@@ -158,4 +158,8 @@ Every pull request description ends with three sections after "What" and "Proof"
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 Martin Krakowski.
+[![Product: FSL-1.1-ALv2](https://img.shields.io/badge/product-FSL--1.1--ALv2-blue)](LICENSE)
+[![Integration surface: Apache-2.0](https://img.shields.io/badge/integration-Apache--2.0-green)](LICENSES/Apache-2.0.txt)
+[![Hosted operations: proprietary](https://img.shields.io/badge/hosted%20ops-proprietary-lightgrey)](LICENSING.md)
+
+Three tiers, new versions only: the product is [FSL-1.1-ALv2](LICENSE) (each version converts to Apache-2.0 after two years), the integration surface is [Apache-2.0](LICENSES/Apache-2.0.txt), and hosted operations are proprietary. Versions published before 2026-12-03 stay MIT. Copyright (c) 2026 Martin Krakowski. See [LICENSING.md](LICENSING.md) for the package map.

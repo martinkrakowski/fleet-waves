@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 // MP1: a shadow merge pass skips entries whose current head already has a
 // journaled `would-already-merged` dry-run, and fails open otherwise.
 // MP2: it also skips a head whose `would-supersede` dry-run is journaled
@@ -248,11 +249,11 @@ function makeHarness(input: {
   readonly forgeResult?: ReadForgeMergeResult;
   readonly queueWriter?: RunMergePassDependencies['queueWriter'];
 } = { records: [] }): Harness {
-  const journal = input.journal ?? new LaneRunJournalAdapter();
+  const journal = input.journal ?? new LaneRunJournalAdapter({ verifyFence: async () => null });
   const prefix: PrefixCounter = { calls: 0 };
   const forge = forgeReadFake(input.forgeResult ?? retroForge());
   let minted = 0;
-  const useCase = new RunMergePassUseCase({
+  const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
     queue: queueOf(input.records),
     queueWriter: input.queueWriter,
     forgeRead: forge,
@@ -320,7 +321,7 @@ function dryRun(key: string, reasonCode: string, outcome = 'dry-run'): Record<st
 describe('RunMergePassUseCase shadow skip of journaled would-already-merged', () => {
   it('an entry with a journaled would-already-merged dry-run for its current head12 is not forge-read', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, HEAD12), 'would-already-merged');
     const harness = makeHarness({ records: [entry], journal });
 
@@ -333,7 +334,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('an entry with a journaled would-already-merged result for a different head12 is forge-read', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, OTHER_HEAD12), 'would-already-merged');
     const harness = makeHarness({ records: [entry], journal });
 
@@ -367,7 +368,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('live policy never skips entries with journaled would-already-merged', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, HEAD12), 'would-already-merged');
     const harness = makeHarness({ records: [entry], journal, policy: { shadow: false } });
 
@@ -403,7 +404,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('listForKeyPrefix is called once per shadow pass regardless of entry count', async () => {
     const records = [1, 2, 3, 4, 5].map((pullRequest) => makeEntry({ pullRequest }));
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     for (const record of records) {
       await seedDryRun(journal, alreadyMergedKey(record.pullRequest, HEAD12), 'would-already-merged');
     }
@@ -418,7 +419,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('a would-already-merged intent with no result leaves the entry live', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await appendJournal(journal, 'intent', alreadyMergedKey(1, HEAD12), null);
     const harness = makeHarness({ records: [entry], journal });
 
@@ -442,7 +443,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('missing optional listForKeyPrefix method leaves every entry live', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, HEAD12), 'would-already-merged');
     const harness = makeHarness({ records: [entry], journal, omitPrefix: true });
 
@@ -544,7 +545,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
     const invalid = makeEntry({ pullRequest: 9, headOid: 'not-a-commit' });
     const matched = makeEntry({ pullRequest: 1 });
     const live = makeEntry({ pullRequest: 2 });
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, HEAD12), 'would-already-merged');
     const harness = makeHarness({ records: [invalid, matched, live], journal });
 
@@ -579,7 +580,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('an H1 entry with a would-already-merged result under H2 and a would-supersede result for H1 is not forge-read', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, OTHER_HEAD12), 'would-already-merged');
     await seedDryRun(journal, supersedeKey(1, HEAD12), 'would-supersede');
     const before = await journal.listForKeyPrefix(PREFIX);
@@ -597,7 +598,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('an H1 entry with would-already-merged under H2 but no would-supersede for H1 is forge-read and journals would-supersede', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, OTHER_HEAD12), 'would-already-merged');
     const harness = makeHarness({
       records: [entry],
@@ -659,7 +660,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('a live policy never excludes even when would-already-merged under H2 and would-supersede for H1 are journaled', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, OTHER_HEAD12), 'would-already-merged');
     await seedDryRun(journal, supersedeKey(1, HEAD12), 'would-supersede');
     const harness = makeHarness({ records: [entry], journal, policy: { shadow: false } });
@@ -678,7 +679,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
   it('listForKeyPrefix is called at most once per pass across multiple cross-head entries', async () => {
     const excluded = [1, 2, 3].map((pullRequest) => makeEntry({ pullRequest }));
     const live = makeEntry({ pullRequest: 4 });
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     for (const entry of excluded) {
       await seedDryRun(journal, alreadyMergedKey(entry.pullRequest, OTHER_HEAD12), 'would-already-merged');
       await seedDryRun(journal, supersedeKey(entry.pullRequest, HEAD12), 'would-supersede');
@@ -713,7 +714,7 @@ describe('RunMergePassUseCase shadow skip of journaled would-already-merged', ()
 
   it('refusal: missing listForKeyPrefix fails open', async () => {
     const entry = makeEntry();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await seedDryRun(journal, alreadyMergedKey(1, OTHER_HEAD12), 'would-already-merged');
     await seedDryRun(journal, supersedeKey(1, HEAD12), 'would-supersede');
     const harness = makeHarness({ records: [entry], journal, omitPrefix: true });

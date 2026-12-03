@@ -1,0 +1,460 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-27_mcp-tooling",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-27_mcp-tooling-plan.md",
+  "featureSet": {
+    "id": "mcp-tooling",
+    "title": "MCP tooling"
+  },
+  "lanes": [
+    {
+      "laneId": "SR0",
+      "scope": "This plan; the owner’s decisions",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "SR1a",
+      "scope": "no-route in STOP_REASONS and MODEL_REFUSAL_CLASSES; classifyRunnerRefusal patterns; a test per pattern and that stored records without it still parse",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "SR1b",
+      "scope": "rotationStart and unavailable on selectSeat and selectReviewSeat; pure coolingSeatIds(attempts, observations, nowIso, policy) with the one-per-window rule; SeatTicketRecord, SeatObservation and the ticket on seatSelection (version 1); a test that omitted inputs reproduce today’s selections",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR1a"
+      ]
+    },
+    {
+      "laneId": "SR1c",
+      "scope": "selectPreMergeSeat over a plain chain, family-checked against every implementer model from historyEntryOf",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR1b"
+      ]
+    },
+    {
+      "laneId": "SR2",
+      "scope": "policy.seats (rotate, cooldownMinutes, observationCooldownMinutes): parse, validate, write, resolver",
+      "packages": [
+        "installation"
+      ],
+      "tier": 1,
+      "after": []
+    },
+    {
+      "laneId": "SR3",
+      "scope": "SeatTicketRepositoryPort and SeatObservationRepositoryPort; file stores (seat-tickets.json with compare-and-swap, seat-observations.json append-only, both refusing . and ..) and memory stores; state check covers both",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR1b"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR4a1",
+      "scope": "SeatCatalogPort and its structural adapter; seatPlanFromInstallation moved out of apps/cli; a parity test against today’s CLI output",
+      "packages": [
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "SR2"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR4a2",
+      "scope": "gatherSeatSelectionFacts (plan, history via historyEntryOf, ticket, cooling, busy, review receipts and requests per (reviewer, kind) at the head); PreviewSeatSelectionUseCase (with kind, pinned), ReadSeatCatalogUseCase; the “preview writes nothing” test",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR3",
+        "SR4a1",
+        "SR1c"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR4b",
+      "scope": "CLI: seats next, seats show, seats take; attempt next-seat re-pointed onto the preview, with the §3.5.6 fix",
+      "packages": [
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "SR4a2",
+        "SR5a"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/index.ts",
+        "apps/cli/src/composition.ts"
+      ]
+    },
+    {
+      "laneId": "SR5a",
+      "scope": "CommitSeatSelectionUseCase: one compare-and-swap per commit, the seat chosen over the available list (§3.5.3); the durable ticket write before the record that names the seat, the ticket recorded on it, and the corrupt-store refusal; tests: two concurrent commits get different tickets, the",
+      "packages": [
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "SR4a2"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR5b",
+      "scope": "PrepareFixAttempt commits a ticket for a lane’s first fix attempt",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR5a"
+      ]
+    },
+    {
+      "laneId": "SR6",
+      "scope": "RecordSeatObservationUseCase with §3.5.5’s subject checks; seats observe in the CLI",
+      "packages": [
+        "work-execution",
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "SR3"
+      ],
+      "sharedFiles": [
+        "apps/cli/src/index.ts",
+        "apps/cli/src/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR7",
+      "scope": "Routes GET /v1/seats, GET /v1/seats/next, GET /v1/work-orders/:id/seats, POST /v1/seats/observations (with dryRun); route scopes declared for T3a. Builds A-S’s read route; A-S keeps only W9",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "SR4a2",
+        "SR6",
+        "SR8"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/operator/composition.ts",
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "SR8",
+      "scope": "ReadSeatAssignmentsUseCase (§3.5.6)",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "SR4a2"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml"
+      ]
+    },
+    {
+      "laneId": "BP1",
+      "scope": "dryRun on PrepareBriefPackage: validate and compute the would-be manifest, digest and seat plan; take no ticket; write nothing (byte-identical stores test); the dry-run result carries the acceptance spec only as §3.7’s projection, with the marker-string test",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "MX1",
+      "scope": "Today’s registry.ts gains kind, scope and annotations per entry; tests: the names are exactly the registry’s list, scopes are within read and message, strict schemas refuse extra keys. No new layout",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "MX2",
+      "scope": "Read tools over existing routes with the §3.7 projections: fleet_work_order, fleet_attempt, fleet_attempt_list, fleet_attempt_journal, fleet_head_evidence, fleet_question_list, fleet_question, fleet_project_list",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 1,
+      "after": [
+        "MX1"
+      ]
+    },
+    {
+      "laneId": "MX3",
+      "scope": ".mcp.json.example, .mcp.json ignored, runbook section (the 2026-10-16 M4)",
+      "packages": [
+        "mcp",
+        "docs"
+      ],
+      "tier": 1,
+      "after": [
+        "MX2"
+      ]
+    },
+    {
+      "laneId": "MX4",
+      "scope": "fleet_seat_catalog, fleet_seat_next, fleet_seat_assignments",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": [
+        "MX1",
+        "SR7"
+      ]
+    },
+    {
+      "laneId": "MX5a",
+      "scope": "fleet_lane_run_list, fleet_lane_run, fleet_conductor_status",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 1,
+      "after": [
+        "MX1",
+        "2026-10-27_web-ui-interactivity/A-R",
+        "2026-10-27_web-ui-interactivity/A-C"
+      ]
+    },
+    {
+      "laneId": "MX5b",
+      "scope": "fleet_board, fleet_board_lane, fleet_reaper_finding_list, each when its route exists",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 1,
+      "after": [
+        "MX1",
+        "2026-10-27_web-ui-interactivity/A-F"
+      ]
+    },
+    {
+      "laneId": "MX6a",
+      "scope": "The first mutating lane: the dry-run and preview-digest helper, validated: server | schema-only, the per-tool rate limiter; fleet_seat_observe",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": [
+        "MX1",
+        "SR7",
+        "2026-10-27_web-ui-interactivity/T3a"
+      ]
+    },
+    {
+      "laneId": "MX6b",
+      "scope": "fleet_request (dispatch, lane-run, fix, resume and review kinds)",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": [
+        "MX6a",
+        "2026-10-27_web-ui-interactivity/O2c",
+        "2026-10-27_web-ui-interactivity/O3",
+        "2026-10-27_web-ui-interactivity/T3a"
+      ]
+    },
+    {
+      "laneId": "MX6c",
+      "scope": "fleet_owner_ask, fleet_owner_answer_wait, fleet_context_propose",
+      "packages": [
+        "mcp"
+      ],
+      "tier": 2,
+      "after": [
+        "MX6a",
+        "2026-10-27_web-ui-interactivity/T3a"
+      ]
+    },
+    {
+      "laneId": "MX7",
+      "scope": "fleet_brief_preview and POST /v1/briefs/preview, serving only BP1’s projection (the marker-string test repeated at the route and the tool)",
+      "packages": [
+        "mcp",
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "BP1",
+        "MX1"
+      ],
+      "sharedFiles": [
+        "apps/api/server/wiring/operator/composition.ts"
+      ]
+    },
+    {
+      "laneId": "MX8",
+      "scope": "fleet_telemetry_status and its route",
+      "packages": [
+        "mcp",
+        "api"
+      ],
+      "tier": 1,
+      "after": []
+    },
+    {
+      "laneId": "MX9",
+      "scope": "Adopt HM-R (§3.6): pin bump, migrate if required, apps: mcp with its section, the mcpTool override, yarn sync, a shim if names differ; sync:check and lint:arch pass",
+      "packages": [
+        "manifest",
+        "mcp"
+      ],
+      "tier": 1,
+      "after": [
+        "MX1"
+      ],
+      "sharedFiles": [
+        ".architecture/manifest.yaml",
+        "package.json"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "Does apps/mcp stay a client of /v1, or compose use cases in-process?",
+      "default": "Client of /v1 (§3.1)",
+      "state": "decided"
+    },
+    {
+      "id": "D2",
+      "question": "Generate apps/mcp through hexagen, and how far does fleet-v2 go before hexagen answers?",
+      "default": "Through hexagen, HM2 first as a question. fleet-v2 builds tools in today’s registry.ts and adopts the release in MX9, with a shim if needed",
+      "state": "decided"
+    },
+    {
+      "id": "D3",
+      "question": "Rotation state (this settles conductor D8)",
+      "default": "A monotonic ticket per (project, role), taken under compare-and-swap when a seat is committed (first pass at prepare with auto, a lane’s first fix at prepare-fix, review at request). The seat is available[ticket mod available.length] over the seats available at commit, and the ticket is durable",
+      "state": "decided"
+    },
+    {
+      "id": "D4",
+      "question": "Is rotation opt-in per role?",
+      "default": "Yes: policy.seats.rotate, absent = fixed order; this installation sets first-pass, fix and review",
+      "state": "decided"
+    },
+    {
+      "id": "D5",
+      "question": "Cross-lane cooling after a model refusal recorded on an attempt",
+      "default": "60 minutes (cooldownMinutes), derived, never written into the installation’s health",
+      "state": "decided"
+    },
+    {
+      "id": "D6",
+      "question": "Busy seats",
+      "default": "In v1, narrowly: busy only when every host of the seat’s runner kind is at maxLanes; unreadable is unknown, not busy; a busy seat is skipped, never waited for",
+      "state": "decided"
+    },
+    {
+      "id": "D7",
+      "question": "May observations cool seats?",
+      "default": "Only under §3.5.5’s rules, and only when the owner sets observationCooldownMinutes above 0 (default 0, off); CLI first, MCP after T3a",
+      "state": "decided"
+    },
+    {
+      "id": "D8",
+      "question": "Pre-merge seat",
+      "default": "Selected and committed at request time from chains[‘high-risk-reviewer’], family-checked; no SeatPlan v2 now",
+      "state": "decided"
+    },
+    {
+      "id": "D9",
+      "question": "Add no-route as a stop class",
+      "default": "Yes (additive)",
+      "state": "decided"
+    },
+    {
+      "id": "D10",
+      "question": "When do mutating tools ship?",
+      "default": "After T3a. Read tools now on the shared bearer under the 2026-10-16 constraints",
+      "state": "decided"
+    },
+    {
+      "id": "D11",
+      "question": "Dry-run validation",
+      "default": "Server-side where the route can (POST /v1/seats/observations, and POST /v1/requests through O3-dry); validated: schema-only stated elsewhere; the preview digest is echoed for every write",
+      "state": "decided"
+    },
+    {
+      "id": "D12",
+      "question": "How does MCP ask for a review?",
+      "default": "Through the request channel (request-review), never POST /v1/reviews",
+      "state": "decided"
+    },
+    {
+      "id": "D13",
+      "question": "Rate limits",
+      "default": "Reads 60/min per tool, mutating 6/min per tool, one answer-wait in flight",
+      "state": "decided"
+    },
+    {
+      "id": "D14",
+      "question": "Overlap with A-S",
+      "default": "SR7 builds the seat read routes; A-S keeps only W9",
+      "state": "decided"
+    },
+    {
+      "id": "D15",
+      "question": "HTTP transport",
+      "default": "Not in this plan",
+      "state": "decided"
+    },
+    {
+      "id": "D16",
+      "question": "Tool naming",
+      "default": "fleet_<singular noun>[_<facet>], lists as _list",
+      "state": "decided"
+    },
+    {
+      "id": "D17",
+      "question": "Billing disagreement on a runner seat",
+      "default": "Emit billing: mismatch with both values; figures read as unknown, never as spend (§3.5.8)",
+      "state": "decided"
+    }
+  ]
+}

@@ -100,7 +100,12 @@ function collectAtMost(stream: NodeJS.ReadableStream, limit: number): Promise<Bu
  * undefined. The bytes are stored in h3's raw-body cache so readBody parses exactly these bytes.
  */
 export async function readBoundedRawBody(event: H3Event, limit: number): Promise<Buffer | undefined> {
-  if (!PAYLOAD_METHODS.has(getMethod(event))) {
+  // The limit is enforced for every request that carries a body, whatever the
+  // method: a payload method is always counted, and a non-payload method
+  // (OPTIONS, GET, ...) that still announces a body via content-length or
+  // chunked transfer-encoding is counted too, so no method bypasses the limit.
+  const method = getMethod(event);
+  if (!PAYLOAD_METHODS.has(method) && !announcesBody(event)) {
     return undefined;
   }
   if (declaredLengthExceeds(event, limit)) {

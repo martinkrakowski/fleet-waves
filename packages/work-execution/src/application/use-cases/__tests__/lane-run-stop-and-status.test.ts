@@ -166,6 +166,9 @@ class WriteCountingDriverLease implements ConductorDriverLeasePort {
   async check(request: LeaseHoldRequest) {
     return this.inner.check(request);
   }
+  async verifyFence(token: unknown, nowIso: string) {
+    return this.inner.verifyFence(token, nowIso);
+  }
 }
 
 interface Fixture {
@@ -179,7 +182,7 @@ interface Fixture {
 
 function fixture(): Fixture {
   const repo = new WriteCountingRunRepository(new LaneRunRepositoryAdapter());
-  const journal = new WriteCountingRunJournal(new LaneRunJournalAdapter());
+  const journal = new WriteCountingRunJournal(new LaneRunJournalAdapter({ verifyFence: async () => null }));
   const halt = new WriteCountingHalt(new ConductorHaltAdapter());
   const driverLease = new WriteCountingDriverLease(new ConductorDriverLeaseAdapter());
   return {

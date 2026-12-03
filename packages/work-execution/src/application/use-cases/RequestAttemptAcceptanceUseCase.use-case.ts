@@ -45,6 +45,7 @@ import type {
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
@@ -61,6 +62,7 @@ import type {
   GatePredicateCause,
   GatePredicateKind,
   GatePredicatePort,
+  GateJobRecord,
   GatePredicateResult,
   GatePredicateVerdict,
 } from '../ports/out/GatePredicatePort.out-port.js';
@@ -156,6 +158,59 @@ type GateVerdict = EvaluateAttemptGateResult;
 
 function gatePassed(results: readonly GatePredicateResult[]): GateVerdict {
   return { verdict: 'passed', results };
+}
+
+/**
+ * The detached gate jobs a run journalled (`<prefix>job:<ref>`), parsed from
+ * untrusted stored detail; a malformed entry carries no job to poll.
+ */
+function readJournalledGateJobs(
+  entries: readonly ActionJournalEntryRecord[],
+  prefix: string,
+): readonly GateJobRecord[] {
+  const jobs: GateJobRecord[] = [];
+  for (const entry of entries) {
+    if (typeof entry.id !== 'string' || !entry.id.startsWith(prefix + 'job:')) {
+      continue;
+    }
+    const record = decodeGateJobRecord(entry.detail);
+    if (record !== null) {
+      jobs.push(record);
+    }
+  }
+  return jobs;
+}
+
+/**
+ * A gate job record is journalled as five percent-encoded fields joined by
+ * spaces (a plain field list, so no JSON is parsed in this layer). Decoding
+ * is total: anything that is not exactly five well-formed fields is null.
+ */
+function encodeGateJobRecord(job: GateJobRecord): string | null {
+  // encodeURIComponent throws a URIError on a lone surrogate; refuse up front.
+  const fields = [job.jobRef, job.host, job.startedAtIso, job.deadlineIso, job.key];
+  if (!fields.every((field) => typeof field === 'string' && !LONE_SURROGATE.test(field))) {
+    return null;
+  }
+  return fields.map(encodeURIComponent).join(' ');
+}
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function decodeGateJobRecord(detail: unknown): GateJobRecord | null {
+  if (typeof detail !== 'string' || detail.length > 4096) {
+    return null;
+  }
+  const fields = detail.split(' ');
+  if (fields.length !== 5) {
+    return null;
+  }
+  try {
+    const [jobRef, host, startedAtIso, deadlineIso, key] = fields.map(decodeURIComponent) as [string, string, string, string, string];
+    return { jobRef, host, startedAtIso, deadlineIso, key };
+  } catch {
+    return null;
+  }
 }
 
 function gateUnknown(reason: string): GateVerdict {
@@ -255,6 +310,19 @@ function isCongestionCause(value: unknown): value is GatePredicateCause {
   );
 }
 
+/**
+ * Every `GatePredicateCause` a stored predicate result may carry, including
+ * the TP5A1 typed host-side causes (`missing-generated-types`,
+ * `lint-arch-timeout`). Unlike `isCongestionCause` this does not route to the
+ * retry path — it only lets a stored result round-trip without being
+ * discarded as malformed.
+ */
+function isGatePredicateCause(value: unknown): value is GatePredicateCause {
+  return (
+    isCongestionCause(value) || value === 'missing-generated-types' || value === 'lint-arch-timeout'
+  );
+}
+
 export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
   // PT1a hostile-record guard: a null/undefined record, a non-object or a
   // record whose `detail` accessor throws is ignored as null — a stored
@@ -295,7 +363,7 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
     (record.exitCode !== null && typeof record.exitCode !== 'number') ||
     typeof record.durationMs !== 'number' ||
     typeof record.detail !== 'string' ||
-    (record.cause !== undefined && !isCongestionCause(record.cause))
+    (record.cause !== undefined && !isGatePredicateCause(record.cause))
   ) {
     return null;
   }
@@ -978,7 +1046,14 @@ export class RequestAttemptAcceptanceUseCase
     if (attempt.artifacts.headCommit !== request.candidateHeadSha) {
       return gateUnknown('Candidate head is not the collected head');
     }
-    return this.runGate(deps, deps.gatePredicates, attempt, request.candidateHeadSha, gateRun);
+    return this.runGate(
+      deps,
+      deps.gatePredicates,
+      attempt,
+      request.candidateHeadSha,
+      gateRun,
+      request.allowPending === true,
+    );
   }
 
   /** Accepted heads may move a non-terminal work order to 'ready-to-merge'. */
@@ -1010,7 +1085,7 @@ export class RequestAttemptAcceptanceUseCase
    * `requestedRun` 'latest' resolves the highest STORED gate run 0..9 at the
    * head and returns that run's stored outcome; when no run is stored, run 0
    * executes as today. An explicit run n ≥ 1 is refused (`unknown`, nothing
-   * run) unless run n-1 is stored and congested (KF-30c2).
+   * run) unless run n-1 is stored and congested, unknown or the single failed run.
    */
   private async runGate(
     deps: RequestAttemptAcceptanceDependencies,
@@ -1018,6 +1093,7 @@ export class RequestAttemptAcceptanceUseCase
     attempt: AttemptRecord,
     candidateHeadSha: string,
     requestedRun: number | 'latest',
+    allowPending = false,
   ): Promise<GateVerdict> {
     const id = attempt.id;
     if (deps.journal === undefined) {
@@ -1098,14 +1174,50 @@ export class RequestAttemptAcceptanceUseCase
     if (requestedRun === 'latest') {
       effectiveRun = highestStoredGateRun(resolutionEntries, id, candidateHeadSha, expected);
     } else {
-      if (requestedRun >= 1) {
+      // GC2: the run granted is the highest STORED run + 1, never the caller's
+      // lane retry index. A lane retry whose earlier gate runs were refused (so
+      // nothing was stored for them) would otherwise ask for a run whose
+      // predecessor does not exist and be refused again on every resume.
+      let grantedRun = requestedRun;
+      let continuingInFlight = false;
+      if (
+        requestedRun >= 1 &&
+        readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun).kind === 'none'
+      ) {
+        let highestStored = -1;
+        let highestStoredIncomplete = false;
+        for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
+          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
+          if (stored.kind !== 'none') {
+            highestStored = run;
+            highestStoredIncomplete = stored.kind === 'incomplete';
+            break;
+          }
+        }
+        // GRF1: an in-flight (incomplete) highest run is continued, not stepped
+        // over. The stored outcome is read under this head's own key prefix, so a
+        // run started at another head is never found here and never continued.
+        if (highestStoredIncomplete && allowPending) {
+          grantedRun = highestStored;
+          continuingInFlight = true;
+        } else {
+          grantedRun = Math.min(requestedRun, highestStored + 1);
+        }
+      }
+      if (grantedRun >= 1 && !continuingInFlight) {
         const priorRun = readStoredGateOutcome(
           resolutionEntries,
           id,
           candidateHeadSha,
           expected,
-          requestedRun - 1,
+          grantedRun - 1,
         );
+        // H30: an `unknown` prior run (congested or not: a diff-check I/O
+        // error, a no-exit-code timeout, an ssh failure) is transient
+        // infrastructure and grants the next run. The caller is the lane-run
+        // decider, which asks for run n only on an explicit resume or after
+        // its own bounded automatic retry (GATE_UNKNOWN_MAX_RETRIES), and the
+        // run number is capped by GATE_RUN_MAX, so a flapping gate cannot loop.
         // GD1: a retry run is granted over a congested prior run (KF-30c2) or
         // over a failed prior run (the decider's single gate-failed retry).
         // A failed prior run grants the next run only when it is the single
@@ -1116,7 +1228,7 @@ export class RequestAttemptAcceptanceUseCase
         // pass, a non-congestion unknown, nothing stored) refuses without
         // running anything.
         let failedRuns = 0;
-        for (let run = 0; run < requestedRun; run += 1) {
+        for (let run = 0; run < grantedRun; run += 1) {
           const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
           if (stored.kind === 'completed' && stored.verdict.verdict === 'failed') {
             failedRuns += 1;
@@ -1124,23 +1236,26 @@ export class RequestAttemptAcceptanceUseCase
         }
         const priorEligible =
           priorRun.kind === 'completed' &&
-          ((priorRun.verdict.verdict === 'unknown' && priorRun.verdict.congested === true) ||
+          (priorRun.verdict.verdict === 'unknown' ||
             (priorRun.verdict.verdict === 'failed' && failedRuns === 1));
         if (!priorEligible) {
-          return gateUnknown(
-            'Unknown: gate run ' + String(requestedRun) +
-              ' requires a stored congested or failed gate run ' + String(requestedRun - 1) +
+          // GC2: a refusal runs nothing and journals nothing; it carries a typed
+          // `refused` signal so the caller never mistakes it for an unknown
+          // gate read. Two stored failures route to the failure path.
+          return {
+            verdict: 'unknown',
+            reason:
+              'Unknown: gate run ' + String(grantedRun) +
+              ' requires a stored congested, unknown or failed gate run ' + String(grantedRun - 1) +
               ' for head ' + candidateHeadSha,
-          );
+            refused: failedRuns >= 2 ? 'failures-exhausted' : 'prior-run-ineligible',
+          };
         }
       }
-      effectiveRun = requestedRun;
+      effectiveRun = grantedRun;
     }
 
-    const gateKey =
-      effectiveRun === 0
-        ? `${id}:${candidateHeadSha}`
-        : `${id}:${candidateHeadSha}/g${effectiveRun}`;
+    const gateKey = gateJobKey(id, candidateHeadSha, effectiveRun);
     let journalInFlight = inFlightGateRuns.get(journal);
     if (journalInFlight === undefined) {
       journalInFlight = new Map<string, Promise<void>>();
@@ -1157,7 +1272,16 @@ export class RequestAttemptAcceptanceUseCase
     if (storedBefore.kind === 'completed') {
       return storedBefore.verdict;
     }
-    if (storedBefore.kind === 'incomplete') {
+    // ASYNC-GATE: a caller that accepts `pending` continues an unfinished intent
+    // (jobs still running, or lost to a restart) by asking the gate again under
+    // the same key. This is polling, not a resume of a finished run: an `unknown`
+    // gate parks and is only re-run by an explicit retry run. The adapter's job start is
+    // idempotent (an existing job is polled, never started twice), so this is
+    // safe whether or not the jobs were journalled before a restart; the
+    // journalled records only add the lost-job and unreachable-host handling.
+    const knownJobs = allowPending ? readJournalledGateJobs(priorEntries, gateRunPrefix(id, candidateHeadSha, effectiveRun)) : null;
+    const resuming = storedBefore.kind === 'incomplete' && allowPending;
+    if (storedBefore.kind === 'incomplete' && !resuming) {
       return gateUnknown(storedBefore.reason);
     }
 
@@ -1172,21 +1296,23 @@ export class RequestAttemptAcceptanceUseCase
 
     try {
       try {
-        await journal.appendJournalEntry({
-          id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '0',
-          attemptId: id,
-          workOrderId: attempt.workOrderId,
-          action: 'accept',
-          baseCommit: attempt.baseCommit,
-          recordedAtIso: deps.now?.() ?? new Date().toISOString(),
-          sessionId: attempt.sessionId,
-          status: 'intent-recorded',
-          detail:
-            'gate: ' +
-            String(expected.length) +
-            ' predicates for head ' +
-            candidateHeadSha,
-        });
+        if (!resuming) {
+          await journal.appendJournalEntry({
+            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + '0',
+            attemptId: id,
+            workOrderId: attempt.workOrderId,
+            action: 'accept',
+            baseCommit: attempt.baseCommit,
+            recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+            sessionId: attempt.sessionId,
+            status: 'intent-recorded',
+            detail:
+              'gate: ' +
+              String(expected.length) +
+              ' predicates for head ' +
+              candidateHeadSha,
+          });
+        }
       } catch {
         return await this.readAfterCollision(
           journal,
@@ -1214,6 +1340,9 @@ export class RequestAttemptAcceptanceUseCase
       }
 
       const gateResult = await gatePort.evaluateGatePredicates({
+        ...(allowPending
+          ? { jobKey: gateKey, knownJobs: knownJobs ?? [] }
+          : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
         runner: attempt.runner ?? null,
@@ -1222,6 +1351,38 @@ export class RequestAttemptAcceptanceUseCase
         allowedPathPrefixes,
         spec: spec.toJSON(),
       });
+      if (gateResult.outcome === 'pending') {
+        // The jobs are journalled once each (a repeat collides and is ignored);
+        // no predicate result and no verdict is journalled until they end.
+        const prefix = gateRunPrefix(id, candidateHeadSha, effectiveRun);
+        const records: { ref: string; detail: string }[] = [];
+        for (const job of gateResult.jobs) {
+          const detail = encodeGateJobRecord(job);
+          if (detail === null) {
+            // A job record that cannot be journalled can never be polled again: fail closed.
+            return gateUnknown('Unknown: a gate job record is not well-formed text; the gate cannot be tracked');
+          }
+          records.push({ ref: job.jobRef, detail });
+        }
+        for (const record of records) {
+          try {
+            await journal.appendJournalEntry({
+              id: prefix + 'job:' + record.ref,
+              attemptId: id,
+              workOrderId: attempt.workOrderId,
+              action: 'accept',
+              baseCommit: attempt.baseCommit,
+              recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+              sessionId: attempt.sessionId,
+              status: 'intent-recorded',
+              detail: record.detail,
+            });
+          } catch {
+            // Already journalled by an earlier poll of the same job.
+          }
+        }
+        return { verdict: 'pending', reason: 'gate jobs are running for head ' + candidateHeadSha };
+      }
       if (gateResult.outcome === 'unavailable') {
         try {
           await journal.appendJournalEntry({

@@ -3,7 +3,9 @@ import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-ca
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
+import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -89,9 +91,18 @@ export async function performEnter(ctx: AdvanceStepContext,
   if (!appended.ok) {
     return refusedResult(appended);
   }
-  if (record.parked !== null) {
+  // AB-TP4B: a retry recorded for the very step being entered (an in-flight
+  // brief-check started beside the gate) is kept: it still counts toward the
+  // cap and the backoff window. Any other outstanding retry is cleared.
+  const staleRetry =
+    record.reviewTransportRetry !== undefined &&
+    record.reviewTransportRetry !== null &&
+    record.reviewTransportRetry.step !== to;
+  if (record.parked !== null || staleRetry) {
     const saved = await saveOrRefuse(ctx,
-      { ...record, parked: null, revision: record.revision + 1 },
+      // AB-TP4A/AB-TP4B: leaving a park clears it; so does a state exit with
+      // an outstanding review-transport retry for a different step.
+      { ...record, parked: null, reviewTransportRetry: staleRetry ? null : (record.reviewTransportRetry ?? null), revision: record.revision + 1 },
       request,
     );
     if (!saved.ok) {
@@ -450,6 +461,8 @@ export async function performPark(ctx: AdvanceStepContext,
     },
     parkCount: record.parkCount + 1,
     revision: record.revision + 1,
+    // AB-TP4A: a park clears any outstanding review-transport retry.
+    ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
   };
   const saved = await saveOrRefuse(ctx, parkedRecord, request);
   if (!saved.ok) {
@@ -483,9 +496,19 @@ export async function appendRunIntent(ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   key: string,
   mintedId: string | null,
+  carry?: PremergeCarry,
 ): Promise<AdvanceStepRefusal | null> {
+  // FT2: every journal append the advance use case makes presents the lease's
+  // fence token, so a stale or expired holder cannot write after a takeover.
+  // The request's lease is validated upstream; an absent one (only partial
+  // callers) keeps the legacy unfenced append.
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
-    laneRunIntentEntry(ctx.deps.newUlid(), request.runId, key, mintedId, request.nowIso),
+    laneRunIntentEntry(ctx.deps.newUlid(), request.runId, key, mintedId, request.nowIso, carry),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? null
     : { reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
@@ -498,8 +521,13 @@ export async function appendRunResult(ctx: AdvanceStepContext,
   reasonCode: LaneRunResultReasonCode | null,
   detail: string | null = null,
 ): Promise<AdvanceStepRefusal | null> {
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
     laneRunResultEntry(ctx.deps.newUlid(), request.runId, key, outcome, reasonCode, request.nowIso, detail),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? null
     : { reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
@@ -520,8 +548,14 @@ export async function appendConduct(ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   state: LaneRunStateValue,
 ): Promise<WriteOutcome> {
+  // FT2: the conduct entry is fenced like the intent and the result.
+  const lease = request.lease;
+  const fence = lease === null || typeof lease !== 'object'
+    ? null
+    : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
     laneRunConductEntry(ctx.deps.newUlid(), request.runId, state, request.nowIso),
+    fence ?? undefined,
   );
   return appended.outcome === 'appended' ? { ok: true }
     : { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
@@ -651,6 +685,13 @@ export async function tryEscalatePark(
   if (!Number.isSafeInteger(record.round) || record.round >= 2) {
     return STAY_PARKED;
   }
+  // PF8: only a `fix-no-progress` park is ever escalated (`decideParkEscalation`
+  // stays parked for every other reason), so the worktree inspection (several
+  // remote calls) runs for that reason alone. The stay is the same one the
+  // check below would return.
+  if (record.parked?.reason !== 'fix-no-progress') {
+    return STAY_PARKED;
+  }
   const dirtyWorktree = await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
   // The escalation history is a fresh journal read. The value is untrusted:
   // a non-array, a throwing Proxy or an over-long list stays parked inside
@@ -705,6 +746,8 @@ export async function tryEscalatePark(
     ...record,
     parked: null,
     revision: record.revision + 1,
+    // AB-TP4A: a park-exit escalation clears any outstanding review-transport retry.
+    ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
   }, request);
   if (!saved.ok) {
     return { outcome: 'refused', reason: saved.reason };

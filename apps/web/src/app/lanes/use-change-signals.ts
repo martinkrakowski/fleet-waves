@@ -2,21 +2,128 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import type { ChangeSignal } from "../../lib/live/changes-relay";
 import {
-  parseChangeSignal,
-  type ChangeSignal,
-} from "../../lib/live/changes-relay";
+  snapshotPlainArray,
+  snapshotPlainRecord,
+} from "../../lib/plain-snapshot";
 
 export const CHANGE_SIGNAL_PATH = "/live/changes";
 export const CHANGE_SIGNAL_DEBOUNCE_MS = 250;
 export const CHANGE_SIGNAL_RETRY_MS = 5_000;
 
-/** null for an unparseable payload. */
+const SIGNAL_KEYS = ["seq", "kind", "id"] as const;
+
+/** Signal kinds the To-do page refreshes on; a resync always refreshes. */
+export const TODO_SIGNAL_KINDS: readonly string[] = [
+  "owner-item",
+  "question",
+  "lane",
+  "resync",
+];
+
+function readSignal(value: unknown): ChangeSignal | null {
+  const snap = snapshotPlainRecord(value, SIGNAL_KEYS);
+  if (snap === null) {
+    return null;
+  }
+  const { seq, kind, id } = snap;
+  if (typeof seq !== "number" || !Number.isFinite(seq)) {
+    return null;
+  }
+  if (typeof kind !== "string") {
+    return null;
+  }
+  if (id !== undefined && id !== null && typeof id !== "string") {
+    return null;
+  }
+  return { seq, kind, id: typeof id === "string" ? id : null };
+}
+
+/** null for an unparseable or hostile payload. */
 export function parseSignalData(text: string): ChangeSignal | null {
   if (typeof text !== "string") {
     return null;
   }
-  return parseChangeSignal(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return readSignal(parsed);
+}
+
+export interface ResolvedChangeSignalOptions {
+  readonly enabled: boolean;
+  readonly kinds: readonly string[] | undefined;
+}
+
+function readKinds(value: unknown): readonly string[] | null {
+  const items = snapshotPlainArray(value);
+  if (items === null) {
+    return null;
+  }
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") {
+      return null;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * undefined options keep the default (subscribe, every kind). Anything
+ * unreadable or hostile switches the subscription off.
+ */
+export function resolveChangeSignalOptions(
+  options: unknown,
+): ResolvedChangeSignalOptions {
+  if (options === undefined) {
+    return { enabled: true, kinds: undefined };
+  }
+  const off: ResolvedChangeSignalOptions = { enabled: false, kinds: [] };
+  const snap = snapshotPlainRecord(options, ["kinds", "enabled"]);
+  if (snap === null) {
+    return off;
+  }
+  const { enabled, kinds } = snap;
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    return off;
+  }
+  if (enabled === false) {
+    return off;
+  }
+  if (kinds === undefined) {
+    return { enabled: true, kinds: undefined };
+  }
+  const list = readKinds(kinds);
+  return list === null ? off : { enabled: true, kinds: list };
+}
+
+/** Whether a signal should schedule a refresh; a resync always does. */
+export function matchesSignalKind(signal: unknown, kinds?: unknown): boolean {
+  const snap = snapshotPlainRecord(signal, SIGNAL_KEYS);
+  if (snap === null) {
+    return false;
+  }
+  const { kind, seq } = snap;
+  if (typeof kind !== "string" || typeof seq !== "number") {
+    return false;
+  }
+  if (!Number.isFinite(seq)) {
+    return false;
+  }
+  if (kind === "resync") {
+    return true;
+  }
+  if (kinds === undefined) {
+    return true;
+  }
+  const list = readKinds(kinds);
+  return list !== null && list.includes(kind);
 }
 
 /** 0 for a resync (one full refresh now), the debounce otherwise. */
@@ -30,12 +137,18 @@ export function refreshDelayMs(kind: string): number {
  * one debounced `router.refresh()` (a `resync` refreshes immediately); a burst
  * of signals causes one refresh, not one per signal.
  */
-export function useChangeSignals(): void {
+export function useChangeSignals(options?: unknown): void {
   const router = useRouter();
+  const resolved = resolveChangeSignalOptions(options);
+  const enabled = resolved.enabled;
+  const kindsKey =
+    resolved.kinds === undefined ? null : JSON.stringify(resolved.kinds);
   useEffect(() => {
-    if (typeof EventSource === "undefined") {
+    if (!enabled || typeof EventSource === "undefined") {
       return;
     }
+    const kinds =
+      kindsKey === null ? undefined : (JSON.parse(kindsKey) as string[]);
 
     let source: EventSource | null = null;
     let refreshTimer: number | null = null;
@@ -72,7 +185,7 @@ export function useChangeSignals(): void {
           return;
         }
         const signal = parseSignalData(event.data);
-        if (signal !== null) {
+        if (signal !== null && matchesSignalKind(signal, kinds)) {
           scheduleRefresh(refreshDelayMs(signal.kind));
         }
       };
@@ -111,5 +224,5 @@ export function useChangeSignals(): void {
       }
       closeSource();
     };
-  }, [router]);
+  }, [router, enabled, kindsKey]);
 }

@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -25,6 +26,7 @@ import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneR
 import type { ConductorDriverLeasePort } from '../../ports/out/ConductorDriverLeasePort.out-port.js';
 import type { AdvanceLaneRunPort, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { RunConductorPassResult } from '../../ports/in/RunConductorPassPort.in-port.js';
+import type { KillallHaltMarkerPort } from '../../ports/out/KillallHaltMarkerPort.out-port.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { RequestLaneRunStopUseCase } from '../RequestLaneRunStopUseCase.use-case.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
@@ -97,7 +99,7 @@ interface Stores {
 function stores(): Stores {
   return {
     repo: new LaneRunRepositoryAdapter(),
-    journal: new LaneRunJournalAdapter(),
+    journal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
     driverLease: new ConductorDriverLeaseAdapter(),
     halt: new ConductorHaltAdapter(),
   };
@@ -132,6 +134,7 @@ async function createRun(repo: LaneRunRepositoryAdapter, overrides: Partial<Lane
 
 function useCase(fx: Stores, advance: ScriptedAdvance, resume?: ResumeLaneRunUseCase, now: () => string = () => NOW): RunConductorPassUseCase {
   return new RunConductorPassUseCase({
+    isProxy: () => false,
     driverLease: fx.driverLease,
     runRepo: fx.repo,
     runJournal: fx.journal,
@@ -300,6 +303,7 @@ describe('RunConductorPassUseCase halt', () => {
     const result = await runPass(fx, HOLDER, NOW, advance);
     expect(result).toMatchObject({ outcome: 'completed', halted: true });
     expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
   });
 
@@ -308,6 +312,7 @@ describe('RunConductorPassUseCase halt', () => {
     await createRun(fx.repo);
     const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
     const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -318,7 +323,192 @@ describe('RunConductorPassUseCase halt', () => {
     });
     const result = await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
     expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(advance.calls.length).toBeGreaterThan(0);
     expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+  });
+});
+
+describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
+  type KillallRead = Pick<KillallHaltMarkerPort, 'read'>;
+
+  /** A killall marker fake that answers each read from a fixed queue of states. */
+  function killallFake(states: readonly ('clear' | 'halted' | 'unreadable')[]): KillallRead & { reads: number; sets: number } {
+    const fake = {
+      reads: 0,
+      sets: 0,
+      async read(): Promise<{ state: 'clear' | 'halted' | 'unreadable' }> {
+        const state = states[Math.min(fake.reads, states.length - 1)];
+        fake.reads += 1;
+        return { state };
+      },
+      async set(): Promise<never> {
+        fake.sets += 1;
+        throw new Error('the conductor pass never writes a killall marker');
+      },
+    };
+    return fake;
+  }
+
+  function killallUseCase(fx: Stores, advance: ScriptedAdvance, deps: { killallHalt?: KillallRead | null; isProxy?: (value: unknown) => boolean }): RunConductorPassUseCase {
+    return new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      ...(deps.killallHalt === undefined ? {} : { killallHalt: deps.killallHalt }),
+      ...('isProxy' in deps ? { isProxy: deps.isProxy as (value: unknown) => boolean } : {}),
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance,
+      now: () => NOW,
+    });
+  }
+
+  async function killallPass(fx: Stores, advance: ScriptedAdvance, deps: { killallHalt?: KillallRead | null; isProxy?: (value: unknown) => boolean }): Promise<RunConductorPassResult> {
+    return killallUseCase(fx, advance, deps).runPass({ holderId: HOLDER, nowIso: NOW });
+  }
+
+  it('an absent killallHalt reads as not killall-halted: no reason on a clear pass', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await runPass(fx, HOLDER, NOW, advance);
+    expect(result).toMatchObject({ outcome: 'completed', halted: false });
+    if (result.outcome !== 'completed') {
+      throw new Error('expected completed');
+    }
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('a clear killallHalt reads as not killall-halted', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const killall = killallFake(['clear']);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await killallPass(fx, advance, { killallHalt: killall });
+    expect(result).toMatchObject({ outcome: 'completed', halted: false });
+    if (result.outcome !== 'completed') {
+      throw new Error('expected completed');
+    }
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('a present killallHalt halts the pass: advance is told halted true and the result carries killall-halted', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const killall = killallFake(['halted']);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await killallPass(fx, advance, { killallHalt: killall });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+    // The pass never writes or removes the marker.
+    expect(killall.sets).toBe(0);
+  });
+
+  it('an unreadable killallHalt fails closed as killall-halted', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await killallPass(fx, advance, { killallHalt: killallFake(['unreadable']) });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+  });
+
+  it('a killall halt recorded mid-pass halts later action admissions only', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    // Read order: pass start (clear), step 1 admission (clear), later admissions (halted).
+    const killall = killallFake(['clear', 'clear', 'halted']);
+    const advance = new ScriptedAdvance(
+      new Map([
+        [RUN_ID, [{ outcome: 'entered', state: 'dispatching' }, { outcome: 'entered', state: 'dispatching' }, { outcome: 'waiting', reason: 'admission' }]],
+      ]),
+    );
+    const result = await killallPass(fx, advance, { killallHalt: killall });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThanOrEqual(3);
+    expect(advance.calls[0].request.halted).toBe(false);
+    expect(advance.calls.slice(1).every((call) => call.request.halted === true)).toBe(true);
+  });
+
+  it('a null killallHalt fails closed as killall-halted', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await killallPass(fx, advance, { killallHalt: null });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+  });
+
+  it('hostile killallHalt ports — explicit undefined read, non-callable read, throwing read, throwing getter, rejected read, malformed answer — all fail closed as killall-halted', async () => {
+    const hostile: (unknown)[] = [
+      { read: undefined },
+      { read: 'not-a-function' },
+      { read: () => Promise.reject(new Error('store down')) },
+      Object.defineProperty({}, 'read', { get() { throw new Error('getter'); } }),
+      { read: async () => ({ state: 'halted', extra: true }) },
+      { read: async () => 'clear' },
+      { read: async () => null },
+      { read: async () => ['clear'] },
+    ];
+    for (const killallHalt of hostile) {
+      const fx = stores();
+      await createRun(fx.repo);
+      const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+      const result = await killallPass(fx, advance, { killallHalt: killallHalt as KillallRead });
+      expect(result, JSON.stringify(killallHalt)).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+      expect(advance.calls.length).toBeGreaterThan(0);
+      expect(advance.calls.every((call) => call.request.halted === true), JSON.stringify(killallHalt)).toBe(true);
+    }
+  });
+
+  it('a Proxy killallHalt fails closed before any trap runs', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const killallHalt = new Proxy(
+      {},
+      {
+        get(): never {
+          throw new Error('trap must never run');
+        },
+      },
+    ) as unknown as KillallRead;
+    const result = await killallPass(fx, advance, { killallHalt, isProxy: types.isProxy });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    expect(advance.calls.length).toBeGreaterThan(0);
+    expect(advance.calls.every((call) => call.request.halted === true)).toBe(true);
+  });
+
+  it('a missing, non-function or throwing Proxy detector fails closed as killall-halted instead of passing the guard', async () => {
+    const detectors: readonly unknown[] = [undefined, null, 'not-a-function', () => undefined, () => 0, () => { throw new Error('detector failed'); }];
+    for (const detector of detectors) {
+      const fx = stores();
+      await createRun(fx.repo);
+      const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+      const result = await killallPass(fx, advance, {
+        killallHalt: killallFake(['clear']),
+        isProxy: detector as (value: unknown) => boolean,
+      });
+      expect(result, String(detector)).toMatchObject({ outcome: 'completed', halted: true, reason: 'killall-halted' });
+    }
+  });
+
+  it('the existing halt marker behaviour is unchanged: a halted ConductorHaltPort with a clear killallHalt reports no killall reason', async () => {
+    const fx = stores();
+    await fx.halt.set({ halted: true, nowIso: NOW });
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const result = await killallPass(fx, advance, { killallHalt: killallFake(['clear']) });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    if (result.outcome !== 'completed') {
+      throw new Error('expected completed');
+    }
+    expect(result.reason).toBeUndefined();
   });
 });
 
@@ -491,6 +681,7 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
     let index = 0;
     const clock = () => times[Math.min(index++, times.length - 1)];
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -527,6 +718,7 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
       },
       release: (request) => driverLease.release(request),
       check: (request) => driverLease.check(request),
+      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
     };
     const repo = fx.repo;
     const wrappedRepo = {
@@ -540,6 +732,7 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
     };
 
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: wrappedDriver,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -581,6 +774,7 @@ describe('RunConductorPassUseCase run lease lost mid-pass', () => {
       new Map([[RUN_ID, [{ outcome: 'entered', state: 'dispatching' }, { outcome: 'entered', state: 'running' }] as AdvanceLaneRunResult[]]]),
     );
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: refusingRepo(fx, 2),
       runJournal: fx.journal,
@@ -601,6 +795,7 @@ describe('RunConductorPassUseCase run lease lost mid-pass', () => {
     await createRun(fx.repo);
     const advance = new ScriptedAdvance(new Map());
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: refusingRepo(fx, 1),
       runJournal: fx.journal,
@@ -631,6 +826,7 @@ describe('RunConductorPassUseCase stops from inside a run (KF-34a2)', () => {
     let index = 0;
     const clock = () => times[Math.min(index++, times.length - 1)];
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -671,6 +867,7 @@ describe('RunConductorPassUseCase stops from inside a run (KF-34a2)', () => {
       },
     };
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -777,6 +974,7 @@ describe('RunConductorPassUseCase session-start gate (KF-34a1)', () => {
     dispatchStaggerMs?: number,
   ): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -1109,6 +1307,7 @@ describe('RunConductorPassUseCase session-start gate (KF-34a1)', () => {
     );
     const clock = steppingClock(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: {
@@ -1203,7 +1402,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
 
   async function realHarness(runs: { runId: string; attemptId: string }[]): Promise<RealHarness> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const runJournal = new LaneRunJournalAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const driverLease = new ConductorDriverLeaseAdapter();
@@ -1273,6 +1472,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
     ]);
     const clock = steppingClockRealAdvance(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.runJournal,
@@ -1328,6 +1528,7 @@ describe('RunConductorPassUseCase real advance (KF-34a2)', () => {
     };
     const clock = steppingClockRealAdvance(NOW);
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.runJournal,
@@ -1441,7 +1642,7 @@ describe('RunConductorPassUseCase ambiguous intent stop and resume (PT1b3a / HN1
   /** HN1's exact shape (or its running twin): a run parked `ambiguous` over an open, ambiguous pending intent. */
   async function hn1(shape: 'gate' | 'stop'): Promise<Hn1> {
     const runRepo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attemptRepo = new AttemptRepositoryAdapter();
     const executionJournal = new ExecutionJournalAdapter();
     const workOrderRepo = new WorkOrderRepositoryAdapter();
@@ -1545,6 +1746,7 @@ describe('RunConductorPassUseCase ambiguous intent stop and resume (PT1b3a / HN1
 
   function passOf(h: Hn1, journals: { advance?: LaneRunJournalPort; resume?: LaneRunJournalPort } = {}): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: h.driverLease,
       runRepo: h.runRepo,
       runJournal: h.journal,
@@ -1769,6 +1971,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
     extra: Partial<RunConductorPassDependencies> = {},
   ): RunConductorPassUseCase {
     return new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -1947,6 +2150,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
       return admission;
     });
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -2235,6 +2439,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
       return call < 2 ? entered(call === 0 ? 'dispatching' : 'running') : admission;
     });
     const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: wrappedRepo,
       runJournal: fx.journal,
@@ -2361,6 +2566,7 @@ describe('RunConductorPassUseCase pass pool (KF-34b)', () => {
     };
     const staggerMs = 500;
     const result = await new RunConductorPassUseCase({
+      isProxy: () => false,
       driverLease: fx.driverLease,
       runRepo: fx.repo,
       runJournal: fx.journal,
@@ -2404,6 +2610,10 @@ describe('ConductorDriverLeaseKeeper loss latch and expiry monotonicity (KF-34b)
         portCalls += 1;
         throw new Error('storage exploded');
       },
+      verifyFence: async () => {
+        portCalls += 1;
+        throw new Error('storage exploded');
+      },
     };
     const keeper = new ConductorDriverLeaseKeeper({ driverLease, holderId: HOLDER, now: () => NOW });
     await expect(keeper.renew()).rejects.toThrow('storage exploded');
@@ -2426,6 +2636,7 @@ describe('ConductorDriverLeaseKeeper loss latch and expiry monotonicity (KF-34b)
       },
       release: (request) => driverLease.release(request),
       check: (request) => driverLease.check(request),
+      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
     };
     let current = Date.parse(NOW);
     const keeper = new ConductorDriverLeaseKeeper({

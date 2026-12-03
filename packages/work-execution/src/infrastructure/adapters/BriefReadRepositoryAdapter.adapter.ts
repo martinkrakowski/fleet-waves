@@ -130,6 +130,29 @@ export class BriefReadRepositoryAdapter implements BriefReadRepositoryPort {
     return this.putToFile(record, stateDir);
   }
 
+  async list(): Promise<readonly BriefReadRecord[]> {
+    if (this.quarantined) {
+      throw new StateFileUnreadableError(BRIEF_READS_FILE, null, 'the brief-read store is quarantined; no read until it is repaired');
+    }
+    const stateDir = this.options?.stateDir;
+    if (stateDir === undefined) {
+      return [...this.inMemoryRecords];
+    }
+    const target = path.join(stateDir, BRIEF_READS_FILE);
+    try {
+      return await parseRecordListOrQuarantine(
+        target,
+        await readStoreBytes(target),
+        parseBriefReadStateRecord,
+      );
+    } catch (error: unknown) {
+      if (error instanceof StateFileUnreadableError) {
+        this.quarantined = true;
+      }
+      throw error;
+    }
+  }
+
   private async putToFile(
     record: BriefReadRecord,
     stateDir: string,

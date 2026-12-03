@@ -830,4 +830,121 @@ describe("createFleetWebApiClient", () => {
       expect(result.fallbackReason).toContain("/v1/runs/passes");
     });
   });
+  describe("fetchSeatCatalog, fetchSeatNext and fetchWorkOrderSeats", () => {
+    // The composed client always provides the optional readers; the factory
+    // result is narrowed here so the optionality stays for other fakes.
+    const seatReaders = (client: ReturnType<typeof createFleetWebApiClient>) => ({
+      catalog: client.fetchSeatCatalog!,
+      next: client.fetchSeatNext!,
+      workOrderSeats: client.fetchWorkOrderSeats!,
+    });
+
+    it("addresses /v1/seats for the catalog read", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await seatReaders(client).catalog(null);
+
+      expect(requestedUrls).toEqual([`${BASE_URL}/v1/seats`]);
+    });
+
+    it("encodes projectId and role into the /v1/seats/next query", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await seatReaders(client).next(
+        { projectId: "fleet v2/x", role: "high-risk-reviewer" },
+        null,
+      );
+
+      expect(requestedUrls).toEqual([
+        `${BASE_URL}/v1/seats/next?projectId=fleet+v2%2Fx&role=high-risk-reviewer`,
+      ]);
+    });
+
+    it("encodes the optional kind, workOrderId, attemptId and round parameters", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await seatReaders(client).next(
+        {
+          projectId: "p",
+          role: "fix",
+          kind: "code-review",
+          workOrderId: "wo 1",
+          attemptId: "att_1",
+          round: 3,
+        },
+        null,
+      );
+
+      expect(requestedUrls).toEqual([
+        `${BASE_URL}/v1/seats/next?projectId=p&role=fix&kind=code-review&` +
+          `workOrderId=wo+1&attemptId=att_1&round=3`,
+      ]);
+    });
+
+    it("addresses /v1/work-orders/:id/seats with an encoded id", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await seatReaders(client).workOrderSeats("wo 0142/../x", null);
+
+      expect(requestedUrls).toEqual([
+        `${BASE_URL}/v1/work-orders/wo%200142%2F..%2Fx/seats`,
+      ]);
+    });
+
+    it("requests no-store so a server render never serves a cached read", async () => {
+      let capturedInit: RequestInit | undefined;
+      const client = createFleetWebApiClient({
+        baseUrl: BASE_URL,
+        fetchImpl: async (_input, init) => {
+          capturedInit = init;
+          return jsonResponse(200, { ok: true });
+        },
+      });
+
+      await seatReaders(client).catalog(null);
+
+      expect(capturedInit?.cache).toBe("no-store");
+    });
+
+    it("falls back to the fixture on a 501 for all three reads", async () => {
+      const client = clientWith(() =>
+        Promise.resolve(
+          jsonResponse(NOT_IMPLEMENTED_STATUS, {
+            operationId: "op-1",
+            code: "NOT_IMPLEMENTED",
+            result: null,
+          }),
+        ),
+      );
+      const readers = seatReaders(client);
+
+      const catalog = await readers.catalog(null);
+      expect(catalog.source).toBe("fixture-fallback");
+      expect(catalog.status).toBe(501);
+      expect(catalog.fallbackReason).toContain("NOT_IMPLEMENTED");
+      expect(catalog.fallbackReason).toContain("/v1/seats");
+
+      const next = await readers.next({ projectId: "p", role: "fix" }, null);
+      expect(next.source).toBe("fixture-fallback");
+      expect(next.status).toBe(501);
+      expect(next.fallbackReason).toContain("/v1/seats/next");
+
+      const workOrderSeats = await readers.workOrderSeats("wo-1", null);
+      expect(workOrderSeats.source).toBe("fixture-fallback");
+      expect(workOrderSeats.status).toBe(501);
+      expect(workOrderSeats.fallbackReason).toContain("/v1/work-orders/wo-1/seats");
+    });
+  });
 });

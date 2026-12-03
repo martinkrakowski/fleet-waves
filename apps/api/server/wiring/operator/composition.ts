@@ -44,6 +44,7 @@ import {
   InspectOutstandingCoordinationUseCase,
   InspectProjectProfileUseCase,
   ListOrchestratorSessionsUseCase,
+  ListOwnerItemsUseCase,
   ListOwnerQuestionsUseCase,
   ListProjectProfilesUseCase,
   PublishProjectObservationUseCase,
@@ -51,6 +52,7 @@ import {
   ReadProjectAttentionUseCase,
   ReconcileOrchestratorRequestUseCase,
   RecordAuthorizationConsumptionUseCase,
+  RecordOwnerItemUseCase,
   RecordProjectProbeUseCase,
   RecordRelayAcknowledgementUseCase,
   RegisterOrchestratorSessionUseCase,
@@ -78,7 +80,9 @@ export interface OperatorComposition {
   resolveOwnerItem: ResolveOwnerItemUseCase;
   checkOwnerDecision: CheckOwnerDecisionUseCase;
   recordAuthorizationConsumption: RecordAuthorizationConsumptionUseCase;
+  recordOwnerItem: RecordOwnerItemUseCase;
   readProjectAttention: ReadProjectAttentionUseCase;
+  listOwnerItems: ListOwnerItemsUseCase;
   inspectOutstandingCoordination: InspectOutstandingCoordinationUseCase;
   sendFleetRelay: SendFleetRelayUseCase;
   recordRelayAcknowledgement: RecordRelayAcknowledgementUseCase;
@@ -133,7 +137,9 @@ function unconfiguredOperatorComposition(): OperatorComposition {
     resolveOwnerItem: new ResolveOwnerItemUseCase(),
     checkOwnerDecision: new CheckOwnerDecisionUseCase(),
     recordAuthorizationConsumption: new RecordAuthorizationConsumptionUseCase(),
+    recordOwnerItem: new RecordOwnerItemUseCase(),
     readProjectAttention: new ReadProjectAttentionUseCase(),
+    listOwnerItems: new ListOwnerItemsUseCase(),
     inspectOutstandingCoordination: new InspectOutstandingCoordinationUseCase(),
     sendFleetRelay: new SendFleetRelayUseCase(),
     recordRelayAcknowledgement: new RecordRelayAcknowledgementUseCase(),
@@ -313,6 +319,12 @@ export function createConfiguredOperatorComposition(
       decisionTransport,
     }),
     readProjectAttention: new ReadProjectAttentionUseCase({ attentionPort }),
+    listOwnerItems: new ListOwnerItemsUseCase({ itemRepo: ownerItemRepo }),
+    recordOwnerItem: new RecordOwnerItemUseCase({
+      itemRepo: ownerItemRepo,
+      clock: systemClock,
+      ids: { newItemId: () => newUlid() },
+    }),
     inspectOutstandingCoordination: new InspectOutstandingCoordinationUseCase({
       requestRepo,
       publicationPort,

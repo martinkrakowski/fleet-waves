@@ -324,7 +324,8 @@ async function runConductor(
     undefined,
     { now: () => NOW, ...cliOptions },
   );
-  return { code, stdout: io.outLines, stderr: io.errLines };
+  // GC1: the worktree sweep's decision line is its own record, pinned in conductor-worktree-gc.test.ts.
+  return { code, stdout: io.outLines, stderr: io.errLines.filter((line) => !line.startsWith('{"worktreeGc"')) };
 }
 
 function runtimeOf(stateDir?: string, installation?: FleetInstallation): FleetCliRuntime {
@@ -341,6 +342,10 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
   const names = await fs.readdir(dir, { recursive: true });
   const entries: Array<[string, string]> = [];
   for (const name of names) {
+    // GC1: the worktree sweep's schedule (and its lock) carries a per-process owner token mid-sweep; it is not run state.
+    if (name.startsWith('worktree-gc-state.json')) {
+      continue;
+    }
     const full = join(dir, name);
     const stat = await fs.lstat(full);
     if (stat.isFile()) {
@@ -792,7 +797,7 @@ describe('conductor telemetry isolation (OT5, plan §3.7)', () => {
     // O9: the live run also registers one orchestrator session, so orchestrators.json
     // legitimately appears beside the disposition store.
     for (const key of changedKeys) {
-      expect(['telemetry-dispositions.json', 'orchestrators.json']).toContain(key);
+      expect(['telemetry-dispositions.json', 'orchestrators.json', 'worktree-gc-state.json']).toContain(key);
     }
     expect(after['quarantine/']).toBeUndefined();
     expect(Object.keys(after).some((key) => key.startsWith('quarantine'))).toBe(false);

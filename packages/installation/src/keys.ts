@@ -18,6 +18,7 @@ import type {
   ChainsSection,
   ClaimTriageSettings,
   ConductorPolicy,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   CiRunnerSlotSection,
@@ -50,12 +51,15 @@ import type {
   OpencodeHostRunnerSection,
   OwnerSection,
   PolicySection,
+  ProviderBudget,
   ProcedureCoverage,
   ReviewerSection,
   RunnerCapabilityDeclaration,
   RunnerSection,
   SeatSection,
   SeatsPolicy,
+  SentinelInvariantsPolicy,
+  SentinelPolicy,
   ShelfSection,
   TelemetryPolicy,
   VerificationProcedure,
@@ -189,6 +193,9 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
   'capabilities',
   'maxLanes',
   'gateSlot',
+  'optional',
+  'rank',
+  'availability',
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */
@@ -203,6 +210,9 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'capabilities',
   'maxLanes',
   'gateSlot',
+  'optional',
+  'rank',
+  'availability',
   'agyMode',
   'agyAcknowledgement',
 ]);
@@ -337,14 +347,17 @@ export const DAEMON_SHADOW_KEYS: readonly string[] =
 
 export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'forbiddenRoutes',
+  'providerBudgets',
   'perLaneCostCeiling',
   'useFreeSeats',
+  'notifications',
   'liveTail',
   'autoMerge',
   'conductor',
   'board',
   'telemetry',
   'seats',
+  'sentinel',
   'merge',
   'daemon',
 ]);
@@ -352,6 +365,12 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
 export const FORBIDDEN_ROUTE_KEYS: readonly string[] = freezeKeys<ForbiddenRouteRule>()([
   'tool',
   'modelPattern',
+]);
+
+/** One `policy.providerBudgets` entry (CL2). */
+export const PROVIDER_BUDGET_KEYS: readonly string[] = freezeKeys<ProviderBudget>()([
+  'provider',
+  'monthlyUsd',
 ]);
 
 export const LIVE_TAIL_KEYS: readonly string[] = freezeKeys<LiveTailPolicy>()(['content']);
@@ -365,6 +384,7 @@ export const AUTO_MERGE_KEYS: readonly string[] = freezeKeys<AutoMergePolicy>()(
 export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'enabled',
   'stopGraceMinutes',
+  'phantomRunGraceMinutes',
   'premergeMode',
   'reaper',
 ]);
@@ -377,6 +397,7 @@ export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReap
   'repairs',
   'worktrees',
   'disk',
+  'archive',
 ]);
 
 /** Repair kinds in canonical order; the first four are record-only (D14); `merged-worktree` and
@@ -396,7 +417,11 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
     'retentionHours',
     'maxRemovalsPerPass',
     'passBudgetSeconds',
+    'gateJobRetentionDays',
   ]);
+
+export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
+  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays', 'excludeProjects']);
 
 export const CONDUCTOR_REAPER_DISK_KEYS: readonly string[] =
   freezeKeys<ConductorReaperDiskPolicy>()(['minFreePercent', 'clearFreePercent']);
@@ -423,6 +448,26 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'rotate',
   'cooldownMinutes',
   'observationCooldownMinutes',
+]);
+
+export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);
+
+export const SENTINEL_INVARIANTS_KEYS: readonly string[] = freezeKeys<SentinelInvariantsPolicy>()([
+  'gatingStallMinutes',
+  'gatingStallMinCount',
+  'worktreeMargin',
+  'minFreeDiskGiB',
+  'creditMinUsd',
+  'seatErrorRateMax',
+  'driverRestartWindow',
+  'driverLeaseLapseMinutes',
+  'seatMinSample',
+  'missingJobGraceMinutes',
+  'slowPassP50Seconds',
+  'slowPassMaxSeconds',
+  'slowPassWindow',
+  'blindAfterRuns',
+  'doctorUnchangedDebounceMinutes',
 ]);
 
 export const MERGE_KEYS: readonly string[] = freezeKeys<MergePolicySection>()(['repos']);

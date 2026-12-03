@@ -179,9 +179,32 @@ export interface GateSlotSection {
   readonly slots: number;
 }
 
+/**
+ * The declared availability of a runner (AB-TP3A): `available` takes
+ * dispatch, `draining` finishes in-flight work, `absent` is expected down.
+ */
+export type RunnerAvailability = 'available' | 'draining' | 'absent';
+
+/** Documented runner rank and availability defaults and bounds (AB-TP3A). */
+export const DEFAULT_RUNNER_RANK = 100;
+export const MAX_RUNNER_RANK = 1000;
+export const DEFAULT_RUNNER_AVAILABILITY: RunnerAvailability = 'available';
+export const RUNNER_AVAILABILITY_VALUES: readonly RunnerAvailability[] = [
+  'available',
+  'draining',
+  'absent',
+];
+
 /** The fields a host runner carries regardless of its kind. */
 interface HostRunnerCommon {
   readonly port: number;
+  /**
+   * Scheduling rank among comparable runners; lower dispatches first.
+   * Absent means `DEFAULT_RUNNER_RANK`.
+   */
+  readonly rank?: number;
+  /** Declared availability; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   /**
    * The offset the bundled runner program adds to `port` when it dials the
    * server over an ssh tunnel. The frozen `bin/ocm-run` dials `port + 1`, so
@@ -192,6 +215,8 @@ interface HostRunnerCommon {
   readonly capabilities?: RunnerCapabilityDeclaration;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** When true the runner may be absent without blocking; absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** The `runner` block of a v2 host (D7): the kind selects the extra fields. */
@@ -318,12 +343,26 @@ export interface ConductorReaperWorktreePolicy {
   readonly retentionHours?: number;
   readonly maxRemovalsPerPass?: number;
   readonly passBudgetSeconds?: number;
+  /** Days a finished detached gate job directory is kept on its host before the sweep may remove it. */
+  readonly gateJobRetentionDays?: number;
 }
 
 /** The v2 `policy.conductor.reaper.disk` block as written (§3.10.4, §3.10.6); absent fields default. */
 export interface ConductorReaperDiskPolicy {
   readonly minFreePercent?: number;
   readonly clearFreePercent?: number;
+}
+
+/**
+ * The v2 `policy.conductor.reaper.archive` block as written: the nightly off-disk
+ * bundle of each project's `refs/archive/*`. `destination` is an absolute directory
+ * (a `<project>` token is replaced by the project id); with none the bundle is off.
+ */
+export interface ConductorReaperArchivePolicy {
+  readonly destination?: string;
+  readonly retentionDays?: number;
+  /** Project ids (as the bundle names them) left out of the nightly bundle; default none. */
+  readonly excludeProjects?: readonly string[];
 }
 
 /** The v2 `policy.conductor.reaper` section as written; only `enabled` is required. */
@@ -335,6 +374,7 @@ export interface ConductorReaperPolicy {
   readonly repairs?: ConductorReaperRepairs;
   readonly worktrees?: ConductorReaperWorktreePolicy;
   readonly disk?: ConductorReaperDiskPolicy;
+  readonly archive?: ConductorReaperArchivePolicy;
 }
 
 /**
@@ -353,6 +393,8 @@ export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 export interface ConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes?: number;
+  /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
+  readonly phantomRunGraceMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
   readonly reaper?: ConductorReaperPolicy;
 }
@@ -395,12 +437,20 @@ export interface ResolvedConductorReaperWorktreePolicy {
   readonly retentionHours: number;
   readonly maxRemovalsPerPass: number;
   readonly passBudgetSeconds: number;
+  readonly gateJobRetentionDays: number;
 }
 
 /** The effective `policy.conductor.reaper.disk` block: every field present (§3.10.4). */
 export interface ResolvedConductorReaperDiskPolicy {
   readonly minFreePercent: number;
   readonly clearFreePercent: number;
+}
+
+/** The effective `policy.conductor.reaper.archive` block; a null destination means the nightly bundle is off. */
+export interface ResolvedConductorReaperArchivePolicy {
+  readonly destination: string | null;
+  readonly retentionDays: number;
+  readonly excludeProjects: readonly string[];
 }
 
 /** The effective reaper policy: every field present. */
@@ -412,12 +462,14 @@ export interface ResolvedConductorReaperPolicy {
   readonly repairs: Readonly<Record<ConductorReaperRepairKind, boolean>>;
   readonly worktrees: ResolvedConductorReaperWorktreePolicy;
   readonly disk: ResolvedConductorReaperDiskPolicy;
+  readonly archive: ResolvedConductorReaperArchivePolicy;
 }
 
 /** The effective conductor policy: every field present (`resolveConductorPolicy`). */
 export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes: number;
+  readonly phantomRunGraceMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   readonly reaper: ResolvedConductorReaperPolicy;
 }
@@ -442,6 +494,66 @@ export interface ResolvedSeatsPolicy {
   readonly rotate: readonly SeatRotationRole[];
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
+}
+
+/**
+ * The v2 `policy.sentinel.invariants` block as written. Every field is optional; absent means the default
+ * (`resolveSentinelPolicy`). `minFreeDiskGiB` maps absolute root paths to a minimum free GiB.
+ */
+export interface SentinelInvariantsPolicy {
+  readonly gatingStallMinutes?: number;
+  readonly gatingStallMinCount?: number;
+  readonly worktreeMargin?: number;
+  readonly minFreeDiskGiB?: Readonly<Record<string, number>>;
+  readonly creditMinUsd?: number;
+  readonly seatErrorRateMax?: number;
+  /** The restart-count window in minutes. */
+  readonly driverRestartWindow?: number;
+  /** Minutes a driver-lease lapse may last before INV7 fails (default 15). */
+  readonly driverLeaseLapseMinutes?: number;
+  /** Minimum samples before a seat's error rate can fail INV5 (default 10). */
+  readonly seatMinSample?: number;
+  /** Minutes of gating before a missing job counts as stalled in INV1 (default 2). */
+  readonly missingJobGraceMinutes?: number;
+  /** INV11: the median pass duration in seconds above which the check fails (default 120). */
+  readonly slowPassP50Seconds?: number;
+  /** INV11: any single pass longer than this many seconds fails the check (default 900). */
+  readonly slowPassMaxSeconds?: number;
+  /** INV11: how many of the most recent passes the check reads (default 10). */
+  readonly slowPassWindow?: number;
+  /** Consecutive sentinel runs one check may stay `unknown` before it is reported as blind (default 6). */
+  readonly blindAfterRuns?: number;
+  /** Minutes the Lane Doctor stays quiet about a check whose evidence digest is unchanged (default 360, 30 to 1440). */
+  readonly doctorUnchangedDebounceMinutes?: number;
+}
+
+/** The effective invariant thresholds: every field present. */
+export interface ResolvedSentinelInvariantsPolicy {
+  readonly gatingStallMinutes: number;
+  readonly gatingStallMinCount: number;
+  readonly worktreeMargin: number;
+  readonly minFreeDiskGiB: Readonly<Record<string, number>>;
+  readonly creditMinUsd: number;
+  readonly seatErrorRateMax: number;
+  readonly driverRestartWindow: number;
+  readonly driverLeaseLapseMinutes: number;
+  readonly seatMinSample: number;
+  readonly missingJobGraceMinutes: number;
+  readonly slowPassP50Seconds: number;
+  readonly slowPassMaxSeconds: number;
+  readonly slowPassWindow: number;
+  readonly blindAfterRuns: number;
+  readonly doctorUnchangedDebounceMinutes: number;
+}
+
+/** The v2 `policy.sentinel` section as written. */
+export interface SentinelPolicy {
+  readonly invariants?: SentinelInvariantsPolicy;
+}
+
+/** The effective sentinel policy (`resolveSentinelPolicy`). */
+export interface ResolvedSentinelPolicy {
+  readonly invariants: ResolvedSentinelInvariantsPolicy;
 }
 
 /** The v2 `policy.board` section (WB6p). Every field optional; absent or
@@ -612,11 +724,25 @@ export type ProjectPrepareArgvRead =
  * The v2 `policy` section: shape only. The rules are enforced by the loader
  * itself through `validateSeatPolicy` (lane O5) on every v2 file.
  */
+/** One provider's monthly spend cap (CL2). `monthlyUsd` is a positive number. */
+export interface ProviderBudget {
+  readonly provider: string;
+  readonly monthlyUsd: number;
+}
+
 export interface PolicySection {
   readonly forbiddenRoutes?: readonly ForbiddenRouteRule[];
+  /** Absent means no cap anywhere; read it through `providerBudgets`. */
+  readonly providerBudgets?: readonly ProviderBudget[];
   readonly perLaneCostCeiling?: number;
   /** Absent means true: free-tier seats are used. */
   readonly useFreeSeats?: boolean;
+  /**
+   * Absent means on for a single-machine profile (at least one configured
+   * host and every host `transport: 'local'`) and off otherwise; read it
+   * through `resolveNotificationsEnabled`.
+   */
+  readonly notifications?: boolean;
   /** Absent means `{ content: 'summaries' }`; read it through `resolveLiveTailContent`. */
   readonly liveTail?: LiveTailPolicy;
   /** Absent means off (`DEFAULT_AUTO_MERGE_POLICY`); read it through `resolveAutoMergePolicy`. */
@@ -629,6 +755,8 @@ export interface PolicySection {
   readonly telemetry?: TelemetryPolicy;
   /** Absent means no rotation, 60-minute cooling, observations off (`DEFAULT_SEATS_POLICY`); read it through `resolveSeatsPolicy`. */
   readonly seats?: SeatsPolicy;
+  /** Absent means the invariant defaults (`DEFAULT_SENTINEL_POLICY`); read it through `resolveSentinelPolicy`. */
+  readonly sentinel?: SentinelPolicy;
   /** Absent means no merge repository is configured; read it through `resolveMergePolicy`. */
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */
@@ -810,22 +938,34 @@ export interface DerivedRunnerCapabilities {
 export interface OpencodeHostRunnerModel {
   readonly kind: 'opencode';
   readonly port?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_RANK`. */
+  readonly rank?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   readonly tunnelOffset?: number;
   readonly authFile?: string;
   readonly capabilities: DerivedRunnerCapabilities;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** Absent means `false` (required). */
+  readonly optional?: boolean;
 }
 
 /** An agy runner of the model; the mode decides the agy argv (D7). */
 export interface AgyHostRunnerModel {
   readonly kind: 'agy';
   readonly port?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_RANK`. */
+  readonly rank?: number;
+  /** Copied only when present; absent means `DEFAULT_RUNNER_AVAILABILITY`. */
+  readonly availability?: RunnerAvailability;
   readonly tunnelOffset?: number;
   readonly authFile?: string;
   readonly capabilities: DerivedRunnerCapabilities;
   readonly maxLanes?: number;
   readonly gateSlot?: GateSlotSection;
+  /** Absent means `false` (required). */
+  readonly optional?: boolean;
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
 }

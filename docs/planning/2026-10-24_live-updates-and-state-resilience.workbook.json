@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "projectId": "fleet-v2",
+  "planId": "2026-10-24_live-updates-and-state-resilience",
+  "revision": 1,
+  "doc": "docs/planning/2026-10-24_live-updates-and-state-resilience-plan.md",
+  "featureSet": {
+    "id": "live-updates",
+    "title": "Live updates and state resilience"
+  },
+  "lanes": [
+    {
+      "laneId": "E0",
+      "scope": "This plan: owner decisions D1–D4 recorded",
+      "packages": [
+        "docs"
+      ],
+      "tier": 0,
+      "after": []
+    },
+    {
+      "laneId": "E1a",
+      "scope": "Quarantine-on-read-failure in the four file-store.ts copies plus tests per store (corrupt file → quarantine copy with identical bytes, throw names it, nothing written)",
+      "packages": [
+        "work-execution",
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "E1b",
+      "scope": "fleet-v2 state check and state restore, plus the doctor line",
+      "packages": [
+        "cli"
+      ],
+      "tier": 2,
+      "after": [
+        "E1a"
+      ]
+    },
+    {
+      "laneId": "E2",
+      "scope": "ExplainAttemptUseCase, fleet-v2 attempt explain, GET /v1/attempts/:id/explain",
+      "packages": [
+        "work-execution",
+        "api",
+        "cli"
+      ],
+      "tier": 1,
+      "after": [
+        "2026-10-23_attempt-record-gate-predicates-usage/S1",
+        "2026-10-23_attempt-record-gate-predicates-usage/S2"
+      ]
+    },
+    {
+      "laneId": "E3a",
+      "scope": "ChangeSignalPort and an in-memory ring adapter; repository saves emit signals; mtime watch emits resync",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": []
+    },
+    {
+      "laneId": "E3b",
+      "scope": "GET /v1/changes chunked JSON-lines route with after=<seq>, resync, keep-alive, and the read scope",
+      "packages": [
+        "api"
+      ],
+      "tier": 2,
+      "after": [
+        "E3a",
+        "2026-10-18_orchestrator-interaction/T3a"
+      ]
+    },
+    {
+      "laneId": "E3c",
+      "scope": "Lanes page subscribes through the web’s server side and refreshes on signals; 30 s polling stays as the fallback",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "E3b"
+      ]
+    },
+    {
+      "laneId": "E4",
+      "scope": "OwnerNotificationPort, the local adapter (D1), the three triggers, rate limit, policy.notifications",
+      "packages": [
+        "operator-coordination"
+      ],
+      "tier": 2,
+      "after": [
+        "E3a"
+      ]
+    },
+    {
+      "laneId": "E5",
+      "scope": "Offline display in the web Lanes page and the TUI shell (last-known snapshot, dimming, back-off, disabled actions)",
+      "packages": [
+        "web"
+      ],
+      "tier": 2,
+      "after": [
+        "E3c",
+        "2026-10-24_project-onboarding-and-config-ui/P9"
+      ]
+    },
+    {
+      "laneId": "E6",
+      "scope": "Safe worktree removal inside WorkspacePort.removeWorktree",
+      "packages": [
+        "work-execution"
+      ],
+      "tier": 2,
+      "after": [
+        "2026-10-23_host-programs-and-client-server-packaging/P5"
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "D1",
+      "question": "Where do owner notifications go?",
+      "default": "macOS desktop notifications on the orchestrator host first (one local adapter). A Waves push adapter later, once Waves is wired.",
+      "state": "decided"
+    },
+    {
+      "id": "D2",
+      "question": "Signals only, or signals with state?",
+      "default": "Signals only. A client re-reads the route, so a stale or lost signal can never show a wrong state.",
+      "state": "decided"
+    },
+    {
+      "id": "D3",
+      "question": "Does the Lanes page keep polling once the stream exists?",
+      "default": "Yes, as the fallback when the stream is unavailable or the token lacks read.",
+      "state": "decided"
+    },
+    {
+      "id": "D4",
+      "question": "Should state restore be allowed through the API?",
+      "default": "No; CLI only, like installation writes. Restoring state is host administration.",
+      "state": "decided"
+    }
+  ]
+}

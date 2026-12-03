@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import { deriveWorkBoard } from '../work-board.js';
 import type { WorkBoard, WorkBoardResult } from '../work-board.js';
-import { BOARD_SOURCES, DEFAULT_BOARD_POLICY } from '../work-board-facts.js';
+import { BOARD_SOURCES, DEFAULT_BOARD_POLICY, WORK_BOARD_SCHEMA_VERSION } from '../work-board-facts.js';
 import type {
   BoardAttemptFact,
+  BoardDeclarationStep,
   BoardFacts,
   BoardForgeObservationFact,
   BoardForgePullRequestFact,
@@ -299,7 +300,7 @@ describe('R1/R2 lane resolution and cards', () => {
 
     const withDeclaration = boardOf({
       workOrders: [crossProjectWo],
-      declarations: [{ lane: woLaneRef, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW }],
+      declarations: [{ lane: woLaneRef, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: null }],
     });
     expect(withDeclaration.lanes).toHaveLength(4);
     expect(withDeclaration.lanes.some((l) => l.projectId === 'other-project')).toBe(false);
@@ -324,7 +325,7 @@ describe('R1/R2 lane resolution and cards', () => {
     const declarationLane: LaneRef = { kind: 'work-order', projectId: 'p2', workOrderId: 'wo-x' };
     const board = boardOf({
       links: [link(7, { lane: linkLane })],
-      declarations: [{ lane: declarationLane, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW }],
+      declarations: [{ lane: declarationLane, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: null }],
     });
     expect(board.lanes.filter((l) => l.key === 'wo:wo-x')).toHaveLength(1);
     expectNoLaneInTwoColumns(board);
@@ -389,7 +390,7 @@ describe('R3 started', () => {
 
   it('a lapsed declaration alone is in-flight', () => {
     const board = boardOf({
-      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: '2026-10-26T10:00:00.000Z' }],
+      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: '2026-10-26T10:00:00.000Z', outcome: null }],
     });
     expect(board.lanes.find((l) => l.key === A1_KEY)?.placement).toBe('in-flight');
   });
@@ -804,6 +805,7 @@ describe('R7 column precedence', () => {
             seatRole: 'first-pass',
             model: 'model-e',
             declaredAtIso: NOW,
+            outcome: null,
           },
         ],
       },
@@ -993,5 +995,72 @@ describe('purity', () => {
     expect(second.ok).toBe(true);
     if (!first.ok || !second.ok) return;
     expect(first.board).toEqual(second.board);
+  });
+});
+
+describe('LB4 declarations', () => {
+  it('the board schema version is 2 (LB4)', () => {
+    expect(WORK_BOARD_SCHEMA_VERSION).toBe(2);
+    const board = boardOf();
+    expect(board.schemaVersion).toBe(2);
+  });
+
+  it('an in-flight card whose declarations source is not read lists the declarations reading in its notRead', () => {
+    const sources = allReadSources();
+    sources[BOARD_SOURCES.indexOf('declarations')] = { source: 'declarations', repository: null, readAtIso: null, status: 'not-read' };
+    const board = boardOf({
+      sources,
+      declarations: [{ lane: A1, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: null }],
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.placement).toBe('in-flight');
+    expect(a1?.notRead).toContainEqual({ source: 'declarations', repository: null, readAtIso: null, status: 'not-read' });
+    expect(board.columns.inFlight.notRead.map((r) => r.source)).toContain('declarations');
+  });
+
+  it('a declaration with an unknown step or disallowed outcome from a newer writer marks declarations not-read and never guesses', () => {
+    const unknownStep = 'merge' as unknown as BoardDeclarationStep;
+    const fixtures: Array<BoardFacts['declarations']> = [
+      [{ lane: A1, step: unknownStep, seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: null }],
+      [{ lane: A1, step: 'brief', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: 'shipped' }],
+    ];
+    for (const declarations of fixtures) {
+      const board = boardOf({ declarations });
+      const a1 = board.lanes.find((l) => l.key === A1_KEY);
+      expect(a1?.step).toBeNull();
+      expect(a1?.badges.some((b) => b.kind === 'declaration')).toBe(false);
+      expect(board.sources.find((r) => r.source === 'declarations')).toEqual({
+        source: 'declarations',
+        repository: null,
+        readAtIso: null,
+        status: 'not-read',
+        reason: 'unavailable',
+      });
+      expect(a1?.notRead.map((r) => r.source)).toContain('declarations');
+    }
+  });
+
+  it('a newer writer with a valid declaration alongside an invalid one still marks declarations not-read', () => {
+    const board = boardOf({
+      declarations: [
+        { lane: A1, step: 'first-pass', seatRole: 'first-pass', model: 'model-e', declaredAtIso: NOW, outcome: null },
+        { lane: A1, step: 'brief', seatRole: 'builder', model: 'model-e', declaredAtIso: NOW, outcome: 'queued' },
+      ],
+    });
+    expect(board.sources.find((r) => r.source === 'declarations')).toEqual({
+      source: 'declarations',
+      repository: null,
+      readAtIso: null,
+      status: 'not-read',
+      reason: 'unavailable',
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.notRead).toContainEqual({ source: 'declarations', repository: null, readAtIso: null, status: 'not-read', reason: 'unavailable' });
+    // The invalid declaration never becomes a badge; the step comes from the
+    // valid declaration that is already there (latestDeclaration keeps the
+    // first of equal times), and the invalid one is only flagged by the
+    // not-read source reading.
+    expect(a1?.badges.some((b) => b.kind === 'declaration' && b.step === 'brief')).toBe(false);
+    expect(a1?.step).toMatchObject({ kind: 'declared', step: 'first-pass' });
   });
 });

@@ -66,18 +66,47 @@ function recordedSummary(a: AttemptSummary): [word: string, note: string] {
   return recordedStateSummary(a.recordedState, a.capacity);
 }
 
+function hasPendingDecision(a: AttemptSummary): boolean {
+  return a.receipts.decision !== null && a.receipts.decision.pending;
+}
+
+function isRunnerSilent(a: AttemptSummary): boolean {
+  return a.facts.reachable === "unknown" || a.facts.ended === "unknown";
+}
+
+function silentNote(a: AttemptSummary): string {
+  return a.lastKnown ? `runner silent since ${a.lastKnown.at}` : "runner silent";
+}
+
+function hasFailedVerification(a: AttemptSummary): boolean {
+  return a.receipts.verification !== null && !a.receipts.verification.pass;
+}
+
+function activeNote(a: AttemptSummary): string {
+  return `running · ${a.cost ? `${a.cost.minutes} lane min` : ""}`;
+}
+
+function endedSummary(a: AttemptSummary): [word: string, note: string] {
+  if (a.facts.ended === "yes") {
+    return [
+      "ended",
+      a.facts.collected === "yes"
+        ? "ended · collected"
+        : "ended · artifacts not collected"
+    ];
+  }
+  return ["ended", "ended"];
+}
+
 export function summary(a: AttemptSummary): [word: string, note: string] {
-  if (a.receipts.decision && a.receipts.decision.pending) {
-    return ["blocked", `waiting on decision ${a.receipts.decision.id}`];
+  if (hasPendingDecision(a)) {
+    return ["blocked", `waiting on decision ${a.receipts.decision?.id}`];
   }
   if (a.basis === "recorded") {
     return recordedSummary(a);
   }
-  if (a.facts.reachable === "unknown" || a.facts.ended === "unknown") {
-    return [
-      "unknown",
-      a.lastKnown ? `runner silent since ${a.lastKnown.at}` : "runner silent"
-    ];
+  if (isRunnerSilent(a)) {
+    return ["unknown", silentNote(a)];
   }
   if (a.capacity === "pending") {
     return ["queued", "intent recorded · waiting for a slot"];
@@ -85,22 +114,13 @@ export function summary(a: AttemptSummary): [word: string, note: string] {
   if (a.receipts.acceptance) {
     return ["accepted", `accepted at ${a.receipts.acceptance.head}`];
   }
-  if (a.receipts.verification && !a.receipts.verification.pass) {
-    return ["failed", `check failed at ${a.receipts.verification.head}`];
+  if (hasFailedVerification(a)) {
+    return ["failed", `check failed at ${a.receipts.verification?.head}`];
   }
   if (a.facts.active === "yes") {
-    return [
-      "active",
-      `running · ${a.cost ? `${a.cost.minutes} lane min` : ""}`
-    ];
+    return ["active", activeNote(a)];
   }
-  if (a.facts.ended === "yes") {
-    return [
-      "ended",
-      a.facts.collected === "yes" ? "ended · collected" : "ended · artifacts not collected"
-    ];
-  }
-  return ["ended", "ended"];
+  return endedSummary(a);
 }
 
 export const woOf = (
@@ -167,33 +187,51 @@ export function queuePos(
   return q.findIndex((x) => x.id === a.id) + 1;
 }
 
+function isTerminalRecordedState(state: string | undefined): boolean {
+  return state === "ended" || state === "collected" || state === "cancelled";
+}
+
+function noSessionBase(a: AttemptSummary): string {
+  if (a.capacity === "unrecorded") {
+    return "no session recorded · no slot recorded";
+  }
+  if (a.basis === "recorded" && !isTerminalRecordedState(a.recordedState)) {
+    return "no session recorded · no slot recorded";
+  }
+  if (a.basis === "recorded") {
+    return "ended · no slot held";
+  }
+  return "ended · slot released";
+}
+
+function laneBase(a: AttemptSummary, list: AttemptSummary[]): string {
+  const portPart = a.port !== null ? ` · port ${a.port}` : "";
+  const slotPart = a.slot !== null ? ` · slot ${a.slot}` : "";
+  if (a.capacity === "pending") {
+    const boundPart =
+      a.queueBound !== null ? `${a.queueBound} bound · ` : "";
+    return `queued #${queuePos(a, list)} · ${boundPart}no session`;
+  }
+  if (a.session) {
+    return `${a.session}${portPart}${slotPart}`;
+  }
+  if (a.capacity === "held") {
+    return `no session recorded${slotPart}`;
+  }
+  return noSessionBase(a);
+}
+
+function silentSuffix(a: AttemptSummary): string {
+  if (a.facts.reachable === "unknown" && a.lastKnown) {
+    return ` · silent since ${a.lastKnown.at}`;
+  }
+  return "";
+}
+
 export function laneIdLine(
   a: AttemptSummary,
   list: AttemptSummary[] = attempts,
 ): string {
-  const portPart = a.port !== null ? ` · port ${a.port}` : "";
-  const slotPart = a.slot !== null ? ` · slot ${a.slot}` : "";
-  const base =
-    a.capacity === "pending"
-      ? `queued #${queuePos(a, list)} · ${
-          a.queueBound !== null ? `${a.queueBound} bound · ` : ""
-        }no session`
-      : a.session
-        ? `${a.session}${portPart}${slotPart}`
-        : a.capacity === "held"
-          ? `no session recorded${slotPart}`
-          : a.capacity === "unrecorded" ||
-              (a.basis === "recorded" &&
-                a.recordedState !== "ended" &&
-                a.recordedState !== "collected" &&
-                a.recordedState !== "cancelled")
-            ? "no session recorded · no slot recorded"
-            : a.basis === "recorded"
-              ? "ended · no slot held"
-              : "ended · slot released";
-  const silent =
-    a.facts.reachable === "unknown" && a.lastKnown
-      ? ` · silent since ${a.lastKnown.at}`
-      : "";
-  return `${a.id} · ${base}${silent} · ${a.wo}`;
+  const base = laneBase(a, list);
+  return `${a.id} · ${base}${silentSuffix(a)} · ${a.wo}`;
 }

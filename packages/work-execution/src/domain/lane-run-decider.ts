@@ -17,6 +17,9 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
+import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import type { IsProxy } from '@fleet/shared';
 import type {
   LaneRunKeyStep,
   LaneRunParkReason,
@@ -28,6 +31,7 @@ import {
   afterLaneRunPreMergePass,
   laneRunDrainContinues,
   laneRunHaltLiftExit,
+  laneRunBranchBehindExit,
   laneRunHeadChanged,
   laneRunMergeHold,
   LANE_RUN_DRAIN_STEPS,
@@ -36,6 +40,10 @@ import {
 } from './lane-run-transitions.js';
 import type { LaneRunFailureCause, RunStopMode } from './lane-run-transitions.js';
 import type { LaneRunMergeEnqueueFact } from './lane-run-step-facts.js';
+import { isUncertainStep } from './lane-run-uncertain.js';
+import { premergeCarryMatches } from './receipt-carry.js';
+import { isPhantomGuardState } from './phantom-run-guard.js';
+import type { PremergeCarry } from './receipt-carry.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import { SEAT_TRIGGER_CLASSES } from './value-objects/StopReason.vo.js';
 import type { StopReasonValue } from './value-objects/StopReason.vo.js';
@@ -107,13 +115,28 @@ function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * What `ownProp` returns for an own accessor property. Distinct from
+ * `undefined` so a getter-shaped field is never mistaken for an absent one:
+ * validated records never carry accessors, so every consumer that sees this
+ * value fails closed.
+ */
+const OWN_PROP_ACCESSOR = Symbol('own-prop-accessor');
+
 /** The receiver's own data property `key`, read without running any accessor. */
 function ownProp(source: unknown, key: string): unknown {
   try {
     if (typeof source !== 'object' || source === null) {
       return undefined;
     }
-    return Object.getOwnPropertyDescriptor(source, key)?.value;
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      return OWN_PROP_ACCESSOR;
+    }
+    return descriptor.value;
   } catch {
     return undefined;
   }
@@ -239,6 +262,80 @@ export function decideConductorReviewOutcome(input: unknown): ConductorReviewOut
   }
 }
 
+/** The strict cap on the gate command-results array the infrastructure classifier reads. */
+export const GATE_COMMAND_RESULTS_MAX = 64;
+
+/** The result of `classifyGateCommandInfrastructureFailure`: a typed answer, never a throw. */
+export type GateInfrastructureCheckResult =
+  | { readonly ok: true; readonly infrastructureFailure: boolean }
+  | { readonly ok: false; readonly error: 'invalid-input' };
+
+/**
+ * AB-CB17B: whether an accepted-command gate failure is an infrastructure
+ * failure — the gate toolchain itself is missing (exit 127 "command not
+ * found"). It is an infrastructure failure when the first acceptance command
+ * (the install step) exited `127`, or when every command exited `127`. A
+ * `127` from a later command after an earlier command passed is an ordinary
+ * gate failure.
+ *
+ * The only input is the numeric exit codes the gate collector already
+ * recorded from its own subprocess, but the classifier still treats the
+ * input as hostile: it is read only through `readBoundedDenseArray` and
+ * `snapshotPlainDataRecord` (descriptor-only reads, no `[[Get]]`, no
+ * accessor invoked), bounded by `GATE_COMMAND_RESULTS_MAX`, and it never
+ * throws — any malformed shape returns `{ ok: false, error: 'invalid-input' }`
+ * so the collector keeps the ordinary `gate-failed` path.
+ *
+ * `isProxy` is the mandatory trusted Proxy detector (production:
+ * `types.isProxy` from `node:util`, injected by the application caller —
+ * the domain layer refuses node builtins). A transparent Proxy reports a
+ * plain object's prototype, keys and descriptors, so reflection alone
+ * cannot distinguish it; the results array and every element are therefore
+ * refused through the detector before any reflection runs. A non-function
+ * detector, a throwing detector, a Proxy `results`, or a Proxy element
+ * fails closed to `{ ok: false, error: 'invalid-input' }` — never to an
+ * infrastructure match.
+ */
+export function classifyGateCommandInfrastructureFailure(results: unknown, isProxy: IsProxy): GateInfrastructureCheckResult {
+  try {
+    if (typeof isProxy !== 'function' || isProxy(results) === true) {
+      return { ok: false, error: 'invalid-input' };
+    }
+    const bounded = readBoundedDenseArray(results, GATE_COMMAND_RESULTS_MAX);
+    if (bounded === null) {
+      return { ok: false, error: 'invalid-input' };
+    }
+    let commandCount = 0;
+    let firstExitCode: unknown = undefined;
+    let allExited127 = true;
+    for (const element of bounded.array) {
+      if (isProxy(element) === true) {
+        return { ok: false, error: 'invalid-input' };
+      }
+      const snap = snapshotPlainDataRecord(element);
+      if (snap === null) {
+        return { ok: false, error: 'invalid-input' };
+      }
+      if (snap.kind !== 'command') {
+        continue;
+      }
+      commandCount += 1;
+      if (commandCount === 1) {
+        firstExitCode = snap.exitCode;
+      }
+      if (snap.exitCode !== 127) {
+        allExited127 = false;
+      }
+    }
+    if (commandCount === 0) {
+      return { ok: true, infrastructureFailure: false };
+    }
+    return { ok: true, infrastructureFailure: firstExitCode === 127 || allExited127 };
+  } catch {
+    return { ok: false, error: 'invalid-input' };
+  }
+}
+
 /** Minimum wait after a congested gate result before the gate is re-run (KF-30c2). */
 export const GATE_CONGESTION_BACKOFF_MS = 60_000;
 
@@ -250,6 +347,29 @@ export const GATE_UNKNOWN_MAX_RETRIES = 1;
 
 /** PT1d: passes with no free review seat before parking `review-seat-unavailable`. */
 export const REVIEW_SEAT_UNAVAILABLE_MAX_PASSES = 6;
+
+/** AB-TP4B: the base backoff before a `seat-busy`/`transport` review retry. */
+export const REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS = 15_000;
+
+/** AB-TP4B: the cap of the review-transport busy backoff. */
+export const REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS = 300_000;
+
+/**
+ * AB-TP4B: the deterministic capped exponential backoff before the next
+ * `seat-busy`/`transport` review attempt: 15s, 30s, 60s … capped at
+ * `REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS`. `attemptCount` is the count of
+ * busy attempts already made (1 = the first). Any invalid or non-positive
+ * input fails closed to the cap; never throws.
+ */
+export function reviewTransportBusyBackoffMs(attemptCount: number): number {
+  if (typeof attemptCount !== 'number' || !Number.isSafeInteger(attemptCount) || attemptCount < 1) {
+    return REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS;
+  }
+  return Math.min(
+    REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
+    REVIEW_TRANSPORT_BUSY_BASE_BACKOFF_MS * 2 ** (attemptCount - 1),
+  );
+}
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
 export type LaneRunSeatFact = { readonly ok: true; readonly seatIndex: number } | { readonly ok: false };
@@ -314,7 +434,7 @@ export interface LaneRunFacts {
   /** `policy.conductor.stopGraceMinutes` (D12, default 45) (K2 / K7). */
   readonly stopGraceMinutes: number;
   /** The run's last keyed intent without a result (§3.5) (K1b; reconcile in K4/K6). */
-  readonly pendingIntent: { readonly key: string; readonly step: LaneRunKeyStep; readonly reconciliation: 'unread' | 'ambiguous' } | null;
+  readonly pendingIntent: { readonly key: string; readonly step: LaneRunKeyStep; readonly reconciliation: 'unread' | 'ambiguous'; readonly uncertain?: true } | null;
   /** Capacity, one active run per package, global cap (§3.6) (K3/K4). */
   readonly admission: 'admitted' | 'no-capacity' | 'package-busy' | 'global-cap';
   /** Run usage ≥ `policy.perLaneCostCeiling`; unreadable usage = false (K4). */
@@ -357,7 +477,7 @@ export interface LaneRunFacts {
    * final result is neither a pass, fail nor congestion, with its retry and
    * whether an operator abandoned it. Non-null only when `gate === 'unknown'`.
    */
-  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean } | null;
+  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null;
   /**
    * GD1: the round of the gate intent at `head12` with the highest round, then
    * highest retry (0 = run 0); null when there is no gate intent at the head.
@@ -378,6 +498,12 @@ export interface LaneRunFacts {
    * not-clean, so a re-gate never fires on a guess.
    */
   readonly worktreeCleanForReGate?: boolean;
+  /**
+   * PF2: the conductor pass probed this run's recorded worktree and decided it is
+   * a phantom (absent on its host, or never recorded past the grace window).
+   * Absent or false reads as no finding: only a decided park ever sets it.
+   */
+  readonly worktreePhantom?: boolean;
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
@@ -400,6 +526,15 @@ export interface LaneRunFacts {
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   /** KS7a-2: the latest final `premerge` journal result at `head12` (the merging hold's post). */
   readonly premergePost: 'none' | 'success' | 'failure' | 'refused';
+  /**
+   * U6: the verified base-merge carry from the lane head (`headSha`) to the PR
+   * head, from the journal or a fresh `qualifyBaseMergeCarry`; absent or null
+   * when no head move qualifies. When it matches, `premergePost` is read at the
+   * PR head's key, not the lane head's.
+   */
+  readonly premergeCarry?: PremergeCarry | null;
+  /** U6: the head move was definitively refused by the carry evidence (not merely unanswered); absent reads as false. */
+  readonly premergeCarryRefused?: boolean;
   /** KS7b: what the merge queue made of the run's enqueued head at (round, `head12`), from the journal. */
   readonly mergeEnqueue: LaneRunMergeEnqueueFact;
   /** `AssessHeadAcceptance` at `head12` (K6). */
@@ -428,6 +563,8 @@ export interface LaneRunFacts {
     readonly head12: string;
     /** The snapshot's full head sha when the forge read carries it; absent reads as unknown (never a match). */
     readonly headSha?: string;
+    /** U6: the forge's base branch of the open PR; absent reads as unknown (a carry never qualifies on it). */
+    readonly baseRef?: string;
     readonly containsLaneHead: boolean;
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
@@ -474,7 +611,7 @@ export type LaneRunDecision =
       readonly seatIndex: number; readonly retry: number | null }
   | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
-      readonly parkedFrom: LaneRunStateValue }
+      readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain' }
   | { readonly kind: 'wait'; readonly reason: LaneRunWaitReason }
   | { readonly kind: 'done' };
 
@@ -602,6 +739,23 @@ function laneRunPrHeadMovedOf(facts: LaneRunFacts): boolean {
 }
 
 /**
+ * U6: a Tier 2 head move the carry evidence definitively refused (a hand-resolved
+ * merge, a lane-authored change, red CI, a non-merge move) parks `branch-behind`
+ * through the strict-path exit of `laneRunBranchBehindExit`, rather than waiting
+ * on a receipt that can never match. An unanswered question (no evidence port,
+ * CI pending, an unreadable mirror) is not a refusal and returns null. Total.
+ */
+function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null {
+  if (facts.premergeCarryRefused !== true) {
+    return null;
+  }
+  const exit = laneRunBranchBehindExit({ mergePath: 'strict', branchBehind: true, overlapOnMain: true });
+  return exit.kind === 'park'
+    ? { kind: 'park', reason: exit.reason, qualifier: null, parkedFrom: facts.state }
+    : null;
+}
+
+/**
  * KS7a-2: the merging hold's decision (speed plan §3.6.2, D20; §3.3.1): post
  * the `premerge` commit status, the merge hold, before the policy-grant /
  * train / merge tail. Returns `null` to fall through to that tail. Total;
@@ -631,11 +785,21 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   // (its `update-branch` may itself have moved the PR head), the queue outcome
   // (`dropped-fixable`, `held`, `stuck`, `merged`) is handled by the merge
   // tail, never masked by this guard.
+  // U6: a head move that is only the base branch merged into the reviewed head
+  // (verified by `qualifyBaseMergeCarry`, facts.premergeCarry) carries the
+  // release to the PR head, so the post is made, and read, at the PR head. Any
+  // other move the evidence definitively refuses parks `branch-behind` (the
+  // strict-path exit of `laneRunBranchBehindExit`); an unanswered question
+  // (evidence unavailable, CI not yet green) keeps waiting.
+  let postHead12 = facts.head12;
   if (
     record.tier === 2 && hold.kind === 'released' && facts.mergeEnqueue === 'none' &&
     facts.pr !== null && laneRunPrHeadMovedOf(facts)
   ) {
-    return { kind: 'wait', reason: 'premerge-pending' };
+    if (!premergeCarryMatches(facts.premergeCarry, facts.headSha, facts.pr.headSha)) {
+      return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
+    }
+    postHead12 = facts.pr.head12;
   }
   if (hold.kind === 'released' && facts.premergePost === 'success') {
     return null;
@@ -644,14 +808,14 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   if (!post) {
     return { kind: 'park', reason: 'ambiguous', qualifier: 'pre-merge', parkedFrom: facts.state };
   }
-  if (facts.head12 === null) {
+  if (postHead12 === null) {
     return WAIT_FACTS_INCONSISTENT;
   }
   const attempt = facts.attempt;
   if (attempt === null || attempt.round !== record.round) {
     return WAIT_FACTS_INCONSISTENT;
   }
-  const built = laneRunPremergeKey(record.runId, record.round, facts.head12);
+  const built = laneRunPremergeKey(record.runId, record.round, postHead12);
   if (!built.ok) {
     return WAIT_FACTS_INCONSISTENT;
   }
@@ -661,7 +825,7 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
     key: built.key,
     round: record.round,
     seatIndex: attempt.seatIndex,
-    head12: facts.head12,
+    head12: postHead12,
     retry: null,
   };
 }
@@ -820,6 +984,41 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       review: LaneRunReviewFact,
       pendingReason: 'review-pending' | 'premerge-pending',
     ): LaneRunDecision | null => {
+      // AB-TP4B: an outstanding review-transport retry for this step at this
+      // head holds the re-request behind its backoff and its cap. Malformed
+      // retry state is facts-inconsistent (fail closed); the cap parks
+      // `review-seat-unavailable` so counts 1..3 are never parked early, and
+      // before `nextRetryAtIso` the re-request waits. A decided verdict
+      // (`passed`/`failed`) falls through to the caller's own rules.
+      const retryState = ownProp(record, 'reviewTransportRetry');
+      if (retryState !== undefined && retryState !== null) {
+        if (!isPlainRecordObject(retryState)) {
+          return WAIT_FACTS_INCONSISTENT;
+        }
+        const retryStep = ownProp(retryState, 'step');
+        const retryHead12 = ownProp(retryState, 'head12');
+        const retryCount = ownProp(retryState, 'count');
+        const nextRetryAtIso = ownProp(retryState, 'nextRetryAtIso');
+        if (retryStep === kind && retryHead12 === facts.head12) {
+          if (
+            typeof retryCount !== 'number' ||
+            !Number.isSafeInteger(retryCount) ||
+            retryCount < 0 ||
+            typeof nextRetryAtIso !== 'string' ||
+            Number.isNaN(Date.parse(nextRetryAtIso))
+          ) {
+            return WAIT_FACTS_INCONSISTENT;
+          }
+          if (review.verdict !== 'passed' && review.verdict !== 'failed') {
+            if (retryCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS) {
+              return park('review-seat-unavailable', null);
+            }
+            if ((review.verdict === 'none' || review.verdict === 'no-receipt') && now < Date.parse(nextRetryAtIso)) {
+              return wait('review-seat-unavailable');
+            }
+          }
+        }
+      }
       if (review.verdict === 'none') {
         if (!facts.reviewSeat.ok) {
           return reviewSeatUnavailableDecision();
@@ -1090,6 +1289,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         // retries nor decide the cap.
         if (gateUnknown === null || !Number.isSafeInteger(gateUnknown.retry) || gateUnknown.retry < 0) {
           return WAIT_FACTS_INCONSISTENT;
+        }
+        // GC2: a refused gate run is neither an unknown read nor a retry budget
+        // spend; it parks (resumable, visible) rather than waiting forever.
+        if (gateUnknown.refused === true) {
+          return park('ambiguous', 'gate');
         }
         const next = gateUnknown.retry + 1;
         const cap = gateUnknown.operatorAbandoned ? LANE_RUN_MAX_RETRY : GATE_UNKNOWN_MAX_RETRIES;
@@ -1429,8 +1633,32 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       // the operator never read): it falls through to G3d/G4a instead of
       // reconciling, so the run ends without waiting on the review. A graceful
       // stop keeps reconciling the premerge hold.
+      // The same holds for an unread `merge-enqueue` intent: its reconcile waits for ever
+      // when the queue's tip for the run is never final (a superseded entry whose
+      // successor belongs to no run), which left a merging run un-stoppable.
+      // Only while the PR cannot still merge (read as closed; an unreadable PR is null and keeps reconciling): with an open PR the queue
+      // entry survives the stop and the merge pass would merge it under a stopped run, so an
+      // open PR keeps reconciling (the operator closes the PR or drops the entry first).
       const forceStopOverPremerge =
-        facts.pendingIntent.step === 'premerge' && facts.stopMode === 'force';
+        facts.stopMode === 'force' &&
+        (facts.pendingIntent.step === 'premerge' ||
+          (facts.pendingIntent.step === 'merge-enqueue' && facts.pr !== null && facts.pr.state === 'closed'));
+      // U6: a pending `premerge` post whose PR head moved by something the carry
+      // evidence refused parks `branch-behind` instead of reconciling forever.
+      const refusedMove =
+        facts.pendingIntent.step === 'premerge' &&
+        facts.state === 'merging' &&
+        facts.stopMode === null &&
+        record.tier === 2 &&
+        facts.mergeEnqueue === 'none' &&
+        facts.pr !== null &&
+        laneRunPrHeadMovedOf(facts) &&
+        laneRunMergeHold(record.tier, facts.preMerge, record.round).kind === 'released'
+          ? laneRunHeadMoveRefusedPark(facts)
+          : null;
+      if (refusedMove !== null) {
+        return refusedMove;
+      }
       if (!premergeNeedsReview && !forceStopOverPremerge) {
         return { kind: 'reconcile', step: facts.pendingIntent.step, key: facts.pendingIntent.key };
       }
@@ -1477,6 +1705,13 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           });
         }
         return park('ambiguous', 'gate');
+      }
+      // UN1: an uncertain intent (latest result `uncertain` on dispatch, push,
+      // merge-enqueue or premerge) extends ambiguous and never retries: the
+      // park carries `reasonCode: 'uncertain'` so the owner sees why. A plain
+      // ambiguous result on the same step keeps the legacy park without it.
+      if (facts.pendingIntent.uncertain === true && isUncertainStep(facts.pendingIntent.step)) {
+        return { kind: 'park', reason: 'ambiguous', qualifier: facts.pendingIntent.step, parkedFrom: facts.state, reasonCode: 'uncertain' };
       }
       return park('ambiguous', facts.pendingIntent.step);
     }
@@ -1685,6 +1920,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')
     ) {
       return park('step-refused', 'prepare');
+    }
+
+    // PF2: a phantom run (no worktree on its recorded host) parks instead of sitting in its state.
+    if (facts.worktreePhantom === true && isPhantomGuardState(facts.state)) {
+      return park('no-worktree', null);
     }
 
     switch (facts.state) {

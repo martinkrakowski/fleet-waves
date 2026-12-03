@@ -7,6 +7,8 @@
  * delivers nothing. The rate-limit memory is per use case instance.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -45,7 +47,7 @@ function useCaseWith(
   delivery: FakeDelivery,
   notificationsEnabled = true,
 ): NotifyOwnerUseCase {
-  return new NotifyOwnerUseCase({ delivery, notificationsEnabled });
+  return new NotifyOwnerUseCase({ isProxy: types.isProxy, delivery, notificationsEnabled });
 }
 
 describe('NotifyOwnerUseCase', () => {
@@ -69,6 +71,11 @@ describe('NotifyOwnerUseCase', () => {
       'Attempt attempt-a1 blocked: owner attention is needed',
       'Owner question attempt-a1 asked: an answer is needed',
       'Acceptance attempt-a1 blocked: a blocker was recorded',
+      'Request attempt-a1 claimed: an orchestrator is handling it',
+      'Request attempt-a1 dispatched: lane started',
+      'Request attempt-a1 refused: orchestrator declined',
+      'Request attempt-a1 deferred: will retry later',
+      'Request attempt-a1 stalled: two claims expired',
     ]);
   });
 

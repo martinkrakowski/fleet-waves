@@ -68,6 +68,12 @@ export type ReadForgeMergeResult =
        * retro check reads it.
        */
       readonly mergedAtIso?: string | null;
+      /**
+       * The merge-commit oid the forge reported (`mergeCommit { oid }`); null
+       * when the pull request carries none or it is not a 40-hex oid. The
+       * external-merge reconciliation reads it; a null never fails the read.
+       */
+      readonly mergeCommitOid?: string | null;
       readonly contexts: readonly MergeContextSnapshot[];
       readonly unresolvedThreads: number | 'unknown';
     }

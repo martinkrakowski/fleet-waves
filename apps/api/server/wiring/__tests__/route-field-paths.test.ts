@@ -781,7 +781,9 @@ describe("jsonPaths", () => {
       justUnderKeys[`k${i}`] = i;
     }
     expect(jsonPaths(justUnderKeys)).toHaveLength(MAX_NODES - 1);
-  });
+    // Four walks of about 100,000 nodes each: well inside the budget on a quiet host, but over vitest's default 5 s
+    // on a loaded CI runner. The timeout is explicit so the assertion, not the host, decides the result.
+  }, 60_000);
 
   it("refuses an array whose many extra own keys exceed the budget during the lazy key walk, before any child is visited", () => {
     // Budget-first: nodes(1) + length(1) alone stays under MAX_NODES, so the

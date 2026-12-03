@@ -45,6 +45,8 @@ import {
   decideLeaseRelease,
   decideLeaseRenew,
 } from '../../domain/lane-run-lease.js';
+import type { FenceRefusal } from '../../domain/fence-token.js';
+import { decideFencedWrite, readFenceToken } from '../../domain/fence-token.js';
 import type {
   LaneRunRepositoryPort,
   LaneRunRepositoryResult,
@@ -53,9 +55,11 @@ import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
   inspectVersionedRecordListBytes,
+  readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
   StateFileUnknownVersionError,
+  StateFileUnreadableReadOnlyError,
   withFileLock,
   writeJsonAtomically,
   type VersionedRecordParseResult,
@@ -110,6 +114,12 @@ function copy(record: LaneRunRecord): LaneRunRecord {
     runPolicyRevision: record.runPolicyRevision,
     ...(record.branchName === undefined ? {} : { branchName: record.branchName }),
     ...(record.baseBranch === undefined ? {} : { baseBranch: record.baseBranch }),
+    ...(record.reviewTransportRetry === undefined
+      ? {}
+      : {
+        reviewTransportRetry:
+          record.reviewTransportRetry === null ? null : { ...record.reviewTransportRetry },
+      }),
     schemaVersion: LANE_RUN_STORE_VERSION_POLICY.writerVersion,
   };
 }
@@ -295,6 +305,37 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   }
 
   /**
+   * Verify one fence token against the run's own lease. Read-only: a present
+   * but unreadable store is reported as `no-lease-readable` and is never
+   * quarantined or rewritten. Never throws.
+   */
+  async verifyFence(runId: string, token: unknown, nowIso: string): Promise<FenceRefusal | null> {
+    try {
+      if (readFenceToken(token) === null) {
+        return 'invalid-token';
+      }
+      if (typeof runId !== 'string' || runId.trim().length === 0) {
+        return 'no-lease';
+      }
+      let stored: LaneRunRecord | undefined;
+      const target = this.statePath;
+      if (target === null) {
+        stored = this.inMemoryRuns.get(runId);
+      } else {
+        try {
+          stored = (await this.readRecordsFromDisk(target, 'peek')).get(runId);
+        } catch {
+          return 'no-lease-readable';
+        }
+      }
+      const decision = decideFencedWrite({ current: stored?.lease ?? null, token, nowIso });
+      return decision.ok ? null : decision.reason;
+    } catch {
+      return 'no-lease-readable';
+    }
+  }
+
+  /**
    * Run one write under the store's guard. `decide` reads the stored run and
    * returns either a saved record (written) or a refusal (nothing written).
    */
@@ -348,26 +389,46 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
     return join(stateDir, name);
   }
 
-  private async readRecordsFromDisk(target: string): Promise<Map<string, LaneRunRecord>> {
+  private async readRecordsFromDisk(
+    target: string,
+    mode: 'store' | 'peek' = 'store',
+  ): Promise<Map<string, LaneRunRecord>> {
     const records = new Map<string, LaneRunRecord>();
+    const noWrite = mode === 'peek' || this.options.readOnly === true;
     let buffer: Buffer;
-    try {
-      buffer = await fs.readFile(target);
-    } catch (error: unknown) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { code?: string }).code === 'ENOENT'
-      ) {
+    if (noWrite) {
+      // One bounded, no-follow read: a symlink, a non-regular file or an
+      // oversized file is unreadable, and nothing is ever quarantined.
+      const bounded = await readBoundedStoreBytes(target);
+      if (bounded.status === 'missing') {
         return records;
       }
-      throw error;
+      if (bounded.status !== 'ok') {
+        throw new StateFileUnreadableReadOnlyError(target, bounded.status);
+      }
+      buffer = bounded.bytes;
+    } else {
+      try {
+        buffer = await fs.readFile(target);
+      } catch (error: unknown) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          (error as { code?: string }).code === 'ENOENT'
+        ) {
+          return records;
+        }
+        throw error;
+      }
     }
     const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
     if (inspection.status === 'unknown-version') {
       throw new StateFileUnknownVersionError(target, inspection.recordIndex);
     }
     if (inspection.status === 'unreadable') {
+      if (mode === 'peek') {
+        throw new StateFileUnreadableReadOnlyError(target, inspection.detail);
+      }
       return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options.readOnly === true);
     }
     for (const item of inspection.records) {

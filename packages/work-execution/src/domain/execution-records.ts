@@ -430,7 +430,7 @@ export interface ActionJournalEntryRecord {
   readonly action: 'dispatch' | 'reconcile' | 'stop' | 'collect' | 'forge' | 'accept';
   readonly baseCommit: string;
   readonly recordedAtIso: string;
-  readonly status: 'intent-recorded' | 'completed' | 'ambiguous' | 'refused';
+  readonly status: 'intent-recorded' | 'completed' | 'ambiguous' | 'uncertain' | 'refused';
   readonly sessionId: string | null;
   readonly detail: string | null;
   /** The typed stop reason of a refused or ended action (S1); absent on other entries. */
@@ -531,4 +531,13 @@ export function readJournalPullRequestRef(
     kind: 'valid',
     ref: Object.freeze({ repository: copy.repository as string, number: number as number }),
   };
+}
+
+/**
+ * The gate job key of one gate evaluation: `<attemptId>:<headSha>` for gate run 0, and
+ * `<attemptId>:<headSha>/g<N>` for gate run N >= 1. The detached gate jobs are named from its hash, so the
+ * acceptance use case and the invariant sentinel must derive it from this one function.
+ */
+export function gateJobKey(attemptId: string, candidateHeadSha: string, gateRun: number): string {
+  return gateRun === 0 ? `${attemptId}:${candidateHeadSha}` : `${attemptId}:${candidateHeadSha}/g${gateRun}`;
 }

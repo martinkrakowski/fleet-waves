@@ -21,11 +21,11 @@ function readManifest(): Record<string, unknown> {
 }
 
 describe("@fleet/billing scaffold", () => {
-  it("package.json declares name @fleet/billing, private true, license MIT and only @fleet/shared among @fleet/* dependencies", () => {
+  it("package.json declares name @fleet/billing, private true, license UNLICENSED and only @fleet/shared among @fleet/* dependencies", () => {
     const manifest = readManifest();
     expect(manifest.name).toBe("@fleet/billing");
     expect(manifest.private).toBe(true);
-    expect(manifest.license).toBe("MIT");
+    expect(manifest.license).toBe("UNLICENSED");
     const dependencies = manifest.dependencies;
     if (typeof dependencies !== "object" || dependencies === null || Array.isArray(dependencies)) {
       throw new Error("package.json dependencies is not a plain object");
@@ -34,8 +34,29 @@ describe("@fleet/billing scaffold", () => {
     expect(fleetNames).toEqual(["@fleet/shared"]);
   });
 
-  it("src/index.ts re-exports the domain SpendCap module at runtime (FC9B)", async () => {
+  it("src/index.ts re-exports the domain SpendCap, DailyMeter, MeterReadModel and plan-version modules at runtime (FC9B, FC-10.3, FC-10.4, FC-14.1)", async () => {
     const mod = await import("../index.js");
-    expect(Object.keys(mod).sort()).toEqual(["decideSpend", "parseSpendCap", "periodKeyOf"]);
+    expect(Object.keys(mod).sort()).toEqual([
+      "DAILY_METER_MAX_ROWS",
+      "MAX_ID_LENGTH",
+      "MAX_NAME_LENGTH",
+      "MAX_UNIT_REFS",
+      "MAX_VERSIONS",
+      "METER_READ_MODEL_MAX_DAYS",
+      "SUBSCRIPTION_EVENTS",
+      "SUBSCRIPTION_STATES",
+      "SUBSCRIPTION_TRANSITIONS",
+      "aggregateDailyMeter",
+      "applySubscriptionEvent",
+      "buildMeterReadModel",
+      "decidePriceVersionForInstant",
+      "decideSpend",
+      "newRunsAllowed",
+      "parsePlanRecord",
+      "parsePriceVersionRecord",
+      "parseSpendCap",
+      "parseSubscription",
+      "periodKeyOf",
+    ]);
   });
 });
