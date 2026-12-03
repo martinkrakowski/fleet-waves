@@ -76,6 +76,8 @@ export type ReapOrphanWorktreesResult =
         | 'listing-unreadable'
         | 'record-malformed'
         | 'timeout'
+        /** A removal did not answer in time and may still be running: the caller must keep its lease. */
+        | 'removal-timeout'
         | 'lease-lost';
       /** Worktrees removed before the pass stopped (paths only). */
       readonly removedPaths: readonly string[];

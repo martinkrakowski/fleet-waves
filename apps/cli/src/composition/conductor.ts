@@ -488,8 +488,7 @@ export function composeConductor(input: ComposeConductorInput) {
     // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
     reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({
       runRepo: laneRunRepository,
-      runJournal: laneRunJournal,
-      attemptRepo: attemptRepository,
+            attemptRepo: attemptRepository,
       executionJournal,
       // The sweep lists every active profile's clones; the shared read adapter only inspects one.
       profileRead: {

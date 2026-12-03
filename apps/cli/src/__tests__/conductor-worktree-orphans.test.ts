@@ -143,6 +143,15 @@ describe('conductor worktrees orphans (GCU3)', () => {
     expect(await after.claim(Date.parse(NOW), false, 1000, true)).toBeNull();
   });
 
+  it('--apply keeps its lease when a removal did not answer, since git may still be running', async () => {
+    const stateDir = tempStateDir();
+    const { runtime } = stubbed(stateDir, { outcome: 'unknown', reason: 'removal-timeout', removedPaths: [] });
+    const result = await run(runtime, ['orphans', '--apply'], stateDir);
+    expect(result.code).toBe(1);
+    const other = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));
+    expect(await other.claim(Date.parse(NOW), false, 1000, true)).toBe('lock');
+  });
+
   it('--apply exits 1 and removes nothing when the lease is held', async () => {
     const stateDir = tempStateDir();
     const holder = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(stateDir));

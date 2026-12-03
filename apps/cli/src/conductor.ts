@@ -2724,7 +2724,8 @@ async function worktreesOrphansCommand(
   const gate = apply
     ? new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir))
     : null;
-  const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
+  // Longest worst case after a renew: three store reads, an archive call and a removal (90 s) stay well inside it.
+  const leaseMs = 240_000;
   if (gate !== null) {
     const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
     if (blocked !== null) {
@@ -2733,6 +2734,7 @@ async function worktreesOrphansCommand(
     }
   }
   let result: Awaited<ReturnType<typeof runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees>>;
+  let pendingRemoval = false;
   try {
     result = await runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
       dryRun: !apply,
@@ -2742,8 +2744,13 @@ async function worktreesOrphansCommand(
         ? {}
         : { renew: async () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs) }),
     });
+    pendingRemoval = result.outcome === 'unknown' && result.reason === 'removal-timeout';
   } finally {
-    await gate?.release();
+    // An unanswered removal may still be running: its lease is left to expire (it outlasts the longest
+    // removal), never released under it.
+    if (!pendingRemoval) {
+      await gate?.release();
+    }
   }
   io.stdout(`${JSON.stringify(result)}\n`);
   if (result.outcome !== 'completed') {

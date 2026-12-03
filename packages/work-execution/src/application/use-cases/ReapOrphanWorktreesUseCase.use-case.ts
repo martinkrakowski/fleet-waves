@@ -26,11 +26,8 @@
  */
 
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { laneRunJournalState, readLaneRunJournalEntry } from '../../domain/lane-run-journal.js';
-import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
-import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -42,12 +39,10 @@ import type {
   ReapOrphanWorktreesRequest,
   ReapOrphanWorktreesResult,
 } from '../ports/in/ReapOrphanWorktreesPort.in-port.js';
-import { journalsForRuns, type RunJournalRunReads } from './run-journal-reads.js';
 
 /** The reads and workspace calls the sweep needs; narrowed so composition supplies only what it has. */
 export interface ReapOrphanWorktreesDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
-  readonly runJournal: RunJournalRunReads;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAllAttempts'>;
   readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations'>;
   /** Absent (or without `listActiveProfiles`): the sweep answers `not-configured`. */
@@ -83,7 +78,6 @@ const MAX_RUNS = 20_000;
 const MAX_RUN_ATTEMPT_IDS = 1_024;
 const MAX_ATTEMPTS = 100_000;
 const MAX_RESERVATIONS = 10_000;
-const MAX_JOURNAL_ENTRIES = 4_096;
 const MAX_WORKTREES_PER_CLONE = 20_000;
 const MAX_ROOT_ENTRIES_PER_CLONE = 50_000;
 const MAX_IN_PROGRESS = 64;
@@ -93,9 +87,6 @@ const COMMIT_HEX_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Names that mark a helper's worktree or a fleet-internal one: never touched. */
 const HELPER_PREFIX_RE = /^(?:brief-main|hand-|salv|review-|h[0-9]+-|doc-|pf|aa|rem|inv|gc)/;
 
-/** Attempt states that no longer own their worktree (the capacity-release states). */
-const FINISHED_ATTEMPT_STATES: ReadonlySet<string> = new Set(['ended', 'collected', 'cancelled']);
-const TERMINAL_RUN_STATES: ReadonlySet<string> = new Set(LANE_RUN_TERMINAL_STATES as readonly string[]);
 
 /** True when a live run, unfinished attempt or held reservation owns the worktree, by path, name or branch. */
 function ownedByLive(live: LiveSet, worktree: { readonly path: string; readonly name: string; readonly branch: string | null }): boolean {
@@ -475,7 +466,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget, expired);
           if (decided === 'timeout') {
             // An unanswered destructive call may still be running: nothing further is started.
-            return { outcome: 'unknown', reason: 'timeout', removedPaths };
+            return { outcome: 'unknown', reason: 'removal-timeout', removedPaths };
           }
           if (decided === 'deferred') {
             capped = true;
@@ -611,36 +602,12 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       });
     }
 
-    const journalCall = await this.guarded(
-      () => journalsForRuns(this.deps.runJournal, runEntries.map((run) => run.runId)),
-      budget,
-    );
-    if (!journalCall.ok) {
-      return { ok: false, reason: journalCall.failure === 'timeout' ? 'timeout' : 'store-unreadable' };
-    }
-    const liveAttemptIds = new Set<string>();
+    // A worktree that belongs to ANY lane run, terminal or not, is the run GC's to remove (it holds the
+    // artifact-collection gate); only a worktree no run or attempt names is a candidate here.
     for (const run of runEntries) {
-      const raw = journalCall.value instanceof Map ? journalCall.value.get(run.runId) : undefined;
-      const dense = readBoundedDenseArray(raw === undefined ? [] : raw, MAX_JOURNAL_ENTRIES);
-      if (dense === null) {
-        return { ok: false, reason: 'record-malformed' };
-      }
-      const entries: LaneRunJournalEntryRecord[] = [];
-      for (const entry of dense.array) {
-        const read = readLaneRunJournalEntry(entry);
-        if (!read.ok) {
-          return { ok: false, reason: 'record-malformed' };
-        }
-        entries.push(read.entry);
-      }
-      if (!TERMINAL_RUN_STATES.has(laneRunJournalState(entries, run.runId))) {
-        names.add(run.runId);
-        if (run.branchName !== null) {
-          names.add(run.branchName.replace(/^fleet\//, ''));
-        }
-        for (const id of run.attemptIds) {
-          liveAttemptIds.add(id);
-        }
+      names.add(run.runId);
+      if (run.branchName !== null) {
+        names.add(run.branchName.replace(/^fleet\//, ''));
       }
     }
 
@@ -657,15 +624,12 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       if (
         attempt === null ||
         typeof attempt['id'] !== 'string' ||
-        typeof attempt['state'] !== 'string' ||
         !isSafePath(attempt['worktreePath'])
       ) {
         return { ok: false, reason: 'record-malformed' };
       }
-      if (!FINISHED_ATTEMPT_STATES.has(attempt['state']) || liveAttemptIds.has(attempt['id'])) {
-        paths.add(attempt['worktreePath']);
-        names.add(lastSegment(attempt['worktreePath']));
-      }
+      paths.add(attempt['worktreePath']);
+      names.add(lastSegment(attempt['worktreePath']));
     }
 
     const reservationsCall = await this.guarded(() => this.deps.executionJournal.listActiveReservations(), budget);
@@ -839,12 +803,12 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       return 'unknown';
     }
     const archive = readArchive(archiveCall.value);
-    if (archive.outcome === 'refused') {
+    if (archive.outcome === 'refused' || archive.outcome === 'patch-equivalent') {
+      // patch-equivalent leaves no archive ref, so it is never removed here.
       return 'refused';
     }
     const archived =
       archive.outcome === 'published' ||
-      archive.outcome === 'patch-equivalent' ||
       (archive.outcome === 'archived' && archive.ref !== null);
     if (dryRun) {
       return archived || archive.outcome === 'unpublished' ? 'eligible' : 'unknown';

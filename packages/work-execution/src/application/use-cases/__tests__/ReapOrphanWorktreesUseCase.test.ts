@@ -200,8 +200,9 @@ describe('ReapOrphanWorktreesUseCase', () => {
       },
     });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false }));
-    expect([...result.removedPaths].sort()).toEqual([`${ROOT}/archived1`, `${ROOT}/patcheq1`, `${ROOT}/published1`]);
-    expect(result.counts).toMatchObject({ removed: 3, refused: 1, unknown: 1 });
+    expect([...result.removedPaths].sort()).toEqual([`${ROOT}/archived1`, `${ROOT}/published1`]);
+    // patch-equivalent leaves no archive ref, so it is not removed; unpublished cannot happen on a live run.
+    expect(result.counts).toMatchObject({ removed: 2, refused: 2, unknown: 1 });
     expect(h.archiveCalls.every((call) => call.writeRef === true && call.defaultRef === 'refs/remotes/origin/main')).toBe(true);
     expect(h.removeCalls.map((call) => call.worktreePath).sort()).toEqual(result.removedPaths.slice().sort());
     expect(h.removeCalls[0]).toMatchObject({ repositoryRoot: CLONE, worktreeRoot: ROOT, expectedHead: HEAD, expectedLastActivityIso: OLD });
@@ -266,8 +267,10 @@ describe('ReapOrphanWorktreesUseCase', () => {
       reservations: [{ attemptId: 'x', worktreePath: `${ROOT}/reserved1` }, { attemptId: 'y', worktreePath: null }],
     });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false }));
-    expect(result.counts.liveReferenced).toBe(4);
-    expect(result.removedPaths).toEqual([`${ROOT}/finished1`]);
+    // A finished (even uncollected) attempt's worktree belongs to the run GC, never to this sweep.
+    expect(result.counts.liveReferenced).toBe(5);
+    expect(result.removedPaths).toEqual([]);
+    expect(h.removeCalls).toEqual([]);
   });
 
   it('never touches dirty, untracked, locked, busy or recently active worktrees', async () => {
@@ -501,7 +504,7 @@ describe('ReapOrphanWorktreesUseCase', () => {
     expect(archive.removeCalls).toEqual([]);
     // A removal that never answered may still be running: the pass stops and starts nothing further.
     const remove = harness({ worktrees: [wt('xa1111'), wt('xb2222')], storeCallTimeoutMs: 5, remove: never });
-    expect(await remove.useCase.reapOrphanWorktrees({ dryRun: false })).toEqual({ outcome: 'unknown', reason: 'timeout', removedPaths: [] });
+    expect(await remove.useCase.reapOrphanWorktrees({ dryRun: false })).toEqual({ outcome: 'unknown', reason: 'removal-timeout', removedPaths: [] });
     expect(remove.removeCalls).toHaveLength(1);
   });
 
