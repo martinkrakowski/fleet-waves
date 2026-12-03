@@ -23,6 +23,10 @@ export interface WorktreeGcSchedule {
   readonly runningUntilMs: number;
   /** Who holds the lease ('' when nobody): release and renewal compare this before they write. */
   readonly ownerToken: string;
+  /** The last run id the previous bounded scan evaluated; absent when the next scan starts from the beginning. */
+  readonly cursor?: string | null;
+  /** Refused run ids and the epoch ms until which later sweeps skip them. */
+  readonly refusedMemo?: Readonly<Record<string, number>>;
 }
 
 /** The stored schedule exists but cannot be read or parsed: fail closed, never "never swept". */
@@ -54,6 +58,16 @@ export interface WorktreeGcScheduleStore {
 }
 
 export const WORKTREE_GC_STATE_FILE = 'worktree-gc-state.json';
+
+/** The longest cursor or memo key kept; one run id. */
+const MAX_STATE_KEY_CHARS = 256;
+/** The most refused-run memo entries kept. */
+export const WORKTREE_GC_MAX_MEMO_ENTRIES = 4096;
+
+function validCursor(value: unknown): value is string {
+  // eslint-disable-next-line no-control-regex
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_KEY_CHARS && !/[\u0000-\u001f\u007f]/.test(value);
+}
 
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
@@ -106,15 +120,36 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         if (typeof parsed !== 'object' || parsed === null) {
           throw new WorktreeGcStateUnreadableError();
         }
-        const { nextDueMs, lastRunMs, runningUntilMs, ownerToken } = parsed as Record<string, unknown>;
+        const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo } = parsed as Record<string, unknown>;
         if (!finite(nextDueMs) || !finite(lastRunMs)) {
           throw new WorktreeGcStateUnreadableError();
+        }
+        // A present but malformed field is unreadable state, never silently dropped.
+        if (cursor !== undefined && cursor !== null && !validCursor(cursor)) {
+          throw new WorktreeGcStateUnreadableError();
+        }
+        let memo: Record<string, number> | undefined;
+        if (refusedMemo !== undefined) {
+          if (typeof refusedMemo !== 'object' || refusedMemo === null || Array.isArray(refusedMemo)) {
+            throw new WorktreeGcStateUnreadableError();
+          }
+          memo = {};
+          for (const [key, expiry] of Object.entries(refusedMemo)) {
+            if (Object.keys(memo).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+              break;
+            }
+            if (key.length > 0 && key.length <= MAX_STATE_KEY_CHARS && finite(expiry)) {
+              memo[key] = expiry;
+            }
+          }
         }
         return {
           nextDueMs,
           lastRunMs,
           runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0,
           ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
+          ...(cursor !== undefined ? { cursor } : {}),
+          ...(memo !== undefined ? { refusedMemo: memo } : {}),
         };
       } catch {
         throw new WorktreeGcStateUnreadableError();
