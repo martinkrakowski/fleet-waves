@@ -1179,20 +1179,32 @@ export class RequestAttemptAcceptanceUseCase
       // nothing was stored for them) would otherwise ask for a run whose
       // predecessor does not exist and be refused again on every resume.
       let grantedRun = requestedRun;
+      let continuingInFlight = false;
       if (
         requestedRun >= 1 &&
         readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun).kind === 'none'
       ) {
         let highestStored = -1;
+        let highestStoredIncomplete = false;
         for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
-          if (readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run).kind !== 'none') {
+          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
+          if (stored.kind !== 'none') {
             highestStored = run;
+            highestStoredIncomplete = stored.kind === 'incomplete';
             break;
           }
         }
-        grantedRun = Math.min(requestedRun, highestStored + 1);
+        // GRF1: an in-flight (incomplete) highest run is continued, not stepped
+        // over. The stored outcome is read under this head's own key prefix, so a
+        // run started at another head is never found here and never continued.
+        if (highestStoredIncomplete && allowPending) {
+          grantedRun = highestStored;
+          continuingInFlight = true;
+        } else {
+          grantedRun = Math.min(requestedRun, highestStored + 1);
+        }
       }
-      if (grantedRun >= 1) {
+      if (grantedRun >= 1 && !continuingInFlight) {
         const priorRun = readStoredGateOutcome(
           resolutionEntries,
           id,

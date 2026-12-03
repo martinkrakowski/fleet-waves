@@ -580,6 +580,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
 }
 
 const GATE_DETAIL_CODES: readonly (readonly [RegExp, string])[] = [
+  [/unfinished intent/i, 'gate-intent-unfinished'],
   [/requires a stored/i, 'prior-run-ineligible'],
   [/out of range/i, 'run-out-of-range'],
   [/slot wait|congest/i, 'gate-slot-wait'],
