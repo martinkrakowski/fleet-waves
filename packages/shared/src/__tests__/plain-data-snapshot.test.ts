@@ -392,6 +392,54 @@ describe('snapshotPlainData', () => {
       });
     });
 
+    it('refuses an object with an unbounded number of hidden non-enumerable keys as too-many-keys', () => {
+      // The bounded `for...in` walk only sees enumerable keys, so an object
+      // with one enumerable key and arbitrarily many hidden ones passes the
+      // walk and reaches the classification read. The read's total check must
+      // refuse it: hidden keys can never make the snapshot succeed.
+      const hiddenHeavy: Record<string, number> = { visible: 1 };
+      for (let i = 0; i < 200_000; i += 1) {
+        Object.defineProperty(hiddenHeavy, `h${i}`, { enumerable: false, value: i });
+      }
+      expect(snapshotPlainData(hiddenHeavy, types.isProxy, { maxKeys: 8 })).toEqual({
+        ok: false,
+        reason: 'too-many-keys',
+        path: null,
+      });
+    });
+
+    it('refuses an object with an unbounded number of symbol keys as too-many-keys', () => {
+      const symbolHeavy: Record<string, number> = { visible: 1 };
+      for (let i = 0; i < 200_000; i += 1) {
+        Object.defineProperty(symbolHeavy, Symbol(`s${i}`), { enumerable: true, value: i });
+      }
+      expect(snapshotPlainData(symbolHeavy, types.isProxy, { maxKeys: 8 })).toEqual({
+        ok: false,
+        reason: 'too-many-keys',
+        path: null,
+      });
+    });
+
+    it('pays exactly one own-key enumeration per object within the enumerable bound', () => {
+      // The classification read is the accepted O(K) engine bound (BL06a): it
+      // runs once per object, after the bounded walk, and nothing else
+      // enumerates the hostile object. Pinning the count keeps the kernel from
+      // growing a second unbounded enumeration on the same path.
+      const withHidden: Record<string, unknown> = { a: 1 };
+      Object.defineProperty(withHidden, 'hidden', { enumerable: false, value: 2 });
+      const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        expect(snapshotPlainData(withHidden, types.isProxy, { maxKeys: 8 })).toEqual({
+          ok: false,
+          reason: 'not-enumerable',
+          path: 'hidden',
+        });
+        expect(ownKeysSpy.mock.calls.filter((call) => call[0] === withHidden)).toHaveLength(1);
+      } finally {
+        ownKeysSpy.mockRestore();
+      }
+    });
+
     it('refuses an array longer than maxArrayLength as too-many-items', () => {
       expect(snapshotPlainData([1, 2, 3], types.isProxy, { maxArrayLength: 2 })).toEqual({
         ok: false,

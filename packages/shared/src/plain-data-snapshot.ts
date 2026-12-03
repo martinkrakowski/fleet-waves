@@ -20,8 +20,12 @@
  * materialised. Only an object already known to carry at most `maxKeys`
  * enumerable string keys reaches the single `Reflect.ownKeys` read that
  * classifies hidden keys (symbols, non-enumerables) and the exact total —
- * detecting those is impossible without enumerating them. (`snapArray` checks
- * its `length` bound before its `Reflect.ownKeys` call.)
+ * detecting those is impossible without enumerating them, and no engine
+ * exposes a count-only own-key primitive, so that one read's transient key
+ * list is the accepted `O(K)` engine bound (decided BL06a): it runs at most
+ * once per object, only after the bounded walk, and its total is checked
+ * before any descriptor or value work. (`snapArray` checks its `length` bound
+ * before its `Reflect.ownKeys` call.)
  *
  * Refusal paths are bounded by `boundPath`: control characters (including
  * CR, LF, and TAB) are replaced with `?`, and a path longer than
@@ -329,6 +333,17 @@ function snapRecord(
   // object already known to hold at most `maxKeys` enumerable string keys (or
   // on a value whose bounded walk threw), and the loop below still exits at
   // the first offending key. O(maxKeys) here.
+  //
+  // The read's own cost is the one place the limits cannot bound the work: an
+  // object within the enumerable cap may still carry an arbitrary number of
+  // hidden own keys, which no bounded walk can see. No engine exposes a
+  // count-only own-key primitive (decided BL06a), so this single transient
+  // key list is the accepted `O(K)` engine bound — it runs at most once per
+  // object, is never retained, and the total is checked before any descriptor
+  // or value read, so a hidden-key-heavy object is refused (`too-many-keys`)
+  // without touching its values. Hiding keys therefore cannot make the
+  // snapshot succeed, only pay the same accepted enumeration every plain
+  // record pays.
   const keys = Reflect.ownKeys(value);
   if (keys.length > limits.maxKeys) {
     return refusal('too-many-keys', path);
