@@ -773,6 +773,8 @@ describe('runDoctor', () => {
         line.check !== 'auto-merge' &&
         line.check !== 'notifications' &&
         line.check !== 'gate-slot' &&
+        line.check !== 'worktree-gc' &&
+        line.check !== 'seat-chains' &&
         line.check !== 'runner-optional' &&
         line.check !== 'runner-rank' &&
         line.check !== 'runner-availability',
