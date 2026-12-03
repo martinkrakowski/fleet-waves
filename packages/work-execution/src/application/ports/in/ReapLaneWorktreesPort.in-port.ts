@@ -29,6 +29,12 @@ export interface ReapLaneWorktreesRequest {
   readonly deadlineAtMs?: number;
   /** Run ids to pass over without evaluating (a previous sweep refused them); at most 4096. */
   readonly skipRunIds?: readonly string[];
+  /**
+   * The last run id evaluated by a previous bounded scan; the scan resumes
+   * after it. Absent or null starts from the beginning; an id no longer in the
+   * list also starts from the beginning.
+   */
+  readonly cursor?: string | null;
 }
 
 /** One removed worktree: the run id and the kept branch's tip (null on a dry run). */
@@ -70,6 +76,8 @@ export type ReapLaneWorktreesResult =
       readonly skipped: readonly RefusedOrSkippedRunEntry[];
       /** Removals whose post-removal journal append failed, one entry per removal with the failure reason. */
       readonly journalFailed: readonly ReapWorktreeJournalFailureEntry[];
+      /** Null when the scan reached the end of the run list; otherwise the last run id evaluated. */
+      readonly nextCursor?: string | null;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };

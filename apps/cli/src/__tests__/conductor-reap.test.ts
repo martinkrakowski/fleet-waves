@@ -1405,3 +1405,235 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
     expect(conductorSource).toContain('ReapZombiesUseCase');
   });
 });
+
+// GCU1: one listing per clone answers "is it still registered" for every run,
+// so runs whose worktrees are long gone never starve the present ones.
+describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
+  const GONE_TIP = 'unknown (worktree already gone)';
+  const runIdAt = (i: number): string => `run-01JB${String(i).padStart(22, '0')}`;
+  const pathAt = (i: number): string => `/srv/fleet/worktrees/wt${i}`;
+
+  /** `count` merged runs, each with its own work order and one collected attempt at `pathAt(i)`. */
+  async function seedRuns(runtime: FleetCliRuntime, count: number): Promise<void> {
+    await registerProfile(runtime);
+    for (let i = 0; i < count; i += 1) {
+      await runtime.execution.workOrderRepository.saveWorkOrder({
+        id: `wo-${i}`,
+        projectId: 'example-project',
+        taskId: `task-${i}`,
+        laneId: 'lane-1',
+        repository: 'https://example.com/example.git',
+        baseCommit: COMMIT,
+        ownedPaths: ['packages/example'],
+        policyRevision: 'pol-1',
+        prerequisiteWorkOrderIds: [],
+        state: 'merged',
+        revision: 1,
+        createdAtIso: NOW,
+        updatedAtIso: NOW,
+        risk: 'standard',
+      });
+      await runtime.execution.attemptRepository.saveAttempt({
+        id: `attempt-${i}`,
+        workOrderId: `wo-${i}`,
+        kind: 'initial',
+        fixNumber: 0,
+        priorAttemptId: null,
+        worktreePath: pathAt(i),
+        baseCommit: COMMIT,
+        state: 'collected',
+        outcome: null,
+        briefDigest: 'b'.repeat(64),
+        briefPackagePath: '.lane/brief-package',
+        sessionId: null,
+        completionReceipt: null,
+        artifacts: null,
+        runner: RECORDED_HOST,
+        createdAtIso: NOW,
+        updatedAtIso: NOW,
+      });
+      const created = LaneRun.create({
+        version: 1,
+        runId: runIdAt(i),
+        workOrderId: `wo-${i}`,
+        tier: 2,
+        seatPlanRef: 'c'.repeat(64),
+        cursors: { 'first-pass': 0, fix: null, review: null },
+        round: 0,
+        attemptIds: [`attempt-${i}`],
+        prNumber: null,
+        parked: null,
+        parkCount: 0,
+        lease: null,
+        revision: 1,
+        runPolicyRevision: 'pol-1',
+        branchName: `fleet/${runIdAt(i)}`,
+      });
+      if (!created.success) {
+        throw new Error('fixture must be a valid LaneRun record');
+      }
+      expect(await runtime.conductor.laneRunRepository.create(created.value.toRecord())).toMatchObject({ outcome: 'saved' });
+      expect(
+        await runtime.conductor.laneRunJournal.append(
+          laneRunConductEntry(`01JB${String(i + 1).padStart(21, '0')}`, runIdAt(i), 'merged', NOW),
+        ),
+      ).toMatchObject({ outcome: 'appended' });
+    }
+  }
+
+  /** The production use case's own dependencies with the workspace swapped for a fake. */
+  function useCaseWith(runtime: FleetCliRuntime, workspace: Record<string, unknown>): ReapLaneWorktreesUseCase {
+    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0] }).deps;
+    return new ReapLaneWorktreesUseCase({ ...deps, workspace: workspace as never });
+  }
+
+  const listed = (paths: readonly string[], prunable: readonly string[] = []) => ({
+    outcome: 'listed' as const,
+    worktrees: [
+      { path: '/srv/fleet/clone', head: COMMIT, branch: 'main', locked: false, prunable: false },
+      ...paths.map((p) => ({ path: p, head: COMMIT, branch: null, locked: false, prunable: false })),
+      ...prunable.map((p) => ({ path: p, head: COMMIT, branch: null, locked: false, prunable: true })),
+    ],
+  });
+
+  it('700 gone and 50 present runs are all covered by one reap call: one listing, inspection only for the 50', async () => {
+    const runtime = createFleetCliRuntime({});
+    await seedRuns(runtime, 750);
+    // The 700 oldest runs are gone; the 50 newest are still there.
+    const present = Array.from({ length: 50 }, (_, k) => pathAt(700 + k));
+    const listWorktrees = vi.fn(async () => listed(present));
+    const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+    const useCase = useCaseWith(runtime, { listWorktrees, inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() });
+    const result = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') {
+      return;
+    }
+    expect(listWorktrees).toHaveBeenCalledTimes(1);
+    expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(50);
+    expect(result.alreadyRemoved).toHaveLength(700);
+    expect(result.refused).toHaveLength(50);
+    expect(result.nextCursor).toBeNull();
+    // Gone runs carry the keyed marker (no path), so the next reap never lists or inspects them again.
+    const entries = await runtime.execution.executionJournal.listJournalEntriesForAttempt('attempt-0');
+    const marker = entries.find((e) => e.action === 'collect' && e.status === 'completed');
+    expect(marker?.detail).toContain(`branch fleet/${runIdAt(0)} kept at ${GONE_TIP}`);
+    expect(marker?.detail).not.toContain('/srv/');
+    const again = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+    expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(100);
+    expect(again.outcome === 'reaped' && again.alreadyRemoved.length).toBe(700);
+  }, 120_000);
+
+  it('resumes from the cursor across two calls and a cursor no longer in the list starts over', async () => {
+    const runtime = createFleetCliRuntime({});
+    await seedRuns(runtime, 6);
+    const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+    const useCase = useCaseWith(runtime, {
+      listWorktrees: vi.fn(async () => listed([pathAt(0), pathAt(1), pathAt(2), pathAt(3), pathAt(4), pathAt(5)])),
+      inspectWorktreeForRemoval,
+      removeWorktree: vi.fn(),
+      archiveWorktreeHead: vi.fn(),
+    });
+    const first = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, deadlineAtMs: 1 });
+    expect(first.outcome === 'reaped' && first.nextCursor).toBeNull(); // stopped before any run: no cursor invented
+    // A deadline that lapses once three runs were inspected stops with the third run's id as the cursor.
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (inspectWorktreeForRemoval.mock.calls.length >= 3 ? 10 : 0));
+    let calls: number;
+    try {
+      const part = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, deadlineAtMs: 5 });
+      expect(part.outcome === 'reaped' && part.nextCursor).toBe(runIdAt(2));
+      calls = inspectWorktreeForRemoval.mock.calls.length;
+    } finally {
+      clock.mockRestore();
+    }
+    const rest = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, cursor: runIdAt(2) });
+    expect(rest.outcome === 'reaped' && rest.nextCursor).toBeNull();
+    expect(inspectWorktreeForRemoval.mock.calls.length - calls).toBe(3); // only runs 3, 4, 5
+    const stale = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, cursor: 'run-01JB99999999999999999999ZZ' });
+    expect(inspectWorktreeForRemoval.mock.calls.length - calls).toBe(9); // a vanished cursor scans all six
+    expect(stale.outcome).toBe('reaped');
+  });
+
+  it('an empty, unknown, malformed, null, non-array, throwing or timed-out listing falls back to per-run inspection and marks nothing gone', async () => {
+    const answers: Record<string, () => Promise<unknown>> = {
+      'empty list': async () => ({ outcome: 'listed', worktrees: [] }),
+      unknown: async () => ({ outcome: 'unknown', reason: 'x' }),
+      'malformed entry': async () => ({ outcome: 'listed', worktrees: [{ path: 'relative', prunable: false }] }),
+      'missing prunable': async () => ({ outcome: 'listed', worktrees: [{ path: '/srv/fleet/clone' }] }),
+      null: async () => null,
+      'non-array': async () => ({ outcome: 'listed', worktrees: {} }),
+      throws: async () => {
+        throw new Error('boom');
+      },
+      'throwing getter': async () => ({ outcome: 'listed', get worktrees(): never { throw new Error('getter'); } }),
+      'other root only': async () => listed(['/elsewhere/wt0']),
+    };
+    for (const [name, answer] of Object.entries(answers)) {
+      const runtime = createFleetCliRuntime({});
+      await seedRuns(runtime, 2);
+      const listWorktrees = vi.fn(answer);
+      const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+      const result = await useCaseWith(runtime, { listWorktrees, inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
+        .reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+      expect(result.outcome === 'reaped' && result.alreadyRemoved, name).toEqual([]);
+      expect(inspectWorktreeForRemoval, name).toHaveBeenCalledTimes(2);
+      expect(listWorktrees, name).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('a listing that times out falls back to per-run inspection', async () => {
+    const runtime = createFleetCliRuntime({});
+    await seedRuns(runtime, 2);
+    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0] }).deps;
+    const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+    const result = await new ReapLaneWorktreesUseCase({
+      ...deps,
+      storeCallTimeoutMs: 20,
+      workspace: { listWorktrees: () => new Promise(() => undefined), inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() } as never,
+    }).reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+    expect(result.outcome === 'reaped' && result.alreadyRemoved).toEqual([]);
+    expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(2);
+  });
+
+  it('a path git prints with a trailing or doubled slash still matches; a prunable entry counts as gone', async () => {
+    const runtime = createFleetCliRuntime({});
+    await seedRuns(runtime, 3);
+    const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+    const useCase = useCaseWith(runtime, {
+      listWorktrees: vi.fn(async () => listed([`${pathAt(0)}/`, '/srv/fleet//worktrees/wt1'], [pathAt(2)])),
+      inspectWorktreeForRemoval,
+      removeWorktree: vi.fn(),
+      archiveWorktreeHead: vi.fn(),
+    });
+    const result = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+    expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(2); // wt0 and wt1 present
+    expect(result.outcome === 'reaped' && result.alreadyRemoved).toEqual([{ runId: runIdAt(2) }]);
+  });
+
+  it('a dry run lists nothing and writes nothing; a missing listWorktrees keeps the per-run inspection', async () => {
+    const runtime = createFleetCliRuntime({});
+    await seedRuns(runtime, 2);
+    const listWorktrees = vi.fn(async () => listed([]));
+    const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
+    const dry = await useCaseWith(runtime, { listWorktrees, inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
+      .reapLaneWorktrees({ dryRun: true, nowIso: NOW });
+    expect(dry.outcome === 'reaped' && dry.removed).toHaveLength(2);
+    expect(listWorktrees).not.toHaveBeenCalled();
+    expect(await runtime.execution.executionJournal.listJournalEntriesForAttempt('attempt-0')).toEqual([]);
+    const without = await useCaseWith(runtime, { inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
+      .reapLaneWorktrees({ dryRun: false, nowIso: NOW });
+    expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(2);
+    expect(without.outcome === 'reaped' && without.alreadyRemoved).toEqual([]);
+  });
+
+  it('refuses an invalid cursor as invalid-request', async () => {
+    const runtime = createFleetCliRuntime({});
+    const useCase = useCaseWith(runtime, {});
+    for (const cursor of ['', 'x'.repeat(257), 'run\u0000id', 7, {}, ['a']]) {
+      expect(await useCase.reapLaneWorktrees({ dryRun: true, cursor } as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    const trap = new Proxy({ dryRun: true }, { get: (target, key) => { if (key === 'cursor') { throw new Error('trap'); } return Reflect.get(target, key); } });
+    expect(await useCase.reapLaneWorktrees(trap as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect((await useCase.reapLaneWorktrees({ dryRun: true, cursor: null })).outcome).toBe('reaped');
+  });
+});
