@@ -173,6 +173,45 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
 
+  it('a job whose record cannot be journalled is not started; the next call from a NEW adapter journals it first and its result authenticates', async () => {
+    const counter = join(worktree, 'starts');
+    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const failing = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async () => {
+          throw new Error('File lock timeout on journal.json.lock');
+        },
+      }),
+    );
+    expect(failing.outcome).toBe('pending');
+    expect(failing.outcome === 'pending' ? failing.jobs : []).toHaveLength(0);
+    await sleep(500);
+    expect(() => readFileSync(counter)).toThrow();
+
+    // A fresh adapter (a new process): the record is journalled before the job starts.
+    const journalled: GateJobRecord[] = [];
+    const second = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async (job) => {
+          journalled.push(job);
+        },
+      }),
+    );
+    expect(jobsOf(second)).toEqual(journalled);
+    expect(journalled).toHaveLength(1);
+    await sleep(1800);
+    const done = await adapter().evaluateGatePredicates(
+      request([command], { jobKey: 'run-prejournal', knownJobs: journalled }),
+    );
+    expect(done.outcome).toBe('evaluated');
+    if (done.outcome === 'evaluated') {
+      expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
+    }
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
   it('a host name with a lone surrogate is refused before any job starts (H30)', async () => {
     const ran = join(worktree, 'ran');
     const result = await adapter().evaluateGatePredicates(
