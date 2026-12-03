@@ -493,5 +493,15 @@ export async function requestAttemptAcceptance(
     }
     return readAcceptanceAnswer(response.status, response.body ?? { error: response.error });
   }
-  return readAcceptanceAnswer(response.status, response.body);
+  const answer = readAcceptanceAnswer(response.status, response.body);
+  // An accepted receipt for a head other than the one the user confirmed is
+  // not an acceptance of what they confirmed: unknown is never a pass.
+  if (answer.ok && answer.outcome === "accepted" && answer.candidateHeadSha !== input.candidateHeadSha) {
+    return {
+      ok: false,
+      kind: "malformed-response",
+      reason: "The acceptance answer named a different head than the one confirmed.",
+    };
+  }
+  return answer;
 }

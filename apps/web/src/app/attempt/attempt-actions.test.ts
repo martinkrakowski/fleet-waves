@@ -489,6 +489,26 @@ describe("requestAttemptAcceptance", () => {
     });
   });
 
+  it("treats an accepted answer naming a different head as malformed, never a pass", async () => {
+    const { send } = sendResponding({
+      ok: true,
+      status: 200,
+      body: {
+        code: "OK",
+        result: {
+          outcome: "accepted",
+          candidateHeadSha: "other456",
+          receiptId: "receipt-1",
+        },
+      },
+    });
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.kind).toBe("malformed-response");
+    }
+  });
+
   it("refuses a blank reviewer model before any network call", async () => {
     const { send, calls } = sendResponding({ ok: true, status: 200, body: null });
     const outcome = await requestAttemptAcceptance(
