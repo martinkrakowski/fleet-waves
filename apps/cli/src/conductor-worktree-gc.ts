@@ -116,12 +116,12 @@ export const WORKTREE_GC_PRE_DEADLINE_MS = 5_000;
 
 /** Count refusals by reason code; an unexpected code shape is counted as `other`. */
 function countRefusals(entries: readonly { readonly reason: string }[]): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts = new Map<string, number>();
   for (const entry of entries) {
     const code = /^[A-Za-z0-9 _-]{1,40}$/.test(entry.reason) ? entry.reason : 'other';
-    counts[code] = (counts[code] ?? 0) + 1;
+    counts.set(code, (counts.get(code) ?? 0) + 1);
   }
-  return counts;
+  return Object.fromEntries(counts);
 }
 
 /** True when a pass result shows any run entering or repairing into a terminal state. */
@@ -736,11 +736,12 @@ function addCounts(
   a: Readonly<Record<string, number>> | undefined,
   b: Readonly<Record<string, number>> | undefined,
 ): Record<string, number> {
-  const sum: Record<string, number> = { ...(a ?? {}) };
+  // A Map keeps codes such as `constructor` and `__proto__` plain keys, never inherited members.
+  const sum = new Map<string, number>(Object.entries(a ?? {}));
   for (const [code, n] of Object.entries(b ?? {})) {
-    sum[code] = (sum[code] ?? 0) + n;
+    sum.set(code, (sum.get(code) ?? 0) + n);
   }
-  return sum;
+  return Object.fromEntries(sum);
 }
 
 /** Merge the summaries of successive batches of one manual sweep (counts add; the last idle report and retry flag stand). */

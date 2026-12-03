@@ -870,10 +870,11 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
   it('counts refusals by code across a sweep, the merged batches and the decision record', async () => {
     const reap = vi.fn(async () => ({
       ...reaped([]),
-      refused: [{ runId: 'a', reason: 'dirty' }, { runId: 'b', reason: 'dirty' }, { runId: 'c', reason: 'locked' }, { runId: 'd', reason: 'a/path/not-a-code' }],
+      refused: [{ runId: 'a', reason: 'dirty' }, { runId: 'b', reason: 'dirty' }, { runId: 'c', reason: 'locked' }, { runId: 'd', reason: 'a/path/not-a-code' }, { runId: 'e', reason: 'constructor' }, { runId: 'f', reason: '__proto__' }],
     }));
     const summary = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
-    expect(summary.runWorktrees).toMatchObject({ refused: 4, refusedByCode: { dirty: 2, locked: 1, other: 1 } });
+    expect(summary.runWorktrees).toMatchObject({ refused: 6, refusedByCode: { dirty: 2, locked: 1, other: 1, constructor: 1 } });
+    expect(Object.getOwnPropertyDescriptor(summary.runWorktrees.outcome === 'reaped' ? summary.runWorktrees.refusedByCode : {}, '__proto__')?.value).toBe(1);
     expect(decisionOfSummary(summary, false)).toMatchObject({ refusedByCode: { dirty: 2, locked: 1, other: 1 } });
     const dir = tmp();
     try {
