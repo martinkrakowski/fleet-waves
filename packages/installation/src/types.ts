@@ -391,6 +391,8 @@ export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 export interface ConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes?: number;
+  /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
+  readonly phantomRunGraceMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
   readonly reaper?: ConductorReaperPolicy;
 }
@@ -464,6 +466,7 @@ export interface ResolvedConductorReaperPolicy {
 export interface ResolvedConductorPolicy {
   readonly enabled: boolean;
   readonly stopGraceMinutes: number;
+  readonly phantomRunGraceMinutes: number;
   readonly premergeMode: ConductorPremergeMode;
   readonly reaper: ResolvedConductorReaperPolicy;
 }

@@ -669,6 +669,7 @@ export const CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS: readonly ConductorReaperRepairK
 /** Inclusive integer bounds per number, in minutes (K2 brief, decision 4). */
 export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   stopGraceMinutes: Object.freeze({ min: 5, max: 480 }),
+  phantomRunGraceMinutes: Object.freeze({ min: 1, max: 1440 }),
   intervalMinutes: Object.freeze({ min: 1, max: 1440 }),
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
   staleStopMinutes: Object.freeze({ min: 5, max: 1440 }),
@@ -897,6 +898,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
   return Object.freeze({
     enabled: false,
     stopGraceMinutes: 45,
+    phantomRunGraceMinutes: 15,
     premergeMode: 'human-gate',
     reaper: freshDefaultConductorReaper(),
   });
@@ -934,6 +936,13 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.stopGraceMinutes,
   );
   if (Object.hasOwn(block, 'stopGraceMinutes') && stopGraceMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const phantomRunGraceMinutes = readBoundedInteger(
+    readOwnDataProperty(block, 'phantomRunGraceMinutes'),
+    CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
+  );
+  if (Object.hasOwn(block, 'phantomRunGraceMinutes') && phantomRunGraceMinutes === undefined) {
     return freshDefaultConductorPolicy();
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
@@ -1013,6 +1022,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   return Object.freeze({
     enabled,
     stopGraceMinutes: stopGraceMinutes ?? 45,
+    phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     premergeMode,
     reaper: reaper ?? freshDefaultConductorReaper(),
   });

@@ -42,6 +42,7 @@ import type { LaneRunFailureCause, RunStopMode } from './lane-run-transitions.js
 import type { LaneRunMergeEnqueueFact } from './lane-run-step-facts.js';
 import { isUncertainStep } from './lane-run-uncertain.js';
 import { premergeCarryMatches } from './receipt-carry.js';
+import { isPhantomGuardState } from './phantom-run-guard.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import { SEAT_TRIGGER_CLASSES } from './value-objects/StopReason.vo.js';
@@ -497,6 +498,12 @@ export interface LaneRunFacts {
    * not-clean, so a re-gate never fires on a guess.
    */
   readonly worktreeCleanForReGate?: boolean;
+  /**
+   * PF2: the conductor pass probed this run's recorded worktree and decided it is
+   * a phantom (absent on its host, or never recorded past the grace window).
+   * Absent or false reads as no finding: only a decided park ever sets it.
+   */
+  readonly worktreePhantom?: boolean;
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
@@ -1913,6 +1920,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')
     ) {
       return park('step-refused', 'prepare');
+    }
+
+    // PF2: a phantom run (no worktree on its recorded host) parks instead of sitting in its state.
+    if (facts.worktreePhantom === true && isPhantomGuardState(facts.state)) {
+      return park('no-worktree', null);
     }
 
     switch (facts.state) {

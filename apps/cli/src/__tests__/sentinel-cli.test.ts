@@ -8,7 +8,7 @@ import { runCli } from '../index.js';
 import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -36,9 +36,10 @@ describe('fleet-v2 sentinel invariants', () => {
     const code = await sentinelCommand(['invariants'], c.io, { now: () => NOW, run: okRun() });
     expect(code).toBe(0);
     const lines = c.out.join('').trimEnd().split('\n');
-    expect(lines).toHaveLength(9);
+    expect(lines).toHaveLength(10);
     expect(lines[0]).toBe('INV1 ok code=INV1');
     expect(lines[8]).toBe('INV9 ok code=INV9');
+    expect(lines[9]).toBe('INV10 ok code=INV10');
     expect(c.err).toEqual([]);
   });
 
@@ -56,7 +57,7 @@ describe('fleet-v2 sentinel invariants', () => {
     expect(code).toBe(0);
     const parsed = JSON.parse(c.out.join(''));
     expect(parsed).toMatchObject({ outcome: 'ok', exitCode: 0, observedAt: NOW });
-    expect(parsed.results).toHaveLength(9);
+    expect(parsed.results).toHaveLength(10);
     expect(c.out).toHaveLength(1);
   });
 

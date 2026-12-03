@@ -7,7 +7,8 @@ import { STORE_FILE_MAX_BYTES } from '../file-store.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 
 import { gateJobKey } from '../../../domain/execution-records.js';
-import { latestGateJobKey, readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
+import { latestGateJobKey, readInvariantActiveRunWorktrees, readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
+import type { WorktreeExistence } from '../../../domain/phantom-run-guard.js';
 import { INVARIANT_CREDIT_MAX_USD, readInvariantCredit, readInvariantSeatStats } from '../InvariantSeatCreditProbe.helper.js';
 
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
@@ -311,5 +312,102 @@ describe('latestGateJobKey (INV1 job identity)', () => {
   it('is malformed for an accept entry with an unreadable id or time', () => {
     expect(latestGateJobKey([entry('at-1:accept:zzz:0', '2026-12-02T10:00:00.000Z')], 'at-1')).toBe('malformed');
     expect(latestGateJobKey([entry(`at-1:accept:${HEAD_A}:0`, 'yesterday')], 'at-1')).toBe('malformed');
+  });
+});
+
+describe('readInvariantActiveRunWorktrees (INV10 input)', () => {
+  const runner = { kind: 'opencode', remotePort: null, host: null, hostName: 'h1', agent: null, model: null, variant: null };
+  const attemptOf = (id: string) => ({ id, worktreePath: `/w/${id}`, runner });
+  const withAttempt = (runId: string, parked: unknown = null) => ({ runId, parked, attemptIds: [`a-${runId}`] });
+
+  function read(
+    runs: unknown,
+    journals: Record<string, unknown>,
+    options: {
+      attempts?: Record<string, unknown>;
+      answers?: () => unknown;
+      throwAttempt?: boolean;
+    } = {},
+  ) {
+    const probes: unknown[][] = [];
+    const out = readInvariantActiveRunWorktrees(
+      {
+        runRepo: { list: async () => runs as never },
+        runJournal: { listForRun: async (id: string) => (journals[id] ?? []) as never },
+        attemptRepo: {
+          findAttemptById: async (id: string) => {
+            if (options.throwAttempt === true) throw new Error('unreadable');
+            return (options.attempts?.[id] ?? null) as never;
+          },
+        },
+        worktreeExistence: {
+          probeExistence: async (requests) => {
+            probes.push([...requests]);
+            const answers = options.answers?.();
+            if (answers instanceof Error) throw answers;
+            return (answers ?? requests.map(() => 'present')) as readonly WorktreeExistence[];
+          },
+        },
+      },
+      1000,
+    );
+    return { out, probes };
+  }
+
+  it('reports each active run once with its placement and one batched existence answer', async () => {
+    const { out, probes } = read(
+      [withAttempt('r1'), withAttempt('r2'), withAttempt('r3', { reason: 'x' }), withAttempt('r4'), { runId: 'r5', parked: null, attemptIds: [] }],
+      {
+        r1: [conduct('r1', 'running')],
+        r2: [conduct('r2', 'gating', '2026-12-02T10:30:00.000Z')],
+        r3: [conduct('r3', 'running')],
+        r4: [conduct('r4', 'merged')],
+        r5: [conduct('r5', 'fixing', '2026-12-02T09:00:00.000Z')],
+      },
+      { attempts: { 'a-r1': attemptOf('a-r1'), 'a-r2': attemptOf('a-r2') }, answers: () => ['present', 'absent'] },
+    );
+    expect(await out).toEqual([
+      { runId: 'r1', state: 'running', enteredAtIso: '2026-12-02T11:00:00.000Z', hasPlacement: true, existence: 'present' },
+      { runId: 'r2', state: 'gating', enteredAtIso: '2026-12-02T10:30:00.000Z', hasPlacement: true, existence: 'absent' },
+      { runId: 'r5', state: 'fixing', enteredAtIso: '2026-12-02T09:00:00.000Z', hasPlacement: false },
+    ]);
+    expect(probes).toHaveLength(1);
+    expect(probes[0]).toHaveLength(2);
+  });
+
+  it('is an empty fact when nothing is active, and never probes', async () => {
+    const { out, probes } = read([withAttempt('r1')], { r1: [conduct('r1', 'watching-ci')] });
+    expect(await out).toEqual([]);
+    expect(probes).toHaveLength(0);
+  });
+
+  it('an unreadable attempt or an unanswered probe is unknown, never absent', async () => {
+    const unreadable = read([withAttempt('r1')], { r1: [conduct('r1', 'running')] }, { throwAttempt: true });
+    expect(await unreadable.out).toEqual([
+      { runId: 'r1', state: 'running', enteredAtIso: '2026-12-02T11:00:00.000Z', hasPlacement: true, existence: 'unknown' },
+    ]);
+    for (const answers of [() => new Error('ssh down'), () => [], () => ['absent', 'absent'], () => 'absent']) {
+      const { out } = read([withAttempt('r1')], { r1: [conduct('r1', 'running')] }, { attempts: { 'a-r1': attemptOf('a-r1') }, answers });
+      expect(await out).toEqual([
+        { runId: 'r1', state: 'running', enteredAtIso: '2026-12-02T11:00:00.000Z', hasPlacement: true, existence: 'unknown' },
+      ]);
+    }
+  });
+
+  it('is unavailable on an unreadable or malformed store, never an empty list', async () => {
+    expect(await read({} as never, {}).out).toEqual(UNAVAILABLE);
+    expect(await read([{ runId: 5 }], {}).out).toEqual(UNAVAILABLE);
+    expect(await read([withAttempt('r1')], { r1: [{ kind: 'conduct', state: 'running' }] }).out).toEqual(UNAVAILABLE);
+    const failing = await readInvariantActiveRunWorktrees(
+      {
+        runRepo: { list: async () => { throw new Error('boom'); } },
+        runJournal: { listForRun: async () => [] as never },
+        attemptRepo: { findAttemptById: async () => null },
+        worktreeExistence: { probeExistence: async () => [] },
+      },
+      1000,
+    );
+    expect(failing).toEqual(UNAVAILABLE);
+    expect(await readInvariantActiveRunWorktrees({} as never, 0)).toEqual(UNAVAILABLE);
   });
 });

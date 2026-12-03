@@ -1,6 +1,6 @@
 /**
- * Pure sentinel invariant checks (INV1..INV9). One typed snapshot of probe
- * readings goes in, nine typed results come out, always in INV1..INV9 order.
+ * Pure sentinel invariant checks (INV1..INV10). One typed snapshot of probe
+ * readings goes in, ten typed results come out, always in INV1..INV10 order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
  * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
@@ -13,6 +13,7 @@
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
+import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
   "INV1",
@@ -24,6 +25,7 @@ export const INVARIANT_IDS = [
   "INV7",
   "INV8",
   "INV9",
+  "INV10",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -65,6 +67,8 @@ export interface InvariantThresholds {
   readonly seatMinSample: number;
   /** A gating run with no job counts as stalled only after this many minutes of gating. */
   readonly missingJobGraceMinutes: number;
+  /** INV10: an active run that records no worktree counts as a phantom only after this many minutes in its state. */
+  readonly phantomRunGraceMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -78,6 +82,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   driverLeaseLapseMinutes: 15,
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
+  phantomRunGraceMinutes: PHANTOM_GRACE_MINUTES_DEFAULT,
 });
 
 export interface InvariantSnapshot {
@@ -115,6 +120,19 @@ export interface InvariantSnapshot {
     readonly state: "clear" | "halted" | "unreadable";
   }>;
   readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  /**
+   * INV10: the runs in an active state (running, gating, collecting, fixing) with whether each records a
+   * worktree and host, and the existence probe's answer for a recorded one. Run ids and codes only.
+   */
+  readonly activeRunWorktrees: InvariantProbe<
+    readonly {
+      readonly runId: string;
+      readonly state: string;
+      readonly enteredAtIso?: string;
+      readonly hasPlacement: boolean;
+      readonly existence?: "present" | "absent" | "unknown";
+    }[]
+  >;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -138,6 +156,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV7: "driverLease",
   INV8: "haltMarker",
   INV9: "journalIntegrity",
+  INV10: "activeRunWorktrees",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -374,6 +393,49 @@ function inv9(p: unknown): Outcome {
   return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
 }
 
+function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  let phantoms = 0;
+  let unknown = 0;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const runId = own(raw, "runId");
+    const state = own(raw, "state");
+    const hasPlacement = own(raw, "hasPlacement");
+    const entered = own(raw, "enteredAtIso");
+    const existence = own(raw, "existence");
+    if (typeof runId !== "string" || typeof state !== "string" || typeof hasPlacement !== "boolean") {
+      return MALFORMED;
+    }
+    if (entered !== undefined && !isZonedIsoDateTime(entered)) return MALFORMED;
+    if (existence !== undefined && existence !== "present" && existence !== "absent" && existence !== "unknown") {
+      return MALFORMED;
+    }
+    // A run with no recorded placement needs its state time to be judged at all.
+    if (!hasPlacement && entered === undefined) return MALFORMED;
+    const verdict = decidePhantomRun({
+      state,
+      enteredAtIso: entered === undefined ? null : entered,
+      nowIso,
+      hasPlacement,
+      existence: existence === undefined ? null : existence,
+      graceMinutes: t.phantomRunGraceMinutes,
+      priorUnknowns: 0,
+      maxUnknowns: 1,
+    });
+    if (verdict === "park") phantoms += 1;
+    else if (verdict === "unknown-retry" || verdict === "unknown-attention") unknown += 1;
+  }
+  const evidence = [
+    `phantoms=${phantoms}`,
+    `unknown=${unknown}`,
+    `active=${p.length}`,
+    `grace=${t.phantomRunGraceMinutes}`,
+  ];
+  // A phantom is a finding even beside unreadable probes; unreadable alone is never ok.
+  return { verdict: phantoms > 0 ? "fail" : unknown > 0 ? "unknown" : "ok", evidence };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -424,7 +486,13 @@ function readThresholds(raw: unknown): Thresholds | null {
   const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
   const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
   const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
-  if (leaseLapse === null || seatMinSample === null || missingJobGrace === null) return null;
+  const phantomGrace = int(
+    pick("phantomRunGraceMinutes"),
+    PHANTOM_GRACE_MINUTES_DEFAULT,
+    PHANTOM_GRACE_MINUTES_BOUNDS.min,
+    PHANTOM_GRACE_MINUTES_BOUNDS.max,
+  );
+  if (leaseLapse === null || seatMinSample === null || missingJobGrace === null || phantomGrace === null) return null;
   const win = pick("driverRestartWindow");
   let windowMinutes = 60;
   let maxRestarts = 3;
@@ -454,11 +522,12 @@ function readThresholds(raw: unknown): Thresholds | null {
     driverLeaseLapseMinutes: leaseLapse,
     seatMinSample,
     missingJobGraceMinutes: missingJobGrace,
+    phantomRunGraceMinutes: phantomGrace,
   };
 }
 
 /**
- * Evaluates INV1..INV9. Never throws; always returns nine results in order.
+ * Evaluates INV1..INV10. Never throws; always returns ten results in order.
  * `thresholds` may omit any key (defaults apply); a present-but-invalid value
  * makes every result `unknown`.
  */
@@ -522,8 +591,11 @@ export function evaluateInvariants(
           case "INV8":
             outcome = inv8(probe);
             break;
-          default:
+          case "INV9":
             outcome = inv9(probe);
+            break;
+          default:
+            outcome = inv10(probe, t, nowIso);
             break;
         }
       }

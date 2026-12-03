@@ -74,6 +74,7 @@ export * from "./park-auto-escalation.js";
 export * from "./park-class.js";
 export * from "./park-escalation.js";
 export * from "./park-findings-view.js";
+export * from "./phantom-run-guard.js";
 export * from "./plain-record-reads.js";
 export * from "./plan-backlog.js";
 export * from "./pull-request-tier-label.js";

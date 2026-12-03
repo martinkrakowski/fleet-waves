@@ -35,6 +35,7 @@ import {
   HeldWorkOrderRepositoryAdapter,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
+  WorktreeExistenceAdapter,
   BriefReadRepositoryAdapter,
   DeclarationRepositoryAdapter,
   DeclareLaneActivityUseCase,
@@ -605,6 +606,10 @@ export function composeExecution(input: ComposeExecutionInput) {
   // PK-1: stop, the dispatch conflict stops and collect kill the attempt's
   // process tree on its recorded host (a legacy record is refused by the adapter).
   const processTreeTermination = new ProcessTreeTerminationAdapter({ executorForHost });
+  // PF2: the conductor pass's phantom-run guard asks the recorded host whether a run's worktree exists.
+  const worktreeExistence = new WorktreeExistenceAdapter({
+    executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+  });
 
   const mergeQueueRepository = new MergeQueueRepositoryAdapter({ stateDir });
   // KA3-1: the enqueue guard's halt and pause reads. Durable state gets
@@ -742,6 +747,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     listHeldWorkOrders,
     workOrderRepository,
     attemptRepository,
+    worktreeExistence,
     commitSeatSelection,
     executionJournal,
     mergeRecordRepository,

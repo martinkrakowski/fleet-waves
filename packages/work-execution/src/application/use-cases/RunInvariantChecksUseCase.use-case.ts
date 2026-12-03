@@ -2,11 +2,11 @@
 /**
  * RunInvariantChecksUseCase implements RunInvariantChecksPort: one bounded,
  * read-only pass. It reads one snapshot through InvariantSnapshotPort,
- * evaluates the pure INV1..INV9 checks and journals one fact per check
+ * evaluates the pure INV1..INV10 checks and journals one fact per check
  * through InvariantJournalPort. It never takes a lock and never throws.
  *
  * Unknown is never success: a refused pass, an unavailable probe and a failed
- * check are all exit code 1; exit code 0 means all nine verdicts are `ok`.
+ * check are all exit code 1; exit code 0 means all ten verdicts are `ok`.
  *
  * Hostile-input rule: the request, the snapshot port's answer and the journal
  * port's answer are each copied once through `snapshotPlainData` (with the
@@ -17,7 +17,7 @@
  * Cost bounds: the request copy visits at most 64 nodes; the snapshot answer
  * at most 4096 nodes (arrays of at most 512 items); the journal answer at
  * most 4 nodes. The evaluation is linear in the snapshot. The returned
- * results are validated in O(9 * 8) and are never more than 9 entries.
+ * results are validated in O(10 * 8) and are never more than 10 entries.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
@@ -118,7 +118,7 @@ function own(record: Readonly<Record<string, unknown>>, key: string): unknown {
   return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
-/** Nine results in INV1..INV9 order, each well-formed and within the evidence bounds, else null. */
+/** Ten results in INV1..INV10 order, each well-formed and within the evidence bounds, else null. */
 function validateResults(value: unknown): readonly InvariantResult[] | null {
   if (!Array.isArray(value) || value.length !== INVARIANT_IDS.length) {
     return null;

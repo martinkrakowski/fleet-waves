@@ -130,6 +130,7 @@ import {
   SshExecutor,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
+  WorktreeExistenceAdapter,
   composeCutoverShadowEvidence,
   consumptionId,
   forgeActionScope,
@@ -1078,6 +1079,8 @@ export interface FleetCliRuntime {
     readonly executionJournal: ExecutionJournalAdapter;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
+    /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
+    readonly worktreeExistence: WorktreeExistenceAdapter;
     readonly runner: ExecutionRunnerAdapter;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;

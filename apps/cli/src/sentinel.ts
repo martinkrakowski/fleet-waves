@@ -1,7 +1,7 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV10.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
- * under a 60 s overall deadline. Exit codes: 0 when all nine are `ok`, 1 when any is `fail` or `unknown`
+ * under a 60 s overall deadline. Exit codes: 0 when all ten are `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
  *
  * Output discipline: stdout and stderr carry check ids, verdicts, counts, fixed reason codes and ISO times
@@ -38,6 +38,10 @@ import {
   createFetchDoctorGenerate,
   readInvariantCredit,
   readInvariantRunFacts,
+  readInvariantActiveRunWorktrees,
+  WorktreeExistenceAdapter,
+  ExecutorForHost,
+  type WorktreeExistencePort,
   latestGateJobKey,
   gateJobKeyHash,
   ExecutionJournalAdapter,
@@ -58,7 +62,7 @@ import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet
 import type { CliIo } from './index.js';
 
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
-  sentinel invariants [--json]            run the nine invariant checks once, read-only
+  sentinel invariants [--json]            run the ten invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
@@ -93,6 +97,8 @@ export interface SentinelCliOptions {
   /** Replaces the installation loader (tests only). */
   readonly loadInstallation?: () => LoadResult;
   readonly creditTransport?: (timeoutMs: number) => Promise<unknown>;
+  /** INV10's existence probe (tests only); production resolves each recorded host through the installation. */
+  readonly worktreeExistence?: WorktreeExistencePort;
 }
 
 function isValidArgv(argv: unknown): argv is readonly string[] {
@@ -188,6 +194,7 @@ export function composeSentinelRun(
   const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
   const nowMs = (): number => Date.now();
   const unavailable = { unavailable: true } as const;
+  const existence = composeWorktreeExistence(options, executor);
 
   const runFacts = async (ms: number) =>
     runRepo === undefined || runJournal === undefined
@@ -253,6 +260,17 @@ export function composeSentinelRun(
       }
       return { corruptCount: 0 };
     },
+    // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
+    // through the installation's own host resolution; without an installation the reading is unavailable.
+    activeRunWorktrees: async (ms) => {
+      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined || existence === undefined) {
+        return unavailable;
+      }
+      return readInvariantActiveRunWorktrees(
+        { runRepo, runJournal, attemptRepo, worktreeExistence: existence },
+        ms,
+      );
+    },
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
   };
@@ -279,6 +297,24 @@ export function composeSentinelRun(
     isProxy: types.isProxy,
   });
   return (request) => useCase.runInvariantChecks(request);
+}
+
+/**
+ * INV10's existence probe: each recorded host is resolved through the installation's own hosts, exactly as the
+ * conductor resolves it. Without a valid installation there is no host to ask, so the reading is unavailable.
+ */
+function composeWorktreeExistence(options: SentinelCliOptions, legacyExecutor: LocalExecutor): WorktreeExistencePort | undefined {
+  if (options.worktreeExistence !== undefined) return options.worktreeExistence;
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    if (loaded.status === 'invalid') return undefined;
+    const hosts = (loaded.installation as { hosts?: ConstructorParameters<typeof ExecutorForHost>[0]['hosts'] }).hosts;
+    if (hosts === undefined) return undefined;
+    const resolver = new ExecutorForHost({ hosts, legacyExecutor });
+    return new WorktreeExistenceAdapter({ executorForRecordedHost: (recorded) => resolver.executorForRecordedHost(recorded) });
+  } catch {
+    return undefined;
+  }
 }
 
 function resolvedInvariantsPolicy(options: SentinelCliOptions): ReturnType<typeof resolveSentinelPolicy>['invariants'] {

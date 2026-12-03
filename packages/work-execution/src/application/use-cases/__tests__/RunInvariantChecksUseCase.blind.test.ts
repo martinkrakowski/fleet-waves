@@ -18,6 +18,7 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     driverLease: { present: true, lapsed: false, activeRuns: 1 },
     haltMarker: { state: 'clear' },
     journalIntegrity: { corruptCount: 0 },
+    activeRunWorktrees: [],
   };
 }
 

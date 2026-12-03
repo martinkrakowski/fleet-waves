@@ -9,7 +9,7 @@
  * Probes it runs itself: gate jobs per gate host (INV1), worktree count
  * (INV2), free disk per root (INV3), driver restarts (INV6). The remaining
  * fields (gating runs, credit, seat error counts, lease, halt marker, journal
- * integrity) are read through injected readers; an absent reader is
+ * integrity, active-run worktrees) are read through injected readers; an absent reader is
  * `{ unavailable: true }`.
  *
  * Hostile-input rule: the options are read once, at construction, through own
@@ -100,6 +100,8 @@ export interface InvariantSnapshotAdapterOptions {
     readonly journalIntegrity?: InvariantProbeReader;
     readonly creditBalance?: InvariantProbeReader;
     readonly seatStats?: InvariantProbeReader;
+    /** INV10: the active runs' worktree placement and existence (see `readInvariantActiveRunWorktrees`). */
+    readonly activeRunWorktrees?: InvariantProbeReader;
   };
 }
 
@@ -249,7 +251,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -324,6 +326,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         journalIntegrity,
         creditBalance,
         seatStats,
+        activeRunWorktrees,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -334,6 +337,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('journalIntegrity'),
         injected('creditBalance'),
         injected('seatStats'),
+        injected('activeRunWorktrees'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -345,6 +349,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         driverLease,
         haltMarker,
         journalIntegrity,
+        activeRunWorktrees,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -494,6 +499,7 @@ function allUnavailable(): InvariantSnapshot {
     driverLease: UNAVAILABLE,
     haltMarker: UNAVAILABLE,
     journalIntegrity: UNAVAILABLE,
+    activeRunWorktrees: UNAVAILABLE,
   };
 }
 

@@ -24,6 +24,7 @@ function healthy(): Record<string, unknown> {
     driverLease: { present: true, lapsed: false, activeRuns: 3 },
     haltMarker: { state: "clear" },
     journalIntegrity: { corruptCount: 0 },
+    activeRunWorktrees: [],
   };
 }
 
@@ -54,20 +55,20 @@ function verdictOf(
 const UNAVAILABLE = { unavailable: true, reason: "command-failed" };
 
 describe("evaluateInvariants shape", () => {
-  it("returns ok for all nine invariants on a healthy snapshot, in order", () => {
+  it("returns ok for all ten invariants on a healthy snapshot, in order", () => {
     const r = run();
     expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("ok"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("ok"));
     expect(r.every((x) => x.observedAt === NOW)).toBe(true);
   });
 
-  it("returns 9 unknown verdicts in order for an all-unavailable snapshot", () => {
+  it("returns 10 unknown verdicts in order for an all-unavailable snapshot", () => {
     const all = Object.fromEntries(
       Object.keys(healthy()).map((k) => [k, { unavailable: true }]),
     );
     const r = run(all);
     expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
   });
 
   it("bounds evidence to 8 items of at most 200 characters", () => {
@@ -401,6 +402,90 @@ describe("INV9 journal integrity", () => {
   });
 });
 
+describe("INV10 active run without a worktree", () => {
+  const run10 = (rows: unknown, thresholds?: unknown) => {
+    const r = run({ activeRunWorktrees: rows }, thresholds).find((x) => x.id === "INV10")!;
+    return r;
+  };
+  const placed = (existence: string, over: Record<string, unknown> = {}) => ({
+    runId: "run-1",
+    state: "gating",
+    enteredAtIso: minutesAgo(60),
+    hasPlacement: true,
+    existence,
+    ...over,
+  });
+  const unplaced = (minutes: number, over: Record<string, unknown> = {}) => ({
+    runId: "run-2",
+    state: "running",
+    enteredAtIso: minutesAgo(minutes),
+    hasPlacement: false,
+    ...over,
+  });
+
+  it("is ok with no active run and with every recorded worktree present", () => {
+    expect(run10([]).verdict).toBe("ok");
+    const r = run10([placed("present"), placed("present", { runId: "run-3", state: "fixing" })]);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["phantoms=0", "unknown=0", "active=2", "grace=15"]);
+  });
+
+  it("fails on a recorded worktree that is absent, whatever the grace", () => {
+    const r = run10([placed("present"), placed("absent", { enteredAtIso: minutesAgo(1) })]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence[0]).toBe("phantoms=1");
+  });
+
+  it("judges a run with no recorded worktree by the grace window", () => {
+    expect(run10([unplaced(14)]).verdict).toBe("ok");
+    expect(run10([unplaced(15)]).verdict).toBe("fail");
+    expect(run10([unplaced(5)], { phantomRunGraceMinutes: 5, minFreeDiskGiB: { "/a": 10 } }).verdict).toBe("fail");
+  });
+
+  it("is unknown, never ok, for an unanswered probe, and fail still wins over unknown", () => {
+    expect(run10([placed("unknown")]).verdict).toBe("unknown");
+    expect(run10([placed("present"), placed("unknown")]).evidence[1]).toBe("unknown=1");
+    expect(run10([placed("unknown"), placed("absent", { runId: "run-9" })]).verdict).toBe("fail");
+  });
+
+  it("is unknown when the probe is unavailable and malformed on a bad row", () => {
+    expect(verdictOf("INV10", { activeRunWorktrees: UNAVAILABLE })).toBe("unknown");
+    for (const bad of [
+      "x",
+      {},
+      [null],
+      [{ runId: 1, state: "running", hasPlacement: true }],
+      [placed("maybe")],
+      [placed("present", { hasPlacement: "yes" })],
+      [placed("present", { enteredAtIso: "later" })],
+      [{ runId: "r", state: "running", hasPlacement: false }],
+    ]) {
+      const r = run10(bad);
+      expect(r.verdict).toBe("unknown");
+      expect(r.evidence).toEqual(["refusal:malformed-field"]);
+    }
+  });
+
+  it("keeps ids out of the evidence and ignores states the guard does not cover", () => {
+    const r = run10([placed("absent", { runId: "run-secret-id" }), placed("absent", { state: "parked" })]);
+    expect(JSON.stringify(r.evidence)).not.toContain("run-secret-id");
+    expect(r.evidence[0]).toBe("phantoms=1");
+  });
+
+  it("refuses an out-of-range grace threshold", () => {
+    for (const bad of [0, -1, 1.5, 5000, "15"]) {
+      const r = run({}, { phantomRunGraceMinutes: bad });
+      expect(r.every((x) => x.verdict === "unknown")).toBe(true);
+    }
+  });
+
+  it("refuses an array-hole or enormous probe like every other probe", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    expect(run10([placed("present"), , placed("present")] as unknown as unknown[]).verdict).toBe("unknown");
+    expect(run10(Array.from({ length: 600 }, () => placed("present"))).verdict).toBe("unknown");
+  });
+});
+
 describe("refusals", () => {
   it("returns unknown when a probe reports a failed or empty command", () => {
     for (const reason of ["command-failed", "command-empty"]) {
@@ -495,12 +580,12 @@ describe("refusals", () => {
       NOW,
       types.isProxy,
     );
-    expect(r2.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r2.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
     expect(r2[0]!.evidence).toEqual(["refusal:invalid-snapshot"]);
   });
   it("returns unknown for an invalid clock with an empty observedAt", () => {
     const r = run({}, undefined, "not-a-date");
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
     expect(r[0]).toMatchObject({
       observedAt: "",
       evidence: ["refusal:invalid-clock"],
@@ -525,7 +610,7 @@ describe("refusals", () => {
       "nope",
     ]) {
       const r = run({}, bad);
-      expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+      expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
       expect(r[0]!.evidence).toEqual(["refusal:invalid-thresholds"]);
     }
   });
@@ -533,7 +618,7 @@ describe("refusals", () => {
 
 describe("hostile input", () => {
   const allUnknownHostile = (r: ReturnType<typeof run>) => {
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
     expect(r[0]!.evidence).toEqual(["refusal:hostile-input"]);
   };
   it("returns unknown without throwing when a getter throws", () => {
@@ -587,7 +672,7 @@ describe("hostile input", () => {
   });
   it("returns unknown, never ok, when a number is non-finite", () => {
     const r = run({ creditBalance: { usd: Number.NaN } });
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
   });
   it("refuses a Proxy snapshot or Proxy probe without reading it", () => {
     let reads = 0;
@@ -665,7 +750,7 @@ describe("hostile input", () => {
       NOW,
       types.isProxy,
     );
-    expect(r.map((x) => x.verdict)).toEqual(Array(9).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
     expect(r[3]!.evidence).toEqual(["refusal:invalid-snapshot"]);
     expect(({} as Record<string, unknown>).usd).toBeUndefined();
     const inherited = Object.create({ creditBalance: { usd: 0 } }) as Record<
@@ -695,7 +780,7 @@ describe("hostile input", () => {
         NOW,
         types.isProxy,
       );
-      expect(r).toHaveLength(9);
+      expect(r).toHaveLength(10);
       expect(r.every((x) => x.verdict === "unknown")).toBe(true);
     }
   });

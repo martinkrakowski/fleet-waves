@@ -383,6 +383,12 @@ describe('doctor glossary and action map', () => {
     }
   });
 
+  it('INV10 (active run without a worktree) is explained and answered with none only', () => {
+    expect(INVARIANT_GLOSSARY.INV10).toMatch(/worktree/);
+    expect([...INVARIANT_ALLOWED_ACTIONS.INV10]).toEqual(['none']);
+    expect([...allowedDoctorActions('INV10', false)]).toEqual(['none']);
+  });
+
   it('allows only none for a blind-driven failure', () => {
     for (const id of INVARIANT_IDS) expect(allowedDoctorActions(id, true)).toEqual(['none']);
     expect(allowedDoctorActions('INV1', false)).toContain('DA-resume');
