@@ -66,7 +66,7 @@ import {
   laneRunAttemptPlacement,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
-import { laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
+import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunSeatFact } from '../../domain/lane-run-decider.js';
@@ -394,9 +394,37 @@ export function laneReviewSeatOf(input: {
   }
   // RM2: seats that gave two unparseable verdicts at this head are skipped, and
   // a D10 pin on such a seat yields to the next eligible seat.
-  const exhausted = new Set(
+  const spent = new Set(
     laneRunReviewSeatUsage(input.entries, input.runId, input.kind, input.head12).exhaustedSeatIndexes,
   );
+  // PF7: a seat that was UNAVAILABLE (transport, busy, timeout) at this head is
+  // skipped the same way, so the review falls through to the next chain entry.
+  // A review outcome never reaches this set. When every eligible seat is
+  // unavailable the choice is made without that skip, so the transport retry
+  // budget (not a seat count) decides when the run parks.
+  const unavailable = new Set(
+    laneRunReviewSeatAvailability(input.entries, input.runId, input.kind, input.head12).excludedSeatIndexes,
+  );
+  const withUnavailable = new Set([...spent, ...unavailable]);
+  const first = reviewSeatChoice(input, withUnavailable);
+  if (first.ok || unavailable.size === 0) {
+    return first;
+  }
+  return reviewSeatChoice(input, spent);
+}
+
+function reviewSeatChoice(
+  input: {
+    readonly plan: SeatPlan;
+    readonly kind: LaneRunReviewKind;
+    readonly entries: readonly LaneRunJournalEntryRecord[];
+    readonly runId: string;
+    readonly round: number;
+    readonly attemptRecords: readonly (AttemptRecord | null)[];
+    readonly sameFamily?: SameModelFamily;
+  },
+  exhausted: ReadonlySet<number>,
+): LaneRunSeatFact {
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, input.kind);
   if (pinned !== null && !exhausted.has(pinned)) {
     return pinned < input.plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
@@ -660,9 +688,10 @@ export async function gatherSeatSelectionFacts(
   if (request.role === 'review') {
     const kind = request.kind ?? 'code-review';
     if (journalWired && head12 !== null) {
-      exhaustedSeatIndexes = new Set(
-        laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
-      );
+      exhaustedSeatIndexes = new Set([
+        ...laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
+        ...laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12).excludedSeatIndexes,
+      ]);
     }
     if (journalWired) {
       const pinned = pinnedReviewSeatIndex(entries, deps.runId!, kind);

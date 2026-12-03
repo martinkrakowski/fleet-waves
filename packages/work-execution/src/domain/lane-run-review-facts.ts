@@ -98,6 +98,113 @@ export function laneRunReviewIntentIgnored(
 }
 
 /**
+ * PF7: the journal details that prove a reviewer SEAT could not be used, as
+ * opposed to a review outcome. `seat-busy` and `transport` are the unreachable
+ * details above (a 429/402 or provider refusal the transport classifies as
+ * unreachable arrives as one of them); `timeout`, `transport-failed`,
+ * `transport-missing` and `seat-none` are the other seat-level failures. A
+ * verdict, `not-read-only`, `invalid-receipt` or a parse failure is NOT in this
+ * set: falling through on those would be shopping for a reviewer.
+ */
+export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_DETAILS: ReadonlySet<string> = new Set([
+  'seat-busy', 'transport', 'timeout', 'transport-failed', 'transport-missing', 'seat-none',
+]);
+
+/** Unavailable results one seat may give at one head before the next seat is tried (PF7). */
+export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_LIMIT = 1;
+
+/** Per-seat unavailable-result counts at one head, ascending by seat; `excludedSeatIndexes` are the seats at the limit. */
+export interface LaneRunReviewSeatAvailability {
+  readonly unavailableBySeat: readonly { readonly seatIndex: number; readonly count: number }[];
+  readonly excludedSeatIndexes: readonly number[];
+}
+
+const ALL_SEATS_AVAILABLE: LaneRunReviewSeatAvailability = Object.freeze({
+  unavailableBySeat: Object.freeze([]) as LaneRunReviewSeatAvailability['unavailableBySeat'],
+  excludedSeatIndexes: Object.freeze([]) as readonly number[],
+});
+
+/**
+ * PF7: how many unavailable results each review seat has given at `head12`
+ * for `kind` (the journal is the per-seat attempt record: the step key names
+ * the seat). An intent counts when its final result is `seat-busy`, or
+ * `review-no-receipt` with a detail in the unavailable set, after the latest
+ * `review-retry` boundary. Read-only over a snapshot; never throws; a hostile
+ * or malformed input, a bad run id, a null head or a kind other than
+ * `brief-check` / `code-review` reads as every seat available.
+ */
+export function laneRunReviewSeatAvailability(
+  entries: unknown,
+  runId: string,
+  kind: LaneRunReviewKind,
+  head12: string | null,
+): LaneRunReviewSeatAvailability {
+  if (
+    typeof runId !== 'string' ||
+    !LANE_RUN_ID_PATTERN.test(runId) ||
+    head12 === null ||
+    (kind !== 'brief-check' && kind !== 'code-review')
+  ) {
+    return ALL_SEATS_AVAILABLE;
+  }
+  let journal: readonly LaneRunJournalEntryRecord[] | null;
+  try {
+    journal = snapshotJournalForSeatUsage(entries);
+  } catch {
+    // A proxy whose trap throws is hostile input, never a crash.
+    return ALL_SEATS_AVAILABLE;
+  }
+  if (journal === null) {
+    return ALL_SEATS_AVAILABLE;
+  }
+  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(journal, runId);
+  const counts = new Map<number, number>();
+  for (const entry of journal) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+      continue;
+    }
+    if (parsed.step !== kind || parsed.head12 !== head12) {
+      continue;
+    }
+    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+      continue;
+    }
+    let finalReason: string | null | undefined = undefined;
+    let finalDetail: unknown = null;
+    for (const result of journal) {
+      if (result.kind === 'result' && result.key === entry.key && result.outcome !== 'ambiguous') {
+        finalReason = result.reasonCode;
+        finalDetail = result.detail;
+      }
+    }
+    const unavailable =
+      finalReason === 'seat-busy' ||
+      (finalReason === 'review-no-receipt' &&
+        typeof finalDetail === 'string' &&
+        LANE_RUN_REVIEW_SEAT_UNAVAILABLE_DETAILS.has(finalDetail));
+    if (unavailable) {
+      counts.set(parsed.seatIndex, (counts.get(parsed.seatIndex) ?? 0) + 1);
+    }
+  }
+  if (counts.size === 0) {
+    return ALL_SEATS_AVAILABLE;
+  }
+  const bySeat = [...counts.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([seatIndex, count]) => Object.freeze({ seatIndex, count }));
+  return Object.freeze({
+    unavailableBySeat: Object.freeze(bySeat),
+    excludedSeatIndexes: Object.freeze(
+      bySeat.filter((seat) => seat.count >= LANE_RUN_REVIEW_SEAT_UNAVAILABLE_LIMIT).map((seat) => seat.seatIndex),
+    ),
+  });
+}
+
+/**
  * The review fact for `kind` at `head12` (plan §3.4): `head12 === null` → `none`.
  * Considers the run's step intents of exactly `kind` at `head12`, ignoring an
  * intent whose final reason is `seat-busy`/`review-superseded` or that predates
