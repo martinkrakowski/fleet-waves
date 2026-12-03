@@ -2532,7 +2532,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
     try {
-      return await this.removeCheckedListedWorktree(gated, executor, true);
+      return await this.removeCheckedListedWorktree(gated, executor, true, true);
     } catch {
       return { outcome: 'unknown', reason: 'the removal did not report' };
     }
@@ -2608,6 +2608,8 @@ export class WorkspaceAdapter implements WorkspacePort {
     executor: CommandExecutorPort,
     /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
     skipManifest = false,
+    /** GCU4: re-probe for a live process inside the worktree right before removal (the orphan path). */
+    probeProcess = false,
   ): Promise<RemoveWorktreeResult> {
     const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
       request;
@@ -2709,6 +2711,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: inProgressResult.reason };
     }
     if (inProgressResult.operations.length > 0) {
+      return { outcome: 'refused', reason: 'busy' };
+    }
+
+    //    A live process whose working directory is inside the worktree (GCU4): unknown is busy.
+    if (probeProcess && (await this.readProcessInside(executor, worktreePath)) !== false) {
       return { outcome: 'refused', reason: 'busy' };
     }
 
@@ -3145,8 +3152,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       );
       if (run.exitCode === null || run.error !== undefined) return null;
       if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
-      // Unreadable /proc entries of other users make find exit 1 with nothing printed: no match is still no match.
-      return run.exitCode === 0 || run.exitCode === 1 ? false : null;
+      // Fail closed: only a clean scan (exit 0, nothing printed) is "no process". A missing /proc or an
+      // unreadable cwd link (another user's process) makes find exit non-zero, and that is unknown.
+      return run.exitCode === 0 ? false : null;
     } catch {
       return null;
     }

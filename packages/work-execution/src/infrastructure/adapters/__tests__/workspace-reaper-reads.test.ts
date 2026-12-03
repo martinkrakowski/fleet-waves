@@ -427,7 +427,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     const probeCall = yes.calls.find((call) => call.argv.includes('/proc'));
     expect(probeCall?.argv).toEqual(expect.arrayContaining([WORKTREE, `${WORKTREE}/*`]));
     expect((await probe({ stdout: '', exitCode: 0 })).value).toBe(false);
-    expect((await probe({ stdout: '', exitCode: 1 })).value).toBe(false);
+    expect((await probe({ stdout: '', exitCode: 1 })).value).toBeNull();
     expect((await probe(null)).value).toBeNull();
   });
 
