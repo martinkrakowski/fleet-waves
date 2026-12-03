@@ -56,7 +56,8 @@ import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
-import { conductorCommand, type ConductorCliOptions } from './conductor.js';
+import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
+import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
 import {
@@ -947,6 +948,7 @@ Commands:
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
+  sentinel invariants [--json] [--doctor]
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -1045,6 +1047,7 @@ export async function runCli(
   planOptions?: PlanCliOptions,
   ownerItemsOptions?: OwnerItemsCliOptions,
   orchestratorOptions?: OrchestratorCliOptions,
+  sentinelOptions?: SentinelCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(argv, process.env.FLEET_STATE_DIR);
@@ -1115,6 +1118,17 @@ export async function runCli(
       return await killallCommand(restArgv.slice(1), io, {
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
+      });
+    }
+    // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
+    if (group === 'sentinel') {
+      if (sentinelHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${SENTINEL_HELP}\n`);
+        return 0;
+      }
+      return await sentinelCommand(restArgv.slice(1), io, {
+        ...sentinelOptions,
+        stateDir: sentinelOptions?.stateDir ?? stateDir,
       });
     }
     // The daemon group answers help before anything is loaded, and resolves its
@@ -1203,6 +1217,8 @@ export async function runCli(
     }
     if (group === 'conductor') {
       return await conductorCommand(restArgv.slice(1), io, activeRuntime, {
+        // PF4: a real driver re-reads the installation's trust state every pass; tests inject their own check.
+        ...(runtime === undefined ? { checkInstallationTrust: installationTrustState } : {}),
         ...conductorOptions,
         stateDir: conductorOptions?.stateDir ?? stateDir,
       });

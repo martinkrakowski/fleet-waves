@@ -33,6 +33,7 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { noteRemoteCall } from './PassPhaseRecorder.adapter.js';
 
 export interface SshExecutorOptions {
   /** Safe ssh destination (`host` or `user@host`) owning the remote commands. */
@@ -100,6 +101,7 @@ export class SshExecutor implements CommandExecutorPort {
       // NUL byte cannot travel through a spawned argv.
       return refusal('SshExecutor refuses an argument containing a NUL byte');
     }
+    noteRemoteCall();
     const outcome = await runSpawnOutcome('ssh', sshArgvFor(host, argv), spawnOptionsFor(options));
     const { error, errorCode, ...rest } = outcome;
     return {

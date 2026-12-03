@@ -41,6 +41,9 @@ function makeRepo(): string {
   return repo;
 }
 
+// The scripted-executor tests below pin the per-call argv shape, so they run the reference strategy.
+const PER_CALL = { strategy: "per-call" } as const;
+
 const adapter = new LaneDiffCheckAdapter(new LocalExecutor());
 
 function git(repo: string, ...args: string[]): void {
@@ -470,7 +473,7 @@ describe("LaneDiffCheckAdapter", () => {
         }
       },
     };
-    const obliviousAdapter = new LaneDiffCheckAdapter(oblivious);
+    const obliviousAdapter = new LaneDiffCheckAdapter(oblivious, PER_CALL);
     const result = await obliviousAdapter.checkLaneDiff({
       worktreePath: repo,
       baseCommit: base(repo),
@@ -566,7 +569,7 @@ describe("LaneDiffCheckAdapter", () => {
         return new LocalExecutor().run(argv, options);
       },
     };
-    const result = await new LaneDiffCheckAdapter(flaky).checkLaneDiff({
+    const result = await new LaneDiffCheckAdapter(flaky, PER_CALL).checkLaneDiff({
       worktreePath: repo,
       baseCommit: base(repo),
       allowedPathPrefixes: PREFIXES,
@@ -633,7 +636,7 @@ describe("LaneDiffCheckAdapter", () => {
         return local.run(argv, options as never);
       },
     };
-    return { argvs, adapter: new LaneDiffCheckAdapter(executor) };
+    return { argvs, adapter: new LaneDiffCheckAdapter(executor, PER_CALL) };
   }
 
   /** A repo whose base already holds a fixture line in packages/x/src/a.ts. */
@@ -742,7 +745,7 @@ describe("LaneDiffCheckAdapter", () => {
           return outcome;
         },
       };
-      const result = await new LaneDiffCheckAdapter(brokenRead).checkLaneDiff({
+      const result = await new LaneDiffCheckAdapter(brokenRead, PER_CALL).checkLaneDiff({
         worktreePath: repo,
         baseCommit: sha,
         allowedPathPrefixes: PREFIXES,
@@ -880,7 +883,7 @@ describe("LaneDiffCheckAdapter", () => {
           return outcome;
         },
       };
-      const result = await new LaneDiffCheckAdapter(brokenKeys).checkLaneDiff({
+      const result = await new LaneDiffCheckAdapter(brokenKeys, PER_CALL).checkLaneDiff({
         worktreePath: repo,
         baseCommit: base(repo),
         allowedPathPrefixes: PREFIXES,
@@ -972,7 +975,7 @@ describe("LaneDiffCheckAdapter", () => {
           return local.run(argv, options as never);
         },
       };
-      const result = await new LaneDiffCheckAdapter(forgedBase).checkLaneDiff({
+      const result = await new LaneDiffCheckAdapter(forgedBase, PER_CALL).checkLaneDiff({
         worktreePath: repo,
         baseCommit: sha,
         allowedPathPrefixes: PREFIXES,
@@ -1114,7 +1117,7 @@ describe("LaneDiffCheckAdapter", () => {
       const previousAgent = process.env.SSH_AUTH_SOCK;
       process.env.SSH_AUTH_SOCK = join(tmpdir(), "kf-27b-agent.sock");
       try {
-        const result = await new LaneDiffCheckAdapter(recording).checkLaneDiff({
+        const result = await new LaneDiffCheckAdapter(recording, PER_CALL).checkLaneDiff({
           worktreePath: repo,
           baseCommit: base(repo),
           allowedPathPrefixes: PREFIXES,

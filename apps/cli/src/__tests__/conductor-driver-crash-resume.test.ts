@@ -293,6 +293,7 @@ class CrashyAdvance implements AdvanceLaneRunPort {
 /** Build the driver over the real file stores exactly as the pass expects them. */
 function driverFor(scenario: Scenario, advance: AdvanceLaneRunPort): RunConductorPassUseCase {
   return new RunConductorPassUseCase({
+    isProxy: () => false,
     driverLease: scenario.runtime.conductor.driverLease,
     runRepo: scenario.runtime.conductor.laneRunRepository,
     runJournal: scenario.runtime.conductor.laneRunJournal,

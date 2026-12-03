@@ -32,62 +32,74 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_SGR, '');
 }
 
+/** A turbo cache replay never counts as a run, in either wording. */
+function hasTurboCacheReplay(lines: readonly string[]): boolean {
+  return lines.some(
+    (line) => /cache hit, replaying/i.test(line) || line.trim().includes('FULL TURBO'),
+  );
+}
+
+/** Sums the executed counts of ` | `-separated parts; `null` on any invalid part. */
+function sumExecutedVitestParts(partsText: string): number | null {
+  let executed = 0;
+  for (const part of partsText.split(' | ')) {
+    const match = /^(\d+) (failed|passed|expected fail|skipped|todo)$/.exec(part);
+    if (match === null) {
+      return null;
+    }
+    if (match[2] !== 'skipped' && match[2] !== 'todo') {
+      executed += Number(match[1]);
+    }
+  }
+  return executed;
+}
+
+/**
+ * Executes tests reported by one `Tests  ` summary line, or `null` when the
+ * line is not a well-formed vitest tests summary. `no tests` counts as `0`.
+ */
+function parseVitestTestsLine(rawLine: string): number | null {
+  const line = rawLine.trimEnd();
+  const at = line.indexOf('Tests  ');
+  if (at === -1 || (at > 0 && line[at - 1] !== ' ')) {
+    return null;
+  }
+  const rest = line.slice(at + 'Tests  '.length).trim();
+  if (rest === 'no tests') {
+    return 0;
+  }
+  if (!rest.endsWith(')')) {
+    return null;
+  }
+  const open = rest.lastIndexOf(' (');
+  if (open === -1) {
+    return null;
+  }
+  const totalText = rest.slice(open + 2, rest.length - 1);
+  if (!/^\d+$/.test(totalText)) {
+    return null;
+  }
+  return sumExecutedVitestParts(rest.slice(0, open));
+}
+
 /**
  * A declared vitest-summary procedure should run with `--force` (or a
  * non-cached task). A replay never counts.
  */
 export function readVitestSummaryCoverage(output: string): CheckCoverage {
   const lines = stripAnsi(output).split('\n');
-  for (const rawLine of lines) {
-    if (
-      /cache hit, replaying/i.test(rawLine) ||
-      rawLine.trim().includes('FULL TURBO')
-    ) {
-      return { ran: false, reason: 'turbo cache replay' };
-    }
+  if (hasTurboCacheReplay(lines)) {
+    return { ran: false, reason: 'turbo cache replay' };
   }
   let found = false;
   let total = 0;
   for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    const at = line.indexOf('Tests  ');
-    if (at === -1 || (at > 0 && line[at - 1] !== ' ')) {
-      continue;
-    }
-    const rest = line.slice(at + 'Tests  '.length).trim();
-    if (rest === 'no tests') {
-      found = true;
-      continue;
-    }
-    if (!rest.endsWith(')')) {
-      continue;
-    }
-    const open = rest.lastIndexOf(' (');
-    if (open === -1) {
-      continue;
-    }
-    const totalText = rest.slice(open + 2, rest.length - 1);
-    if (!/^\d+$/.test(totalText)) {
-      continue;
-    }
-    const parts = rest.slice(0, open).split(' | ');
-    let lineExecuted = 0;
-    let lineValid = true;
-    for (const part of parts) {
-      const match = /^(\d+) (failed|passed|expected fail|skipped|todo)$/.exec(part);
-      if (match === null) {
-        lineValid = false;
-        break;
-      }
-      if (match[2] !== 'skipped' && match[2] !== 'todo') {
-        lineExecuted += Number(match[1]);
-      }
-    }
-    if (!lineValid) {
+    const executed = parseVitestTestsLine(rawLine);
+    if (executed === null) {
       continue;
     }
     found = true;
-    total += lineExecuted;
+    total += executed;
   }
   if (!found) {
     return { ...NO_COUNT };
@@ -133,58 +145,69 @@ export function readHexagenLintJsonCoverage(output: string): CheckCoverage {
     : { ran: true, unitKind: 'files', units: filesScanned };
 }
 
+type EslintFileEntry = { filePath: string; messages: unknown[] };
+
+/** Every element of an accepted ESLint JSON array must look like a file record. */
+function isValidEslintFileEntry(element: unknown): element is EslintFileEntry {
+  return (
+    typeof element === 'object' &&
+    element !== null &&
+    typeof (element as { filePath?: unknown }).filePath === 'string' &&
+    Array.isArray((element as { messages?: unknown }).messages)
+  );
+}
+
+/**
+ * The ESLint JSON array on one output line, or `undefined` when the line
+ * carries no well-formed array of file entries.
+ */
+function parseEslintJsonLine(rawLine: string): unknown[] | undefined {
+  const open = rawLine.indexOf('[');
+  if (open === -1) {
+    return undefined;
+  }
+  const candidate = rawLine.slice(open).trim();
+  if (!candidate.endsWith(']')) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isValidEslintFileEntry)) {
+    return undefined;
+  }
+  return parsed;
+}
+
+/** The single `File ignored...` warning ESLint emits for skipped files. */
+function isIgnoredEslintEntry(messages: unknown[]): boolean {
+  return (
+    messages.length === 1 &&
+    (messages[0] as { ruleId?: unknown }).ruleId === null &&
+    typeof (messages[0] as { message?: unknown }).message === 'string' &&
+    (messages[0] as { message: string }).message.startsWith('File ignored')
+  );
+}
+
 export function readEslintJsonCoverage(output: string): CheckCoverage {
   let accepted: unknown[] | undefined;
   for (const rawLine of stripAnsi(output).split('\n')) {
-    const open = rawLine.indexOf('[');
-    if (open === -1) {
-      continue;
+    const parsed = parseEslintJsonLine(rawLine);
+    if (parsed !== undefined) {
+      accepted = parsed;
     }
-    const candidate = rawLine.slice(open).trim();
-    if (!candidate.endsWith(']')) {
-      continue;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(candidate);
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(parsed)) {
-      continue;
-    }
-    let valid = true;
-    for (const element of parsed) {
-      if (
-        typeof element !== 'object' ||
-        element === null ||
-        typeof (element as { filePath?: unknown }).filePath !== 'string' ||
-        !Array.isArray((element as { messages?: unknown }).messages)
-      ) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) {
-      continue;
-    }
-    accepted = parsed;
   }
   if (accepted === undefined) {
     return { ...NO_COUNT };
   }
   let units = 0;
   for (const element of accepted) {
-    const messages = (element as { messages: unknown[] }).messages;
-    if (
-      messages.length === 1 &&
-      (messages[0] as { ruleId?: unknown }).ruleId === null &&
-      typeof (messages[0] as { message?: unknown }).message === 'string' &&
-      (messages[0] as { message: string }).message.startsWith('File ignored')
-    ) {
-      continue;
+    if (!isIgnoredEslintEntry((element as EslintFileEntry).messages)) {
+      units += 1;
     }
-    units += 1;
   }
   return { ran: true, unitKind: 'files', units };
 }

@@ -27,6 +27,7 @@ import {
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
+import { readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
@@ -80,14 +81,16 @@ export async function manifestVerdictOf(
 export async function collectionFactOf(
   latest: AttemptRecord,
   prior: AttemptRecord | null,
-  artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  artifactPort: AdvanceLaneRunDependencies['artifactPort'] | null,
 ): Promise<LaneRunAttemptFact['collection']> {
   if (latest.state !== 'collected' || latest.artifacts === null) {
     return null;
   }
   return {
     commits: latest.artifacts.commitsSinceBase.length,
-    manifest: await manifestVerdictOf(latest, artifactPort),
+    // PF8: a null port skips the remote verify (parked run, no pending intent):
+    // the verdict reads `missing`, which no parked-state rule consults.
+    manifest: artifactPort === null ? 'missing' : await manifestVerdictOf(latest, artifactPort),
     // A fix attempt collected at its prior's head made no change: never park on a guess,
     // so a missing prior (null) reads false.
     headUnchanged:
@@ -105,7 +108,7 @@ export async function attemptFactOf(
   latestId: string,
   latest: AttemptRecord | null,
   prior: AttemptRecord | null,
-  artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  artifactPort: AdvanceLaneRunDependencies['artifactPort'] | null,
   deadlineIso: string | null,
 ): Promise<LaneRunAttemptFact> {
   const placement = laneRunAttemptPlacement(entries, record.runId, latestId);
@@ -194,11 +197,19 @@ export async function gatherFacts(ctx: AdvanceStepContext,
         ? null
         : await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
     const { seconds } = conductorTimeLimitSeconds(recorded, manifestTimeLimitSeconds(manifest));
-    if (dispatchedAt !== null) {
-      deadlineIso = new Date(Date.parse(dispatchedAt) + seconds * 1000).toISOString();
+    // RM-D: no recorded dispatch intent (or one that does not parse) falls
+    // back to the attempt's own creation time. `createdAtIso` is fixed, so the
+    // fallback can only stop a lane earlier than the true limit, never later;
+    // `updatedAtIso` is never used because reconcile refreshes it. Only a
+    // missing or unparseable anchor leaves the deadline unknown, and the
+    // `ambiguous` park remains for that case alone.
+    const primary =
+      dispatchedAt !== null && Number.isFinite(Date.parse(dispatchedAt)) ? dispatchedAt : null;
+    const anchor = primary ?? latest.createdAtIso;
+    const anchorMs = typeof anchor === 'string' && anchor !== '' ? Date.parse(anchor) : Number.NaN;
+    if (Number.isFinite(anchorMs)) {
+      deadlineIso = new Date(anchorMs + seconds * 1000).toISOString();
     } else {
-      // Only a running attempt with no dispatch intent time leaves the
-      // deadline unknown (the park remains for that case alone).
       deadlineUnknown = true;
     }
   }
@@ -217,7 +228,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
           latest !== null && latest.priorAttemptId !== null
             ? await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId)
             : null,
-          ctx.deps.artifactPort,
+          // PF8: a parked run with a pending intent keeps the verify: G3a
+          // reconciles an unread gate intent in any state, and its pre-check
+          // reads the verdict.
+          state !== 'parked' || laneRunJournalPendingIntent(entries, record.runId) !== null
+            ? ctx.deps.artifactPort
+            : null,
           deadlineIso,
         );
 
@@ -309,6 +325,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     gateFailed,
     fixRoundGateDriven,
     worktreeCleanForReGate,
+    worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
     codeReview: review.codeReview,
     preMergeReview: review.preMergeReview,
@@ -332,6 +349,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+}
+
+/** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */
+function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunRequest): boolean {
+  const read = readDataProperty(request, 'worktreePhantom', ctx.deps.isProxy ?? (() => false));
+  return read.ok && read.value === true;
 }
 
 /**

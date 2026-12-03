@@ -35,6 +35,7 @@ import {
   HeldWorkOrderRepositoryAdapter,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
+  WorktreeExistenceAdapter,
   BriefReadRepositoryAdapter,
   DeclarationRepositoryAdapter,
   DeclareLaneActivityUseCase,
@@ -586,6 +587,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     allowedSeats,
     gatePredicates: new GatePredicateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+      // ASYNC-GATE: the conductor's gate step runs its commands as detached host jobs (it asks with
+      // `allowPending`); `attempt accept` and auto-merge never do, so they stay synchronous.
+      detachedGateJobs: true,
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
@@ -602,6 +606,10 @@ export function composeExecution(input: ComposeExecutionInput) {
   // PK-1: stop, the dispatch conflict stops and collect kill the attempt's
   // process tree on its recorded host (a legacy record is refused by the adapter).
   const processTreeTermination = new ProcessTreeTerminationAdapter({ executorForHost });
+  // PF2: the conductor pass's phantom-run guard asks the recorded host whether a run's worktree exists.
+  const worktreeExistence = new WorktreeExistenceAdapter({
+    executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+  });
 
   const mergeQueueRepository = new MergeQueueRepositoryAdapter({ stateDir });
   // KA3-1: the enqueue guard's halt and pause reads. Durable state gets
@@ -739,6 +747,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     listHeldWorkOrders,
     workOrderRepository,
     attemptRepository,
+    worktreeExistence,
     commitSeatSelection,
     executionJournal,
     mergeRecordRepository,
