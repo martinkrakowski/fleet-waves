@@ -175,8 +175,19 @@ const GIT_TIMEOUT_MS = 60 * 1000;
  * when the build consumed the budget.
  */
 const E2E_JOB_BUDGET_MS = 15 * 60 * 1000;
+/** Vitest workers a conducted gate's test command may start (the config's own default is the same). */
+const GATE_TEST_WORKERS = 4;
+/** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
+const GATE_TURBO_CONCURRENCY = 2;
 /** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
-const CI_TEST_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'OCM_IT_REQUIRE=1'];
+const CI_TEST_ENV_PREFIX: readonly string[] = [
+  '/usr/bin/env',
+  'OCM_IT_REQUIRE=1',
+  // Bound the test fan-out of a conducted gate: vitest workers per run
+  // (read by the root vitest config) and turbo's concurrent tasks.
+  'FLEET_V2_TEST_WORKERS=' + String(GATE_TEST_WORKERS),
+  'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
+];
 /** The environment CI declares for the e2e conductor scenarios (`CI`, `FLEET_E2E_SSH`). */
 const CI_E2E_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'CI=true', 'FLEET_E2E_SSH=1'];
 /**
@@ -242,6 +253,8 @@ interface DetachedGateContext {
   /** Identifies THIS gate run in each job's meta: an existing directory of the same run is re-attached, a foreign one refused. */
   readonly runId: string;
   readonly known: ReadonlyMap<string, GateJobRecord>;
+  /** Journals a job record before its job is started; a rejection means the job is not started. */
+  readonly recordJob?: (job: GateJobRecord) => Promise<void>;
   /** Jobs reported running by this call; a non-empty list or `queued` makes the answer `pending`. */
   readonly running: GateJobRecord[];
   queued: boolean;
@@ -1278,6 +1291,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
         }
       }
     }
+    const recordJobField = ownDataProperty(request, 'recordJob');
+    const recordJob =
+      recordJobField.present && typeof recordJobField.value === 'function'
+        ? (recordJobField.value as (job: GateJobRecord) => Promise<void>)
+        : undefined;
     const runner = request.runner;
     const host =
       typeof runner?.host === 'string' && runner.host.length > 0
@@ -1291,6 +1309,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
       host,
       known,
+      ...(recordJob === undefined ? {} : { recordJob }),
       running: [],
       queued: false,
       active: 0,
@@ -1325,8 +1344,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
       detached.queued = true;
       return JOB_PENDING;
     }
-    detached.active += 1;
     const key = known?.key ?? randomBytes(32).toString('hex');
+    // The record (with its key) is journalled BEFORE the job starts: if that fails the job is never started,
+    // so no finished result can exist whose key was lost, and the next call starts it afresh.
+    let prepared: GateJobRecord | undefined;
+    if (known === undefined && detached.recordJob !== undefined) {
+      const preparedMs = this.nowMs();
+      prepared = {
+        jobRef,
+        host: detached.host,
+        startedAtIso: new Date(preparedMs).toISOString(),
+        deadlineIso: new Date(preparedMs + options.timeoutMs).toISOString(),
+        key,
+      };
+      try {
+        await detached.recordJob(prepared);
+      } catch {
+        detached.queued = true;
+        return JOB_PENDING;
+      }
+    }
+    detached.active += 1;
     const polled = await detached.jobs.poll({
       jobRef,
       key,
@@ -1338,7 +1376,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     });
     if (polled.state === 'running') {
       detached.running.push(
-        known ?? {
+        known ?? prepared ?? {
           jobRef,
           host: detached.host,
           startedAtIso: new Date(polled.startedAtMs).toISOString(),
@@ -1358,7 +1396,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (known === undefined) {
       const startedMs = this.nowMs();
       detached.active += 1;
-      detached.running.push({
+      detached.running.push(prepared ?? {
         jobRef,
         host: detached.host,
         startedAtIso: new Date(startedMs).toISOString(),

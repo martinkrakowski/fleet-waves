@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { DuplicateJournalEntryError } from '../../ports/out/ExecutionJournalPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -61,9 +62,22 @@ class Attempts implements AttemptRepositoryPort {
 
 class Journal {
   readonly entries: ActionJournalEntryRecord[] = [];
-  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+  /** When set, appends of gate job records (ids containing ':job:') fail with this error. */
+  failJobAppendWith: Error | null = null;
+  /** Called with the lock timeout each job append was given. */
+  onJobAppend: ((lockTimeoutMs: number | undefined) => void) | null = null;
+  async appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void> {
+    if (entry.id.includes(':job:')) {
+      this.onJobAppend?.(options?.lockTimeoutMs);
+    }
+    if (this.failJobAppendWith !== null && entry.id.includes(':job:')) {
+      throw this.failJobAppendWith;
+    }
     if (this.entries.some((existing) => existing.id === entry.id)) {
-      throw new Error('duplicate ' + entry.id);
+      throw new DuplicateJournalEntryError(entry.id);
     }
     this.entries.push(entry);
   }
@@ -100,7 +114,11 @@ class ScriptedGate implements GatePredicatePort {
   }
 }
 
-function useCaseOver(journal: Journal, gate: GatePredicatePort): RequestAttemptAcceptanceUseCase {
+function useCaseOver(
+  journal: Journal,
+  gate: GatePredicatePort,
+  extra: Partial<RequestAttemptAcceptanceDependencies> = {},
+): RequestAttemptAcceptanceUseCase {
   const deps: RequestAttemptAcceptanceDependencies = {
     attemptRepo: new Attempts(),
     workOrderRepo: {
@@ -131,11 +149,13 @@ function useCaseOver(journal: Journal, gate: GatePredicatePort): RequestAttemptA
     gatePredicates: gate,
     journal,
     now: () => NOW,
+    ...extra,
   } as unknown as RequestAttemptAcceptanceDependencies;
   return new RequestAttemptAcceptanceUseCase(deps);
 }
 
 const REQUEST = { attemptId: 'attempt-1', candidateHeadSha: HEAD, allowPending: true as const };
+const reasonOf = (result: { readonly verdict: string; readonly reason?: string }): string => result.reason ?? '';
 const isResult = (entry: ActionJournalEntryRecord): boolean => /:accept:[0-9a-f]+:[1-9]\d*$/.test(entry.id);
 
 describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
@@ -280,5 +300,191 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     const result = await useCaseOver(journal, gate).evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: HEAD });
     expect(result.verdict).toBe('passed');
     expect(gate.requests[0]?.jobKey).toBeUndefined();
+  });
+
+  it('a non-duplicate failure appending a gate job record is not success: the gate stays pending, nothing throws, and the next pass journals it', async () => {
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const useCase = useCaseOver(journal, new ScriptedGate(2));
+
+    const first = await useCase.evaluateAttemptGate(REQUEST);
+    expect(first.verdict).toBe('pending');
+    expect(reasonOf(first)).toContain('could not be written');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(0);
+
+    journal.failJobAppendWith = null;
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+
+  it('still swallows a duplicate-entry failure appending a gate job record (an earlier poll already journalled it)', async () => {
+    const journal = new Journal();
+    const useCase = useCaseOver(journal, new ScriptedGate(2));
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    journal.failJobAppendWith = new DuplicateJournalEntryError('already-there');
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+
+  it('an ordinary Error whose message merely resembles a duplicate-entry error is not swallowed (matching is by type): later records are not appended', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('Duplicate journal entry id: look-alike');
+    let attempts = 0;
+    journal.onJobAppend = () => {
+      attempts += 1;
+    };
+    const useCase = useCaseOver(journal, gate);
+
+    expect(reasonOf(await useCase.evaluateAttemptGate(REQUEST))).toContain('could not be written');
+    expect(attempts).toBe(1);
+  });
+
+  it('bounds a batch of three job-record appends by one shared budget; a timeout leaves the gate pending, not thrown', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 0;
+    const journal = new Journal();
+    const given: number[] = [];
+    journal.onJobAppend = (lockTimeoutMs) => {
+      expect(lockTimeoutMs).toBeDefined();
+      given.push(lockTimeoutMs as number);
+      // Simulated slow lock acquisition: the wait uses its whole allowance, then times out.
+      clockMs += lockTimeoutMs as number;
+      journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(given).toEqual([120_000]);
+    expect(clockMs).toBeLessThanOrEqual(120_000);
+  });
+
+  it('gives later appends only the remaining budget and stops once it is spent', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 0;
+    const journal = new Journal();
+    const given: number[] = [];
+    // Each append succeeds but takes 70 s of the budget.
+    journal.onJobAppend = (lockTimeoutMs) => {
+      given.push(lockTimeoutMs as number);
+      clockMs += 70_000;
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    const verdict = await useCase.evaluateAttemptGate(REQUEST);
+    expect(verdict.verdict).toBe('pending');
+    expect(reasonOf(verdict)).toContain('could not be written');
+    expect(given).toEqual([120_000, 50_000]);
+  });
+
+  it('a clock stepping backward mid-batch never refreshes the budget: total wait stays within 120 s', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 1_000_000;
+    const journal = new Journal();
+    const given: number[] = [];
+    let waited = 0;
+    journal.onJobAppend = (lockTimeoutMs) => {
+      given.push(lockTimeoutMs as number);
+      if (given.length === 1) {
+        clockMs += 70_000;
+        waited += 70_000;
+      } else {
+        // The wall clock jumps back an hour; the wait itself was 40 s.
+        clockMs -= 3_600_000;
+        waited += 40_000;
+      }
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    await useCase.evaluateAttemptGate(REQUEST);
+    expect(given).toEqual([120_000, 50_000, 50_000]);
+    expect(given[2]).toBeLessThanOrEqual(120_000 - 70_000);
+    expect(waited).toBeLessThanOrEqual(150_000);
+  });
+
+  it('a slow gate preamble (longer than the append budget) does not count against it: a fast append still records and starts the job', async () => {
+    let clockMs = 0;
+    let started = 0;
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        clockMs += 300_000; // commit, diff and install work before any job starts
+        await request.recordJob?.(JOB);
+        started += 1;
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    const verdict = await useCase.evaluateAttemptGate(REQUEST);
+    expect(verdict.verdict).toBe('pending');
+    expect(reasonOf(verdict)).toContain('are running');
+    expect(started).toBe(1);
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+
+  it('a pending answer caused by a failed job-record append says so, not that jobs are running', async () => {
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        try {
+          await request.recordJob?.(JOB);
+        } catch {
+          return { outcome: 'pending', jobs: [] };
+        }
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const verdict = await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST);
+    expect(reasonOf(verdict)).toContain('could not be written');
+    expect(reasonOf(verdict)).not.toContain('are running');
+  });
+
+  it('journals each job record before its job starts: when the append fails the job is never started and the gate stays pending', async () => {
+    let started = 0;
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        try {
+          await request.recordJob?.(JOB);
+        } catch {
+          return { outcome: 'pending', jobs: [] };
+        }
+        started += 1;
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const useCase = useCaseOver(journal, gate);
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(started).toBe(0);
+
+    journal.failJobAppendWith = null;
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(started).toBe(1);
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
   });
 });

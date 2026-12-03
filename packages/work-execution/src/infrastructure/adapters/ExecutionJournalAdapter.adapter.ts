@@ -32,6 +32,7 @@ import type {
   ReserveCapacityAtomicallyResult,
   SelectRecordUnderLockVerdict,
 } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
+import { DuplicateJournalEntryError } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
@@ -335,6 +336,13 @@ function arbitrateReservation(
   return { outcome: 'reserved', reservation: normalizeReservationRecord({ ...claim, slotIndex }) };
 }
 
+/**
+ * The journal is one large file rewritten on every append, so contention under
+ * load can outlast the 10 s default lock wait. Append waits longer; other
+ * stores keep the default.
+ */
+export const JOURNAL_APPEND_LOCK_TIMEOUT_MS = 120_000;
+
 export class ExecutionJournalAdapter implements ExecutionJournalPort {
   private readonly inMemoryJournalEntries: ActionJournalEntryRecord[] = [];
   private readonly inMemoryStartIncomplete: StartIncompleteFact[] = [];
@@ -359,13 +367,16 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     }
   }
 
-  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+  async appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'ExecutionJournalAdapter');
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
       const duplicate = this.inMemoryJournalEntries.some((existing) => existing.id === entry.id);
       if (duplicate) {
-        throw new Error(`Duplicate journal entry id: ${entry.id}`);
+        throw new DuplicateJournalEntryError(entry.id);
       }
       this.inMemoryJournalEntries.push(normalizeJournalEntry(entry));
       return;
@@ -378,10 +389,12 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       const entries = await this.readJournalFromDisk(target);
       const duplicate = entries.some((existing) => existing.id === entry.id);
       if (duplicate) {
-        throw new Error(`Duplicate journal entry id: ${entry.id}`);
+        throw new DuplicateJournalEntryError(entry.id);
       }
       entries.push(normalizeJournalEntry(entry));
       await writeJsonAtomically(target, entries);
+    }, {
+      timeoutMs: Math.max(1, Math.min(options?.lockTimeoutMs ?? JOURNAL_APPEND_LOCK_TIMEOUT_MS, JOURNAL_APPEND_LOCK_TIMEOUT_MS)),
     });
   }
 
