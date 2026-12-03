@@ -126,13 +126,13 @@ describe('PassPhaseRecorder', () => {
     expect('remoteCallMs' in (gatePoll ?? {})).toBe(false);
   });
 
-  it('returns a no-op callback outside a pass that records nothing', () => {
+  it('returns a no-op callback outside a pass that records nothing', async () => {
     const clock = fakeClock();
     const recorder = new PassPhaseRecorder(clock.now);
     const outside = noteRemoteCall();
     expect(typeof outside).toBe('function');
     expect(() => outside()).not.toThrow();
-    const { timing } = recorder.measure(async () => {
+    const { timing } = await recorder.measure(async () => {
       clock.advance(123);
       outside();
       return null;

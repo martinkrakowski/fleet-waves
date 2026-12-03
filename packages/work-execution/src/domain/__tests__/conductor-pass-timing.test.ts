@@ -137,11 +137,12 @@ describe('readConductorPassTiming', () => {
     expect(readConductorPassTiming({ durationMs: 2000, phases: withRemote.phases.slice(1) })).toBeNull();
   });
 
+  const sparsePhases: unknown[] = new Array(7);
   it.each([
     ['null input', null],
     ['undefined input', undefined],
     ['a non-iterable phases field', { durationMs: 1, phases: 'nope' }],
-    ['a sparse phases array', { durationMs: 1, phases: [, , , , , ,] }],
+    ['a sparse phases array', { durationMs: 1, phases: sparsePhases }],
     ['a wrong primitive (number phase)', { durationMs: 1, phases: [{ phase: 1, ms: 0, remoteCalls: 0 }] }],
     ['a throwing getter', {
       get durationMs(): number {
