@@ -31,11 +31,11 @@ function readManifest(): Record<string, unknown> {
 }
 
 describe("@fleet/cloud-runtime scaffold", () => {
-  it("package.json declares name @fleet/cloud-runtime, private true, license MIT and exactly @fleet/shared and @fleet/work-execution among @fleet/* dependencies", () => {
+  it("package.json declares name @fleet/cloud-runtime, private true, license UNLICENSED and exactly @fleet/shared and @fleet/work-execution among @fleet/* dependencies", () => {
     const manifest = readManifest();
     expect(manifest.name).toBe("@fleet/cloud-runtime");
     expect(manifest.private).toBe(true);
-    expect(manifest.license).toBe("MIT");
+    expect(manifest.license).toBe("UNLICENSED");
     const dependencies = manifest.dependencies;
     if (typeof dependencies !== "object" || dependencies === null || Array.isArray(dependencies)) {
       throw new Error("package.json dependencies is not a plain object");

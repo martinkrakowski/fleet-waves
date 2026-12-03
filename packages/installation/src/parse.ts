@@ -20,6 +20,7 @@ import type {
   CiRunnerSlotSection,
   ConductorPolicy,
   ConductorPremergeMode,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   ConductorReaperRepairs,
@@ -67,6 +68,7 @@ import type {
   SeatSection,
   SeatRole,
   SeatsPolicy,
+  SentinelPolicy,
   ShelfSection,
   ShelfSectionV2,
   VerificationProcedure,
@@ -79,7 +81,10 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_MINUTE_BOUNDS,
+  CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
+  isArchiveDestination,
+  isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
   MERGE_POLICY_BOUNDS,
@@ -87,6 +92,7 @@ import {
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
+  readSentinelPolicyBlock,
 } from './policy.js';
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
@@ -102,6 +108,7 @@ import {
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
@@ -2349,6 +2356,7 @@ function parseV2Policy(
   const board = parseBoardPolicy(section, errors);
   const telemetry = parsePolicyBlock(section, 'telemetry', readTelemetryPolicyBlock, errors);
   const seats: SeatsPolicy | undefined = parsePolicyBlock(section, 'seats', readSeatsPolicyBlock, errors);
+  const sentinel: SentinelPolicy | undefined = parsePolicyBlock(section, 'sentinel', readSentinelPolicyBlock, errors);
   const merge = parseMergePolicy(section, errors);
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
   return {
@@ -2363,6 +2371,7 @@ function parseV2Policy(
     ...(board !== undefined ? { board } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     ...(seats !== undefined ? { seats } : {}),
+    ...(sentinel !== undefined ? { sentinel } : {}),
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
   };
@@ -2676,10 +2685,18 @@ function parseConductorWorktrees(
     CONDUCTOR_REAPER_WORKTREE_BOUNDS.passBudgetSeconds,
     errors,
   );
+  const gateJobRetentionDays = readConductorReaperNumber(
+    value,
+    'gateJobRetentionDays',
+    'policy.conductor.reaper.worktrees',
+    CONDUCTOR_REAPER_WORKTREE_BOUNDS.gateJobRetentionDays,
+    errors,
+  );
   return {
     ...(retentionHours !== undefined ? { retentionHours } : {}),
     ...(maxRemovalsPerPass !== undefined ? { maxRemovalsPerPass } : {}),
     ...(passBudgetSeconds !== undefined ? { passBudgetSeconds } : {}),
+    ...(gateJobRetentionDays !== undefined ? { gateJobRetentionDays } : {}),
   };
 }
 
@@ -2724,6 +2741,55 @@ function parseConductorDisk(
   };
 }
 
+function parseConductorArchive(
+  reaper: JsonObject,
+  errors: string[],
+): ConductorReaperArchivePolicy | undefined {
+  if (!Object.hasOwn(reaper, 'archive')) {
+    return undefined;
+  }
+  const value = readOwnDataProperty(reaper as Record<string, unknown>, 'archive');
+  if (!isJsonObject(value)) {
+    errors.push('policy.conductor.reaper.archive: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REAPER_ARCHIVE_KEYS, 'policy.conductor.reaper.archive', errors);
+  let destination: string | undefined;
+  if (Object.hasOwn(value, 'destination')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'destination');
+    if (isArchiveDestination(raw)) {
+      destination = raw;
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment',
+      );
+    }
+  }
+  const retentionDays = readConductorReaperNumber(
+    value,
+    'retentionDays',
+    'policy.conductor.reaper.archive',
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.retentionDays,
+    errors,
+  );
+  let excludeProjects: readonly string[] | undefined;
+  if (Object.hasOwn(value, 'excludeProjects')) {
+    const raw = readOwnDataProperty(value as Record<string, unknown>, 'excludeProjects');
+    if (isArchiveProjectIdList(raw)) {
+      excludeProjects = [...raw];
+    } else {
+      errors.push(
+        'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)',
+      );
+    }
+  }
+  return {
+    ...(destination !== undefined ? { destination } : {}),
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
+    ...(excludeProjects !== undefined ? { excludeProjects } : {}),
+  };
+}
+
 function parseConductorReaper(
   conductor: JsonObject,
   errors: string[],
@@ -2763,6 +2829,7 @@ function parseConductorReaper(
   const repairs = parseConductorRepairs(value, errors);
   const worktrees = parseConductorWorktrees(value, errors);
   const disk = parseConductorDisk(value, errors);
+  const archive = parseConductorArchive(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -2774,6 +2841,7 @@ function parseConductorReaper(
     ...(repairs !== undefined ? { repairs } : {}),
     ...(worktrees !== undefined ? { worktrees } : {}),
     ...(disk !== undefined ? { disk } : {}),
+    ...(archive !== undefined ? { archive } : {}),
   };
 }
 
@@ -2799,6 +2867,13 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.stopGraceMinutes,
     errors,
   );
+  const phantomRunGraceMinutes = readConductorMinutes(
+    value,
+    'phantomRunGraceMinutes',
+    'policy.conductor',
+    CONDUCTOR_MINUTE_BOUNDS.phantomRunGraceMinutes,
+    errors,
+  );
   const premergeMode = readConductorPremergeMode(value, errors);
   const reaper = parseConductorReaper(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -2807,6 +2882,7 @@ function parseConductorPolicy(
   return {
     enabled,
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
+    ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
   };

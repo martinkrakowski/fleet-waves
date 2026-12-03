@@ -50,6 +50,13 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
+import {
+  WORKTREE_ROUND_TAGS,
+  WORKTREE_ROUND_TIMEOUT_MS,
+  runProbeRound,
+  singleRecord,
+  worktreeRoundArgv,
+} from './WorktreeProbeBatch.helper.js';
 
 export interface AttemptArtifactAdapterOptions {
   /**
@@ -676,56 +683,64 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     const manifestRelativePath =
       request.manifestPath ?? artifactManifestRelativePath(request.expectedManifestSha256);
     const targetPath = resolveWorktreeTarget(request.worktreePath, manifestRelativePath);
-    // Same containment as sealing: a symlinked .lane would let cat read a manifest from
-    // outside the worktree, so it is never a valid manifest location.
-    const laneLinkProbe = await executor.run(['test', '-L', path.dirname(targetPath)], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-    });
-    if (laneLinkProbe.exitCode !== 1) {
-      return {
-        outcome: 'mismatch',
-        mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
-      };
+    // One batched round (PF1) answers every probe the per-call form ran one by one: a symlinked
+    // .lane would let cat read a manifest from outside the worktree, so it is never a valid
+    // manifest location; then exists, symlink, regular file, the text and the canonical worktree.
+    const invalid: VerifyArtifactManifestResult = {
+      outcome: 'mismatch',
+      mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
+    };
+    const records = await runProbeRound(
+      executor,
+      worktreeRoundArgv({
+        worktreePath: request.worktreePath,
+        manifest: { directory: path.dirname(targetPath), target: targetPath },
+      }),
+      WORKTREE_ROUND_TAGS,
+      WORKTREE_ROUND_TIMEOUT_MS,
+    );
+    if (records === null) {
+      return invalid;
     }
-    const [existsProbe, symlinkProbe] = await Promise.all([
-      executor.run(['test', '-e', targetPath], { timeoutMs: PROBE_TIMEOUT_MS }),
-      executor.run(['test', '-L', targetPath], { timeoutMs: PROBE_TIMEOUT_MS }),
-    ]);
-    if (
-      (existsProbe.exitCode !== 0 && existsProbe.exitCode !== 1) ||
-      (symlinkProbe.exitCode !== 0 && symlinkProbe.exitCode !== 1)
-    ) {
-      return {
-        outcome: 'mismatch',
-        mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
-      };
+    const laneLink = singleRecord(records, 'ML');
+    const exists = singleRecord(records, 'ME');
+    const symlink = singleRecord(records, 'MS');
+    const regular = singleRecord(records, 'MF');
+    if (laneLink === undefined || exists === undefined || symlink === undefined || regular === undefined) {
+      return invalid;
     }
-    if (existsProbe.exitCode === 1 && symlinkProbe.exitCode === 1) {
+    if (laneLink.rc !== 1) {
+      return invalid;
+    }
+    if ((exists.rc !== 0 && exists.rc !== 1) || (symlink.rc !== 0 && symlink.rc !== 1)) {
+      return invalid;
+    }
+    if (exists.rc === 1 && symlink.rc === 1) {
       return { outcome: 'missing' };
     }
-    if (symlinkProbe.exitCode === 0) {
-      return {
-        outcome: 'mismatch',
-        mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
-      };
+    if (symlink.rc === 0) {
+      return invalid;
     }
-    const regularProbe = await executor.run(['test', '-f', targetPath], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-    });
-    if (regularProbe.exitCode !== 0) {
-      return {
-        outcome: 'mismatch',
-        mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
-      };
+    if (regular.rc !== 0) {
+      return invalid;
     }
-    const readResult = await executor.run(['cat', targetPath], { timeoutMs: CAT_TIMEOUT_MS });
-    if (readResult.exitCode !== 0) {
-      return {
-        outcome: 'mismatch',
-        mismatches: [{ path: manifestRelativePath, kind: 'manifest-invalid' }],
-      };
+    const content = singleRecord(records, 'MC');
+    if (content === undefined) {
+      return invalid;
     }
-    const text = readResult.stdout;
+    if (content.rc === 2) {
+      // Larger than any valid manifest: it cannot be the sealed one, and it cannot parse.
+      return request.expectedManifestSha256 !== undefined
+        ? {
+            outcome: 'mismatch',
+            mismatches: [{ path: manifestRelativePath, kind: 'manifest-changed' }],
+          }
+        : invalid;
+    }
+    if (content.rc !== 0) {
+      return invalid;
+    }
+    const text = content.text;
     if (
       request.expectedManifestSha256 !== undefined &&
       sha256HexDigest(text) !== request.expectedManifestSha256
@@ -748,10 +763,13 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
         mismatches: [{ path: manifestRelativePath, kind: 'attempt-id' }],
       };
     }
-    const canonicalWorktreePath = await this.resolveCanonicalWorktreePath(
-      request.worktreePath,
-      executor,
-     );
+    const canonicalRecord = singleRecord(records, 'RP');
+    const canonicalText =
+      canonicalRecord !== undefined && canonicalRecord.rc === 0
+        ? canonicalRecord.text.replace(/\r?\n$/, '')
+        : undefined;
+    const canonicalWorktreePath =
+      canonicalText !== undefined && canonicalText.startsWith('/') ? canonicalText : null;
     if (canonicalWorktreePath === null) {
       return {
         outcome: 'mismatch',

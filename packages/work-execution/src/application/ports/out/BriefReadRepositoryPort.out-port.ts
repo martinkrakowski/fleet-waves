@@ -17,4 +17,12 @@ export interface BriefReadRepositoryPort {
   latest(lane: LaneRef): Promise<BriefReadRecord | null>;
   /** Replace the lane's latest read with this already-valid record. */
   put(record: BriefReadRecord): Promise<PutBriefReadResult>;
+  /**
+   * Every stored brief read, for the work board's `brief-reads` source (WB6),
+   * so all reads are gathered in one pass without hiding a quarantined store:
+   * a quarantined or unreadable store throws `StateFileUnreadableError`
+   * rather than answering an empty list. Optional; when absent the board
+   * reports the source `not-read` with `not-configured`.
+   */
+  list?(): Promise<readonly BriefReadRecord[]>;
 }

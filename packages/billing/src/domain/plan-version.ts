@@ -236,6 +236,93 @@ function hasExactKeys(ownKeys: readonly string[], expectedKeys: readonly string[
 }
 
 /**
+ * Whether `value` is a plain record object: neither a primitive, `null`
+ * nor an array. Cost bound: O(1) — three checks.
+ */
+function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Classify an exact-key mismatch: `null` when `ownKeys` is exactly
+ * `expectedKeys`, `"invalid-input"` when an expected key is missing and
+ * `"unexpected-key"` otherwise (an extra or prototype-polluting key).
+ * Cost bound: O(maxKeys + expectedKeys.length) over the already-bounded
+ * key list.
+ */
+function checkExactKeys(
+  ownKeys: readonly string[],
+  expectedKeys: readonly string[],
+): PlanParseRefusalReason | null {
+  if (hasExactKeys(ownKeys, expectedKeys)) {
+    return null;
+  }
+  return expectedKeys.some((key) => !ownKeys.includes(key)) ? "invalid-input" : "unexpected-key";
+}
+
+/**
+ * Snapshot `raw` once and classify the snapshot's refusal. The bounded
+ * census cannot distinguish an object with one hidden extra key from one
+ * with a flood of extra enumerable keys, so when it refuses with
+ * `too-many-keys` at one of `reclassifyPaths` (`null` for the root or a
+ * named path such as `limits`), the value is re-snapshotted with a
+ * generous key bound: hidden keys then reach their own refusals (a
+ * malformed input) and only a genuinely over-wide object stays an
+ * unexpected key. Any other refusal is a malformed input.
+ * Cost bound: O(maxKeys + 1) for the first snapshot plus, only on an
+ * already-refused path, O(RECLASSIFY_MAX_KEYS + 1) for the re-snapshot.
+ */
+function snapshotRecord(
+  raw: unknown,
+  limits: { maxDepth: number; maxArrayLength: number; maxNodes: number },
+  expectedKeyCount: number,
+  reclassifyPaths: readonly (string | null)[],
+  isProxy?: IsProxy,
+): { ok: true; value: unknown } | { ok: false; reason: PlanParseRefusalReason } {
+  const detector = isProxy ?? NO_DETECTOR;
+  let snapshot = snapshotPlainData(raw, detector, {
+    ...limits,
+    maxKeys: expectedKeyCount,
+    maxStringLength: 128,
+  });
+  if (!snapshot.ok && snapshot.reason === "too-many-keys" && reclassifyPaths.includes(snapshot.path)) {
+    snapshot = reclassifySnapshot(raw, limits, detector);
+  }
+  if (!snapshot.ok) {
+    if (snapshot.reason === "too-many-keys" && reclassifyPaths.includes(snapshot.path)) {
+      return { ok: false, reason: "unexpected-key" };
+    }
+    return { ok: false, reason: "invalid-input" };
+  }
+  return { ok: true, value: snapshot.value };
+}
+
+/**
+ * Whether `value` is a usable plan display name: a non-empty string of at
+ * most `MAX_NAME_LENGTH` characters with non-whitespace content.
+ * Cost bound: O(MAX_NAME_LENGTH) — one bounded trim.
+ */
+function isValidPlanName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_NAME_LENGTH &&
+    value.trim().length > 0
+  );
+}
+
+/**
+ * Whether `value` is an array of at most `MAX_UNIT_REFS` identifiers.
+ * The snapshot has already refused sparse arrays, so every element is
+ * present. Cost bound: O(MAX_UNIT_REFS) bounded identifier checks.
+ */
+function areValidUnitRefs(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) && value.length <= MAX_UNIT_REFS && value.every((unitRef) => isIdentifier(unitRef))
+  );
+}
+
+/**
  * Parse an unknown value into a `PlanRecord`. The value is copied once by
  * `snapshotPlainData` (getters never run, Proxies are refused or bounded),
  * then the top-level and `limits` key sets are required to be exactly the
@@ -248,72 +335,34 @@ function hasExactKeys(ownKeys: readonly string[], expectedKeys: readonly string[
  * safe-integer checks). Never throws, never echoes input values.
  */
 export function parsePlanRecord(raw: unknown, isProxy?: IsProxy): PlanRecordParse {
-  let snapshot = snapshotPlainData(raw, isProxy ?? NO_DETECTOR, {
-    maxDepth: 2,
-    maxKeys: PLAN_KEYS.length,
-    maxArrayLength: 0,
-    maxNodes: 16,
-    maxStringLength: 128,
-  });
-  if (
-    !snapshot.ok &&
-    snapshot.reason === "too-many-keys" &&
-    (snapshot.path === null || snapshot.path === "limits")
-  ) {
-    // The bounded census refuses an over-wide object AND an object with one
-    // hidden extra key alike; re-snapshot with a generous key bound so
-    // hidden keys reach their own refusals (a malformed input) and only a
-    // genuinely over-wide object stays an unexpected key.
-    const widened = reclassifySnapshot(raw, { maxDepth: 2, maxArrayLength: 0, maxNodes: 16 }, isProxy ?? NO_DETECTOR);
-    snapshot = widened;
-  }
+  const snapshot = snapshotRecord(
+    raw,
+    { maxDepth: 2, maxArrayLength: 0, maxNodes: 16 },
+    PLAN_KEYS.length,
+    [null, "limits"],
+    isProxy,
+  );
   if (!snapshot.ok) {
-    // Still over-wide after the generous re-snapshot (or a different shape
-    // problem): an over-wide object is an unexpected key wherever the
-    // census tripped (`null` at the root, `limits` inside); any other
-    // refusal is a malformed input.
-    if (
-      snapshot.reason === "too-many-keys" &&
-      (snapshot.path === null || snapshot.path === "limits")
-    ) {
-      return { ok: false, reason: "unexpected-key" };
-    }
+    return { ok: false, reason: snapshot.reason };
+  }
+  if (!isPlainRecordObject(snapshot.value)) {
     return { ok: false, reason: "invalid-input" };
   }
-  const value = snapshot.value;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  const record = snapshot.value;
+  const rootRefusal = checkExactKeys(Object.keys(record), PLAN_KEYS);
+  if (rootRefusal !== null) {
+    return { ok: false, reason: rootRefusal };
+  }
+  if (!isPlainRecordObject(record.limits)) {
     return { ok: false, reason: "invalid-input" };
   }
-  const rootKeys = Object.keys(value);
-  if (!hasExactKeys(rootKeys, PLAN_KEYS)) {
-    const missing = PLAN_KEYS.some((key) => !rootKeys.includes(key));
-    return { ok: false, reason: missing ? "invalid-input" : "unexpected-key" };
+  const limitsRecord = record.limits;
+  const limitsRefusal = checkExactKeys(Object.keys(limitsRecord), LIMIT_KEYS);
+  if (limitsRefusal !== null) {
+    return { ok: false, reason: limitsRefusal };
   }
-  const record = value as Record<string, unknown>;
-  const limitsValue = record.limits;
-  if (
-    typeof limitsValue !== "object" ||
-    limitsValue === null ||
-    Array.isArray(limitsValue)
-  ) {
-    return { ok: false, reason: "invalid-input" };
-  }
-  const limitsKeys = Object.keys(limitsValue);
-  if (!hasExactKeys(limitsKeys, LIMIT_KEYS)) {
-    const missing = LIMIT_KEYS.some((key) => !limitsKeys.includes(key));
-    return { ok: false, reason: missing ? "invalid-input" : "unexpected-key" };
-  }
-  const limitsRecord = limitsValue as Record<string, unknown>;
   const { planId, name } = record;
-  if (!isIdentifier(planId)) {
-    return { ok: false, reason: "invalid-input" };
-  }
-  if (
-    typeof name !== "string" ||
-    name.length === 0 ||
-    name.length > MAX_NAME_LENGTH ||
-    name.trim().length === 0
-  ) {
+  if (!isIdentifier(planId) || !isValidPlanName(name)) {
     return { ok: false, reason: "invalid-input" };
   }
   const maxConcurrentLanes = limitsRecord.maxConcurrentLanes;
@@ -346,39 +395,24 @@ export function parsePlanRecord(raw: unknown, isProxy?: IsProxy): PlanRecordPars
  * input values.
  */
 export function parsePriceVersionRecord(raw: unknown, isProxy?: IsProxy): PriceVersionParse {
-  let snapshot = snapshotPlainData(raw, isProxy ?? NO_DETECTOR, {
-    maxDepth: 2,
-    maxKeys: VERSION_KEYS.length,
-    maxArrayLength: MAX_UNIT_REFS,
-    maxNodes: 64,
-    maxStringLength: 128,
-  });
-  if (!snapshot.ok && snapshot.reason === "too-many-keys" && snapshot.path === null) {
-    // Same reclassification as `parsePlanRecord`: a generous key bound lets
-    // a hidden extra key reach its own refusal (a malformed input) and only
-    // a genuinely over-wide object stay an unexpected key.
-    snapshot = reclassifySnapshot(
-      raw,
-      { maxDepth: 2, maxArrayLength: MAX_UNIT_REFS, maxNodes: 64 },
-      isProxy ?? NO_DETECTOR,
-    );
-  }
+  const snapshot = snapshotRecord(
+    raw,
+    { maxDepth: 2, maxArrayLength: MAX_UNIT_REFS, maxNodes: 64 },
+    VERSION_KEYS.length,
+    [null],
+    isProxy,
+  );
   if (!snapshot.ok) {
-    if (snapshot.reason === "too-many-keys" && snapshot.path === null) {
-      return { ok: false, reason: "unexpected-key" };
-    }
+    return { ok: false, reason: snapshot.reason };
+  }
+  if (!isPlainRecordObject(snapshot.value)) {
     return { ok: false, reason: "invalid-input" };
   }
-  const value = snapshot.value;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, reason: "invalid-input" };
+  const record = snapshot.value;
+  const keyRefusal = checkExactKeys(Object.keys(record), VERSION_KEYS);
+  if (keyRefusal !== null) {
+    return { ok: false, reason: keyRefusal };
   }
-  const ownKeys = Object.keys(value);
-  if (!hasExactKeys(ownKeys, VERSION_KEYS)) {
-    const missing = VERSION_KEYS.some((key) => !ownKeys.includes(key));
-    return { ok: false, reason: missing ? "invalid-input" : "unexpected-key" };
-  }
-  const record = value as Record<string, unknown>;
   const { priceVersionId, planId, effectiveFromIso, supersedesPriceVersionId, unitRefs } = record;
   if (!isIdentifier(priceVersionId) || !isIdentifier(planId)) {
     return { ok: false, reason: "invalid-input" };
@@ -389,22 +423,197 @@ export function parsePriceVersionRecord(raw: unknown, isProxy?: IsProxy): PriceV
   if (supersedesPriceVersionId !== null && !isIdentifier(supersedesPriceVersionId)) {
     return { ok: false, reason: "invalid-input" };
   }
-  if (!Array.isArray(unitRefs) || unitRefs.length > MAX_UNIT_REFS) {
+  if (!areValidUnitRefs(unitRefs)) {
     return { ok: false, reason: "invalid-input" };
-  }
-  for (const unitRef of unitRefs) {
-    if (!isIdentifier(unitRef)) {
-      return { ok: false, reason: "invalid-input" };
-    }
   }
   const version: PriceVersionRecord = Object.freeze({
     priceVersionId,
     planId,
     effectiveFromIso: effectiveFromIso as string,
     supersedesPriceVersionId,
-    unitRefs: Object.freeze([...(unitRefs as string[])]),
+    unitRefs: Object.freeze([...unitRefs]),
   });
   return { ok: true, version };
+}
+
+/**
+ * Parse an unknown value into an array of `PriceVersionRecord`s. The
+ * value is copied once by `snapshotPlainData` (getters never run,
+ * Proxies are refused or bounded); an element carrying an extra key trips
+ * the key census at that element's path (`[12]`) and is refused with
+ * `unexpected-key`, every other snapshot failure with `invalid-input`.
+ * Each element is then parsed by `parsePriceVersionRecord`.
+ * Cost bound: O(1) for the bounded snapshot of at most `MAX_VERSIONS`
+ * elements plus one bounded parse per element.
+ */
+function parseVersionArray(
+  versions: unknown,
+  isProxy?: IsProxy,
+):
+  | { ok: true; versions: readonly PriceVersionRecord[] }
+  | { ok: false; reason: "invalid-input" | "unexpected-key" } {
+  const snapshot = snapshotPlainData(versions, isProxy ?? NO_DETECTOR, {
+    maxDepth: 3,
+    maxKeys: VERSION_KEYS.length,
+    maxArrayLength: MAX_VERSIONS,
+    maxNodes: 9729,
+    maxStringLength: 128,
+  });
+  if (!snapshot.ok) {
+    // An element object carrying an extra key trips the key census at that
+    // element's path (`[12]`); that is an unexpected key. Any other failure
+    // — an over-long array, a sparse hole, an accessor, a Proxy — is a
+    // malformed input.
+    if (
+      snapshot.reason === "too-many-keys" &&
+      snapshot.path !== null &&
+      /^\[\d+\]$/.test(snapshot.path)
+    ) {
+      return { ok: false, reason: "unexpected-key" };
+    }
+    return { ok: false, reason: "invalid-input" };
+  }
+  if (!Array.isArray(snapshot.value)) {
+    return { ok: false, reason: "invalid-input" };
+  }
+  const parsed: PriceVersionRecord[] = [];
+  for (const item of snapshot.value) {
+    const parsedItem = parsePriceVersionRecord(item, isProxy);
+    if (!parsedItem.ok) {
+      return { ok: false, reason: parsedItem.reason };
+    }
+    parsed.push(parsedItem.version);
+  }
+  return { ok: true, versions: parsed };
+}
+
+/**
+ * Validate a single chain entry against the chain built so far: the
+ * version must share the chain's plan, carry a fresh identifier, not
+ * supersede itself, not fork an already-superseded version and carry a
+ * fresh effective instant. On success it indexes the version into `byId`
+ * and `supersededBy` and records its instant; on failure it returns the
+ * typed refusal and mutates nothing further.
+ * Cost bound: O(1) — bounded map operations over bounded identifiers.
+ */
+function validateChainEntry(
+  version: PriceVersionRecord,
+  index: number,
+  planId: string,
+  byId: Map<string, number>,
+  supersededBy: Map<string, number>,
+  instants: Map<number, true>,
+): PriceVersionDecisionRefusalReason | null {
+  if (version.planId !== planId) {
+    return "broken-chain";
+  }
+  if (byId.has(version.priceVersionId)) {
+    return "broken-chain";
+  }
+  if (version.supersedesPriceVersionId === version.priceVersionId) {
+    return "broken-chain";
+  }
+  const supersededId = version.supersedesPriceVersionId;
+  if (supersededId !== null) {
+    if (supersededBy.has(supersededId)) {
+      return "broken-chain";
+    }
+    supersededBy.set(supersededId, index);
+  }
+  // Parsing already validated the timestamp, so this cannot be `null`;
+  // the guard keeps the arithmetic total regardless.
+  const effectiveMs = isoToUtcMs(version.effectiveFromIso);
+  if (effectiveMs === null) {
+    return "invalid-input";
+  }
+  if (instants.has(effectiveMs)) {
+    return "duplicate-effective-instant";
+  }
+  instants.set(effectiveMs, true);
+  byId.set(version.priceVersionId, index);
+  return null;
+}
+
+/**
+ * Verify the parsed versions form a single chain: one plan, no duplicate
+ * identifiers, no self-supersession, no fork and no duplicate effective
+ * instant within the loop, then exactly one root (zero means a cycle,
+ * more than one a disconnected chain). On success it returns the index
+ * of every version by identifier.
+ * Cost bound: O(V) over at most `MAX_VERSIONS` versions, each check over
+ * bounded identifiers or safe integers.
+ */
+function indexAndValidateChain(
+  parsed: readonly PriceVersionRecord[],
+): { ok: true; byId: Map<string, number> } | { ok: false; reason: PriceVersionDecisionRefusalReason } {
+  const planId = parsed[0].planId;
+  const byId = new Map<string, number>();
+  const supersededBy = new Map<string, number>();
+  const instants = new Map<number, true>();
+  let roots = 0;
+  for (let i = 0; i < parsed.length; i += 1) {
+    const refusal = validateChainEntry(parsed[i], i, planId, byId, supersededBy, instants);
+    if (refusal !== null) {
+      return { ok: false, reason: refusal };
+    }
+    if (parsed[i].supersedesPriceVersionId === null) {
+      roots += 1;
+    }
+  }
+  if (roots !== 1) {
+    return { ok: false, reason: "broken-chain" };
+  }
+  return { ok: true, byId };
+}
+
+/**
+ * Whether every non-null `supersedesPriceVersionId` resolves to a version
+ * in `byId` and takes effect strictly after the version it supersedes.
+ * Cost bound: O(V) over at most `MAX_VERSIONS` versions, each over
+ * bounded identifiers or safe integers.
+ */
+function hasValidSupersessionOrder(
+  parsed: readonly PriceVersionRecord[],
+  byId: ReadonlyMap<string, number>,
+): boolean {
+  for (const version of parsed) {
+    const supersededId = version.supersedesPriceVersionId;
+    if (supersededId === null) {
+      continue;
+    }
+    const index = byId.get(supersededId);
+    if (index === undefined) {
+      return false;
+    }
+    const supersededMs = isoToUtcMs(parsed[index].effectiveFromIso);
+    const ownMs = isoToUtcMs(version.effectiveFromIso);
+    if (supersededMs === null || ownMs === null || ownMs <= supersededMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The latest version taking effect at or before `instantMs`, or `null`
+ * when no version is in force yet. Cost bound: O(V) over at most
+ * `MAX_VERSIONS` versions, each a bounded timestamp parse.
+ */
+function findLatestInForce(
+  parsed: readonly PriceVersionRecord[],
+  instantMs: number,
+): PriceVersionRecord | null {
+  let inForce: PriceVersionRecord | null = null;
+  let inForceMs = -Infinity;
+  for (const version of parsed) {
+    // Parsing already validated the timestamp, so this cannot be `null`.
+    const effectiveMs = isoToUtcMs(version.effectiveFromIso);
+    if (effectiveMs !== null && effectiveMs <= instantMs && effectiveMs > inForceMs) {
+      inForce = version;
+      inForceMs = effectiveMs;
+    }
+  }
+  return inForce;
 }
 
 /**
@@ -435,112 +644,23 @@ export function decidePriceVersionForInstant(
   if (instantMs === null) {
     return { outcome: "refuse", reason: "invalid-input" };
   }
-  const snapshot = snapshotPlainData(versions, isProxy ?? NO_DETECTOR, {
-    maxDepth: 3,
-    maxKeys: VERSION_KEYS.length,
-    maxArrayLength: MAX_VERSIONS,
-    maxNodes: 9729,
-    maxStringLength: 128,
-  });
-  if (!snapshot.ok) {
-    // An element object carrying an extra key trips the key census at that
-    // element's path (`[12]`); that is an unexpected key. Any other failure
-    // — an over-long array, a sparse hole, an accessor, a Proxy — is a
-    // malformed input.
-    if (
-      snapshot.reason === "too-many-keys" &&
-      snapshot.path !== null &&
-      /^\[\d+\]$/.test(snapshot.path)
-    ) {
-      return { outcome: "refuse", reason: "unexpected-key" };
-    }
-    return { outcome: "refuse", reason: "invalid-input" };
+  const array = parseVersionArray(versions, isProxy);
+  if (!array.ok) {
+    return { outcome: "refuse", reason: array.reason };
   }
-  const value = snapshot.value;
-  if (!Array.isArray(value)) {
-    return { outcome: "refuse", reason: "invalid-input" };
-  }
-  if (value.length === 0) {
+  if (array.versions.length === 0) {
     return { outcome: "none-in-force" };
   }
-  const parsed: PriceVersionRecord[] = [];
-  for (const item of value) {
-    const parsedItem = parsePriceVersionRecord(item, isProxy);
-    if (!parsedItem.ok) {
-      return { outcome: "refuse", reason: parsedItem.reason };
-    }
-    parsed.push(parsedItem.version);
+  // O(V) chain verification over at most 256 versions, each comparison
+  // over bounded strings or safe integers.
+  const indexed = indexAndValidateChain(array.versions);
+  if (!indexed.ok) {
+    return { outcome: "refuse", reason: indexed.reason };
   }
-  // O(V) chain verification over at most 256 versions, each comparison over
-  // bounded strings or safe integers.
-  const planId = parsed[0].planId;
-  const byId = new Map<string, number>();
-  const supersededBy = new Map<string, number>();
-  let roots = 0;
-  let latestMs = -Infinity;
-  const instants = new Map<number, true>();
-  for (let i = 0; i < parsed.length; i += 1) {
-    const version = parsed[i];
-    if (version.planId !== planId) {
-      return { outcome: "refuse", reason: "broken-chain" };
-    }
-    if (byId.has(version.priceVersionId)) {
-      return { outcome: "refuse", reason: "broken-chain" };
-    }
-    if (version.supersedesPriceVersionId === version.priceVersionId) {
-      return { outcome: "refuse", reason: "broken-chain" };
-    }
-    byId.set(version.priceVersionId, i);
-    if (version.supersedesPriceVersionId === null) {
-      roots += 1;
-    } else {
-      const prior = supersededBy.get(version.supersedesPriceVersionId);
-      if (prior !== undefined) {
-        return { outcome: "refuse", reason: "broken-chain" };
-      }
-      supersededBy.set(version.supersedesPriceVersionId, i);
-    }
-    // Parsing already validated the timestamp, so this cannot be `null`;
-    // the guard keeps the arithmetic total regardless.
-    const effectiveMs = isoToUtcMs(version.effectiveFromIso);
-    if (effectiveMs === null) {
-      return { outcome: "refuse", reason: "invalid-input" };
-    }
-    if (instants.has(effectiveMs)) {
-      return { outcome: "refuse", reason: "duplicate-effective-instant" };
-    }
-    instants.set(effectiveMs, true);
-    if (effectiveMs > latestMs) {
-      latestMs = effectiveMs;
-    }
-  }
-  if (roots !== 1) {
-    // Zero roots means a cycle; more than one means a disconnected chain.
+  if (!hasValidSupersessionOrder(array.versions, indexed.byId)) {
     return { outcome: "refuse", reason: "broken-chain" };
   }
-  for (const version of parsed) {
-    const supersededId = version.supersedesPriceVersionId;
-    if (supersededId !== null) {
-      const index = byId.get(supersededId);
-      if (index === undefined) {
-        return { outcome: "refuse", reason: "broken-chain" };
-      }
-      const supersededMs = isoToUtcMs(parsed[index].effectiveFromIso);
-      const ownMs = isoToUtcMs(version.effectiveFromIso);
-      if (supersededMs === null || ownMs === null || ownMs <= supersededMs) {
-        return { outcome: "refuse", reason: "broken-chain" };
-      }
-    }
-  }
-  let inForce: PriceVersionRecord | null = null;
-  let inForceMs = -Infinity;
-  for (const version of parsed) {
-    const effectiveMs = isoToUtcMs(version.effectiveFromIso);
-    if (effectiveMs !== null && effectiveMs <= instantMs && effectiveMs > inForceMs) {
-      inForce = version;
-      inForceMs = effectiveMs;
-    }
-  }
+  const inForce = findLatestInForce(array.versions, instantMs);
   if (inForce === null) {
     return { outcome: "none-in-force" };
   }

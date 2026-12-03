@@ -688,3 +688,36 @@ describe('policy.conductor.premergeMode (CO21)', () => {
     expect(parseInstallation(JSON.parse(written))).toEqual({ ok: true, installation: parsed });
   });
 });
+
+describe('policy.conductor.phantomRunGraceMinutes (PF2)', () => {
+  it('defaults to 15 and keeps the default conductor revision', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.phantomRunGraceMinutes).toBe(15);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).phantomRunGraceMinutes).toBe(15);
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, phantomRunGraceMinutes: 15 } } as never))).toBe(
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never)),
+    );
+  });
+
+  it('accepts an integer from 1 to 1440 and changes the revision when it is not the default', () => {
+    for (const minutes of [1, 20, 1440]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, phantomRunGraceMinutes: minutes }));
+      expect(resolveConductorPolicy(parsed.policy).phantomRunGraceMinutes).toBe(minutes);
+    }
+    const base = conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never));
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, phantomRunGraceMinutes: 20 } } as never))).not.toBe(base);
+  });
+
+  it('refuses a value out of range or of the wrong type, without echoing it', () => {
+    for (const phantomRunGraceMinutes of [0, 1441, 1.5, '15', null]) {
+      const result = parseInstallation(withConductor({ enabled: true, phantomRunGraceMinutes }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.phantomRunGraceMinutes: must be an integer 1..1440']);
+      }
+    }
+  });
+
+  it('resolves a malformed value to the whole default policy', () => {
+    expect(resolveConductorPolicy({ conductor: { enabled: true, phantomRunGraceMinutes: 0 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});

@@ -279,6 +279,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (halted !== undefined && typeof halted !== 'boolean') {
       return 'invalid-request';
     }
+    const phantom = read('worktreePhantom');
+    if (phantom !== undefined && typeof phantom !== 'boolean') {
+      return 'invalid-request';
+    }
     const nowIso = read('nowIso');
     if (typeof nowIso !== 'string' || !isCalendarDateTime(nowIso)) {
       return 'invalid-request';

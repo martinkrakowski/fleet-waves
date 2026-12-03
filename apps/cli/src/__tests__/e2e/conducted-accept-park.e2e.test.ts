@@ -387,7 +387,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     const startResult = await current.start(1);
     expect(startResult.code).toBe(0);
 
-    // Drive passes until parked; once the brief-check review has passed, break
+    // Drive passes until parked; once the attempt is collected, break
     // the fix brief's placement (chmod 0444 on the worktree's brief) so the
     // fix round's `tee` fails on the host.
     const deadline = Date.now() + DRIVE_BUDGET_MS;
@@ -410,7 +410,10 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
       passes += 1;
       await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
       const codes = await resultReasonCodesOf(current);
-      if (!placementFailed && codes.includes('review-passed')) {
+      // The attempt's brief is already placed once it is collected, and the gate (now detached) can
+      // finish in the same pass as the reviews and the fix prepare, so waiting for `review-passed` could
+      // arrive after the fix prepare. Break the placement as soon as the collection exists.
+      if (!placementFailed && (codes.includes('collected') || codes.includes('review-passed'))) {
         await current.makeFixPlacementFail();
         placementFailed = true;
       }

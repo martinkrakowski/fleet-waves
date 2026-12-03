@@ -55,6 +55,8 @@ import {
   type ListLaneRunsResult,
   type ConductorScheduleRow,
   type ConductorPassTraceInput,
+  type ConductorPassTiming,
+  slowestPhaseOf,
   type ConductorPassTracePort,
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
@@ -64,6 +66,14 @@ import {
   crashedStartNoticeSummary,
   startIncompleteReasonCode,
 } from '@fleet/work-execution';
+
+import {
+  assessConfigHealth,
+  configHealthMessages,
+  loadInstallation,
+  resolveConductorPolicy,
+  type ResolvedConductorReaperPolicy,
+} from '@fleet/installation';
 
 import type { FleetCliRuntime } from './composition.js';
 import {
@@ -76,6 +86,20 @@ import {
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
+import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
+import {
+  WORKTREE_GC_DEADLINE_MS,
+  WORKTREE_GC_CALL_TIMEOUT_MS,
+  WORKTREE_GC_MANUAL_BATCH_MS,
+  sweepInBatches,
+  WORKTREE_GC_MAX_REMOVALS,
+  WorktreeGcGate,
+  decisionOfSummary,
+  type WorktreeGcDecision,
+  passReachedTerminal,
+  sweepWorktrees,
+} from './conductor-worktree-gc.js';
+import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { withFileLock } from './file-store.js';
 import type { CliIo } from './index.js';
@@ -105,6 +129,12 @@ export interface ConductorCliOptions {
   readonly tunnel?: RunnerTunnelPort;
   /** An injected change-feed reader (tests); null means "no reader". */
   readonly wakeReader?: ChangeWakeReader | null;
+  /**
+   * PF4: re-reads the installation's trust state once per pass. `untrusted` (the file was refused as
+   * writable by group or other, or failed another trust check) is surfaced as an attention line on
+   * stdout every pass; anything else is silent. Production wires `installationTrustState`.
+   */
+  readonly checkInstallationTrust?: () => 'trusted' | 'untrusted' | 'unknown';
   /** The opener seam; production uses `openChangeWakeReader`. */
   readonly openWakeReader?: (config: { readonly baseUrl: string; readonly token: string }) => Promise<ChangeWakeReader | null>;
 }
@@ -120,6 +150,9 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
+       fleet-v2 conductor worktrees gc [--dry-run]
+       fleet-v2 conductor worktrees bundle
+       fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 
 conductor status --stalled lists the runs held longer than
@@ -177,6 +210,18 @@ Notices go to stderr; a release whose outcome is unknown may have completed.
 active-run cap the start's admission check uses. --pass-concurrency on
 conductor run is how many live runs one pass advances concurrently
 (default 1, the serial pass), capped at 4 and at --max-active-runs.
+
+conductor worktrees orphans reports, per configured project clone, the registered
+worktrees no run owns and (with --apply) removes the eligible ones: clean,
+unlocked, on a branch, idle for at least 168 hours, named by no live run,
+attempt or reservation, and with any unpublished HEAD archived under
+refs/archive/* first; the branch is kept. Helper-prefixed and detached
+worktrees are never touched; unregistered directories and plain files under a
+worktree root are only counted. Without --apply nothing is written or
+removed. One pass removes at most 20 worktrees within two minutes (run it
+again for more); --apply takes the same worktree schedule lease as gc and
+exits 1 if the lease is held or unusable, or any eligible worktree was
+refused or could not be decided.
 
 conductor run --live dispatches real lanes. Run it only with the owner's
 explicit authority; it also needs policy.conductor.enabled and a state
@@ -1670,6 +1715,13 @@ async function runCommand(
     wake = opened;
     const holderId = 'driver-' + runtime.conductor.newUlid();
     const seenAttention = new Set<string>();
+    const worktreeGate = new WorktreeGcGate(
+      undefined,
+      undefined,
+      undefined,
+      options.stateDir === undefined ? undefined : fileWorktreeGcScheduleStore(options.stateDir),
+    );
+    const archiveGate = new ArchiveBundleGate();
     // O9: once a session is registered, cap the poll sleep to the heartbeat
     // gap so the 90 s lease never lapses across the sleep.
     const baseSleep = options.sleep ?? defaultSleep;
@@ -1688,7 +1740,7 @@ async function runCommand(
       releaseTunnel: () => tunnel.release(),
       heartbeatDuringPass: beatNow,
       nextBeatDelayMs,
-      eachPass: async (pass, result, nowIso) => {
+      eachPass: async (pass, result, nowIso, timing) => {
         io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
         logAdmissionWaits(io, result);
         if (result.outcome === 'refused') {
@@ -1726,12 +1778,19 @@ async function runCommand(
           progressed: result.progressed,
           runs: result.runs,
           attention: result.attention,
+          ...(timing === null || timing === undefined ? {} : { timing }),
         });
+        if (timing !== null && timing !== undefined) {
+          await driver.passMetrics?.record(timing);
+        }
         // OT5: mark every advanced run after its pass has journalled its result
         // (only advanced passes journalled results; the exporter re-reads the
         // records, so the root is emitted whenever the run is already terminal).
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
+        reportInstallationTrust(io, options);
+        await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+        maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
         return { stop: false };
       },
     });
@@ -1757,6 +1816,105 @@ async function runCommand(
       );
       io.stderr(`${JSON.stringify({ orchestrator: retirement.code })}\n`);
     }
+  }
+}
+
+/**
+ * H18: the driver's worktree garbage collection, started detached so a pass never waits on it. At most one sweep an hour
+ * (ten minutes after a pass saw a run reach a terminal state), bounded to
+ * `WORKTREE_GC_MAX_REMOVALS` removals and a deadline, never overlapping, and
+ * never allowed to fail the pass: the outcome is one stderr line and a failed
+ * or capped sweep is retried by the gate.
+ */
+export async function maybeSweepWorktrees(
+  mode: 'live' | 'dry-run',
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  reaper: ResolvedConductorReaperPolicy,
+  gate: WorktreeGcGate,
+  result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
+): Promise<void> {
+  const log = (record: WorktreeGcDecision): void => {
+    io.stderr(`${JSON.stringify({ worktreeGc: record })}\n`);
+  };
+  // A dry-run driver mutates nothing: it never schedules a sweep (the operator
+  // command `worktrees gc --dry-run` is the report-only path).
+  if (mode !== 'live') {
+    log({ decision: 'skipped', reason: 'dry-run' });
+    return;
+  }
+  try {
+    const terminal = passReachedTerminal(result.runs);
+    const nowMs = Date.parse(nowIsoOf(options));
+    const leaseMs = WORKTREE_GC_DEADLINE_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
+    const notDue = await gate.claim(nowMs, terminal, leaseMs);
+    if (notDue !== null) {
+      log({ decision: 'skipped', reason: notDue });
+      return;
+    }
+    // Detached: the pass never waits for the sweep (4a).
+    gate.start(
+      nowMs,
+      WORKTREE_GC_DEADLINE_MS,
+      (deadlineAtMs, skipRunIds, hold, cursor) =>
+        sweepWorktrees({
+          deadlineAtMs,
+          hold,
+          skipRunIds,
+          cursor,
+          runtime,
+          reaper,
+          nowIso: nowIsoOf(options),
+          dryRun: false,
+          maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+          renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
+        }),
+      (summary) => {
+        // Every sweep ends in exactly one line: counts when it finished, `deadline` when it did not.
+        log(decisionOfSummary(summary, reaper.enabled));
+      },
+    );
+  } catch {
+    log({ decision: 'failed' });
+  }
+}
+
+/**
+ * The nightly archive bundle, started detached like the worktree sweep: a
+ * dry-run driver and an installation with no destination start nothing, a
+ * failure is one stderr line, and the pass never waits for it.
+ */
+export function maybeBundleArchive(
+  mode: 'live' | 'dry-run',
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  reaper: ResolvedConductorReaperPolicy,
+  gate: ArchiveBundleGate,
+): void {
+  if (mode !== 'live' || reaper.archive.destination === null) {
+    return;
+  }
+  try {
+    const nowMs = Date.parse(nowIsoOf(options));
+    if (!gate.due(nowMs)) {
+      return;
+    }
+    gate.start(
+      nowMs,
+      (deadlineAtMs) =>
+        runArchiveBundle({ runtime, archive: reaper.archive, nowIso: nowIsoOf(options), deadlineAtMs }),
+      (result) => {
+        // Quiet on success; one line when a project failed or the run did.
+        const failed = result === null || result.outcome !== 'completed' || result.projects.some((p) => p.status === 'failed' || (p.status === 'skipped' && p.reason !== 'excluded'));
+        if (failed) {
+          io.stderr(`${JSON.stringify({ archiveBundle: result ?? 'failed' })}\n`);
+        }
+      },
+    );
+  } catch {
+    io.stderr(`${JSON.stringify({ archiveBundle: 'failed' })}\n`);
   }
 }
 
@@ -1836,6 +1994,39 @@ function reportNewAttention(
     }
     seenAttention.add(key);
     io.stdout(`${JSON.stringify({ attention: item.kind, runId: item.runId })}\n`);
+  }
+}
+
+/** PF4: the attention line a pass prints while the installation file is refused as untrusted. */
+export const INSTALLATION_UNTRUSTED_ATTENTION = 'installation-untrusted';
+
+/**
+ * PF4: reads the installation's trust state through the real loader. A refusal that carries the
+ * `owner-key-installation-untrusted` code is `untrusted`; a loaded or absent file is `trusted`; any
+ * other refusal or a throw is `unknown`, which stays silent because it is not a trust finding.
+ */
+export function installationTrustState(): 'trusted' | 'untrusted' | 'unknown' {
+  try {
+    const loaded = loadInstallation();
+    if (loaded.status !== 'invalid') {
+      return 'trusted';
+    }
+    return loaded.errors.some((error) => error.includes('owner-key-installation-untrusted')) ? 'untrusted' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** PF4: one attention line per pass, not one per run and not deduplicated: it stays until the file is fixed. */
+function reportInstallationTrust(io: CliIo, options: ConductorCliOptions): void {
+  let state: 'trusted' | 'untrusted' | 'unknown' = 'unknown';
+  try {
+    state = options.checkInstallationTrust === undefined ? 'unknown' : options.checkInstallationTrust();
+  } catch {
+    state = 'unknown';
+  }
+  if (state === 'untrusted') {
+    io.stdout(`${JSON.stringify({ attention: INSTALLATION_UNTRUSTED_ATTENTION })}\n`);
   }
 }
 
@@ -1970,7 +2161,13 @@ async function pollConductorPasses(options: {
    * the forward running: detached lanes still talk to the server through it.
    */
   readonly releaseTunnel?: () => Promise<void>;
-  readonly eachPass: (pass: number, result: RunConductorPassResult, nowIso: string) => Promise<PollPassOutcome>;
+  readonly eachPass: (
+    pass: number,
+    result: RunConductorPassResult,
+    nowIso: string,
+    /** PF3: the pass duration and phase breakdown; null when not measured (dry-run). */
+    timing?: ConductorPassTiming | null,
+  ) => Promise<PollPassOutcome>;
   /**
    * O9 fix: heartbeats the registered orchestrator session while a pass runs.
    * A pass can outlive the 90 s lease, so the live conductor renews during the
@@ -1999,11 +2196,15 @@ async function pollConductorPasses(options: {
   try {
     for (let pass = 1; ; pass += 1) {
       const passNowIso = options.nowIso();
-      const result = await runPassWithHeartbeat(options, {
-        holderId: options.holderId,
-        nowIso: passNowIso,
-      });
-      const outcome = await options.eachPass(pass, result, passNowIso);
+      const runOnePass = (): ReturnType<typeof runPassWithHeartbeat> =>
+        runPassWithHeartbeat(options, { holderId: options.holderId, nowIso: passNowIso });
+      const recorder = options.driver.passRecorder;
+      const measured =
+        recorder === undefined
+          ? { result: await runOnePass(), timing: null }
+          : await recorder.measure(runOnePass);
+      const result = measured.result;
+      const outcome = await options.eachPass(pass, result, passNowIso, measured.timing);
       if (outcome.exitCode !== undefined) {
         exitCode = outcome.exitCode;
       }
@@ -2070,14 +2271,17 @@ function isEnoent(error: unknown): boolean {
 /** The scratch adapters of a dry-run: on `scratchDir`, or in-memory without one. */
 function storesForScratch(scratchDir: string | null): DryRunStores {
   const stateDir = scratchDir ?? undefined;
-  // FT2: the scratch journal verifies the fence tokens the driver presents
-  // against the scratch lease, exactly as the composed live stores do.
+  // The scratch journal verifies the run-lease tokens it is given against the
+  // scratch run store, exactly as the composed live stores do. One adapter
+  // serves both roles, so the in-memory scratch shares a single map.
+  const runRepo = new LaneRunRepositoryAdapter({ stateDir });
   const driverLease = new ConductorDriverLeaseAdapter({ stateDir });
   return {
-    runRepo: new LaneRunRepositoryAdapter({ stateDir }),
+    runRepo,
     runJournal: new LaneRunJournalAdapter({
       stateDir,
-      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
+      verifyFence: (token, nowIso, runId) =>
+        runId === null ? Promise.resolve('no-lease') : runRepo.verifyFence(runId, token, nowIso),
     }),
     attemptRepo: new AttemptRepositoryAdapter({ stateDir }),
     executionJournal: new ExecutionJournalAdapter({ stateDir }),
@@ -2480,6 +2684,145 @@ async function reapCommand(
 }
 
 /**
+ * `conductor worktrees gc [--dry-run]` and `bundle` (H18): one worktree sweep, the same one
+ * the driver schedules hourly. It removes the clean worktree of every terminal
+ * run (branches kept) and runs the reaper's idle-worktree pass when
+ * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
+ * nothing. Prints one JSON summary of counts. Exit 0 unless the sweep refused,
+ * could not read a store or hit an unknown; 2 on a usage error.
+ */
+async function worktreesCommand(
+  argv: readonly string[],
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply]\n${CONDUCTOR_HELP}\n`;
+  const [action, ...rest] = argv;
+  if (action === 'orphans') {
+    return worktreesOrphansCommand(rest, usage, io, runtime, options);
+  }
+  if (action === 'bundle' && rest.length === 0) {
+    // The nightly archive bundle, on demand: the same run the driver schedules.
+    const archive = resolveConductorPolicy(runtime.installation?.policy).reaper.archive;
+    if (archive.destination === null) {
+      io.stderr('conductor worktrees bundle: policy.conductor.reaper.archive.destination is not configured\n');
+      return 1;
+    }
+    const result = await runArchiveBundle({ runtime, archive, nowIso: nowIsoOf(options) });
+    io.stdout(`${JSON.stringify(result)}\n`);
+    return result.outcome === 'completed' &&
+      result.projects.every((p) => p.status !== 'failed' && (p.status !== 'skipped' || p.reason === 'excluded') && !(p.status === 'written' && p.pruneFailed > 0))
+      ? 0
+      : 1;
+  }
+  if (action !== 'gc' || rest.some((arg) => arg !== '--dry-run') || rest.length > 1) {
+    io.stderr(usage);
+    return 2;
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees gc needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const dryRun = rest.length === 1;
+  // GC1: a live manual sweep takes the same lease as the driver's, so the two never run together.
+  const manualGate = dryRun ? null : new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir));
+  if (manualGate !== null) {
+    const blocked = await manualGate.claim(Date.parse(nowIsoOf(options)), false, WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees gc: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  let summary: Awaited<ReturnType<typeof sweepWorktrees>>;
+  try {
+    const reaper = resolveConductorPolicy(runtime.installation?.policy).reaper;
+    summary =
+      manualGate === null
+        ? await sweepWorktrees({ runtime, reaper, nowIso: nowIsoOf(options), dryRun })
+        : await sweepInBatches({ runtime, reaper, nowIso: () => nowIsoOf(options), gate: manualGate });
+  } finally {
+    await manualGate?.release();
+  }
+  io.stdout(`${JSON.stringify(summary)}\n`);
+  return summary.runWorktrees.outcome === 'reaped' &&
+    summary.runWorktrees.refused === 0 &&
+    summary.runWorktrees.journalFailed === 0 &&
+    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
+    ? 0
+    : 1;
+}
+
+/** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */
+const WORKTREE_ORPHANS_DRY_RUN_MS = 600_000;
+
+/**
+ * GCU3: `conductor worktrees orphans [--apply]`. A dry run (the default)
+ * classifies every registered worktree and removes and writes nothing; --apply
+ * claims the same worktree-schedule lease as `gc`, renews it before each
+ * removal and releases it in `finally`. Prints one JSON document of counts and
+ * paths. Exit 0 when every eligible worktree was handled, 1 for a refused or
+ * unknown worktree, an incomplete pass or a held lease, 2 on a usage error.
+ */
+async function worktreesOrphansCommand(
+  rest: readonly string[],
+  usage: string,
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  if (rest.length > 1 || rest.some((arg) => arg !== '--apply')) {
+    io.stderr(usage);
+    return 2;
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees orphans needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const apply = rest.length === 1;
+  const gate = apply
+    ? new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir))
+    : null;
+  // Longest worst case after a renew: three store reads, an archive call and a removal (90 s) stay well inside it.
+  const leaseMs = 240_000;
+  if (gate !== null) {
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees orphans: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  let result: Awaited<ReturnType<typeof runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees>>;
+  let pendingRemoval = false;
+  try {
+    result = await runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
+      dryRun: !apply,
+      deadlineAtMs: Date.now() + (apply ? WORKTREE_GC_MANUAL_BATCH_MS : WORKTREE_ORPHANS_DRY_RUN_MS),
+      nowIso: nowIsoOf(options),
+      ...(gate === null
+        ? {}
+        : { renew: async () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs) }),
+    });
+    pendingRemoval = result.outcome === 'unknown' && result.reason === 'removal-timeout';
+  } finally {
+    // An unanswered removal may still be running: its lease is left to expire (it outlasts the longest
+    // removal), never released under it.
+    if (!pendingRemoval) {
+      await gate?.release();
+    }
+  }
+  io.stdout(`${JSON.stringify(result)}\n`);
+  if (result.outcome !== 'completed') {
+    return 1;
+  }
+  return result.counts.unknown === 0 && result.counts.refused === 0 ? 0 : 1;
+}
+
+/**
  * The text rows of a listed schedule: one line per row, space-separated,
  * with no padding. Exported for the tests; the CLI prints them with a
  * trailing newline each.
@@ -2560,7 +2903,7 @@ async function printSchedulePasses(io: CliIo, runtime: FleetCliRuntime): Promise
   io.stdout(`passes ${passesResult.total} recorded\n`);
   for (const pass of passesResult.passes) {
     io.stdout(
-      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}\n`,
+      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}${pass.timing === undefined ? '' : ` duration ${Math.round(pass.timing.durationMs / 100) / 10}s`}\n`,
     );
   }
   return 0;
@@ -2697,6 +3040,57 @@ async function conductorStalledExit(
   return exitFor(result);
 }
 
+/** PF3: the newest recorded pass that carries a timing, as fixed-shape numbers and a phase token; null when none. */
+async function lastPassSummary(
+  conductor: FleetCliRuntime['conductor'],
+): Promise<{
+  readonly passId: string;
+  readonly nowIso: string;
+  readonly durationSeconds: number;
+  readonly slowestPhase: string | null;
+  readonly slowestPhaseSeconds: number | null;
+  readonly slowestPhaseRemoteCalls: number | null;
+} | null> {
+  try {
+    const listed = await conductor.listConductorPasses.listConductorPasses({});
+    if (listed.outcome !== 'listed') {
+      return null;
+    }
+    const pass = listed.passes.find((candidate) => candidate.timing !== undefined);
+    if (pass?.timing === undefined) {
+      return null;
+    }
+    const slowest = slowestPhaseOf(pass.timing);
+    return {
+      passId: pass.passId,
+      nowIso: pass.nowIso,
+      durationSeconds: Math.round(pass.timing.durationMs / 100) / 10,
+      slowestPhase: slowest === null ? null : slowest.phase,
+      slowestPhaseSeconds: slowest === null ? null : Math.round(slowest.ms / 100) / 10,
+      slowestPhaseRemoteCalls: slowest === null ? null : slowest.remoteCalls,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** PF4: the configuration warnings and errors one status document carries. */
+export interface ConfigHealthReport {
+  readonly warnings: readonly string[];
+  readonly errors: readonly string[];
+}
+
+/** PF4: the health of a v2 installation's seat chains and reaper; null for a v1 or absent installation (nothing to judge). */
+export function configHealthReportOf(installation: unknown): ConfigHealthReport | null {
+  try {
+    if (typeof installation !== 'object' || installation === null) return null;
+    if (Object.getOwnPropertyDescriptor(installation, 'schemaVersion')?.value !== 2) return null;
+    return configHealthMessages(assessConfigHealth(installation));
+  } catch {
+    return null;
+  }
+}
+
 /** `conductor status`: one JSON document describing lane runs (`--live` omits terminal runs). */
 async function conductorStatusExit(
   conductor: FleetCliRuntime['conductor'],
@@ -2704,12 +3098,25 @@ async function conductorStatusExit(
   nowIso: string,
   runId: string | undefined,
   live: boolean,
+  health: ConfigHealthReport | null,
 ): Promise<number> {
-  const result = await conductor.inspectLaneRuns.inspectLaneRuns({
+  const inspected = await conductor.inspectLaneRuns.inspectLaneRuns({
     nowIso,
     ...(runId !== undefined ? { runId } : {}),
     ...(live ? { live: true } : {}),
   });
+  // PF3: the last timed pass (duration, slowest phase and its remote calls), only when one is recorded.
+  const lastPass = await lastPassSummary(conductor);
+  const withPass = lastPass === null || inspected.outcome !== 'listed' ? inspected : { ...inspected, lastPass };
+  // PF4: configuration problems ride in the status document itself as `configHealth` (ids and codes only,
+  // present only when there is a warning or an error) and are repeated on stderr, one line each. They never
+  // change the exit code: status is a read-only view.
+  const hasHealth = health !== null && (health.warnings.length > 0 || health.errors.length > 0);
+  const result = hasHealth && withPass.outcome === 'listed' ? { ...withPass, configHealth: health } : withPass;
+  if (hasHealth) {
+    for (const message of health.errors) io.stderr(`error: ${message}\n`);
+    for (const message of health.warnings) io.stderr(`warning: ${message}\n`);
+  }
   // The status document carries `crashedStarts` only; an incomplete scan is told on stderr, not as an extra field.
   if (result.outcome === 'listed' && result.crashedStartsIncomplete === true) {
     io.stdout(`${JSON.stringify(result, (key: string, value: unknown) => (key === 'crashedStartsIncomplete' ? undefined : value))}\n`);
@@ -2855,6 +3262,9 @@ export async function conductorCommand(
   if (subcommand === 'reap') {
     return await reapCommand(argv.slice(1), io, runtime, options);
   }
+  if (subcommand === 'worktrees') {
+    return await worktreesCommand(argv.slice(1), io, runtime, options);
+  }
   const parsed = readControlOptions(argv.slice(1), io);
   if (parsed === null) {
     return 2;
@@ -2871,7 +3281,7 @@ export async function conductorCommand(
       if (parsed.stalled) {
         return await conductorStalledExit(conductor, io, nowIso);
       }
-      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0], parsed.live);
+      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0], parsed.live, configHealthReportOf(runtime.installation));
     case 'halt':
       return await conductorHaltExit(conductor, io, nowIso, parsed.lift);
     case 'stop':

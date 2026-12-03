@@ -362,6 +362,89 @@ describe("AttemptArtifactAdapter artifact manifest (real filesystem)", () => {
     expect(verdict).toEqual({ outcome: "missing" });
   });
 
+  it("PF1: the manifest probes are one batched round, and each refusal keeps its outcome", async () => {
+    const dir = await makeTempRepo();
+    const argvs: string[][] = [];
+    const local = new LocalExecutor();
+    const counting: CommandExecutorPort = {
+      run: (argv, options) => {
+        argvs.push([...argv]);
+        return local.run(argv, options);
+      },
+    };
+    const adapter = new AttemptArtifactAdapter({ executor: counting });
+    const missing = await adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir });
+    expect(missing).toEqual({ outcome: "missing" });
+    expect(argvs).toHaveLength(1);
+    expect(argvs[0].slice(0, 2)).toEqual(["sh", "-c"]);
+
+    const sealed = await adapter.sealArtifactManifest({
+      attemptId: "attempt-1",
+      worktreePath: dir,
+      artifactPaths: ["docs/a.md"],
+    });
+    expect(sealed.outcome).toBe("sealed");
+    if (sealed.outcome !== "sealed") return;
+    argvs.length = 0;
+    const verdict = await adapter.verifyArtifactManifest({
+      attemptId: "attempt-1",
+      worktreePath: dir,
+      expectedManifestSha256: sealed.manifestSha256,
+    });
+    expect(verdict.outcome).toBe("sealed");
+    // The manifest itself is touched by exactly one call (the batched round); the per-file
+    // measurements of the artifacts it lists are separate and not part of this unit.
+    const onManifest = argvs.filter((argv) => argv.some((word) => word.includes(sealed.manifestPath)));
+    expect(onManifest).toHaveLength(1);
+    expect(onManifest[0].slice(0, 2)).toEqual(["sh", "-c"]);
+
+    // A changed expected digest is manifest-changed; a missing manifest path is `missing`.
+    await expect(
+      adapter.verifyArtifactManifest({
+        attemptId: "attempt-1",
+        worktreePath: dir,
+        manifestPath: sealed.manifestPath,
+        expectedManifestSha256: "0".repeat(64),
+      }),
+    ).resolves.toEqual({
+      outcome: "mismatch",
+      mismatches: [{ path: sealed.manifestPath, kind: "manifest-changed" }],
+    });
+
+    // A manifest that is a symlink, a directory, or whose .lane is a symlink is manifest-invalid.
+    const invalid = (rel: string) => ({
+      outcome: "mismatch",
+      mismatches: [{ path: rel, kind: "manifest-invalid" }],
+    });
+    const asLink = ".lane/artifacts-manifest-" + "1".repeat(16) + ".json";
+    await fsp.symlink(path.join(dir, "docs", "a.md"), path.join(dir, asLink));
+    await expect(
+      adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir, manifestPath: asLink }),
+    ).resolves.toEqual(invalid(asLink));
+    const asDir = ".lane/artifacts-manifest-" + "2".repeat(16) + ".json";
+    await fsp.mkdir(path.join(dir, asDir));
+    await expect(
+      adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir, manifestPath: asDir }),
+    ).resolves.toEqual(invalid(asDir));
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "pf1-lane-"));
+    dirs.push(outside);
+    await fsp.writeFile(path.join(outside, "artifacts-manifest-" + "3".repeat(16) + ".json"), "{}");
+    const linked = await makeTempRepo();
+    await fsp.rm(path.join(linked, ".lane"), { recursive: true });
+    await fsp.symlink(outside, path.join(linked, ".lane"));
+    const viaLink = ".lane/artifacts-manifest-" + "3".repeat(16) + ".json";
+    await expect(
+      adapter.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: linked, manifestPath: viaLink }),
+    ).resolves.toEqual(invalid(viaLink));
+
+    // A whole round that fails (transport down) is manifest-invalid, never missing.
+    const down = new AttemptArtifactAdapter({
+      executor: { run: async () => ({ exitCode: 255, signal: null, stdout: "", stderr: "ssh failed" }) },
+    });
+    const downVerdict = await down.verifyArtifactManifest({ attemptId: "attempt-1", worktreePath: dir });
+    expect(downVerdict.outcome).toBe("mismatch");
+  });
+
   it("detects content mismatch: same size different digest, then different size", async () => {
     const dir = await makeTempRepo();
     const adapter = new AttemptArtifactAdapter({

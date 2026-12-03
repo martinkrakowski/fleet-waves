@@ -411,6 +411,37 @@ describe('conductor run live loop (K7-7)', () => {
     expect(parseDocument(result.stdout)).toMatchObject({ pass: 1, outcome: 'completed' });
   });
 
+  it('prints one installation-untrusted attention line per pass while the file is refused as untrusted (PF4)', async () => {
+    const dir = tempStateDir();
+    const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
+    const controller = new AbortController();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+      checkInstallationTrust: () => 'untrusted',
+      stopSignal: controller.signal,
+      sleep: recorderSleep([], 2, controller),
+    });
+    const lines = result.stdout.filter((line) => line.includes('installation-untrusted'));
+    expect(fake.passCalls.length).toBeGreaterThanOrEqual(2);
+    expect(lines).toEqual(Array(fake.passCalls.length).fill('{"attention":"installation-untrusted"}\n'));
+  });
+
+  it('prints no trust line for a trusted, unknown or throwing check (PF4)', async () => {
+    for (const check of [() => 'trusted' as const, () => 'unknown' as const, () => { throw new Error('boom'); }]) {
+      const dir = tempStateDir();
+      const fake = makeFakeDriver({ enabled: true, passes: [completedPass()] });
+      const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+        stateDir: dir,
+        buildDriver: () => fake.driver,
+        checkInstallationTrust: check,
+        sleep: async () => undefined,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout.join('')).not.toContain('installation-untrusted');
+    }
+  });
+
   it('polls with back-off to the 2-minute cap and releases on the stop signal', async () => {
     const dir = tempStateDir();
     const fake = makeFakeDriver({
