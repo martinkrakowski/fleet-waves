@@ -57,7 +57,7 @@ import {
   type RunInvariantChecksResult,
 } from '@fleet/work-execution';
 
-import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet/installation';
+import { loadInstallation, resolveConductorPolicy, resolveSentinelPolicy, type LoadResult } from '@fleet/installation';
 
 import type { CliIo } from './index.js';
 
@@ -317,6 +317,17 @@ function composeWorktreeExistence(options: SentinelCliOptions, legacyExecutor: L
   }
 }
 
+/** INV10 judges a run with no recorded worktree by the conductor's own grace window, so the two never disagree. */
+function conductorPhantomGraceMinutes(options: SentinelCliOptions): number {
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    const policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+    return resolveConductorPolicy(policy as Parameters<typeof resolveConductorPolicy>[0]).phantomRunGraceMinutes;
+  } catch {
+    return resolveConductorPolicy(undefined).phantomRunGraceMinutes;
+  }
+}
+
 function resolvedInvariantsPolicy(options: SentinelCliOptions): ReturnType<typeof resolveSentinelPolicy>['invariants'] {
   let policy: unknown;
   try {
@@ -352,6 +363,7 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
     driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
     seatMinSample: p.seatMinSample,
     missingJobGraceMinutes: p.missingJobGraceMinutes,
+    phantomRunGraceMinutes: conductorPhantomGraceMinutes(options),
   };
 }
 

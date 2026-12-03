@@ -98,8 +98,14 @@ describe('fleet-v2 sentinel invariants', () => {
       driverLeaseLapseMinutes: 15,
       seatMinSample: 10,
       missingJobGraceMinutes: 2,
+      phantomRunGraceMinutes: 15,
     });
     expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); } })).toEqual(t);
+  });
+
+  it('INV10 uses the conductor policy grace window, so the sentinel and the conductor agree', () => {
+    const loaded = { status: 'loaded', installation: { policy: { conductor: { enabled: true, phantomRunGraceMinutes: 40 } } } };
+    expect(sentinelThresholds({ loadInstallation: () => loaded as never }).phantomRunGraceMinutes).toBe(40);
   });
 
   it('passes the configured policy.sentinel.invariants thresholds to the pass', async () => {
