@@ -15,7 +15,7 @@ import type {
   LoadResult,
   SeatModel,
 } from '@fleet/installation';
-import { isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
+import { assessConfigHealth, configHealthMessages, isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -1276,6 +1276,26 @@ async function resolveServerChecks(
  * together. When `options.probeServers` is `false`, server probing and the
  * `model-listed` check are skipped entirely.
  */
+/**
+ * PF4: seat-chain and reaper health. Nothing is printed for a healthy configuration. A chain with an
+ * unavailable seat, or a worktree reaper that is off or unconfigured, is a PASS line whose detail starts
+ * with `warning:` (the same shape as the gate-slot warning: visible, and the exit code stays 0); a chain
+ * with no usable seat is a FAIL. Details carry seat ids and fixed reason codes only.
+ */
+function configHealthLines(result: DoctorableInstallation): DoctorLine[] {
+  if (result.installation.schemaVersion !== 2) {
+    return [];
+  }
+  const health = assessConfigHealth(result.model);
+  const messages = configHealthMessages(health);
+  return [
+    ...messages.errors.map((message) => line('installation', 'chains', 'seat-chains', 'FAIL', message)),
+    ...messages.warnings.map((message) =>
+      line('installation', message.startsWith('worktree') ? 'reaper' : 'chains', message.startsWith('worktree') ? 'worktree-gc' : 'seat-chains', 'PASS', `warning: ${message}`),
+    ),
+  ];
+}
+
 export async function* runDoctor(
   result: DoctorableInstallation,
   probes: DoctorProbes,
@@ -1290,6 +1310,7 @@ export async function* runDoctor(
   );
   const stages: Array<() => DoctorLine[] | Promise<DoctorLine[]>> = [
     () => installationLines(result, options.platform),
+    () => configHealthLines(result),
     () => routingEnvLines(result, options.env),
     () => (seatModelCheck !== undefined ? [seatModelCheck] : []),
     () => hostLines(result.model, probes, shells),

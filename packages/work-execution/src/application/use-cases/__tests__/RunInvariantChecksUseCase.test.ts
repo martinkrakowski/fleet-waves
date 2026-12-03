@@ -28,6 +28,8 @@ function healthySnapshot(): Record<string, unknown> {
     haltMarker: { state: 'clear' },
     journalIntegrity: { corruptCount: 0 },
     passTimings: [{ durationMs: 20000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 21000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 22000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }],
+    seatChains: [{ role: 'fix', steps: 1, usable: 1, unavailable: [] }],
+    worktreeGc: { state: 'enabled' },
   };
 }
 
@@ -81,7 +83,7 @@ describe('RunInvariantChecksUseCase', () => {
     expect(r.outcome).toBe('ok');
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(0);
-    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV11']);
+    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV11', 'INV12', 'INV13']);
     expect(r.results.every((x) => x.verdict === 'ok')).toBe(true);
     expect(snapshotPort.calls).toEqual([5000]);
     expect(journal.journal).toHaveLength(1);

@@ -56,7 +56,7 @@ import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
-import { conductorCommand, type ConductorCliOptions } from './conductor.js';
+import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
@@ -1217,6 +1217,8 @@ export async function runCli(
     }
     if (group === 'conductor') {
       return await conductorCommand(restArgv.slice(1), io, activeRuntime, {
+        // PF4: a real driver re-reads the installation's trust state every pass; tests inject their own check.
+        ...(runtime === undefined ? { checkInstallationTrust: installationTrustState } : {}),
         ...conductorOptions,
         stateDir: conductorOptions?.stateDir ?? stateDir,
       });

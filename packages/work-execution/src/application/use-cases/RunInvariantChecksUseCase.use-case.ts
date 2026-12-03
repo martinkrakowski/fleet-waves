@@ -2,7 +2,7 @@
 /**
  * RunInvariantChecksUseCase implements RunInvariantChecksPort: one bounded,
  * read-only pass. It reads one snapshot through InvariantSnapshotPort,
- * evaluates the pure INV1..INV9 and INV11 checks and journals one fact per check
+ * evaluates the pure INV1..INV9 and INV11..INV13 checks and journals one fact per check
  * through InvariantJournalPort. It never takes a lock and never throws.
  *
  * Unknown is never success: a refused pass, an unavailable probe and a failed
