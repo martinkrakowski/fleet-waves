@@ -174,16 +174,91 @@ describe('laneRunReviewSeatAvailability (PF7)', () => {
   const key0 = reviewKey('brief-check', { seatIndex: 0, head12: HEAD });
   const key1 = reviewKey('brief-check', { seatIndex: 1, head12: HEAD });
   const key2 = reviewKey('brief-check', { seatIndex: 2, head12: HEAD });
-  const none = { unavailableBySeat: [], excludedSeatIndexes: [] };
+  const none = { unavailableBySeat: [], excludedSeatIndexes: [], seatNoneSeatIndexes: [] };
   const withDetail = (key: string, reason: LaneRunResultReasonCode, detail: string | null): LaneRunJournalEntryRecord =>
     laneRunResultEntry(nextEntryId(), RUN_ID, key, 'completed', reason, NOW, detail);
 
-  it('counts a seat-busy result per seat and excludes the seat', () => {
+  it('counts a seat-busy result per seat and excludes the seat without calling it seat-none', () => {
     const entries = [intent(key0), result(key0, 'completed', 'seat-busy')];
     expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD)).toEqual({
       unavailableBySeat: [{ seatIndex: 0, count: 1 }],
       excludedSeatIndexes: [0],
+      seatNoneSeatIndexes: [],
     });
+  });
+
+  it('exposes seatNoneSeatIndexes only for seat-none and never for seat-busy, transport or timeout', () => {
+    const noneKey = reviewKey('brief-check', { seatIndex: 3, head12: HEAD });
+    const before = [intent(key0), withDetail(key0, 'review-no-receipt', 'timeout')];
+    expect(laneRunReviewSeatAvailability(before, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([]);
+    const entries = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'timeout'),
+      intent(key1), withDetail(key1, 'review-no-receipt', 'transport'),
+      intent(key2), withDetail(key2, 'seat-busy', 'seat-busy'),
+      intent(noneKey), withDetail(noneKey, 'review-no-receipt', 'seat-none'),
+    ];
+    const availability = laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD);
+    expect(availability.seatNoneSeatIndexes).toEqual([3]);
+    expect(availability.excludedSeatIndexes).toEqual([0, 1, 2, 3]);
+  });
+
+  it('lists several seat-none seats ascending regardless of journal order', () => {
+    const key3 = reviewKey('brief-check', { seatIndex: 3, head12: HEAD });
+    const entries = [
+      intent(key3), withDetail(key3, 'review-no-receipt', 'seat-none'),
+      intent(key1), withDetail(key1, 'review-no-receipt', 'seat-none'),
+    ];
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([1, 3]);
+  });
+
+  it('reads pre-merge availability, including seat-none, and keeps it apart from the other kinds', () => {
+    const preKey = reviewKey('pre-merge', { seatIndex: 0, head12: HEAD });
+    const entries = [intent(preKey), withDetail(preKey, 'review-no-receipt', 'seat-none')];
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'pre-merge', HEAD)).toEqual({
+      unavailableBySeat: [{ seatIndex: 0, count: 1 }],
+      excludedSeatIndexes: [0],
+      seatNoneSeatIndexes: [0],
+    });
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'code-review', HEAD)).toEqual(none);
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'pre-merge', OTHER_HEAD)).toEqual(none);
+  });
+
+  it('uses the latest non-ambiguous result of a key: a later pass supersedes seat-none, an ambiguous one does not', () => {
+    const superseded = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      withDetail(key0, 'review-passed', null),
+    ];
+    expect(laneRunReviewSeatAvailability(superseded, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+    const busyAfterNone = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      withDetail(key0, 'seat-busy', 'seat-busy'),
+    ];
+    const availability = laneRunReviewSeatAvailability(busyAfterNone, RUN_ID, 'brief-check', HEAD);
+    expect(availability.excludedSeatIndexes).toEqual([0]);
+    expect(availability.seatNoneSeatIndexes).toEqual([]);
+    const ambiguousLast = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      laneRunResultEntry(nextEntryId(), RUN_ID, key0, 'ambiguous', 'review-passed', NOW, null),
+    ];
+    expect(laneRunReviewSeatAvailability(ambiguousLast, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([0]);
+  });
+
+  it('ignores malformed detail values: they never select or exclude a seat', () => {
+    const numeric = { ...withDetail(key0, 'review-no-receipt', null), detail: 5 } as unknown as LaneRunJournalEntryRecord;
+    const objectDetail = { ...withDetail(key1, 'review-no-receipt', null), detail: { seat: 'seat-none' } } as unknown as LaneRunJournalEntryRecord;
+    const nearMiss = withDetail(key2, 'review-no-receipt', 'seat-none ');
+    const entries = [intent(key0), numeric, intent(key1), objectDetail, intent(key2), nearMiss];
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+  });
+
+  it('finds a seat-none key at the end of a long journal of unrelated passed reviews', () => {
+    const entries: LaneRunJournalEntryRecord[] = [];
+    const filler = reviewKey('code-review', { seatIndex: 5, head12: HEAD });
+    for (let index = 0; index < 2000; index += 1) {
+      entries.push(intent(filler), withDetail(filler, 'review-passed', null));
+    }
+    entries.push(intent(key2), withDetail(key2, 'review-no-receipt', 'seat-none'));
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([2]);
   });
 
   it('counts a timeout no-receipt as unavailable but never a verdict, not-read-only, invalid-receipt or unknown', () => {
