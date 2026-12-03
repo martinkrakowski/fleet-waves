@@ -463,6 +463,12 @@ describe("INV11 slow pass", () => {
     expect(inv11(passes, { minFreeDiskGiB: { "/a": 10 }, slowPassMaxSeconds: 40 }).verdict).toBe("fail");
   });
 
+  it("is unknown when any of the last window passes has no timing, even if the timed rest looks fine", () => {
+    const untimed = { durationMs: null, slowestPhase: null, slowestPhaseCalls: 0 };
+    expect(inv11([pass(10), pass(10), untimed]).verdict).toBe("unknown");
+    expect(inv11([untimed, pass(10), pass(10), pass(10)], { minFreeDiskGiB: { "/a": 10 }, slowPassWindow: 3 }).verdict).toBe("ok");
+  });
+
   it("is unknown, never ok, with no timed pass, an unavailable probe, or a malformed row", () => {
     expect(inv11([]).verdict).toBe("unknown");
     expect(inv11({ unavailable: true }).verdict).toBe("unknown");

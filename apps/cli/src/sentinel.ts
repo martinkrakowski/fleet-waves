@@ -262,9 +262,12 @@ export function composeSentinelRun(
       if (stateDir === undefined) return unavailable;
       const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
       if (listed.outcome !== 'listed') return unavailable;
-      const rows: { durationMs: number; slowestPhase: string | null; slowestPhaseCalls: number }[] = [];
+      const rows: { durationMs: number | null; slowestPhase: string | null; slowestPhaseCalls: number }[] = [];
       for (const trace of listed.traces) {
-        if (trace.timing === undefined) continue;
+        if (trace.timing === undefined) {
+          rows.push({ durationMs: null, slowestPhase: null, slowestPhaseCalls: 0 });
+          continue;
+        }
         const slowest = slowestPhaseOf(trace.timing);
         rows.push({
           durationMs: trace.timing.durationMs,

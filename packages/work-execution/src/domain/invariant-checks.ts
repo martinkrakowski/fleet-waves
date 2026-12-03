@@ -128,7 +128,8 @@ export interface InvariantSnapshot {
   /** INV11: the timed conductor passes, oldest first; the check reads the last `slowPassWindow`. */
   readonly passTimings: InvariantProbe<
     readonly {
-      readonly durationMs: number;
+      /** Null for a recorded pass that carries no timing. */
+      readonly durationMs: number | null;
       /** The pass's slowest phase token; null when no phase spent time. */
       readonly slowestPhase: string | null;
       readonly slowestPhaseCalls: number;
@@ -399,14 +400,14 @@ const PHASE_TOKEN = /^[a-z][a-z-]{0,31}$/;
 
 function inv11(p: unknown, t: Thresholds): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
-  const rows: { readonly ms: number; readonly phase: string | null; readonly calls: number }[] = [];
+  const rows: { readonly ms: number | null; readonly phase: string | null; readonly calls: number }[] = [];
   for (const raw of p as unknown[]) {
     if (!isRec(raw)) return MALFORMED;
     const ms = own(raw, "durationMs");
     const phase = own(raw, "slowestPhase");
     const calls = own(raw, "slowestPhaseCalls");
     if (
-      !isNonNegFinite(ms) ||
+      !(ms === null || isNonNegFinite(ms)) ||
       !isNonNegInt(calls) ||
       !(phase === null || (typeof phase === "string" && PHASE_TOKEN.test(phase)))
     ) {
@@ -418,7 +419,12 @@ function inv11(p: unknown, t: Thresholds): Outcome {
   if (rows.length === 0) {
     return { verdict: "unknown", evidence: ["refusal:no-timed-passes"] };
   }
-  const window = rows.slice(-t.slowPassWindow);
+  const recent = rows.slice(-t.slowPassWindow);
+  // A recent pass without timing could be the slow one: the window cannot be judged, never ok.
+  if (recent.some((r) => r.ms === null)) {
+    return { verdict: "unknown", evidence: [`refusal:untimed-passes=${recent.filter((r) => r.ms === null).length}`] };
+  }
+  const window = recent as { readonly ms: number; readonly phase: string | null; readonly calls: number }[];
   const sorted = window.map((r) => r.ms).sort((a, b) => a - b);
   const mid = sorted.length >> 1;
   const medianMs = sorted.length % 2 === 1 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
