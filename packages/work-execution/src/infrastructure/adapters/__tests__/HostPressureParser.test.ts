@@ -32,9 +32,9 @@ const FULL_OUTPUT = [
   'MemAvailable:   2048 kB',
   '===DF===',
   'DFPATH /mnt/pool',
-  '/dev/nvme0n1p2 1000000000 400000000 600000000 40% /mnt/pool',
+  '600000000',
   'DFPATH /',
-  '/dev/root 500 200 300 40% /',
+  '300',
   '===BTRFS===',
   'commits 10',
   'last_commit_ms 20',
@@ -105,9 +105,9 @@ describe('parseDfFreeBytes', () => {
   it('maps each requested path to the Available column of its own line', () => {
     const text = [
       'DFPATH /mnt/pool',
-      '/dev/nvme0n1p2 1000 400 600 40% /mnt/pool',
+      '600',
       'DFPATH /',
-      '/dev/root 500 200 300 40% /',
+      '300',
     ].join('\n');
     expect(parseDfFreeBytes(text, ['/mnt/pool', '/'])).toEqual({ '/mnt/pool': 600, '/': 300 });
   });
@@ -116,11 +116,11 @@ describe('parseDfFreeBytes', () => {
     const text = [
       'DFPATH /a',
       'DFPATH /b',
-      '/dev/x 1 2 -3 4% /b',
+      '-3',
       'DFPATH /c',
-      '/dev/x 1 2 3.5 4% /c',
+      '3.5',
       'DFPATH /d',
-      '/dev/x 1 2',
+      '/dev/my disk 1 2 77 4% /d',
     ].join('\n');
     expect(parseDfFreeBytes(text, ['/a', '/b', '/c', '/d', '/missing'])).toEqual({
       '/a': 'unknown',
@@ -133,7 +133,7 @@ describe('parseDfFreeBytes', () => {
 
   it('returns unknown for every path on empty text and keys only the requested paths', () => {
     expect(parseDfFreeBytes('', ['/a'])).toEqual({ '/a': 'unknown' });
-    expect(parseDfFreeBytes('DFPATH /other\n/dev/x 1 2 3 4% /other', ['/a'])).toEqual({ '/a': 'unknown' });
+    expect(parseDfFreeBytes('DFPATH /other\n5', ['/a'])).toEqual({ '/a': 'unknown' });
   });
 });
 

@@ -69,7 +69,7 @@ const FIXED_PROBE_SCRIPT = [
   "echo '===PSI_IO==='; cat /proc/pressure/io 2>/dev/null",
   "echo '===MEMINFO==='; grep '^MemAvailable:' /proc/meminfo 2>/dev/null",
   "echo '===DF==='",
-  'for p in "$@"; do echo "DFPATH $p"; df -B1 -P -- "$p" 2>/dev/null | tail -n +2; done',
+  `for p in "$@"; do printf 'DFPATH %s\\n' "$p"; df -B1 --output=avail -- "$p" 2>/dev/null | tail -n +2; done`,
   "echo '===BTRFS==='",
   'for f in /sys/fs/btrfs/*/commit_stats; do [ -r "$f" ] && cat "$f"; done 2>/dev/null',
   "echo '===GATE_SLOT==='",

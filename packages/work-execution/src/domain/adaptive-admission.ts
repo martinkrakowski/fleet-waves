@@ -536,7 +536,8 @@ function metricsOf(policy: AdmissionPolicy, s: AdmissionSignals): readonly Metri
     upper: null,
     lower: t,
   });
-  const btrfs = s.btrfsCommitMs === null ? null : (s.btrfsCommitMs.maxMs ?? s.btrfsCommitMs.lastMs);
+  // `lastMs`, never the since-mount `maxMs`: one slow commit would latch red forever.
+  const btrfs = s.btrfsCommitMs === null ? null : (s.btrfsCommitMs.lastMs ?? null);
   return [
     // The kernel may not report cpu `full` at all, so its absence is not unknown.
     up('psi.cpu.some', s.psi.cpu.someAvg10, true, policy.psiSomeAvg10),
@@ -669,6 +670,9 @@ export function stepAdmission(
   let worst: AdmissionLevel = 'green';
   let unknownSignal = false;
   let growthClear = true;
+  // A sampling gap restarts the green window, so one green sample after a
+  // gap can never complete a growth window by itself.
+  const gap = prev.lastSampledAtMs !== null && dtMs > 3 * pol.sampleIntervalMs;
 
   for (const m of metricsOf(pol, s)) {
     if (m.value === null) {
@@ -698,6 +702,11 @@ export function stepAdmission(
   if (unknownSignal && level === 'green') {
     level = 'amber';
   }
+  // A red level never clears on missing data: a metric that turned unknown
+  // holds red until known samples clear it.
+  if (unknownSignal && prev.level === 'red') {
+    level = 'red';
+  }
 
   let effectiveCeiling = pol.ceiling;
   if (s.spendBudget !== null && s.spendBudget.dailyBudgetUsd !== null) {
@@ -710,7 +719,7 @@ export function stepAdmission(
   if (level === 'red' && prev.level !== 'red') {
     allowance = Math.max(pol.floor, Math.floor(allowance / 2));
   }
-  let greenSinceMs = prev.greenSinceMs;
+  let greenSinceMs = gap ? null : prev.greenSinceMs;
   if (level === 'green') {
     if (greenSinceMs === null) {
       greenSinceMs = s.sampledAtMs;

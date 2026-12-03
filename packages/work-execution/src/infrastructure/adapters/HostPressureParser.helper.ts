@@ -69,9 +69,8 @@ export function parseMemAvailableBytes(text: string): PressureValue<number> {
 
 /**
  * Free bytes of each requested path. The probe prints `DFPATH <path>` and
- * then that path's `df -B1 -P` data line (no header); the Available column is
- * the fourth field. A path with no line, a short line or a non-integer value
- * is unknown. The result is keyed only by the requested paths.
+ * then that path's `df -B1 --output=avail` data line (no header): one bare
+ * integer. A path with no line or any other shape is unknown. The result is keyed only by the requested paths.
  */
 export function parseDfFreeBytes(
   text: string,
@@ -89,11 +88,9 @@ export function parseDfFreeBytes(
     if (data === undefined || data.startsWith('DFPATH ')) {
       continue;
     }
-    const fields = data.trim().split(/\s+/);
-    if (fields.length < 6) {
-      continue;
-    }
-    result[path] = digitsToSafeInteger(fields[3] ?? '');
+    // `df --output=avail` prints one bare number, so a source name with a
+    // space can never shift a column; anything but one integer is unknown.
+    result[path] = digitsToSafeInteger(data.trim());
   }
   return result;
 }

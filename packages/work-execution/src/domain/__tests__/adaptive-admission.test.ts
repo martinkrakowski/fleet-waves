@@ -280,6 +280,31 @@ describe('spend ceiling', () => {
   });
 });
 
+describe('trustworthy shadow data', () => {
+  it('judges btrfs by the last commit, so a huge since-mount max alone never latches red', () => {
+    const slowMaxOnly = step(START, calm(0, { btrfsCommitMs: { maxMs: 900_000, lastMs: 50 } }));
+    expect(slowMaxOnly.level).toBe('green');
+    const slowLast = step(START, calm(0, { btrfsCommitMs: { maxMs: 50, lastMs: 20_000 } }));
+    expect(slowLast.level).toBe('red');
+  });
+
+  it('a red level stays red when a metric turns unknown, and does not halve again', () => {
+    const grown = runCalm(START, 0, 1_800_000);
+    const red = step(grown.state, withCpuSome(1_810_000, 90));
+    expect(red.level).toBe('red');
+    const unknown = step(red.state, calm(1_820_000, { memAvailableBytes: null }));
+    expect(unknown.level).toBe('red');
+    expect(unknown.allowance).toBe(red.allowance);
+  });
+
+  it('one green sample after a sampling gap does not grow the allowance', () => {
+    const early = runCalm(START, 0, 500_000);
+    const afterGap = step(early.state, calm(700_000));
+    expect(afterGap.allowance).toBe(2);
+    expect(afterGap.state.greenSinceMs).toBe(700_000);
+  });
+});
+
 describe('purity and shadow mode', () => {
   it('never mutates its input state and returns serialisable plain data', () => {
     const before = JSON.stringify(START);

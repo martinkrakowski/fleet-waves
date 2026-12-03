@@ -21,7 +21,7 @@ const OK_STDOUT = [
   'MemAvailable: 1000 kB',
   '===DF===',
   'DFPATH /mnt/pool',
-  '/dev/x 10 4 6 40% /mnt/pool',
+  '6',
   '===GATE_SLOT===',
   'held=1',
   'waiting=0',
@@ -111,6 +111,15 @@ describe('HostPressureAdapter', () => {
     // An existing lock file whose inode cannot be read makes held unknown, never 0.
     expect(script).toContain('[ -n "$ino" ] || ok=0');
     expect(script).toContain('[ "$ok" = 1 ] && echo "held=$held"');
+  });
+
+  it('prints each path with printf, never echo, and reads free bytes as one bare number', async () => {
+    const { executor, argvs } = fakeExecutor();
+    await new HostPressureAdapter({ executor }).readHostPressure(REQUEST);
+    const script = (argvs[0] ?? [])[2] ?? '';
+    expect(script).toContain("printf 'DFPATH %s");
+    expect(script).not.toMatch(/echo "DFPATH/);
+    expect(script).toContain('df -B1 --output=avail');
   });
 
   it('returns command-failed on non-zero exit, null exitCode, signal, spawn error, or max-buffer', async () => {
