@@ -28,6 +28,7 @@ import {
   ListStalledRunsUseCase,
   StallAttentionAdapter,
   ReapLaneWorktreesUseCase,
+  ReapOrphanWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
@@ -482,6 +483,15 @@ export function composeConductor(input: ComposeConductorInput) {
       actionAuthorization: unsealedRemovalAuthorization,
       runnerForAttempt,
       computeDigest: sha256HexDigest,
+    }),
+    // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
+    reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      attemptRepo: attemptRepository,
+      executionJournal,
+      profileRead,
+      workspace,
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.

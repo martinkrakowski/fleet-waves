@@ -67,6 +67,7 @@ export * from "./ReadSeatAssignmentsUseCase.use-case.js";
 export * from "./ReadSeatCatalogUseCase.use-case.js";
 export * from "./ReadWorkBoardUseCase.use-case.js";
 export * from "./ReapLaneWorktreesUseCase.use-case.js";
+export * from "./ReapOrphanWorktreesUseCase.use-case.js";
 export * from "./ReapOrphanReservationsUseCase.use-case.js";
 export * from "./ReapOrphanSessionsUseCase.use-case.js";
 export * from "./ReapZombiesUseCase.use-case.js";

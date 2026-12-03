@@ -386,6 +386,7 @@ bounded_contexts:
           - CloseWorkOrderUseCase
           - ListStaleWorkOrdersUseCase
           - ReapLaneWorktreesUseCase
+          - ReapOrphanWorktreesUseCase
           - ReconcileOrphanPullRequestsUseCase
           - BundleArchiveRefsUseCase
           - ListLaneRunsUseCase
@@ -465,6 +466,7 @@ bounded_contexts:
             - CloseWorkOrderPort
             - ListStaleWorkOrdersPort
             - ReapLaneWorktreesPort
+            - ReapOrphanWorktreesPort
             - ReconcileOrphanPullRequestsPort
             - BundleArchiveRefsPort
             - ListLaneRunsPort
@@ -730,6 +732,7 @@ bounded_contexts:
       PullRequestOrphanMarkPort: "Comment once and label one open conducted pull request as orphaned or superseded after verifying it is still open on the expected head branch; the label is the idempotence marker, the comment text is fixed from the cause code and a validated number, and it never closes, merges or edits a pull request."
       OrphanPullRequestNoticePort: "Raise, clear or list the attention item of one orphan pull request, keyed by repository and number with a pr subject; a repeat refreshes the open item, the summary is fixed text from ids and codes, and a failed call is a value, never a throw."
       ReapLaneWorktreesPort: "On the operator's explicit request, list or remove the clean worktree of every lane run that is terminal and whose work order is terminal and whose attempts are all cancelled or collected with no held reservation; never removes a dirty, locked or unlisted worktree and never deletes a branch; a dry run removes nothing."
+      ReapOrphanWorktreesPort: "On the operator's explicit request, report and, with a live run, remove the registered worktrees no run owns: clean, unlocked, on a branch, idle past the retention, named by no live run, attempt or held reservation, with unpublished work archived under refs/archive/* and read back first; never touches a helper-prefixed or detached worktree, only reports unregistered directories and plain files under a worktree root, never deletes a branch, and a dry run writes and removes nothing; every unreadable answer is a typed outcome, never a removal."
       BundleArchiveRefsPort: "Once per night, write each project's unpublished archive refs (refs/archive/*, minus commits already on the default branch) into one dated bundle under an operator-configured destination, verify the bundle before counting it written, and prune that project's bundles older than the retention only after the new one verified; a failure is journalled and raises an attention item and never throws or blocks a pass."
       ArchiveBundlePort: "The git and file steps behind the nightly archive bundle on the project's recorded host: write a partial bundle of the unpublished archive refs, verify it, publish it under its final name, discard a partial, list and delete a project's bundles; plain file names and an absolute destination only; it pushes nothing and touches no branch."
       ArchiveBundleJournalPort: "Append one entry per project per nightly archive bundle run (status, bundle name, prune counts, failed step) and list the newest entries; record never throws and an unwritable store is a not-recorded answer."
