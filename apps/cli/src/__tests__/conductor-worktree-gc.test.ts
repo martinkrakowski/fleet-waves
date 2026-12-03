@@ -137,6 +137,13 @@ describe('sweepWorktrees gate-job directories', () => {
     expect(summary.gateJobs).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
   });
 
+  it('hands the lease check to the gate-job sweep, so it can stop before it removes', async () => {
+    const gateSweep = vi.fn(async () => swept());
+    const renew = vi.fn(async () => true);
+    await sweepWorktrees({ runtime: fakeRuntime({ gateSweep }), reaper: REAPER, nowIso: NOW, dryRun: false, renew });
+    expect(gateSweep).toHaveBeenCalledWith(expect.objectContaining({ keepGoing: renew }));
+  });
+
   it('no gate-job sweep starts once the lease is gone', async () => {
     const gateSweep = vi.fn(async () => swept());
     const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep }), reaper: REAPER, nowIso: NOW, dryRun: false, renew: async () => false });

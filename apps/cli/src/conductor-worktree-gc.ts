@@ -235,7 +235,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
-    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : GATE_JOB_GC_MAX_REMOVALS, input.hold);
+    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : GATE_JOB_GC_MAX_REMOVALS, input.hold, input.renew);
   }
   const retrySoon =
     capped ||
@@ -253,6 +253,7 @@ async function sweepGateJobDirs(
   dryRun: boolean,
   maxRemovals: number,
   hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
 ): Promise<NonNullable<WorktreeGcSummary['gateJobs']>> {
   try {
     const result = await withTimeout(
@@ -261,6 +262,7 @@ async function sweepGateJobDirs(
         maxRemovals,
         dryRun,
         timeoutMs: WORKTREE_GC_CALL_TIMEOUT_MS,
+        ...(renew === undefined ? {} : { keepGoing: renew }),
       }),
       WORKTREE_GC_CALL_TIMEOUT_MS * 6,
       hold,

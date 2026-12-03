@@ -49,6 +49,7 @@ describe('GateJobSweeper', () => {
     runRepoThrows?: boolean;
     journalThrows?: boolean;
     executors?: readonly CommandExecutorPort[];
+    journalDelayMs?: number;
   }): GateJobSweeper {
     return new GateJobSweeper({
       runRepo: {
@@ -63,6 +64,7 @@ describe('GateJobSweeper', () => {
       executionJournal: {
         listJournalEntriesForAttempt: async (attemptId: string) => {
           if (options.journalThrows === true) throw new Error('unreadable');
+          if (options.journalDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.journalDelayMs));
           return (options.journals[attemptId] ?? []) as never;
         },
       },
@@ -114,6 +116,25 @@ describe('GateJobSweeper', () => {
       journals: { 'att-1': [{ id: 'att-1:accept:nonsense', recordedAtIso: 'not-a-time' }] },
     }).sweep(request);
     expect(out).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('a journal read that outlasts the budget ends the sweep with nothing removed, even after it settles', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const out = await sweeper({
+      runs: { r: { attempts: ['att-1'], state: 'gating' } },
+      journals: { 'att-1': [acceptEntry('att-1', 0)] },
+      journalDelayMs: 300,
+    }).sweep({ ...request, timeoutMs: 50 });
+    expect(out).toEqual({ outcome: 'unknown', reason: 'timeout' });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(existsSync(dir)).toBe(true); // the late read changed nothing
+  });
+
+  it('a lost lease stops the sweep before the host pass', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const out = await sweeper({ runs: {}, journals: {} }).sweep({ ...request, keepGoing: async () => false });
+    expect(out).toEqual({ outcome: 'unknown', reason: 'lease-lost' });
     expect(existsSync(dir)).toBe(true);
   });
 

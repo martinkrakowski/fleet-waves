@@ -29,8 +29,10 @@ export interface GateJobSweepRequest {
   readonly retentionDays: number;
   readonly maxRemovals: number;
   readonly dryRun: boolean;
-  /** Per-call budget for the live-set read and for each host. */
+  /** Per-call budget for each journal read and each host call. The whole sweep is bounded by four times it. */
   readonly timeoutMs?: number;
+  /** Asked before each host pass; false (the caller's lease is gone) ends the sweep with nothing removed there. */
+  readonly keepGoing?: () => Promise<boolean>;
 }
 
 export type GateJobSweepSummary =
@@ -47,7 +49,7 @@ export type GateJobSweepSummary =
       readonly refused: number;
       readonly capped: boolean;
     }
-  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'no-hosts' };
+  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'no-hosts' | 'timeout' | 'lease-lost' };
 
 export class GateJobSweeper {
   constructor(private readonly deps: GateJobSweeperDeps) {}
@@ -63,7 +65,10 @@ export class GateJobSweeper {
         return { outcome: 'unknown', reason: 'bad-request' };
       }
       const timeoutMs = request.timeoutMs ?? 30_000;
-      const live = await this.liveKeyHashes(timeoutMs);
+      // The sweep ends itself: past this time no further read or host pass starts, whatever the caller still waits for.
+      const deadlineMs = Date.now() + timeoutMs * 4;
+      const live = await this.liveKeyHashes(timeoutMs, deadlineMs);
+      if (live === 'timeout') return { outcome: 'unknown', reason: 'timeout' };
       if (live === null) return { outcome: 'unknown', reason: 'live-set-unreadable' };
       const executors = this.deps.hostExecutors();
       if (executors.length === 0) return { outcome: 'unknown', reason: 'no-hosts' };
@@ -75,6 +80,10 @@ export class GateJobSweeper {
         if (left <= 0) {
           capped = true;
           break;
+        }
+        if (Date.now() >= deadlineMs) return { outcome: 'unknown', reason: 'timeout' };
+        if (request.keepGoing !== undefined && !(await request.keepGoing())) {
+          return { outcome: 'unknown', reason: 'lease-lost' };
         }
         const result = await new DetachedGateJobs(executor, this.deps.gateJobs).sweepFinished({
           retentionSeconds: retentionDays * 86_400,
@@ -109,15 +118,21 @@ export class GateJobSweeper {
     }
   }
 
-  /** The key hashes of every live run's gate jobs, or null when the set cannot be trusted whole. */
-  private async liveKeyHashes(timeoutMs: number): Promise<readonly string[] | null> {
+  /** The key hashes of every live run's gate jobs; null when the set cannot be trusted whole, 'timeout' when it ran out of time. */
+  private async liveKeyHashes(timeoutMs: number, deadlineMs: number): Promise<readonly string[] | null | 'timeout'> {
     const attempts = await readLiveRunAttemptIds(this.deps, timeoutMs);
     if ('unavailable' in attempts) return null;
     const hashes = new Set<string>();
     for (const attemptId of attempts.attemptIds) {
+      if (Date.now() >= deadlineMs) return 'timeout';
       let entries: readonly unknown[];
       try {
-        entries = await this.deps.executionJournal.listJournalEntriesForAttempt(attemptId);
+        const read = await withinMs(
+          this.deps.executionJournal.listJournalEntriesForAttempt(attemptId),
+          Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
+        );
+        if (read === TIMED_OUT) return 'timeout';
+        entries = read;
       } catch {
         return null;
       }
@@ -126,5 +141,20 @@ export class GateJobSweeper {
       if (key !== null) hashes.add(gateJobKeyHash(key));
     }
     return [...hashes];
+  }
+}
+
+const TIMED_OUT = Symbol('timed-out');
+
+/** The promise's value, or TIMED_OUT when it has not settled in `ms` (the read itself is not cancelled; the caller stops using it). */
+async function withinMs<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms);
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
