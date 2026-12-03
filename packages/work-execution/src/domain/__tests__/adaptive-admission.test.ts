@@ -333,7 +333,8 @@ describe('refusals', () => {
   });
 
   it('refuses malformed records, non-finite numbers, negative zero, and invalid hostName', () => {
-    const { psi: _psi, ...missing } = calm(0);
+    const missing: Partial<AdmissionSignals> = { ...calm(0) };
+    delete missing.psi;
     expect(refusal(POLICY, START, missing)).toBe('invalid-signals');
     expect(refusal(POLICY, START, { ...calm(0), extra: 1 })).toBe('invalid-signals');
     expect(refusal(POLICY, START, { ...calm(0), ['__proto__']: 1 })).not.toBe('ok');
