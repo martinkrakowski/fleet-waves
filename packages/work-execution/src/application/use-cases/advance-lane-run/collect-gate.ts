@@ -460,6 +460,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     attemptId: latest.id,
     candidateHeadSha: latest.artifacts.headCommit,
     ...(gateRun === undefined ? {} : { gateRun }),
+    // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
+    // answers `pending` instead of holding the pass while they run.
+    allowPending: true,
   }).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error }),
@@ -475,6 +478,11 @@ export async function runGateBody(ctx: AdvanceStepContext,
     throw settled.error;
   }
   const verdict = settled.value;
+  if (verdict.verdict === 'pending') {
+    // Nothing is journalled: the intent stays pending, so the next pass
+    // reconciles this gate by polling the same jobs (never a second run).
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
   // AB-CB17B (fix round 2): the infrastructure classifier runs BEFORE any
   // receipt is recorded. The receipts inspect `verdict.results` as given,
   // so a malformed results array (a throwing Proxy above all) used to make
@@ -547,9 +555,53 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-congested' };
   }
-  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+  // GC2: a refused explicit run ran nothing. Two stored failures take the
+  // failure path (the stored runs are real failures); any other refusal gets its
+  // own reason code, which is no unknown retry and burns no retry budget.
+  if (verdict.verdict === 'unknown' && verdict.refused !== undefined) {
+    if (verdict.refused === 'failures-exhausted') {
+      const exhaustedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'gate-failures-exhausted');
+      if (exhaustedRefusal !== null) {
+        return refusedResult(exhaustedRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+    }
+    const refusedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-run-refused', 'prior-run-ineligible');
+    if (refusedRefusal !== null) {
+      return refusedResult(refusedRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-run-refused' };
+  }
+  const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', gateDetailCode(verdict));
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+const GATE_DETAIL_CODES: readonly (readonly [RegExp, string])[] = [
+  [/unfinished intent/i, 'gate-intent-unfinished'],
+  [/requires a stored/i, 'prior-run-ineligible'],
+  [/out of range/i, 'run-out-of-range'],
+  [/slot wait|congest/i, 'gate-slot-wait'],
+  [/time(?:d)? ?out/i, 'gate-timeout'],
+  [/diff-check/i, 'diff-check'],
+  [/\bssh\b/i, 'ssh'],
+  [/exit code/i, 'command-exit'],
+  [/receipt|assessment/i, 'receipt-unavailable'],
+];
+
+/**
+ * GC2: the journal detail for an unknown gate verdict. The free text reason can
+ * carry paths or values, so it is never copied: it is mapped to a fixed code
+ * from this allow-list, and anything unrecognised is `gate-reason-unclassified`.
+ */
+export function gateDetailCode(verdict: { readonly verdict: string; readonly reason?: unknown }): string {
+  const reason = typeof verdict.reason === 'string' ? verdict.reason : '';
+  for (const [pattern, code] of GATE_DETAIL_CODES) {
+    if (pattern.test(reason)) {
+      return code;
+    }
+  }
+  return 'gate-reason-unclassified';
 }

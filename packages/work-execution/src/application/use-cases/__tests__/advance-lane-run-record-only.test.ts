@@ -156,7 +156,7 @@ async function makeHarness(
   attempt: AttemptRecord | null,
   options: { readonly sameFamily?: boolean } = {},
 ): Promise<Harness> {  const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const verifyCalls: Record<string, unknown>[] = [];
   const admissionCalls: unknown[] = [];

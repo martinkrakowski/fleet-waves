@@ -10,12 +10,15 @@ import {
   GATE_CONGESTION_MAX_RETRIES,
   GATE_UNKNOWN_MAX_RETRIES,
   REVIEW_SEAT_UNAVAILABLE_MAX_PASSES,
+  REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
   classifyGateCommandInfrastructureFailure,
   laneRunAttemptPhaseOf,
   nextLaneRunAction,
+  reviewTransportBusyBackoffMs,
   decideConductorReviewOutcome,
   sanitizeJournalDetail,
 } from '../lane-run-decider.js';
+import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from '../lane-run-review-facts.js';
 import type {
   LaneRunAttemptFact,
   LaneRunDecision,
@@ -1939,6 +1942,32 @@ describe('merging state', () => {
     assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merged' });
   });
 
+  it('a force stop wins over an unread merge-enqueue intent whose queue tip is never final', () => {
+    const enqueuing = (stopMode: 'force' | 'graceful'): LaneRunFacts => baseFacts({
+      state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode,
+      stopRequestedAtIso: '2026-11-29T11:22:52.317Z',
+      pr: { state: 'closed', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true }, attempt: attemptFact({ phase: 'collected' }),
+      pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
+    });
+    const forced = enqueuing('force');
+    assertDecision(forced, record({}), decide(record({}), forced), { kind: 'enter', to: 'stopped' });
+    const open = { ...enqueuing('force'), pr: { state: 'open' as const, head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true } };
+    expect(decide(record({}), open)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
+    const noPr = { ...enqueuing('force'), pr: null };
+    expect(decide(record({}), noPr)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
+    const graceful = enqueuing('graceful');
+    expect(decide(record({}), graceful)).toMatchObject({ kind: 'reconcile', step: 'merge-enqueue' });
+  });
+
+  it('a merged PR under a force stop and an unread merge-enqueue intent ends merged (via G3f, independent of the bypass)', () => {
+    const facts = baseFacts({
+      state: 'merging', head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, stopMode: 'force',
+      pr: { state: 'merged', head12: HEAD, containsLaneHead: true }, attempt: attemptFact({ phase: 'collected' }),
+      pendingIntent: { key: `${RUN_ID}/r0/merge-enqueue@${HEAD}`, step: 'merge-enqueue', reconciliation: 'unread' },
+    });
+    assertDecision(facts, record({}), decide(record({}), facts), { kind: 'enter', to: 'merged' });
+  });
+
   it('KS7b: a halt parks a pending enqueue hand-off instead of reconciling it', () => {
     const facts = baseFacts({
       state: 'merging', halted: true, head12: HEAD, headSha: FULL_HEAD, acceptedHead12: HEAD, pr: { state: 'open', head12: HEAD, headSha: FULL_HEAD, containsLaneHead: true },
@@ -3437,7 +3466,9 @@ describe('labelled unparseable-verdict journal details', () => {
       },
       enumerable: true,
     });
-    expect(decideConductorReviewOutcome(throwingReason).detail).toBeNull();
+    // An own accessor reads as present-but-hostile (never as absent), so the
+    // detail is the unparseable-verdict fallback, and it never throws.
+    expect(decideConductorReviewOutcome(throwingReason).detail).toBe('unparseable-verdict');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
@@ -3635,5 +3666,154 @@ describe('classifyGateCommandInfrastructureFailure (AB-CB17B)', () => {
     expect(classify([cmd(127)], () => { throw new Error('must not propagate'); })).toEqual({
       ok: false, error: 'invalid-input',
     });
+  });
+});
+
+describe('AB-TP4B: review-transport busy backoff and retry window', () => {
+  const RETRY_AT = '2026-10-27T10:00:30.000Z';
+  const AFTER_RETRY_AT = '2026-10-27T10:01:00.000Z';
+
+  function briefCheckRecord(overrides: Record<string, unknown>): LaneRunRecord {
+    return record({
+      round: 0,
+      attemptIds: ['attempt-example-1'],
+      ...overrides,
+    });
+  }
+
+  function briefCheckFacts(review: Partial<LaneRunReviewFact> = {}): LaneRunFacts {
+    return baseFacts({
+      state: 'brief-check',
+      head12: HEAD,
+      acceptedHead12: HEAD,
+      attempt: attemptFact({ phase: 'collected', round: 0 }),
+      briefCheck: { verdict: 'none', seatIndex: null, retries: 0, ...review },
+    });
+  }
+
+  describe('reviewTransportBusyBackoffMs', () => {
+    it('doubles from the base and caps at REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS', () => {
+      expect(reviewTransportBusyBackoffMs(1)).toBe(15_000);
+      expect(reviewTransportBusyBackoffMs(2)).toBe(30_000);
+      expect(reviewTransportBusyBackoffMs(3)).toBe(60_000);
+      expect(reviewTransportBusyBackoffMs(4)).toBe(120_000);
+      expect(reviewTransportBusyBackoffMs(5)).toBe(240_000);
+      expect(reviewTransportBusyBackoffMs(6)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs(40)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS).toBe(300_000);
+    });
+
+    it('fails closed to the cap on invalid or non-positive input, never throws', () => {
+      expect(reviewTransportBusyBackoffMs(0)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs(-1)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs(1.5)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs(Number.NaN)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs(Number.POSITIVE_INFINITY)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+      expect(reviewTransportBusyBackoffMs('2' as never)).toBe(REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS);
+    });
+  });
+
+  it('an outstanding retry at the same step and head waits review-seat-unavailable before nextRetryAtIso', () => {
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 1, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(rec, briefCheckFacts())).toEqual({ kind: 'wait', reason: 'review-seat-unavailable' });
+  });
+
+  it('after nextRetryAtIso the SAME review step retries with round unchanged while count is below the cap', () => {
+    for (const count of [1, 2, LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS - 1]) {
+      const rec = briefCheckRecord({
+        reviewTransportRetry: { step: 'brief-check', head12: HEAD, count, nextRetryAtIso: RETRY_AT },
+      });
+      const decision = decide(rec, briefCheckFacts(), AFTER_RETRY_AT);
+      expect(decision).toEqual({
+        kind: 'act',
+        step: 'brief-check',
+        key: expect.any(String) as unknown as string,
+        round: 0,
+        seatIndex: 0,
+        head12: HEAD,
+        retry: null,
+      });
+      // The retry never raises the round.
+      if (decision.kind === 'act') {
+        expect(decision.round).toBe(0);
+      }
+    }
+  });
+
+  it('count at LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS parks review-seat-unavailable with no early park before it', () => {
+    const atCap = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(atCap, briefCheckFacts(), AFTER_RETRY_AT)).toEqual({
+      kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'brief-check',
+    });
+    // Counts 1..3 are never parked early, even before the retry time.
+    for (const count of [1, 2, LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS - 1]) {
+      const rec = briefCheckRecord({
+        reviewTransportRetry: { step: 'brief-check', head12: HEAD, count, nextRetryAtIso: RETRY_AT },
+      });
+      expect(decide(rec, briefCheckFacts(), NOW)).not.toEqual(
+        expect.objectContaining({ kind: 'park' }) as unknown as LaneRunDecision,
+      );
+    }
+  });
+
+  it('a retry recorded for another step or another head does not hold this step', () => {
+    const otherStep = briefCheckRecord({
+      reviewTransportRetry: { step: 'code-review', head12: HEAD, count: 1, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(otherStep, briefCheckFacts(), NOW)).toMatchObject({ kind: 'act', step: 'brief-check' });
+    const otherHead = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: 'ffffffffff01', count: 1, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(otherHead, briefCheckFacts(), NOW)).toMatchObject({ kind: 'act', step: 'brief-check' });
+  });
+
+  it('a decided verdict (passed or failed) falls through the retry window to the caller rules', () => {
+    const rec = briefCheckRecord({
+      reviewTransportRetry: { step: 'brief-check', head12: HEAD, count: 1, nextRetryAtIso: RETRY_AT },
+    });
+    expect(decide(rec, briefCheckFacts({ verdict: 'passed' }), NOW)).toEqual({ kind: 'enter', to: 'code-review' });
+  });
+
+  it('a null reviewTransportRetry reads as no active retry', () => {
+    const rec = briefCheckRecord({ reviewTransportRetry: null });
+    expect(decide(rec, briefCheckFacts(), NOW)).toMatchObject({ kind: 'act', step: 'brief-check' });
+  });
+
+  it('malformed reviewTransportRetry fails closed to facts-inconsistent', () => {
+    const malformed: Array<Record<string, unknown>> = [
+      { step: 'brief-check', head12: HEAD, count: -1, nextRetryAtIso: RETRY_AT },
+      { step: 'brief-check', head12: HEAD, count: 1.5, nextRetryAtIso: RETRY_AT },
+      { step: 'brief-check', head12: HEAD, count: 1, nextRetryAtIso: 'not-a-time' },
+      { step: 'brief-check', head12: HEAD, count: 1 },
+      { step: 'brief-check', head12: HEAD, nextRetryAtIso: RETRY_AT },
+    ];
+    for (const retryState of malformed) {
+      // Malformed shapes cannot come through LaneRun.create; they are cast in,
+      // because the decider must fail closed on them regardless.
+      const rec = { ...briefCheckRecord({}), reviewTransportRetry: retryState } as unknown as LaneRunRecord;
+      expect(decide(rec, briefCheckFacts(), NOW)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+    }
+  });
+
+  it('a throwing getter on reviewTransportRetry is caught and never throws', () => {
+    const rec = record({ round: 0 }) as unknown as Record<string, unknown>;
+    Object.defineProperty(rec, 'reviewTransportRetry', {
+      get(): never {
+        throw new Error('must not propagate');
+      },
+      enumerable: true,
+    });
+    let decision: LaneRunDecision;
+    expect(() => {
+      decision = nextLaneRunAction(rec as unknown as LaneRunRecord, briefCheckFacts(), NOW);
+    }).not.toThrow();
+    // ownProp marks an own accessor as ACCESSOR, never as absent, so the
+    // malformed retry state fails closed to facts-inconsistent instead of
+    // letting the step act.
+    expect(decision!).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 });

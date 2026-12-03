@@ -200,7 +200,7 @@ function makeHarness(input: {
   readonly requestOverrides?: Record<string, unknown>;
   readonly queueEntries?: unknown;
 } = {}): Harness {
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const forge = input.forge ?? forgeReadFake(input.forgeResult ?? greenForge());
   let clock = NOW;
   let appends = 0;

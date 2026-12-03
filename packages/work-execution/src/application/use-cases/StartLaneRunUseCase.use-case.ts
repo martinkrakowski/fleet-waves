@@ -15,11 +15,13 @@
  * | 1 reserve | a held reservation, its attempt absent | reuses the reservation, then 2–5 | releases it | `leaked-slot`, **report only** (§3.9.2: an absent attempt is never released by the reaper) |
  * | 2 worktree | + the worktree on `fleet/<runId>` at the base | `already-prepared`, then 3–5 | releases the reservation; the worktree stays | as above; the worktree is not removed (D15) |
  * | 3 brief | + the brief files in the worktree | prepares and places again (overwrite), then 4–5 | as above | as above |
+ * | 3r brief rejected (`brief-rejected`, `brief-acceptance-spec-shell`) | the worktree, a `start-incomplete` fact | re-reserves (no held reservation is found), prepares again, then 4–5 | `none-held` | nothing leaked |
  * | 4 attempt | + the `intent-recorded` attempt | keeps or updates the attempt, then 5 | cancels the attempt record-only, which releases the reservation | a prepared attempt no run names: reported; never dispatched (no run) |
  * | 5 run | the run | `started` | `refused run-exists` | — |
  *
  * Which releases a held reservation with no run: start's own retry (it
- * completes the run) or `abandonStart` (it releases). The reaper never
+ * completes the run), `abandonStart` (it releases), or, for a rejected brief
+ * only, the rejection itself. The reaper never
  * does: with this order a held reservation with an absent attempt is
  * exactly a start in progress, which the reaper cannot tell from a crashed
  * one. The prepare notes D7 are K6's and are not placed here.
@@ -55,9 +57,11 @@ import type {
   StartLaneRunStep,
 } from '../ports/in/StartLaneRunPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
-import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
+import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -352,6 +356,32 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (request.brief.acceptanceSpec === undefined) {
       return { outcome: 'refused', reason: 'no-acceptance-spec' };
     }
+    // Unit GATE1: a conducted start freezes the CI-parity gate command set —
+    // every check CI's required `gate` job runs — before the brief is
+    // validated and frozen. A spec that cannot carry the parity set (it would
+    // exceed the command cap) is refused here with the same brief-rejection
+    // shape a prepare would produce, before any reserve.
+    const platformGate = isPlatformRepository(profile.repository);
+    const parity = !platformGate
+      ? ({ ok: true, spec: request.brief.acceptanceSpec, acceptanceChecks: request.brief.acceptanceChecks } as const)
+      : applyCiGateParity({
+      acceptanceSpec: request.brief.acceptanceSpec,
+      ...(request.brief.acceptanceChecks === undefined ? {} : { acceptanceChecks: request.brief.acceptanceChecks }),
+    });
+    if (!parity.ok) {
+      // A shell rejection keeps its class (test 4k): the parity augmentation
+      // validates the whole spec, so its shell reason is the spec's own.
+      return briefRejectionResult(
+        request,
+        parity.reason,
+        isAcceptanceSpecShellError(parity.reason) ? 'acceptance-spec-shell' : undefined,
+      );
+    }
+    const brief: PrepareBriefPackageRequest = {
+      ...request.brief,
+      acceptanceSpec: parity.spec,
+      ...(parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: parity.acceptanceChecks }),
+    };
     // D7: a conducted run refuses a brief without frozen PR notes. They are
     // optional at prepare time (manual prepare works without them) but
     // required to start, exactly like the seat plan and the acceptance spec.
@@ -399,8 +429,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // step would have produced, records no `start-incomplete` fact and
     // reserves nothing: the slot is never taken for a request the brief
     // would refuse on its face. Refusals that need the worktree or the
-    // prepare's I/O stay at the brief step below, with the reservation held.
-    const staticBrief = validateStaticBriefRequest(request.brief);
+    // prepare's I/O stay at the brief step below; a rejected brief there
+    // releases the reservation and keeps the worktree.
+    const staticBrief = validateStaticBriefRequest(brief);
     if (!staticBrief.ok) {
       return briefRejectionResult(request, staticBrief.reason, staticBrief.reasonClass);
     }
@@ -477,7 +508,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const recordedHost = recordedHostOf({ hostKind, hostName, transport, sshAlias, port });
 
     // Step 2: worktree at the reserved path. Every non-success from here on
-    // leaves the reservation held.
+    // leaves the reservation held, except a rejected brief at step 3 and a
+    // missing base branch (which release).
     const clone = profile.clones[hostName];
     if (clone === undefined) {
       return await this.recordIncomplete(request, 'worktree', 'no-clone-on-host');
@@ -521,7 +553,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // overwritten and the digest recomputed, which is safe because no
     // attempt names a digest yet).
     const briefRequest: PrepareBriefPackageUseCaseRequest = {
-      ...request.brief,
+      ...brief,
       attemptId: request.attemptId,
       worktreePath,
       // KF-8: the placement goes to the reservation's recorded host, so a
@@ -530,6 +562,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // CB-D2: the frozen manifest names the base tip, so the chain run's
       // accept refuses when the attempt's baseCommit moved off it.
       baseCommit: baseTip.tip,
+      // Unit GATE1: the prepare re-applies (idempotently) the CI-parity
+      // augmentation on its private copy before freezing the manifest.
+      ciGateParity: platformGate,
     };
     const briefResult = await deps.prepareBrief.prepareBriefPackage(briefRequest);
     if (briefResult.outcome === 'rejected') {
@@ -539,11 +574,29 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // reconstructed request. `briefRejectionResult` keeps the class first in
       // the string so prefix matching still works, and the detail follows it,
       // flattened and bounded.
-      return await this.recordIncomplete(
+      const rejected = await this.recordIncomplete(
         request,
         'brief',
         briefRejectionResult(request, briefResult.reason, briefResult.reasonClass).reason,
       );
+      // RM-C: a rejection is deterministic for this brief and the driver does not
+      // retry it by itself, so holding the slot only leaks capacity; a manual
+      // retry with the same ids simply re-reserves.
+      // The fact is recorded first; the worktree stays. A failing release
+      // never alters the incomplete result.
+      // The release is fenced on the attempt: it runs only when a reservation
+      // is still held for exactly this attempt, and it is keyed by that id, so
+      // another attempt's reservation is never touched. With none held it is a
+      // no-op (a concurrent release or abandon got there first).
+      try {
+        const held = await this.heldReservationFor(request.attemptId);
+        if (held !== null && held.attemptId === request.attemptId && held.held) {
+          await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        }
+      } catch {
+        // best-effort
+      }
+      return rejected;
     }
     const briefDigest = briefResult.prepared.briefDigest;
     const briefPackagePath = briefResult.prepared.prosePath;

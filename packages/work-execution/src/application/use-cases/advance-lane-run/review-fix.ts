@@ -17,20 +17,22 @@ import { originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-h
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
   isLaneRunReviewUnreachableDetail,
+  LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS,
   laneRunReviewFact,
   laneRunReviewIntentIgnored,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
-import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { decideConductorReviewOutcome, reviewTransportBusyBackoffMs } from '../../../domain/lane-run-decider.js';
+import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
-import { historyEntryOf, implementerModelsOf as strictImplementerModelsOf, selectPreMergeSeat, selectReviewSeat } from '../../../domain/seat-selection.js';
+import { historyEntryOf } from '../../../domain/seat-selection.js';
+import { latestSeatPlanOf, laneReviewSeatOf } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -52,57 +54,10 @@ export interface ReviewFacts {
   readonly preMergeReview: LaneRunReviewFact;
 }
 
-/** The latest non-null attempt's seat plan; null without one or when it does not parse. */
-function latestSeatPlanOf(attemptRecords: readonly (AttemptRecord | null)[]): SeatPlan | null {
-  const latest = [...attemptRecords].reverse().find((attempt): attempt is AttemptRecord => attempt !== null) ?? null;
-  if (latest === null) {
-    return null;
-  }
-  const planResult = SeatPlan.create(latest.seatPlan);
-  return planResult.success && planResult.value !== undefined ? planResult.value : null;
-}
-
-/** The models that ran or were bound for the run's attempts, in record order. */
-function implementerModelsOf(attemptRecords: readonly (AttemptRecord | null)[]): string[] {
-  const models: string[] = [];
-  for (const attempt of attemptRecords) {
-    const model = attempt === null ? null : historyEntryOf(attempt).model;
-    if (model !== null) {
-      models.push(model);
-    }
-  }
-  return models;
-}
-
 /**
- * D10: the seat pinned by a recorded `review-failed` result of `kind` in this
- * run, on any head: the LATEST such result's seat index; null when none.
- */
-function pinnedReviewSeatIndex(
-  entries: readonly LaneRunJournalEntryRecord[],
-  runId: string,
-  kind: ReviewKind,
-): number | null {
-  let pinned: number | null = null;
-  for (const entry of entries) {
-    if (entry.kind !== 'result' || entry.runId !== runId || entry.reasonCode !== 'review-failed' || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed !== null && parsed.kind === 'step' && parsed.step === kind) {
-      pinned = parsed.seatIndex;
-    }
-  }
-  return pinned;
-}
-
-/**
- * The review seat for `kind` (plan §3.4). D10 first, independent of the
- * family comparison: a recorded fail pins its seat even when
- * `sameModelFamily` is unbound; a pinned index outside the plan reads
- * `{ ok: false }` (the run parks rather than switching seats). Without a pin,
- * `selectReviewSeat` over the run's implementer models; no plan or no
- * comparison → `{ ok: false }`.
+ * The review seat for `kind` (plan §3.4): D10 first, RM2 skipping, PMR1
+ * pre-merge re-checks. The derivations are the shared gathering's (SR4a2),
+ * so the preview answers the same seat from the same records.
  */
 function reviewSeatOf(
   ctx: AdvanceStepContext,
@@ -116,72 +71,16 @@ function reviewSeatOf(
   if (plan === null) {
     return { ok: false };
   }
-  if (kind === 'pre-merge') {
-    return preMergeSeatOf(ctx, record, entries, attemptRecords, plan);
-  }
-  // RM2: seats that gave two unparseable verdicts at this head are skipped, and
-  // a D10 pin on such a seat yields to the next eligible seat.
-  const exhausted = new Set(laneRunReviewSeatUsage(entries, record.runId, kind, head12).exhaustedSeatIndexes);
-  const pinned = pinnedReviewSeatIndex(entries, record.runId, kind);
-  if (pinned !== null && !exhausted.has(pinned)) {
-    return pinned < plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
-  }
-  const sameFamily = ctx.deps.sameModelFamily;
-  if (sameFamily === undefined) {
-    return { ok: false };
-  }
-  const selected = selectReviewSeat({
+  return laneReviewSeatOf({
     plan,
+    kind,
+    entries,
+    runId: record.runId,
     round: record.round,
-    implementerModels: implementerModelsOf(attemptRecords),
-    sameFamily,
-    excludedSeatIndexes: exhausted,
+    attemptRecords,
+    head12,
+    sameFamily: ctx.deps.sameModelFamily,
   });
-  return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
-}
-
-/**
- * PMR1: the independent pre-merge reviewer. It fails closed where the other
- * kinds do not: an attempt with no known implementer model, or an unbound
- * family comparison, reads `{ ok: false }`, because a same-family reviewer
- * must never be drawn on a guess. No `high-risk-reviewer` chain is wired, so
- * the `review` seats are passed to `selectPreMergeSeat` explicitly, which
- * also excludes fallback (`on`) seats. A seat pinned by a recorded pre-merge
- * failure (D10) is re-checked against EVERY implementer attempt, because a
- * fix round after that failure may have added a same-family implementer; a
- * conflict, an out-of-range pin, a fallback (`on`) seat or an unknown model reads `{ ok: false }`,
- * never the stale pin.
- */
-function preMergeSeatOf(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  entries: readonly LaneRunJournalEntryRecord[],
-  attemptRecords: readonly (AttemptRecord | null)[],
-  plan: SeatPlan,
-): LaneRunSeatFact {
-  const sameFamily = ctx.deps.sameModelFamily;
-  if (sameFamily === undefined) {
-    return { ok: false };
-  }
-  const attempts: AttemptRecord[] = [];
-  for (const attempt of attemptRecords) {
-    if (attempt === null || historyEntryOf(attempt).model === null) {
-      return { ok: false };
-    }
-    attempts.push(attempt);
-  }
-  const seats = plan.getSeats('review');
-  const pinned = pinnedReviewSeatIndex(entries, record.runId, 'pre-merge');
-  if (pinned !== null) {
-    const seat = seats[pinned];
-    const models = strictImplementerModelsOf(attempts);
-    if (seat === undefined || seat.on !== undefined || !models.ok || models.models.some((model) => sameFamily(seat.model, model))) {
-      return { ok: false };
-    }
-    return { ok: true, seatIndex: pinned };
-  }
-  const selected = selectPreMergeSeat({ seats, attempts, sameFamily });
-  return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
 /**
@@ -501,14 +400,36 @@ export async function performReview(
   gathered: GatheredLaneRunFacts,
   decision: ActDecision,
   request: AdvanceLaneRunRequest,
+  inFlight = false,
 ): Promise<AdvanceLaneRunResult> {
+  // AB-TP4B: a final (non-busy) review result ends any outstanding
+  // review-transport retry before its journal result is appended — a pass, a
+  // fail, a non-busy no-receipt or a refusal all clear the retry state (an
+  // in-flight start never writes the record at all).
+  const finishReviewCleared = async (
+    act: ActDecision,
+    result: 'completed' | 'refused',
+    reasonCode: LaneRunResultReasonCode,
+    detail: string | null = null,
+  ): Promise<AdvanceLaneRunResult> => {
+    if (!inFlight && record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+      const saved = await saveOrRefuse(ctx,
+        { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+        request,
+      );
+      if (!saved.ok) {
+        return { outcome: 'refused', reason: saved.reason };
+      }
+    }
+    return finishReview(ctx, request, act, result, reasonCode, detail);
+  };
   const read = await reviewInputsOf(ctx, record, gathered, decision);
   if (!read.ok) {
     if ('result' in read) {
       return read.result;
     }
     const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
-    return intentRefusal === null ? finishReview(ctx, request, decision, 'refused', read.refuse) : refusedResult(intentRefusal);
+    return intentRefusal === null ? finishReviewCleared(decision, 'refused', read.refuse) : refusedResult(intentRefusal);
   }
   const { latest, head, workOrder, reviewerModel, implementerModel } = read.inputs;
   if (request.startGate !== undefined) {
@@ -618,11 +539,11 @@ export async function performReview(
   // read) keeps today's unavailable refusal.
   const frozen = await readFrozenBriefVerified(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
   if (frozen.kind === 'unverified') {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   const requiredChecks = manifestAcceptanceChecks(frozen.kind === 'verified' ? frozen.manifest : null);
   if (requiredChecks === null) {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   const opened = await ctx.deps.reviewAssessment!.openReviewAssessment({
     attemptId: latest.id,
@@ -633,7 +554,7 @@ export async function performReview(
     requiredChecks,
   });
   if (opened.outcome !== 'open') {
-    return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+    return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
   }
   // BL04: a brief-check binds the digest-verified frozen brief — the prose,
   // the raw manifest bytes and the attempt's recorded digest — so the adapter
@@ -645,7 +566,7 @@ export async function performReview(
   let briefPackageDigest: string | undefined;
   if (decision.step === 'brief-check' && frozen.kind === 'verified') {
     if (typeof latest.briefDigest !== 'string' || latest.briefDigest.trim().length === 0) {
-      return finishReview(ctx, request, reviewDecision, 'refused', 'assessment-unavailable');
+      return finishReviewCleared(reviewDecision, 'refused', 'assessment-unavailable');
     }
     briefText = frozen.prose;
     briefManifestRaw = frozen.manifestRaw;
@@ -667,6 +588,66 @@ export async function performReview(
     });
   } catch {
     return pendingReview(reviewDecision);
+  }
+  // AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
+  // reached. The result is journalled `completed` / `seat-busy` (never
+  // `review-no-receipt`), then the retry state is recorded with the capped
+  // backoff — or the run parks directly on the cap. An in-flight start also
+  // records the retry state (it counts toward the cap); it never parks
+  // itself: the state rules park on the next pass.
+  if (outcome.outcome === 'no-receipt' && isLaneRunReviewUnreachableDetail(outcome.detail)) {
+    const busyHead12 = head12Of(head);
+    if (busyHead12 === null) {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
+    const busyRefusal = await appendRunResult(ctx, request, reviewDecision.key, 'completed', 'seat-busy', outcome.detail);
+    if (busyRefusal !== null) {
+      return refusedResult(busyRefusal);
+    }
+    // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
+    // and records the backoff state too, so a busy start beside the gate can
+    // neither bypass the backoff window nor dodge the four-attempt cap. Only
+    // the final park stays exclusive to the state-driven pass: an in-flight
+    // start reports the busy wait and lets the state's own rules park.
+    const priorRetry = record.reviewTransportRetry;
+    const priorCount =
+      priorRetry !== undefined && priorRetry !== null &&
+      priorRetry.step === decision.step && priorRetry.head12 === busyHead12
+        ? priorRetry.count
+        : 0;
+    const nextCount = priorCount + 1;
+    if (nextCount >= LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS && !inFlight) {
+      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+    }
+    // At the cap an in-flight start still records the count (with the capped
+    // delay): the next state-driven pass reads `count >= 4` and parks, so the
+    // cap is never escaped by a start that runs beside the gate.
+    // PF7: when the seat just journalled unavailable has a next chain entry that
+    // the seat choice now picks, the fall-through is immediate (no backoff wait);
+    // the count still advances, so the run's retry budget is unchanged.
+    const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
+      ? 0
+      : reviewTransportBusyBackoffMs(nextCount);
+    const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
+    const saved = await saveOrRefuse(ctx,
+      {
+        ...record,
+        // A review act's step is always one of the three review kinds; the
+        // retry record's narrower step type is satisfied at runtime.
+        reviewTransportRetry: {
+          step: decision.step as LaneRunReviewRetryStep,
+          head12: busyHead12,
+          count: nextCount,
+          nextRetryAtIso,
+        },
+        revision: record.revision + 1,
+      },
+      request,
+    );
+    if (!saved.ok) {
+      return { outcome: 'refused', reason: saved.reason };
+    }
+    return { outcome: 'waiting', reason: 'review-seat-unavailable' };
   }
   // RV3: the receipt's severity outcome decides the journal result, whatever
   // the raw verdict word. A severity-`failed` receipt (an unresolved
@@ -696,7 +677,31 @@ export async function performReview(
     outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed'
       ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
       : mapped;
-  return finishReview(ctx, request, reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
+  return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
+}
+
+/**
+ * PF7: true when, with the seat of `decision` journalled unavailable, the
+ * review seat choice now names a different seat of the plan. A journal read
+ * failure reads as false (the backoff applies). Never throws.
+ */
+async function reviewFallsThroughTo(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ActDecision,
+  head12: string,
+): Promise<boolean> {
+  if (decision.step !== 'brief-check' && decision.step !== 'code-review') {
+    return false;
+  }
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    const seat = reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12);
+    return seat.ok && seat.seatIndex !== decision.seatIndex;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -760,7 +765,7 @@ async function startReviewInFlight(
       head12,
       retry: null,
     };
-    await performReview(ctx, record, gathered, decision, request);
+    await performReview(ctx, record, gathered, decision, request, true);
   } catch {
     // A review that cannot start — a journal read, a seat, a key or the
     // request itself — never blocks the gate.
@@ -831,6 +836,18 @@ export async function reconcileReview(
     // RV3: the receipt's severity outcome decides the reconciled result,
     // identically to `performReview`'s mapping (keyed idempotence).
     const resolved = reviewResultOfReceiptDecision(found.receipt);
+    // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so
+    // any outstanding review-transport retry state ends with it. It is cleared before the result is journalled, so a refused
+    // save leaves the reconcile to run again.
+    if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+      const clearedOnReceipt = await saveOrRefuse(ctx,
+        { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+        request,
+      );
+      if (!clearedOnReceipt.ok) {
+        return { outcome: 'refused', reason: clearedOnReceipt.reason };
+      }
+    }
     const resultRefusal = await appendRunResult(ctx, request, decision.key, resolved.result, resolved.reasonCode, resolved.detail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -846,6 +863,24 @@ export async function reconcileReview(
   }
   const ambiguous = found.outcome === 'unavailable';
   const reasonCode = ambiguous ? 'review-unknown' : 'review-no-receipt';
+  // AB-TP4B round 2: finalizing an intent as `review-no-receipt` is a real
+  // (non-busy) review failure — it spends the retry budget — so any
+  // outstanding review-transport retry state is cleared with it; otherwise a
+  // later busy attempt would inherit a stale count and hit the cap before its
+  // own four consecutive unreachable attempts.
+  if (
+    !ambiguous &&
+    record.reviewTransportRetry !== undefined &&
+    record.reviewTransportRetry !== null
+  ) {
+    const cleared = await saveOrRefuse(ctx,
+      { ...record, reviewTransportRetry: null, revision: record.revision + 1 },
+      request,
+    );
+    if (!cleared.ok) {
+      return { outcome: 'refused', reason: cleared.reason };
+    }
+  }
   const resultRefusal = await appendRunResult(ctx, request, decision.key, ambiguous ? 'ambiguous' : 'completed', reasonCode);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);

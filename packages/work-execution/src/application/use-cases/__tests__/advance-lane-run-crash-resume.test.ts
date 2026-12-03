@@ -268,7 +268,7 @@ async function makeHarness(
   options: HarnessOptions = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const dispatchRequests: DispatchAttemptRequest[] = [];
@@ -874,7 +874,7 @@ describe('AdvanceLaneRunUseCase reconcile and crash-resume (K4-7)', () => {
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
     const results = await resultsForKey(harness, gateKey());
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'gate-passed' });

@@ -19,7 +19,7 @@ import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
 import { createApiReviewTransport } from './ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerate, ApiSchemaEnforcement } from './ApiReviewTransport.adapter.js';
 import { createOcmReviewTransport, ReviewTransportError } from './OcmReviewTransport.adapter.js';
-import type { OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
+import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
 import type { ApiReviewConfigProblemCode } from './ApiReviewSettings.js';
 
@@ -248,41 +248,68 @@ function chainStepSeatId(step: unknown): string | null {
 }
 
 /**
+ * The seat ids of one named chain, in order, or null when the chain entry is
+ * malformed. An absent chain key contributes no steps (an empty list) and
+ * never fails the other key; any other unreadable or non-value entry, a
+ * non-array or over-cap or sparse chain, or a malformed step refuses the
+ * whole parse.
+ */
+function parseChainKeySteps(
+  chains: Record<string, string>,
+  key: 'reviewer' | 'high-risk-reviewer',
+): string[] | null {
+  const read = readOwn(chains, key);
+  if (read.kind === 'absent') {
+    return [];
+  }
+  if (read.kind !== 'value') {
+    return null;
+  }
+  const steps = ownArrayItems(read.value, MAX_REVIEW_CHAIN_STEPS);
+  if (steps === null) {
+    return null;
+  }
+  const keyIds: string[] = [];
+  for (const step of steps) {
+    const seatId = chainStepSeatId(step);
+    if (seatId === null) {
+      return null;
+    }
+    keyIds.push(seatId);
+  }
+  return keyIds;
+}
+
+/**
+ * Deduplicates and appends seat ids in order: an id already in `seen` is
+ * dropped, a new one is recorded and pushed.
+ */
+function appendUniqueSeatIds(ids: string[], seen: Set<string>, additions: readonly string[]): void {
+  for (const seatId of additions) {
+    if (!seen.has(seatId)) {
+      seen.add(seatId);
+      ids.push(seatId);
+    }
+  }
+}
+
+/**
  * The reviewer-chain seat ids, in order, duplicates dropped. Any malformed
  * chain (non-plain object, accessor-backed chain entry, non-array or
  * over-cap chain, sparse chain, malformed step) yields [].
  */
 function parseReviewerChains(chains: unknown): string[] {
-  if (chains === undefined) {
-    return [];
-  }
-  if (!isPlainObject(chains)) {
+  if (chains === undefined || !isPlainObject(chains)) {
     return [];
   }
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const key of ['reviewer', 'high-risk-reviewer'] as const) {
-    const read = readOwn(chains, key);
-    if (read.kind === 'absent') {
-      continue;
-    }
-    if (read.kind !== 'value') {
+    const keyIds = parseChainKeySteps(chains, key);
+    if (keyIds === null) {
       return [];
     }
-    const steps = ownArrayItems(read.value, MAX_REVIEW_CHAIN_STEPS);
-    if (steps === null) {
-      return [];
-    }
-    for (const step of steps) {
-      const seatId = chainStepSeatId(step);
-      if (seatId === null) {
-        return [];
-      }
-      if (!seen.has(seatId)) {
-        seen.add(seatId);
-        ids.push(seatId);
-      }
-    }
+    appendUniqueSeatIds(ids, seen, keyIds);
   }
   return ids;
 }
@@ -619,6 +646,59 @@ function runCli(
   return transport(request);
 }
 
+type ActiveReviewRunnerRoute = Exclude<ReviewRunnerRoute, { kind: 'none' }>;
+
+/** The ocm transport options every opencode route shares, whatever the route. */
+function buildCommonOcmTransportOptions(
+  options: ReviewTransportRouterOptions,
+  seat: ReviewTransportSeat,
+  location: ReviewLocation,
+): Pick<OcmReviewTransportOptions, 'ocmRunBin' | 'agent' | 'model' | 'resolveReviewDir' | 'readHead'> &
+  Pick<OcmReviewTransportOptions, 'timeoutMs' | 'spawn' | 'makeNonce'> {
+  return {
+    ocmRunBin: options.ocmRunBin,
+    agent: seat.agent ?? DEFAULT_REVIEW_AGENT,
+    model: seat.model,
+    resolveReviewDir: () => location.worktreePath,
+    readHead: () => location.readHead(),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.ocmSpawn !== undefined ? { spawn: options.ocmSpawn } : {}),
+    ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
+  };
+}
+
+/** The route-carried ocm transport options: host mode, host, auth file, variant. */
+function buildActiveOcmRouteOptions(
+  route: ActiveReviewRunnerRoute,
+  seat: ReviewTransportSeat,
+): Pick<OcmReviewTransportOptions, 'remoteHost' | 'hostMode' | 'authFile' | 'variant'> {
+  return {
+    ...(route.remoteHost !== undefined ? { remoteHost: route.remoteHost } : {}),
+    hostMode: route.kind,
+    ...(route.kind === 'installation' && route.authFile !== undefined
+      ? { authFile: route.authFile }
+      : {}),
+    ...(seat.variant !== undefined ? { variant: seat.variant } : {}),
+  };
+}
+
+/**
+ * The remote port an active route dials. A legacy route without a recorded
+ * port is a configuration failure and refuses before any spawn.
+ */
+function resolveOpencodeRemotePort(route: ActiveReviewRunnerRoute, attemptId: string): number {
+  if (route.kind === 'legacy') {
+    if (typeof route.remotePort !== 'number') {
+      throw new ReviewTransportError(
+        `No runner port is configured for the review of attempt ${attemptId}`,
+        'transport-failed',
+      );
+    }
+    return route.remotePort;
+  }
+  return route.remotePort;
+}
+
 function runOpencode(
   options: ReviewTransportRouterOptions,
   seat: ReviewTransportSeat,
@@ -630,54 +710,22 @@ function runOpencode(
     // The opencode transport owns the `none` route refusal (KF-14a): it throws
     // ReviewTransportError with the route's code before any spawn.
     const transport = createOcmReviewTransport({
-      ocmRunBin: options.ocmRunBin,
+      ...buildCommonOcmTransportOptions(options, seat, location),
       remotePort: 0,
       route,
-      agent: seat.agent ?? DEFAULT_REVIEW_AGENT,
-      model: seat.model,
-      resolveReviewDir: () => location.worktreePath,
-      readHead: () => location.readHead(),
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options.ocmSpawn !== undefined ? { spawn: options.ocmSpawn } : {}),
-      ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
     });
     return transport(request);
   }
 
-  let remotePort: number;
-  if (route.kind === 'legacy') {
-    if (typeof route.remotePort !== 'number') {
-      throw new ReviewTransportError(
-        `No runner port is configured for the review of attempt ${request.attemptId}`,
-        'transport-failed',
-      );
-    }
-    remotePort = route.remotePort;
-  } else {
-    remotePort = route.remotePort;
-  }
-
   const transport = createOcmReviewTransport({
-    ocmRunBin: options.ocmRunBin,
-    remotePort,
+    ...buildCommonOcmTransportOptions(options, seat, location),
+    remotePort: resolveOpencodeRemotePort(route, request.attemptId),
     route,
-    ...(route.remoteHost !== undefined ? { remoteHost: route.remoteHost } : {}),
-    hostMode: route.kind,
-    ...(route.kind === 'installation' && route.authFile !== undefined
-      ? { authFile: route.authFile }
-      : {}),
-    agent: seat.agent ?? DEFAULT_REVIEW_AGENT,
-    model: seat.model,
-    ...(seat.variant !== undefined ? { variant: seat.variant } : {}),
-    resolveReviewDir: () => location.worktreePath,
-    readHead: () => location.readHead(),
+    ...buildActiveOcmRouteOptions(route, seat),
     // F68: a kind review judges the change, so the location supplies the
     // base..head diff; an unreadable or over-cap diff refuses the review.
     baseCommit: location.baseCommit,
     readDiff: (fromSha: string, toSha: string) => location.readDiff(fromSha, toSha),
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    ...(options.ocmSpawn !== undefined ? { spawn: options.ocmSpawn } : {}),
-    ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
   });
 
   return transport(request);

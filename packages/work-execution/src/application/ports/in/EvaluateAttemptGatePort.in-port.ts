@@ -18,6 +18,12 @@ export interface EvaluateAttemptGateRequest {
    * run nothing.
    */
   readonly gateRun?: number;
+  /**
+   * ASYNC-GATE: the caller accepts `pending` — the gate's commands run as
+   * detached host jobs and a later call collects them. Absent: the call
+   * returns only a decided verdict, as before.
+   */
+  readonly allowPending?: true;
 }
 
 /**
@@ -27,6 +33,8 @@ export interface EvaluateAttemptGateRequest {
  * acceptance check; `unknown` keeps `reason` only.
  */
 export type EvaluateAttemptGateResult =
+  /** Only when the request set `allowPending`: a detached gate job is still running; nothing is journalled as a result. */
+  | { readonly verdict: 'pending'; readonly reason: string }
   | { readonly verdict: 'passed'; readonly results?: readonly GatePredicateResult[] }
   | {
       readonly verdict: 'failed';
@@ -41,6 +49,12 @@ export type EvaluateAttemptGateResult =
        * congestion and nothing failed (KF-30c); any other `unknown` omits it.
        */
       readonly congested?: true;
+      /**
+       * GC2: set when an explicit gate run was refused before anything ran
+       * (nothing journalled). `failures-exhausted`: two stored runs already
+       * failed; `prior-run-ineligible`: the stored predecessor grants no run.
+       */
+      readonly refused?: 'failures-exhausted' | 'prior-run-ineligible';
     };
 
 export interface EvaluateAttemptGatePort {

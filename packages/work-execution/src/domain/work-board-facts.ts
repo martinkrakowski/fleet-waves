@@ -298,7 +298,8 @@ export interface BoardReviewCountsFact {
 export interface BoardProjectFact {
   readonly projectId: string;
   readonly repository: string;
-  readonly maxConcurrentLanes: number;
+  /** The profile's lane cap; null when the profile declares none (uncapped). */
+  readonly maxConcurrentLanes: number | null;
   readonly status: 'active' | 'retired';
 }
 

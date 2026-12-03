@@ -44,6 +44,7 @@ import {
   InspectOutstandingCoordinationUseCase,
   InspectProjectProfileUseCase,
   ListOrchestratorSessionsUseCase,
+  ListOwnerItemsUseCase,
   ListOwnerQuestionsUseCase,
   ListProjectProfilesUseCase,
   PublishProjectObservationUseCase,
@@ -81,6 +82,7 @@ export interface OperatorComposition {
   recordAuthorizationConsumption: RecordAuthorizationConsumptionUseCase;
   recordOwnerItem: RecordOwnerItemUseCase;
   readProjectAttention: ReadProjectAttentionUseCase;
+  listOwnerItems: ListOwnerItemsUseCase;
   inspectOutstandingCoordination: InspectOutstandingCoordinationUseCase;
   sendFleetRelay: SendFleetRelayUseCase;
   recordRelayAcknowledgement: RecordRelayAcknowledgementUseCase;
@@ -137,6 +139,7 @@ function unconfiguredOperatorComposition(): OperatorComposition {
     recordAuthorizationConsumption: new RecordAuthorizationConsumptionUseCase(),
     recordOwnerItem: new RecordOwnerItemUseCase(),
     readProjectAttention: new ReadProjectAttentionUseCase(),
+    listOwnerItems: new ListOwnerItemsUseCase(),
     inspectOutstandingCoordination: new InspectOutstandingCoordinationUseCase(),
     sendFleetRelay: new SendFleetRelayUseCase(),
     recordRelayAcknowledgement: new RecordRelayAcknowledgementUseCase(),
@@ -316,6 +319,7 @@ export function createConfiguredOperatorComposition(
       decisionTransport,
     }),
     readProjectAttention: new ReadProjectAttentionUseCase({ attentionPort }),
+    listOwnerItems: new ListOwnerItemsUseCase({ itemRepo: ownerItemRepo }),
     recordOwnerItem: new RecordOwnerItemUseCase({
       itemRepo: ownerItemRepo,
       clock: systemClock,

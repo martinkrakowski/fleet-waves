@@ -10,9 +10,19 @@
 
 import type {
   ForgeReadPort,
+  ListMergedPullRequestsRequest,
+  ListMergedPullRequestsResult,
+  ListOpenPullRequestHeadsRequest,
+  ListOpenPullRequestHeadsResult,
+  OpenPullRequestHeadSummary,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
+  MergedPullRequestSummary,
+  MergedPullRequestUnavailableReason,
   OpenPullRequestSummary,
+  BaseBranchCiUnavailableReason,
+  ReadBaseBranchCiStateRequest,
+  ReadBaseBranchCiStateResult,
   CommitContextUnavailableReason,
   PullRequestCiCost,
   PullRequestCiCostUnavailableReason,
@@ -34,14 +44,26 @@ import {
   MAX_PULL_REQUEST_NUMBER,
   screenRepoRelativePath,
 } from '../../domain/held-work-order.js';
+import { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type { ContainsCommitRequest, ContainsCommitResult } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
 import type { ForgeAncestryPort } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
+import {
+  readExactPlainRecord,
+  readPlainRecordWithOptionalKeys,
+} from '../../domain/plain-record-reads.js';
+import {
+  containsSecretShape,
+  LANE_DIFF_SECRET_PATTERNS,
+  snapshotPlainData,
+  type IsProxy,
+} from '@fleet/shared';
+import { types } from 'node:util';
+
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isSafeBranchName } from './ForgeActionAdapter.adapter.js';
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 export interface ForgeReadAdapterOptions {
   readonly owner?: string;
@@ -249,6 +271,64 @@ export function parseCompareStatus(stdout: string): ContainsCommitResult {
  * ever reaches this process.
  */
 export const OPEN_PULL_REQUESTS_JQ = '.[] | {number: .number, head: {sha: .head.sha}, base: {ref: .base.ref}}';
+
+/** Same-repository pull requests only: a fork's branch of the same name is never a conducted head. */
+export const OPEN_PULL_REQUEST_HEADS_JQ =
+  '.[] | select(.head.repo != null and .head.repo.full_name == .base.repo.full_name) | {number: .number, head: {ref: .head.ref}, base: {ref: .base.ref}}';
+
+const MAX_OPEN_PULL_REQUEST_HEADS = 1000;
+const HEAD_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+/**
+ * Pure parse of the `OPEN_PULL_REQUEST_HEADS_JQ` stdout: one JSON object per
+ * line. A line that is not exactly `{number, head: {ref}, base: {ref}}` with
+ * well-formed names makes the whole answer unavailable, never a shorter list.
+ */
+export function parseOpenPullRequestHeads(stdout: string): ListOpenPullRequestHeadsResult {
+  const unreadable: ListOpenPullRequestHeadsResult = {
+    outcome: 'unavailable',
+    reason: 'gh api pulls returned an unreadable answer',
+  };
+  const seen = new Set<number>();
+  const pullRequests: OpenPullRequestHeadSummary[] = [];
+  for (const line of stdout.split('\n')) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return unreadable;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return unreadable;
+    }
+    const record = parsed as Record<string, unknown>;
+    const head = record.head as Record<string, unknown> | null | undefined;
+    const base = record.base as Record<string, unknown> | null | undefined;
+    const number = parseSafeInteger(record.number);
+    const headRef = head !== null && typeof head === 'object' ? head.ref : undefined;
+    const baseRef = base !== null && typeof base === 'object' ? base.ref : undefined;
+    if (
+      number === null ||
+      typeof headRef !== 'string' ||
+      typeof baseRef !== 'string' ||
+      !HEAD_REF_PATTERN.test(headRef) ||
+      !HEAD_REF_PATTERN.test(baseRef)
+    ) {
+      return unreadable;
+    }
+    if (!seen.has(number)) {
+      seen.add(number);
+      pullRequests.push({ number, headRef, baseRef });
+    }
+    if (pullRequests.length > MAX_OPEN_PULL_REQUEST_HEADS) {
+      return { outcome: 'unavailable', reason: 'too many open pull requests' };
+    }
+  }
+  return { outcome: 'listed', pullRequests };
+}
 
 const UNAVAILABLE_UNREADABLE_LIST: ListOpenPullRequestsByBaseResult = {
   outcome: 'unavailable',
@@ -863,6 +943,274 @@ const CONTEXT_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: CommitContextUna
   'too-large': 'context-too-large',
 };
 
+// --- Base-branch CI state (AB-TP6A2) -----------------------------------------
+
+/** Pagination pages above this are never read again: the answer stays partial. */
+export const MAX_BASE_CI_PAGES = 10;
+
+/** The required-checks list is bounded to `1..MAX_REQUIRED_BASE_CHECKS` entries. */
+export const MAX_REQUIRED_BASE_CHECKS = 256;
+
+/** The GraphQL query: one page of one base branch's head-commit check rollup. */
+export const BASE_BRANCH_CI_QUERY = `query($owner: String!, $repo: String!, $qualifiedName: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $qualifiedName) {
+      target {
+        ... on Commit {
+          oid
+          statusCheckRollup {
+            contexts(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                __typename
+                ... on CheckRun { name status conclusion }
+                ... on StatusContext { context state }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+const BRANCH_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: BaseBranchCiUnavailableReason } = {
+  'timed-out': 'ci-timed-out',
+  failed: 'ci-failed',
+  'too-large': 'ci-too-large',
+};
+
+const RESERVED_OWN_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * A plain record with no reserved own key (`__proto__`, `constructor`,
+ * `prototype`) and no symbol, accessor or non-enumerable key. The snapshot
+ * preserves reserved keys, so they are rejected here explicitly. Cost: one
+ * bounded copy plus three `hasOwn` checks.
+ */
+function plainRecordWithoutReservedKeys(value: unknown): Record<string, unknown> | null {
+  const record = snapshotPlainDataRecord(value);
+  if (record === null) {
+    return null;
+  }
+  for (const key of RESERVED_OWN_KEYS) {
+    if (Object.hasOwn(record, key)) {
+      return null;
+    }
+  }
+  return record;
+}
+
+/** Mutable fold state carried across the pages of one base-branch CI read. */
+export interface BaseBranchCiFoldState {
+  hasRed: boolean;
+  hasPending: boolean;
+  readonly greenChecks: Set<string>;
+  /** The head SHA seen so far, `null` before the first page's commit. */
+  headSha: string | null;
+}
+
+export function emptyBaseBranchCiFoldState(): BaseBranchCiFoldState {
+  return { hasRed: false, hasPending: false, greenChecks: new Set<string>(), headSha: null };
+}
+
+/** One page's outcome for the base-branch CI fold. */
+export type BaseBranchCiPageOutcome =
+  | { readonly kind: 'folded'; readonly hasMore: boolean; readonly endCursor: string | null }
+  /** Page 0 only: the rollup is `null`, so the state is pending. */
+  | { readonly kind: 'rollup-null' }
+  /** Page 0 only: the base branch has no ref. */
+  | { readonly kind: 'not-found' }
+  /** Page > 0 only: the ref disappeared mid-pagination. */
+  | { readonly kind: 'partial' }
+  | { readonly kind: 'fail'; readonly reason: 'unreadable-ci' };
+
+const UNREADABLE_PAGE: BaseBranchCiPageOutcome = { kind: 'fail', reason: 'unreadable-ci' };
+
+/** The strict `pageInfo` read: a boolean `hasNextPage` and a cursor that is a
+ * non-empty string when there is a next page, `null` only when there is not.
+ * A next page without a usable cursor is `'partial'`, never unreadable. */
+function baseCiPageCursor(
+  pageInfo: unknown,
+): { hasMore: boolean; endCursor: string | null } | 'partial' | null {
+  const info = plainRecordWithoutReservedKeys(pageInfo);
+  if (info === null || !Object.hasOwn(info, 'hasNextPage') || !Object.hasOwn(info, 'endCursor')) {
+    return null;
+  }
+  if (typeof info.hasNextPage !== 'boolean') {
+    return null;
+  }
+  if (typeof info.endCursor === 'string' && info.endCursor.length > 0) {
+    return { hasMore: info.hasNextPage, endCursor: info.endCursor };
+  }
+  if (info.endCursor === null) {
+    return info.hasNextPage ? 'partial' : { hasMore: false, endCursor: null };
+  }
+  return null;
+}
+
+const IN_FLIGHT_CHECK_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']);
+
+/** Fold one required CheckRun node into the state; `false` when unreadable. */
+function foldCheckRunNode(record: Record<string, unknown>, state: BaseBranchCiFoldState, requiredSet: ReadonlySet<string>): boolean {
+  const name = record.name;
+  const status = record.status;
+  const conclusion = record.conclusion;
+  if (typeof name !== 'string' || typeof status !== 'string' || !(conclusion === null || typeof conclusion === 'string')) {
+    return false;
+  }
+  if (!requiredSet.has(name)) {
+    return true;
+  }
+  if (status !== 'COMPLETED') {
+    // A known in-flight status with no conclusion is pending; an unknown
+    // status, or an in-flight status that already carries a conclusion, is an
+    // inconsistent read and is unreadable rather than a downgrade of a result.
+    if (conclusion !== null || !IN_FLIGHT_CHECK_STATUSES.has(status)) {
+      return false;
+    }
+    state.hasPending = true;
+    return true;
+  }
+  if (conclusion === 'SKIPPED' || conclusion === 'NEUTRAL') {
+    return true;
+  }
+  if (conclusion === 'FAILURE' || conclusion === 'CANCELLED' || conclusion === 'TIMED_OUT') {
+    state.hasRed = true;
+    return true;
+  }
+  if (conclusion === 'SUCCESS') {
+    state.greenChecks.add(name);
+    return true;
+  }
+  return false;
+}
+
+/** Fold one required StatusContext node into the state; `false` when unreadable. */
+function foldStatusContextNode(record: Record<string, unknown>, state: BaseBranchCiFoldState, requiredSet: ReadonlySet<string>): boolean {
+  const context = record.context;
+  const rollupState = record.state;
+  if (typeof context !== 'string' || typeof rollupState !== 'string') {
+    return false;
+  }
+  if (!requiredSet.has(context)) {
+    return true;
+  }
+  if (rollupState === 'FAILURE' || rollupState === 'ERROR') {
+    state.hasRed = true;
+    return true;
+  }
+  if (rollupState === 'PENDING' || rollupState === 'EXPECTED') {
+    state.hasPending = true;
+    return true;
+  }
+  if (rollupState === 'SUCCESS') {
+    state.greenChecks.add(context);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The pure fold of one GraphQL page of the base-branch CI read. `page` is the
+ * raw parsed JSON value: it is screened through `snapshotPlainData` (so a
+ * Proxy, a getter, a symbol key, a sparse or oversized array is refused) and
+ * every nested object is checked for reserved own keys before any field is
+ * read. Cost: one bounded snapshot plus O(nodes) exact-key reads, all under
+ * the snapshot's node bound.
+ */
+export function foldBaseBranchCiPage(
+  page: unknown,
+  isProxy: IsProxy,
+  requiredSet: ReadonlySet<string>,
+  pageIndex: number,
+  state: BaseBranchCiFoldState,
+): BaseBranchCiPageOutcome {
+  const snapped = snapshotPlainData(page, isProxy);
+  if (!snapped.ok) {
+    return UNREADABLE_PAGE;
+  }
+  const root = plainRecordWithoutReservedKeys(snapped.value);
+  if (root === null) {
+    return UNREADABLE_PAGE;
+  }
+  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
+    return UNREADABLE_PAGE;
+  }
+  const data = plainRecordWithoutReservedKeys(root.data);
+  if (data === null) {
+    return UNREADABLE_PAGE;
+  }
+  const repository = plainRecordWithoutReservedKeys(data.repository);
+  if (repository === null) {
+    return UNREADABLE_PAGE;
+  }
+  const rawRef = Object.hasOwn(repository, 'ref') ? repository.ref : undefined;
+  if (rawRef === undefined || rawRef === null) {
+    return pageIndex === 0 ? { kind: 'not-found' } : { kind: 'partial' };
+  }
+  const ref = plainRecordWithoutReservedKeys(rawRef);
+  if (ref === null) {
+    return UNREADABLE_PAGE;
+  }
+  const target = plainRecordWithoutReservedKeys(ref.target);
+  if (target === null) {
+    return UNREADABLE_PAGE;
+  }
+  const oid = target.oid;
+  if (typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid)) {
+    return UNREADABLE_PAGE;
+  }
+  if (state.headSha === null) {
+    state.headSha = oid;
+  } else if (state.headSha !== oid) {
+    return UNREADABLE_PAGE;
+  }
+  if (Object.hasOwn(target, 'statusCheckRollup') && target.statusCheckRollup === null) {
+    return pageIndex === 0 ? { kind: 'rollup-null' } : UNREADABLE_PAGE;
+  }
+  const rollup = plainRecordWithoutReservedKeys(target.statusCheckRollup);
+  if (rollup === null) {
+    return UNREADABLE_PAGE;
+  }
+  const contexts = plainRecordWithoutReservedKeys(rollup.contexts);
+  if (contexts === null) {
+    return UNREADABLE_PAGE;
+  }
+  const nodes = contexts.nodes;
+  if (!Array.isArray(nodes)) {
+    return UNREADABLE_PAGE;
+  }
+  for (const node of nodes) {
+    if (plainRecordWithoutReservedKeys(node) === null) {
+      return UNREADABLE_PAGE;
+    }
+    const typename = (node as Record<string, unknown>).__typename;
+    if (typeof typename !== 'string') {
+      return UNREADABLE_PAGE;
+    }
+    if (typename === 'CheckRun') {
+      const record = readExactPlainRecord(node, ['__typename', 'name', 'status', 'conclusion']);
+      if (record === null || !foldCheckRunNode(record, state, requiredSet)) {
+        return UNREADABLE_PAGE;
+      }
+    } else if (typename === 'StatusContext') {
+      const record = readExactPlainRecord(node, ['__typename', 'context', 'state']);
+      if (record === null || !foldStatusContextNode(record, state, requiredSet)) {
+        return UNREADABLE_PAGE;
+      }
+    }
+  }
+  const cursor = baseCiPageCursor(contexts.pageInfo);
+  if (cursor === null) {
+    return UNREADABLE_PAGE;
+  }
+  if (cursor === 'partial') {
+    return { kind: 'partial' };
+  }
+  return { kind: 'folded', hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
 function isPlainDataRequest(request: unknown): request is Record<string, unknown> {
   if (typeof request !== 'object' || request === null || Array.isArray(request)) {
     return false;
@@ -993,6 +1341,192 @@ export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestCha
   return { outcome: 'found', files: [...paths].sort(compareCodeUnits) };
 }
 
+// The port's declared bound on one merged-PR listing, re-exported here so callers
+// importing the adapter see the same value the port validates against.
+export { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
+
+/** Pagination pages above this are never read again: the answer stays partial (PV6-1). */
+export const MAX_MERGED_PULL_REQUESTS_PAGES = 5;
+
+/** The GraphQL query: one page of a repository's merged pull requests. */
+export const MERGED_PULL_REQUESTS_QUERY = `query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: MERGED, first: 100, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number headRefName title mergedAt }
+    }
+  }
+}`;
+
+/** A screened title: secret-shaped titles are replaced wholesale, never echoed. */
+export const WITHHELD_TITLE = 'title withheld';
+
+/** Titles above this UTF-8 byte count are truncated on a code-point boundary (PV6-1). */
+export const MERGED_PULL_REQUEST_TITLE_BYTES = 200;
+
+/** A head branch name above this UTF-8 byte count is unreadable, never truncated. */
+export const MERGED_PULL_REQUEST_HEAD_REF_BYTES = 256;
+
+const MERGED_TRANSPORT: { readonly [Key in GraphqlStdoutKind]: MergedPullRequestUnavailableReason } = {
+  'timed-out': 'timed-out',
+  failed: 'forge-failed',
+  'too-large': 'too-large',
+};
+
+/** The pure parse of one page of the merged-PR listing (PV6-1). */
+export type MergedPullRequestsPageParse =
+  | {
+      readonly kind: 'page';
+      readonly pullRequests: readonly MergedPullRequestSummary[];
+      readonly hasMore: boolean;
+      readonly endCursor: string | null;
+    }
+  | { readonly kind: 'fail'; readonly reason: MergedPullRequestUnavailableReason };
+
+const UNREADABLE_PULL_REQUESTS_PAGE: MergedPullRequestsPageParse = {
+  kind: 'fail',
+  reason: 'unreadable-pull-requests',
+};
+
+/** Truncate a string to at most `maxBytes` UTF-8 bytes, never splitting a code point. */
+export function capUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return text;
+  }
+  const encoded = Buffer.from(text, 'utf8');
+  let end = maxBytes;
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return encoded.subarray(0, end).toString('utf8');
+}
+
+/** True when a string matches containsSecretShape or any LANE_DIFF_SECRET_PATTERNS regex. */
+function isSecretShapedText(value: string): boolean {
+  return (
+    containsSecretShape(value) || LANE_DIFF_SECRET_PATTERNS.some((entry) => entry.regex.test(value))
+  );
+}
+
+/** One merged pull request node's screened summary; null when the node is malformed. */
+function parseMergedPullRequestNode(node: unknown): MergedPullRequestSummary | null {
+  const record = plainRecordWithoutReservedKeys(node);
+  if (record === null) {
+    return null;
+  }
+  for (const required of ['number', 'headRefName', 'title', 'mergedAt']) {
+    if (!Object.hasOwn(record, required)) {
+      return null;
+    }
+  }
+  const number = parseSafeInteger(record['number']);
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER) {
+    return null;
+  }
+  const headRefName = record['headRefName'];
+  if (
+    typeof headRefName !== 'string' ||
+    headRefName.length === 0 ||
+    utf8ByteLength(headRefName) > MERGED_PULL_REQUEST_HEAD_REF_BYTES ||
+    !isPlainUtf8Text(headRefName) ||
+    isSecretShapedText(headRefName)
+  ) {
+    return null;
+  }
+  const rawTitle = record['title'];
+  if (typeof rawTitle !== 'string' || !isPlainUtf8Text(rawTitle)) {
+    return null;
+  }
+  const mergedAtIso = parseTimestamp(record['mergedAt']);
+  if (typeof mergedAtIso !== 'string') {
+    return null;
+  }
+  return {
+    number,
+    headRef: headRefName,
+    title: isSecretShapedText(rawTitle) ? WITHHELD_TITLE : capTitleAtTokenBoundary(rawTitle),
+    mergedAtIso,
+  };
+}
+
+/**
+ * Caps a title to the byte bound without leaving a half token at the cut: when
+ * the cut falls inside a token (the next character continues it), the partial
+ * trailing token is dropped, so end-of-string never looks like a token end.
+ */
+function capTitleAtTokenBoundary(rawTitle: string): string {
+  const capped = capUtf8Bytes(rawTitle, MERGED_PULL_REQUEST_TITLE_BYTES);
+  if (capped.length === rawTitle.length) {
+    return capped;
+  }
+  const next = rawTitle.slice(capped.length);
+  if (!/^[\p{L}\p{N}._-]/u.test(next)) {
+    return capped;
+  }
+  return capped.replace(/[\p{L}\p{N}._-]+$/u, '');
+}
+
+function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/** Plain bounded text: no control character, no C1, no line/paragraph separator or bidi isolate. */
+function isPlainUtf8Text(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codePoint = value.codePointAt(index);
+    if (codePoint !== undefined && (codePoint < 0x20 || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The pure parse of one GraphQL page of the merged-PR listing: every node is
+ * a plain record with a positive integer `number`, a bounded non-secret
+ * `headRefName`, a control-character-free `title` (secret-shaped titles are
+ * withheld and every title is capped) and a parseable `mergedAt`; one bad
+ * node makes the whole page unreadable, never a shorter list. The strict
+ * `pageInfo` read decides `hasMore`/`endCursor`.
+ */
+export function parseMergedPullRequestsPage(stdout: unknown): MergedPullRequestsPageParse {
+  const root = jsonRecord(stdout);
+  if (root === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const data = plainRecordWithoutReservedKeys(root.data);
+  if (data === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const repository = plainRecordWithoutReservedKeys(data.repository);
+  if (repository === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const connection = plainRecordWithoutReservedKeys(repository.pullRequests);
+  if (connection === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  if (!isPlainArray(connection.nodes)) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  const pullRequests: MergedPullRequestSummary[] = [];
+  for (const node of connection.nodes as readonly unknown[]) {
+    const summary = parseMergedPullRequestNode(node);
+    if (summary === null) {
+      return UNREADABLE_PULL_REQUESTS_PAGE;
+    }
+    pullRequests.push(summary);
+  }
+  const cursor = pageCursor(connection.pageInfo);
+  if (cursor === null) {
+    return UNREADABLE_PULL_REQUESTS_PAGE;
+  }
+  return { kind: 'page', pullRequests, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
 export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   private readonly owner?: string;
   private readonly repo?: string;
@@ -1100,6 +1634,127 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return parseOpenPullRequests(gh.stdout, base);
     } catch {
       return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+    }
+  }
+
+  async listOpenPullRequestHeads(request: ListOpenPullRequestHeadsRequest): Promise<ListOpenPullRequestHeadsResult> {
+    try {
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge read is not configured' };
+      }
+      const repository = request.repository ?? { owner: this.owner, repo: this.repo };
+      if (!isValidRepository(repository)) {
+        return { outcome: 'unavailable', reason: 'forge repository is not configured or not valid' };
+      }
+      const args = [
+        'api',
+        '--paginate',
+        `repos/${repository.owner}/${repository.repo}/pulls?state=open&per_page=100`,
+        '--jq',
+        OPEN_PULL_REQUEST_HEADS_JQ,
+      ];
+      const raced = await this.runGhWithinDeadline(args, request.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: READ_TIMED_OUT };
+      }
+      if (raced.kind === 'failed') {
+        return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+      }
+      const gh = raced.gh;
+      if (gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: `gh api pulls failed (exit ${gh.exitCode})` };
+      }
+      if (typeof gh.stdout !== 'string' || Buffer.byteLength(gh.stdout, 'utf8') > READ_MAX_STDOUT_BYTES) {
+        return { outcome: 'unavailable', reason: 'gh api pulls output too large' };
+      }
+      return parseOpenPullRequestHeads(gh.stdout);
+    } catch {
+      return { outcome: 'unavailable', reason: 'gh api pulls could not complete' };
+    }
+  }
+
+  /**
+   * The read-only merged-PR listing (PV6-1): one fully paginated read-only
+   * GraphQL query per call, `-f` for every variable, never a mutating flag.
+   * The whole answer is bounded (`MAX_MERGED_PULL_REQUESTS` pull requests
+   * across at most `MAX_MERGED_PULL_REQUESTS_PAGES` pages); a truncated,
+   * oversized, malformed or failed answer is unavailable, never a shorter
+   * list, and every title is screened before it leaves the adapter.
+   */
+  async listMergedPullRequests(request: ListMergedPullRequestsRequest): Promise<ListMergedPullRequestsResult> {
+    try {
+      if (!isPlainDataRequest(request)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const limit = request.limit ?? MAX_MERGED_PULL_REQUESTS;
+      if (
+        typeof limit !== 'number' ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_MERGED_PULL_REQUESTS
+      ) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const timeoutMs = request.timeoutMs;
+      if (timeoutMs !== undefined) {
+        if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+          return { outcome: 'unavailable', reason: 'invalid-request' };
+        }
+        if (timeoutMs <= 0) {
+          return { outcome: 'unavailable', reason: 'timed-out' };
+        }
+      }
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const repository = request.repository ?? { owner: this.owner, repo: this.repo };
+      if (!isValidRepository(repository)) {
+        return { outcome: 'unavailable', reason: 'invalid-repository' };
+      }
+      const deadlineMs = this.readDeadlineMs(timeoutMs);
+      const pullRequests: MergedPullRequestSummary[] = [];
+      const seen = new Set<number>();
+      let cursor: string | null = null;
+      for (let pageIndex = 0; pageIndex < MAX_MERGED_PULL_REQUESTS_PAGES; pageIndex += 1) {
+        const args = graphqlPageArgs(MERGED_PULL_REQUESTS_QUERY, repository.owner, repository.repo, [], cursor);
+        const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+        if (fetched.kind !== 'stdout') {
+          return { outcome: 'unavailable', reason: MERGED_TRANSPORT[fetched.kind] };
+        }
+        const page = parseMergedPullRequestsPage(fetched.stdout);
+        if (page.kind === 'fail') {
+          return { outcome: 'unavailable', reason: page.reason };
+        }
+        for (const summary of page.pullRequests) {
+          if (!seen.has(summary.number)) {
+            seen.add(summary.number);
+            pullRequests.push(summary);
+          }
+        }
+        if (!page.hasMore) {
+          // A complete answer larger than the requested cap is a truncated
+          // result: the forge holds more than the cap allows, so a bounded
+          // shorter list would be a silent truncation — unavailable, never a
+          // slice of the truth.
+          if (pullRequests.length > limit) {
+            return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+          }
+          return {
+            outcome: 'listed',
+            pullRequests: pullRequests.sort((left, right) => left.number - right.number),
+          };
+        }
+        if (pullRequests.length >= limit) {
+          return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        if (pageIndex + 1 >= MAX_MERGED_PULL_REQUESTS_PAGES || page.endCursor === null) {
+          return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        cursor = page.endCursor;
+      }
+      return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
     }
   }
 
@@ -1237,6 +1892,143 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     } catch {
       return { outcome: 'unavailable', reason: 'invalid-request' };
     }
+  }
+
+  /**
+   * The folded CI state of one base branch's head commit (AB-TP6A2): the
+   * request is screened through the plain-data snapshot, then up to
+   * `MAX_BASE_CI_PAGES` GraphQL pages are read and folded. Only `red` holds
+   * dispatch upstream; a partial or unreadable answer is unavailable, never a
+   * guessed state. Mutates nothing.
+   */
+  async readBaseBranchCiState(request: ReadBaseBranchCiStateRequest): Promise<ReadBaseBranchCiStateResult> {
+    if (this.runGh === undefined) {
+      return { outcome: 'unavailable', reason: 'forge-not-configured' };
+    }
+    const snappedRequest = snapshotPlainData(request, types.isProxy);
+    if (!snappedRequest.ok) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requestRecord = readPlainRecordWithOptionalKeys(
+      snappedRequest.value,
+      ['baseBranch', 'requiredChecks'],
+      ['repository', 'timeoutMs'],
+    );
+    if (requestRecord === null) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const baseBranch = parseBaseBranch(requestRecord.baseBranch);
+    if (baseBranch === undefined) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requiredChecks = requestRecord.requiredChecks;
+    if (
+      !Array.isArray(requiredChecks) ||
+      requiredChecks.length < 1 ||
+      requiredChecks.length > MAX_REQUIRED_BASE_CHECKS
+    ) {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+    const requiredSet = new Set<string>();
+    for (const required of requiredChecks) {
+      if (typeof required !== 'string' || required.length === 0) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      requiredSet.add(required);
+    }
+    let timeoutMs: number | undefined;
+    const requestedTimeoutMs = requestRecord.timeoutMs;
+    if (requestedTimeoutMs !== undefined) {
+      if (typeof requestedTimeoutMs !== 'number' || !Number.isFinite(requestedTimeoutMs)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      if (!Number.isInteger(requestedTimeoutMs)) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      if (requestedTimeoutMs <= 0) {
+        return { outcome: 'unavailable', reason: 'ci-timed-out' };
+      }
+      timeoutMs = requestedTimeoutMs;
+    }
+    let repository: { readonly owner?: unknown; readonly repo?: unknown };
+    if (requestRecord.repository !== undefined) {
+      const repositoryRecord = readExactPlainRecord(requestRecord.repository, ['owner', 'repo']);
+      if (repositoryRecord === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      repository = repositoryRecord;
+    } else {
+      repository = { owner: this.owner, repo: this.repo };
+      if (repository.owner === undefined || repository.repo === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+    }
+    if (!isValidRepository(repository)) {
+      return { outcome: 'unavailable', reason: 'invalid-repository' };
+    }
+    const deadlineMs = this.readDeadlineMs(timeoutMs);
+    const foldState = emptyBaseBranchCiFoldState();
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < MAX_BASE_CI_PAGES; pageIndex += 1) {
+      const args = graphqlPageArgs(
+        BASE_BRANCH_CI_QUERY,
+        String(repository.owner),
+        String(repository.repo),
+        [['-f', `qualifiedName=refs/heads/${baseBranch}`]],
+        cursor,
+      );
+      const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+      if (fetched.kind !== 'stdout') {
+        return { outcome: 'unavailable', reason: BRANCH_TRANSPORT[fetched.kind] };
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fetched.stdout);
+      } catch {
+        return { outcome: 'unavailable', reason: 'unreadable-ci' };
+      }
+      const page = foldBaseBranchCiPage(parsed, types.isProxy, requiredSet, pageIndex, foldState);
+      if (page.kind === 'fail') {
+        return { outcome: 'unavailable', reason: page.reason };
+      }
+      if (page.kind === 'not-found') {
+        return { outcome: 'not-found' };
+      }
+      if (page.kind === 'partial') {
+        return { outcome: 'unavailable', reason: 'partial-ci' };
+      }
+      if (page.kind === 'rollup-null') {
+        return { outcome: 'found', baseBranch, headSha: foldState.headSha as string, state: 'pending' };
+      }
+      if (!page.hasMore) {
+        return this.foldedBaseBranchCiState(baseBranch, foldState, requiredSet);
+      }
+      if (page.endCursor === null) {
+        return { outcome: 'unavailable', reason: 'partial-ci' };
+      }
+      cursor = page.endCursor;
+    }
+    return { outcome: 'unavailable', reason: 'partial-ci' };
+  }
+
+  /** Fold the accumulated pages into one state: red, else pending, else green
+   * only when every required check was seen successful. */
+  private foldedBaseBranchCiState(
+    baseBranch: string,
+    foldState: BaseBranchCiFoldState,
+    requiredSet: ReadonlySet<string>,
+  ): ReadBaseBranchCiStateResult {
+    const headSha = foldState.headSha;
+    if (headSha === null) {
+      return { outcome: 'unavailable', reason: 'unreadable-ci' };
+    }
+    if (foldState.hasRed) {
+      return { outcome: 'found', baseBranch, headSha, state: 'red' };
+    }
+    if (foldState.hasPending || foldState.greenChecks.size !== requiredSet.size) {
+      return { outcome: 'found', baseBranch, headSha, state: 'pending' };
+    }
+    return { outcome: 'found', baseBranch, headSha, state: 'green' };
   }
 
   /**

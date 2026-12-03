@@ -773,6 +773,8 @@ describe('runDoctor', () => {
         line.check !== 'auto-merge' &&
         line.check !== 'notifications' &&
         line.check !== 'gate-slot' &&
+        line.check !== 'worktree-gc' &&
+        line.check !== 'seat-chains' &&
         line.check !== 'runner-optional' &&
         line.check !== 'runner-rank' &&
         line.check !== 'runner-availability',
@@ -2090,6 +2092,7 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'runner-availability:PASS',
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
+      'gate-toolchain:UNKNOWN',
       // The runner host's opencode server answer is not gated by the canary
       // (that is SHP1b); it is a host line for `main` and follows the slots.
       'server-answers:PASS',
@@ -2632,5 +2635,66 @@ describe('runDoctor refused ssh alias (SD6c3)', () => {
     expect(detailOf(lines, 'main', 'login-shell')?.status).toBe('UNKNOWN');
     expect(argvs.some((argv) => argv.some((word) => word.includes('evil')))).toBe(false);
     expect(JSON.stringify(lines)).not.toContain('evil');
+  });
+});
+
+describe('runDoctor configuration health (PF4)', () => {
+  const seat = (id: string, extra: Partial<SeatModel> = {}): SeatModel => ({
+    id,
+    tool: 'opencode',
+    model: `acme/${id}`,
+    roles: ['implementer'],
+    costClass: 'paid',
+    ...extra,
+  });
+  const v2 = (model: FleetInstallationModel): DoctorableInstallation => ({
+    ...loadedResult(model),
+    installation: { schemaVersion: 2 },
+  });
+  const healthLines = (lines: readonly DoctorLine[]) =>
+    lines.filter((line) => line.check === 'seat-chains' || line.check === 'worktree-gc');
+  const withReaper = { conductor: { enabled: true, reaper: { enabled: true } } } as unknown as FleetInstallationModel['policy'];
+
+  it('prints nothing for healthy chains and an enabled reaper', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a')], tools: ['opencode'] }),
+      chains: { implementer: [{ seatId: 'a' }] },
+      policy: withReaper,
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    expect(healthLines(await collect(v2(model), probes))).toEqual([]);
+  });
+
+  it('warns without failing the exit code when a chain keeps an unhealthy seat and the reaper is absent', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a'), seat('b', { health: 'unhealthy' })], tools: ['opencode'] }),
+      chains: { fix: [{ seatId: 'a' }, { seatId: 'b' }] },
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    const lines = healthLines(await collect(v2(model), probes));
+    expect(lines.map((line) => [line.check, line.status])).toEqual([
+      ['seat-chains', 'PASS'],
+      ['worktree-gc', 'PASS'],
+    ]);
+    expect(lines[0]?.detail).toContain('warning: chains.fix: unavailable seat b(unhealthy)');
+    expect(lines[1]?.detail).toContain('worktree GC is off');
+  });
+
+  it('fails when no seat of a chain is usable', async () => {
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [seat('a', { health: 'unhealthy' })], tools: ['opencode'] }),
+      chains: { implementer: [{ seatId: 'a' }] },
+      policy: withReaper,
+    } as FleetInstallationModel;
+    const { probes } = fakeProbes();
+    const lines = healthLines(await collect(v2(model), probes));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ status: 'FAIL', check: 'seat-chains' });
+  });
+
+  it('reports nothing for a v1 installation', async () => {
+    const { probes } = fakeProbes();
+    const result: DoctorableInstallation = { ...loadedResult(sampleModel()), installation: { schemaVersion: 1 } };
+    expect(healthLines(await collect(result, probes))).toEqual([]);
   });
 });

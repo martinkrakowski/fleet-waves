@@ -18,6 +18,7 @@ import { promisify, types } from 'node:util';
 import type { SeatModel } from '@fleet/installation';
 import { BUILT_IN_TOOLS, type ToolId } from '@fleet/tooling';
 
+import { probeGateToolchain, type GateToolchainProbeResult } from './gate-toolchain.js';
 import { GH_BINARY_CANDIDATES, hasGhTokenEnv, type GhAuthObservation } from './gh-binary.js';
 import { sshRemoteArgv } from './ssh-remote.js';
 import type {
@@ -961,6 +962,10 @@ export function createNodeDoctorProbes(deps: NodeDoctorProbesDeps = {}): DoctorP
       } catch {
         return undefined;
       }
+    },
+
+    async gateToolchain(host, toolchainRoot): Promise<GateToolchainProbeResult> {
+      return probeGateToolchain(host, toolchainRoot, sshExecutor, { timeoutMs });
     },
 
     async serverProbe(host, port): Promise<ServerProbeResult> {

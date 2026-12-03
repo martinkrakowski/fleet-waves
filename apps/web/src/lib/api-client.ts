@@ -23,8 +23,10 @@ import {
 } from "./api/conductor-passes";
 import { createCoordinationReaders, type CoordinationReaders } from "./api/coordination";
 import { createEvidenceReaders, type EvidenceReaders } from "./api/evidence";
+import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orchestrators";
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
 import { createRunReaders, type RunReaders } from "./api/runs";
+import { createSeatReaders, type SeatReaders } from "./api/seats";
 import { createWorkOrderReaders, type WorkOrderReaders } from "./api/work-orders";
 
 export { NOT_IMPLEMENTED_STATUS } from "./api/transport";
@@ -50,7 +52,9 @@ export type FleetWebApiClient = WorkOrderReaders &
   CoordinationReaders &
   ConductorPassReaders &
   ProjectReaders &
-  RunReaders;
+  RunReaders &
+  OrchestratorReaders &
+  SeatReaders;
 
 export function readWebClientApiToken(tokenFile?: string): string | null {
   if (typeof window !== "undefined") {
@@ -113,5 +117,7 @@ export function createFleetWebApiClient(
     ...createConductorPassReaders(read),
     ...createProjectReaders(read),
     ...createRunReaders(read),
+    ...createOrchestratorReaders(read),
+    ...createSeatReaders(read),
   };
 }

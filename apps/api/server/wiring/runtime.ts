@@ -277,6 +277,7 @@ const WATCHED = [
   "reservations.json",
   "project-profiles.json",
   "owner-questions.json",
+  "owner-items.json",
   "orchestrators.json",
 ];
 
@@ -696,6 +697,12 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     projectProfile: {
       inspect: async (request) => operator.inspectProjectProfile.execute(request),
       record: async (request) => operator.recordProjectProbe.execute(request),
+    },
+    // The owner to-do read model reads owner items and questions through the
+    // operator context's list use cases, never the repositories directly.
+    ownerItemsRead: {
+      listOwnerItems: (request) => operator.listOwnerItems.listOwnerItems(request),
+      listOwnerQuestions: (request) => operator.listOwnerQuestions.listOwnerQuestions(request),
     },
     acceptedReceiptByHead,
   };

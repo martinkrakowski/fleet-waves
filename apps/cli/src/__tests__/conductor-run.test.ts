@@ -44,7 +44,7 @@ import {
   sanitizeAdmissionBlockersForOutput,
 } from '../conductor.js';
 import type { ChangeWakeReader } from '../conductor-wake.js';
-import { buildLiveConductorDriver, type ConductorDriver } from '../conductor-wiring.js';
+import { buildLiveConductorDriver, laneRunnerCandidateHosts, type ConductorDriver } from '../conductor-wiring.js';
 import { RunnerTunnelAdapter, type TunnelChild } from '../runner-tunnel.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -409,6 +409,37 @@ describe('conductor run live loop (K7-7)', () => {
     expect(fake.releaseCalls).toHaveLength(1);
     expect(delays).toHaveLength(0);
     expect(parseDocument(result.stdout)).toMatchObject({ pass: 1, outcome: 'completed' });
+  });
+
+  it('prints one installation-untrusted attention line per pass while the file is refused as untrusted (PF4)', async () => {
+    const dir = tempStateDir();
+    const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
+    const controller = new AbortController();
+    const result = await runConductor(runtimeOf(dir), ['run', '--live'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+      checkInstallationTrust: () => 'untrusted',
+      stopSignal: controller.signal,
+      sleep: recorderSleep([], 2, controller),
+    });
+    const lines = result.stdout.filter((line) => line.includes('installation-untrusted'));
+    expect(fake.passCalls.length).toBeGreaterThanOrEqual(2);
+    expect(lines).toEqual(Array(fake.passCalls.length).fill('{"attention":"installation-untrusted"}\n'));
+  });
+
+  it('prints no trust line for a trusted, unknown or throwing check (PF4)', async () => {
+    for (const check of [() => 'trusted' as const, () => 'unknown' as const, () => { throw new Error('boom'); }]) {
+      const dir = tempStateDir();
+      const fake = makeFakeDriver({ enabled: true, passes: [completedPass()] });
+      const result = await runConductor(runtimeOf(dir), ['run', '--live', '--once'], {
+        stateDir: dir,
+        buildDriver: () => fake.driver,
+        checkInstallationTrust: check,
+        sleep: async () => undefined,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout.join('')).not.toContain('installation-untrusted');
+    }
   });
 
   it('polls with back-off to the 2-minute cap and releases on the stop signal', async () => {
@@ -1760,6 +1791,48 @@ describe('the live wiring reaches no host in tests (K7-7)', () => {
     // The pass took the driver lease, so releasing releases exactly it.
     expect(await driver.pass.releaseLeases({ holderId: HOLDER, nowIso: NOW })).toEqual({ released: 1 });
     expect(driver.policy.enabled).toBe(false);
+  });
+});
+
+describe('laneRunnerCandidateHosts passes runner rank and availability only when present (AB-TP3B)', () => {
+  function installationWith(runner: Record<string, unknown>): FleetInstallation {
+    return {
+      schemaVersion: 2,
+      hosts: {
+        local: {
+          transport: 'local',
+          worktreeRoot: '/tmp/fleet-k7-worktrees',
+          roles: ['lane-runner'],
+          runner: runner as never,
+        },
+      },
+      forge: FORGE_NONE,
+    } as unknown as FleetInstallation;
+  }
+
+  it('passes host.runner.rank and host.runner.availability through when present', () => {
+    const candidates = laneRunnerCandidateHosts(
+      installationWith({ kind: 'opencode', port: 46000, rank: 7, availability: 'draining' }),
+    );
+    expect(candidates).toHaveLength(1);
+    expect(candidates?.[0]).toMatchObject({ name: 'local', rank: 7, availability: 'draining' });
+  });
+
+  it('omits the rank and availability keys when the installation declares neither', () => {
+    const candidates = laneRunnerCandidateHosts(
+      installationWith({ kind: 'opencode', port: 46000 }),
+    );
+    expect(candidates).toHaveLength(1);
+    const first = candidates?.[0] as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(first, 'rank')).toBe(false);
+    expect(Object.hasOwn(first, 'availability')).toBe(false);
+  });
+
+  it('returns undefined for a non-v2 installation (legacy path)', () => {
+    expect(
+      laneRunnerCandidateHosts({ schemaVersion: 1 } as unknown as FleetInstallation),
+    ).toBeUndefined();
+    expect(laneRunnerCandidateHosts(undefined)).toBeUndefined();
   });
 });
 

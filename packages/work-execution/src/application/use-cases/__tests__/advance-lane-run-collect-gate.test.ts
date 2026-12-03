@@ -27,6 +27,7 @@ import {
   laneRunResultEntry,
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
+import { laneRunGateUnknown } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
@@ -387,7 +388,7 @@ async function makeHarness(
   options: HarnessOptions = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const stopRequests: StopAttemptRequest[] = [];
@@ -1017,7 +1018,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(hPass.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(hPass.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(await advance(hPass)).toEqual({ outcome: 'entered', state: 'brief-check' });
 
     const hFail = await makeHarness(runRecord(), [collected]);
@@ -1087,6 +1088,111 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     expect(await advance(hUnknown)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
   });
 
+  it('GC2: an unknown gate journals a code-only detail, never the free text reason', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: gate run 4 requires a stored run /home/x/secret-path alice' });
+    await advance(h);
+    const results = (await h.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results).toHaveLength(1);
+    const detail = results[0]!.kind === 'result' ? results[0]!.detail : 'wrong-kind';
+    expect(detail).toBe('prior-run-ineligible');
+    // Free text that matches no known code is never copied into the journal.
+    const h2 = await makeHarness(runRecord(), [collected]);
+    h2.setManifestVerdict('sealed');
+    await conduct(h2, 'gating', NOW);
+    h2.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: alice secret phrase' });
+    await advance(h2);
+    const results2 = (await h2.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results2[0]!.kind === 'result' ? results2[0]!.detail : null).toBe('gate-reason-unclassified');
+  });
+
+  it('GC2: a refused gate run with two stored failures is a gate-failed result and takes the fix path, not a retry', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: refused', refused: 'failures-exhausted' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-failed',
+    });
+    const results = (await h.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results[0]!.kind === 'result' ? results[0]!.detail : null).toBe('gate-failures-exhausted');
+  });
+
+  it('GC2: any other refused gate run gets gate-run-refused, which is no unknown retry and burns no budget', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Unknown: refused', refused: 'prior-run-ineligible' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-run-refused',
+    });
+    const entries = await h.runJournal.listForRun(RUN_ID);
+    expect(laneRunGateUnknown(entries, RUN_ID, HEAD12)).toMatchObject({ retry: 0, refused: true });
+    // The refusal parks (resumable, visible), never waits forever and never mints a retry.
+    expect(await advance(h)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
+    expect(h.gateRequests).toHaveLength(1);
+
+    // A resume from that park grants one more gate run.
+    const saved = await h.runRepo.get(RUN_ID);
+    const resume = new ResumeLaneRunUseCase({ runRepo: h.runRepo, runJournal: h.runJournal, newUlid: h.deps.newUlid });
+    const requested = await resume.requestResume({
+      runId: RUN_ID, via: 'cli', expectedRevision: saved?.revision, entryId: h.deps.newUlid(),
+      nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(applied.outcome).toBe('resumed');
+    h.setGateAnswer({ verdict: 'passed' });
+    const retryBuilt = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: 1,
+    });
+    if (!retryBuilt.ok) {
+      throw new Error('fixture must build a retry gate key');
+    }
+    expect(await advance(h, { nowIso: '2026-10-27T10:03:00.000Z' })).toMatchObject({
+      outcome: 'acted', step: 'gate', key: retryBuilt.key, result: 'completed', reasonCode: 'gate-passed',
+    });
+  });
+
+  it('test 8f (ASYNC-GATE): a pending gate waits without a result, and each later advance reconciles the same key until the verdict', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'pending', reason: 'gate jobs are running' });
+
+    // The act and two reconciles wait; none journals a result or runs a second gate.
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(h)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(h.gateRequests.every((request) => request.allowPending === true)).toBe(true);
+
+    h.setGateAnswer({ verdict: 'passed' });
+    expect(await advance(h)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-passed',
+    });
+    expect(await advance(h)).toEqual({ outcome: 'entered', state: 'brief-check' });
+  });
+
   it('test 8c: a congested gate run records gate-congested, waits the backoff, then retries under /retry1 and passes into brief-check', async () => {
     const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
     const harness = await makeHarness(runRecord(), [collected]);
@@ -1103,7 +1209,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-congested',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
 
     // Within the backoff the decider waits, never parks.
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-congested' });
@@ -1133,8 +1239,8 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
     // The retry's journal entries exist under /retry1: run 0 never sealed the head.
     const entries = await harness.runJournal.listForRun(RUN_ID);
@@ -1262,7 +1368,7 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       result: 'completed',
       reasonCode: 'gate-congested',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
 
     // Within the backoff the run waits.
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-congested' });
@@ -1290,8 +1396,8 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
 
     // The execution journal holds the /g1 predicate entries and run 0's are
@@ -2365,7 +2471,7 @@ describe('AdvanceLaneRunUseCase force stops release the work order (KF-36a-2)', 
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(harness.reviewRequests).toHaveLength(0);
     // No brief-check intent or result was appended: the review never started.
     const entries = await harness.runJournal.listForRun(RUN_ID);
@@ -2762,7 +2868,7 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
       result: 'completed',
       reasonCode: 'gate-passed',
     });
-    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT }]);
+    expect(harness.gateRequests).toEqual([{ attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true }]);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'brief-check' });
     expect(harness.gateRequests).toHaveLength(1);
   });
@@ -2844,8 +2950,8 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
       reasonCode: 'gate-passed',
     });
     expect(harness.gateRequests).toEqual([
-      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT },
-      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, gateRun: 1 },
+      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true },
+      { attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, allowPending: true, gateRun: 1 },
     ]);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'brief-check' });
   });

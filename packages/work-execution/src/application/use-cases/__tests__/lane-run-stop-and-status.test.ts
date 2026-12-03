@@ -182,7 +182,7 @@ interface Fixture {
 
 function fixture(): Fixture {
   const repo = new WriteCountingRunRepository(new LaneRunRepositoryAdapter());
-  const journal = new WriteCountingRunJournal(new LaneRunJournalAdapter());
+  const journal = new WriteCountingRunJournal(new LaneRunJournalAdapter({ verifyFence: async () => null }));
   const halt = new WriteCountingHalt(new ConductorHaltAdapter());
   const driverLease = new WriteCountingDriverLease(new ConductorDriverLeaseAdapter());
   return {

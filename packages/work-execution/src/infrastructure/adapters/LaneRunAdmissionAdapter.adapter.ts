@@ -12,7 +12,8 @@
  *   the reservation is written (KF-34c1). A reservation that comes back at
  *   any other path is released and refused (`worktree-mismatch`): the
  *   fail-closed guard for records created otherwise — a start-created run
- *   never hits it.
+ *   never hits it. A host marked `draining` or `absent` is never dispatched
+ *   to again (AB-TP3B fix round 1): the attempt waits `no-capacity`.
  *
  * Active runs (both checks): non-terminal runs (`laneRunJournalState`)
  * holding a reservation for one of their attempts. A run that lists the
@@ -50,6 +51,7 @@ import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJour
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
+import type { AdmissionSerializer } from './admission-lock.js';
 
 export interface LaneRunAdmissionAdapterOptions {
   readonly reserve: ReserveExecutionCapacityPort;
@@ -75,6 +77,14 @@ export interface LaneRunAdmissionAdapterOptions {
    * attempt is pinned to the run's own host regardless of tunnel state.
    */
   readonly isHostUp?: (hostName: string) => boolean;
+  /**
+   * B3: serializes the whole check, reserve and re-check sequence of one
+   * admission (`createAdmissionSerializer`), so parallel starts do not race it.
+   * Absent: no serialization (the pre-B3 behaviour; both racers may refuse).
+   * A `busy` answer (the cross-process lock was not free in time) is
+   * `no-capacity`: a wait, never a park.
+   */
+  readonly admissionSerializer?: AdmissionSerializer;
   readonly newReservationId: () => string;
 }
 
@@ -97,6 +107,17 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   constructor(private readonly options: LaneRunAdmissionAdapterOptions) {}
 
   async reserveFirst(request: LaneRunFirstReservationRequest): Promise<LaneRunFirstReservationResult> {
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.reserveFirstUnserialized(request);
+    }
+    const serialized = await serialize(() => this.reserveFirstUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async reserveFirstUnserialized(
+    request: LaneRunFirstReservationRequest,
+  ): Promise<LaneRunFirstReservationResult> {
     const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
     if (verdict.blocked) {
       return { outcome: 'no-capacity', blockedBy: verdict.blockers };
@@ -164,6 +185,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   async admit(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult> {
+    const serialize = this.options.admissionSerializer;
+    if (serialize === undefined) {
+      return this.admitUnserialized(request);
+    }
+    const serialized = await serialize(() => this.admitUnserialized(request));
+    return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
+  }
+
+  private async admitUnserialized(request: LaneRunAdmissionRequest): Promise<LaneRunAdmissionResult> {
     const runs = await this.options.runRepo.list();
     const run = runs.find((candidate) => candidate.attemptIds.includes(request.attemptId));
     if (run === undefined) {
@@ -186,6 +216,16 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // A seat of another tool cannot run in this host's worktree; K5's fix
       // rounds decide this case.
       return { outcome: 'refused', reason: 'host-kind-differs' };
+    }
+    if (candidate.availability === 'draining' || candidate.availability === 'absent') {
+      // AB-TP3B fix round 1: a run pinned to a host later marked `draining`
+      // or `absent` must never dispatch its next attempt there. Availability
+      // is not only a selection rule for `reserveFirst`: the legacy reserve
+      // path used here would otherwise pin the attempt to a host declared
+      // expected down. The attempt waits (`no-capacity`, never a park) until
+      // the host is available again or the operator reroutes the run; the
+      // host's existing held reservations and running lanes stay untouched.
+      return { outcome: 'no-capacity' };
     }
     // A later attempt must use the run's first attempt's worktree path. Read
     // the first attempt record and compare it with the request before
@@ -303,8 +343,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   /**
    * Global cap first, then owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
-   * that lists `excludeAttemptId` is excluded. A parked run whose PR has
-   * merged stays in the cap count but is dropped from the overlap candidates.
+   * that lists `excludeAttemptId` is excluded. A parked run counts against
+   * neither the global nor the project cap; it stays an overlap candidate (it
+   * still holds its files) unless its PR has merged.
    * Work orders are read with `Promise.all`; an unreadable work order counts
    * as overlapping (fail closed) and names its run or attempt.
    */
@@ -324,11 +365,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const active = await this.collectActiveRuns(runs, heldByAttempt, excludeAttemptId);
     const inFlight = await this.collectInFlightReservations(heldReservations, runs, excludeAttemptId);
-    if (active.length + inFlight.length >= this.options.maxActiveRuns) {
+    // A parked run is waiting on something else and runs nothing: it does not
+    // count against either cap. It still holds its worktree and work order, so
+    // it stays in `active` for the overlap check below.
+    const counting = active.filter((entry) => entry.state !== 'parked');
+    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
       return {
         blocked: true,
         blockers: {
-          runIds: [...new Set(active.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
+          runIds: [...new Set(counting.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
           attemptIds: [...new Set(inFlight.map((entry) => entry.attemptId))].sort((left, right) => left.localeCompare(right)),
         },
       };
@@ -337,7 +382,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
     }
-    const capVerdict = await this.projectCapVerdict(thisOrder, active, inFlight);
+    const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
       return capVerdict;
     }

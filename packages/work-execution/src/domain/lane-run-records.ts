@@ -88,6 +88,7 @@ export const LANE_RUN_PARK_REASONS = [
   'owner-merge',         // merging without a policy grant (auto-merge off or not eligible): the owner merges
   'fix-no-progress',     // a fix attempt collected at its prior's head: no change to gate or review
   'gate-infrastructure', // the gate toolchain itself is missing (exit 127): park immediately, a resume re-gates
+  'no-worktree',         // PF2: an active run whose recorded worktree is absent on its host, or never recorded past the grace window
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 
@@ -110,6 +111,7 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'owner-merge': 'none',
   'fix-no-progress': 'none',
   'gate-infrastructure': 'none',
+  'no-worktree': 'none',
 } as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
 
 export interface LaneRunParkRecord {

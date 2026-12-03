@@ -697,3 +697,143 @@ describe('loader policy enforcement', () => {
     }
   });
 });
+
+describe('policy.providerBudgets (CL2)', () => {
+  let tempDir: string;
+
+  const writeV2 = (policy: unknown): string => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fleet-provider-budgets-'));
+    const file = join(tempDir, 'fleet.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schemaVersion: 2,
+        forge: { mode: 'none' },
+        ...(policy === undefined ? {} : { policy }),
+        hosts: {
+          host: {
+            transport: 'local',
+            worktreeRoot: '/tmp/wt',
+            roles: ['orchestrator', 'lane-runner', 'verifier'],
+            runner: { kind: 'opencode', port: 4166, maxLanes: 1 },
+          },
+        },
+        seats: [
+          seat({ id: 'impl', model: 'openrouter/z-ai/glm-5.3' }),
+          seat({
+            id: 'reviewer',
+            model: 'provider-b/grok-4.7',
+            roles: ['reviewer'],
+            costClass: 'paid',
+          }),
+        ],
+        chains: {
+          implementer: [{ seatId: 'impl' }],
+          reviewer: [{ seatId: 'reviewer' }],
+        },
+      }),
+    );
+    return file;
+  };
+
+  const cleanup = (): void => {
+    rmSync(tempDir, { recursive: true, force: true });
+  };
+
+  it('policy.providerBudgets refuses a duplicate provider and a non-positive cap', () => {
+    for (const providerBudgets of [
+      [
+        { provider: 'openai', monthlyUsd: 10 },
+        { provider: 'openai', monthlyUsd: 5 },
+      ],
+      [{ provider: 'openai', monthlyUsd: 0 }],
+      [{ provider: 'openai', monthlyUsd: -5 }],
+      [{ provider: 'openai', monthlyUsd: Number.NaN }],
+      [{ provider: 'openai', monthlyUsd: Number.POSITIVE_INFINITY }],
+      [{ provider: 'openai', monthlyUsd: '10' }],
+      [{ provider: 'openai', monthlyUsd: 10, extra: 1 }],
+      [{ provider: '', monthlyUsd: 10 }],
+      [{ provider: 'openai/extra', monthlyUsd: 10 }],
+      'not-an-array',
+    ] as unknown[]) {
+      const file = writeV2({ providerBudgets });
+      try {
+        const result = loadInstallation({ file, env: {} });
+        expect(result.status).toBe('invalid');
+        if (result.status === 'invalid') {
+          const joined = result.errors.join('\n');
+          expect(joined).toContain('policy.providerBudgets');
+          // The refusal names the field and never echoes the value.
+          expect(joined).not.toContain('openai');
+          expect(joined).not.toContain('10');
+        }
+      } finally {
+        cleanup();
+      }
+    }
+    // A duplicate is named at its position by the policy re-validation too.
+    const errors = validateSeatPolicy(
+      installation({
+        seats: [],
+        policy: {
+          providerBudgets: [
+            { provider: 'openai', monthlyUsd: 10 },
+            { provider: 'openai', monthlyUsd: 5 },
+          ],
+        },
+      } as Partial<FleetInstallationModel>),
+    );
+    expect(errors.some((error) => error.includes('duplicate provider'))).toBe(true);
+  });
+
+  it('policy.providerBudgets absent means no cap', () => {
+    const file = writeV2(undefined);
+    try {
+      const result = loadInstallation({ file, env: {} });
+      expect(result.status).toBe('loaded');
+      if (result.status === 'loaded') {
+        expect(
+          (result.model as unknown as { policy?: { providerBudgets?: unknown } }).policy
+            ?.providerBudgets,
+        ).toBeUndefined();
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('policy.providerBudgets re-validation refuses a getter and a transparent proxy instead of reading no cap', () => {
+    // A getter in the block's place: the descriptor is read, the getter is
+    // never run, and the field is refused rather than treated as absent.
+    let getterRan = false;
+    const getterPolicy = {
+      get providerBudgets() {
+        getterRan = true;
+        return [];
+      },
+    };
+    const getterErrors = validateSeatPolicy(
+      installation({ seats: [], policy: getterPolicy } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(getterRan).toBe(false);
+    expect(getterErrors).toContain('policy.providerBudgets: must be an array');
+
+    // A transparent Proxy over a valid array and a valid entry: neither passes.
+    const proxyArray = new Proxy([{ provider: 'openai', monthlyUsd: 10 }], {});
+    const proxyEntry = new Proxy({ provider: 'openai', monthlyUsd: 10 }, {});
+    const proxyArrayErrors = validateSeatPolicy(
+      installation({
+        seats: [],
+        policy: { providerBudgets: proxyArray },
+      } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(proxyArrayErrors).toContain('policy.providerBudgets: must be an array');
+    const proxyEntryErrors = validateSeatPolicy(
+      installation({
+        seats: [],
+        policy: { providerBudgets: [proxyEntry] },
+      } as unknown as Partial<FleetInstallationModel>),
+    );
+    expect(proxyEntryErrors).toContain('policy.providerBudgets[0]: must be an object');
+  });
+});

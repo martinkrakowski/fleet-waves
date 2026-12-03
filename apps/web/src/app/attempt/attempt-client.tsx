@@ -26,6 +26,7 @@ import {
 } from "../lanes/use-auto-refresh";
 import { attemptIdHref } from "../lanes/derive";
 import { announcementFor, cliHints } from "./live-view";
+import { isAttemptOffline } from "./attempt-actions";
 import { LiveAttemptRecord } from "./components/live-attempt-record";
 import { LiveOperationsCard } from "./components/live-operations-card";
 import { AttemptHeader } from "./components/attempt-header";
@@ -37,7 +38,6 @@ import { ReadinessCard } from "./components/readiness-card";
 import { ReceiptsCard } from "./components/receipts-card";
 import { FrozenBriefAccordion } from "./components/frozen-brief-accordion";
 import { WorkOrderSidebar } from "./components/work-order-sidebar";
-import { OperationsSidebar } from "./components/operations-sidebar";
 import styles from "./attempt.module.css";
 
 function sampleTree(attemptId: string) {
@@ -78,10 +78,21 @@ function renderSidebar(
   data: AttemptPageData,
   context: AttemptContext,
   onCopied: (message: string) => void,
+  onActionComplete: (announcement: string) => void,
 ): ReactNode {
+  const offline = isAttemptOffline(data);
+  const operationsCard = () => (
+    <LiveOperationsCard
+      data={data}
+      hints={cliHints(data)}
+      isOffline={offline}
+      onCopied={onCopied}
+      onActionComplete={onActionComplete}
+    />
+  );
   switch (data.view) {
     case "sample": {
-      const { attempt, workOrder, siblings, word } = sampleTree(data.attemptId);
+      const { attempt, workOrder, siblings } = sampleTree(data.attemptId);
       return (
         <>
           <aside aria-label="Work order">
@@ -92,7 +103,7 @@ function renderSidebar(
             />
           </aside>
           <aside className={styles.opsCol} aria-label="Operations">
-            <OperationsSidebar attempt={attempt} word={word} />
+            {operationsCard()}
           </aside>
         </>
       );
@@ -106,7 +117,13 @@ function renderSidebar(
             observedAtIso={data.observedAtIso}
             reasonWhenNotRead="Work order not read on this page."
           />
-          <LiveOperationsCard hints={cliHints(data)} onCopied={onCopied} />
+          <LiveOperationsCard
+            data={data}
+            hints={cliHints(data)}
+            isOffline={offline}
+            onCopied={onCopied}
+            onActionComplete={onActionComplete}
+          />
         </>
       );
     case "unknown":
@@ -118,7 +135,7 @@ function renderSidebar(
             observedAtIso={data.observedAtIso}
             reasonWhenNotRead="Not read: the attempt record is unknown, so its work order is not known here. Not idle, not a pass."
           />
-          <LiveOperationsCard hints={cliHints(data)} onCopied={onCopied} />
+          {operationsCard()}
         </>
       );
     case "not-found":
@@ -128,7 +145,12 @@ function renderSidebar(
   }
 }
 
-function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode {
+function renderRecord(
+  data: AttemptPageData,
+  context: AttemptContext,
+  onCopied: (message: string) => void,
+  onActionComplete: (announcement: string) => void,
+): ReactNode {
   switch (data.view) {
     case "sample": {
       const { attempt, siblings, word, note, variant } = sampleTree(
@@ -213,7 +235,8 @@ function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode
       );
     case "error":
       return (
-        <Banner tone="danger" title="The API did not answer as expected">
+        <>
+          <Banner tone="danger" title="The API did not answer as expected">
           <p>
             <code>{data.reason}</code>
           </p>
@@ -222,6 +245,14 @@ function renderRecord(data: AttemptPageData, context: AttemptContext): ReactNode
             visible; no write is ever retried.
           </p>
         </Banner>
+          <LiveOperationsCard
+            data={data}
+            hints={cliHints(data)}
+            isOffline={isAttemptOffline(data)}
+            onCopied={onCopied}
+            onActionComplete={onActionComplete}
+          />
+        </>
       );
     case "missing-id":
       return (
@@ -252,9 +283,11 @@ export default function AttemptPage({
 }) {
   useAutoRefresh(data.source, data.fallbackReason, ATTEMPT_REFRESH_MS);
   const [copied, setCopied] = useState<string | null>(null);
+  const [actionNote, setActionNote] = useState<string | null>(null);
   // A copy confirmation lasts until the next data update, so later state changes are announced.
   useEffect(() => {
     setCopied(null);
+    setActionNote(null);
   }, [data]);
 
   return (
@@ -265,7 +298,7 @@ export default function AttemptPage({
         role="region"
         aria-label="Work order and operations"
       >
-        {renderSidebar(data, context, setCopied)}
+        {renderSidebar(data, context, setCopied, setActionNote)}
       </div>
 
       <section
@@ -275,10 +308,10 @@ export default function AttemptPage({
         aria-label="Attempt record"
       >
         <p className={styles.liveStatus} aria-live="polite">
-          {copied ?? announcementFor(data)}
+          {copied ?? actionNote ?? announcementFor(data)}
         </p>
         {routeLine(data)}
-        {renderRecord(data, context)}
+        {renderRecord(data, context, setCopied, setActionNote)}
       </section>
     </div>
   );

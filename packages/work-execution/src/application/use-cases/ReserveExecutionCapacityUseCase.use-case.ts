@@ -164,6 +164,8 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
       port: number | null;
       maxLanes: number;
       worktreeRoot: string;
+      rank: number;
+      availability: 'available' | 'draining' | 'absent';
     }[] = [];
     if (candidatesGiven) {
       const given = request.candidateHosts as unknown;
@@ -178,7 +180,25 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
         if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
           return { outcome: 'refused', reason: `${label} must be an object` };
         }
-        const candidate = entry as Record<string, unknown>;
+        const candidate0 = entry as Record<string, unknown>;
+        // Every property read happens inside the try: a getter that throws
+        // must fail closed as an unreadable candidate, never crash or pass.
+        let candidate: Record<string, unknown>;
+        try {
+          candidate = {
+            name: candidate0.name,
+            kind: candidate0.kind,
+            transport: candidate0.transport,
+            sshAlias: candidate0.sshAlias,
+            port: candidate0.port,
+            worktreeRoot: candidate0.worktreeRoot,
+            maxLanes: candidate0.maxLanes,
+            rank: candidate0.rank,
+            availability: candidate0.availability,
+          };
+        } catch {
+          return { outcome: 'refused', reason: `${label} is unreadable` };
+        }
         const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
         if (name === '') {
           return { outcome: 'refused', reason: `${label}.name must be a non-empty string` };
@@ -219,7 +239,50 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
         if (!Number.isInteger(maxLanes) || maxLanes < 1) {
           return { outcome: 'refused', reason: `${label}.maxLanes must be a positive integer` };
         }
-        candidates.push({ name, kind, transport, sshAlias, port, maxLanes, worktreeRoot });
+        // AB-TP3B: the scheduling rank is an integer 0..1000, lower preferred;
+        // absent means the default 100.
+        let rank = 100;
+        if (candidate.rank !== undefined) {
+          if (
+            typeof candidate.rank !== 'number' ||
+            !Number.isInteger(candidate.rank) ||
+            candidate.rank < 0 ||
+            candidate.rank > 1000
+          ) {
+            return {
+              outcome: 'refused',
+              reason: `${label}.rank must be an integer between 0 and 1000`,
+            };
+          }
+          rank = candidate.rank;
+        }
+        // AB-TP3B: an unknown availability never passes as available; absent
+        // means the default 'available'.
+        let availability: 'available' | 'draining' | 'absent' = 'available';
+        if (candidate.availability !== undefined) {
+          if (
+            candidate.availability !== 'available' &&
+            candidate.availability !== 'draining' &&
+            candidate.availability !== 'absent'
+          ) {
+            return {
+              outcome: 'refused',
+              reason: `${label}.availability must be "available", "draining", or "absent"`,
+            };
+          }
+          availability = candidate.availability;
+        }
+        candidates.push({
+          name,
+          kind,
+          transport,
+          sshAlias,
+          port,
+          maxLanes,
+          worktreeRoot,
+          rank,
+          availability,
+        });
       }
     }
 
@@ -231,6 +294,15 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
         outcome: 'refused',
         reason: `no candidate host declares runner kind '${seatTool}'; refusing rather than falling back to another kind`,
       };
+    }
+
+    // AB-TP3B: `draining` and `absent` hosts are never selected for a new
+    // reservation (their existing held reservations stay untouched). Every
+    // kind-eligible host excluded this way is `no-capacity`, reported before
+    // the journal lock is ever taken.
+    const available = eligible.filter((candidate) => candidate.availability === 'available');
+    if (candidatesGiven && available.length === 0) {
+      return { outcome: 'no-capacity' };
     }
 
     // The busy-worktree, duplicate-attempt and slot-budget checks all run
@@ -268,12 +340,13 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
     let chosen: { host: ChosenHost; worktreePath: string; maxSlots: number } | null = null;
 
     /**
-     * The in-lock selection (H9a2): count held reservations per host name,
-     * keep the candidates with a free slot, and pick the one with the most
-     * free slots (ties by name). No candidate with a free slot is
-     * `no-capacity`. The busy-worktree check below reads `chosen` for the
-     * (host name, path) pair, so it always arbitrates the host this claim
-     * would actually land on.
+     * The in-lock selection (H9a2, AB-TP3B): count held reservations per host
+     * name, keep the `available` candidates with a free slot, and pick the
+     * lowest `rank` first (equal rank: most free slots; equal rank and free
+     * slots: lowest name). No candidate with a free slot is `no-capacity`.
+     * The busy-worktree check below reads `chosen` for the (host name, path)
+     * pair, so it always arbitrates the host this claim would actually land
+     * on.
      */
     const selectRecord =
       candidatesGiven && claim === null
@@ -286,15 +359,18 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
               const key = reservation.hostName ?? reservation.hostId;
               heldPerHostName.set(key, (heldPerHostName.get(key) ?? 0) + 1);
             }
-            let best: (typeof eligible)[number] | null = null;
+            let best: (typeof available)[number] | null = null;
             let bestFreeSlots = 0;
-            for (const candidate of eligible) {
+            for (const candidate of available) {
               const freeSlots = candidate.maxLanes - (heldPerHostName.get(candidate.name) ?? 0);
               if (freeSlots <= 0) continue;
               if (
                 best === null ||
-                freeSlots > bestFreeSlots ||
-                (freeSlots === bestFreeSlots && candidate.name < best.name)
+                candidate.rank < best.rank ||
+                (candidate.rank === best.rank && freeSlots > bestFreeSlots) ||
+                (candidate.rank === best.rank &&
+                  freeSlots === bestFreeSlots &&
+                  candidate.name < best.name)
               ) {
                 best = candidate;
                 bestFreeSlots = freeSlots;

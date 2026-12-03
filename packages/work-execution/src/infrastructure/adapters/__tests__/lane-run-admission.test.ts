@@ -20,6 +20,7 @@ import type { ReserveExecutionCapacityCandidateHost, ReserveExecutionCapacityPor
 import type { ForgeReadPort, ReadPullRequestResult } from '../../../application/ports/out/ForgeReadPort.out-port.js';
 import type { LaneRunAdmissionRequest } from '../../../application/ports/out/LaneRunAdmissionPort.out-port.js';
 import { LaneRunAdmissionAdapter } from '../LaneRunAdmissionAdapter.adapter.js';
+import { createAdmissionSerializer, type AdmissionSerializer } from '../admission-lock.js';
 import { ExecutionJournalAdapter } from '../ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
@@ -160,6 +161,8 @@ interface AdmissionHarnessOptions {
   readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest'>;
   /** AD-1: a profile read answering with this lane cap (absent = no cap). */
   readonly profileRead?: { readonly maxConcurrentLanes?: number };
+  /** B3: serialize the check, reserve and re-check sequence of each admission. */
+  readonly admissionSerializer?: AdmissionSerializer;
 }
 
 function makeHarness(options: AdmissionHarnessOptions = {}) {
@@ -208,6 +211,7 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
     maxActiveRuns: options.maxActiveRuns ?? 1,
     ...(options.candidateHosts === undefined ? { candidateHosts: CANDIDATE_HOSTS } : { candidateHosts: options.candidateHosts }),
     ...(options.forgeRead !== undefined || options.wireForgeRead ? { forgeRead } : {}),
+    ...(options.admissionSerializer === undefined ? {} : { admissionSerializer: options.admissionSerializer }),
     ...(options.profileRead !== undefined
       ? {
           profileRead: {
@@ -727,6 +731,29 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
     expect(request.candidateHosts).toBeUndefined();
     expect(request.host).toMatchObject({ hostName: HOST_NAME, hostKind: 'opencode', transport: 'local' });
   });
+
+  it.each(['draining', 'absent'] as const)(
+    'test 11b (%s): a run pinned to a host later marked %s waits no-capacity instead of reserving (AB-TP3B fix round 1)',
+    async (availability) => {
+      const harness = makeHarness({
+        candidateHosts: [{ ...CANDIDATE_HOSTS[0], availability }],
+      });
+      await harness.createRun(
+        runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']),
+      );
+      harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+      await harness.holdReservation('attempt-example-1');
+
+      const result = await harness.adapter.admit(admitRequest());
+
+      expect(result).toStrictEqual({ outcome: 'no-capacity' });
+      // Nothing reserved through the legacy path: no reserve call, and the
+      // run's first attempt's held reservation stays untouched.
+      expect(harness.reserveCalls).toHaveLength(0);
+      expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(true);
+      expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+    },
+  );
 
   it('test 11d: a concurrent start during admit makes this attempt release and refuse no-capacity (KF-34c1)', async () => {
     const harness = makeHarness({ maxActiveRuns: 1 });
@@ -1269,24 +1296,59 @@ describe('LaneRunAdmissionAdapter parked exclusion (KS5)', () => {
     expect(harness.reserveCalls).toHaveLength(0);
   });
 
-  it('new: the cap still counts a parked run whose PR has merged', async () => {
+  it('new: a parked run does not count against the global cap, with its PR merged or open', async () => {
+    for (const prState of ['merged', 'open'] as const) {
+      const harness = makeHarness({ maxActiveRuns: 1, wireForgeRead: true });
+      await harness.createRun(parkedMergedRun());
+      harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
+      // The new order's files are disjoint; only the cap could block.
+      harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
+      await harness.parkRun(RUN_A_ID);
+      await harness.holdReservation(PARKED_ATTEMPT);
+      harness.setForgeReadAnswer(foundPullRequest(prState));
+
+      const result = await harness.adapter.reserveFirst(
+        firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
+      );
+      expect(result.outcome, prState).toBe('reserved');
+      expect(harness.reserveCalls, prState).toHaveLength(1);
+    }
+  });
+
+  it('new: a running run still counts against the global cap while a parked one does not', async () => {
     const harness = makeHarness({ maxActiveRuns: 1, wireForgeRead: true });
     await harness.createRun(parkedMergedRun());
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
     harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
-    // The new order's files are disjoint; only the cap can block.
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', ownedPaths: ['packages/third'] }));
     harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
     await harness.parkRun(RUN_A_ID);
     await harness.holdReservation(PARKED_ATTEMPT);
-    harness.setForgeReadAnswer(foundPullRequest('merged'));
+    await harness.holdReservation('attempt-example-3');
 
     const result = await harness.adapter.reserveFirst(
       firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
     );
     expect(result).toStrictEqual({
       outcome: 'no-capacity',
-      blockedBy: { runIds: [RUN_A_ID], attemptIds: [] },
+      blockedBy: { runIds: [RUN_B_ID], attemptIds: [] },
     });
     expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('new: a parked run does not count against the project lane cap', async () => {
+    const harness = makeHarness({ maxActiveRuns: 5, wireForgeRead: true, profileRead: { maxConcurrentLanes: 1 } });
+    await harness.createRun(parkedMergedRun());
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', ownedPaths: ['packages/work-execution/src'] }));
+    harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', ownedPaths: ['packages/other'] }));
+    await harness.parkRun(RUN_A_ID);
+    await harness.holdReservation(PARKED_ATTEMPT);
+    harness.setForgeReadAnswer(foundPullRequest('open'));
+
+    const result = await harness.adapter.reserveFirst(
+      firstReservationRequest({ attemptId: NEW_START_ATTEMPT }),
+    );
+    expect(result.outcome).toBe('reserved');
   });
 });
 
@@ -1722,6 +1784,88 @@ describe('LaneRunAdmissionBlockers overlaps and unreadable (CB10)', () => {
         overlaps: [{ kind: 'run', id: 'run-01JB0000000000000000000001', path: '(whole work order)' }],
       },
     });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+});
+
+describe('LaneRunAdmissionAdapter admission serialization (B3)', () => {
+  /** N work orders on disjoint paths and N distinct first attempts, so only the cap can refuse. */
+  function raceHarness(count: number, maxActiveRuns: number, admissionSerializer?: AdmissionSerializer) {
+    const harness = makeHarness({
+      maxActiveRuns,
+      ...(admissionSerializer === undefined ? {} : { admissionSerializer }),
+      candidateHosts: [
+        { ...CANDIDATE_HOSTS[0], maxLanes: count },
+      ],
+    });
+    for (let index = 1; index <= count; index += 1) {
+      harness.workOrders.set(
+        'wo-race-' + String(index),
+        workOrderFixture({ id: 'wo-race-' + String(index), ownedPaths: ['packages/race-' + String(index) + '/src'] }),
+      );
+    }
+    // Each reservation takes its own slot and worktree, with a yield in the middle so the sequence interleaves.
+    // A rendezvous inside the reserve: when the admissions are NOT serialized every racer has passed its first check
+    // and waits here for the others, so they all write before any re-check (the worst interleaving). When they are
+    // serialized only one racer is ever here, and the rendezvous gives up after 30 ms.
+    let arrived = 0;
+    let everyoneArrived: () => void = () => undefined;
+    const allArrived = new Promise<void>((resolve) => {
+      everyoneArrived = resolve;
+    });
+    harness.setReserveAnswer(async (request) => {
+      arrived += 1;
+      if (arrived >= count) {
+        everyoneArrived();
+      }
+      await Promise.race([allArrived, new Promise((resolve) => setTimeout(resolve, 30))]);
+      const reservation = reservationFixture(request.attemptId, {
+        slotIndex: Number(request.attemptId.split('-').pop()),
+        workOrderId: request.workOrderId,
+        worktreePath: WORKTREE_ROOT + '/' + request.attemptId,
+      });
+      await harness.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+    return harness;
+  }
+  const raceRequests = (count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      firstReservationRequest({ attemptId: 'attempt-race-' + String(index + 1), workOrderId: 'wo-race-' + String(index + 1) }),
+    );
+
+  it('without a serializer, three parallel starts under a cap of two all see each other and starve (the race this fixes)', async () => {
+    const harness = raceHarness(3, 2);
+    const results = await Promise.all(raceRequests(3).map((request) => harness.adapter.reserveFirst(request)));
+    expect(results.filter((result) => result.outcome === 'reserved')).toHaveLength(0);
+    expect(await harness.executionJournal.listActiveReservations()).toHaveLength(0);
+  });
+
+  it('with the serializer, three parallel starts under a cap of two admit exactly two and refuse one, never more', async () => {
+    const harness = raceHarness(3, 2, createAdmissionSerializer());
+    const results = await Promise.all(raceRequests(3).map((request) => harness.adapter.reserveFirst(request)));
+    expect(results.filter((result) => result.outcome === 'reserved')).toHaveLength(2);
+    expect(results.filter((result) => result.outcome === 'no-capacity')).toHaveLength(1);
+    expect((await harness.executionJournal.listActiveReservations()).filter((r) => r.held)).toHaveLength(2);
+  });
+
+  it('with the serializer, four parallel starts under a cap of four are all admitted', async () => {
+    const harness = raceHarness(4, 4, createAdmissionSerializer());
+    const results = await Promise.all(raceRequests(4).map((request) => harness.adapter.reserveFirst(request)));
+    expect(results.every((result) => result.outcome === 'reserved')).toBe(true);
+  });
+
+  it('a busy serializer answers no-capacity (a wait, never a park) and reserves nothing', async () => {
+    const harness = raceHarness(1, 4, async () => ({ outcome: 'busy' }));
+    const result = await harness.adapter.reserveFirst(raceRequests(1)[0]);
+    expect(result).toEqual({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('admit is serialized too: a busy serializer waits the attempt without touching the reserve', async () => {
+    const harness = raceHarness(1, 4, async () => ({ outcome: 'busy' }));
+    const result = await harness.adapter.admit(admitRequest());
+    expect(result).toEqual({ outcome: 'no-capacity' });
     expect(harness.reserveCalls).toHaveLength(0);
   });
 });

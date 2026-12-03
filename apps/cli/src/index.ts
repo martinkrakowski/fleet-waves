@@ -11,7 +11,16 @@
 
 import { resolve } from 'node:path';
 
-import { resolveInstallationHostForRole } from '@fleet/work-execution';
+import {
+  ContainerDiskQuotaAdapter,
+  executorForHost,
+  isSafeSshHost,
+  resolveInstallationHostForRole,
+  sshArgvFor,
+  type CommandExecutorPort,
+  type CommandRunResult,
+  type ContainerDiskQuotaPort,
+} from '@fleet/work-execution';
 
 import {
   loadInstallation,
@@ -28,7 +37,9 @@ import {
   boundDoctorDetail,
   createNodeDoctorExecutor,
   createNodeDoctorProbes,
+  DISK_QUOTA_MIN_HEADROOM,
   doctorExitCode,
+  evaluateDiskQuotaHeadroom,
   probeHost,
   runDoctor,
 } from '@fleet/onboarding';
@@ -45,7 +56,8 @@ import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
-import { conductorCommand, type ConductorCliOptions } from './conductor.js';
+import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
+import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
 import {
@@ -342,6 +354,17 @@ export interface DoctorCliOptions {
    * leftover-forward check); the node doctor executor composes when omitted.
    */
   readonly hostProbeExecutor?: HostProbeExecutor;
+  /**
+   * Container disk-quota port for the `container-disk-quota` line of a
+   * lane-runner host that declares a container (AB-OP1B); the adapter over
+   * the probe executor composes when omitted.
+   */
+  readonly containerDiskQuota?: ContainerDiskQuotaPort;
+  /**
+   * Minimum free fraction of the container's root quota; absent means
+   * `DISK_QUOTA_MIN_HEADROOM` (10%) from @fleet/onboarding.
+   */
+  readonly diskQuotaMinHeadroom?: number;
   /** The resolved state directory; when set, doctor adds one state-files line. */
   readonly stateDir?: string;
 }
@@ -494,6 +517,153 @@ async function unownedForwardLine(
 }
 
 /**
+ * A non-negative safe integer read as an own data property of a plain
+ * non-array record; a getter is refused, never invoked. `undefined` on
+ * anything else, without throwing (AB-OP1B).
+ */
+function ownNonNegativeSafeInteger(source: unknown, key: string): number | undefined {
+  try {
+    if (typeof source !== 'object' || source === null || Array.isArray(source)) {
+      return undefined;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined || !('value' in descriptor) || 'get' in descriptor || 'set' in descriptor) {
+      return undefined;
+    }
+    const value = descriptor.value;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      return undefined;
+    }
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The byte counts of a `ok` container-quota result, own data descriptors only. */
+function readQuotaResultNumbers(result: unknown): { readonly usedBytes: number; readonly totalBytes: number } | undefined {
+  try {
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+      return undefined;
+    }
+    const proto: unknown = Object.getPrototypeOf(result);
+    if (proto !== Object.prototype && proto !== null) {
+      return undefined;
+    }
+    const outcomeDescriptor = Object.getOwnPropertyDescriptor(result, 'outcome');
+    if (outcomeDescriptor === undefined || !('value' in outcomeDescriptor) || outcomeDescriptor.value !== 'ok') {
+      return undefined;
+    }
+    const usedBytes = ownNonNegativeSafeInteger(result, 'usedBytes');
+    const totalBytes = ownNonNegativeSafeInteger(result, 'totalBytes');
+    if (usedBytes === undefined || totalBytes === undefined || totalBytes <= 0 || usedBytes > totalBytes) {
+      return undefined;
+    }
+    return { usedBytes, totalBytes };
+  } catch {
+    return undefined;
+  }
+}
+
+/** GiB, one decimal, from a byte count. */
+function gib(bytes: number): string {
+  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
+}
+
+/**
+ * The `container-disk-quota` line of a lane-runner host (AB-OP1B): the
+ * declared container's root quota headroom, read on the parent host through
+ * the injected port. A host with no declared container is `not-checked` and
+ * passes; every unreadable, malformed or hostile state is `quota-unknown`;
+ * only a readable low value fails. Details carry numbers only — raw command
+ * output never reaches a detail line.
+ */
+async function containerDiskQuotaLine(
+  hostName: string,
+  hostEntry: HostSection,
+  options: DoctorCliOptions,
+): Promise<DoctorLine> {
+  const container = hostEntry.container;
+  if (container === undefined) {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'PASS', detail: 'not-checked' };
+  }
+  // The port is read through its own data descriptor inside try/catch, so a
+  // getter on `options.containerDiskQuota` is refused without ever running.
+  let port: ContainerDiskQuotaPort | undefined;
+  let supplied = false;
+  let minHeadroom: unknown = DISK_QUOTA_MIN_HEADROOM;
+  try {
+    const portDescriptor = Object.getOwnPropertyDescriptor(options, 'containerDiskQuota');
+    if (portDescriptor !== undefined) {
+      supplied = !('value' in portDescriptor) || portDescriptor.value !== undefined;
+      const candidate = 'value' in portDescriptor ? portDescriptor.value : undefined;
+      if (typeof candidate === 'object' && candidate !== null) {
+        const method = Object.getOwnPropertyDescriptor(candidate, 'readContainerDiskQuota');
+        port =
+          method !== undefined && 'value' in method && typeof method.value === 'function'
+            ? (candidate as ContainerDiskQuotaPort)
+            : undefined;
+      }
+    }
+    const minDescriptor = Object.getOwnPropertyDescriptor(options, 'diskQuotaMinHeadroom');
+    if (minDescriptor !== undefined) {
+      minHeadroom = 'value' in minDescriptor ? (minDescriptor.value ?? DISK_QUOTA_MIN_HEADROOM) : Number.NaN;
+    }
+  } catch {
+    port = undefined;
+    supplied = true;
+    minHeadroom = Number.NaN;
+  }
+  let result: unknown;
+  try {
+    if (port === undefined && !supplied) {
+      const executor =
+        options.hostProbeExecutor !== undefined
+          ? hostProbeContainerExecutor(hostEntry, options.hostProbeExecutor)
+          : executorForHost(hostEntry);
+      port = new ContainerDiskQuotaAdapter({ executor });
+    }
+    result = port === undefined ? undefined : await port.readContainerDiskQuota({ instanceName: container });
+  } catch {
+    result = undefined;
+  }
+  const evaluated = evaluateDiskQuotaHeadroom(readQuotaResultNumbers(result), minHeadroom as number);
+  if (evaluated.status === 'UNKNOWN') {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'UNKNOWN', detail: 'quota-unknown' };
+  }
+  const body = `${gib(evaluated.freeBytes)} GiB (${evaluated.headroomPct.toFixed(1)}%) free of ${gib(evaluated.totalBytes)} GiB`;
+  if (evaluated.status === 'FAIL') {
+    return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'FAIL', detail: `quota-low: ${body}` };
+  }
+  return { scope: 'host', subject: hostName, check: 'container-disk-quota', status: 'PASS', detail: body };
+}
+
+/**
+ * The container-quota executor built over an injected probe executor: for an
+ * ssh host the argv travels wrapped as `ssh <alias> -- sh -c '<quoted argv>'`
+ * after the safe-host rule; for a local host it runs as-is. An unsafe alias
+ * refuses before any spawn.
+ */
+function hostProbeContainerExecutor(
+  hostEntry: HostSection,
+  probeExecutor: HostProbeExecutor,
+): CommandExecutorPort {
+  const runThroughProbe = async (
+    argv: readonly string[],
+    runOptions?: { readonly timeoutMs?: number; readonly maxBufferBytes?: number },
+  ): Promise<CommandRunResult> => {
+    if (hostEntry.transport === 'ssh') {
+      if (hostEntry.sshAlias === undefined || !isSafeSshHost(hostEntry.sshAlias)) {
+        return { exitCode: null, signal: null, stdout: '', stderr: '', error: 'unsafe ssh host' };
+      }
+      return await probeExecutor.run(['ssh', ...sshArgvFor(hostEntry.sshAlias, argv)], runOptions);
+    }
+    return await probeExecutor.run(argv, runOptions);
+  };
+  return { run: runThroughProbe };
+}
+
+/**
  * `doctor --host <name>` (plan section 4): the named host's own probe subset
  * through the engine's probe plan, plus the leftover-forward check. The exit
  * code is doctor's own: 0 only when every line passed.
@@ -504,6 +674,7 @@ async function doctorHostCommand(
   io: CliIo,
   json: boolean,
   executor: HostProbeExecutor,
+  options: DoctorCliOptions = {},
 ): Promise<number> {
   const installation = loadResult.installation;
   if (installation.schemaVersion !== 2 || installation.hosts === undefined) {
@@ -551,6 +722,9 @@ async function doctorHostCommand(
       : {}),
   };
   const lines = await probeHost(spec, executor);
+  if (hostEntry.roles.includes('lane-runner')) {
+    lines.push(await containerDiskQuotaLine(hostName, hostEntry, options));
+  }
   const unowned = await unownedForwardLine(hostName, hosts, executor);
   if (unowned !== undefined) {
     lines.push(unowned);
@@ -597,7 +771,7 @@ export async function doctorCommand(
     // One host's own probe subset, never the seat probes: those belong to
     // the full sweep and run from the operator's machine.
     const executor = options.hostProbeExecutor ?? createNodeDoctorExecutor();
-    return doctorHostCommand(host, loadResult, io, json, executor);
+    return doctorHostCommand(host, loadResult, io, json, executor, options);
   }
   const probes =
     options.probes ??
@@ -774,6 +948,7 @@ Commands:
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
+  sentinel invariants [--json] [--doctor]
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -792,7 +967,7 @@ Commands:
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
-  brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation]
+  brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
   capacity reserve
   attempt dispatch|reconcile|stop|collect|usage|fix|next-seat|accept|auto-merge|cancel-prepared|explain
   forge execute
@@ -872,6 +1047,7 @@ export async function runCli(
   planOptions?: PlanCliOptions,
   ownerItemsOptions?: OwnerItemsCliOptions,
   orchestratorOptions?: OrchestratorCliOptions,
+  sentinelOptions?: SentinelCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(argv, process.env.FLEET_STATE_DIR);
@@ -942,6 +1118,17 @@ export async function runCli(
       return await killallCommand(restArgv.slice(1), io, {
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
+      });
+    }
+    // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
+    if (group === 'sentinel') {
+      if (sentinelHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${SENTINEL_HELP}\n`);
+        return 0;
+      }
+      return await sentinelCommand(restArgv.slice(1), io, {
+        ...sentinelOptions,
+        stateDir: sentinelOptions?.stateDir ?? stateDir,
       });
     }
     // The daemon group answers help before anything is loaded, and resolves its
@@ -1030,6 +1217,8 @@ export async function runCli(
     }
     if (group === 'conductor') {
       return await conductorCommand(restArgv.slice(1), io, activeRuntime, {
+        // PF4: a real driver re-reads the installation's trust state every pass; tests inject their own check.
+        ...(runtime === undefined ? { checkInstallationTrust: installationTrustState } : {}),
         ...conductorOptions,
         stateDir: conductorOptions?.stateDir ?? stateDir,
       });

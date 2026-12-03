@@ -24,7 +24,9 @@ import {
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
-import { collectionFactOf } from '../advance-lane-run/facts.js';
+import { collectionFactOf, implementerSeatOf } from '../advance-lane-run/facts.js';
+import { laneSeatHistoryOf } from '../gather-seat-selection-facts.js';
+import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import type { LaneRunAdmissionResult } from '../../ports/out/LaneRunAdmissionPort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -91,6 +93,23 @@ const SEAT_SELECTION_FP2 = {
   variant: null,
   agent: null,
 };
+
+/** The work order the run names, for the preview parity harness (SR4a2). */
+const WORK_ORDER = {
+  id: 'wo-example-1',
+  projectId: 'project-example-1',
+  taskId: 'task-example-1',
+  laneId: 'lane-example-1',
+  repository: 'example/repo',
+  baseCommit: COMMIT,
+  ownedPaths: [],
+  policyRevision: 'policy-example-1',
+  prerequisiteWorkOrderIds: [],
+  state: 'reviewing',
+  revision: 1,
+  createdAtIso: NOW,
+  updatedAtIso: NOW,
+} as const;
 
 /** The recorded host of a conducted attempt (KF-10/Q2a-2 invariant). */
 const CONDUCTED_RUNNER = {
@@ -201,7 +220,7 @@ async function makeHarness(
   options: { readonly ceiling?: number } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const admissionCalls: unknown[] = [];
@@ -845,8 +864,32 @@ describe('AdvanceLaneRunUseCase conductor deadline (SEC-5c-2)', () => {
     expect(harness.artifactPort.reads).toBe(2);
   });
 
-  it('e: regression guard — with no dispatch intent in the journal the run still parks ambiguous stop', async () => {
+  it('e: RM-D1 — with no dispatch intent the attempt creation time anchors the deadline and the run waits before it', async () => {
     const running = attemptFixture({ state: 'running', sessionId: 'session-example-1' });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
+  it('f: RM-D2 — with no dispatch intent the run stops once the creation-time deadline has passed', async () => {
+    const running = attemptFixture({
+      state: 'running',
+      sessionId: 'session-example-1',
+      createdAtIso: '2026-10-27T08:59:00.000Z',
+    });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    // createdAtIso 08:59 + 3600 s fallback = 09:59, already past at LATER (10:01).
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'not-wired', step: 'stop' });
+  });
+
+  it.each(['not-a-date', ''])('g: RM-D3 — an unusable creation time (%j) still parks ambiguous stop', async (bad) => {
+    const running = attemptFixture({ state: 'running', sessionId: 'session-example-1', createdAtIso: bad });
     const harness = await makeHarness(runRecord(), [running]);
     await conduct(harness, 'running', NOW);
     harness.setReconcileAnswer(activeAnswer(running));
@@ -860,5 +903,168 @@ describe('AdvanceLaneRunUseCase conductor deadline (SEC-5c-2)', () => {
       questionId: null,
       class: 'other',
     });
+  });
+
+  it('h: RM-D4 — a recorded dispatch intent wins over the creation time', async () => {
+    const running = attemptFixture({
+      state: 'running',
+      sessionId: 'session-example-1',
+      dispatchedTimeLimitSeconds: 2700,
+    });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    await dispatchIntentAndResult(harness, 0, 0, 1, '2026-10-27T09:10:00.000Z');
+    harness.setReconcileAnswer(activeAnswer(running));
+    // Intent 09:10 + 2700 s = 09:55 is past; createdAtIso 10:00 + 2700 s would not be.
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'not-wired', step: 'stop' });
+  });
+
+  it('i: RM-D5 — replaying the same facts never re-parks the run', async () => {
+    const running = attemptFixture({ state: 'running', sessionId: 'session-example-1' });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    harness.setReconcileAnswer(activeAnswer(running));
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    const after = await harness.runRepo.get(RUN_ID);
+    expect(after?.parked).toBeNull();
+    expect(after?.parkCount).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SR4a2: the extracted implementer seat fact (gather-seat-selection-facts.ts)
+// keeps G11a, the journal timeout override and the review-seat family guard,
+// and the preview derives the same seat from the same records.
+// ---------------------------------------------------------------------------
+
+describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
+  const ENTRY_MINT = makeUlidMinter();
+
+  it('keeps G11a: a recorded advance for the round IS the next seat', () => {
+    const attempt = attemptFixture();
+    const advanceKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const entries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, advanceKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, advanceKey, 'refused', 'runner-refused', NOW, 'next-seat-rate-limited-1'),
+    ];
+    const record = runRecord();
+    expect(implementerSeatOf(record, 'seat-failed', entries, [attempt], (l, r) => l === r)).toEqual({
+      ok: true,
+      seatIndex: 1,
+    });
+    // An exhausted advance reads no seat: the run parks, never re-derives.
+    const exhaustedEntries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, advanceKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, advanceKey, 'refused', 'runner-refused', NOW, 'next-seat-rate-limited-none'),
+    ];
+    expect(implementerSeatOf(record, 'seat-failed', exhaustedEntries, [attempt], (l, r) => l === r)).toEqual({
+      ok: false,
+    });
+  });
+
+  it('keeps the journal timeout override and the review-seat family guard', () => {
+    // Both first-pass seats share a model: a timed-out turn refuses that model
+    // for the rest of the lane, so the next seat is none. The override comes
+    // from the journal (stop-timeout at round 0, seat 0), not the record.
+    const twoSeatsPlan = {
+      version: 1 as const,
+      'first-pass': [
+        { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+        { id: 'fp-2', model: 'model-example-1', tool: 'opencode' },
+      ],
+      fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+      review: [],
+    };
+    const attempt = attemptFixture({ seatPlan: twoSeatsPlan, stopReason: 'none' });
+    const stopKey = stepKey({ round: 0, step: 'stop', seatIndex: 0, attemptOrdinal: null, head12: null });
+    const dispatchKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const timedOut = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, dispatchKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, dispatchKey, 'completed', 'dispatch-started', NOW),
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, stopKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, stopKey, 'completed', 'stop-timeout', NOW),
+    ];
+    expect(implementerSeatOf(runRecord(), 'running', timedOut, [attempt], (l, r) => l === r)).toEqual({ ok: false });
+    // Without the journal the recorded stop reason is `none`: seat 1 is next.
+    expect(implementerSeatOf(runRecord(), 'running', [], [attempt], (l, r) => l === r)).toEqual({
+      ok: true,
+      seatIndex: 1,
+    });
+    // A plan with review seats fails closed without a family comparator.
+    const withReview = {
+      ...twoSeatsPlan,
+      review: [{ id: 'rv-1', model: 'review-model-1', tool: 'review-cli' }],
+    };
+    const reviewing = attemptFixture({ seatPlan: withReview });
+    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing])).toEqual({ ok: false });
+    expect(implementerSeatOf(runRecord(), 'running', [], [reviewing], (l, r) => l === r)).toEqual({
+      ok: true,
+      seatIndex: 1,
+    });
+  });
+
+  it('the shared history helper applies the timeout override exactly once per attempt', () => {
+    const attempt = attemptFixture();
+    const stopKey = stepKey({ round: 0, step: 'stop', seatIndex: 0, attemptOrdinal: null, head12: null });
+    const dispatchKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const timedOut = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, dispatchKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, dispatchKey, 'completed', 'dispatch-started', NOW),
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, stopKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, stopKey, 'completed', 'stop-timeout', NOW),
+    ];
+    expect(laneSeatHistoryOf([attempt], timedOut, RUN_ID)).toEqual([
+      { role: 'first-pass', seatIndex: 0, model: 'model-example-1', stopReason: 'timeout' },
+    ]);
+    expect(laneSeatHistoryOf([attempt], [], RUN_ID)).toEqual([
+      { role: 'first-pass', seatIndex: 0, model: 'model-example-1', stopReason: 'none' },
+    ]);
+  });
+
+  it('the preview and the implementer seat fact name the same seat at the same instant', async () => {
+    const attempt = attemptFixture({ state: 'collected', stopReason: 'none' });
+    const record = runRecord();
+    const entries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null }), attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null }), 'completed', 'dispatch-started', NOW),
+    ];
+    const seatFact = implementerSeatOf(record, 'running', entries, [attempt], (l, r) => l === r);
+    expect(seatFact).toEqual({ ok: true, seatIndex: 1 });
+
+    // The same records, read back through the preview: the work order's
+    // attempts, the run journal, the catalogue plan. Rotation is off
+    // (policy.seats.rotate: []), nothing cools, nothing is unhealthy or busy,
+    // and there is no cross-lane seat fact to differ on.
+    const preview = new PreviewSeatSelectionUseCase({
+      seatCatalog: {
+        readSeatCatalog: () => ({ outcome: 'ok', catalog: {} }),
+        readSeatPlan: () => ({ plan: SEAT_PLAN }),
+      },
+      workOrderRepo: {
+        findWorkOrderById: async (id) => (id === 'wo-example-1' ? WORK_ORDER : null),
+        listWorkOrdersByProject: async () => [WORK_ORDER],
+      },
+      attemptRepo: {
+        listAttemptsByWorkOrder: async () => [attempt],
+        listAllAttempts: async () => [attempt],
+      },
+      hosts: [],
+      nowIso: () => NOW,
+      laneRunJournal: { listForRun: async () => entries },
+      runId: RUN_ID,
+      sameModelFamily: (left, right) => left === right,
+    });
+    const result = await preview.execute({
+      projectId: 'project-example-1',
+      role: 'first-pass',
+      workOrderId: 'wo-example-1',
+      nowIso: NOW,
+    });
+    expect(result).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    expect(result.outcome === 'selected' && result.seat.id).toBe('fp-2');
+    // Same instant, same seat: the preview's seat index is the fact's.
+    expect(result.outcome === 'selected' && result.seatIndex).toBe(seatFact.ok ? seatFact.seatIndex : -1);
   });
 });

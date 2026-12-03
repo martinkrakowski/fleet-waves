@@ -1,0 +1,493 @@
+import { describe, expect, it } from 'vitest';
+
+import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import { InvariantSnapshotAdapter, type InvariantSnapshotAdapterOptions } from '../InvariantSnapshotAdapter.adapter.js';
+
+const RUN_ID = 'c'.repeat(64);
+const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
+
+type Script = (argv: readonly string[]) => Partial<CommandRunResult> | Promise<Partial<CommandRunResult>> | null | never;
+const ok = (stdout: string): Partial<CommandRunResult> => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+
+class FakeExecutor implements CommandExecutorPort {
+  calls: (readonly string[])[] = [];
+  options: unknown[] = [];
+  constructor(private readonly script: Script) {}
+  async run(argv: readonly string[], options?: unknown): Promise<CommandRunResult> {
+    this.calls.push(argv);
+    this.options.push(options);
+    return (await this.script(argv)) as CommandRunResult;
+  }
+}
+
+const DF = 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 104857600 4194304 100663296 4% /pool\n';
+const WORKTREES = 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\nHEAD def\n\nworktree /clone/wt2\nHEAD ghi\n\n';
+
+function driverScript(overrides: { df?: string; worktrees?: string; show?: string; journal?: string } = {}): Script {
+  return (argv) => {
+    if (argv[0] === 'df') return ok(overrides.df ?? DF);
+    if (argv[0] === 'git') return ok(overrides.worktrees ?? WORKTREES);
+    if (argv[0] === 'systemctl') return ok(overrides.show ?? 'ActiveState=active\nNRestarts=0\n');
+    if (argv[0] === 'journalctl') return ok(overrides.journal ?? '');
+    return null;
+  };
+}
+
+function gateScript(lines: string): Script {
+  return () => ok(lines);
+}
+
+function build(over: Partial<InvariantSnapshotAdapterOptions> = {}, driver: Script = driverScript()) {
+  const executor = new FakeExecutor(driver);
+  const options: InvariantSnapshotAdapterOptions = {
+    executor,
+    driverUnitName: 'fleet-v2-driver.service',
+    worktreeClonePath: '/clone',
+    worktreeLimit: 10,
+    worktreeFilesystemPath: '/pool',
+    nowMs: () => NOW_MS,
+    ...over,
+  };
+  return { adapter: new InvariantSnapshotAdapter(options), executor };
+}
+
+async function read(adapter: InvariantSnapshotAdapter, deadlineMs = 30_000): Promise<Record<string, unknown>> {
+  const r = await adapter.read(deadlineMs);
+  expect(r.ok).toBe(true);
+  return (r as unknown as { snapshot: Record<string, unknown> }).snapshot;
+}
+
+const UNAVAILABLE = { unavailable: true };
+const gating = (n: number, host = 'gate-1') =>
+  Array.from({ length: n }, (_, i) => ({
+    runId: `run-${i}`,
+    gatingSinceIso: '2026-12-02T11:00:00.000Z',
+    gateHost: host,
+    gateRunId: RUN_ID,
+  }));
+
+describe('InvariantSnapshotAdapter probes', () => {
+  it('reads worktree capacity, disk free and an empty restart history on a healthy host', async () => {
+    const snap = await read(build().adapter);
+    expect(snap.worktreeCapacity).toEqual({ available: 10, active: 2 });
+    expect(snap.diskFreeGiB).toEqual([{ root: '/pool', freeGiB: 96 }]);
+    expect(snap.driverRestarts).toEqual([]);
+  });
+
+  it('records zero jobs for thirteen gating runs when the gate host answers an empty listing', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => gating(13) },
+    });
+    const snap = await read(adapter);
+    const stalls = snap.gatingStalls as { jobPresent: boolean }[];
+    expect(Array.isArray(stalls)).toBe(true);
+    expect(stalls).toHaveLength(13);
+    expect(stalls.every((s) => s.jobPresent === false)).toBe(true);
+  });
+
+  it('marks a gating run whose job is running on the gate host as present', async () => {
+    const gate = new FakeExecutor(gateScript(`JOB ref-0 running 1 2 ${RUN_ID}\n`));
+    const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => gating(1) } });
+    expect(((await read(adapter)).gatingStalls as { jobPresent: boolean }[])[0]?.jobPresent).toBe(true);
+  });
+
+  it('is unavailable, not zero, when the gate host is unreachable or has no executor', async () => {
+    const dead = new FakeExecutor(() => ({ exitCode: null, signal: null, stdout: '', stderr: '', error: 'ssh', errorCode: 'spawn-error' }));
+    const a = build({ hostExecutors: { 'gate-1': dead }, readers: { gatingRuns: async () => gating(13) } });
+    expect((await read(a.adapter)).gatingStalls).toEqual(UNAVAILABLE);
+    const b = build({ readers: { gatingRuns: async () => gating(13) } });
+    expect((await read(b.adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('never falls back to another host executor for a gate host', async () => {
+    const other = new FakeExecutor(gateScript(''));
+    const { adapter } = build({ hostExecutors: { 'gate-2': other }, readers: { gatingRuns: async () => gating(2, 'gate-1') } });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+    expect(other.calls).toHaveLength(0);
+  });
+
+  it('reports no gating stalls as an empty list when there are no gating runs, without any gate command', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => [] } });
+    expect((await read(adapter)).gatingStalls).toEqual([]);
+    expect(gate.calls).toHaveLength(0);
+  });
+
+  it('is unavailable, never ok, when runs without a gate run id meet an unrelated job on their host', async () => {
+    const gate = new FakeExecutor(gateScript('JOB ref-0 running 1 2 -\n'));
+    const runs = Array.from({ length: 5 }, (_, i) => ({
+      runId: `r${i}`,
+      gatingSinceIso: '2026-12-02T11:55:00.000Z',
+      gateHost: 'gate-1',
+    }));
+    const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } });
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('marks runs without a gate run id as without a job when their host lists no job at all', async () => {
+    const gate = new FakeExecutor(gateScript(''));
+    const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1' }];
+    const { adapter } = build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } });
+    expect(((await read(adapter)).gatingStalls as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+  });
+
+  it('is unavailable for a truncated or malformed worktree listing', async () => {
+    for (const worktrees of ['worktree /clone\nHEAD abc', 'worktree /clone\n', 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\n', 'worktree /clone\nHEAD abc\nsurprise line\n']) {
+      const snap = await read(build({}, driverScript({ worktrees })).adapter);
+      expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    }
+    const complete = await read(build({}, driverScript({ worktrees: 'worktree /clone\nHEAD abc\nbranch refs/heads/main\n\n' })).adapter);
+    expect(complete.worktreeCapacity).toEqual({ available: 10, active: 0 });
+  });
+
+  it('treats a listing without its closing blank line, or one cut by the output cap, as unavailable and never as a smaller pool', async () => {
+    const withoutClose = 'worktree /clone\nHEAD abc\n\nworktree /clone/wt1\nHEAD def\n';
+    const snap = await read(build({}, driverScript({ worktrees: withoutClose })).adapter);
+    expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    const capped: Script = (argv) =>
+      argv[0] === 'git'
+        ? { exitCode: 0, signal: null, stdout: 'worktree /clone\nHEAD abc\n\n', stderr: '', errorCode: 'max-buffer' }
+        : driverScript()(argv);
+    expect((await read(build({}, capped).adapter)).worktreeCapacity).toEqual(UNAVAILABLE);
+  });
+
+  it('queries the journal over the configured restart window, not a fixed hour', async () => {
+    const { adapter, executor } = build(
+      { restartWindowMinutes: 120 },
+      driverScript({ show: 'ActiveState=active\nNRestarts=4\n', journal: '' }),
+    );
+    await read(adapter);
+    const call = executor.calls.find((c) => c[0] === 'journalctl');
+    expect(call).toBeDefined();
+    expect(call?.[call.indexOf('--since') + 1]).toBe(`@${Math.floor((NOW_MS - 120 * 60_000) / 1000)}`);
+  });
+
+  it('is unavailable without a gating-run reader', async () => {
+    expect((await read(build().adapter)).gatingStalls).toEqual(UNAVAILABLE);
+  });
+
+  it('reads restart timestamps from the journal when the unit has restarted', async () => {
+    const journal =
+      '2026-12-02T11:30:00-0500 host systemd[1]: fleet-v2-driver.service: Scheduled restart job, restart counter is at 1.\n' +
+      '2026-12-02T11:31:00-0500 host driver[1]: ordinary log line that is never kept\n' +
+      '2026-12-02T11:40:00+0000 host systemd[1]: fleet-v2-driver.service: Scheduled restart job, restart counter is at 2.\n';
+    const { adapter } = build({}, driverScript({ show: 'ActiveState=active\nNRestarts=2\n', journal }));
+    const snap = await read(adapter);
+    expect(snap.driverRestarts).toEqual(['2026-12-02T11:30:00-05:00', '2026-12-02T11:40:00+00:00']);
+    expect(JSON.stringify(snap)).not.toContain('ordinary log line');
+  });
+
+  it('reads a journal offset written with a colon (-05:00), as current journalctl prints it', async () => {
+    const journal = '2026-12-02T15:34:00-05:00 host systemd[1]: fleet-v2-driver.service: Scheduled restart job, restart counter is at 1.\n';
+    const { adapter } = build({}, driverScript({ show: 'ActiveState=active\nNRestarts=1\n', journal }));
+    expect((await read(adapter)).driverRestarts).toEqual(['2026-12-02T15:34:00-05:00']);
+  });
+
+  it('uses injected readers for lease, halt, journal, credit and seats and passes the remaining budget', async () => {
+    const seen: number[] = [];
+    const reader = (value: unknown) => async (ms: number) => {
+      seen.push(ms);
+      return value;
+    };
+    const { adapter } = build({
+      readers: {
+        driverLease: reader({ present: true, lapsed: false, activeRuns: 1 }),
+        haltMarker: reader({ state: 'clear' }),
+        journalIntegrity: reader({ corruptCount: 0 }),
+        creditBalance: reader({ usd: 12 }),
+        seatStats: reader([]),
+        passTimings: reader([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]),
+        seatChains: reader([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]),
+        worktreeGc: reader({ state: 'enabled' }),
+      },
+    });
+    const snap = await read(adapter, 5000);
+    expect(snap.passTimings).toEqual([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]);
+    expect(snap.creditBalance).toEqual({ usd: 12 });
+    expect(snap.haltMarker).toEqual({ state: 'clear' });
+    expect(snap.seatChains).toEqual([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]);
+    expect(snap.worktreeGc).toEqual({ state: 'enabled' });
+    expect(seen).toHaveLength(8);
+    expect(seen.every((ms) => ms > 0 && ms <= 5000)).toBe(true);
+  });
+
+  it('is unavailable for a reader that throws, rejects or hangs past the budget', async () => {
+    const { adapter } = build({
+      readers: {
+        creditBalance: () => {
+          throw new Error('boom');
+        },
+        seatStats: () => Promise.reject(new Error('boom')),
+        haltMarker: () => new Promise(() => undefined),
+      },
+    });
+    const snap = await read(adapter, 30);
+    expect(snap.creditBalance).toEqual(UNAVAILABLE);
+    expect(snap.seatStats).toEqual(UNAVAILABLE);
+    expect(snap.haltMarker).toEqual(UNAVAILABLE);
+  });
+});
+
+describe('InvariantSnapshotAdapter refusals', () => {
+  it('returns unavailable on non-zero exit, null exit code, signal, spawn error or empty stdout', async () => {
+    const bads: Partial<CommandRunResult>[] = [
+      { exitCode: 1, signal: null, stdout: 'x', stderr: '' },
+      { exitCode: null, signal: null, stdout: '', stderr: '' },
+      { exitCode: 0, signal: 'SIGTERM', stdout: 'x', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'x', stderr: '', error: 'spawn' },
+      ok(''),
+    ];
+    for (const bad of bads) {
+      const snap = await read(build({}, () => bad).adapter);
+      expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+      expect(snap.diskFreeGiB).toEqual(UNAVAILABLE);
+      expect(snap.driverRestarts).toEqual(UNAVAILABLE);
+    }
+  });
+
+  it('returns unavailable on malformed df, systemd or worktree output', async () => {
+    const cases = [
+      { df: 'Filesystem\n/dev/x notanumber 1 2 3 /pool\n' },
+      { df: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 1 200 1% /pool\n' },
+      { df: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 0 0 0 0% /pool\n' },
+      { df: 'only one line' },
+      { worktrees: 'garbage\n' },
+      { show: 'ActiveState=active\nNRestarts=abc\n' },
+      { show: 'NRestarts=0\n' },
+      { show: 'ActiveState=active\nNRestarts=2\n', journal: 'not an iso line: Scheduled restart job\n' },
+    ];
+    for (const c of cases) {
+      const snap = await read(build({}, driverScript(c)).adapter);
+      const unavailable = [snap.worktreeCapacity, snap.diskFreeGiB, snap.driverRestarts].filter(
+        (v) => (v as { unavailable?: boolean })?.unavailable === true,
+      );
+      expect(unavailable).toHaveLength(1);
+    }
+  });
+
+  it('returns unavailable when the executor times out or rejects', async () => {
+    const timeout = await read(
+      build({}, () => ({ exitCode: null, signal: null, stdout: '', stderr: '', error: 'timed out', errorCode: 'timeout' })).adapter,
+    );
+    expect(timeout.diskFreeGiB).toEqual(UNAVAILABLE);
+    const rejecting = await read(
+      build({}, () => {
+        throw new Error('boom');
+      }).adapter,
+    );
+    expect(rejecting.worktreeCapacity).toEqual(UNAVAILABLE);
+  });
+
+  it('returns unavailable on null inputs or a null executor result', async () => {
+    const snap = await read(build({}, () => null).adapter);
+    expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    const nullOptions = new InvariantSnapshotAdapter(null as never);
+    expect(await nullOptions.read(1000)).toEqual({ ok: false, reason: 'unavailable' });
+  });
+
+  it('returns unavailable without spawning when array inputs are non-arrays', async () => {
+    const executor = new FakeExecutor(driverScript());
+    for (const bad of ['x', {}, 7]) {
+      const adapter = new InvariantSnapshotAdapter({
+        executor,
+        driverUnitName: 'u.service',
+        worktreeClonePath: '/clone',
+        worktreeLimit: 1,
+        worktreeFilesystemPath: '/pool',
+        laneHostRoots: bad as never,
+      });
+      expect(await adapter.read(1000)).toEqual({ ok: false, reason: 'unavailable' });
+    }
+    const adapter = build({ readers: { gatingRuns: async () => 'not an array' } }).adapter;
+    expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+    expect(executor.calls).toHaveLength(0);
+  });
+
+  it('refuses throwing getter and Proxy inputs without invoking getters or spawning', async () => {
+    const executor = new FakeExecutor(driverScript());
+    let runs = 0;
+    const hostile = {
+      executor,
+      worktreeClonePath: '/clone',
+      worktreeLimit: 1,
+      worktreeFilesystemPath: '/pool',
+      get driverUnitName(): string {
+        runs += 1;
+        throw new Error('boom');
+      },
+    };
+    expect(await new InvariantSnapshotAdapter(hostile as never).read(1000)).toEqual({ ok: false, reason: 'unavailable' });
+    const proxy = new Proxy({}, { get: () => { runs += 1; return undefined; }, ownKeys: () => { runs += 1; return []; } });
+    expect(await new InvariantSnapshotAdapter(proxy as never).read(1000)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(runs).toBe(0);
+    expect(executor.calls).toHaveLength(0);
+  });
+
+  it('refuses unsafe unit names, relative paths and parent traversal', async () => {
+    const base = { executor: new FakeExecutor(driverScript()), worktreeLimit: 1 };
+    for (const bad of [
+      { driverUnitName: 'bad name.service', worktreeClonePath: '/c', worktreeFilesystemPath: '/p' },
+      { driverUnitName: 'u.service', worktreeClonePath: 'relative', worktreeFilesystemPath: '/p' },
+      { driverUnitName: 'u.service', worktreeClonePath: '/c/../etc', worktreeFilesystemPath: '/p' },
+      { driverUnitName: 'u.service', worktreeClonePath: '/c', worktreeFilesystemPath: '/p;rm' },
+    ]) {
+      expect(await new InvariantSnapshotAdapter({ ...base, ...bad }).read(1000)).toEqual({ ok: false, reason: 'unavailable' });
+    }
+  });
+
+  it('returns unavailable without spawning when the deadline budget is exhausted', async () => {
+    for (const deadline of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '5' as never]) {
+      const { adapter, executor } = build();
+      const snap = await read(adapter, deadline);
+      for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
+      expect(executor.calls).toHaveLength(0);
+    }
+  });
+
+  it('skips probes whose budget ran out before they started', async () => {
+    let clock = NOW_MS;
+    const executor = new FakeExecutor(() => {
+      clock += 100;
+      return ok(DF);
+    });
+    const { adapter } = build({ executor, nowMs: () => clock });
+    // The shared clock jumps 100 ms per command, so with a 50 ms budget no probe may start after the first.
+    const snap = await read(adapter, 50);
+    expect(executor.calls.length).toBeLessThanOrEqual(4);
+    expect(Object.values(snap).filter((v) => (v as { unavailable?: boolean }).unavailable === true).length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('bounds every command by the remaining budget and the output cap', async () => {
+    const { adapter, executor } = build({ perProbeTimeoutMs: 9_000, maxBufferBytes: 2048 });
+    await read(adapter, 4000);
+    expect(executor.options.length).toBeGreaterThan(0);
+    for (const o of executor.options as { timeoutMs: number; maxBufferBytes: number }[]) {
+      expect(o.timeoutMs).toBeLessThanOrEqual(4000);
+      expect(o.maxBufferBytes).toBe(2048);
+    }
+  });
+
+  it('never returns raw command output', async () => {
+    const secret = 'sk-TESTSECRETVALUE';
+    const snap = await read(build({}, () => ({ exitCode: 1, signal: null, stdout: secret, stderr: secret })).adapter);
+    expect(JSON.stringify(snap)).not.toContain(secret);
+  });
+
+  it('handles a missing optional reader without throwing', async () => {
+    const { adapter } = build({ readers: {} });
+    const snap = await read(adapter);
+    expect(snap.driverLease).toEqual(UNAVAILABLE);
+    expect(snap.journalIntegrity).toEqual(UNAVAILABLE);
+    expect(snap.passTimings).toEqual(UNAVAILABLE);
+    expect(snap.seatChains).toEqual(UNAVAILABLE);
+    expect(snap.worktreeGc).toEqual(UNAVAILABLE);
+  });
+
+  it('measures every configured lane-host root on that host and never another', async () => {
+    const lane = new FakeExecutor(driverScript());
+    const { adapter, executor } = build({
+      hostExecutors: { lane1: lane },
+      laneHostRoots: [{ hostName: 'lane1', path: '/lane/root' }, { hostName: 'missing', path: '/other' }],
+    });
+    expect((await read(adapter)).diskFreeGiB).toEqual(UNAVAILABLE);
+    expect(lane.calls.filter((c) => c[0] === 'df' && c.at(-1) === '/lane/root')).toHaveLength(1);
+    expect(executor.calls.some((c) => c.at(-1) === '/other')).toBe(false);
+  });
+});
+
+describe('InvariantSnapshotAdapter worktree host and driver-unit environment', () => {
+  it('runs the worktree listing and the filesystem root on the configured host executor', async () => {
+    const remote = new FakeExecutor(driverScript());
+    const { adapter, executor } = build({ worktreeHostName: 'sol', hostExecutors: { sol: remote } });
+    const snap = await read(adapter);
+    expect(snap.worktreeCapacity).toEqual({ available: 10, active: 2 });
+    expect(snap.diskFreeGiB).toEqual([{ root: '/pool', freeGiB: 96 }]);
+    expect(remote.calls.map((c) => c[0]).sort()).toEqual(['df', 'git']);
+    expect(executor.calls.map((c) => c[0])).not.toContain('git');
+    expect(executor.calls.map((c) => c[0])).not.toContain('df');
+  });
+
+  it('is unavailable, never the driver host, when the worktree host has no executor', async () => {
+    const { adapter, executor } = build({ worktreeHostName: 'sol' });
+    const snap = await read(adapter);
+    expect(snap.worktreeCapacity).toEqual(UNAVAILABLE);
+    expect(snap.diskFreeGiB).toEqual(UNAVAILABLE);
+    expect(executor.calls.map((c) => c[0])).not.toContain('git');
+  });
+
+  it('passes the driver-unit environment to systemctl and journalctl only', async () => {
+    const show = 'ActiveState=active\nNRestarts=1\n';
+    const { adapter, executor } = build(
+      { driverUnitEnv: { PATH: '/bin', XDG_RUNTIME_DIR: '/run/user/1000' } },
+      driverScript({ show }),
+    );
+    await read(adapter);
+    const envs = executor.calls.map((c, i) => [c[0], (executor.options[i] as { env?: unknown }).env] as const);
+    for (const [cmd, env] of envs) {
+      if (cmd === 'systemctl' || cmd === 'journalctl') expect(env).toEqual({ PATH: '/bin', XDG_RUNTIME_DIR: '/run/user/1000' });
+      else expect(env).toBeUndefined();
+    }
+    expect(envs.map(([c]) => c)).toContain('journalctl');
+  });
+
+  it('refuses a malformed driver-unit environment', async () => {
+    const { adapter } = build({ driverUnitEnv: { 'bad key': 'x' } as never });
+    expect((await adapter.read(30_000)).ok).toBe(false);
+  });
+});
+
+describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
+  const hashOf = (i: number) => i.toString(16).padStart(24, '0');
+  const keyed = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      runId: `run-${i}`,
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
+      gateHost: 'gate-1',
+      gateKeyHash: hashOf(i + 1),
+    }));
+  const stallsOf = async (gate: FakeExecutor, runs: unknown) =>
+    (await read(build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } }).adapter))
+      .gatingStalls;
+
+  it('evaluates eleven gating runs, listing only their own job directories', async () => {
+    const gate = new FakeExecutor((argv) =>
+      ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
+    );
+    const stalls = (await stallsOf(gate, keyed(11))) as { jobPresent: boolean }[];
+    expect(stalls).toHaveLength(11);
+    expect(stalls.every((s) => s.jobPresent)).toBe(true);
+    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls[0]?.slice(5)).toEqual(keyed(11).map((r) => r.gateKeyHash));
+  });
+
+  it('marks a run whose own job directory is missing as without a job', async () => {
+    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
+    const stalls = (await stallsOf(gate, keyed(2))) as { jobPresent: boolean }[];
+    expect(stalls.map((s) => s.jobPresent)).toEqual([true, false]);
+  });
+
+  it('does not count a died or timed-out job as present', async () => {
+    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
+    expect(((await stallsOf(gate, keyed(1))) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+  });
+
+  it('treats a run that stored no gate key as without a job, and lists nothing for it', async () => {
+    const gate = new FakeExecutor(() => ok(''));
+    const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1', gateKeyHash: null }];
+    expect(((await stallsOf(gate, runs)) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+    expect(gate.calls).toHaveLength(0);
+  });
+
+  it('is unavailable when the listing is refused (a truncated or failed listing)', async () => {
+    const gate = new FakeExecutor(() => ok(Array.from({ length: 513 }, (_, i) => `JOB ${hashOf(i + 1)}-c0 running 1 2 -\n`).join('')));
+    expect(await stallsOf(gate, keyed(2))).toEqual(UNAVAILABLE);
+  });
+
+  it('is unavailable for a malformed key hash', async () => {
+    const gate = new FakeExecutor(() => ok(''));
+    expect(await stallsOf(gate, [{ ...keyed(1)[0], gateKeyHash: 'xyz' }])).toEqual(UNAVAILABLE);
+  });
+});
+

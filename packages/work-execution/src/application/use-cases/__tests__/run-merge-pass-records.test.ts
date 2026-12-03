@@ -112,7 +112,7 @@ async function harness(options: {
     async readVerification() { verificationCalls.count += 1; return { outcome: 'unknown', reasonCode: 'no-receipt' }; },
     async runVerification() { throw new Error('never'); },
   } as unknown as MergeVerificationPort;
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const hooked: Pick<LaneRunJournalPort, 'append' | 'listForKey'> = {
     append: (entry) => journal.append(entry),
     async listForKey(key) {

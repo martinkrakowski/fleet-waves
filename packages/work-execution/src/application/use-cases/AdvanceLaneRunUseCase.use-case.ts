@@ -108,6 +108,7 @@ import { performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
 import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import { latestKeyResultIsUncertain } from './advance-lane-run/uncertain-guard.js';
 import type { IsProxy } from '@fleet/shared';
 
 export interface AdvanceLaneRunDependencies {
@@ -276,6 +277,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     }
     const halted = read('halted');
     if (halted !== undefined && typeof halted !== 'boolean') {
+      return 'invalid-request';
+    }
+    const phantom = read('worktreePhantom');
+    if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
     }
     const nowIso = read('nowIso');
@@ -449,6 +454,18 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       if (decision.step === 'prepare') {
         return performPrepare(this.ctx, record, gathered, decision, request);
+      }
+      // UN2: a one-way forge step whose key family's latest result is
+      // `uncertain` is never executed again, even when the decider asks for
+      // it: the uncertainty forbids the retry, and the run parks for the
+      // owner. A journal listing that cannot be read safely leaves the step's
+      // state unestablishable — the step is parked there too, never executed
+      // on a guess that no uncertain result exists. No acting port is called
+      // and no new intent is appended in either case.
+      if (decision.step === 'push' || decision.step === 'merge-enqueue' || decision.step === 'premerge') {
+        if ((await latestKeyResultIsUncertain(this.ctx, decision.key)) !== 'clear') {
+          return performPark(this.ctx, record, 'step-refused', decision.step, facts.state, request);
+        }
       }
       if (decision.step === 'dispatch') {
         return performDispatch(this.ctx, record, gathered, decision, request);

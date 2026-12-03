@@ -78,7 +78,8 @@ export interface ReapLaneWorktreesDependencies {
    * C2'. Absent (or without `inspectWorktreeForRemoval` / `removeWorktree`):
    * a removal is refused `not-configured`.
    */
-  readonly workspace?: Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree'>;
+  readonly workspace?: Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree' | 'archiveWorktreeHead'> &
+    Partial<Pick<WorkspacePort, 'listWorktrees'>>;
   /** C2': the fail-closed artifact-manifest check for `--force-unsealed`. */
   readonly attemptArtifact?: Pick<AttemptArtifactPort, 'checkArtifactManifestForRemoval'>;
   /** C2': the scoped owner approval for `--force-unsealed`. */
@@ -98,6 +99,9 @@ export interface ReapLaneWorktreesDependencies {
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
+
+/** A stopped run's unpublished work is archived and removed only after this much idleness (seven days). */
+const STOPPED_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The largest number of runs one reap pass scans; more is a refusal. */
 const MAX_RUNS_PER_REAP = 4_096;
@@ -135,6 +139,70 @@ const DECLARED_REMOVE_REFUSALS: ReadonlySet<string> = new Set([
   'artifacts not collected',
   'artifacts changed since collection',
 ]);
+
+/** The longest cursor (a run id) a request may carry. */
+const MAX_CURSOR_CHARS = 256;
+
+/** The most worktrees one clone listing may carry before it is treated as unavailable. */
+const MAX_LISTED_WORKTREES = 16_384;
+
+/** The `branchTip` text recorded when a worktree was already gone, so no removal ever produced a tip. */
+const GONE_WORKTREE_BRANCH_TIP = 'unknown (worktree already gone)';
+
+/**
+ * One sweep's answer for one clone: the registered, non-stale worktree paths,
+ * or `unavailable` when the listing failed, was malformed, was empty or does
+ * not demonstrably use the path form the runs record.
+ */
+type ClonePathListing = ReadonlySet<string> | 'unavailable';
+
+/** Drop trailing and repeated slashes so a cosmetic path variant still compares equal. */
+function normalisePathForCompare(path: string): string {
+  const collapsed = path.replace(/\/{2,}/g, '/');
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+}
+
+/**
+ * Validate one clone's `listWorktrees` answer. Anything but a non-empty,
+ * fully well-formed `listed` answer is `unavailable`: git always lists the
+ * main worktree, so an empty list is a glitch, never "everything is gone". An
+ * answer none of whose live paths sits under the clone's worktree root also
+ * proves nothing about the recorded path form (a symlinked root would make
+ * every present worktree look absent), so it is `unavailable` too.
+ */
+function readClonePathListing(raw: unknown, worktreeRoot: string): ClonePathListing {
+  try {
+    const snap = snapshotPlainDataRecord(raw);
+    if (snap === null || snap['outcome'] !== 'listed') {
+      return 'unavailable';
+    }
+    const dense = readDenseArray(snap['worktrees'], MAX_LISTED_WORKTREES);
+    if (dense.kind !== 'ok' || dense.items.length === 0) {
+      return 'unavailable';
+    }
+    const live = new Set<string>();
+    for (const item of dense.items) {
+      const entry = snapshotPlainDataRecord(item);
+      if (entry === null || !isSafeAbsolutePath(entry['path']) || typeof entry['prunable'] !== 'boolean') {
+        return 'unavailable';
+      }
+      if (entry['prunable'] === false) {
+        live.add(normalisePathForCompare(entry['path']));
+      }
+    }
+    const rootPrefix = normalisePathForCompare(worktreeRoot) + '/';
+    let underRoot = false;
+    for (const path of live) {
+      if (path.startsWith(rootPrefix)) {
+        underRoot = true;
+        break;
+      }
+    }
+    return underRoot ? live : 'unavailable';
+  } catch {
+    return 'unavailable';
+  }
+}
 
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -370,6 +438,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     const alreadyRemoved: { readonly runId: string }[] = [];
     const skipped: { readonly runId: string; readonly reason: string }[] = [];
     const journalFailed: ReapWorktreeJournalFailureEntry[] = [];
+    let memoSkipped = 0;
 
     const workOrderCache = new Map<string, unknown>();
     const attemptsCache = new Map<string, unknown>();
@@ -390,7 +459,26 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       return records;
     };
 
-    for (const run of runs) {
+    const maxRemovals = request.maxRemovals ?? Number.POSITIVE_INFINITY;
+    const skipRunIds = new Set<string>(request.skipRunIds ?? []);
+    const listedPathsByClone = new Map<string, ClonePathListing>();
+    // Resume after the previous scan's last evaluated run; a cursor no longer
+    // in the list starts over, so a vanished run can never hide the rest.
+    const cursorIndex = typeof request.cursor === 'string' ? runs.findIndex((run) => run.runId === request.cursor) : -1;
+    const startIndex = cursorIndex >= 0 ? cursorIndex + 1 : 0;
+    let lastVisitedRunId: string | null = null;
+    let stoppedEarly = false;
+    for (let index = startIndex; index < runs.length; index += 1) {
+      const run = runs[index] as LaneRunRecord;
+      if (removed.length >= maxRemovals || (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs)) {
+        stoppedEarly = true;
+        break;
+      }
+      lastVisitedRunId = run.runId;
+      if (skipRunIds.has(run.runId)) {
+        memoSkipped += 1;
+        continue;
+      }
       try {
         const evaluation = await evaluateRunCandidate({
           deps,
@@ -421,6 +509,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           alreadyRemoved,
           refused,
           journalFailed,
+          listedPathsByClone,
         });
       } catch {
         // No single run may abort the pass or discard what the others reported.
@@ -436,7 +525,19 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     skipped.sort(byRunId);
     journalFailed.sort(byRunId);
 
-    return { outcome: 'reaped', dryRun, removed, alreadyRemoved, refused, skipped, journalFailed };
+    const nextCursor = stoppedEarly ? (lastVisitedRunId ?? request.cursor ?? null) : null;
+    // Present only when the scan stopped early; absent means it reached the end of the run list.
+    return {
+      outcome: 'reaped',
+      dryRun,
+      removed,
+      alreadyRemoved,
+      refused,
+      skipped,
+      journalFailed,
+      ...(memoSkipped > 0 ? { memoSkipped } : {}),
+      ...(nextCursor !== null ? { nextCursor } : {}),
+    };
   }
 }
 
@@ -668,6 +769,36 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
   if (forceUnsealed !== undefined && typeof forceUnsealed !== 'boolean') {
     return 'invalid-request';
   }
+  const maxRemovals = snap['maxRemovals'];
+  if (
+    maxRemovals !== undefined &&
+    (typeof maxRemovals !== 'number' || !Number.isSafeInteger(maxRemovals) || maxRemovals < 1 || maxRemovals > 1000)
+  ) {
+    return 'invalid-request';
+  }
+  const skipRunIds = snap['skipRunIds'];
+  if (
+    skipRunIds !== undefined &&
+    (!Array.isArray(skipRunIds) || skipRunIds.length > 4096 || skipRunIds.some((id) => typeof id !== 'string'))
+  ) {
+    return 'invalid-request';
+  }
+  const deadlineAtMs = snap['deadlineAtMs'];
+  if (deadlineAtMs !== undefined && (typeof deadlineAtMs !== 'number' || !Number.isFinite(deadlineAtMs))) {
+    return 'invalid-request';
+  }
+  const cursor = snap['cursor'];
+  if (
+    cursor !== undefined &&
+    cursor !== null &&
+    (typeof cursor !== 'string' ||
+      cursor.length === 0 ||
+      cursor.length > MAX_CURSOR_CHARS ||
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]/.test(cursor))
+  ) {
+    return 'invalid-request';
+  }
   const nowIso = snap['nowIso'];
   if (
     nowIso !== undefined &&
@@ -873,6 +1004,8 @@ interface ReapCandidateWorktreeParams {
   readonly alreadyRemoved: { readonly runId: string }[];
   readonly refused: { readonly runId: string; readonly reason: string }[];
   readonly journalFailed: ReapWorktreeJournalFailureEntry[];
+  /** One sweep's per-clone listing cache, shared across runs. */
+  readonly listedPathsByClone: Map<string, ClonePathListing>;
 }
 
 /**
@@ -890,6 +1023,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     deps,
     run,
     latestAttempt,
+    workOrder,
     clone,
     recordedHost,
     dryRun,
@@ -900,6 +1034,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     alreadyRemoved,
     refused,
     journalFailed,
+    listedPathsByClone,
   } = params;
   if (dryRun) {
     removed.push({ runId: run.runId, branchTip: null });
@@ -956,6 +1091,50 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   ) {
     refused.push({ runId: run.runId, reason: 'not-configured' });
     return;
+  }
+
+  // One listing per clone answers "is it still registered" for every run of
+  // that clone, so the runs whose worktrees are long gone cost no per-run
+  // inspection. Any doubt falls through to the per-run inspection below.
+  if (typeof workspace.listWorktrees === 'function') {
+    const cacheKey = `${clone.path}\0${recordedHost.hostName ?? ''}`;
+    let listing = listedPathsByClone.get(cacheKey);
+    if (listing === undefined) {
+      try {
+        listing = readClonePathListing(
+          await withBudget(
+            workspace.listWorktrees.call(workspace, { repositoryRoot: clone.path, recordedHost }),
+            budget,
+          ),
+          clone.worktreeRoot,
+        );
+      } catch {
+        listing = 'unavailable';
+      }
+      listedPathsByClone.set(cacheKey, listing);
+    }
+    if (listing !== 'unavailable' && !listing.has(normalisePathForCompare(latestAttempt.worktreePath))) {
+      // The worktree is gone. Record it under the same keyed marker a removal
+      // writes (no path in the detail), so later sweeps skip it before any read.
+      const failureReason = await recordRemovalJournalEntry(
+        deps,
+        latestAttempt,
+        run.runId,
+        nowIso,
+        GONE_WORKTREE_BRANCH_TIP,
+        budget,
+      );
+      if (failureReason !== null) {
+        journalFailed.push({
+          runId: run.runId,
+          attemptId: latestAttempt.id,
+          branchTip: GONE_WORKTREE_BRANCH_TIP,
+          reason: failureReason,
+        });
+      }
+      alreadyRemoved.push({ runId: run.runId });
+      return;
+    }
   }
 
   // The facts, read under the caller's hold; an unreadable read is unknown.
@@ -1027,6 +1206,52 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   const liveness = await worktreeRunnerLiveness(resolveRunner, latestAttempt, recordedHost, budget);
   if (liveness !== 'idle') {
     refused.push({ runId: run.runId, reason: liveness });
+    return;
+  }
+
+  // The archive rule: a merged run, or a stopped run idle for seven days, may
+  // be removed with its unpublished work archived under refs/archive/<runId>;
+  // work already on the default branch (or patch-equivalent to it) needs no
+  // ref; any other stopped run is kept. The ref is written and read back
+  // BEFORE any approval is consumed or any removal runs.
+  const activityMs = Date.parse(facts.lastActivity.iso);
+  const idleLongEnough = !facts.lastActivity.unknown && Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
+  const mayArchive = workOrder.state === 'merged' || idleLongEnough;
+  let archiveNote = '';
+  if (workspace.archiveWorktreeHead === undefined) {
+    refused.push({ runId: run.runId, reason: 'not-configured' });
+    return;
+  }
+  let rawArchive: unknown;
+  try {
+    rawArchive = await withBudget(
+      workspace.archiveWorktreeHead.call(workspace, {
+        repositoryRoot: clone.path,
+        runId: run.runId,
+        head: facts.head,
+        defaultRef: 'refs/remotes/origin/main',
+        writeRef: mayArchive,
+        recordedHost,
+      }),
+      budget,
+    );
+  } catch {
+    refused.push({ runId: run.runId, reason: 'archive-unknown' });
+    return;
+  }
+  const archiveOutcome = readOutcomeOf(rawArchive);
+  if (archiveOutcome === 'archived') {
+    const writtenRef = readRefOf(rawArchive);
+    if (writtenRef === null) {
+      refused.push({ runId: run.runId, reason: 'archive-unknown' });
+      return;
+    }
+    archiveNote = `; archived ${writtenRef}`;
+  } else if (archiveOutcome === 'unpublished') {
+    refused.push({ runId: run.runId, reason: 'unpublished-work-recent' });
+    return;
+  } else if (archiveOutcome !== 'published' && archiveOutcome !== 'patch-equivalent') {
+    refused.push({ runId: run.runId, reason: archiveOutcome === 'refused' ? 'archive-refused' : 'archive-unknown' });
     return;
   }
 
@@ -1131,6 +1356,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       result.branchTip,
       budget,
       approvalReference,
+      archiveNote,
     );
     if (failureReason !== null) {
       journalFailed.push({
@@ -1151,6 +1377,19 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
 }
 
 /** The `outcome` of an adapter answer, or null when it is not a readable plain record. */
+/** The archive ref an `archived` answer names, only when it is under refs/archive/. */
+function readRefOf(raw: unknown): string | null {
+  try {
+    const snap = snapshotPlainDataRecord(raw);
+    const ref = snap === null ? null : snap['ref'];
+    return typeof ref === 'string' && ref.startsWith('refs/archive/') && ref.length <= 256 && !hasControlCharacter(ref)
+      ? ref
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function readOutcomeOf(raw: unknown): unknown {
   try {
     const snap = snapshotPlainDataRecord(raw);
@@ -1465,11 +1704,13 @@ async function recordRemovalJournalEntry(
   branchTip: string,
   budget: number,
   approvalReference?: string,
+  archiveNote = '',
 ): Promise<string | null> {
   const detail =
     `Removed the lane worktree for attempt ${attempt.id}; ` +
     `branch ${branchForRun(runId)} kept at ${branchTip}` +
-    (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '');
+    (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '') +
+    archiveNote;
   try {
     const rawEntries: unknown = await withBudget(
       deps.executionJournal.listJournalEntriesForAttempt(attempt.id),

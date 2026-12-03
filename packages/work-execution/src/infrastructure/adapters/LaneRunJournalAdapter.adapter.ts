@@ -22,6 +22,9 @@ import {
   prepareLaneRunJournalAppend,
   readLaneRunJournalEntry,
 } from '../../domain/lane-run-journal.js';
+import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
+import { readFenceToken } from '../../domain/fence-token.js';
+import { readExactPlainRecord, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type {
   LaneRunJournalAppendResult,
   LaneRunJournalPort,
@@ -30,6 +33,7 @@ import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
   inspectVersionedRecordListBytes,
+  readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
   StateFileUnknownVersionError,
@@ -54,6 +58,28 @@ export interface LaneRunJournalAdapterOptions {
    * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
    */
   readonly readOnly?: boolean;
+  /**
+   * FT2: verifies one `FenceToken` against the run's own lease (typically
+   * `LaneRunRepositoryPort.verifyFence`). Required only for fenced
+   * appends; legacy unfenced appends never consult it.
+   */
+  readonly verifyFence?: FenceVerifier;
+}
+
+/** FT2: verifies one token; null when the token names the current, unexpired lease. */
+export type FenceVerifier = (
+  token: FenceToken,
+  nowIso: string,
+  runId: string | null,
+) => Promise<FenceRefusal | null>;
+
+/** The `FenceRefusal` tokens a verifier may legitimately return; anything else is malformed. */
+const VERIFIER_REFUSALS: readonly string[] = [
+  'stale-fence', 'fence-ahead', 'holder-mismatch', 'lease-expired', 'no-lease', 'no-lease-readable',
+];
+
+function fenceRefusal(detail: string): LaneRunJournalAppendResult {
+  return { outcome: 'refused', reason: 'stale-fence', detail };
 }
 
 const DEFAULT_FILE_NAME = 'run-journal.json';
@@ -107,11 +133,32 @@ export function parseLaneRunJournalStateRecord(raw: unknown): LaneRunJournalEntr
 
 export class LaneRunJournalAdapter implements LaneRunJournalPort {
   private readonly inMemoryEntries: LaneRunJournalEntryRecord[] = [];
+  /** FT2: the in-memory high-water marks, one per run; they never go down. */
+  private readonly highWaterFences = new Map<string, number>();
+  /** FT2: promise-chain mutex serializing fenced in-memory appends. */
+  private fencedAppendChain: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options?: LaneRunJournalAdapterOptions) {}
 
-  async append(entry: LaneRunJournalEntryRecord): Promise<LaneRunJournalAppendResult> {
+  async append(entry: LaneRunJournalEntryRecord, fence?: FenceToken): Promise<LaneRunJournalAppendResult> {
     assertStoreWritable(this.options?.readOnly === true, 'LaneRunJournalAdapter');
+    if (fence !== undefined) {
+      const target = this.statePath;
+      if (target === null) {
+        // FT2: serialize fenced in-memory appends on a promise-chain mutex so
+        // `await verifyFence(...)` plus the high-water check and update are
+        // atomic against every other fenced append in this process.
+        const run = this.fencedAppendChain.then(() => this.appendFencedInMemory(entry, fence));
+        this.fencedAppendChain = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run;
+      }
+      // In file mode the whole decide-verify-check-update runs under the
+      // store's file lock, so it is atomic against every process.
+      return withFileLock(`${target}.lock`, async () => this.appendFenced(target, entry, fence));
+    }
     const target = this.statePath;
     if (target === null) {
       // In-memory branch: the whole decide-then-push runs synchronously (no
@@ -139,6 +186,119 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       await writeJsonAtomically(target, entries);
       return { outcome: 'appended', entry: copyEntry(stamped) };
     });
+  }
+
+  /**
+   * FT2, in memory: the fence checks run before the pure append decision; the
+   * decide-then-push tail is synchronous, so no interleaving can slip between
+   * the high-water check and the push.
+   */
+  private async appendFencedInMemory(
+    entry: LaneRunJournalEntryRecord,
+    fence: FenceToken,
+  ): Promise<LaneRunJournalAppendResult> {
+    return this.appendFenced(null, entry, fence);
+  }
+
+  /**
+   * FT2: one fenced append under the caller's guard (`target === null` is the
+   * in-memory store, already serialized by the caller's promise-chain mutex).
+   *
+   * Takeover window: a stale holder writing in the interval after takeover and
+   * before the new holder's first accepted write is ordered before the
+   * takeover and is accepted; once the new holder makes its first accepted
+   * write, the high-water mark rises above the stale holder's fence and the
+   * stale holder is refused here. Every refusal below writes nothing.
+   */
+  private async appendFenced(
+    target: string | null,
+    entry: LaneRunJournalEntryRecord,
+    fence: FenceToken,
+  ): Promise<LaneRunJournalAppendResult> {
+    // 1. Token shape, read through FT1's validator (property descriptors only,
+    //    no getter ever runs; hostile Proxies and wrong primitives fail closed).
+    const token = readFenceToken(fence);
+    if (token === null) {
+      return fenceRefusal('invalid-fence-token');
+    }
+    // 2. A token without a verifier configured cannot be verified: fail closed.
+    const verifyFence = this.options?.verifyFence;
+    if (verifyFence === undefined) {
+      return fenceRefusal('no-verifier');
+    }
+    // 3. The entry is read once into a snapshot; nothing below touches the
+    //    caller's object again, so it cannot change under the awaits.
+    const read = readLaneRunJournalEntry(entry);
+    if (!read.ok) {
+      return { outcome: 'refused', reason: 'invalid-entry', detail: read.error };
+    }
+    const normalized = read.entry;
+    const runId = normalized.runId;
+    if (typeof runId !== 'string' || runId.length === 0 || runId === '__proto__') {
+      return fenceRefusal('no-lease');
+    }
+    // 4. The run's high-water mark: in memory, the map; on disk, the sidecar
+    //    under the same lock. An unreadable mark is a refusal, never a pass as 0.
+    const mark: FenceMarkRead = target === null
+      ? { ok: true, version: 2, currentMark: this.highWaterFences.get(runId) ?? 0, runs: {} }
+      : await readFenceMarks(target, runId);
+    if (!mark.ok) {
+      return fenceRefusal('unreadable-fence-mark');
+    }
+    // A fence below the mark is stale, whatever the lease says now.
+    if (token.fence < mark.currentMark) {
+      return fenceRefusal('stale-fence');
+    }
+    // 5. Verify the token against the current lease. A throw, a rejection or a
+    //    non-`FenceRefusal` result is a refusal, never a pass.
+    const nowIso = typeof normalized.recordedAtIso === 'string' ? normalized.recordedAtIso : '';
+    let refusal: unknown;
+    try {
+      refusal = await verifyFence(token, nowIso, runId);
+    } catch {
+      return fenceRefusal('verifier-threw');
+    }
+    if (refusal !== null && !(typeof refusal === 'string' && VERIFIER_REFUSALS.includes(refusal))) {
+      return fenceRefusal('malformed-verifier-result');
+    }
+    if (refusal !== null) {
+      return fenceRefusal(refusal as string);
+    }
+    // 6. The pure append decision; a refusal raises no mark and writes nothing.
+    const entries = target === null ? this.inMemoryEntries : await this.readEntriesFromDisk(target);
+    const decision = prepareLaneRunJournalAppend(entries, normalized);
+    if (!decision.ok) {
+      return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
+    }
+    const stamped = copyEntry(decision.entry);
+    // 7. Write the entry, then raise the mark (a mark that would go down is
+    //    never written).
+    if (target === null) {
+      this.inMemoryEntries.push(stamped);
+      if (token.fence > mark.currentMark) {
+        this.highWaterFences.set(runId, token.fence);
+      }
+      return { outcome: 'appended', entry: copyEntry(stamped) };
+    }
+    // The mark is raised BEFORE the entry is written: a crash or write failure
+    // between the two leaves a raised mark with no entry (safe: the holder was
+    // verified current and the mark only ever refuses lower fences), never an
+    // entry recorded under a mark that did not rise.
+    // A v1 sidecar migrates to v2 on any accepted append.
+    if (mark.version === 1 || token.fence > mark.currentMark) {
+      const next = {
+        version: 2,
+        runs: { ...mark.runs, [runId]: Math.max(token.fence, mark.currentMark) },
+      };
+      // Never write a sidecar the reader would refuse for size (measured as written: pretty-printed).
+      if (Buffer.byteLength(`${JSON.stringify(next, null, 2)}\n`, 'utf8') > FENCE_MARK_MAX_BYTES) {
+        return fenceRefusal('fence-mark-full');
+      }
+      await writeJsonAtomically(`${target}.fence.json`, next);
+    }
+    entries.push(stamped);
+    await writeJsonAtomically(target, entries);
+    return { outcome: 'appended', entry: copyEntry(stamped) };
   }
 
   async listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]> {
@@ -235,4 +395,74 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     return [...inspection.records];
   }
+}
+
+/**
+ * FT2: read the run's high-water fence mark from the sidecar next to the
+ * journal (`<journal>.fence.json`). ENOENT is a fresh mark of `0`. The sidecar
+ * is either v2, exactly `{ version: 2, runs: { <runId>: <fence> } }`, or an
+ * existing v1 `{ version: 1, highWaterFence }`, whose global value stays the
+ * floor for every run until an accepted append migrates it to v2. Anything
+ * else (unreadable bytes, corrupt JSON, wrong shape or version, an extra key,
+ * a `__proto__` run key, a symbol or accessor key, a negative or non-safe
+ * integer value, a symlink or non-regular file) is refused, never treated as
+ * `0`. Cost bound: the sidecar is read through `readBoundedStoreBytes` with
+ * `FENCE_MARK_MAX_BYTES`, so nothing beyond the bound is ever opened into
+ * memory.
+ */
+const FENCE_MARK_MAX_BYTES = 65536;
+
+type FenceMarkRead =
+  | {
+    readonly ok: true;
+    readonly version: 1 | 2;
+    readonly currentMark: number;
+    readonly runs: Readonly<Record<string, number>>;
+  }
+  | { readonly ok: false };
+
+async function readFenceMarks(target: string, runId: string): Promise<FenceMarkRead> {
+  const bounded = await readBoundedStoreBytes(`${target}.fence.json`, FENCE_MARK_MAX_BYTES);
+  if (bounded.status === 'missing') {
+    return { ok: true, version: 2, currentMark: 0, runs: {} };
+  }
+  if (bounded.status !== 'ok') {
+    return { ok: false };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(bounded.bytes.toString('utf8')) as unknown;
+  } catch {
+    return { ok: false };
+  }
+  const v1 = readExactPlainRecord(raw, ['version', 'highWaterFence']);
+  if (v1 !== null) {
+    const floor = v1['highWaterFence'];
+    if (v1['version'] !== 1 || !isMarkValue(floor)) {
+      return { ok: false };
+    }
+    return { ok: true, version: 1, currentMark: floor, runs: {} };
+  }
+  const v2 = readExactPlainRecord(raw, ['version', 'runs']);
+  if (v2 === null || v2['version'] !== 2) {
+    return { ok: false };
+  }
+  const snapshot = snapshotPlainDataRecord(v2['runs']);
+  if (snapshot === null) {
+    return { ok: false };
+  }
+  const runs: Record<string, number> = {};
+  for (const key of Object.keys(snapshot)) {
+    const value = snapshot[key];
+    if (key.length === 0 || key === '__proto__' || !isMarkValue(value)) {
+      return { ok: false };
+    }
+    Object.defineProperty(runs, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  const own = Object.getOwnPropertyDescriptor(runs, runId);
+  return { ok: true, version: 2, currentMark: own === undefined ? 0 : (own.value as number), runs };
+}
+
+function isMarkValue(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }

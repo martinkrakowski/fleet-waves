@@ -138,7 +138,7 @@ function makeHarness(overrides: {
   withAttemptRepo?: boolean;
 } = {}): Harness {
   const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const halt = new ConductorHaltAdapter();
   const driverLease = new ConductorDriverLeaseAdapter();

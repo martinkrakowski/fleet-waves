@@ -66,6 +66,7 @@ import {
   GateReceiptAdapter,
   CollectAttemptArtifactsUseCase,
   CommitEditOnlyAttemptUseCase,
+  CommitSeatSelectionUseCase,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
   ConductorForgeGrantAdapter,
@@ -114,6 +115,9 @@ import {
   ProbeProjectUseCase,
   PullRequestFindingsReadAdapter,
   ReconcileAttemptUseCase,
+  ReconcileOrphanPullRequestsUseCase,
+  OrphanPullRequestNoticeAdapter,
+  PullRequestOrphanMarkAdapter,
   RecordSeatObservationUseCase,
   SeatObservationRepositoryAdapter,
   RegisterWorkOrderUseCase,
@@ -126,6 +130,7 @@ import {
   SshExecutor,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
+  WorktreeExistenceAdapter,
   composeCutoverShadowEvidence,
   consumptionId,
   forgeActionScope,
@@ -139,6 +144,7 @@ import {
   sha256HexDigest,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
+  KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
@@ -151,9 +157,12 @@ import {
   ShadowEvidenceAdapter,
   WORK_EXECUTION_STATE_FILES,
   ReapLaneWorktreesUseCase,
+  ReapOrphanWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
+  BundleArchiveRefsUseCase,
+  GateJobSweeper,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   ResumeLaneRunUseCase,
@@ -180,6 +189,7 @@ import {
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
   type StallAttentionAdapter,
+  type ReconcileOrphanPullRequestsUseCase as ReconcileOrphanPullRequestsUseCaseType,
   type ExportRunTelemetryUseCase,
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
@@ -1071,6 +1081,8 @@ export interface FleetCliRuntime {
     readonly executionJournal: ExecutionJournalAdapter;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
+    /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
+    readonly worktreeExistence: WorktreeExistenceAdapter;
     readonly runner: ExecutionRunnerAdapter;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;
@@ -1114,6 +1126,8 @@ export interface FleetCliRuntime {
     readonly inspectAttempt: InspectAttemptUseCase;
     readonly explainAttempt: ExplainAttemptUseCase;
     readonly prepareBriefPackage: PrepareBriefPackageUseCase;
+    /** SR5a: the seat commit behind `brief prepare --firstPassSeat auto`. */
+    readonly commitSeatSelection: CommitSeatSelectionUseCase;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
@@ -1181,6 +1195,8 @@ export interface FleetCliRuntime {
     readonly laneRunJournal: LaneRunJournalAdapter;
     readonly driverLease: ConductorDriverLeaseAdapter;
     readonly halt: ConductorHaltAdapter;
+    /** LCY4: the killall halt marker the pass reads at start and each admission (read-only when durable). */
+    readonly killallHalt: KillallHaltMarkerAdapter;
     /** FC12B: the audited stop port; its `auditGap` flags a missed sink write. */
     readonly requestLaneRunStop: AuditedRequestLaneRunStopPort;
     readonly inspectLaneRuns: InspectLaneRunsUseCase;
@@ -1188,6 +1204,8 @@ export interface FleetCliRuntime {
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
     readonly stallAttention: StallAttentionAdapter;
+    /** H21: flags and labels the open `fleet/run-*` pull requests no live run conducts; absent without a GitHub forge. */
+    readonly orphanPullRequests?: ReconcileOrphanPullRequestsUseCaseType;
     /** PT1a: the failing gate file a verification receipt recorded, read to class a gate park. */
     readonly gateFailingFile: GateFailingFileAdapter;
     /** PT1a: `policy.daemon.stallAfterMinutes` as resolved at composition. */
@@ -1198,6 +1216,8 @@ export interface FleetCliRuntime {
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
+    /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
+    readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */
     readonly reapOrphanSessions: ReapOrphanSessionsUseCase;
     /** OG22b: the operator-opt-in orphan-reservation reap (conductor reap --reservations --yes). */
@@ -1206,6 +1226,10 @@ export interface FleetCliRuntime {
     readonly reapOrphanReservationsDryRun: ReapOrphanReservationsUseCase;
     /** KW4b': the zombie reaper pass. */
     readonly reapZombies: ReapZombiesUseCase;
+    /** The sweep of finished detached gate-job directories no live run names. */
+    readonly sweepGateJobs: GateJobSweeper;
+    /** The nightly off-disk bundle of each project's refs/archive/*. */
+    readonly bundleArchiveRefs: BundleArchiveRefsUseCase;
     /** KW4b': the reaper's findings store (file-backed with a state dir). */
     readonly reaperFindingRepository: ReaperFindingRepositoryAdapter | InMemoryReaperFindingRepositoryAdapter;
     /** A fresh ULID per call (journal entry ids, run and attempt ids). */
@@ -1656,7 +1680,42 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     reconcileAttempt: execution.reconcileAttempt,
     mergeRecordRepository: execution.mergeRecordRepository,
     runner,
+    executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });
+
+  // H21: the orphan pull request reconciliation. Only with forge mode github, over the same
+  // reviewed gh subprocess as the other forge reads; the pass bounds it (interval, deadline).
+  const orphanGhRunner =
+    options?.forgeGhRunner ??
+    ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+      runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs));
+  const orphanPullRequests =
+    forgeMode === 'github' && forgeGithubSection !== undefined
+      ? new ReconcileOrphanPullRequestsUseCase({
+          runRepo: conductor.laneRunRepository,
+          runJournal: conductor.laneRunJournal,
+          forgeRead,
+          notice: new OrphanPullRequestNoticeAdapter(
+            { projectId: 'fleet-v2', owner: forgeGithubSection.owner, repo: forgeGithubSection.repo },
+            {
+              recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+              clearAttentionItem: (request, via, actor) =>
+                coordination.clearAttentionItem.clearAttentionItem(
+                  request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
+                  via as 'cli' | 'web' | 'machine',
+                  actor,
+                ),
+              listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
+            },
+          ),
+          mark: new PullRequestOrphanMarkAdapter({
+            owner: forgeGithubSection.owner,
+            repo: forgeGithubSection.repo,
+            runGh: orphanGhRunner,
+          }),
+          nowMs: () => Date.now(),
+        })
+      : undefined;
 
   // PT1ca: registration checks the open pull requests of the base branch, so it
   // is built here, after the conductor composes its lane-run stores (a pull
@@ -2350,7 +2409,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
         nowIso: () => new Date().toISOString(),
       }),
     },
-    conductor,
+    conductor: orphanPullRequests === undefined ? conductor : { ...conductor, orphanPullRequests },
     runnerTunnel,
     telemetry,
   };

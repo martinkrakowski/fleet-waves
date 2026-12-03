@@ -110,7 +110,7 @@ interface Fixture {
 
 async function fixture(overrides: Partial<LaneRunRecord> = {}): Promise<Fixture> {
   const repo = new LaneRunRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const driverLease = new ConductorDriverLeaseAdapter();
   const halt = new ConductorHaltAdapter();
   const attention = new FakeStallAttention();
@@ -122,6 +122,7 @@ async function fixture(overrides: Partial<LaneRunRecord> = {}): Promise<Fixture>
     attention,
     pass: async (nowIso, options = {}) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease,
         runRepo: repo,
         runJournal: journal,
@@ -249,11 +250,12 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
       listAttentionItems: async () => ({ items: [...store.values()].map((entry) => ({ item: entry.item })) }),
     });
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     await repo.create(record());
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,
@@ -280,12 +282,13 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
 
   it('a non-parked gating run past the threshold raises one idle item, and a second pass does not open a second one', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attention = new FakeStallAttention();
     await repo.create(record({ parked: null, parkCount: 0, runId: RUN_ID_2 }));
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN5', RUN_ID_2, 'gating', '2026-11-06T18:45:00.000Z'));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,
@@ -308,12 +311,13 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
 
   it('a watching-ci run past the threshold adds no raise', async () => {
     const repo = new LaneRunRepositoryAdapter();
-    const journal = new LaneRunJournalAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
     const attention = new FakeStallAttention();
     await repo.create(record({ parked: null, parkCount: 0, runId: RUN_ID_2 }));
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN6', RUN_ID_2, 'watching-ci', '2026-11-06T18:45:00.000Z'));
     const pass = (nowIso: string) =>
       new RunConductorPassUseCase({
+        isProxy: () => false,
         driverLease: new ConductorDriverLeaseAdapter(),
         runRepo: repo,
         runJournal: journal,

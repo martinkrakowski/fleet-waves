@@ -53,7 +53,11 @@ import type {
   CommitLaneOutputResult,
   InspectWorktreeForRemovalRequest,
   InspectWorktreeForRemovalResult,
+  ArchiveWorktreeHeadRequest,
+  ArchiveWorktreeHeadResult,
   ListWorktreesRequest,
+  ListWorktreeRootEntriesRequest,
+  ListWorktreeRootEntriesResult,
   ListWorktreesResult,
   PrepareLaneWorktreeRequest,
   PrepareLaneWorktreeResult,
@@ -64,12 +68,15 @@ import type {
   RemoveLaneWorktreeRequest,
   RemoveLaneWorktreeResult,
   RemoveWorktreeManifestCheck,
+  RemoveOrphanWorktreeRequest,
+  RemoveOrphanWorktreeResult,
   RemoveWorktreeRequest,
   RemoveWorktreeResult,
   ResetWorktreeToHeadRequest,
   ResetWorktreeToHeadResult,
   VerifySavedPatchRequest,
   WorktreeLastActivity,
+  WorktreeRootEntry,
   WorktreeStatusCounts,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
@@ -673,6 +680,19 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
       });
     },
   };
+}
+
+// `Permission denied` on a cwd link, or a process that exited during the scan (`/proc/<pid>` or its cwd gone).
+const CWD_PERMISSION_DENIED_LINE =
+  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|[\u2019'`"]?: No such file or directory|\/cwd[\u2019'`"]?: No such file or directory)$/;
+
+/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link. */
+export function onlyCwdPermissionDenied(stderr: string): boolean {
+  const lines = stderr
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  return lines.length > 0 && lines.every((line) => CWD_PERMISSION_DENIED_LINE.test(line));
 }
 
 /** One entry of `git worktree list --porcelain`, as far as this adapter reads it. */
@@ -2500,6 +2520,96 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   /**
+   * GCU3: remove one registered worktree no run owns. The request is
+   * validated exactly like `removeWorktree`'s (a named recorded host, a real
+   * HEAD, a non-`main` branch, a canonical activity instant, paths strictly
+   * under the root), then every git and activity guard of
+   * `removeCheckedListedWorktree` runs; only the artifact-manifest gate is
+   * skipped, because an orphan has no attempt. A request that carries a
+   * `manifest` is refused: this call cannot be steered into the gated path.
+   */
+  async removeOrphanWorktree(request: RemoveOrphanWorktreeRequest): Promise<RemoveOrphanWorktreeResult> {
+    const snapshotted = snapshotRemoveWorktreeRequest(request);
+    if (snapshotted === null || Object.hasOwn(snapshotted, 'manifest')) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const gated: RemoveWorktreeRequest = { ...snapshotted, manifest: { kind: 'uncollected' } };
+    if (removeWorktreePathRefusal(gated)) {
+      return { outcome: 'refused', reason: 'path-refused' };
+    }
+    if (!removeWorktreeRequestIsValid(gated)) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const executor = this.recordedHostExecutor(gated.recordedHost);
+    if (executor === null) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+    try {
+      return await this.removeCheckedListedWorktree(gated, executor, true, true);
+    } catch {
+      return { outcome: 'unknown', reason: 'the removal did not report' };
+    }
+  }
+
+  /**
+   * GCU3: list the entries directly under a worktree root with two plain
+   * `find` argv calls (directories, then everything else): POSIX-portable, no
+   * shell, no `-printf`. A call that does not answer, exits non-zero, or
+   * prints a line that is not exactly `<root>/<name>` makes the whole answer
+   * `unknown`; nothing partial is ever reported.
+   */
+  async listWorktreeRootEntries(
+    request: ListWorktreeRootEntriesRequest,
+  ): Promise<ListWorktreeRootEntriesResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'unknown', reason: 'invalid-request' };
+    }
+    const worktreeRoot = snap?.['worktreeRoot'];
+    if (snap === null || !isBoundedAbsolutePath(worktreeRoot)) {
+      return { outcome: 'unknown', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the read' };
+    }
+    const entries: WorktreeRootEntry[] = [];
+    for (const [kind, filter] of [
+      ['dir', ['-type', 'd']],
+      ['file', ['!', '-type', 'd']],
+    ] as const) {
+      let run: CommandRunResult;
+      try {
+        run = await executor.run(
+          ['find', '-H', worktreeRoot, '-mindepth', '1', '-maxdepth', '1', ...filter],
+          { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
+        );
+      } catch {
+        return { outcome: 'unknown', reason: 'find did not report' };
+      }
+      if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
+        return { outcome: 'unknown', reason: 'find did not answer cleanly' };
+      }
+      const prefix = `${worktreeRoot}/`;
+      for (const line of run.stdout.split('\n')) {
+        if (line === '') {
+          continue;
+        }
+        const name = line.startsWith(prefix) ? line.slice(prefix.length) : '';
+        if (name === '' || name.includes('/') || name.includes('\0') || name === '.' || name === '..') {
+          return { outcome: 'unknown', reason: 'find printed an unreadable entry' };
+        }
+        entries.push({ name, kind });
+      }
+    }
+    return { outcome: 'listed', entries };
+  }
+
+  /**
    * Steps 3–6 of `removeWorktree` on a resolved executor: find the worktree in
    * the clone's list, re-read HEAD, branch, status, lock, in-progress
    * operations and the bounded file walk through the same executor, then
@@ -2509,6 +2619,10 @@ export class WorkspaceAdapter implements WorkspacePort {
   private async removeCheckedListedWorktree(
     request: RemoveWorktreeRequest,
     executor: CommandExecutorPort,
+    /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
+    skipManifest = false,
+    /** GCU4: re-probe for a live process inside the worktree right before removal (the orphan path). */
+    probeProcess = false,
   ): Promise<RemoveWorktreeResult> {
     const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
       request;
@@ -2613,6 +2727,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'busy' };
     }
 
+    //    A live process whose working directory is inside the worktree (GCU4): unknown is busy.
+    if (probeProcess && (await this.readProcessInside(executor, worktreePath)) !== false) {
+      return { outcome: 'refused', reason: 'busy' };
+    }
+
     //    Bounded activity: the porcelain status cannot see writes to ignored
     //    files, so the removal re-runs the bounded file walk and refuses busy
     //    when the newest mtime moved past the value read under the caller's
@@ -2640,31 +2759,33 @@ export class WorkspaceAdapter implements WorkspacePort {
     //     case) proceeds; a sealed request is removed only when the manifest
     //     on disk still verifies, and an unreadable check is unknown — never
     //     missing, never clean.
-    const manifest = request.manifest;
-    if (manifest.kind === 'uncollected') {
-      return { outcome: 'refused', reason: 'artifacts not collected' };
-    }
-    if (manifest.kind === 'sealed') {
-      let check: ArtifactManifestRemovalCheckResult;
-      try {
-        check = await this.checkArtifactManifest({
-          attemptId: manifest.attemptId,
-          worktreePath,
-          manifestPath: manifest.manifestPath,
-          expectedManifestSha256: manifest.expectedManifestSha256,
-          recordedHost: request.recordedHost ?? null,
-        });
-      } catch {
-        return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
-      }
-      if (check.outcome === 'missing') {
+    if (!skipManifest) {
+      const manifest = request.manifest;
+      if (manifest.kind === 'uncollected') {
         return { outcome: 'refused', reason: 'artifacts not collected' };
       }
-      if (check.outcome === 'mismatch') {
-        return { outcome: 'refused', reason: 'artifacts changed since collection' };
-      }
-      if (check.outcome !== 'sealed') {
-        return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+      if (manifest.kind === 'sealed') {
+        let check: ArtifactManifestRemovalCheckResult;
+        try {
+          check = await this.checkArtifactManifest({
+            attemptId: manifest.attemptId,
+            worktreePath,
+            manifestPath: manifest.manifestPath,
+            expectedManifestSha256: manifest.expectedManifestSha256,
+            recordedHost: request.recordedHost ?? null,
+          });
+        } catch {
+          return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+        }
+        if (check.outcome === 'missing') {
+          return { outcome: 'refused', reason: 'artifacts not collected' };
+        }
+        if (check.outcome === 'mismatch') {
+          return { outcome: 'refused', reason: 'artifacts changed since collection' };
+        }
+        if (check.outcome !== 'sealed') {
+          return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+        }
       }
     }
 
@@ -2754,6 +2875,134 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'locked' };
     }
     return null;
+  }
+
+  /**
+   * Archive a worktree's HEAD ahead of its removal. Reads are hardened
+   * (no network, no hooks); the one write is `update-ref refs/archive/<runId>
+   * <head>`, which is read back and must equal HEAD before the answer is
+   * `archived`. A HEAD reachable from the default branch, or whose commits
+   * all have patch-equivalents there (`git cherry` prints no `+`), needs no ref.
+   */
+  async archiveWorktreeHead(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const repositoryRoot = snap?.['repositoryRoot'];
+    const runId = snap?.['runId'];
+    const head = snap?.['head'];
+    const defaultRef = snap?.['defaultRef'];
+    const writeRef = snap?.['writeRef'];
+    if (
+      snap === null ||
+      !isBoundedAbsolutePath(repositoryRoot) ||
+      typeof runId !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId) ||
+      runId.includes('..') ||
+      runId.endsWith('.lock') ||
+      !isCommitSha(head) ||
+      typeof defaultRef !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(defaultRef) ||
+      typeof writeRef !== 'boolean'
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the archive' };
+    }
+    const exists = await runRemovalGitRead(executor, repositoryRoot, ['cat-file', '-e', `${head}^{commit}`]);
+    if (exists.exitCode === null || exists.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git cat-file never answered' };
+    }
+    if (exists.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'unknown-commit' };
+    }
+    const ancestor = await runRemovalGitRead(executor, repositoryRoot, ['merge-base', '--is-ancestor', head, defaultRef]);
+    if (ancestor.exitCode === null || ancestor.error !== undefined) {
+      return { outcome: 'unknown', reason: 'git merge-base never answered' };
+    }
+    if (ancestor.exitCode === 0) {
+      return { outcome: 'published' };
+    }
+    if (ancestor.exitCode !== 1) {
+      return { outcome: 'unknown', reason: 'git merge-base failed' };
+    }
+    const cherry = await runRemovalGitRead(executor, repositoryRoot, ['cherry', defaultRef, head]);
+    if (cherry.exitCode === null || cherry.error !== undefined || cherry.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git cherry failed' };
+    }
+    // `git cherry` ignores merge commits (a conflict resolution lives in one),
+    // so a HEAD carrying any merge the default branch lacks is never patch-equivalent.
+    const merges = await runRemovalGitRead(executor, repositoryRoot, ['rev-list', '--merges', '--max-count=1', head, `^${defaultRef}`]);
+    if (merges.exitCode === null || merges.error !== undefined || merges.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'git rev-list failed' };
+    }
+    if (merges.stdout.trim() === '' && !cherry.stdout.split('\n').some((line) => line.startsWith('+'))) {
+      return { outcome: 'patch-equivalent' };
+    }
+    if (!writeRef) {
+      return { outcome: 'unpublished' };
+    }
+    return await this.writeArchiveRef(executor, repositoryRoot, runId, head);
+  }
+
+  /**
+   * Write `refs/archive/<runId>` at HEAD without ever overwriting or following
+   * anything: a symbolic ref or a ref at another HEAD at that name is left
+   * as it is and HEAD gets its own sibling ref `.<head12>`; a DIRECT ref already
+   * at HEAD is reused. The answer is `archived` only when the chosen ref reads
+   * back as a direct ref to HEAD.
+   */
+  private async writeArchiveRef(
+    executor: CommandExecutorPort,
+    repositoryRoot: string,
+    runId: string,
+    head: string,
+  ): Promise<ArchiveWorktreeHeadResult> {
+    const stateOf = async (ref: string): Promise<'absent' | 'match' | 'other' | 'unknown'> => {
+      const symbolic = await runRemovalGitRead(executor, repositoryRoot, ['symbolic-ref', '-q', ref]);
+      if (symbolic.exitCode === null || symbolic.error !== undefined || symbolic.exitCode > 1) {
+        return 'unknown';
+      }
+      if (symbolic.exitCode === 0) {
+        return 'other';
+      }
+      const direct = await runRemovalGitRead(executor, repositoryRoot, ['rev-parse', '--verify', '--quiet', ref]);
+      if (direct.exitCode === null || direct.error !== undefined || direct.exitCode > 1) {
+        return 'unknown';
+      }
+      if (direct.exitCode === 1) {
+        return 'absent';
+      }
+      return direct.stdout.trim() === head ? 'match' : 'other';
+    };
+    for (const ref of [`refs/archive/${runId}`, `refs/archive/${runId}.${head.slice(0, 12)}`]) {
+      const state = await stateOf(ref);
+      if (state === 'unknown') {
+        return { outcome: 'unknown', reason: 'git ref read failed' };
+      }
+      if (state === 'other') {
+        continue;
+      }
+      if (state === 'absent') {
+        const write = await runRemovalGitRead(executor, repositoryRoot, [
+          'update-ref', '--no-deref', '-m', 'fleet archive before worktree removal', ref, head, '0'.repeat(head.length),
+        ]);
+        if (write.exitCode === null || write.error !== undefined || write.exitCode !== 0) {
+          return { outcome: 'unknown', reason: 'git update-ref failed' };
+        }
+      }
+      return (await stateOf(ref)) === 'match'
+        ? { outcome: 'archived', ref }
+        : { outcome: 'unknown', reason: 'archive ref did not read back' };
+    }
+    return { outcome: 'unknown', reason: 'archive ref names are taken by other commits' };
   }
 
   /**
@@ -2879,6 +3128,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     // 10. Last activity.
     const lastActivity = await this.readLastActivity(removalActivityExecutor(executor), worktreePath);
 
+    // 10b. A live process whose current directory is inside the worktree.
+    const processInside = await this.readProcessInside(executor, worktreePath);
+
     // 11. Size (budgeted; a failure is null, never a guess).
     const sizeBytes = await this.readWorktreeSize(removalActivityExecutor(executor), worktreePath);
 
@@ -2893,10 +3145,38 @@ export class WorkspaceAdapter implements WorkspacePort {
         status: statusResult.status,
         locked,
         inProgressOperations: inProgressResult.operations,
+        processInside,
         lastActivity,
         sizeBytes,
       },
     };
+  }
+
+  /**
+   * Whether any process on the executor's host has its working directory at or below `worktreePath`
+   * (a `find` over `/proc/<pid>/cwd` symlinks). Over-matching is the safe direction; no answer is null.
+   */
+  private async readProcessInside(executor: CommandExecutorPort, worktreePath: string): Promise<boolean | null> {
+    const glob = worktreePath.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`);
+    try {
+      const run = await removalActivityExecutor(executor).run(
+        ['find', '/proc', '-maxdepth', '2', '-name', 'cwd', '(', '-lname', glob, '-o', '-lname', `${glob}/*`, ')', '-print'],
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (run.exitCode === null || run.error !== undefined) return null;
+      if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
+      // Fail closed. "No process" is a clean scan (exit 0), or exit 1 with nothing printed where every stderr
+      // line is a `Permission denied` on a `/proc/<pid>/cwd` link (or a pid that exited mid-scan; both seen on solstice). Any other stderr line, a missing /proc, an
+      // ssh error or a timeout is unknown (null), and callers refuse on unknown.
+      // LIMIT: processes of other users (including LXD lane containers, whose host-side cwd links this user
+      // cannot read) are NOT visible to this probe; those worktrees stay protected by the run/attempt liveness
+      // checks and the retention-window mtime guard.
+      if (run.exitCode === 0) return false;
+      if (run.exitCode === 1 && typeof run.stderr === 'string' && onlyCwdPermissionDenied(run.stderr)) return false;
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   private async findLinkedWorktreeEntry(
