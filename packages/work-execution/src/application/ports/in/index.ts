@@ -61,6 +61,7 @@ export * from "./ReadWorkBoardPort.in-port.js";
 export * from "./ReapLaneWorktreesPort.in-port.js";
 export * from "./ReapOrphanReservationsPort.in-port.js";
 export * from "./ReapOrphanSessionsPort.in-port.js";
+export * from "./ReapOrphanWorktreesPort.in-port.js";
 export * from "./ReapZombiesPort.in-port.js";
 export * from "./ReconcileAttemptPort.in-port.js";
 export * from "./ReconcileOrphanPullRequestsPort.in-port.js";

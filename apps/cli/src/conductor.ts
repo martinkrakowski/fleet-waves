@@ -140,6 +140,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
        fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor worktrees bundle
+       fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 
 conductor status --stalled lists the runs held longer than
@@ -197,6 +198,18 @@ Notices go to stderr; a release whose outcome is unknown may have completed.
 active-run cap the start's admission check uses. --pass-concurrency on
 conductor run is how many live runs one pass advances concurrently
 (default 1, the serial pass), capped at 4 and at --max-active-runs.
+
+conductor worktrees orphans reports, per configured project clone, the registered
+worktrees no run owns and (with --apply) removes the eligible ones: clean,
+unlocked, on a branch, idle for at least 168 hours, named by no live run,
+attempt or reservation, and with any unpublished HEAD archived under
+refs/archive/* first; the branch is kept. Helper-prefixed and detached
+worktrees are never touched; unregistered directories and plain files under a
+worktree root are only counted. Without --apply nothing is written or
+removed. One pass removes at most 20 worktrees within two minutes (run it
+again for more); --apply takes the same worktree schedule lease as gc and
+exits 1 if the lease is held or unusable, or any eligible worktree was
+refused or could not be decided.
 
 conductor run --live dispatches real lanes. Run it only with the owner's
 explicit authority; it also needs policy.conductor.enabled and a state
@@ -2638,8 +2651,11 @@ async function worktreesCommand(
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle\n${CONDUCTOR_HELP}\n`;
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply]\n${CONDUCTOR_HELP}\n`;
   const [action, ...rest] = argv;
+  if (action === 'orphans') {
+    return worktreesOrphansCommand(rest, usage, io, runtime, options);
+  }
   if (action === 'bundle' && rest.length === 0) {
     // The nightly archive bundle, on demand: the same run the driver schedules.
     const archive = resolveConductorPolicy(runtime.installation?.policy).reaper.archive;
@@ -2691,6 +2707,73 @@ async function worktreesCommand(
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
     ? 0
     : 1;
+}
+
+/** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */
+const WORKTREE_ORPHANS_DRY_RUN_MS = 600_000;
+
+/**
+ * GCU3: `conductor worktrees orphans [--apply]`. A dry run (the default)
+ * classifies every registered worktree and removes and writes nothing; --apply
+ * claims the same worktree-schedule lease as `gc`, renews it before each
+ * removal and releases it in `finally`. Prints one JSON document of counts and
+ * paths. Exit 0 when every eligible worktree was handled, 1 for a refused or
+ * unknown worktree, an incomplete pass or a held lease, 2 on a usage error.
+ */
+async function worktreesOrphansCommand(
+  rest: readonly string[],
+  usage: string,
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  if (rest.length > 1 || rest.some((arg) => arg !== '--apply')) {
+    io.stderr(usage);
+    return 2;
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees orphans needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const apply = rest.length === 1;
+  const gate = apply
+    ? new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir))
+    : null;
+  // Longest worst case after a renew: three store reads, an archive call and a removal (90 s) stay well inside it.
+  const leaseMs = 240_000;
+  if (gate !== null) {
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees orphans: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  let result: Awaited<ReturnType<typeof runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees>>;
+  let pendingRemoval = false;
+  try {
+    result = await runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
+      dryRun: !apply,
+      deadlineAtMs: Date.now() + (apply ? WORKTREE_GC_MANUAL_BATCH_MS : WORKTREE_ORPHANS_DRY_RUN_MS),
+      nowIso: nowIsoOf(options),
+      ...(gate === null
+        ? {}
+        : { renew: async () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs) }),
+    });
+    pendingRemoval = result.outcome === 'unknown' && result.reason === 'removal-timeout';
+  } finally {
+    // An unanswered removal may still be running: its lease is left to expire (it outlasts the longest
+    // removal), never released under it.
+    if (!pendingRemoval) {
+      await gate?.release();
+    }
+  }
+  io.stdout(`${JSON.stringify(result)}\n`);
+  if (result.outcome !== 'completed') {
+    return 1;
+  }
+  return result.counts.unknown === 0 && result.counts.refused === 0 ? 0 : 1;
 }
 
 /**

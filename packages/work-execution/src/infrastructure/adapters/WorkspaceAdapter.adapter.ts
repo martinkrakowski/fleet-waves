@@ -56,6 +56,8 @@ import type {
   ArchiveWorktreeHeadRequest,
   ArchiveWorktreeHeadResult,
   ListWorktreesRequest,
+  ListWorktreeRootEntriesRequest,
+  ListWorktreeRootEntriesResult,
   ListWorktreesResult,
   PrepareLaneWorktreeRequest,
   PrepareLaneWorktreeResult,
@@ -66,12 +68,15 @@ import type {
   RemoveLaneWorktreeRequest,
   RemoveLaneWorktreeResult,
   RemoveWorktreeManifestCheck,
+  RemoveOrphanWorktreeRequest,
+  RemoveOrphanWorktreeResult,
   RemoveWorktreeRequest,
   RemoveWorktreeResult,
   ResetWorktreeToHeadRequest,
   ResetWorktreeToHeadResult,
   VerifySavedPatchRequest,
   WorktreeLastActivity,
+  WorktreeRootEntry,
   WorktreeStatusCounts,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
@@ -2502,6 +2507,96 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   /**
+   * GCU3: remove one registered worktree no run owns. The request is
+   * validated exactly like `removeWorktree`'s (a named recorded host, a real
+   * HEAD, a non-`main` branch, a canonical activity instant, paths strictly
+   * under the root), then every git and activity guard of
+   * `removeCheckedListedWorktree` runs; only the artifact-manifest gate is
+   * skipped, because an orphan has no attempt. A request that carries a
+   * `manifest` is refused: this call cannot be steered into the gated path.
+   */
+  async removeOrphanWorktree(request: RemoveOrphanWorktreeRequest): Promise<RemoveOrphanWorktreeResult> {
+    const snapshotted = snapshotRemoveWorktreeRequest(request);
+    if (snapshotted === null || Object.hasOwn(snapshotted, 'manifest')) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const gated: RemoveWorktreeRequest = { ...snapshotted, manifest: { kind: 'uncollected' } };
+    if (removeWorktreePathRefusal(gated)) {
+      return { outcome: 'refused', reason: 'path-refused' };
+    }
+    if (!removeWorktreeRequestIsValid(gated)) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const executor = this.recordedHostExecutor(gated.recordedHost);
+    if (executor === null) {
+      return { outcome: 'unknown', reason: 'no executor for the recorded host' };
+    }
+    try {
+      return await this.removeCheckedListedWorktree(gated, executor, true);
+    } catch {
+      return { outcome: 'unknown', reason: 'the removal did not report' };
+    }
+  }
+
+  /**
+   * GCU3: list the entries directly under a worktree root with two plain
+   * `find` argv calls (directories, then everything else): POSIX-portable, no
+   * shell, no `-printf`. A call that does not answer, exits non-zero, or
+   * prints a line that is not exactly `<root>/<name>` makes the whole answer
+   * `unknown`; nothing partial is ever reported.
+   */
+  async listWorktreeRootEntries(
+    request: ListWorktreeRootEntriesRequest,
+  ): Promise<ListWorktreeRootEntriesResult> {
+    let snap: Record<string, unknown> | null;
+    try {
+      snap = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'unknown', reason: 'invalid-request' };
+    }
+    const worktreeRoot = snap?.['worktreeRoot'];
+    if (snap === null || !isBoundedAbsolutePath(worktreeRoot)) {
+      return { outcome: 'unknown', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap['recordedHost'] as AttemptRunnerRecord | null | undefined);
+    } catch {
+      return { outcome: 'unknown', reason: 'no executor for the read' };
+    }
+    const entries: WorktreeRootEntry[] = [];
+    for (const [kind, filter] of [
+      ['dir', ['-type', 'd']],
+      ['file', ['!', '-type', 'd']],
+    ] as const) {
+      let run: CommandRunResult;
+      try {
+        run = await executor.run(
+          ['find', '-H', worktreeRoot, '-mindepth', '1', '-maxdepth', '1', ...filter],
+          { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
+        );
+      } catch {
+        return { outcome: 'unknown', reason: 'find did not report' };
+      }
+      if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
+        return { outcome: 'unknown', reason: 'find did not answer cleanly' };
+      }
+      const prefix = `${worktreeRoot}/`;
+      for (const line of run.stdout.split('\n')) {
+        if (line === '') {
+          continue;
+        }
+        const name = line.startsWith(prefix) ? line.slice(prefix.length) : '';
+        if (name === '' || name.includes('/') || name.includes('\0') || name === '.' || name === '..') {
+          return { outcome: 'unknown', reason: 'find printed an unreadable entry' };
+        }
+        entries.push({ name, kind });
+      }
+    }
+    return { outcome: 'listed', entries };
+  }
+
+  /**
    * Steps 3–6 of `removeWorktree` on a resolved executor: find the worktree in
    * the clone's list, re-read HEAD, branch, status, lock, in-progress
    * operations and the bounded file walk through the same executor, then
@@ -2511,6 +2606,8 @@ export class WorkspaceAdapter implements WorkspacePort {
   private async removeCheckedListedWorktree(
     request: RemoveWorktreeRequest,
     executor: CommandExecutorPort,
+    /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
+    skipManifest = false,
   ): Promise<RemoveWorktreeResult> {
     const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
       request;
@@ -2642,31 +2739,33 @@ export class WorkspaceAdapter implements WorkspacePort {
     //     case) proceeds; a sealed request is removed only when the manifest
     //     on disk still verifies, and an unreadable check is unknown — never
     //     missing, never clean.
-    const manifest = request.manifest;
-    if (manifest.kind === 'uncollected') {
-      return { outcome: 'refused', reason: 'artifacts not collected' };
-    }
-    if (manifest.kind === 'sealed') {
-      let check: ArtifactManifestRemovalCheckResult;
-      try {
-        check = await this.checkArtifactManifest({
-          attemptId: manifest.attemptId,
-          worktreePath,
-          manifestPath: manifest.manifestPath,
-          expectedManifestSha256: manifest.expectedManifestSha256,
-          recordedHost: request.recordedHost ?? null,
-        });
-      } catch {
-        return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
-      }
-      if (check.outcome === 'missing') {
+    if (!skipManifest) {
+      const manifest = request.manifest;
+      if (manifest.kind === 'uncollected') {
         return { outcome: 'refused', reason: 'artifacts not collected' };
       }
-      if (check.outcome === 'mismatch') {
-        return { outcome: 'refused', reason: 'artifacts changed since collection' };
-      }
-      if (check.outcome !== 'sealed') {
-        return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+      if (manifest.kind === 'sealed') {
+        let check: ArtifactManifestRemovalCheckResult;
+        try {
+          check = await this.checkArtifactManifest({
+            attemptId: manifest.attemptId,
+            worktreePath,
+            manifestPath: manifest.manifestPath,
+            expectedManifestSha256: manifest.expectedManifestSha256,
+            recordedHost: request.recordedHost ?? null,
+          });
+        } catch {
+          return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+        }
+        if (check.outcome === 'missing') {
+          return { outcome: 'refused', reason: 'artifacts not collected' };
+        }
+        if (check.outcome === 'mismatch') {
+          return { outcome: 'refused', reason: 'artifacts changed since collection' };
+        }
+        if (check.outcome !== 'sealed') {
+          return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
+        }
       }
     }
 
