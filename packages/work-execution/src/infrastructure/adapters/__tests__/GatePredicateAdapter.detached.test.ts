@@ -155,18 +155,17 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     expect(() => readFileSync(ran)).toThrow();
   });
 
-  it('an unjournalled restart of the same run in a NEW process re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
+  it('an unjournalled restart of the same run re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
     const counter = join(worktree, 'starts');
     const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
-    const first = await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    const subject = adapter();
+    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(first.outcome).toBe('pending');
-    // The journal record was lost and the process restarted: the next call carries no knownJobs and the
-    // retained key is gone, so the key is new and the finished result cannot authenticate.
-    const restarted = adapter();
-    const second = await restarted.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    // The journal record was lost: the next call carries no knownJobs.
+    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(second.outcome).toBe('pending');
     await sleep(1800);
-    const done = await restarted.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'unknown' });
@@ -174,17 +173,38 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);
 
-  it('a job record that failed to journal is reused from this process: the next call keeps the same key and the result authenticates', async () => {
+  it('a job whose record cannot be journalled is not started; the next call from a NEW adapter journals it first and its result authenticates', async () => {
     const counter = join(worktree, 'starts');
     const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
-    const subject = adapter();
-    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
-    const firstJobs = jobsOf(first);
-    // The journal append failed: the next call carries no knownJobs.
-    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
-    expect(jobsOf(second)[0]?.key).toBe(firstJobs[0]?.key);
+    const failing = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async () => {
+          throw new Error('File lock timeout on journal.json.lock');
+        },
+      }),
+    );
+    expect(failing.outcome).toBe('pending');
+    expect(failing.outcome === 'pending' ? failing.jobs : []).toHaveLength(0);
+    await sleep(500);
+    expect(() => readFileSync(counter)).toThrow();
+
+    // A fresh adapter (a new process): the record is journalled before the job starts.
+    const journalled: GateJobRecord[] = [];
+    const second = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async (job) => {
+          journalled.push(job);
+        },
+      }),
+    );
+    expect(jobsOf(second)).toEqual(journalled);
+    expect(journalled).toHaveLength(1);
     await sleep(1800);
-    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
+    const done = await adapter().evaluateGatePredicates(
+      request([command], { jobKey: 'run-prejournal', knownJobs: journalled }),
+    );
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });

@@ -253,6 +253,8 @@ interface DetachedGateContext {
   /** Identifies THIS gate run in each job's meta: an existing directory of the same run is re-attached, a foreign one refused. */
   readonly runId: string;
   readonly known: ReadonlyMap<string, GateJobRecord>;
+  /** Journals a job record before its job is started; a rejection means the job is not started. */
+  readonly recordJob?: (job: GateJobRecord) => Promise<void>;
   /** Jobs reported running by this call; a non-empty list or `queued` makes the answer `pending`. */
   readonly running: GateJobRecord[];
   queued: boolean;
@@ -1072,26 +1074,6 @@ export class GatePredicateAdapter implements GatePredicatePort {
   }
 
   /** H52: passing commit and diff results by (worktree, head, base, path policy); reused only mid-gate, never for a verdict. */
-  /**
-   * Job records (with their MAC keys) of pending gates, kept in this process only. The caller journals a
-   * record after the call returns; if that append fails, the next call carries no `knownJobs` and would start
-   * the job again under a NEW key, so the finished result would fail authentication. Reusing the retained
-   * record keeps the same key. The key never leaves the process, and a record the caller did journal wins.
-   */
-  private readonly retainedJobs = new Map<string, Map<string, GateJobRecord>>();
-
-  private retainJobs(runId: string, jobs: readonly GateJobRecord[]): void {
-    this.retainedJobs.delete(runId);
-    this.retainedJobs.set(runId, new Map(jobs.map((job) => [job.jobRef, job])));
-    while (this.retainedJobs.size > 256) {
-      const oldest = this.retainedJobs.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      this.retainedJobs.delete(oldest);
-    }
-  }
-
   private readonly predicateCache = new Map<string, { commit: GatePredicateResult; diff: GatePredicateResult }>();
 
   private async evaluateGuarded(
@@ -1150,7 +1132,6 @@ export class GatePredicateAdapter implements GatePredicatePort {
       if (allStarted || (sequentialSet && anyStarted)) {
         await this.holdWhileKnownJobsRun(early);
         if (early.running.length > 0) {
-          this.retainJobs(early.runId, early.running);
           return { outcome: 'pending', jobs: [...early.running] };
         }
       }
@@ -1238,11 +1219,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // ASYNC-GATE: a detached job still running (or waiting for a start slot)
     // decides nothing yet; the caller journals the jobs and asks again later.
     if (detached !== undefined && (detached.running.length > 0 || detached.queued)) {
-      this.retainJobs(detached.runId, detached.running);
       return { outcome: 'pending', jobs: [...detached.running] };
-    }
-    if (detached !== undefined) {
-      this.retainedJobs.delete(detached.runId);
     }
 
     // H52: a call that decides never rests on a reused predicate (a receipt hit or a job read as done can
@@ -1314,15 +1291,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
         }
       }
     }
-    const runIdForRetained = createHash('sha256').update('gate-run:' + key.value).digest('hex');
-    const retained = this.retainedJobs.get(runIdForRetained);
-    if (retained !== undefined) {
-      for (const [ref, record] of retained) {
-        if (!known.has(ref)) {
-          known.set(ref, record);
-        }
-      }
-    }
+    const recordJobField = ownDataProperty(request, 'recordJob');
+    const recordJob =
+      recordJobField.present && typeof recordJobField.value === 'function'
+        ? (recordJobField.value as (job: GateJobRecord) => Promise<void>)
+        : undefined;
     const runner = request.runner;
     const host =
       typeof runner?.host === 'string' && runner.host.length > 0
@@ -1336,6 +1309,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
       host,
       known,
+      ...(recordJob === undefined ? {} : { recordJob }),
       running: [],
       queued: false,
       active: 0,
@@ -1370,8 +1344,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
       detached.queued = true;
       return JOB_PENDING;
     }
-    detached.active += 1;
     const key = known?.key ?? randomBytes(32).toString('hex');
+    // The record (with its key) is journalled BEFORE the job starts: if that fails the job is never started,
+    // so no finished result can exist whose key was lost, and the next call starts it afresh.
+    let prepared: GateJobRecord | undefined;
+    if (known === undefined && detached.recordJob !== undefined) {
+      const preparedMs = this.nowMs();
+      prepared = {
+        jobRef,
+        host: detached.host,
+        startedAtIso: new Date(preparedMs).toISOString(),
+        deadlineIso: new Date(preparedMs + options.timeoutMs).toISOString(),
+        key,
+      };
+      try {
+        await detached.recordJob(prepared);
+      } catch {
+        detached.queued = true;
+        return JOB_PENDING;
+      }
+    }
+    detached.active += 1;
     const polled = await detached.jobs.poll({
       jobRef,
       key,
@@ -1383,7 +1376,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     });
     if (polled.state === 'running') {
       detached.running.push(
-        known ?? {
+        known ?? prepared ?? {
           jobRef,
           host: detached.host,
           startedAtIso: new Date(polled.startedAtMs).toISOString(),
@@ -1403,7 +1396,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (known === undefined) {
       const startedMs = this.nowMs();
       detached.active += 1;
-      detached.running.push({
+      detached.running.push(prepared ?? {
         jobRef,
         host: detached.host,
         startedAtIso: new Date(startedMs).toISOString(),

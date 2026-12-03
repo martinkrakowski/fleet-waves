@@ -1345,9 +1345,47 @@ export class RequestAttemptAcceptanceUseCase
         );
       }
 
+      // Each job's record is journalled before its job starts (the adapter awaits this), under the shared
+      // append budget; a duplicate means an earlier poll journalled it, any other failure stops the start.
+      const recordNowMs = deps.nowMs ?? (() => performance.now());
+      let recordLastMs = recordNowMs();
+      let recordElapsedMs = 0;
+      const recordJob = async (job: GateJobRecord): Promise<void> => {
+        const tickMs = recordNowMs();
+        recordElapsedMs += Math.max(0, tickMs - recordLastMs);
+        recordLastMs = tickMs;
+        const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - recordElapsedMs;
+        if (remainingMs <= 0) {
+          throw new Error('Gate job record append budget spent');
+        }
+        const detail = encodeGateJobRecord(job);
+        if (detail === null) {
+          throw new Error('Gate job record is not well-formed text');
+        }
+        try {
+          await journal.appendJournalEntry({
+            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + 'job:' + job.jobRef,
+            attemptId: id,
+            workOrderId: attempt.workOrderId,
+            action: 'accept',
+            baseCommit: attempt.baseCommit,
+            recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+            sessionId: attempt.sessionId,
+            status: 'intent-recorded',
+            detail,
+          }, { lockTimeoutMs: remainingMs });
+        } catch (error: unknown) {
+          if (!(error instanceof DuplicateJournalEntryError)) {
+            throw error;
+          }
+        }
+        const afterMs = recordNowMs();
+        recordElapsedMs += Math.max(0, afterMs - recordLastMs);
+        recordLastMs = afterMs;
+      };
       const gateResult = await gatePort.evaluateGatePredicates({
         ...(allowPending
-          ? { jobKey: gateKey, knownJobs: knownJobs ?? [] }
+          ? { jobKey: gateKey, knownJobs: knownJobs ?? [], recordJob }
           : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
@@ -1372,7 +1410,7 @@ export class RequestAttemptAcceptanceUseCase
         }
         const nowMs = deps.nowMs ?? (() => performance.now());
         let lastMs = nowMs();
-        let elapsedMs = 0;
+        let elapsedMs = recordElapsedMs;
         for (const record of records) {
           // Elapsed time only accumulates forward steps, so a clock stepping backward never refreshes the budget.
           const tickMs = nowMs();

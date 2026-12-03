@@ -422,4 +422,30 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(given[2]).toBeLessThanOrEqual(120_000 - 70_000);
     expect(waited).toBeLessThanOrEqual(150_000);
   });
+
+  it('journals each job record before its job starts: when the append fails the job is never started and the gate stays pending', async () => {
+    let started = 0;
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        try {
+          await request.recordJob?.(JOB);
+        } catch {
+          return { outcome: 'pending', jobs: [] };
+        }
+        started += 1;
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const useCase = useCaseOver(journal, gate);
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(started).toBe(0);
+
+    journal.failJobAppendWith = null;
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(started).toBe(1);
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
 });
