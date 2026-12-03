@@ -158,4 +158,4 @@ Every pull request description ends with three sections after "What" and "Proof"
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 Martin Krakowski.
+[MIT](LICENSE). Copyright (c) 2026 Martin Krakowski. See [LICENSING.md](LICENSING.md).
