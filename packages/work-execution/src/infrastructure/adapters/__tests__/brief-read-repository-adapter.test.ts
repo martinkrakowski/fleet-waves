@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { BriefReadRecord } from "../../../domain/lane-activity-records.js";
 import { BriefReadRepositoryAdapter } from "../BriefReadRepositoryAdapter.adapter.js";
+import {
+  ReadOnlyStateStoreError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+} from "../file-store.js";
 
 const LANE = {
   kind: "plan",
@@ -199,5 +204,125 @@ describe("BriefReadRepositoryAdapter", () => {
     expect((await adapter.latest(laneB))!.readAtIso).toBe(
       "2026-10-27T10:05:00.000Z",
     );
+  });
+
+  it("readOnly latest() and list() throw StateFileUnreadableReadOnlyError on invalid JSON, leave no quarantine copy, and preserve original bytes", async () => {
+    const target = path.join(tempDir, "brief-reads.json");
+    await fs.writeFile(target, "}{ broken", "utf8");
+
+    const adapter = new BriefReadRepositoryAdapter({
+      stateDir: tempDir,
+      readOnly: true,
+    });
+    await expect(adapter.latest(LANE)).rejects.toThrow(
+      StateFileUnreadableReadOnlyError,
+    );
+    await expect(adapter.list()).rejects.toThrow(
+      StateFileUnreadableReadOnlyError,
+    );
+
+    // No quarantine copy was created and the original bytes are untouched.
+    await expect(fs.readdir(path.join(tempDir, "quarantine"))).rejects.toThrow();
+    expect(await fs.readFile(target, "utf8")).toBe("}{ broken");
+  });
+
+  it("readOnly latest() and list() throw StateFileUnreadableReadOnlyError on non-array JSON, malformed record, or null element, and do not set quarantined", async () => {
+    const target = path.join(tempDir, "brief-reads.json");
+    const unreadableBodies = [
+      JSON.stringify({}),
+      JSON.stringify(123),
+      JSON.stringify("str"),
+      // A malformed record: only the version, every other field missing.
+      JSON.stringify([{ version: 1 }]),
+      JSON.stringify([null]),
+    ];
+
+    for (const body of unreadableBodies) {
+      await fs.writeFile(target, body, "utf8");
+      const adapter = new BriefReadRepositoryAdapter({
+        stateDir: tempDir,
+        readOnly: true,
+      });
+      await expect(adapter.latest(LANE)).rejects.toThrow(
+        StateFileUnreadableReadOnlyError,
+      );
+      await expect(adapter.list()).rejects.toThrow(
+        StateFileUnreadableReadOnlyError,
+      );
+      // `quarantined` was not set: list() re-throws instead of raising
+      // the quarantined-store error, and latest() re-throws too.
+      await expect(adapter.list()).rejects.toThrow(
+        StateFileUnreadableReadOnlyError,
+      );
+      await expect(
+        fs.readdir(path.join(tempDir, "quarantine")),
+      ).rejects.toThrow();
+    }
+  });
+
+  it("readOnly latest() returns null and list() returns [] when the store file is missing", async () => {
+    const adapter = new BriefReadRepositoryAdapter({
+      stateDir: tempDir,
+      readOnly: true,
+    });
+    expect(await adapter.latest(LANE)).toBeNull();
+    expect(await adapter.list()).toEqual([]);
+  });
+
+  it("readOnly latest() and list() on a valid file return the records; readOnly latest() on an in-memory instance works", async () => {
+    // A writable adapter prepares the store; the read-only one only reads it.
+    const writer = new BriefReadRepositoryAdapter({ stateDir: tempDir });
+    await writer.put(record("2026-10-27T10:00:00.000Z"));
+
+    const adapter = new BriefReadRepositoryAdapter({
+      stateDir: tempDir,
+      readOnly: true,
+    });
+    expect(await adapter.latest(LANE)).toEqual(
+      record("2026-10-27T10:00:00.000Z"),
+    );
+    expect(await adapter.list()).toEqual([
+      record("2026-10-27T10:00:00.000Z"),
+    ]);
+
+    const inMemory = new BriefReadRepositoryAdapter({ readOnly: true });
+    expect(await inMemory.latest(LANE)).toBeNull();
+    expect(await inMemory.list()).toEqual([]);
+  });
+
+  it("readOnly put() throws ReadOnlyStateStoreError (file-backed and in-memory) and writes nothing", async () => {
+    const target = path.join(tempDir, "brief-reads.json");
+    const fileBacked = new BriefReadRepositoryAdapter({
+      stateDir: tempDir,
+      readOnly: true,
+    });
+    await expect(
+      fileBacked.put(record("2026-10-27T10:00:00.000Z")),
+    ).rejects.toThrow(ReadOnlyStateStoreError);
+    await expect(fs.stat(target)).rejects.toThrow();
+    await expect(
+      fs.readdir(path.join(tempDir, "quarantine")),
+    ).rejects.toThrow();
+
+    const inMemory = new BriefReadRepositoryAdapter({ readOnly: true });
+    await expect(
+      inMemory.put(record("2026-10-27T10:00:00.000Z")),
+    ).rejects.toThrow(ReadOnlyStateStoreError);
+    expect(await inMemory.list()).toEqual([]);
+  });
+
+  it("writable (default) latest() quarantines unreadable file and returns null, while list() throws StateFileUnreadableError", async () => {
+    const target = path.join(tempDir, "brief-reads.json");
+    await fs.writeFile(target, "nope", "utf8");
+
+    const adapter = new BriefReadRepositoryAdapter({ stateDir: tempDir });
+    expect(await adapter.latest(LANE)).toBeNull();
+    await expect(adapter.list()).rejects.toThrow(StateFileUnreadableError);
+    // The quarantine copy exists and the original bytes are preserved.
+    const quarantine = await fs.readdir(path.join(tempDir, "quarantine"));
+    expect(
+      quarantine.some((name) => name.startsWith("brief-reads.json.")),
+    ).toBe(true);
+    expect(await fs.readFile(target, "utf8")).toBe("nope");
   });
 });
