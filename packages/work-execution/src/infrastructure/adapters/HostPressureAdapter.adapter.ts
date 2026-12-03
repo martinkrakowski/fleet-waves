@@ -53,6 +53,14 @@ const SAFE_ABSOLUTE_PATH = /^\/[^\0\r\n]{0,511}$/;
  * expanded as quoted positional parameters. Gate-slot facts are printed only
  * when both the lock directory and `/proc/locks` are readable, so a host
  * where they are not reports `unknown` rather than an idle gate.
+ *
+ * Why process age is the wait: `bin/gate-slot` is a poll loop that ends in
+ * `exec "$@"` the moment it holds a slot, after which the process is no longer
+ * named `gate-slot`. A process still named `gate-slot` is therefore, by
+ * construction, still waiting, and it has been waiting since it started, so
+ * its `etimes` is its wait so far. The count and the maximum are taken over
+ * exactly those processes (matched on `comm`, never on a command line a
+ * caller could shape).
  */
 const FIXED_PROBE_SCRIPT = [
   'dir=$1; n=$2; shift 2',

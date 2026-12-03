@@ -97,6 +97,17 @@ describe('HostPressureAdapter', () => {
     expect(argv.slice(6)).toEqual(['/a; rm -rf /', '/$(id)', "/it's"]);
   });
 
+  it('derives queue depth and wait from processes still named gate-slot, by comm and elapsed seconds', async () => {
+    const { executor, argvs } = fakeExecutor();
+    await new HostPressureAdapter({ executor }).readHostPressure(REQUEST);
+    const script = (argvs[0] ?? [])[2] ?? '';
+    expect(script).toContain('ps -eo etimes=,comm=');
+    expect(script).toContain('$2 == "gate-slot"');
+    expect(script).toContain('waiting=');
+    expect(script).toContain('oldest_wait_s=');
+    expect(script).toContain('/proc/locks');
+  });
+
   it('returns command-failed on non-zero exit, null exitCode, signal, spawn error, or max-buffer', async () => {
     for (const answer of [
       { exitCode: 3 },
