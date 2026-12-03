@@ -130,13 +130,16 @@ exit 0
  * The host round: `$@` are the declared variable names (validated by the
  * caller). `NV` is `node --version`, `EV` one record per name, in order, each
  * the raw `printenv` result (a value past the cap arrives one byte over it).
- * `$1` is `node` or `-`: whether to read the node version at all.
+ * `$1` is `node` or `-`: whether to read the node version at all. `$2` is the worktree the version is read in
+ * (a shim may resolve the version from the directory it runs in), or `-` for none; a worktree that cannot be
+ * entered is an unreadable version, never a version read elsewhere.
  */
 export const HOST_ROUND_SCRIPT: string =
   PREAMBLE +
-  String.raw`WANT=$1; shift
+  String.raw`WANT=$1; WT=$2; shift 2
 if [ "$WANT" = node ]; then
-  node --version > "$T/v0" 2>/dev/null </dev/null; vrc=$?
+  if [ "$WT" = - ]; then node --version > "$T/v0" 2>/dev/null </dev/null; vrc=$?
+  else ( cd "$WT" && node --version ) > "$T/v0" 2>/dev/null </dev/null; vrc=$?; fi
   head -c 4097 "$T/v0" > "$T/v1" || exit 4
   emit NV "$vrc" "$T/v1"
 fi
@@ -224,10 +227,10 @@ export function worktreeRoundArgv(request: {
 }
 
 /** The argv of the host round, or null when a name is not a plain variable name or there are too many. */
-export function hostRoundArgv(wantNode: boolean, names: readonly string[]): string[] | null {
+export function hostRoundArgv(wantNode: boolean, names: readonly string[], worktreePath?: string): string[] | null {
   if (names.length > MAX_DECLARED_ENVIRONMENT_NAMES) return null;
   if (!names.every((name) => DECLARED_ENVIRONMENT_NAME.test(name))) return null;
-  return ['sh', '-c', HOST_ROUND_SCRIPT, 'sh', wantNode ? 'node' : '-', ...names];
+  return ['sh', '-c', HOST_ROUND_SCRIPT, 'sh', wantNode ? 'node' : '-', worktreePath !== undefined && worktreePath.startsWith('/') ? worktreePath : '-', ...names];
 }
 
 /**
@@ -278,8 +281,9 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
  */
 export class WorktreeProbeCache {
   private readonly hostValues = new Map<string, Map<string, Timed<string>>>();
-  private readonly toolchains = new Map<string, { readonly lockDigest: string; readonly versions: Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>> }>();
+  private readonly toolchains = new Map<string, { readonly lockDigest: string; readonly atMs: number; readonly versions: Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>> }>();
   private readonly turbos = new Map<string, { readonly key: string; readonly names: readonly string[] }>();
+  private readonly inFlight = new Map<string, Promise<ProbeRecords | null>>();
 
   /** A live host value (`node` or `env:NAME`), else undefined. */
   hostValue(hostKey: string, item: string, nowMs: number): string | undefined {
@@ -302,30 +306,56 @@ export class WorktreeProbeCache {
     remember(items, item, { value, atMs: nowMs });
   }
 
-  /** The cached lock digest of a worktree, or `-` (the script's "nothing cached"). */
-  expectedLockDigest(worktreePath: string): string {
-    return this.toolchains.get(worktreePath)?.lockDigest ?? '-';
+  /**
+   * One round per key at a time: a second caller that arrives while the first is still running waits for
+   * the same answer instead of starting its own round. The entry is gone once the round settles, so a
+   * failure is never replayed to a later caller.
+   */
+  coalesce(key: string, run: () => Promise<ProbeRecords | null>): Promise<ProbeRecords | null> {
+    const running = this.inFlight.get(key);
+    if (running !== undefined) return running;
+    const started = run().finally(() => {
+      if (this.inFlight.get(key) === started) this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, started);
+    return started;
   }
 
-  expectedTurboKey(worktreePath: string): string {
-    return this.turbos.get(worktreePath)?.key ?? '-';
+  /** The cached lock digest of a worktree on a host while it is live, or `-` (the script's "nothing cached"). */
+  expectedLockDigest(worktreePath: string, hostKey = '', nowMs: number = Date.now()): string {
+    const entry = this.toolchains.get(cacheKey(hostKey, worktreePath));
+    return entry !== undefined && fresh(entry.atMs, nowMs) ? entry.lockDigest : '-';
   }
 
-  toolchain(worktreePath: string, lockDigest: string): Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>> | undefined {
-    const entry = this.toolchains.get(worktreePath);
-    return entry !== undefined && entry.lockDigest === lockDigest ? entry.versions : undefined;
+  expectedTurboKey(worktreePath: string, hostKey = ''): string {
+    return this.turbos.get(cacheKey(hostKey, worktreePath))?.key ?? '-';
   }
 
-  setToolchain(worktreePath: string, lockDigest: string, versions: Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>>): void {
-    remember(this.toolchains, worktreePath, { lockDigest, versions });
+  toolchain(worktreePath: string, lockDigest: string, hostKey = '', nowMs: number = Date.now()): Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>> | undefined {
+    const entry = this.toolchains.get(cacheKey(hostKey, worktreePath));
+    return entry !== undefined && entry.lockDigest === lockDigest && fresh(entry.atMs, nowMs) ? entry.versions : undefined;
   }
 
-  turboNames(worktreePath: string, key: string): readonly string[] | undefined {
-    const entry = this.turbos.get(worktreePath);
+  setToolchain(worktreePath: string, lockDigest: string, versions: Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>>, hostKey = '', nowMs: number = Date.now()): void {
+    remember(this.toolchains, cacheKey(hostKey, worktreePath), { lockDigest, atMs: nowMs, versions });
+  }
+
+  turboNames(worktreePath: string, key: string, hostKey = ''): readonly string[] | undefined {
+    const entry = this.turbos.get(cacheKey(hostKey, worktreePath));
     return entry !== undefined && entry.key === key ? entry.names : undefined;
   }
 
-  setTurboNames(worktreePath: string, key: string, names: readonly string[]): void {
-    remember(this.turbos, worktreePath, { key, names });
+  setTurboNames(worktreePath: string, key: string, names: readonly string[], hostKey = ''): void {
+    remember(this.turbos, cacheKey(hostKey, worktreePath), { key, names });
   }
+}
+
+/** A worktree entry belongs to one host: the same path on another host is a different worktree. */
+function cacheKey(hostKey: string, worktreePath: string): string {
+  return hostKey + '\u0000' + worktreePath;
+}
+
+function fresh(atMs: number, nowMs: number): boolean {
+  const age = nowMs - atMs;
+  return age >= 0 && age < HOST_CACHE_TTL_MS;
 }

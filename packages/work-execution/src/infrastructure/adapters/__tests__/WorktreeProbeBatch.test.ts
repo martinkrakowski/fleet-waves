@@ -130,6 +130,82 @@ describe('argv construction', () => {
   });
 });
 
+describe('host probe round: node is read inside the worktree', () => {
+  it('runs `node --version` in the given worktree, never elsewhere, and an unenterable worktree is unreadable', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'probe-node-'));
+    try {
+      const bin = join(base, 'bin');
+      const wt = join(base, 'wt-here');
+      mkdirSync(bin);
+      mkdirSync(wt);
+      // A shim that answers from the directory it runs in, like a version manager's per-directory pin.
+      writeFileSync(join(bin, 'node'), '#!/bin/sh\necho "v-$(basename "$PWD")"\n');
+      chmodSync(join(bin, 'node'), 0o755);
+      const run = (argv: string[]): Promise<ReturnType<typeof parseProbeRound>> =>
+        new LocalExecutor()
+          .run(['env', `PATH=${bin}:/usr/bin:/bin`, ...argv], { timeoutMs: 20_000, maxBufferBytes: 1 << 20 })
+          .then((r) => parseProbeRound(r.stdout, HOST_ROUND_TAGS));
+      const argv = hostRoundArgv(true, [], wt) as string[];
+      expect(argv[5]).toBe(wt);
+      const inside = await run(argv);
+      expect(inside?.get('NV')?.[0]).toMatchObject({ rc: 0, text: 'v-wt-here\n' });
+      const missing = await run(hostRoundArgv(true, [], join(base, 'gone')) as string[]);
+      expect(missing?.get('NV')?.[0]?.rc).not.toBe(0);
+      const none = await run(hostRoundArgv(true, []) as string[]);
+      expect(none?.get('NV')?.[0]?.rc).toBe(0);
+      expect(hostRoundArgv(true, [], 'relative/path')?.[5]).toBe('-');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('WorktreeProbeCache host scoping, TTL and coalescing', () => {
+  const versions = { yarn: '1', hexagen: '2', turbo: '3' };
+
+  it('the same path on another host is a different worktree', () => {
+    const cache = new WorktreeProbeCache();
+    cache.setToolchain('/w', 'd1', versions, 'alias:a', 1_000);
+    expect(cache.toolchain('/w', 'd1', 'alias:a', 1_000)).toEqual(versions);
+    expect(cache.toolchain('/w', 'd1', 'alias:b', 1_000)).toBeUndefined();
+    expect(cache.expectedLockDigest('/w', 'alias:b', 1_000)).toBe('-');
+    cache.setTurboNames('/w', 'k', ['A'], 'alias:a');
+    expect(cache.turboNames('/w', 'k', 'alias:b')).toBeUndefined();
+    expect(cache.expectedTurboKey('/w', 'alias:b')).toBe('-');
+  });
+
+  it('a toolchain entry is served only inside the host TTL', () => {
+    const cache = new WorktreeProbeCache();
+    cache.setToolchain('/w', 'd1', versions, 'h', 1_000);
+    expect(cache.toolchain('/w', 'd1', 'h', 1_000 + HOST_CACHE_TTL_MS - 1)).toEqual(versions);
+    expect(cache.toolchain('/w', 'd1', 'h', 1_000 + HOST_CACHE_TTL_MS)).toBeUndefined();
+    expect(cache.expectedLockDigest('/w', 'h', 1_000 + HOST_CACHE_TTL_MS)).toBe('-');
+    expect(cache.expectedLockDigest('/w', 'h', 999)).toBe('-');
+  });
+
+  it('concurrent rounds with one key share one run; a failure is not replayed', async () => {
+    const cache = new WorktreeProbeCache();
+    let runs = 0;
+    let release: (value: null) => void = () => undefined;
+    const slow = (): Promise<null> => {
+      runs += 1;
+      return new Promise((resolve) => { release = resolve; });
+    };
+    const first = cache.coalesce('k', slow);
+    const second = cache.coalesce('k', slow);
+    release(null);
+    expect(await first).toBeNull();
+    expect(await second).toBeNull();
+    expect(runs).toBe(1);
+    const third = cache.coalesce('k', async () => { runs += 1; return null; });
+    expect(await third).toBeNull();
+    expect(runs).toBe(2);
+    let other = 0;
+    await Promise.all([cache.coalesce('a', async () => { other += 1; return null; }), cache.coalesce('b', async () => { other += 1; return null; })]);
+    expect(other).toBe(2);
+  });
+});
+
 describe('WorktreeProbeCache', () => {
   it('serves a host value only inside its TTL and never past it', () => {
     const cache = new WorktreeProbeCache();

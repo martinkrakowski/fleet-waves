@@ -217,6 +217,7 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
         ...(outcome.status === 'written'
           ? { bundle: outcome.bundle, pruned: outcome.pruned, pruneFailed: outcome.pruneFailed }
           : {}),
+        ...(outcome.status === 'skipped' ? { reason: outcome.reason } : {}),
         ...(outcome.status === 'failed' ? { step: outcome.step, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) } : {}),
       });
     } catch {
