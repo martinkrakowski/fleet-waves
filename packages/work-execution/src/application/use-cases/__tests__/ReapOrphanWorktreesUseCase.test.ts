@@ -376,7 +376,7 @@ describe('ReapOrphanWorktreesUseCase', () => {
     const cases: readonly [Scenario, string][] = [
       [{ runs: { not: 'an array' } }, 'store-unreadable'],
       [{ attempts: 'nope' }, 'store-unreadable'],
-      [{ reservations: null }, 'store-unreadable'],
+      [{ reservations: 'nope' }, 'store-unreadable'],
       [{ profiles: {} }, 'store-unreadable'],
       [{ listWorktrees: async () => ({ outcome: 'listed', worktrees: 'x' }) }, 'listing-unreadable'],
       [{ listEntries: async () => ({ outcome: 'listed', entries: {} }) }, 'listing-unreadable'],
