@@ -361,41 +361,86 @@ const GIT_PLAIN_FLAGS: ReadonlySet<string> = new Set([
 ]);
 const GIT_NUMERIC_FLAG_PATTERN = /^-U[0-9]+$|^-([0-9]+)$/;
 
+/** A plain or numeric git flag accepted as read-only. */
+function isReadOnlyGitFlag(word: string): boolean {
+  return GIT_PLAIN_FLAGS.has(word) || GIT_NUMERIC_FLAG_PATTERN.test(word);
+}
+
+/**
+ * One operand of a read-only git command before `--`: a flag word, a ref
+ * (except for `status`, which takes no refs), or a path word.
+ */
+function isReadOnlyGitArg(subcommand: string, word: string): boolean {
+  if (word.startsWith('-')) {
+    return isReadOnlyGitFlag(word);
+  }
+  if (subcommand !== 'status' && isRefWord(word)) {
+    return true;
+  }
+  return isPathWord(word);
+}
+
 function isReadOnlyGitCommand(words: readonly string[]): boolean {
   const subcommand = words[0];
   if (subcommand === undefined || !GIT_READ_SUBCOMMANDS.has(subcommand)) {
     return false;
   }
-  let sawDoubleDash = false;
-  for (const word of words.slice(1)) {
-    if (sawDoubleDash) {
-      if (!isPathWord(word)) {
-        return false;
-      }
-      continue;
-    }
-    if (word === '--') {
-      sawDoubleDash = true;
-      continue;
-    }
-    if (word.startsWith('-')) {
-      if (GIT_PLAIN_FLAGS.has(word) || GIT_NUMERIC_FLAG_PATTERN.test(word)) {
-        continue;
-      }
-      return false;
-    }
-    if (subcommand !== 'status' && isRefWord(word)) {
-      continue;
-    }
-    if (isPathWord(word)) {
-      continue;
-    }
-    return false;
+  const rest = words.slice(1);
+  const dashIndex = rest.indexOf('--');
+  // Everything after the first `--` is a path operand; a second `--` there is
+  // not a path word and fails, exactly as the linear scan did.
+  if (dashIndex >= 0) {
+    return (
+      rest.slice(0, dashIndex).every((word) => isReadOnlyGitArg(subcommand, word)) &&
+      rest.slice(dashIndex + 1).every((word) => isPathWord(word))
+    );
   }
-  return true;
+  return rest.every((word) => isReadOnlyGitArg(subcommand, word));
 }
 
 const GREP_PLAIN_FLAGS: ReadonlySet<string> = new Set(['-n', '-i', '-l', '-c', '-w', '-F', '--no-color', '-r']);
+
+/** A value that may follow `-e` / `-g`: bounded and a pattern word. */
+function isValidGrepPatternValue(value: string | undefined): boolean {
+  return value !== undefined && value.length <= MAX_REVIEW_PATTERN_LENGTH && isPatternWord(value);
+}
+
+/**
+ * Consume one flag word of a grep/rg command (only reached before the pattern
+ * was seen). Returns the next index and whether the flag supplied the pattern
+ * (`-e` does; `-g` is a ripgrep glob, the pattern follows), or `null` when the
+ * flag is refused: `-f`/`--file` make the next word a pattern FILE (read from
+ * anywhere), and any unrecognised flag is refused outright.
+ */
+function consumeGrepFlag(
+  words: readonly string[],
+  index: number,
+  word: string,
+  isRipgrep: boolean,
+): { readonly nextIndex: number; readonly setsPattern: boolean } | null {
+  if (word.includes('f') || word === '--file') {
+    return null;
+  }
+  if (GREP_PLAIN_FLAGS.has(word) || /^-[nilcwFr]+$/.test(word)) {
+    return { nextIndex: index + 1, setsPattern: false };
+  }
+  if (word === '-e' || (isRipgrep && word === '-g')) {
+    if (!isValidGrepPatternValue(words[index + 1])) {
+      return null;
+    }
+    // `-e` supplies the pattern: every later positional is a FILE and must
+    // satisfy the path grammar (`-g` is a ripgrep glob, the pattern follows).
+    return { nextIndex: index + 2, setsPattern: word === '-e' };
+  }
+  if (/^-[ABC]$/.test(word)) {
+    const value = words[index + 1];
+    if (value === undefined || !/^[0-9]+$/.test(value)) {
+      return null;
+    }
+    return { nextIndex: index + 2, setsPattern: false };
+  }
+  return null;
+}
 
 function isReadOnlyGrepCommand(words: readonly string[], isRipgrep: boolean): boolean {
   let patternSeen = false;
@@ -405,50 +450,26 @@ function isReadOnlyGrepCommand(words: readonly string[], isRipgrep: boolean): bo
     if (word === undefined) {
       return false;
     }
-    if (!patternSeen && word.startsWith('-')) {
-      // `-f`/`--file` make the next word a pattern FILE (read from anywhere),
-      // so any flag word carrying a lowercase `f` is refused outright.
-      if (word.includes('f') || word === '--file') {
-        return false;
-      }
-      if (GREP_PLAIN_FLAGS.has(word) || /^-[nilcwFr]+$/.test(word)) {
-        index += 1;
-        continue;
-      }
-      if (word === '-e' || (isRipgrep && word === '-g')) {
-        const value = words[index + 1];
-        if (value === undefined || value.length > MAX_REVIEW_PATTERN_LENGTH || !isPatternWord(value)) {
-          return false;
-        }
-        // `-e` supplies the pattern: every later positional is a FILE and must
-        // satisfy the path grammar (`-g` is a ripgrep glob, the pattern follows).
-        if (word === '-e') {
-          patternSeen = true;
-        }
-        index += 2;
-        continue;
-      }
-      if (/^-[ABC]$/.test(word)) {
-        const value = words[index + 1];
-        if (value === undefined || !/^[0-9]+$/.test(value)) {
-          return false;
-        }
-        index += 2;
-        continue;
-      }
-      return false;
+    // Once the pattern was supplied, every remaining word (a flag included) is
+    // a FILE and must satisfy the path grammar.
+    if (patternSeen) {
+      return words.slice(index).every((w) => w !== undefined && isPathWord(w));
     }
-    if (!patternSeen) {
-      if (!isPatternWord(word)) {
+    if (word.startsWith('-')) {
+      const flag = consumeGrepFlag(words, index, word, isRipgrep);
+      if (flag === null) {
         return false;
       }
-      patternSeen = true;
-      index += 1;
+      if (flag.setsPattern) {
+        patternSeen = true;
+      }
+      index = flag.nextIndex;
       continue;
     }
-    if (!isPathWord(word)) {
+    if (!isPatternWord(word)) {
       return false;
     }
+    patternSeen = true;
     index += 1;
   }
   return patternSeen;
@@ -1097,6 +1118,71 @@ function targetOf(firstTarget: string): { readonly filePath: string | null; read
   return { filePath, line };
 }
 
+/** One parsed finding, numbered in order of appearance. */
+function buildFindingRecord(
+  findingIndex: number,
+  severity: FindingSeverity,
+  summary: string,
+  filePath: string | null,
+  line: number | null,
+): ReviewFindingRecord {
+  return {
+    findingId: `review-${findingIndex + 1}`,
+    severity,
+    summary,
+    filePath,
+    line,
+    state: 'unresolved',
+    dispositionReason: null,
+    dispositionEvidenceRef: null,
+  };
+}
+
+/**
+ * One finding line of a reply: a `FINDING:` line, a numbered finding line, or
+ * a non-finding line (`finding: null`). `invalid` marks a line that carries a
+ * finding the parser cannot fully read (an unrecognised severity, or a line
+ * that merely looks like a finding), which refuses the whole reply.
+ */
+function parseSingleFindingLine(
+  trimmedLine: string,
+  nextIndex: number,
+): { readonly finding: ReviewFindingRecord | null; readonly invalid: boolean } {
+  const findingMatch = FINDING_PATTERN.exec(trimmedLine);
+  if (findingMatch !== null) {
+    const findingSeverity = normalizeSeverity(findingMatch[1]);
+    if (findingSeverity === null) {
+      return { finding: null, invalid: true };
+    }
+    return {
+      finding: buildFindingRecord(
+        nextIndex,
+        findingSeverity,
+        findingMatch[4].trim(),
+        findingMatch[2] === '-' ? null : findingMatch[2],
+        findingMatch[3] === undefined ? null : Number.parseInt(findingMatch[3], 10),
+      ),
+      invalid: false,
+    };
+  }
+  const numbered = parseNumberedFindingLine(trimmedLine);
+  if (numbered !== null) {
+    if (numbered.severity === null) {
+      return { finding: null, invalid: true };
+    }
+    const { filePath, line } = targetOf(numbered.firstTarget);
+    const summary =
+      numbered.extraTargets === ''
+        ? numbered.summaryText.trim()
+        : `${numbered.extraTargets} — ${numbered.summaryText.trim()}`;
+    return {
+      finding: buildFindingRecord(nextIndex, numbered.severity, summary, filePath, line),
+      invalid: false,
+    };
+  }
+  return { finding: null, invalid: looksLikeUnparsedFinding(trimmedLine) };
+}
+
 /** Every finding line of `text`, numbered in order. */
 function parseFindingLines(text: string): ParsedFindingLines {
   const findings: ReviewFindingRecord[] = [];
@@ -1113,50 +1199,11 @@ function parseFindingLines(text: string): ParsedFindingLines {
     if (rawLine.length > MAX_FINDING_LINE_LENGTH) {
       continue;
     }
-    const trimmedLine = rawLine.trim();
-    const findingMatch = FINDING_PATTERN.exec(trimmedLine);
-    if (findingMatch !== null) {
-      const findingSeverity = normalizeSeverity(findingMatch[1]);
-      if (findingSeverity === null) {
-        invalid = true;
-        continue;
-      }
-      findings.push({
-        findingId: `review-${findings.length + 1}`,
-        severity: findingSeverity,
-        summary: findingMatch[4].trim(),
-        filePath: findingMatch[2] === '-' ? null : findingMatch[2],
-        line: findingMatch[3] === undefined ? null : Number.parseInt(findingMatch[3], 10),
-        state: 'unresolved',
-        dispositionReason: null,
-        dispositionEvidenceRef: null,
-      });
-      continue;
+    const parsed = parseSingleFindingLine(rawLine.trim(), findings.length);
+    if (parsed.finding !== null) {
+      findings.push(parsed.finding);
     }
-    const numbered = parseNumberedFindingLine(trimmedLine);
-    if (numbered !== null) {
-      if (numbered.severity === null) {
-        invalid = true;
-        continue;
-      }
-      const { filePath, line } = targetOf(numbered.firstTarget);
-      const summary =
-        numbered.extraTargets === ''
-          ? numbered.summaryText.trim()
-          : `${numbered.extraTargets} — ${numbered.summaryText.trim()}`;
-      findings.push({
-        findingId: `review-${findings.length + 1}`,
-        severity: numbered.severity,
-        summary,
-        filePath,
-        line,
-        state: 'unresolved',
-        dispositionReason: null,
-        dispositionEvidenceRef: null,
-      });
-      continue;
-    }
-    if (looksLikeUnparsedFinding(trimmedLine)) {
+    if (parsed.invalid) {
       invalid = true;
     }
   }
@@ -1414,166 +1461,525 @@ function refusedStreamResult(
   };
 }
 
+/**
+ * Steps 0–2: the request/configuration refusals. A `none` route, a kind with
+ * no prompt plan, a `headIsBase` kind whose head is not the base commit (or
+ * whose base commit is unknown), a reviewer-model mismatch, and an option
+ * that would travel as a leading `-` argv element are all refused before any
+ * read or spawn. Returns the kind plan (`undefined` for a manual review,
+ * which keeps the manual prompt).
+ */
+function validateTransportRequest(
+  options: OcmReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+): KindPromptPlan | undefined {
+  // 0. A `none` route refuses before any work (KF-14a): the route's code is
+  // the fixed reason; an absent code (an older locator) is route-unresolved.
+  if (options.route !== undefined && options.route.kind === 'none') {
+    throw new ReviewTransportError(options.route.reason, options.route.code ?? 'route-unresolved');
+  }
+
+  // 0b. A kind with no prompt plan is refused before any read or spawn; a
+  // manual review (no kind) has no plan and keeps the manual prompt.
+  const kindPlan = request.kind === undefined ? undefined : requireKindPromptPlan(request.kind);
+
+  // 0c. A plan whose review checks the repository at the candidate head
+  // (no change exists yet) requires that head to be the base commit the
+  // brief was written against. A different head is refused before any read
+  // or spawn, so a review of a head the brief does not describe can never
+  // pass. Without a known base commit there is nothing to compare against,
+  // so the review is refused too: an unverifiable claim is never a pass.
+  if (kindPlan !== undefined && kindPlan.headIsBase) {
+    if (options.baseCommit === undefined) {
+      throw new ReviewTransportError(BRIEF_VERIFY_BASE_UNKNOWN_REASON, 'transport-failed');
+    }
+    if (request.candidateHeadSha !== options.baseCommit) {
+      throw new ReviewTransportError(BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON, 'transport-failed');
+    }
+  }
+
+  // 1. Verify reviewer model matches options.model
+  if (request.reviewerModel !== options.model) {
+    throw new ReviewTransportError(
+      `reviewer model mismatch: request specified "${request.reviewerModel}" but transport configured for "${options.model}"`,
+      'transport-failed',
+    );
+  }
+
+  // 2. Reject options starting with '-'
+  rejectLeadingDashOption(options.model, 'model');
+  rejectLeadingDashOption(options.agent, 'agent');
+  rejectLeadingDashOption(options.variant, 'variant');
+
+  return kindPlan;
+}
+
+/** An option that would travel as a leading `-` argv element is refused. */
+function rejectLeadingDashOption(value: string | undefined, label: string): void {
+  if (value === undefined) {
+    return;
+  }
+  if (value.startsWith('-') || value.trim().startsWith('-')) {
+    throw new ReviewTransportError(`invalid ${label}: "${value}" starts with "-"`, 'transport-failed');
+  }
+}
+
+/**
+ * Step 3 (first half): resolve the review directory and refuse a null, a
+ * non-string, an empty string, or a string that would travel as a leading
+ * `-` argv element — all before any head read or spawn.
+ */
+async function resolveAndVerifyReviewDir(
+  options: OcmReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+): Promise<string> {
+  const dir = await options.resolveReviewDir(request);
+  if (dir === null || typeof dir !== 'string' || dir.trim() === '') {
+    throw new ReviewTransportError(`failed to resolve review directory for attempt ${request.attemptId}`, 'transport-failed');
+  }
+  if (dir.startsWith('-') || dir.trim().startsWith('-')) {
+    throw new ReviewTransportError(`invalid review directory: "${dir}" starts with "-"`, 'transport-failed');
+  }
+  return dir;
+}
+
+/**
+ * Step 3 (second half): the one pre-review head read. A head that is not the
+ * candidate head is refused before the idle wait or the review, so a review
+ * of a worktree the request does not describe never runs.
+ */
+async function readHeadBeforeReview(
+  options: OcmReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+  dir: string,
+): Promise<string | null> {
+  const before = await options.readHead(dir);
+  if (before !== request.candidateHeadSha) {
+    throw new ReviewTransportError(
+      `head mismatch before review: expected ${request.candidateHeadSha}, found ${String(before)} in ${dir}`,
+      'transport-failed',
+    );
+  }
+  return before;
+}
+
+/**
+ * The failure code of a non-zero spawn exit. `timedOut` is read (through
+ * `spawnTimedOut`) BEFORE the `errorCode` getter is touched, so a stateful
+ * getter cannot change the failure classification; a permanent spawn errno
+ * is `transport-failed`, anything else `transport`.
+ */
+function classifySpawnFailureCode(
+  errorCode: unknown,
+  timedOut: boolean,
+): 'timeout' | 'transport-failed' | 'transport' {
+  if (timedOut) {
+    return 'timeout';
+  }
+  return typeof errorCode === 'string' && PERMANENT_SPAWN_ERRNOS.has(errorCode)
+    ? 'transport-failed'
+    : 'transport';
+}
+
+/**
+ * Step 4 (RV4): before the review, prove the worktree is idle with
+ * `ocm-run --wait --dir <dir>` under the review budget. `--wait` exits 0
+ * when idle (two reads) and 75 when a session still runs past
+ * `OCM_WAIT_MAX`; a cut-short wait (a timeout) writes no review intent, so
+ * the next pass can dispatch. Exit 75 or `timedOut` is `seat-busy`; any
+ * other non-zero exit, an unreadable exit code or a thrown spawn classifies
+ * as `timeout`, `transport-failed` (a permanent spawn errno) or `transport`.
+ * None of these spawn the review.
+ */
+async function runWaitForIdleSeat(
+  options: OcmReviewTransportOptions,
+  dir: string,
+  reviewEnv: Record<string, string>,
+  timeoutMs: number,
+): Promise<void> {
+  const waitSpawnFn = options.spawn ?? defaultSpawn;
+  let waitResult: OcmReviewTransportSpawnResult;
+  try {
+    waitResult = await waitSpawnFn(options.ocmRunBin, ['--wait', '--dir', dir], {
+      ...reviewEnv,
+      OCM_WAIT_MAX: String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+    }, { timeoutMs });
+  } catch (error) {
+    // RV4: a thrown spawn classifies as `timeout`, `transport-failed` (a
+    // permanent spawn errno) or `transport`. Its message is never passed
+    // through — it may carry a secret or a path — and a typed
+    // ReviewTransportError thrown by the spawn is classified like any other
+    // throw, never rethrown with its own code or message.
+    throw new ReviewTransportError(
+      'reviewer process failed',
+      classifySpawnErrorCode(error),
+      transportFailureDiagnostic(error),
+    );
+  }
+  const waitExitCode = safeRead(() => waitResult.exitCode);
+  if (waitExitCode === 75 || safeRead(() => waitResult.timedOut === true) === true) {
+    throw new ReviewTransportError('review seat busy', 'seat-busy', spawnDiagnosticOf(waitResult));
+  }
+  if (waitExitCode !== 0) {
+    // The timeout state is read before the errorCode getter is touched.
+    const waitTimedOut = spawnTimedOut(waitResult);
+    const waitErrorCode = safeRead(() => waitResult.errorCode);
+    throw new ReviewTransportError(
+      `reviewer process failed with exit code ${String(waitExitCode)}`,
+      classifySpawnFailureCode(waitErrorCode, waitTimedOut),
+      spawnDiagnosticOf(waitResult),
+    );
+  }
+}
+
+/**
+ * The shared refusal outcome of a review that is not sent: one further head
+ * read after the decision, then `unknown` with the fixed reason as the raw
+ * output. Read-only verification holds only when both head reads saw the
+ * candidate head.
+ */
+async function unknownRefusalAfterHeadRead(
+  options: OcmReviewTransportOptions,
+  dir: string,
+  request: RunIndependentReviewRequest,
+  before: string | null,
+  rawOutput: string,
+): Promise<IndependentReviewTransportResult> {
+  const after = await options.readHead(dir);
+  return {
+    rawOutput,
+    readOnlyVerified: before === request.candidateHeadSha && after === request.candidateHeadSha,
+    result: 'unknown',
+    findings: [],
+    completedAtIso: new Date().toISOString(),
+  };
+}
+
+/**
+ * Step 5: the embedded diff of a kind review, read after the pre-review head
+ * read so the reviewer does not need a shell to see the change. A manual
+ * review (no kind) and a `brief-verify` review embed no diff: the worktree
+ * sits at the base commit, so there is no change to embed. A missing diff
+ * source, a thrown or blank read, or a diff over the embedding cap refuses
+ * the review (`unknown`) with one further head read.
+ */
+async function resolveEmbeddedDiff(
+  options: OcmReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+  kindPlan: KindPromptPlan | undefined,
+  dir: string,
+  before: string | null,
+): Promise<
+  | { readonly ok: true; readonly embeddedDiff: string | null }
+  | { readonly ok: false; readonly refusal: IndependentReviewTransportResult }
+> {
+  if (kindPlan === undefined || !kindPlan.diff) {
+    return { ok: true, embeddedDiff: null };
+  }
+  // F68: a kind review with no diff source is refused exactly like an
+  // unreadable diff: a review that cannot see the change can still answer
+  // PASS, so the transport refuses before the prompt and the spawn.
+  if (options.baseCommit === undefined || options.readDiff === undefined) {
+    return {
+      ok: false,
+      refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, DIFF_UNAVAILABLE_REASON),
+    };
+  }
+  // A thrown read is a missing diff: classify the read result uniformly.
+  let read: string | null = null;
+  try {
+    read = await options.readDiff(options.baseCommit, request.candidateHeadSha);
+  } catch {
+    read = null;
+  }
+  const embedding = classifyDiffForEmbedding(read);
+  if (embedding.kind === 'refused') {
+    // F68: a review that cannot see the change is never a pass. The
+    // transport refuses here instead of sending a review that could pass
+    // without the diff. `unknown` is the outcome the callers treat as
+    // not-accepted, and the fixed reason travels as the raw output.
+    return {
+      ok: false,
+      refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, embedding.reason),
+    };
+  }
+  return { ok: true, embeddedDiff: embedding.diff };
+}
+
+/** Step 5: the review spawn argv; the prompt travels as one final element. */
+function buildReviewArgv(options: OcmReviewTransportOptions, dir: string, prompt: string): string[] {
+  return [
+    '--dir',
+    dir,
+    '--agent',
+    options.agent,
+    '-m',
+    options.model,
+    ...(options.variant ? ['--variant', options.variant] : []),
+    '--format',
+    'json',
+    prompt,
+  ];
+}
+
+/**
+ * Step 6: spawn the runner process. A thrown spawn classifies like any other
+ * throw (`timeout`, `transport-failed` for a permanent spawn errno, else
+ * `transport`); a typed ReviewTransportError thrown by the spawn does not
+ * travel as-is — its message could expose a secret or a path, and its code
+ * would bypass the thrown-spawn classification; the fixed message travels
+ * instead. Exit 75 that is not a timeout means the worktree is busy too;
+ * any other non-zero or null exit code throws with the classified code.
+ */
+async function runReviewSpawn(
+  options: OcmReviewTransportOptions,
+  argv: readonly string[],
+  reviewEnv: Record<string, string>,
+  timeoutMs: number,
+): Promise<OcmReviewTransportSpawnResult> {
+  const spawnFn = options.spawn ?? defaultSpawn;
+  let spawnResult: OcmReviewTransportSpawnResult;
+  try {
+    spawnResult = await spawnFn(options.ocmRunBin, argv, reviewEnv, {
+      timeoutMs,
+    });
+  } catch (error) {
+    throw new ReviewTransportError(
+      'reviewer process failed',
+      classifySpawnErrorCode(error),
+      transportFailureDiagnostic(error),
+    );
+  }
+  const spawnExitCode = safeRead(() => spawnResult.exitCode);
+  if (spawnExitCode === 0) {
+    return spawnResult;
+  }
+  // The timeout state is read before the errorCode getter is touched.
+  const timedOut = spawnTimedOut(spawnResult);
+  const diagnostic = spawnDiagnosticOf(spawnResult);
+  if (spawnExitCode === 75 && !timedOut) {
+    // RV4: an exit 75 from the review spawn that is not a timeout means the
+    // worktree is busy too. The fixed message carries no stderr and no path.
+    throw new ReviewTransportError('review seat busy', 'seat-busy', diagnostic);
+  }
+  const spawnErrorCode = safeRead(() => spawnResult.errorCode);
+  throw new ReviewTransportError(
+    `reviewer process failed with exit code ${String(spawnExitCode)}`,
+    classifySpawnFailureCode(spawnErrorCode, timedOut),
+    diagnostic,
+  );
+}
+
+/** The read-only proof accumulated over the stdout stream (step 7). */
+interface StreamInspectState {
+  readOnlyVoided: boolean;
+  hasInvalidJsonStreamLine: boolean;
+  hasStepStart: boolean;
+  hasStepFinish: boolean;
+  lastStepOpen: boolean;
+  toolNames: string[];
+}
+
+/**
+ * The record-shape checks of one stream event: an unrecognised `type`, a
+ * non-record `part`, or a `part.type` outside the allow-list voids the
+ * read-only proof.
+ */
+function recordShapeVoided(parsed: Record<string, unknown>): boolean {
+  if (typeof parsed.type !== 'string' || !RECOGNISED_EVENT_TYPES.has(parsed.type)) {
+    return true;
+  }
+  if (parsed.part !== undefined) {
+    if (!isPlainRecord(parsed.part)) {
+      return true;
+    }
+    if (
+      parsed.part.type !== undefined &&
+      (typeof parsed.part.type !== 'string' || !ALLOWED_PART_TYPES.has(parsed.part.type))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The tool event of one stream record: an unreadable or non-read-only tool voids the proof. */
+function inspectToolEvent(parsed: Record<string, unknown>, state: StreamInspectState): void {
+  const toolName = extractToolName(parsed);
+  if (toolName === null) {
+    state.readOnlyVoided = true;
+    return;
+  }
+  state.toolNames.push(toolName);
+  // F68: the prompt voids any shell call whatever the command, so no
+  // command is read: the four read-only tools keep the proof and every
+  // other tool (bash and shell included, `git status` included, an
+  // unreadable command included) voids it.
+  if (!READ_ONLY_REVIEW_TOOLS.has(toolName)) {
+    state.readOnlyVoided = true;
+  }
+}
+
+/**
+ * Step 7 for one stdout line. Every non-blank line is scanned for duplicate
+ * keys and invalid JSON at the stream length cap before `JSON.parse` sees it
+ * (RV2b); a refused line is a `stream-grammar` refusal, not an
+ * `unparseable-verdict`. Exactly one `JSON.parse` call; the parse loop never
+ * throws.
+ */
+function inspectStreamEvent(line: string, state: StreamInspectState): void {
+  const trimmed = line.trim();
+  if (trimmed === '') {
+    return;
+  }
+  const lineCheck = checkJsonDuplicateKeys(trimmed, MAX_REVIEW_STREAM_LENGTH);
+  if (!lineCheck.ok) {
+    state.readOnlyVoided = true;
+    state.hasInvalidJsonStreamLine = true;
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    state.readOnlyVoided = true;
+    return;
+  }
+  if (!isPlainRecord(parsed)) {
+    state.readOnlyVoided = true;
+    return;
+  }
+
+  if (recordShapeVoided(parsed)) {
+    state.readOnlyVoided = true;
+  }
+
+  if (isStepStart(parsed)) {
+    state.hasStepStart = true;
+    state.lastStepOpen = true;
+  }
+
+  if (isStepFinish(parsed)) {
+    state.hasStepFinish = true;
+    state.lastStepOpen = false;
+  }
+
+  if (isToolEvent(parsed)) {
+    inspectToolEvent(parsed, state);
+  }
+}
+
+/** Step 7 over the whole stdout stream: the read-only proof of the review. */
+function inspectReviewStream(streamText: string): StreamInspectState {
+  const state: StreamInspectState = {
+    readOnlyVoided: false,
+    hasInvalidJsonStreamLine: false,
+    hasStepStart: false,
+    hasStepFinish: false,
+    lastStepOpen: false,
+    toolNames: [],
+  };
+  for (const rawLine of streamText.split(/\r?\n/)) {
+    inspectStreamEvent(rawLine, state);
+  }
+  return state;
+}
+
+/**
+ * Step 8: read-only verification holds when the stream kept the proof and
+ * both head reads (before and after the review) saw the candidate head.
+ */
+function readOnlyVerifiedOf(
+  state: StreamInspectState,
+  before: string | null,
+  after: string | null,
+  request: RunIndependentReviewRequest,
+): boolean {
+  return (
+    !state.readOnlyVoided &&
+    state.hasStepStart &&
+    before === request.candidateHeadSha &&
+    after === request.candidateHeadSha
+  );
+}
+
+/**
+ * Step 9: the verdict, findings, and raw output of a stream the read-only
+ * proof kept. A stream cut before its `step_finish`, a stream line the
+ * duplicate-key scan refused (RV2b), or a stream the strict grammar rejects
+ * (RVG2) is `unknown` with the fixed reason — never a pass or a fail.
+ */
+function buildReviewOutcome(
+  request: RunIndependentReviewRequest,
+  streamText: string,
+  state: StreamInspectState,
+  readOnlyVerified: boolean,
+): IndependentReviewTransportResult {
+  if (isStreamCutBeforeFinish(state.hasStepFinish, state.lastStepOpen)) {
+    return refusedStreamResult('stream-incomplete', readOnlyVerified);
+  }
+  // RV2b: a stream line the duplicate-key scan refused (duplicate key,
+  // invalid escape, raw control character, or a line over the stream cap)
+  // is a stream-grammar refusal, never an `unparseable-verdict`.
+  if (state.hasInvalidJsonStreamLine) {
+    return refusedStreamResult(STREAM_GRAMMAR_REASON, readOnlyVerified);
+  }
+  // RVG2: the verdict text is read only from a stream the strict grammar accepts.
+  const grammar = parseReviewStreamGrammar(streamText);
+  if (!grammar.ok) {
+    return refusedStreamResult(STREAM_GRAMMAR_REASON, readOnlyVerified);
+  }
+  // The grammar joins every text event of the stream with a newline.
+  const finalText = grammar.verdictText;
+  // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
+  const { result, findings, unknownReason } =
+    request.kind !== undefined
+      ? parseReviewReplyStrict(finalText)
+      : parseReviewReply(finalText);
+
+  const rawOutput =
+    finalText.length > MAX_RAW_OUTPUT_LENGTH ? finalText.slice(-MAX_RAW_OUTPUT_LENGTH) : finalText;
+
+  return {
+    rawOutput,
+    readOnlyVerified,
+    result,
+    findings,
+    completedAtIso: new Date().toISOString(),
+    ...(unknownReason !== undefined ? { unknownReason } : {}),
+  };
+}
+
 export function createOcmReviewTransport(
   options: OcmReviewTransportOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
   return async (request: RunIndependentReviewRequest): Promise<IndependentReviewTransportResult> => {
-    // 0. A `none` route refuses before any work (KF-14a): the route's code is
-    // the fixed reason; an absent code (an older locator) is route-unresolved.
-    if (options.route !== undefined && options.route.kind === 'none') {
-      throw new ReviewTransportError(options.route.reason, options.route.code ?? 'route-unresolved');
-    }
+    // 0–2. Route, kind plan, head-is-base, model, and option-shape refusals.
+    const kindPlan = validateTransportRequest(options, request);
 
-    // 0b. A kind with no prompt plan is refused before any read or spawn; a
-    // manual review (no kind) has no plan and keeps the manual prompt.
-    const kindPlan = request.kind === undefined ? undefined : requireKindPromptPlan(request.kind);
-
-    // 0c. A plan whose review checks the repository at the candidate head
-    // (no change exists yet) requires that head to be the base commit the
-    // brief was written against. A different head is refused before any read
-    // or spawn, so a review of a head the brief does not describe can never
-    // pass. Without a known base commit there is nothing to compare against,
-    // so the review is refused too: an unverifiable claim is never a pass.
-    if (kindPlan !== undefined && kindPlan.headIsBase) {
-      if (options.baseCommit === undefined) {
-        throw new ReviewTransportError(BRIEF_VERIFY_BASE_UNKNOWN_REASON, 'transport-failed');
-      }
-      if (request.candidateHeadSha !== options.baseCommit) {
-        throw new ReviewTransportError(BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON, 'transport-failed');
-      }
-    }
-
-    // 1. Verify reviewer model matches options.model
-    if (request.reviewerModel !== options.model) {
-      throw new ReviewTransportError(
-        `reviewer model mismatch: request specified "${request.reviewerModel}" but transport configured for "${options.model}"`,
-        'transport-failed',
-      );
-    }
-
-    // 2. Reject options starting with '-'
-    if (options.model.startsWith('-') || options.model.trim().startsWith('-')) {
-      throw new ReviewTransportError(`invalid model: "${options.model}" starts with "-"`, 'transport-failed');
-    }
-    if (options.agent.startsWith('-') || options.agent.trim().startsWith('-')) {
-      throw new ReviewTransportError(`invalid agent: "${options.agent}" starts with "-"`, 'transport-failed');
-    }
-    if (
-      options.variant !== undefined &&
-      (options.variant.startsWith('-') || options.variant.trim().startsWith('-'))
-    ) {
-      throw new ReviewTransportError(`invalid variant: "${options.variant}" starts with "-"`, 'transport-failed');
-    }
-
-    // 3. Resolve review directory and verify before head
-    const dir = await options.resolveReviewDir(request);
-    if (dir === null || typeof dir !== 'string' || dir.trim() === '') {
-      throw new ReviewTransportError(`failed to resolve review directory for attempt ${request.attemptId}`, 'transport-failed');
-    }
-    if (dir.startsWith('-') || dir.trim().startsWith('-')) {
-      throw new ReviewTransportError(`invalid review directory: "${dir}" starts with "-"`, 'transport-failed');
-    }
-    const before = await options.readHead(dir);
-    if (before !== request.candidateHeadSha) {
-      throw new ReviewTransportError(
-        `head mismatch before review: expected ${request.candidateHeadSha}, found ${String(before)} in ${dir}`,
-        'transport-failed',
-      );
-    }
+    // 3. Resolve the review directory and verify the head before review.
+    const dir = await resolveAndVerifyReviewDir(options, request);
+    const before = await readHeadBeforeReview(options, request, dir);
 
     // 4. RV4: before the review, prove the worktree is idle with
-    // `ocm-run --wait --dir <dir>` under the review budget. `--wait` exits 0
-    // when idle (two reads) and 75 when a session still runs past
-    // `OCM_WAIT_MAX`; a cut-short wait (a timeout) writes no review intent, so
-    // the next pass can dispatch. Exit 75 or `timedOut` is `seat-busy`; any
-    // other non-zero exit, an unreadable exit code or a thrown spawn classifies
-    // as `timeout`, `transport-failed` (a permanent spawn errno) or `transport`.
-    // None of these spawn the review.
+    // `ocm-run --wait --dir <dir>` under the review budget. Exit 75 or
+    // `timedOut` is `seat-busy`; any other non-zero exit, an unreadable exit
+    // code or a thrown spawn is classified by the helper. None of these
+    // spawn the review.
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
     const reviewEnv = buildReviewerEnv(options);
-    const waitSpawnFn = options.spawn ?? defaultSpawn;
-    let waitResult: OcmReviewTransportSpawnResult;
-    try {
-      waitResult = await waitSpawnFn(options.ocmRunBin, ['--wait', '--dir', dir], {
-        ...reviewEnv,
-        OCM_WAIT_MAX: String(Math.max(1, Math.ceil(timeoutMs / 1000))),
-      }, { timeoutMs });
-    } catch (error) {
-      // RV4: a thrown spawn classifies as `timeout`, `transport-failed` (a
-      // permanent spawn errno) or `transport`. Its message is never passed
-      // through — it may carry a secret or a path — and a typed
-      // ReviewTransportError thrown by the spawn is classified like any other
-      // throw, never rethrown with its own code or message.
-      throw new ReviewTransportError(
-        'reviewer process failed',
-        classifySpawnErrorCode(error),
-        transportFailureDiagnostic(error),
-      );
-    }
-    const waitExitCode = safeRead(() => waitResult.exitCode);
-    if (waitExitCode === 75 || safeRead(() => waitResult.timedOut === true) === true) {
-      throw new ReviewTransportError('review seat busy', 'seat-busy', spawnDiagnosticOf(waitResult));
-    }
-    if (waitExitCode !== 0) {
-      const waitTimedOut = spawnTimedOut(waitResult);
-      const waitErrorCode = safeRead(() => waitResult.errorCode);
-      throw new ReviewTransportError(
-        `reviewer process failed with exit code ${String(waitExitCode)}`,
-        waitTimedOut
-          ? 'timeout'
-          : typeof waitErrorCode === 'string' && PERMANENT_SPAWN_ERRNOS.has(waitErrorCode)
-            ? 'transport-failed'
-            : 'transport',
-        spawnDiagnosticOf(waitResult),
-      );
-    }
+    await runWaitForIdleSeat(options, dir, reviewEnv, timeoutMs);
 
     // 5. Build argv and sanitized environment. A kind review embeds the
     // base..head diff read after the pre-review head read, so the reviewer
     // does not need a shell to see the change. A `brief-verify` review has no
     // diff: the worktree sits at the base commit, so there is no change to embed.
     const nonce = (options.makeNonce ?? defaultNonce)();
-    let embeddedDiff: string | null = null;
-    if (kindPlan !== undefined && kindPlan.diff) {
-      // F68: a kind review with no diff source is refused exactly like an
-      // unreadable diff: a review that cannot see the change can still answer
-      // PASS, so the transport refuses before the prompt and the spawn.
-      if (options.baseCommit === undefined || options.readDiff === undefined) {
-        const afterMissing = await options.readHead(dir);
-        return {
-          rawOutput: DIFF_UNAVAILABLE_REASON,
-          readOnlyVerified:
-            before === request.candidateHeadSha && afterMissing === request.candidateHeadSha,
-          result: 'unknown',
-          findings: [],
-          completedAtIso: new Date().toISOString(),
-        };
-      }
-      // A thrown read is a missing diff: classify the read result uniformly.
-      let read: string | null = null;
-      try {
-        read = await options.readDiff(options.baseCommit, request.candidateHeadSha);
-      } catch {
-        read = null;
-      }
-      const embedding = classifyDiffForEmbedding(read);
-      if (embedding.kind === 'refused') {
-        // F68: a review that cannot see the change is never a pass. The
-        // transport refuses here instead of sending a review that could pass
-        // without the diff. `unknown` is the outcome the callers treat as
-        // not-accepted, and the fixed reason travels as the raw output.
-        const after = await options.readHead(dir);
-        return {
-          rawOutput: embedding.reason,
-          readOnlyVerified: before === request.candidateHeadSha && after === request.candidateHeadSha,
-          result: 'unknown',
-          findings: [],
-          completedAtIso: new Date().toISOString(),
-        };
-      }
-      embeddedDiff = embedding.diff;
+    const diffOutcome = await resolveEmbeddedDiff(options, request, kindPlan, dir, before);
+    if (!diffOutcome.ok) {
+      return diffOutcome.refusal;
     }
-    const prompt = buildReviewPrompt(request, nonce, embeddedDiff);
+    const prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
     // child `error` event — classified as `transport-failed`, which is
@@ -1582,187 +1988,23 @@ export function createOcmReviewTransport(
     // process is spawned, nothing throws, and the review refuses cleanly (the
     // caller should split the lane, not retry).
     if (Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
-      const after = await options.readHead(dir);
-      return {
-        rawOutput: PROMPT_TOO_LARGE_REASON,
-        readOnlyVerified: before === request.candidateHeadSha && after === request.candidateHeadSha,
-        result: 'unknown',
-        findings: [],
-        completedAtIso: new Date().toISOString(),
-      };
+      return unknownRefusalAfterHeadRead(options, dir, request, before, PROMPT_TOO_LARGE_REASON);
     }
-    const argv: string[] = [
-      '--dir',
-      dir,
-      '--agent',
-      options.agent,
-      '-m',
-      options.model,
-      ...(options.variant ? ['--variant', options.variant] : []),
-      '--format',
-      'json',
-      prompt,
-    ];
+    const argv = buildReviewArgv(options, dir, prompt);
     // 6. Spawn runner process; non-zero or null exit throws
-    const spawnFn = options.spawn ?? defaultSpawn;
-    let spawnResult: OcmReviewTransportSpawnResult;
-    try {
-      spawnResult = await spawnFn(options.ocmRunBin, argv, reviewEnv, {
-        timeoutMs,
-      });
-    } catch (error) {
-      // Every throw from the review spawn is classified: a timeout shape is a
-      // `timeout`, a permanent spawn errno a `transport-failed`, anything else
-      // a `transport` failure. A typed ReviewTransportError thrown by the
-      // spawn does not travel as-is — its message could expose a secret or a
-      // path, and its code would bypass the thrown-spawn classification; the
-      // fixed message travels instead.
-      throw new ReviewTransportError(
-        'reviewer process failed',
-        classifySpawnErrorCode(error),
-        transportFailureDiagnostic(error),
-      );
-    }
-    const spawnExitCode = safeRead(() => spawnResult.exitCode);
-    if (spawnExitCode !== 0) {
-      const timedOut = spawnTimedOut(spawnResult);
-      const diagnostic = spawnDiagnosticOf(spawnResult);
-      if (spawnExitCode === 75 && !timedOut) {
-        // RV4: an exit 75 from the review spawn that is not a timeout means the
-        // worktree is busy too. The fixed message carries no stderr and no path.
-        throw new ReviewTransportError('review seat busy', 'seat-busy', diagnostic);
-      }
-      const spawnErrorCode = safeRead(() => spawnResult.errorCode);
-      throw new ReviewTransportError(
-        `reviewer process failed with exit code ${String(spawnExitCode)}`,
-        timedOut
-          ? 'timeout'
-          : typeof spawnErrorCode === 'string' && PERMANENT_SPAWN_ERRNOS.has(spawnErrorCode)
-            ? 'transport-failed'
-            : 'transport',
-        diagnostic,
-      );
-    }
+    const spawnResult = await runReviewSpawn(options, argv, reviewEnv, timeoutMs);
 
     // 7. Read stdout JSON lines for tool parts and step markers (the read-only proof)
     // A missing or non-string stdout reads as empty; the parse loop never throws.
     const spawnStdout = safeRead(() => spawnResult.stdout);
     const streamText = typeof spawnStdout === 'string' ? spawnStdout : '';
-    let readOnlyVoided = false;
-    let hasInvalidJsonStreamLine = false;
-    let hasStepStart = false;
-    let hasStepFinish = false;
-    let lastStepOpen = false;
-    const toolNames: string[] = [];
-    for (const rawLine of streamText.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line === '') continue;
-      // RV2b: every non-blank stream line is scanned for duplicate keys and
-      // invalid JSON (bad escapes, raw control characters) at the stream
-      // length cap before `JSON.parse` sees it; a refused line is a
-      // `stream-grammar` refusal, not an `unparseable-verdict`. Cost bound:
-      // one linear scan per line, O(1) length refusal.
-      const lineCheck = checkJsonDuplicateKeys(line, MAX_REVIEW_STREAM_LENGTH);
-      if (!lineCheck.ok) {
-        readOnlyVoided = true;
-        hasInvalidJsonStreamLine = true;
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        readOnlyVoided = true;
-        continue;
-      }
-      if (!isPlainRecord(parsed)) {
-        readOnlyVoided = true;
-        continue;
-      }
-
-      if (typeof parsed.type !== 'string' || !RECOGNISED_EVENT_TYPES.has(parsed.type)) {
-        readOnlyVoided = true;
-      }
-
-      if (parsed.part !== undefined) {
-        if (!isPlainRecord(parsed.part)) {
-          readOnlyVoided = true;
-        } else if (
-          parsed.part.type !== undefined &&
-          (typeof parsed.part.type !== 'string' || !ALLOWED_PART_TYPES.has(parsed.part.type))
-        ) {
-          readOnlyVoided = true;
-        }
-      }
-
-      if (isStepStart(parsed)) {
-        hasStepStart = true;
-        lastStepOpen = true;
-      }
-
-      if (isStepFinish(parsed)) {
-        hasStepFinish = true;
-        lastStepOpen = false;
-      }
-
-      if (isToolEvent(parsed)) {
-        const toolName = extractToolName(parsed);
-        if (toolName === null) {
-          readOnlyVoided = true;
-        } else {
-          toolNames.push(toolName);
-          // F68: the prompt voids any shell call whatever the command, so no
-          // command is read: the four read-only tools keep the proof and every
-          // other tool (bash and shell included, `git status` included, an
-          // unreadable command included) voids it.
-          if (!READ_ONLY_REVIEW_TOOLS.has(toolName)) {
-            readOnlyVoided = true;
-          }
-        }
-      }
-    }
+    const state = inspectReviewStream(streamText);
 
     // 8. Verify head after review and compute readOnlyVerified
     const after = await options.readHead(dir);
-    const readOnlyVerified =
-      !readOnlyVoided &&
-      hasStepStart &&
-      before === request.candidateHeadSha &&
-      after === request.candidateHeadSha;
+    const readOnlyVerified = readOnlyVerifiedOf(state, before, after, request);
 
     // 9. Parse verdict, findings, and rawOutput
-    if (isStreamCutBeforeFinish(hasStepFinish, lastStepOpen)) {
-      return refusedStreamResult('stream-incomplete', readOnlyVerified);
-    }
-    // RV2b: a stream line the duplicate-key scan refused (duplicate key,
-    // invalid escape, raw control character, or a line over the stream cap)
-    // is a stream-grammar refusal, never an `unparseable-verdict`.
-    if (hasInvalidJsonStreamLine) {
-      return refusedStreamResult(STREAM_GRAMMAR_REASON, readOnlyVerified);
-    }
-    // RVG2: the verdict text is read only from a stream the strict grammar accepts.
-    const grammar = parseReviewStreamGrammar(streamText);
-    if (!grammar.ok) {
-      return refusedStreamResult(STREAM_GRAMMAR_REASON, readOnlyVerified);
-    }
-    // The grammar joins every text event of the stream with a newline.
-    const finalText = grammar.verdictText;
-    // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
-    const { result, findings, unknownReason } =
-      request.kind !== undefined
-        ? parseReviewReplyStrict(finalText)
-        : parseReviewReply(finalText);
-
-    const rawOutput =
-      finalText.length > MAX_RAW_OUTPUT_LENGTH ? finalText.slice(-MAX_RAW_OUTPUT_LENGTH) : finalText;
-
-    return {
-      rawOutput,
-      readOnlyVerified,
-      result,
-      findings,
-      completedAtIso: new Date().toISOString(),
-      ...(unknownReason !== undefined ? { unknownReason } : {}),
-    };
+    return buildReviewOutcome(request, streamText, state, readOnlyVerified);
   };
 }
