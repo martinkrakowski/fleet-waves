@@ -1513,7 +1513,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
     expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(50);
     expect(result.alreadyRemoved).toHaveLength(700);
     expect(result.refused).toHaveLength(50);
-    expect(result.nextCursor).toBeNull();
+    expect(result.nextCursor ?? null).toBeNull();
     // Gone runs carry the keyed marker (no path), so the next reap never lists or inspects them again.
     const entries = await runtime.execution.executionJournal.listJournalEntriesForAttempt('attempt-0');
     const marker = entries.find((e) => e.action === 'collect' && e.status === 'completed');
@@ -1535,7 +1535,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
       archiveWorktreeHead: vi.fn(),
     });
     const first = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, deadlineAtMs: 1 });
-    expect(first.outcome === 'reaped' && first.nextCursor).toBeNull(); // stopped before any run: no cursor invented
+    expect(first.outcome === 'reaped' && (first.nextCursor ?? null)).toBeNull(); // stopped before any run: no cursor invented
     // A deadline that lapses once three runs were inspected stops with the third run's id as the cursor.
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (inspectWorktreeForRemoval.mock.calls.length >= 3 ? 10 : 0));
     let calls: number;
@@ -1547,7 +1547,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
       clock.mockRestore();
     }
     const rest = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, cursor: runIdAt(2) });
-    expect(rest.outcome === 'reaped' && rest.nextCursor).toBeNull();
+    expect(rest.outcome === 'reaped' && (rest.nextCursor ?? null)).toBeNull();
     expect(inspectWorktreeForRemoval.mock.calls.length - calls).toBe(3); // only runs 3, 4, 5
     const stale = await useCase.reapLaneWorktrees({ dryRun: false, nowIso: NOW, cursor: 'run-01JB99999999999999999999ZZ' });
     expect(inspectWorktreeForRemoval.mock.calls.length - calls).toBe(9); // a vanished cursor scans all six

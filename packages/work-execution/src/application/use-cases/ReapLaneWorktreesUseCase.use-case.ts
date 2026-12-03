@@ -524,7 +524,17 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     journalFailed.sort(byRunId);
 
     const nextCursor = stoppedEarly ? (lastVisitedRunId ?? request.cursor ?? null) : null;
-    return { outcome: 'reaped', dryRun, removed, alreadyRemoved, refused, skipped, journalFailed, nextCursor };
+    // Present only when the scan stopped early; absent means it reached the end of the run list.
+    return {
+      outcome: 'reaped',
+      dryRun,
+      removed,
+      alreadyRemoved,
+      refused,
+      skipped,
+      journalFailed,
+      ...(nextCursor !== null ? { nextCursor } : {}),
+    };
   }
 }
 

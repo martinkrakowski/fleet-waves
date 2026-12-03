@@ -76,7 +76,7 @@ export type ReapLaneWorktreesResult =
       readonly skipped: readonly RefusedOrSkippedRunEntry[];
       /** Removals whose post-removal journal append failed, one entry per removal with the failure reason. */
       readonly journalFailed: readonly ReapWorktreeJournalFailureEntry[];
-      /** Null when the scan reached the end of the run list; otherwise the last run id evaluated. */
+      /** The last run id evaluated when the scan stopped early (budget or bound); absent or null when it reached the end of the run list. */
       readonly nextCursor?: string | null;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
