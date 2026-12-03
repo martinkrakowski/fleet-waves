@@ -67,7 +67,13 @@ import {
   startIncompleteReasonCode,
 } from '@fleet/work-execution';
 
-import { resolveConductorPolicy, type ResolvedConductorReaperPolicy } from '@fleet/installation';
+import {
+  assessConfigHealth,
+  configHealthMessages,
+  loadInstallation,
+  resolveConductorPolicy,
+  type ResolvedConductorReaperPolicy,
+} from '@fleet/installation';
 
 import type { FleetCliRuntime } from './composition.js';
 import {
@@ -123,6 +129,12 @@ export interface ConductorCliOptions {
   readonly tunnel?: RunnerTunnelPort;
   /** An injected change-feed reader (tests); null means "no reader". */
   readonly wakeReader?: ChangeWakeReader | null;
+  /**
+   * PF4: re-reads the installation's trust state once per pass. `untrusted` (the file was refused as
+   * writable by group or other, or failed another trust check) is surfaced as an attention line on
+   * stdout every pass; anything else is silent. Production wires `installationTrustState`.
+   */
+  readonly checkInstallationTrust?: () => 'trusted' | 'untrusted' | 'unknown';
   /** The opener seam; production uses `openChangeWakeReader`. */
   readonly openWakeReader?: (config: { readonly baseUrl: string; readonly token: string }) => Promise<ChangeWakeReader | null>;
 }
@@ -1776,6 +1788,7 @@ async function runCommand(
         // records, so the root is emitted whenever the run is already terminal).
         markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
         reportNewAttention(io, seenAttention, result.attention);
+        reportInstallationTrust(io, options);
         await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
         maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
         return { stop: false };
@@ -1981,6 +1994,39 @@ function reportNewAttention(
     }
     seenAttention.add(key);
     io.stdout(`${JSON.stringify({ attention: item.kind, runId: item.runId })}\n`);
+  }
+}
+
+/** PF4: the attention line a pass prints while the installation file is refused as untrusted. */
+export const INSTALLATION_UNTRUSTED_ATTENTION = 'installation-untrusted';
+
+/**
+ * PF4: reads the installation's trust state through the real loader. A refusal that carries the
+ * `owner-key-installation-untrusted` code is `untrusted`; a loaded or absent file is `trusted`; any
+ * other refusal or a throw is `unknown`, which stays silent because it is not a trust finding.
+ */
+export function installationTrustState(): 'trusted' | 'untrusted' | 'unknown' {
+  try {
+    const loaded = loadInstallation();
+    if (loaded.status !== 'invalid') {
+      return 'trusted';
+    }
+    return loaded.errors.some((error) => error.includes('owner-key-installation-untrusted')) ? 'untrusted' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** PF4: one attention line per pass, not one per run and not deduplicated: it stays until the file is fixed. */
+function reportInstallationTrust(io: CliIo, options: ConductorCliOptions): void {
+  let state: 'trusted' | 'untrusted' | 'unknown' = 'unknown';
+  try {
+    state = options.checkInstallationTrust === undefined ? 'unknown' : options.checkInstallationTrust();
+  } catch {
+    state = 'unknown';
+  }
+  if (state === 'untrusted') {
+    io.stdout(`${JSON.stringify({ attention: INSTALLATION_UNTRUSTED_ATTENTION })}\n`);
   }
 }
 
@@ -3028,6 +3074,23 @@ async function lastPassSummary(
   }
 }
 
+/** PF4: the configuration warnings and errors one status document carries. */
+export interface ConfigHealthReport {
+  readonly warnings: readonly string[];
+  readonly errors: readonly string[];
+}
+
+/** PF4: the health of a v2 installation's seat chains and reaper; null for a v1 or absent installation (nothing to judge). */
+export function configHealthReportOf(installation: unknown): ConfigHealthReport | null {
+  try {
+    if (typeof installation !== 'object' || installation === null) return null;
+    if (Object.getOwnPropertyDescriptor(installation, 'schemaVersion')?.value !== 2) return null;
+    return configHealthMessages(assessConfigHealth(installation));
+  } catch {
+    return null;
+  }
+}
+
 /** `conductor status`: one JSON document describing lane runs (`--live` omits terminal runs). */
 async function conductorStatusExit(
   conductor: FleetCliRuntime['conductor'],
@@ -3035,6 +3098,7 @@ async function conductorStatusExit(
   nowIso: string,
   runId: string | undefined,
   live: boolean,
+  health: ConfigHealthReport | null,
 ): Promise<number> {
   const inspected = await conductor.inspectLaneRuns.inspectLaneRuns({
     nowIso,
@@ -3043,7 +3107,16 @@ async function conductorStatusExit(
   });
   // PF3: the last timed pass (duration, slowest phase and its remote calls), only when one is recorded.
   const lastPass = await lastPassSummary(conductor);
-  const result = lastPass === null || inspected.outcome !== 'listed' ? inspected : { ...inspected, lastPass };
+  const withPass = lastPass === null || inspected.outcome !== 'listed' ? inspected : { ...inspected, lastPass };
+  // PF4: configuration problems ride in the status document itself as `configHealth` (ids and codes only,
+  // present only when there is a warning or an error) and are repeated on stderr, one line each. They never
+  // change the exit code: status is a read-only view.
+  const hasHealth = health !== null && (health.warnings.length > 0 || health.errors.length > 0);
+  const result = hasHealth && withPass.outcome === 'listed' ? { ...withPass, configHealth: health } : withPass;
+  if (hasHealth) {
+    for (const message of health.errors) io.stderr(`error: ${message}\n`);
+    for (const message of health.warnings) io.stderr(`warning: ${message}\n`);
+  }
   // The status document carries `crashedStarts` only; an incomplete scan is told on stderr, not as an extra field.
   if (result.outcome === 'listed' && result.crashedStartsIncomplete === true) {
     io.stdout(`${JSON.stringify(result, (key: string, value: unknown) => (key === 'crashedStartsIncomplete' ? undefined : value))}\n`);
@@ -3208,7 +3281,7 @@ export async function conductorCommand(
       if (parsed.stalled) {
         return await conductorStalledExit(conductor, io, nowIso);
       }
-      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0], parsed.live);
+      return await conductorStatusExit(conductor, io, nowIso, parsed.positionals[0], parsed.live, configHealthReportOf(runtime.installation));
     case 'halt':
       return await conductorHaltExit(conductor, io, nowIso, parsed.lift);
     case 'stop':

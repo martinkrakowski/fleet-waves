@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9 and INV11.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9 and INV11..INV13.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -55,7 +55,7 @@ import {
   type RunInvariantChecksResult,
 } from '@fleet/work-execution';
 
-import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveSentinelPolicy, type ConfigHealth, type LoadResult } from '@fleet/installation';
 
 import type { CliIo } from './index.js';
 
@@ -277,6 +277,31 @@ export function composeSentinelRun(
       }
       return rows;
     },
+  };
+
+  // INV12 and INV13 read the installation file itself; a missing or invalid file is unknown, never a pass.
+  const configHealth = (): ConfigHealth | undefined => {
+    try {
+      const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+      return loaded.status === 'loaded' ? assessConfigHealth(loaded.model) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  readers.seatChains = async () => {
+    const health = configHealth();
+    return health === undefined
+      ? unavailable
+      : health.chains.map((chain) => ({
+          role: chain.role,
+          steps: chain.steps,
+          usable: chain.usable,
+          unavailable: chain.unavailable.map((entry) => ({ seatId: entry.seatId, reason: entry.reason })),
+        }));
+  };
+  readers.worktreeGc = async () => {
+    const health = configHealth();
+    return health === undefined ? unavailable : { state: health.reaper };
   };
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');

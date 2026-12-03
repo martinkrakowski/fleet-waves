@@ -69,6 +69,8 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV8: 'Checks the halt marker; fails when it cannot be read, usually a damaged or permission-broken state file (a deliberate halt is not a failure).',
   INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit.',
   INV11: 'Checks conductor pass duration; fails when the median of the recent passes, or any one of them, is over its limit; the evidence names the slowest phase and its remote call count, usually per-call ssh probes or a slow forge.',
+  INV12: 'Checks that every configured seat chain still has usable seats; fails when a chain names a seat that does not exist, is marked unhealthy or has no declared tool, and is an error when no seat in the chain is usable, usually a retired seat left in the installation file.',
+  INV13: 'Checks that the worktree reaper is enabled; fails when the installation has no reaper section or disables it, so finished worktrees are never collected and the volume fills.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -83,6 +85,8 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV8: Object.freeze(['none'] as const),
   INV9: Object.freeze(['none'] as const),
   INV11: Object.freeze(['none'] as const),
+  INV12: Object.freeze(['none'] as const),
+  INV13: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */
