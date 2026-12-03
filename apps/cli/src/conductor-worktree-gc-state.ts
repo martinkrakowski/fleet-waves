@@ -10,7 +10,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { lockHostTag, withFileLock } from './file-store.js';
@@ -59,43 +59,29 @@ function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-/** A reclaim guard older than this is the leftover of a crashed reclaimer and is removed. */
-const RECLAIM_GUARD_STALE_MS = 30_000;
-
 /**
  * A lock file whose holder process is gone (token `<pid>-<nonce>-<time>[-<host>]`, same host) is
  * removed, so a crashed sweeper cannot block the schedule forever. A live or unparseable holder is
  * left alone, and so is a holder on ANOTHER host: its pid says nothing here (a token with no host
  * part predates the host tag and is judged as before).
  *
- * The check and the removal are serialized by an exclusive `<lock>.reclaim` guard, so two reclaimers
- * never race on one dead lock: while the guard is held nobody else can remove a dead holder's file,
- * and a creator cannot place a new lock until it is gone, so the second read below cannot be stale.
+ * The check and the removal are serialized by an exclusive `<lock>.reclaim` guard holding its owner's
+ * token, so two reclaimers never race on one dead lock. The guard is released only while it still holds
+ * this caller's own token, and a guard left by a crashed reclaimer (same host, owner pid gone) is
+ * cleared only when its content is still that dead owner's token.
  */
 export function reclaimDeadLock(lockPath: string): void {
   const guard = `${lockPath}.reclaim`;
+  const mine = `${process.pid}-${randomBytes(8).toString('hex')}-${Date.now()}-${lockHostTag()}`;
   let held = false;
   try {
-    held = takeReclaimGuard(guard);
+    held = takeReclaimGuard(guard, mine);
     if (!held) {
       return;
     }
     const holder = readFileSync(lockPath, 'utf8');
-    const parsed = /^(\d+)-[0-9a-f]+-\d+(?:-([A-Za-z0-9._]+))?$/.exec(holder.trim());
-    const pid = Number(parsed?.[1]);
-    if (!Number.isInteger(pid) || pid <= 0) {
+    if (!holderIsDeadHere(holder)) {
       return;
-    }
-    if (parsed?.[2] !== undefined && parsed[2] !== lockHostTag()) {
-      return; // another host's process: not ours to judge
-    }
-    try {
-      process.kill(pid, 0);
-      return; // alive (EPERM also throws, below)
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ESRCH') {
-        return;
-      }
     }
     if (readFileSync(lockPath, 'utf8') === holder) {
       unlinkSync(lockPath);
@@ -105,7 +91,9 @@ export function reclaimDeadLock(lockPath: string): void {
   } finally {
     if (held) {
       try {
-        unlinkSync(guard);
+        if (readFileSync(guard, 'utf8') === mine) {
+          unlinkSync(guard);
+        }
       } catch {
         // already gone
       }
@@ -113,21 +101,42 @@ export function reclaimDeadLock(lockPath: string): void {
   }
 }
 
-/** True when this process now holds the exclusive reclaim guard (a stale one is cleared once and retaken). */
-function takeReclaimGuard(guard: string): boolean {
+/** True when the token names a process of THIS host that no longer exists. */
+function holderIsDeadHere(token: string): boolean {
+  const parsed = /^(\d+)-[0-9a-f]+-\d+(?:-([A-Za-z0-9._]+))?$/.exec(token.trim());
+  const pid = Number(parsed?.[1]);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (parsed?.[2] !== undefined && parsed[2] !== lockHostTag()) {
+    return false; // another host's process: not ours to judge
+  }
+  try {
+    process.kill(pid, 0);
+    return false; // alive (EPERM also throws, below)
+  } catch (error) {
+    return (error as { code?: string }).code === 'ESRCH';
+  }
+}
+
+/** True when this process now holds the exclusive reclaim guard, written with its own token. */
+function takeReclaimGuard(guard: string, token: string): boolean {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      closeSync(openSync(guard, 'wx', 0o600));
+      writeFileSync(guard, token, { flag: 'wx', mode: 0o600 });
       return true;
     } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') {
         return false;
       }
       try {
-        if (Date.now() - statSync(guard).mtimeMs < RECLAIM_GUARD_STALE_MS) {
-          return false; // another reclaimer is at work
+        const owner = readFileSync(guard, 'utf8');
+        if (!holderIsDeadHere(owner)) {
+          return false; // another live reclaimer is at work (or an unreadable guard: never judged)
         }
-        unlinkSync(guard);
+        if (readFileSync(guard, 'utf8') === owner) {
+          unlinkSync(guard);
+        }
       } catch {
         return false;
       }

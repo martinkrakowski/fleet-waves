@@ -2,7 +2,7 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -775,18 +775,17 @@ describe('GC1: one claim across concurrent processes', () => {
     }
   });
 
-  it('serializes reclaimers: a held guard blocks a reclaim, a stale guard is cleared, and the guard never outlives the call', () => {
+  it('serializes reclaimers: a held guard blocks a reclaim, a crashed reclaimer guard is cleared, and the guard never outlives the call', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-guard-'));
     try {
       const lock = join(dir, 'x.lock');
       const guard = `${lock}.reclaim`;
       writeFileSync(lock, '2147483646-deadbeef-1');
-      writeFileSync(guard, '');
+      writeFileSync(guard, `${process.pid}-live-1`);
       reclaimDeadLock(lock);
-      expect(existsSync(lock)).toBe(true); // another reclaimer is at work: nothing is removed
+      expect(existsSync(lock)).toBe(true); // another live reclaimer is at work: nothing is removed
       expect(existsSync(guard)).toBe(true); // and its guard is not ours to remove
-      const old = new Date(Date.now() - 120_000);
-      utimesSync(guard, old, old);
+      writeFileSync(guard, '2147483646-deadbeef-1'); // a crashed reclaimer's guard
       reclaimDeadLock(lock);
       expect(existsSync(lock)).toBe(false); // a crashed reclaimer's guard no longer blocks
       expect(existsSync(guard)).toBe(false);
