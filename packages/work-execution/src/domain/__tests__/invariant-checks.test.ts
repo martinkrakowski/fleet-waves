@@ -30,6 +30,8 @@ function healthy(): Record<string, unknown> {
       { durationMs: 30_000, slowestPhase: "gate-poll", slowestPhaseCalls: 5 },
       { durationMs: 25_000, slowestPhase: "pr-ops", slowestPhaseCalls: 2 },
     ],
+    seatChains: [{ role: "fix", steps: 2, usable: 2, unavailable: [] }],
+    worktreeGc: { state: "enabled" },
   };
 }
 
@@ -867,5 +869,79 @@ describe("hostile input", () => {
       expect(r).toHaveLength(INVARIANT_IDS.length);
       expect(r.every((x) => x.verdict === "unknown")).toBe(true);
     }
+  });
+});
+
+describe("INV12 seat chains", () => {
+  const inv12 = (seatChains: unknown) => run({ seatChains }).find((r) => r.id === "INV12")!;
+  const chain = (over: Record<string, unknown> = {}) => ({
+    role: "fix",
+    steps: 2,
+    usable: 2,
+    unavailable: [],
+    ...over,
+  });
+
+  it("is ok when every chain keeps all its seats", () => {
+    const r = inv12([chain(), chain({ role: "reviewer", steps: 1, usable: 1 })]);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["chains=2"]);
+  });
+
+  it("fails and names the unavailable seat and its reason when a chain keeps a retired seat", () => {
+    const r = inv12([chain({ usable: 1, unavailable: [{ seatId: "old-seat", reason: "unknown-seat" }] })]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual(["fix usable=1/2 old-seat:unknown-seat"]);
+  });
+
+  it("fails as an error when no seat of a chain is usable", () => {
+    const r = inv12([chain({ usable: 0, unavailable: [{ seatId: "a", reason: "unhealthy" }, { seatId: "b", reason: "no-provider" }] })]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence[0]).toContain("usable=0/2 error");
+  });
+
+  it("is unknown, never ok, for an unavailable probe, a non-array, or a malformed row", () => {
+    expect(inv12({ unavailable: true }).verdict).toBe("unknown");
+    expect(inv12("fix").verdict).toBe("unknown");
+    expect(inv12([chain({ role: "Bad Role!" })]).verdict).toBe("unknown");
+    expect(inv12([chain({ usable: 3 })]).verdict).toBe("unknown");
+    expect(inv12([chain({ steps: 2, usable: 1, unavailable: [] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ steps: 1, usable: 1, unavailable: [{ seatId: "a", reason: "unhealthy" }] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ steps: 1.5 })]).verdict).toBe("unknown");
+    expect(inv12([chain({ usable: 1, unavailable: [{ seatId: "a b", reason: "unhealthy" }] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ usable: 1, unavailable: [{ seatId: "a", reason: "free text" }] })]).verdict).toBe("unknown");
+    expect(inv12([chain({ unavailable: "x" })]).verdict).toBe("unknown");
+    expect(inv12([null]).verdict).toBe("unknown");
+  });
+
+  it("is unknown for a hostile array-like, a sparse array hole and a prototype-polluting key", () => {
+    expect(inv12({ length: 1, 0: chain() }).verdict).toBe("unknown");
+    expect(inv12([undefined]).verdict).toBe("unknown");
+    expect(inv12(JSON.parse('[{"__proto__":{"x":1},"role":"fix","steps":1,"usable":1,"unavailable":[]}]')).verdict).not.toBe("fail");
+  });
+
+  it("is unknown for an enormous array instead of reading it", () => {
+    expect(inv12(Array.from({ length: 100_000 }, () => chain())).verdict).toBe("unknown");
+  });
+});
+
+describe("INV13 worktree gc", () => {
+  const inv13 = (worktreeGc: unknown) => run({ worktreeGc }).find((r) => r.id === "INV13")!;
+
+  it("is ok when the reaper is enabled", () => {
+    expect(inv13({ state: "enabled" }).verdict).toBe("ok");
+  });
+
+  it("fails when the reaper section is absent or disabled", () => {
+    expect(inv13({ state: "absent" })).toMatchObject({ verdict: "fail", evidence: ["reaper=absent"] });
+    expect(inv13({ state: "disabled" })).toMatchObject({ verdict: "fail", evidence: ["reaper=disabled"] });
+  });
+
+  it("is unknown when the section was unreadable, the probe unavailable or the value malformed", () => {
+    expect(inv13({ state: "unreadable" }).verdict).toBe("unknown");
+    expect(inv13({ unavailable: true }).verdict).toBe("unknown");
+    expect(inv13({ state: "on" }).verdict).toBe("unknown");
+    expect(inv13(true).verdict).toBe("unknown");
+    expect(inv13([]).verdict).toBe("unknown");
   });
 });

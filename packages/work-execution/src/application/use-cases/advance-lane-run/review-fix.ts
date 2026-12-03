@@ -622,7 +622,12 @@ export async function performReview(
     // At the cap an in-flight start still records the count (with the capped
     // delay): the next state-driven pass reads `count >= 4` and parks, so the
     // cap is never escaped by a start that runs beside the gate.
-    const delayMs = reviewTransportBusyBackoffMs(nextCount);
+    // PF7: when the seat just journalled unavailable has a next chain entry that
+    // the seat choice now picks, the fall-through is immediate (no backoff wait);
+    // the count still advances, so the run's retry budget is unchanged.
+    const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
+      ? 0
+      : reviewTransportBusyBackoffMs(nextCount);
     const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
     const saved = await saveOrRefuse(ctx,
       {
@@ -673,6 +678,30 @@ export async function performReview(
       ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
       : mapped;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, resolved.detail);
+}
+
+/**
+ * PF7: true when, with the seat of `decision` journalled unavailable, the
+ * review seat choice now names a different seat of the plan. A journal read
+ * failure reads as false (the backoff applies). Never throws.
+ */
+async function reviewFallsThroughTo(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ActDecision,
+  head12: string,
+): Promise<boolean> {
+  if (decision.step !== 'brief-check' && decision.step !== 'code-review') {
+    return false;
+  }
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    const seat = reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12);
+    return seat.ok && seat.seatIndex !== decision.seatIndex;
+  } catch {
+    return false;
+  }
 }
 
 /**

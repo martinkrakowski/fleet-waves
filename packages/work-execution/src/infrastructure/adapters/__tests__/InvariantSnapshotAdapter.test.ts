@@ -199,13 +199,17 @@ describe('InvariantSnapshotAdapter probes', () => {
         creditBalance: reader({ usd: 12 }),
         seatStats: reader([]),
         passTimings: reader([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]),
+        seatChains: reader([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]),
+        worktreeGc: reader({ state: 'enabled' }),
       },
     });
     const snap = await read(adapter, 5000);
     expect(snap.passTimings).toEqual([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]);
     expect(snap.creditBalance).toEqual({ usd: 12 });
     expect(snap.haltMarker).toEqual({ state: 'clear' });
-    expect(seen).toHaveLength(6);
+    expect(snap.seatChains).toEqual([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]);
+    expect(snap.worktreeGc).toEqual({ state: 'enabled' });
+    expect(seen).toHaveLength(8);
     expect(seen.every((ms) => ms > 0 && ms <= 5000)).toBe(true);
   });
 
@@ -377,6 +381,8 @@ describe('InvariantSnapshotAdapter refusals', () => {
     expect(snap.driverLease).toEqual(UNAVAILABLE);
     expect(snap.journalIntegrity).toEqual(UNAVAILABLE);
     expect(snap.passTimings).toEqual(UNAVAILABLE);
+    expect(snap.seatChains).toEqual(UNAVAILABLE);
+    expect(snap.worktreeGc).toEqual(UNAVAILABLE);
   });
 
   it('measures every configured lane-host root on that host and never another', async () => {

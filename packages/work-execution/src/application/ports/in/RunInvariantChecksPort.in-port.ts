@@ -1,7 +1,7 @@
 // @generated inbound contract scaffold — refined for the invariant checks unit (IS2).
 /**
  * RunInvariantChecksPort: one bounded read-only pass of the sentinel
- * invariants INV1..INV11. Exit code 0 only when every verdict are `ok`; a
+ * invariants INV1..INV13. Exit code 0 only when every verdict are `ok`; a
  * `fail` or an `unknown` is exit code 1. A refusal never reports `ok`, and
  * when the evaluation ran before the refusal its results are returned.
  */

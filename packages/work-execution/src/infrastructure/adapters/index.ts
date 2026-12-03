@@ -50,6 +50,7 @@ export * from "./ForgeActionAdapter.adapter.js";
 export * from "./ForgeReadAdapter.adapter.js";
 export * from "./GateFailingFile.helper.js";
 export * from "./GateFailingFileAdapter.adapter.js";
+export * from "./GateJobSweeper.helper.js";
 export * from "./GatePredicateAdapter.adapter.js";
 export * from "./GateReceiptAdapter.adapter.js";
 export * from "./GateReceiptReuseAdapter.adapter.js";

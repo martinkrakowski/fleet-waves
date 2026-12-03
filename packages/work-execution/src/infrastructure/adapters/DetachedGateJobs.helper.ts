@@ -156,6 +156,43 @@ for dir in "$root"/$p/; do
 done
 done`;
 
+/**
+ * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
+ * (`1` removes nothing and counts what it would), then the live key-hash prefixes to keep. It removes only a
+ * real (never symlinked) directory named `<24 hex>-c<N>` or `<24 hex>-install` (the two job roles) that holds a real `exit` file older than the retention
+ * and matches no live prefix; a directory without an `exit` file (a running or dying job) is never touched.
+ * Prints one line: `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped>`.
+ */
+const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; shift 4
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+if [ -L "$root" ]; then echo "SWEEP 0 0 0 0 0 1 0"; exit 0; fi
+[ -d "$root" ] || { echo "SWEEP 0 0 0 0 0 0 0"; exit 0; }
+now=$(date +%s)
+ex=0; rmd=0; live=0; young=0; noexit=0; refused=0; capped=0
+for d in "$root"/*; do
+  id=$(basename -- "$d")
+  printf "%s" "$id" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,9}|install)$' || continue
+  if [ -L "$d" ]; then refused=$((refused + 1)); continue; fi
+  [ -d "$d" ] || continue
+  ex=$((ex + 1))
+  keepit=0
+  for p in "$@"; do
+    case $id in "$p"-*) keepit=1; break;; esac
+  done
+  if [ "$keepit" -eq 1 ]; then live=$((live + 1)); continue; fi
+  if [ -L "$d/exit" ] || [ ! -f "$d/exit" ]; then noexit=$((noexit + 1)); continue; fi
+  m=$(stat -c %Y -- "$d/exit" 2>/dev/null)
+  case $m in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
+  if [ $((now - m)) -lt "$keep" ]; then young=$((young + 1)); continue; fi
+  if [ "$rmd" -ge "$max" ]; then capped=1; break; fi
+  if [ "$dry" -eq 1 ]; then rmd=$((rmd + 1)); continue; fi
+  if rm -rf -- "$d"; then rmd=$((rmd + 1)); else refused=$((refused + 1)); fi
+done
+echo "SWEEP $ex $rmd $live $young $noexit $refused $capped"`;
+
 /** The 24-hex prefix every job reference of one gate key carries (`<prefix>-c<N>` or `<prefix>-install`). */
 export function gateJobKeyHash(key: string): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 24);
@@ -175,6 +212,23 @@ export interface GateJobListing {
 export type GateJobListResult =
   | { readonly ok: true; readonly jobs: readonly GateJobListing[] }
   | { readonly ok: false };
+
+export type GateJobSweepResult =
+  | {
+      readonly ok: true;
+      readonly examined: number;
+      /** Removed, or (dry run) would be removed. */
+      readonly removed: number;
+      readonly keptLive: number;
+      readonly keptYoung: number;
+      readonly keptNoExit: number;
+      readonly refused: number;
+      readonly capped: boolean;
+    }
+  | { readonly ok: false };
+
+const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])$/;
+const SWEEP_MAX_LIVE_HASHES = 4000;
 
 const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
 const LIST_MAX_JOBS = 512;
@@ -332,6 +386,55 @@ export class DetachedGateJobs {
         });
       }
       return { ok: true, jobs };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * Remove finished job directories older than `retentionSeconds` that match no live key hash, at most
+   * `maxRemovals`; `dryRun` removes nothing and counts what it would. Counts only, never a path. A transport
+   * failure, a signal or a malformed answer is `{ ok: false }`. Never throws.
+   */
+  async sweepFinished(options: {
+    readonly retentionSeconds: number;
+    readonly maxRemovals: number;
+    readonly dryRun: boolean;
+    readonly liveKeyHashes: readonly string[];
+    readonly timeoutMs?: number;
+  }): Promise<GateJobSweepResult> {
+    try {
+      const { retentionSeconds, maxRemovals, liveKeyHashes } = options;
+      if (
+        !Number.isInteger(retentionSeconds) || retentionSeconds < 3600 || retentionSeconds > 366 * 86400 ||
+        !Number.isInteger(maxRemovals) || maxRemovals < 1 || maxRemovals > 5000 ||
+        liveKeyHashes.length > SWEEP_MAX_LIVE_HASHES ||
+        !liveKeyHashes.every((hash) => /^[0-9a-f]{24}$/.test(hash))
+      ) {
+        return { ok: false };
+      }
+      const result = await this.executor.run(
+        [
+          'sh', '-c', SWEEP_SCRIPT, 'fleet-gate-sweep', this.options.root ?? '',
+          String(retentionSeconds), String(maxRemovals), options.dryRun ? '1' : '0', ...liveKeyHashes,
+        ],
+        { timeoutMs: options.timeoutMs ?? 60_000, maxBufferBytes: 4096 },
+      );
+      if (
+        result === null || typeof result !== 'object' || result.exitCode !== 0 || result.signal !== null ||
+        result.error !== undefined || typeof result.stdout !== 'string'
+      ) {
+        return { ok: false };
+      }
+      const match = SWEEP_LINE.exec(result.stdout.trim());
+      if (match === null) {
+        return { ok: false };
+      }
+      const n = (index: number): number => Number(match[index]);
+      return {
+        ok: true,
+        examined: n(1), removed: n(2), keptLive: n(3), keptYoung: n(4), keptNoExit: n(5), refused: n(6), capped: n(7) === 1,
+      };
     } catch {
       return { ok: false };
     }

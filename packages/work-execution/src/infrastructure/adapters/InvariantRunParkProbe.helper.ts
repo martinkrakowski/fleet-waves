@@ -159,6 +159,58 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
   return { gatingRuns, activeRuns };
 }
 
+/**
+ * Every attempt id of every run that is not terminal (a parked run included: it can resume, and its gate jobs
+ * must outlive the pause). Read-only and bounded like `readInvariantRunFacts`; a malformed record, an
+ * unreadable journal or a read past the deadline is `{ unavailable: true }`, never a shorter list.
+ */
+export async function readLiveRunAttemptIds(
+  deps: Pick<InvariantRunFactsDeps, 'runRepo' | 'runJournal'>,
+  deadlineMs: number,
+): Promise<{ readonly attemptIds: readonly string[] } | { readonly unavailable: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!(deadlineMs > 0)) return UNAVAILABLE;
+    const timeout = new Promise<typeof UNAVAILABLE>((resolve) => {
+      timer = setTimeout(() => resolve(UNAVAILABLE), deadlineMs);
+    });
+    const work = collectLiveAttempts(deps).catch(() => UNAVAILABLE);
+    return await Promise.race([work, timeout]);
+  } catch {
+    return UNAVAILABLE;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function collectLiveAttempts(
+  deps: Pick<InvariantRunFactsDeps, 'runRepo' | 'runJournal'>,
+): Promise<{ readonly attemptIds: readonly string[] } | { readonly unavailable: true }> {
+  const listed = denseArray(await deps.runRepo.list(), INVARIANT_RUN_STORE_MAX_RUNS);
+  if (listed === null) return UNAVAILABLE;
+  const runs: { runId: string; attemptIds: readonly string[] }[] = [];
+  for (const record of listed) {
+    const runId = ownValue(record, 'runId');
+    if (typeof runId !== 'string' || !RUN_ID.test(runId)) return UNAVAILABLE;
+    const attemptIds = denseArray(ownValue(record, 'attemptIds'), 256);
+    if (attemptIds === null || !attemptIds.every((id) => typeof id === 'string' && ATTEMPT_ID.test(id))) return UNAVAILABLE;
+    runs.push({ runId, attemptIds: attemptIds as readonly string[] });
+  }
+  const journals = await readJournals(deps as InvariantRunFactsDeps, runs.map((run) => run.runId));
+  if (journals === null) return UNAVAILABLE;
+  const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
+  const ids = new Set<string>();
+  for (const run of runs) {
+    const entries = denseArray(journals.get(run.runId), 100_000);
+    if (entries === null) return UNAVAILABLE;
+    const conduct = latestConduct(entries);
+    if (conduct === 'malformed') return UNAVAILABLE;
+    if (terminal.includes(conduct?.state ?? 'ready')) continue;
+    for (const id of run.attemptIds) ids.add(id);
+  }
+  return { attemptIds: [...ids] };
+}
+
 async function readJournals(
   deps: InvariantRunFactsDeps,
   runIds: readonly string[],

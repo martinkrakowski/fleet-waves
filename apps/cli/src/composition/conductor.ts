@@ -35,6 +35,8 @@ import {
   ArchiveBundleAdapter,
   ArchiveBundleJournalAdapter,
   BundleArchiveRefsUseCase,
+  GateJobSweeper,
+  type CommandExecutorPort,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   AuthorityEventJournalAdapter,
@@ -577,6 +579,13 @@ export function composeConductor(input: ComposeConductorInput) {
       // A run token in each bundle's file name, so two runs of one day never share a file.
       newNonce: () => randomBytes(5).toString('hex'),
     }),
+    // The detached gate-job directory sweep: finished directories past the retention that no live run names.
+    sweepGateJobs: new GateJobSweeper({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      executionJournal,
+      hostExecutors: () => gateHostExecutors(installation, executorForRecordedHost),
+    }),
     reaperFindingRepository,
     newUlid: conductorNewUlid,
     profileRead,
@@ -993,4 +1002,22 @@ function readApprovedOneWayQuestion(
     return null;
   }
   return { questionId, linkedRequestId };
+}
+
+/**
+ * The executors of the installation's lane-runner hosts, the hosts a gate job can run on. A host that does not
+ * resolve is left out (the sweep then simply has no listing from it); the live set is global, so a host that
+ * lists nothing never removes anything.
+ */
+function gateHostExecutors(
+  installation: FleetInstallation | undefined,
+  resolve: ComposeConductorInput['executorForRecordedHost'],
+): readonly CommandExecutorPort[] {
+  const out: CommandExecutorPort[] = [];
+  for (const [name, spec] of Object.entries(installation?.hosts ?? {})) {
+    if (spec.roles !== undefined && !spec.roles.includes('lane-runner')) continue;
+    const resolved = resolve({ kind: 'opencode', remotePort: null, host: null, hostName: name, agent: null, model: null, variant: null });
+    if (resolved.ok && !out.includes(resolved.executor)) out.push(resolved.executor);
+  }
+  return out;
 }

@@ -103,6 +103,8 @@ export interface InvariantSnapshotAdapterOptions {
     /** INV10: the active runs' worktree placement and existence (see `readInvariantActiveRunWorktrees`). */
     readonly activeRunWorktrees?: InvariantProbeReader;
     readonly passTimings?: InvariantProbeReader;
+    readonly seatChains?: InvariantProbeReader;
+    readonly worktreeGc?: InvariantProbeReader;
   };
 }
 
@@ -252,7 +254,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -329,6 +331,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         seatStats,
         activeRunWorktrees,
         passTimings,
+        seatChains,
+        worktreeGc,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -341,6 +345,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('seatStats'),
         injected('activeRunWorktrees'),
         injected('passTimings'),
+        injected('seatChains'),
+        injected('worktreeGc'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -354,6 +360,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         journalIntegrity,
         activeRunWorktrees,
         passTimings,
+        seatChains,
+        worktreeGc,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -505,6 +513,8 @@ function allUnavailable(): InvariantSnapshot {
     journalIntegrity: UNAVAILABLE,
     activeRunWorktrees: UNAVAILABLE,
     passTimings: UNAVAILABLE,
+    seatChains: UNAVAILABLE,
+    worktreeGc: UNAVAILABLE,
   };
 }
 

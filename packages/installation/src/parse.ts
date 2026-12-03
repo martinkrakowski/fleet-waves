@@ -2685,10 +2685,18 @@ function parseConductorWorktrees(
     CONDUCTOR_REAPER_WORKTREE_BOUNDS.passBudgetSeconds,
     errors,
   );
+  const gateJobRetentionDays = readConductorReaperNumber(
+    value,
+    'gateJobRetentionDays',
+    'policy.conductor.reaper.worktrees',
+    CONDUCTOR_REAPER_WORKTREE_BOUNDS.gateJobRetentionDays,
+    errors,
+  );
   return {
     ...(retentionHours !== undefined ? { retentionHours } : {}),
     ...(maxRemovalsPerPass !== undefined ? { maxRemovalsPerPass } : {}),
     ...(passBudgetSeconds !== undefined ? { passBudgetSeconds } : {}),
+    ...(gateJobRetentionDays !== undefined ? { gateJobRetentionDays } : {}),
   };
 }
 

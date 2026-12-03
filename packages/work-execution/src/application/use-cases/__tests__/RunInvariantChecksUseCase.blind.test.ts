@@ -20,6 +20,8 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     journalIntegrity: { corruptCount: 0 },
     activeRunWorktrees: [],
     passTimings: [{ durationMs: 20000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 21000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 22000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }],
+    seatChains: [{ role: 'fix', steps: 1, usable: 1, unavailable: [] }],
+    worktreeGc: { state: 'enabled' },
   };
 }
 

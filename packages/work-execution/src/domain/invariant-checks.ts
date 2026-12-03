@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV11). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV13). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -27,6 +27,8 @@ export const INVARIANT_IDS = [
   "INV9",
   "INV10",
   "INV11",
+  "INV12",
+  "INV13",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -153,6 +155,22 @@ export interface InvariantSnapshot {
       readonly slowestPhaseCalls: number;
     }[]
   >;
+  /**
+   * INV12: one row per configured chain. `usable` counts the seats a dispatch could still reach;
+   * `unavailable` names each seat that cannot be used and why (a fixed reason code).
+   */
+  readonly seatChains: InvariantProbe<
+    readonly {
+      readonly role: string;
+      readonly steps: number;
+      readonly usable: number;
+      readonly unavailable: readonly { readonly seatId: string; readonly reason: string }[];
+    }[]
+  >;
+  /** INV13: how the installation's worktree reaper reads. */
+  readonly worktreeGc: InvariantProbe<{
+    readonly state: "enabled" | "disabled" | "absent" | "unreadable";
+  }>;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -178,6 +196,8 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV9: "journalIntegrity",
   INV10: "activeRunWorktrees",
   INV11: "passTimings",
+  INV12: "seatChains",
+  INV13: "worktreeGc",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -509,6 +529,66 @@ function inv11(p: unknown, t: Thresholds): Outcome {
   };
 }
 
+/** Chain roles, seat ids and reason codes are fixed tokens; anything else is refused as malformed. */
+const CHAIN_ROLE_TOKEN = /^[a-z][a-z-]{0,31}$/;
+const SEAT_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const SEAT_REASONS: readonly string[] = ["unknown-seat", "unhealthy", "no-provider", "unreadable"];
+
+function inv12(p: unknown): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const failing: string[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const role = own(raw, "role");
+    const steps = own(raw, "steps");
+    const usable = own(raw, "usable");
+    const unavailable = own(raw, "unavailable");
+    if (
+      typeof role !== "string" ||
+      !CHAIN_ROLE_TOKEN.test(role) ||
+      !isNonNegInt(steps) ||
+      !isNonNegInt(usable) ||
+      usable > steps ||
+      !Array.isArray(unavailable)
+    ) {
+      return MALFORMED;
+    }
+    // The counts must agree: every step is either usable or named as unavailable.
+    if ((unavailable as unknown[]).length !== steps - usable) return MALFORMED;
+    const names: string[] = [];
+    for (const entry of unavailable as unknown[]) {
+      if (!isRec(entry)) return MALFORMED;
+      const seatId = own(entry, "seatId");
+      const reason = own(entry, "reason");
+      if (
+        typeof seatId !== "string" ||
+        !SEAT_ID_TOKEN.test(seatId) ||
+        typeof reason !== "string" ||
+        !SEAT_REASONS.includes(reason)
+      ) {
+        return MALFORMED;
+      }
+      names.push(`${seatId}:${reason}`);
+    }
+    if (names.length > 0 || (steps > 0 && usable === 0)) {
+      failing.push(`${role} usable=${usable}/${steps}${usable === 0 ? " error" : ""} ${names.join(",")}`.trim());
+    }
+  }
+  return failing.length === 0
+    ? { verdict: "ok", evidence: [`chains=${p.length}`] }
+    : { verdict: "fail", evidence: failing };
+}
+
+function inv13(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const state = own(p, "state");
+  if (state !== "enabled" && state !== "disabled" && state !== "absent" && state !== "unreadable")
+    return MALFORMED;
+  // An unreadable reaper section is a reading nobody could take, never a pass and never a finding.
+  if (state === "unreadable") return { verdict: "unknown", evidence: ["refusal:malformed-field"] };
+  return { verdict: state === "enabled" ? "ok" : "fail", evidence: [`reaper=${state}`] };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -686,8 +766,14 @@ export function evaluateInvariants(
           case "INV10":
             outcome = inv10(probe, t, nowIso);
             break;
-          default:
+          case "INV11":
             outcome = inv11(probe, t);
+            break;
+          case "INV12":
+            outcome = inv12(probe);
+            break;
+          default:
+            outcome = inv13(probe);
             break;
         }
       }
