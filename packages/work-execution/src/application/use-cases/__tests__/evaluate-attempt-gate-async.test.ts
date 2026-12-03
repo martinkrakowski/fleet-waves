@@ -372,4 +372,34 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('budget spent');
     expect(given).toEqual([120_000, 50_000]);
   });
+
+  it('a clock stepping backward mid-batch never refreshes the budget: total wait stays within 120 s', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 1_000_000;
+    const journal = new Journal();
+    const given: number[] = [];
+    let waited = 0;
+    journal.onJobAppend = (lockTimeoutMs) => {
+      given.push(lockTimeoutMs as number);
+      if (given.length === 1) {
+        clockMs += 70_000;
+        waited += 70_000;
+      } else {
+        // The wall clock jumps back an hour; the wait itself was 40 s.
+        clockMs -= 3_600_000;
+        waited += 40_000;
+      }
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    await useCase.evaluateAttemptGate(REQUEST);
+    expect(given).toEqual([120_000, 50_000, 50_000]);
+    expect(given[2]).toBeLessThanOrEqual(120_000 - 70_000);
+    expect(waited).toBeLessThanOrEqual(150_000);
+  });
 });

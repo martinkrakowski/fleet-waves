@@ -825,7 +825,7 @@ export interface RequestAttemptAcceptanceDependencies {
    * is a scaffold convenience, not an authority source.
    */
   readonly now?: () => string;
-  /** Monotonic millisecond clock for the job-record append budget; defaults to Date.now. */
+  /** Monotonic millisecond clock for the job-record append budget; defaults to performance.now. A backward step is ignored. */
   readonly nowMs?: () => number;
   /**
    * GD2: the evidence archive a failing predicate's bounded output tail is
@@ -1370,10 +1370,15 @@ export class RequestAttemptAcceptanceUseCase
           }
           records.push({ ref: job.jobRef, detail });
         }
-        const nowMs = deps.nowMs ?? Date.now;
-        const budgetStartMs = nowMs();
+        const nowMs = deps.nowMs ?? (() => performance.now());
+        let lastMs = nowMs();
+        let elapsedMs = 0;
         for (const record of records) {
-          const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - (nowMs() - budgetStartMs);
+          // Elapsed time only accumulates forward steps, so a clock stepping backward never refreshes the budget.
+          const tickMs = nowMs();
+          elapsedMs += Math.max(0, tickMs - lastMs);
+          lastMs = tickMs;
+          const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
           if (remainingMs <= 0) {
             // The whole batch shares one budget inside the conductor lease: stop and let the next pass retry.
             throw new Error('Gate job record append budget spent; the next pass retries');
