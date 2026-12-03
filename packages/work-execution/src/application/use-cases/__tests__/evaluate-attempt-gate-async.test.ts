@@ -64,7 +64,15 @@ class Journal {
   readonly entries: ActionJournalEntryRecord[] = [];
   /** When set, appends of gate job records (ids containing ':job:') fail with this error. */
   failJobAppendWith: Error | null = null;
-  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+  /** Called with the lock timeout each job append was given. */
+  onJobAppend: ((lockTimeoutMs: number | undefined) => void) | null = null;
+  async appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void> {
+    if (entry.id.includes(':job:')) {
+      this.onJobAppend?.(options?.lockTimeoutMs);
+    }
     if (this.failJobAppendWith !== null && entry.id.includes(':job:')) {
       throw this.failJobAppendWith;
     }
@@ -106,7 +114,11 @@ class ScriptedGate implements GatePredicatePort {
   }
 }
 
-function useCaseOver(journal: Journal, gate: GatePredicatePort): RequestAttemptAcceptanceUseCase {
+function useCaseOver(
+  journal: Journal,
+  gate: GatePredicatePort,
+  extra: Partial<RequestAttemptAcceptanceDependencies> = {},
+): RequestAttemptAcceptanceUseCase {
   const deps: RequestAttemptAcceptanceDependencies = {
     attemptRepo: new Attempts(),
     workOrderRepo: {
@@ -137,6 +149,7 @@ function useCaseOver(journal: Journal, gate: GatePredicatePort): RequestAttemptA
     gatePredicates: gate,
     journal,
     now: () => NOW,
+    ...extra,
   } as unknown as RequestAttemptAcceptanceDependencies;
   return new RequestAttemptAcceptanceUseCase(deps);
 }
@@ -305,5 +318,58 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
 
     expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+
+  it('propagates an ordinary Error whose message merely resembles a duplicate-entry error (matching is by type)', async () => {
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('Duplicate journal entry id: look-alike');
+    const useCase = useCaseOver(journal, new ScriptedGate(1));
+
+    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('Duplicate journal entry id: look-alike');
+  });
+
+  it('bounds a batch of three job-record appends by one shared budget and propagates the timeout', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 0;
+    const journal = new Journal();
+    const given: number[] = [];
+    journal.onJobAppend = (lockTimeoutMs) => {
+      expect(lockTimeoutMs).toBeDefined();
+      given.push(lockTimeoutMs as number);
+      // Simulated slow lock acquisition: the wait uses its whole allowance, then times out.
+      clockMs += lockTimeoutMs as number;
+      journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('File lock timeout');
+    expect(given).toEqual([120_000]);
+    expect(clockMs).toBeLessThanOrEqual(120_000);
+  });
+
+  it('gives later appends only the remaining budget and stops once it is spent', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
+    let clockMs = 0;
+    const journal = new Journal();
+    const given: number[] = [];
+    // Each append succeeds but takes 70 s of the budget.
+    journal.onJobAppend = (lockTimeoutMs) => {
+      given.push(lockTimeoutMs as number);
+      clockMs += 70_000;
+    };
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('budget spent');
+    expect(given).toEqual([120_000, 50_000]);
   });
 });

@@ -367,7 +367,10 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     }
   }
 
-  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+  async appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'ExecutionJournalAdapter');
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
@@ -390,7 +393,9 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       }
       entries.push(normalizeJournalEntry(entry));
       await writeJsonAtomically(target, entries);
-    }, { timeoutMs: JOURNAL_APPEND_LOCK_TIMEOUT_MS });
+    }, {
+      timeoutMs: Math.max(1, Math.min(options?.lockTimeoutMs ?? JOURNAL_APPEND_LOCK_TIMEOUT_MS, JOURNAL_APPEND_LOCK_TIMEOUT_MS)),
+    });
   }
 
   async listJournalEntriesForAttempt(

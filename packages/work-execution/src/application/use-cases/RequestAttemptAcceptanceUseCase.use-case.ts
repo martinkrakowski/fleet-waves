@@ -68,6 +68,7 @@ import type {
 } from '../ports/out/GatePredicatePort.out-port.js';
 import {
   DuplicateJournalEntryError,
+  GATE_JOB_RECORD_APPEND_BUDGET_MS,
   type ExecutionJournalPort,
 } from '../ports/out/ExecutionJournalPort.out-port.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
@@ -824,6 +825,8 @@ export interface RequestAttemptAcceptanceDependencies {
    * is a scaffold convenience, not an authority source.
    */
   readonly now?: () => string;
+  /** Monotonic millisecond clock for the job-record append budget; defaults to Date.now. */
+  readonly nowMs?: () => number;
   /**
    * GD2: the evidence archive a failing predicate's bounded output tail is
    * archived into; the journal then carries only its `evidence://` reference.
@@ -1367,7 +1370,14 @@ export class RequestAttemptAcceptanceUseCase
           }
           records.push({ ref: job.jobRef, detail });
         }
+        const nowMs = deps.nowMs ?? Date.now;
+        const budgetStartMs = nowMs();
         for (const record of records) {
+          const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - (nowMs() - budgetStartMs);
+          if (remainingMs <= 0) {
+            // The whole batch shares one budget inside the conductor lease: stop and let the next pass retry.
+            throw new Error('Gate job record append budget spent; the next pass retries');
+          }
           try {
             await journal.appendJournalEntry({
               id: prefix + 'job:' + record.ref,
@@ -1379,7 +1389,7 @@ export class RequestAttemptAcceptanceUseCase
               sessionId: attempt.sessionId,
               status: 'intent-recorded',
               detail: record.detail,
-            });
+            }, { lockTimeoutMs: remainingMs });
           } catch (error: unknown) {
             // Already journalled by an earlier poll of the same job. Any other failure
             // (for example a lock timeout) must propagate so the pass fails and retries.

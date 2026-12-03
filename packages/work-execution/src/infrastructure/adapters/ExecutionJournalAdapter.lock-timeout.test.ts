@@ -53,4 +53,14 @@ describe('ExecutionJournalAdapter append lock wait', () => {
     await adapter.appendJournalEntry(ENTRY);
     await expect(adapter.appendJournalEntry(ENTRY)).rejects.toBeInstanceOf(DuplicateJournalEntryError);
   });
+
+  it('lowers the lock wait to a caller-supplied budget but never raises it above the cap', async () => {
+    const adapter = new ExecutionJournalAdapter({ stateDir: tempDir });
+    await adapter.appendJournalEntry(ENTRY, { lockTimeoutMs: 5_000 });
+    await adapter.appendJournalEntry({ ...ENTRY, id: 'entry-2' }, { lockTimeoutMs: 999_999 });
+
+    const calls = vi.mocked(fileStore.withFileLock).mock.calls;
+    expect(calls[0]?.[2]).toEqual({ timeoutMs: 5_000 });
+    expect(calls[1]?.[2]).toEqual({ timeoutMs: JOURNAL_APPEND_LOCK_TIMEOUT_MS });
+  });
 });
