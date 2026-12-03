@@ -1,6 +1,6 @@
 /**
- * Pure sentinel invariant checks (INV1..INV9). One typed snapshot of probe
- * readings goes in, nine typed results come out, always in INV1..INV9 order.
+ * Pure sentinel invariant checks (INV1..INV9 and INV11). One typed snapshot of probe
+ * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
  * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
@@ -24,6 +24,7 @@ export const INVARIANT_IDS = [
   "INV7",
   "INV8",
   "INV9",
+  "INV11",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -65,6 +66,12 @@ export interface InvariantThresholds {
   readonly seatMinSample: number;
   /** A gating run with no job counts as stalled only after this many minutes of gating. */
   readonly missingJobGraceMinutes: number;
+  /** INV11: the median duration (seconds) of the last `slowPassWindow` passes above which the check fails. */
+  readonly slowPassP50Seconds: number;
+  /** INV11: any single pass in the window longer than this (seconds) fails the check. */
+  readonly slowPassMaxSeconds: number;
+  /** INV11: how many of the most recent passes the check reads. */
+  readonly slowPassWindow: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -78,6 +85,9 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   driverLeaseLapseMinutes: 15,
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
+  slowPassP50Seconds: 120,
+  slowPassMaxSeconds: 900,
+  slowPassWindow: 10,
 });
 
 export interface InvariantSnapshot {
@@ -115,6 +125,15 @@ export interface InvariantSnapshot {
     readonly state: "clear" | "halted" | "unreadable";
   }>;
   readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  /** INV11: the timed conductor passes, oldest first; the check reads the last `slowPassWindow`. */
+  readonly passTimings: InvariantProbe<
+    readonly {
+      readonly durationMs: number;
+      /** The pass's slowest phase token; null when no phase spent time. */
+      readonly slowestPhase: string | null;
+      readonly slowestPhaseCalls: number;
+    }[]
+  >;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -138,6 +157,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV7: "driverLease",
   INV8: "haltMarker",
   INV9: "journalIntegrity",
+  INV11: "passTimings",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -374,6 +394,54 @@ function inv9(p: unknown): Outcome {
   return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
 }
 
+/** Phase names are fixed tokens; anything else in evidence is refused as malformed. */
+const PHASE_TOKEN = /^[a-z][a-z-]{0,31}$/;
+
+/** The sample below which the median is not trusted: a lone slow pass is judged by the hard limit only. */
+const SLOW_PASS_MIN_SAMPLE = 3;
+
+function inv11(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const rows: { readonly ms: number; readonly phase: string | null; readonly calls: number }[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const ms = own(raw, "durationMs");
+    const phase = own(raw, "slowestPhase");
+    const calls = own(raw, "slowestPhaseCalls");
+    if (
+      !isNonNegFinite(ms) ||
+      !isNonNegInt(calls) ||
+      !(phase === null || (typeof phase === "string" && PHASE_TOKEN.test(phase)))
+    ) {
+      return MALFORMED;
+    }
+    rows.push({ ms, phase, calls });
+  }
+  // No timed pass yet: nothing was observed, which is unknown and never ok.
+  if (rows.length === 0) {
+    return { verdict: "unknown", evidence: ["refusal:no-timed-passes"] };
+  }
+  const window = rows.slice(-t.slowPassWindow);
+  const sorted = window.map((r) => r.ms).sort((a, b) => a - b);
+  const p50Seconds = (sorted[Math.floor((sorted.length - 1) / 2)] ?? 0) / 1000;
+  let slowest = window[0] as (typeof window)[number];
+  for (const row of window) {
+    if (row.ms > slowest.ms) slowest = row;
+  }
+  const maxSeconds = slowest.ms / 1000;
+  const overP50 = window.length >= SLOW_PASS_MIN_SAMPLE && p50Seconds > t.slowPassP50Seconds;
+  const overMax = maxSeconds > t.slowPassMaxSeconds;
+  return {
+    verdict: overP50 || overMax ? "fail" : "ok",
+    evidence: [
+      `p50s=${Math.round(p50Seconds)} max=${t.slowPassP50Seconds}`,
+      `maxs=${Math.round(maxSeconds)} limit=${t.slowPassMaxSeconds}`,
+      `passes=${window.length}`,
+      `slowestPhase=${slowest.phase ?? "none"} calls=${slowest.calls}`,
+    ],
+  };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -424,7 +492,19 @@ function readThresholds(raw: unknown): Thresholds | null {
   const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
   const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
   const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
-  if (leaseLapse === null || seatMinSample === null || missingJobGrace === null) return null;
+  const slowPassP50Seconds = int(pick("slowPassP50Seconds"), 120, 1, 86_400);
+  const slowPassMaxSeconds = int(pick("slowPassMaxSeconds"), 900, 1, 86_400);
+  const slowPassWindow = int(pick("slowPassWindow"), 10, 1, 32);
+  if (
+    leaseLapse === null ||
+    seatMinSample === null ||
+    missingJobGrace === null ||
+    slowPassP50Seconds === null ||
+    slowPassMaxSeconds === null ||
+    slowPassWindow === null
+  ) {
+    return null;
+  }
   const win = pick("driverRestartWindow");
   let windowMinutes = 60;
   let maxRestarts = 3;
@@ -454,11 +534,14 @@ function readThresholds(raw: unknown): Thresholds | null {
     driverLeaseLapseMinutes: leaseLapse,
     seatMinSample,
     missingJobGraceMinutes: missingJobGrace,
+    slowPassP50Seconds,
+    slowPassMaxSeconds,
+    slowPassWindow,
   };
 }
 
 /**
- * Evaluates INV1..INV9. Never throws; always returns nine results in order.
+ * Evaluates every check in `INVARIANT_IDS`. Never throws; always returns one result per check, in order.
  * `thresholds` may omit any key (defaults apply); a present-but-invalid value
  * makes every result `unknown`.
  */
@@ -522,8 +605,11 @@ export function evaluateInvariants(
           case "INV8":
             outcome = inv8(probe);
             break;
-          default:
+          case "INV9":
             outcome = inv9(probe);
+            break;
+          default:
+            outcome = inv11(probe, t);
             break;
         }
       }
