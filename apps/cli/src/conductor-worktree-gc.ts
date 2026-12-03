@@ -633,10 +633,13 @@ export class WorktreeGcGate {
       .then(() => sweep(Date.now() + (deadlineMs > WORKTREE_GC_PRE_DEADLINE_MS ? deadlineMs - WORKTREE_GC_PRE_DEADLINE_MS : deadlineMs), (p) => held.push(p)))
       .then(
       async (summary) => {
-        if (summary.runWorktrees.outcome === 'reaped') {
-          // Settled below with the lease state: the cursor and the refused memo ride the same write.
-          this.applyProgress(nowMs, summary.runWorktrees.nextCursor ?? null, summary.refusedRunIds);
-        }
+        // Settled below with the lease state: the cursor and the refused memo ride the same write.
+        // A sweep that could not scan leaves the cursor where it was.
+        this.applyProgress(
+          nowMs,
+          summary.runWorktrees.outcome === 'reaped' ? (summary.runWorktrees.nextCursor ?? null) : this.cursor,
+          summary.refusedRunIds,
+        );
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
           await this.persist();

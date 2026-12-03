@@ -1475,7 +1475,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
       expect(await runtime.conductor.laneRunRepository.create(created.value.toRecord())).toMatchObject({ outcome: 'saved' });
       expect(
         await runtime.conductor.laneRunJournal.append(
-          laneRunConductEntry(`01JB${String(i + 1).padStart(21, '0')}`, runIdAt(i), 'merged', NOW),
+          laneRunConductEntry(`01JB${String(i + 1).padStart(22, '0')}`, runIdAt(i), 'merged', NOW),
         ),
       ).toMatchObject({ outcome: 'appended' });
     }
@@ -1632,7 +1632,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
     for (const cursor of ['', 'x'.repeat(257), 'run\u0000id', 7, {}, ['a']]) {
       expect(await useCase.reapLaneWorktrees({ dryRun: true, cursor } as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     }
-    const trap = new Proxy({ dryRun: true }, { get: (target, key) => { if (key === 'cursor') { throw new Error('trap'); } return Reflect.get(target, key); } });
+    const trap = { dryRun: true, get cursor(): never { throw new Error('trap'); } };
     expect(await useCase.reapLaneWorktrees(trap as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     expect((await useCase.reapLaneWorktrees({ dryRun: true, cursor: null })).outcome).toBe('reaped');
   });
