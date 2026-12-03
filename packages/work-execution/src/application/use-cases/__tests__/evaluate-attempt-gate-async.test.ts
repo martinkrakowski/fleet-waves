@@ -309,7 +309,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
 
     const first = await useCase.evaluateAttemptGate(REQUEST);
     expect(first.verdict).toBe('pending');
-    expect(reasonOf(first)).toContain('not journalled');
+    expect(reasonOf(first)).toContain('could not be written');
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(0);
 
     journal.failJobAppendWith = null;
@@ -342,7 +342,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     };
     const useCase = useCaseOver(journal, gate);
 
-    expect(reasonOf(await useCase.evaluateAttemptGate(REQUEST))).toContain('not journalled');
+    expect(reasonOf(await useCase.evaluateAttemptGate(REQUEST))).toContain('could not be written');
     expect(attempts).toBe(1);
   });
 
@@ -421,6 +421,45 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(given).toEqual([120_000, 50_000, 50_000]);
     expect(given[2]).toBeLessThanOrEqual(120_000 - 70_000);
     expect(waited).toBeLessThanOrEqual(150_000);
+  });
+
+  it('a slow gate preamble (longer than the append budget) does not count against it: a fast append still records and starts the job', async () => {
+    let clockMs = 0;
+    let started = 0;
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        clockMs += 300_000; // commit, diff and install work before any job starts
+        await request.recordJob?.(JOB);
+        started += 1;
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
+
+    const verdict = await useCase.evaluateAttemptGate(REQUEST);
+    expect(verdict.verdict).toBe('pending');
+    expect(reasonOf(verdict)).toContain('are running');
+    expect(started).toBe(1);
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+
+  it('a pending answer caused by a failed job-record append says so, not that jobs are running', async () => {
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        try {
+          await request.recordJob?.(JOB);
+        } catch {
+          return { outcome: 'pending', jobs: [] };
+        }
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    const verdict = await useCaseOver(journal, gate).evaluateAttemptGate(REQUEST);
+    expect(reasonOf(verdict)).toContain('could not be written');
+    expect(reasonOf(verdict)).not.toContain('are running');
   });
 
   it('journals each job record before its job starts: when the append fails the job is never started and the gate stays pending', async () => {

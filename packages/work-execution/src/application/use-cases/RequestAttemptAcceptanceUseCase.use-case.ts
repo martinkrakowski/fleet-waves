@@ -905,6 +905,9 @@ async function validateReviewerEligibility(
   return null;
 }
 
+/** The pending reason when a gate job record could not be written; the next pass retries. */
+const GATE_RECORD_NOT_WRITTEN_REASON = 'gate job record could not be written to the journal (the job is not running, or will be re-polled); head ';
+
 export class RequestAttemptAcceptanceUseCase
   implements RequestAttemptAcceptancePort, EvaluateAttemptGatePort
 {
@@ -1348,20 +1351,22 @@ export class RequestAttemptAcceptanceUseCase
       // Each job's record is journalled before its job starts (the adapter awaits this), under the shared
       // append budget; a duplicate means an earlier poll journalled it, any other failure stops the start.
       const recordNowMs = deps.nowMs ?? (() => performance.now());
-      let recordLastMs = recordNowMs();
+      // The budget measures only time spent inside appends: the gate's own commit, diff and install
+      // preamble runs before the first record and must never count against it.
       let recordElapsedMs = 0;
+      let recordFailed = false;
       const recordJob = async (job: GateJobRecord): Promise<void> => {
-        const tickMs = recordNowMs();
-        recordElapsedMs += Math.max(0, tickMs - recordLastMs);
-        recordLastMs = tickMs;
         const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - recordElapsedMs;
         if (remainingMs <= 0) {
+          recordFailed = true;
           throw new Error('Gate job record append budget spent');
         }
         const detail = encodeGateJobRecord(job);
         if (detail === null) {
+          recordFailed = true;
           throw new Error('Gate job record is not well-formed text');
         }
+        const beganMs = recordNowMs();
         try {
           await journal.appendJournalEntry({
             id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + 'job:' + job.jobRef,
@@ -1376,12 +1381,12 @@ export class RequestAttemptAcceptanceUseCase
           }, { lockTimeoutMs: remainingMs });
         } catch (error: unknown) {
           if (!(error instanceof DuplicateJournalEntryError)) {
+            recordFailed = true;
             throw error;
           }
+        } finally {
+          recordElapsedMs += Math.max(0, recordNowMs() - beganMs);
         }
-        const afterMs = recordNowMs();
-        recordElapsedMs += Math.max(0, afterMs - recordLastMs);
-        recordLastMs = afterMs;
       };
       const gateResult = await gatePort.evaluateGatePredicates({
         ...(allowPending
@@ -1408,6 +1413,9 @@ export class RequestAttemptAcceptanceUseCase
           }
           records.push({ ref: job.jobRef, detail });
         }
+        if (recordFailed) {
+          return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+        }
         const nowMs = deps.nowMs ?? (() => performance.now());
         let lastMs = nowMs();
         let elapsedMs = recordElapsedMs;
@@ -1419,7 +1427,7 @@ export class RequestAttemptAcceptanceUseCase
           const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
           if (remainingMs <= 0) {
             // The whole batch shares one budget inside the conductor lease: stop; the next pass re-polls.
-            return { verdict: 'pending', reason: 'gate job records not journalled (append budget spent) for head ' + candidateHeadSha };
+            return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
           }
           try {
             await journal.appendJournalEntry({
@@ -1438,7 +1446,7 @@ export class RequestAttemptAcceptanceUseCase
             // lock timeout) is not success, and must not end the pass for every run: this gate stays
             // pending, the remaining records are not appended, and the next pass re-polls.
             if (!(error instanceof DuplicateJournalEntryError)) {
-              return { verdict: 'pending', reason: 'gate job record not journalled for head ' + candidateHeadSha };
+              return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
             }
           }
         }
