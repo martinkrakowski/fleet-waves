@@ -45,6 +45,7 @@ import type {
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
@@ -1242,10 +1243,7 @@ export class RequestAttemptAcceptanceUseCase
       effectiveRun = grantedRun;
     }
 
-    const gateKey =
-      effectiveRun === 0
-        ? `${id}:${candidateHeadSha}`
-        : `${id}:${candidateHeadSha}/g${effectiveRun}`;
+    const gateKey = gateJobKey(id, candidateHeadSha, effectiveRun);
     let journalInFlight = inFlightGateRuns.get(journal);
     if (journalInFlight === undefined) {
       journalInFlight = new Map<string, Promise<void>>();

@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { STORE_FILE_MAX_BYTES } from '../file-store.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 
-import { readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
+import { gateJobKey } from '../../../domain/execution-records.js';
+import { latestGateJobKey, readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
 import { INVARIANT_CREDIT_MAX_USD, readInvariantCredit, readInvariantSeatStats } from '../InvariantSeatCreditProbe.helper.js';
 
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
@@ -274,5 +275,41 @@ describe('readInvariantCredit (INV4 input)', () => {
       expect(out).toEqual(UNAVAILABLE);
       expect(JSON.stringify(out)).not.toContain('SECRET');
     }
+  });
+});
+
+describe('latestGateJobKey (INV1 job identity)', () => {
+  const HEAD_A = 'a'.repeat(40);
+  const HEAD_B = 'b'.repeat(40);
+  const entry = (id: string, recordedAtIso: string) => ({ id, recordedAtIso });
+
+  it('is null when the attempt stored no accept entry', () => {
+    expect(latestGateJobKey([entry('at-1:dispatch:x', '2026-12-02T10:00:00.000Z')], 'at-1')).toBeNull();
+    expect(latestGateJobKey([], 'at-1')).toBeNull();
+  });
+
+  it('names the newest accept entry head and gate run through the shared key function', () => {
+    const entries = [
+      entry(`at-1:accept:${HEAD_A}:0`, '2026-12-02T10:00:00.000Z'),
+      entry(`at-1:accept:${HEAD_A}/g1:0`, '2026-12-02T10:30:00.000Z'),
+      entry(`at-1:accept:${HEAD_A}/g1:job:ref`, '2026-12-02T10:31:00.000Z'),
+      entry(`at-2:accept:${HEAD_B}:0`, '2026-12-02T11:00:00.000Z'),
+    ];
+    expect(latestGateJobKey(entries, 'at-1')).toBe(gateJobKey('at-1', HEAD_A, 1));
+    expect(gateJobKey('at-1', HEAD_A, 0)).toBe(`at-1:${HEAD_A}`);
+    expect(gateJobKey('at-1', HEAD_A, 1)).toBe(`at-1:${HEAD_A}/g1`);
+  });
+
+  it('prefers a new head over an older gate run', () => {
+    const entries = [
+      entry(`at-1:accept:${HEAD_A}/g2:0`, '2026-12-02T10:00:00.000Z'),
+      entry(`at-1:accept:${HEAD_B}:0`, '2026-12-02T12:00:00.000Z'),
+    ];
+    expect(latestGateJobKey(entries, 'at-1')).toBe(`at-1:${HEAD_B}`);
+  });
+
+  it('is malformed for an accept entry with an unreadable id or time', () => {
+    expect(latestGateJobKey([entry('at-1:accept:zzz:0', '2026-12-02T10:00:00.000Z')], 'at-1')).toBe('malformed');
+    expect(latestGateJobKey([entry(`at-1:accept:${HEAD_A}:0`, 'yesterday')], 'at-1')).toBe('malformed');
   });
 });

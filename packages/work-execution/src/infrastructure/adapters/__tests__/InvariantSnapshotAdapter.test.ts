@@ -428,3 +428,57 @@ describe('InvariantSnapshotAdapter worktree host and driver-unit environment', (
     expect((await adapter.read(30_000)).ok).toBe(false);
   });
 });
+
+describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
+  const hashOf = (i: number) => i.toString(16).padStart(24, '0');
+  const keyed = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      runId: `run-${i}`,
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
+      gateHost: 'gate-1',
+      gateKeyHash: hashOf(i + 1),
+    }));
+  const stallsOf = async (gate: FakeExecutor, runs: unknown) =>
+    (await read(build({ hostExecutors: { 'gate-1': gate }, readers: { gatingRuns: async () => runs } }).adapter))
+      .gatingStalls;
+
+  it('evaluates eleven gating runs, listing only their own job directories', async () => {
+    const gate = new FakeExecutor((argv) =>
+      ok(argv.slice(5).map((hash) => `JOB ${hash}-c0 running 1 2 -\n`).join('')),
+    );
+    const stalls = (await stallsOf(gate, keyed(11))) as { jobPresent: boolean }[];
+    expect(stalls).toHaveLength(11);
+    expect(stalls.every((s) => s.jobPresent)).toBe(true);
+    expect(gate.calls).toHaveLength(1);
+    expect(gate.calls[0]?.slice(5)).toEqual(keyed(11).map((r) => r.gateKeyHash));
+  });
+
+  it('marks a run whose own job directory is missing as without a job', async () => {
+    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 finished 1 2 -\nJOB ${hashOf(99)}-c0 running 1 2 -\n`));
+    const stalls = (await stallsOf(gate, keyed(2))) as { jobPresent: boolean }[];
+    expect(stalls.map((s) => s.jobPresent)).toEqual([true, false]);
+  });
+
+  it('does not count a died or timed-out job as present', async () => {
+    const gate = new FakeExecutor(() => ok(`JOB ${hashOf(1)}-c0 died 1 2 -\n`));
+    expect(((await stallsOf(gate, keyed(1))) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+  });
+
+  it('treats a run that stored no gate key as without a job, and lists nothing for it', async () => {
+    const gate = new FakeExecutor(() => ok(''));
+    const runs = [{ runId: 'r0', gatingSinceIso: '2026-12-02T11:55:00.000Z', gateHost: 'gate-1', gateKeyHash: null }];
+    expect(((await stallsOf(gate, runs)) as { jobPresent: boolean }[])[0]?.jobPresent).toBe(false);
+    expect(gate.calls).toHaveLength(0);
+  });
+
+  it('is unavailable when the listing is refused (a truncated or failed listing)', async () => {
+    const gate = new FakeExecutor(() => ok(Array.from({ length: 513 }, (_, i) => `JOB ${hashOf(i + 1)}-c0 running 1 2 -\n`).join('')));
+    expect(await stallsOf(gate, keyed(2))).toEqual(UNAVAILABLE);
+  });
+
+  it('is unavailable for a malformed key hash', async () => {
+    const gate = new FakeExecutor(() => ok(''));
+    expect(await stallsOf(gate, [{ ...keyed(1)[0], gateKeyHash: 'xyz' }])).toEqual(UNAVAILABLE);
+  });
+});
+

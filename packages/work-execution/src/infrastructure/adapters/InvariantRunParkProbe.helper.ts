@@ -15,6 +15,7 @@
 
 import { types } from 'node:util';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { gateJobKey } from '../../domain/execution-records.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
@@ -26,7 +27,13 @@ export const INVARIANT_RUN_STORE_MAX_RUNS = 4096;
 
 export interface InvariantRunFacts {
   /** Runs in the gating stage, with the time of their latest conduct entry. */
-  readonly gatingRuns: readonly { readonly runId: string; readonly gatingSinceIso: string; readonly gateHost: string }[];
+  readonly gatingRuns: readonly {
+    readonly runId: string;
+    readonly gatingSinceIso: string;
+    readonly gateHost: string;
+    /** The run's latest attempt, whose gate the run is waiting on; absent when the run records none. */
+    readonly attemptId?: string;
+  }[];
   /** Live runs that are being driven: not terminal and not parked. */
   readonly activeRuns: number;
 }
@@ -42,6 +49,7 @@ export interface InvariantRunFactsDeps {
 
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 function ownValue(record: unknown, key: string): unknown {
@@ -101,12 +109,18 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
   const listed = denseArray(await deps.runRepo.list(), 100_000);
   if (listed === null) return UNAVAILABLE;
   const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
-  const runs: { runId: string; parked: boolean }[] = [];
+  const runs: { runId: string; parked: boolean; attemptId?: string }[] = [];
   for (const record of listed) {
     const runId = ownValue(record, 'runId');
     if (typeof runId !== 'string' || !RUN_ID.test(runId)) return UNAVAILABLE;
     const parked = ownValue(record, 'parked');
-    runs.push({ runId, parked: parked !== null && parked !== undefined });
+    const attemptIds = ownValue(record, 'attemptIds');
+    const lastAttempt = Array.isArray(attemptIds) ? Object.getOwnPropertyDescriptor(attemptIds, attemptIds.length - 1)?.value : undefined;
+    runs.push({
+      runId,
+      parked: parked !== null && parked !== undefined,
+      ...(typeof lastAttempt === 'string' && ATTEMPT_ID.test(lastAttempt) ? { attemptId: lastAttempt } : {}),
+    });
   }
   // Only the journal knows a run's state, so every stored run is read to find the live ones; the store bound
   // keeps that linear and refuses a store too large to assess. The live cap is applied after the filter.
@@ -115,7 +129,7 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
   const journals = await readJournals(deps, runIds);
   if (journals === null) return UNAVAILABLE;
   const gateHost = deps.gateHost;
-  const gatingRuns: { runId: string; gatingSinceIso: string; gateHost: string }[] = [];
+  const gatingRuns: { runId: string; gatingSinceIso: string; gateHost: string; attemptId?: string }[] = [];
   let activeRuns = 0;
   for (const run of runs) {
     const entries = denseArray(journals.get(run.runId), 100_000);
@@ -128,7 +142,12 @@ async function collect(deps: InvariantRunFactsDeps): Promise<InvariantRunFactsRe
     activeRuns += 1;
     if (state === 'gating') {
       if (conduct === null || gateHost === undefined || !HOST_NAME.test(gateHost)) return UNAVAILABLE;
-      gatingRuns.push({ runId: run.runId, gatingSinceIso: conduct.recordedAtIso, gateHost });
+      gatingRuns.push({
+        runId: run.runId,
+        gatingSinceIso: conduct.recordedAtIso,
+        gateHost,
+        ...(run.attemptId === undefined ? {} : { attemptId: run.attemptId }),
+      });
     }
   }
   return { gatingRuns, activeRuns };
@@ -154,4 +173,29 @@ async function readJournals(
     map.set(runId, dense);
   }
   return map;
+}
+
+const ACCEPT_ENTRY_ID = /^(.+?):accept:([0-9a-f]{40}|[0-9a-f]{64})(?:\/g(\d{1,2}))?:/;
+
+/**
+ * The gate job key of an attempt's latest gate evaluation, from its action-journal entries: the accept entry
+ * with the newest `recordedAtIso` names the head and the gate run (`<attemptId>:accept:<head>[/g<N>]:<step>`).
+ * `null`: the attempt has stored no accept entry, so it has started no gate job. `'malformed'`: an entry that
+ * claims to be an accept entry has no readable time, so the key cannot be trusted. Own data properties only.
+ */
+export function latestGateJobKey(entries: readonly unknown[], attemptId: string): string | null | 'malformed' {
+  let best: { at: number; head: string; run: number } | null = null;
+  for (const entry of entries) {
+    const id = ownValue(entry, 'id');
+    if (typeof id !== 'string' || !id.startsWith(attemptId + ':accept:')) continue;
+    const match = ACCEPT_ENTRY_ID.exec(id);
+    const at = ownValue(entry, 'recordedAtIso');
+    if (match === null || match[1] !== attemptId || !isZonedIsoDateTime(at)) return 'malformed';
+    const time = Date.parse(at);
+    const run = match[3] === undefined ? 0 : Number(match[3]);
+    if (best === null || time > best.at || (time === best.at && run >= best.run)) {
+      best = { at: time, head: match[2] as string, run };
+    }
+  }
+  return best === null ? null : gateJobKey(attemptId, best.head, best.run);
 }

@@ -34,6 +34,12 @@ import { DetachedGateJobs, type DetachedGateJobsOptions } from './DetachedGateJo
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 type Unavailable = typeof UNAVAILABLE;
 
+/** The live jobs one gate host lists: their run ids (`null` when a job carries none) and job references. */
+interface GateHostJobs {
+  readonly runIds: readonly (string | null)[];
+  readonly refs: readonly string[];
+}
+
 /** One run currently in its gating stage, as the run probe reports it. */
 export interface InvariantGatingRun {
   readonly runId: string;
@@ -46,6 +52,12 @@ export interface InvariantGatingRun {
    * the whole reading is unavailable.
    */
   readonly gateRunId?: string;
+  /**
+   * The 24-hex hash of the run's current gate job key. A string: the run's jobs are the directories named
+   * `<hash>-*`, and only those are listed. `null`: the run has stored no gate key, so no job of it can exist.
+   * Absent (and no `gateRunId`): the run's job cannot be identified.
+   */
+  readonly gateKeyHash?: string | null;
 }
 
 /** An injected reader answers the probe's value, or `{ unavailable: true }`; a throw or a hang is unavailable. */
@@ -94,6 +106,7 @@ export interface InvariantSnapshotAdapterOptions {
 const UNIT_PATTERN = /^[A-Za-z0-9@._:-]{1,128}\.service$/;
 const SAFE_ABSOLUTE_PATH = /^\/[A-Za-z0-9_@%+=:,./-]{0,255}$/;
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const GATE_KEY_HASH_PATTERN = /^[0-9a-f]{24}$/;
 const GATE_RUN_ID_PATTERN = /^[0-9a-f]{64}$/;
 const ISO_OFFSET_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2}):?(\d{2})\s/;
 const DEFAULT_PER_PROBE_TIMEOUT_MS = 15_000;
@@ -365,21 +378,23 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
   ): Promise<unknown> {
     const runs = parseGatingRuns(await injected('gatingRuns'));
     if (runs === null) return UNAVAILABLE;
-    const jobsByHost = new Map<string, readonly (string | null)[]>();
+    const jobsByHost = new Map<string, GateHostJobs>();
     for (const host of new Set(runs.map((run) => run.gateHost))) {
       const executor = o.hostExecutors.get(host);
       if (executor === undefined) return UNAVAILABLE;
+      const hostRuns = runs.filter((run) => run.gateHost === host);
+      // Only a host whose every run names its jobs by key hash is listed by those hashes; any other run needs
+      // the whole directory, which is bounded and refused (unknown) when it is cut at the cap.
+      const byHash = hostRuns.every((run) => run.gateRunId === undefined && run.gateKeyHash !== undefined);
+      const keyHashes = [...new Set(hostRuns.flatMap((run) => (typeof run.gateKeyHash === 'string' ? [run.gateKeyHash] : [])))];
       const listed = await new DetachedGateJobs(executor, o.gateJobs).listJobs({
         timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, remainingMs)),
         maxBufferBytes: o.maxBufferBytes,
+        ...(byHash ? { keyHashes } : {}),
       });
       if (!listed.ok) return UNAVAILABLE;
-      jobsByHost.set(
-        host,
-        listed.jobs
-          .filter((job) => job.state === 'running' || job.state === 'finished')
-          .map((job) => job.runId),
-      );
+      const live = listed.jobs.filter((job) => job.state === 'running' || job.state === 'finished');
+      jobsByHost.set(host, { runIds: live.map((job) => job.runId), refs: live.map((job) => job.jobRef) });
     }
     return pairGatingRuns(runs, jobsByHost) ?? UNAVAILABLE;
   }
@@ -514,7 +529,17 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
     ) {
       return null;
     }
-    runs.push({ runId, gatingSinceIso: since, gateHost, ...(gateRunId !== undefined ? { gateRunId } : {}) });
+    const gateKeyHash = own(entry, 'gateKeyHash');
+    if (gateKeyHash !== undefined && gateKeyHash !== null && (typeof gateKeyHash !== 'string' || !GATE_KEY_HASH_PATTERN.test(gateKeyHash))) {
+      return null;
+    }
+    runs.push({
+      runId,
+      gatingSinceIso: since,
+      gateHost,
+      ...(gateRunId !== undefined ? { gateRunId } : {}),
+      ...(gateKeyHash !== undefined ? { gateKeyHash } : {}),
+    });
   }
   return runs;
 }
@@ -527,12 +552,18 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
  */
 function pairGatingRuns(
   runs: readonly InvariantGatingRun[],
-  jobsByHost: ReadonlyMap<string, readonly (string | null)[]>,
+  jobsByHost: ReadonlyMap<string, GateHostJobs>,
 ): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean }[] | null {
   const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean }[] = [];
   for (const run of runs) {
-    const jobs = jobsByHost.get(run.gateHost) ?? [];
-    if (run.gateRunId !== undefined) {
+    const hostJobs = jobsByHost.get(run.gateHost) ?? { runIds: [], refs: [] };
+    const jobs = hostJobs.runIds;
+    if (run.gateKeyHash === null) {
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
+    } else if (typeof run.gateKeyHash === 'string') {
+      const prefix = run.gateKeyHash + '-';
+      rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: hostJobs.refs.some((ref) => ref.startsWith(prefix)) });
+    } else if (run.gateRunId !== undefined) {
       rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: jobs.includes(run.gateRunId) });
     } else if (jobs.length === 0) {
       rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent: false });
