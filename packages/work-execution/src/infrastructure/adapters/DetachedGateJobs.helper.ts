@@ -44,7 +44,7 @@
  * already classifies. Output only comes back as a bounded tail.
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 import type {
   CommandExecutorPort,
@@ -121,6 +121,118 @@ if [ -n "$pid" ] && ! alive; then
   echo "DIED $start $deadline"; exit 0
 fi
 echo "RUNNING $start $deadline"`;
+
+/**
+ * The remote read-only listing script. Arguments: state root (empty: default). Prints one
+ * `JOB <jobRef> <state> <startedAtSec> <deadlineSec> <runId>` line per job directory (`-` when the job
+ * carries no run id), and nothing when the root does not exist. It writes, signals and reads nothing but
+ * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
+ */
+const LIST_SCRIPT = String.raw`root=$1
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+[ -d "$root" ] || exit 0
+shift
+if [ "$#" -eq 0 ]; then set -- ''; fi
+n=0
+for prefix in "$@"; do
+if [ -n "$prefix" ]; then p="$prefix-*"; else p="*"; fi
+for dir in "$root"/$p/; do
+  [ -d "$dir" ] || continue
+  n=$((n + 1)); [ "$n" -le 513 ] || break
+  id=$(basename -- "$dir")
+  start=; deadline=; run=
+  read start deadline run < "$dir/meta" 2>/dev/null || { echo "JOB $id lost 0 0 -"; continue; }
+  [ -n "$run" ] || run=-
+  if [ -f "$dir/timed-out" ]; then state=timed-out
+  elif [ -f "$dir/exit" ]; then state=finished
+  else
+    pid=$(cat "$dir/pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then state=running; else state=died; fi
+  fi
+  echo "JOB $id $state $start $deadline $run"
+done
+done`;
+
+/**
+ * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
+ * (`1` removes nothing and counts what it would), then the live key-hash prefixes to keep. It removes only a
+ * real (never symlinked) directory named `<24 hex>-c<N>` or `<24 hex>-install` (the two job roles) that holds a real `exit` file older than the retention
+ * and matches no live prefix; a directory without an `exit` file (a running or dying job) is never touched.
+ * Prints one line: `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped>`.
+ */
+const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; shift 4
+if [ -z "$root" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
+  root=$base/fleet-v2/gate-jobs
+fi
+if [ -L "$root" ]; then echo "SWEEP 0 0 0 0 0 1 0"; exit 0; fi
+[ -d "$root" ] || { echo "SWEEP 0 0 0 0 0 0 0"; exit 0; }
+now=$(date +%s)
+ex=0; rmd=0; live=0; young=0; noexit=0; refused=0; capped=0
+for d in "$root"/*; do
+  id=$(basename -- "$d")
+  printf "%s" "$id" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,9}|install)$' || continue
+  if [ -L "$d" ]; then refused=$((refused + 1)); continue; fi
+  [ -d "$d" ] || continue
+  ex=$((ex + 1))
+  keepit=0
+  for p in "$@"; do
+    case $id in "$p"-*) keepit=1; break;; esac
+  done
+  if [ "$keepit" -eq 1 ]; then live=$((live + 1)); continue; fi
+  if [ -L "$d/exit" ] || [ ! -f "$d/exit" ]; then noexit=$((noexit + 1)); continue; fi
+  m=$(stat -c %Y -- "$d/exit" 2>/dev/null)
+  case $m in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
+  if [ $((now - m)) -lt "$keep" ]; then young=$((young + 1)); continue; fi
+  if [ "$rmd" -ge "$max" ]; then capped=1; break; fi
+  if [ "$dry" -eq 1 ]; then rmd=$((rmd + 1)); continue; fi
+  if rm -rf -- "$d"; then rmd=$((rmd + 1)); else refused=$((refused + 1)); fi
+done
+echo "SWEEP $ex $rmd $live $young $noexit $refused $capped"`;
+
+/** The 24-hex prefix every job reference of one gate key carries (`<prefix>-c<N>` or `<prefix>-install`). */
+export function gateJobKeyHash(key: string): string {
+  return createHash('sha256').update(key).digest('hex').slice(0, 24);
+}
+
+export type GateJobListState = 'running' | 'finished' | 'timed-out' | 'died' | 'lost';
+
+/** One job as listed: references and times only, never output or the key. */
+export interface GateJobListing {
+  readonly jobRef: string;
+  readonly state: GateJobListState;
+  readonly startedAtSec: number;
+  readonly deadlineSec: number;
+  readonly runId: string | null;
+}
+
+export type GateJobListResult =
+  | { readonly ok: true; readonly jobs: readonly GateJobListing[] }
+  | { readonly ok: false };
+
+export type GateJobSweepResult =
+  | {
+      readonly ok: true;
+      readonly examined: number;
+      /** Removed, or (dry run) would be removed. */
+      readonly removed: number;
+      readonly keptLive: number;
+      readonly keptYoung: number;
+      readonly keptNoExit: number;
+      readonly refused: number;
+      readonly capped: boolean;
+    }
+  | { readonly ok: false };
+
+const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])$/;
+const SWEEP_MAX_LIVE_HASHES = 4000;
+
+const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
+const LIST_MAX_JOBS = 512;
+const LIST_MAX_BYTES = 256 * 1024;
 
 export interface DetachedGateJobsOptions {
   /** State root on the host; default `$XDG_STATE_HOME` or `~/.local/state`, then `fleet-v2/gate-jobs`. */
@@ -219,6 +331,114 @@ export class DetachedGateJobs {
     private readonly executor: CommandExecutorPort,
     private readonly options: DetachedGateJobsOptions = {},
   ) {}
+
+  /**
+   * Every job on the host, read-only: one bounded script run. A root that does not exist is a host with no
+   * jobs (`ok`, empty). A failed run, a signal, a spawn error, an over-long listing or any malformed line is
+   * `{ ok: false }`, never a partial list. Never throws.
+   */
+  async listJobs(
+    options: { readonly timeoutMs?: number; readonly maxBufferBytes?: number; readonly keyHashes?: readonly string[] } = {},
+  ): Promise<GateJobListResult> {
+    try {
+      const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs as number) > 0 ? (options.timeoutMs as number) : 30_000;
+      const maxBufferBytes =
+        Number.isFinite(options.maxBufferBytes) && (options.maxBufferBytes as number) > 0
+          ? Math.min(options.maxBufferBytes as number, LIST_MAX_BYTES)
+          : LIST_MAX_BYTES;
+      const hashes = options.keyHashes;
+      if (hashes !== undefined && hashes.length === 0) {
+        return { ok: true, jobs: [] };
+      }
+      // The script emits one line more than LIST_MAX_JOBS, so a listing cut at the cap is refused below, never trusted.
+      if (hashes !== undefined && (hashes.length > 64 || !hashes.every((hash) => /^[0-9a-f]{24}$/.test(hash)))) {
+        return { ok: false };
+      }
+      const result = await this.executor.run(['sh', '-c', LIST_SCRIPT, 'fleet-gate-list', this.options.root ?? '', ...(hashes ?? [])], {
+        timeoutMs,
+        maxBufferBytes,
+      });
+      if (
+        result === null ||
+        typeof result !== 'object' ||
+        result.exitCode !== 0 ||
+        result.signal !== null ||
+        result.error !== undefined ||
+        typeof result.stdout !== 'string'
+      ) {
+        return { ok: false };
+      }
+      const jobs: GateJobListing[] = [];
+      for (const line of result.stdout.split('\n')) {
+        if (line === '') {
+          continue;
+        }
+        const match = LIST_LINE.exec(line);
+        if (match === null || jobs.length >= LIST_MAX_JOBS) {
+          return { ok: false };
+        }
+        jobs.push({
+          jobRef: match[1] as string,
+          state: match[2] as GateJobListState,
+          startedAtSec: Number(match[3]),
+          deadlineSec: Number(match[4]),
+          runId: match[5] === '-' ? null : (match[5] as string),
+        });
+      }
+      return { ok: true, jobs };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * Remove finished job directories older than `retentionSeconds` that match no live key hash, at most
+   * `maxRemovals`; `dryRun` removes nothing and counts what it would. Counts only, never a path. A transport
+   * failure, a signal or a malformed answer is `{ ok: false }`. Never throws.
+   */
+  async sweepFinished(options: {
+    readonly retentionSeconds: number;
+    readonly maxRemovals: number;
+    readonly dryRun: boolean;
+    readonly liveKeyHashes: readonly string[];
+    readonly timeoutMs?: number;
+  }): Promise<GateJobSweepResult> {
+    try {
+      const { retentionSeconds, maxRemovals, liveKeyHashes } = options;
+      if (
+        !Number.isInteger(retentionSeconds) || retentionSeconds < 3600 || retentionSeconds > 366 * 86400 ||
+        !Number.isInteger(maxRemovals) || maxRemovals < 1 || maxRemovals > 5000 ||
+        liveKeyHashes.length > SWEEP_MAX_LIVE_HASHES ||
+        !liveKeyHashes.every((hash) => /^[0-9a-f]{24}$/.test(hash))
+      ) {
+        return { ok: false };
+      }
+      const result = await this.executor.run(
+        [
+          'sh', '-c', SWEEP_SCRIPT, 'fleet-gate-sweep', this.options.root ?? '',
+          String(retentionSeconds), String(maxRemovals), options.dryRun ? '1' : '0', ...liveKeyHashes,
+        ],
+        { timeoutMs: options.timeoutMs ?? 60_000, maxBufferBytes: 4096 },
+      );
+      if (
+        result === null || typeof result !== 'object' || result.exitCode !== 0 || result.signal !== null ||
+        result.error !== undefined || typeof result.stdout !== 'string'
+      ) {
+        return { ok: false };
+      }
+      const match = SWEEP_LINE.exec(result.stdout.trim());
+      if (match === null) {
+        return { ok: false };
+      }
+      const n = (index: number): number => Number(match[index]);
+      return {
+        ok: true,
+        examined: n(1), removed: n(2), keptLive: n(3), keptYoung: n(4), keptNoExit: n(5), refused: n(6), capped: n(7) === 1,
+      };
+    } catch {
+      return { ok: false };
+    }
+  }
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */
   async poll(request: DetachedPollRequest): Promise<DetachedPollResult> {

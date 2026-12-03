@@ -16,9 +16,18 @@
  * driver pass is never blocked by it and the next sweep retries.
  */
 
+import { randomBytes } from 'node:crypto';
+
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
+import { FileLockTimeoutError } from './file-store.js';
+import {
+  WORKTREE_GC_MAX_MEMO_ENTRIES,
+  WorktreeGcStateUnreadableError,
+  type WorktreeGcSchedule,
+  type WorktreeGcScheduleStore,
+} from './conductor-worktree-gc-state.js';
 
 /** How often the driver sweeps when nothing finished (one hour). */
 export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
@@ -29,7 +38,14 @@ export const WORKTREE_GC_RETRY_MS = 10 * 60 * 1000;
 /** Most removals one driver-scheduled sweep performs; the rest wait for the next. */
 export const WORKTREE_GC_MAX_REMOVALS = 20;
 /** The longest a sweep may run: past it no new project or removal batch starts, and the driver stops waiting. */
-export const WORKTREE_GC_DEADLINE_MS = 120_000;
+export const WORKTREE_GC_DEADLINE_MS = 45_000;
+/** Most gate-job directories one driver-scheduled sweep removes (they are small; the bound keeps the host call short). */
+export const GATE_JOB_GC_MAX_REMOVALS = 200;
+/**
+ * The hosts whose clones the automatic orphan pass scans: the lane host only. Runs recorded on the retired midnight
+ * host are never judged here (only the manual `worktrees orphans` command reaches that clone).
+ */
+export const ORPHAN_SWEEP_HOST_NAMES: readonly string[] = ['solstice'];
 
 /** The summary of one sweep: counts and codes only, never a path. */
 export interface WorktreeGcSummary {
@@ -44,6 +60,17 @@ export interface WorktreeGcSummary {
         readonly journalFailed: number;
         /** True when the removal bound stopped the scan: more may remain. */
         readonly capped: boolean;
+        /** Null when the scan reached the end of the run list; otherwise the last run id evaluated (the next scan resumes after it). */
+        readonly nextCursor?: string | null;
+        /** Refusals by typed reason code: counts only. */
+        readonly refusedByCode?: Readonly<Record<string, number>>;
+        /**
+         * Why runs were skipped, by typed reason code: counts only. Runs passed over because the refused-run memo
+         * named them are NOT in here (they are never evaluated); they are `memoSkipped`.
+         */
+        readonly skippedByReason?: Readonly<Record<string, number>>;
+        /** Runs the scan passed over because an earlier sweep's refusal is still memoised (WORKTREE_GC_REFUSED_MEMO_MS). */
+        readonly memoSkipped?: number;
       }
     | { readonly outcome: 'refused' | 'unknown'; readonly reason: string };
   /** The reaper's report of idle worktrees no live run owns; null when the reaper is off. */
@@ -53,6 +80,38 @@ export interface WorktreeGcSummary {
     readonly repaired: number;
     readonly unknown: number;
   } | null;
+  /**
+   * The orphan pass: registered worktrees no run, live attempt or reservation owns (the same classification and
+   * safety checks as `conductor worktrees orphans`). `null` when it did not run (reaper off, deadline, lease lost,
+   * not configured); counts only, never a path.
+   */
+  readonly orphanWorktrees?: {
+    readonly outcome: 'completed';
+    readonly registered: number;
+    readonly liveReferenced: number;
+    readonly eligible: number;
+    readonly removed: number;
+    readonly refused: number;
+    readonly unknown: number;
+    readonly capped: boolean;
+  } | { readonly outcome: 'unknown'; readonly reason: string } | null;
+  /**
+   * The detached gate-job directory sweep: counts only. `null` when it did not run (deadline, lease lost);
+   * `unknown` carries a code. A dry run counts what it would remove.
+   */
+  readonly gateJobs:
+    | {
+        readonly outcome: 'swept';
+        readonly removed: number;
+        readonly keptLive: number;
+        readonly keptYoung: number;
+        readonly keptNoExit: number;
+        readonly refused: number;
+        readonly hostsFailed: number;
+        readonly capped: boolean;
+      }
+    | { readonly outcome: 'unknown'; readonly reason: string }
+    | null;
   /** True when this sweep wants an early retry (capped, refused or failed). */
   readonly retrySoon: boolean;
   /** The runs this sweep's terminal pass refused (kept), for the next sweep to skip. */
@@ -88,8 +147,27 @@ export interface WorktreeGcInput {
   readonly skipRunIds?: readonly string[];
   /** Registers an outbound call that may outlive its timeout, so the gate waits for it. */
   readonly hold?: (underlying: Promise<unknown>) => void;
+  /** Extends the sweep's lease before each removal batch; false (lease gone) stops all removals. */
+  readonly renew?: () => Promise<boolean>;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
+  /** Resume the terminal-run scan after this run id (the previous sweep's `nextCursor`); absent starts from the beginning. */
+  readonly cursor?: string | null;
+}
+
+/** The share of a bounded sweep's remaining time held back for the idle-worktree pass. */
+export const WORKTREE_GC_IDLE_RESERVE_FRACTION = 0.3;
+/** A bounded sweep stops starting runs this long before its deadline, so it can report and persist. */
+export const WORKTREE_GC_PRE_DEADLINE_MS = 5_000;
+
+/** Count refusals by reason code; an unexpected code shape is counted as `other`. */
+function countRefusals(entries: readonly { readonly reason: string }[]): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const code = /^[A-Za-z0-9 _-]{1,40}$/.test(entry.reason) ? entry.reason : 'other';
+    counts.set(code, (counts.get(code) ?? 0) + 1);
+  }
+  return Object.fromEntries(counts);
 }
 
 /** True when a pass result shows any run entering or repairing into a terminal state. */
@@ -138,23 +216,41 @@ async function withTimeout<T>(
   }
 }
 
+/** A short code for what threw: the call timeout, or the error's name; never its message. */
+export function sweepErrorCode(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message === 'worktree gc call timed out' ? 'timeout' : error.name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'error';
+  }
+  return 'non-error';
+}
+
 /** One sweep: terminal runs first, then the idle-worktree report/repair. Never throws. */
 export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGcSummary> {
   const { runtime, reaper, nowIso, dryRun } = input;
   let runWorktrees: WorktreeGcSummary['runWorktrees'];
   let capped = false;
   let refusedRunIds: readonly string[] = [];
+  if (input.renew !== undefined && !(await input.renew())) {
+    return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, orphanWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] };
+  }
+  // The idle pass gets its own share of a bounded sweep, so a long run backlog
+  // can never leave it with no time at all.
+  const runDeadlineAtMs =
+    input.deadlineAtMs !== undefined && reaper.enabled
+      ? input.deadlineAtMs - Math.floor(Math.max(0, input.deadlineAtMs - Date.now()) * WORKTREE_GC_IDLE_RESERVE_FRACTION)
+      : input.deadlineAtMs;
   try {
     const result = await withTimeout(runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
       dryRun,
       nowIso,
       ...(input.maxRemovals !== undefined ? { maxRemovals: input.maxRemovals } : {}),
-      ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+      ...(runDeadlineAtMs !== undefined ? { deadlineAtMs: runDeadlineAtMs } : {}),
       ...(input.skipRunIds !== undefined && input.skipRunIds.length > 0 ? { skipRunIds: input.skipRunIds } : {}),
+      ...(typeof input.cursor === 'string' ? { cursor: input.cursor } : {}),
     }),
-      input.deadlineAtMs === undefined
-        ? WORKTREE_GC_CALL_TIMEOUT_MS * 20
-        : Math.max(1_000, input.deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS),
+      runDeadlineAtMs === undefined
+        ? WORKTREE_GC_CALL_TIMEOUT_MS * 240
+        : Math.max(1_000, runDeadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS),
       input.hold,
     );
     if (result.outcome === 'reaped') {
@@ -168,23 +264,28 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
         skipped: result.skipped.length,
         journalFailed: result.journalFailed.length,
         capped,
+        nextCursor: typeof result.nextCursor === 'string' ? result.nextCursor : null,
+        refusedByCode: countRefusals(result.refused),
+        skippedByReason: countRefusals(result.skipped),
+        memoSkipped: typeof result.memoSkipped === 'number' ? result.memoSkipped : 0,
       };
     } else {
       runWorktrees = { outcome: result.outcome, reason: result.reason };
     }
-  } catch {
-    runWorktrees = { outcome: 'unknown', reason: 'sweep-threw' };
+  } catch (error) {
+    // GC1: the cause is kept as a code (never the message text, which may carry a path).
+    runWorktrees = { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
   }
 
   let idleWorktrees: WorktreeGcSummary['idleWorktrees'] = null;
   const removedSoFar = runWorktrees.outcome === 'reaped' ? runWorktrees.removed : 0;
   const remaining =
     input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - removedSoFar);
-  if (reaper.enabled && runWorktrees.outcome === 'unknown' && runWorktrees.reason === 'sweep-threw') {
+  if (reaper.enabled && runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) {
     // The terminal reap may still be running (timed out): the idle pass could touch the same worktree.
     idleWorktrees = null;
   } else if (reaper.enabled && (remaining === undefined || remaining > 0)) {
-    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold);
+    idleWorktrees = await sweepIdleWorktrees(runtime, reaper, nowIso, dryRun, remaining, input.deadlineAtMs, input.hold, input.renew);
     if (remaining !== undefined && (idleWorktrees.repaired + (dryRun ? idleWorktrees.reported : 0)) >= remaining) {
       capped = true;
     }
@@ -192,13 +293,129 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     // The bound was spent by the terminal-run pass: the idle pass waits for the next sweep.
     capped = true;
   }
+  // The orphan pass: worktrees no run owns, under the same removal bound as the passes above.
+  let orphanWorktrees: NonNullable<WorktreeGcSummary['orphanWorktrees']> | null = null;
+  const removedByIdle = idleWorktrees === null ? 0 : idleWorktrees.repaired;
+  const orphanRemaining = remaining === undefined ? undefined : Math.max(0, remaining - removedByIdle);
+  if (
+    reaper.enabled &&
+    !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
+    (orphanRemaining === undefined || orphanRemaining > 0) &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    orphanWorktrees = await sweepOrphanWorktrees(runtime, nowIso, dryRun, orphanRemaining, input.deadlineAtMs, input.hold, input.renew);
+    if (orphanWorktrees !== null && orphanWorktrees.outcome === 'completed' && orphanWorktrees.capped) {
+      capped = true;
+    }
+  } else if (reaper.enabled && orphanRemaining !== undefined && orphanRemaining === 0) {
+    capped = true;
+  }
+  // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
+  let gateJobs: WorktreeGcSummary['gateJobs'] = null;
+  // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
+  // composition that never configured one, makes no host call from this sweep.
+  if (
+    reaper.enabled &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : GATE_JOB_GC_MAX_REMOVALS, input.hold, input.renew);
+  }
   const retrySoon =
     capped ||
+    (gateJobs !== null && gateJobs.outcome === 'swept' && gateJobs.capped) ||
     (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) ||
     runWorktrees.outcome !== 'reaped' ||
     runWorktrees.journalFailed > 0 ||
-    (idleWorktrees !== null && idleWorktrees.unknown > 0);
-  return { dryRun, runWorktrees, idleWorktrees, retrySoon, refusedRunIds };
+    // The scan stopped early (budget or bound): more runs are waiting after the cursor.
+    (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
+    (idleWorktrees !== null && idleWorktrees.unknown > 0) ||
+    (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown');
+  return { dryRun, runWorktrees, idleWorktrees, orphanWorktrees, gateJobs, retrySoon, refusedRunIds };
+}
+
+async function sweepOrphanWorktrees(
+  runtime: FleetCliRuntime,
+  nowIso: string,
+  dryRun: boolean,
+  maxRemovals: number | undefined,
+  deadlineAtMs: number | undefined,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
+): Promise<NonNullable<WorktreeGcSummary['orphanWorktrees']> | null> {
+  const port = (runtime.conductor as { readonly reapOrphanWorktrees?: { readonly reapOrphanWorktrees?: unknown } }).reapOrphanWorktrees;
+  if (port === undefined || typeof port.reapOrphanWorktrees !== 'function') {
+    return null;
+  }
+  try {
+    const result = await withTimeout(
+      runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
+        dryRun,
+        nowIso,
+        hostNames: ORPHAN_SWEEP_HOST_NAMES,
+        // The use case bounds a pass to 1..1000 removals; a spent bound never reaches here.
+        ...(maxRemovals !== undefined ? { maxRemovals: Math.min(1000, Math.max(1, maxRemovals)) } : {}),
+        ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
+        ...(renew !== undefined ? { renew } : {}),
+      }),
+      deadlineAtMs === undefined ? WORKTREE_GC_CALL_TIMEOUT_MS * 240 : Math.max(1_000, deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS * 6),
+      hold,
+    );
+    if (result.outcome !== 'completed') {
+      return { outcome: 'unknown', reason: result.outcome === 'unknown' ? result.reason : result.reason };
+    }
+    return {
+      outcome: 'completed',
+      registered: result.counts.registered,
+      liveReferenced: result.counts.liveReferenced,
+      eligible: result.counts.eligible,
+      removed: result.counts.removed,
+      refused: result.counts.refused,
+      unknown: result.counts.unknown,
+      capped: result.capped,
+    };
+  } catch (error) {
+    return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
+  }
+}
+
+async function sweepGateJobDirs(
+  runtime: FleetCliRuntime,
+  reaper: ResolvedConductorReaperPolicy,
+  dryRun: boolean,
+  maxRemovals: number,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
+): Promise<NonNullable<WorktreeGcSummary['gateJobs']>> {
+  try {
+    const result = await withTimeout(
+      runtime.conductor.sweepGateJobs.sweep({
+        retentionDays: reaper.worktrees.gateJobRetentionDays,
+        maxRemovals,
+        dryRun,
+        timeoutMs: WORKTREE_GC_CALL_TIMEOUT_MS,
+        ...(renew === undefined ? {} : { keepGoing: renew }),
+      }),
+      WORKTREE_GC_CALL_TIMEOUT_MS * 6,
+      hold,
+    );
+    if (result.outcome !== 'swept') {
+      return { outcome: 'unknown', reason: result.reason };
+    }
+    return {
+      outcome: 'swept',
+      removed: result.removed,
+      keptLive: result.keptLive,
+      keptYoung: result.keptYoung,
+      keptNoExit: result.keptNoExit,
+      refused: result.refused,
+      hostsFailed: result.hostsFailed,
+      capped: result.capped,
+    };
+  } catch (error) {
+    return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
+  }
 }
 
 async function sweepIdleWorktrees(
@@ -209,6 +426,7 @@ async function sweepIdleWorktrees(
   remaining: number | undefined,
   deadlineAtMs: number | undefined,
   hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
 ): Promise<NonNullable<WorktreeGcSummary['idleWorktrees']>> {
   const totals = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
   let profiles: readonly { readonly projectId: string }[] = [];
@@ -233,6 +451,10 @@ async function sweepIdleWorktrees(
       break;
     }
     if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+      totals.unknown += 1;
+      break;
+    }
+    if (renew !== undefined && !(await renew())) {
       totals.unknown += 1;
       break;
     }
@@ -296,26 +518,226 @@ export class WorktreeGcGate {
     private readonly intervalMs: number = WORKTREE_GC_INTERVAL_MS,
     private readonly terminalSpacingMs: number = WORKTREE_GC_TERMINAL_SPACING_MS,
     private readonly retryMs: number = WORKTREE_GC_RETRY_MS,
-  ) {}
+    private readonly store?: WorktreeGcScheduleStore,
+  ) {
+    // GC1: every driver pass is a fresh process, so the schedule is read back from the store.
+    let saved: WorktreeGcSchedule | null = null;
+    try {
+      saved = store?.load() ?? null;
+    } catch {
+      this.unreadable = true; // fail closed: no sweep until the state can be read
+    }
+    if (saved !== null) {
+      this.nextDueMs = saved.nextDueMs;
+      this.lastRunMs = saved.lastRunMs;
+      this.runningUntilMs = saved.runningUntilMs;
+      this.cursor = saved.cursor ?? null;
+      this.refusedMemo = { ...(saved.refusedMemo ?? {}) };
+    }
+  }
 
-  due(nowMs: number, terminal: boolean): boolean {
-    if (this.inFlight) {
+  /** The last run id the previous scan evaluated; null starts from the beginning. */
+  private cursor: string | null = null;
+  /** Refused run ids with the epoch ms until which they are skipped (persisted, so each pass's fresh process keeps it). */
+  private refusedMemo: Record<string, number> = {};
+
+  private unreadable = false;
+  private claimedEver = false;
+  private runningUntilMs = 0;
+  private readonly token = randomBytes(12).toString('hex');
+  private owns = false;
+
+  /**
+   * Claim a due sweep ATOMICALLY across processes (the store's lock): the
+   * answer is why not (`lock`: another sweep holds the lease or the lock
+   * could not be taken; `not-due`; `state-unwritable`: the claim could not be
+   * recorded, so no sweep runs), or null with the lease taken under this
+   * gate's owner token. `force` skips the not-due check only, never the lease.
+   * Without a store this is the in-memory check.
+   */
+  async claim(
+    nowMs: number,
+    terminal: boolean,
+    leaseMs: number,
+    force = false,
+  ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
+    const store = this.store;
+    if (store === undefined) {
+      const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
+      if (reason === null) {
+        this.takeLease(nowMs, leaseMs);
+      }
+      return reason;
+    }
+    if (this.unreadable && !(await this.recheck(store))) {
+      return 'state-unreadable';
+    }
+    try {
+      return await store.update((current) => {
+        this.unreadable = false; // the store just read it successfully (an unreadable one threw before this)
+        if (current !== null) {
+          this.nextDueMs = current.nextDueMs;
+          this.lastRunMs = current.lastRunMs;
+          this.runningUntilMs = current.runningUntilMs;
+          this.cursor = current.cursor ?? null;
+          this.refusedMemo = { ...(current.refusedMemo ?? {}) };
+        } else {
+          this.runningUntilMs = 0;
+        }
+        if (this.inFlight || nowMs < this.runningUntilMs) {
+          return { next: null, result: 'lock' as const };
+        }
+        if (!force && this.notDueReason(nowMs, terminal) !== null) {
+          return { next: null, result: 'not-due' as const };
+        }
+        this.takeLease(nowMs, leaseMs);
+        return { next: this.snapshot(), result: null };
+      });
+    } catch (error) {
+      this.owns = false;
+      if (error instanceof WorktreeGcStateUnreadableError) {
+        return 'state-unreadable';
+      }
+      return error instanceof FileLockTimeoutError ? 'lock' : 'state-unwritable';
+    }
+  }
+
+  /** True once the stored schedule can be read again (the constructor's read failed). */
+  private async recheck(store: WorktreeGcScheduleStore): Promise<boolean> {
+    try {
+      store.load();
+      return true;
+    } catch {
       return false;
     }
-    if (terminal) {
-      return nowMs >= Math.min(this.nextDueMs, this.lastRunMs + this.terminalSpacingMs);
+  }
+
+  private takeLease(nowMs: number, leaseMs: number): void {
+    this.runningUntilMs = nowMs + leaseMs;
+    this.lastRunMs = nowMs;
+    this.nextDueMs = nowMs + this.intervalMs;
+    this.owns = true;
+    this.claimedEver = true;
+  }
+
+  private snapshot(): WorktreeGcSchedule {
+    return {
+      nextDueMs: this.nextDueMs,
+      lastRunMs: this.lastRunMs,
+      runningUntilMs: this.runningUntilMs,
+      ownerToken: this.owns ? this.token : '',
+      ...(this.cursor !== null ? { cursor: this.cursor } : {}),
+      ...(Object.keys(this.refusedMemo).length > 0 ? { refusedMemo: this.refusedMemo } : {}),
+    };
+  }
+
+  /** Where the next bounded scan resumes: the last run id the previous one evaluated, or null for the start. */
+  currentCursor(): string | null {
+    return this.cursor;
+  }
+
+  /** Fold one sweep's progress into the gate's cursor and refused memo (in memory; the caller persists). */
+  private applyProgress(nowMs: number, nextCursor: string | null, refusedRunIds: readonly string[]): void {
+    this.cursor = nextCursor;
+    const live = Object.entries(this.refusedMemo).filter(([, expiry]) => expiry > nowMs);
+    const memo: Record<string, number> = Object.fromEntries(live);
+    for (const runId of refusedRunIds) {
+      if (Object.keys(memo).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+        break;
+      }
+      memo[runId] ??= nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
     }
-    return nowMs >= this.nextDueMs;
+    this.refusedMemo = memo;
+  }
+
+  /**
+   * Record one batch's progress under the held lease (compare-and-swap on this
+   * gate's owner token): a gate that lost the lease records nothing.
+   */
+  async recordProgress(nowMs: number, nextCursor: string | null, refusedRunIds: readonly string[]): Promise<void> {
+    if (this.store === undefined) {
+      this.applyProgress(nowMs, nextCursor, refusedRunIds);
+      return;
+    }
+    try {
+      await this.store.update((current) => {
+        if (current === null || current.ownerToken !== this.token || current.runningUntilMs <= nowMs) {
+          return { next: null, result: undefined };
+        }
+        this.applyProgress(nowMs, nextCursor, refusedRunIds);
+        return { next: { ...this.snapshot(), runningUntilMs: current.runningUntilMs }, result: undefined };
+      });
+    } catch {
+      // a store failure never reaches the sweep
+    }
+  }
+
+  /**
+   * Extend this gate's lease before more work; false when the lease is gone,
+   * expired or another owner's (the sweep must then stop removing).
+   */
+  async renew(nowMs: number, leaseMs: number): Promise<boolean> {
+    if (this.store === undefined) {
+      return this.owns;
+    }
+    try {
+      return await this.store.update((current) => {
+        if (current === null || current.ownerToken !== this.token || current.runningUntilMs <= nowMs) {
+          return { next: null, result: false };
+        }
+        this.runningUntilMs = nowMs + leaseMs;
+        return { next: { ...current, runningUntilMs: this.runningUntilMs }, result: true };
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ends the lease a `claim` took; compare-and-swap on the owner token, so a late release never erases a newer lease. */
+  async release(): Promise<void> {
+    this.runningUntilMs = 0;
+    this.owns = false;
+    await this.persist();
+  }
+
+  /** Why a sweep is not starting now, or null when one is due. */
+  notDueReason(nowMs: number, terminal: boolean): 'lock' | 'not-due' | null {
+    if (this.inFlight) {
+      return 'lock';
+    }
+    const due = terminal
+      ? nowMs >= Math.min(this.nextDueMs, this.lastRunMs + this.terminalSpacingMs)
+      : nowMs >= this.nextDueMs;
+    return due ? null : 'not-due';
+  }
+
+  due(nowMs: number, terminal: boolean): boolean {
+    return this.notDueReason(nowMs, terminal) === null;
+  }
+
+  /** Write this gate's schedule, unless another owner holds the lease (compare-and-swap on the token). */
+  private async persist(): Promise<void> {
+    try {
+      await this.store?.update((current) => {
+        // Only the current owner writes; a gate that has claimed before and no longer owns the schedule writes nothing.
+        if (current !== null && current.ownerToken !== this.token && (current.ownerToken !== '' || this.claimedEver)) {
+          return { next: null, result: undefined };
+        }
+        return { next: this.snapshot(), result: undefined };
+      });
+    } catch {
+      // a store failure never reaches the driver
+    }
   }
 
   private lastRunMs = Number.NEGATIVE_INFINITY;
 
-  private skipIds: ReadonlySet<string> = new Set();
-  private skipUntilMs = 0;
-
-  /** The runs the last sweep refused, while the memo is fresh. */
+  /** The runs earlier sweeps refused, while their memo entries are fresh (at most 4096). */
   skipList(nowMs: number): readonly string[] {
-    return nowMs < this.skipUntilMs ? [...this.skipIds] : [];
+    return Object.entries(this.refusedMemo)
+      .filter(([, expiry]) => expiry > nowMs)
+      .map(([runId]) => runId)
+      .slice(0, WORKTREE_GC_MAX_MEMO_ENTRIES);
   }
 
   /**
@@ -331,6 +753,7 @@ export class WorktreeGcGate {
       deadlineAtMs: number,
       skipRunIds: readonly string[],
       hold: (underlying: Promise<unknown>) => void,
+      cursor: string | null,
     ) => Promise<WorktreeGcSummary>,
     onDone: (summary: WorktreeGcSummary | null) => void,
   ): void {
@@ -338,17 +761,10 @@ export class WorktreeGcGate {
       return;
     }
     const skip = this.skipList(nowMs);
-    void this.run(nowMs, deadlineMs, (deadlineAtMs, hold) => sweep(deadlineAtMs, skip, hold)).then(
+    const cursor = this.cursor;
+    void this.run(nowMs, deadlineMs, (deadlineAtMs, hold) => sweep(deadlineAtMs, skip, hold, cursor)).then(
       (summary) => {
         try {
-          if (summary !== null) {
-            // Skipped ids stay skipped until the memo expires; new refusals join it.
-            const fresh = nowMs < this.skipUntilMs;
-            this.skipIds = new Set([...(fresh ? this.skipIds : []), ...summary.refusedRunIds].slice(0, 4096));
-            if (!fresh) {
-              this.skipUntilMs = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
-            }
-          }
           onDone(summary);
         } catch {
           // a reporting failure never reaches the driver
@@ -370,18 +786,31 @@ export class WorktreeGcGate {
     this.inFlight = true;
     this.lastRunMs = nowMs;
     this.nextDueMs = nowMs + this.intervalMs;
+    if (this.store !== undefined) {
+      await this.persist();
+    }
     const held: Promise<unknown>[] = [];
     const work = Promise.resolve()
-      .then(() => sweep(Date.now() + deadlineMs, (p) => held.push(p)))
+      // The sweep stops starting runs a little before the gate stops waiting, so it can report and persist.
+      .then(() => sweep(Date.now() + (deadlineMs > WORKTREE_GC_PRE_DEADLINE_MS ? deadlineMs - WORKTREE_GC_PRE_DEADLINE_MS : deadlineMs), (p) => held.push(p)))
       .then(
-      (summary) => {
+      async (summary) => {
+        // Settled below with the lease state: the cursor and the refused memo ride the same write.
+        // A sweep that could not scan leaves the cursor where it was.
+        this.applyProgress(
+          nowMs,
+          summary.runWorktrees.outcome === 'reaped' ? (summary.runWorktrees.nextCursor ?? null) : this.cursor,
+          summary.refusedRunIds,
+        );
         if (summary.retrySoon) {
           this.nextDueMs = nowMs + this.retryMs;
+          await this.persist();
         }
         return summary;
       },
-      () => {
+      async () => {
         this.nextDueMs = nowMs + this.retryMs;
+        await this.persist();
         return null;
       },
     );
@@ -392,11 +821,18 @@ export class WorktreeGcGate {
     const settled = work.then(async (summary) => {
       await Promise.allSettled(held);
       this.inFlight = false;
+      this.runningUntilMs = 0;
+      this.owns = false;
+      await this.persist();
       return summary;
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), deadlineMs);
+      timer = setTimeout(() => {
+        // GC1: a sweep that ran into its deadline is retried at the retry spacing, not an hour later.
+        this.nextDueMs = Math.min(this.nextDueMs, nowMs + this.retryMs);
+        void this.persist().then(() => resolve(null));
+      }, deadlineMs);
     });
     try {
       return await Promise.race([settled, deadline]);
@@ -420,6 +856,175 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     r.refused > 0 ||
     r.journalFailed > 0 ||
     summary.retrySoon ||
-    (idle !== null && (idle.repaired > 0 || idle.unknown > 0))
+    (summary.gateJobs?.outcome === 'swept' && (summary.gateJobs.removed > 0 || summary.gateJobs.refused > 0)) ||
+    (summary.gateJobs?.outcome === 'unknown') ||
+    (idle !== null && (idle.repaired > 0 || idle.unknown > 0)) ||
+    (summary.orphanWorktrees?.outcome === 'completed' && (summary.orphanWorktrees.removed > 0 || summary.orphanWorktrees.refused > 0)) ||
+    summary.orphanWorktrees?.outcome === 'unknown'
   );
+}
+
+/** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
+export type WorktreeGcDecision =
+  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' | 'state-unreadable' }
+  | { readonly decision: 'deadline' }
+  | { readonly decision: 'failed' }
+  | {
+      readonly decision: 'ran';
+      readonly removed: number;
+      readonly skipped: number;
+      readonly refused: number;
+      readonly capped: boolean;
+      readonly idle: 'disabled' | 'not-run' | { readonly repaired: number; readonly unknown: number };
+      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean } | { readonly unknown: string };
+      readonly problem?: string;
+      readonly refusedByCode?: Readonly<Record<string, number>>;
+      readonly skippedByReason?: Readonly<Record<string, number>>;
+      readonly memoSkipped?: number;
+      readonly orphans?: { readonly removed: number; readonly eligible: number; readonly refused: number; readonly unknown: number; readonly capped: boolean } | { readonly unknown: string };
+    };
+
+/** The decision record of a finished sweep (counts and codes only). */
+export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabled = true): WorktreeGcDecision {
+  if (summary === null) {
+    return { decision: 'deadline' };
+  }
+  const r = summary.runWorktrees;
+  const idle =
+    summary.idleWorktrees === null
+      ? reaperEnabled
+        ? ('not-run' as const)
+        : ('disabled' as const)
+      : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
+  const o = summary.orphanWorktrees ?? null;
+  const orphans =
+    o === null
+      ? {}
+      : { orphans: o.outcome === 'unknown' ? { unknown: o.reason } : { removed: o.removed, eligible: o.eligible, refused: o.refused, unknown: o.unknown, capped: o.capped } };
+  const g = summary.gateJobs ?? null;
+  const gateJobs: Extract<WorktreeGcDecision, { decision: 'ran' }>['gateJobs'] =
+    g === null
+      ? 'not-run'
+      : g.outcome === 'unknown'
+        ? { unknown: g.reason }
+        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
+  if (r.outcome !== 'reaped') {
+    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason, ...orphans };
+  }
+  return {
+    decision: 'ran',
+    removed: r.removed,
+    skipped: r.skipped,
+    refused: r.refused,
+    capped: r.capped,
+    idle,
+    refusedByCode: r.refusedByCode ?? {},
+    ...(r.skippedByReason !== undefined ? { skippedByReason: r.skippedByReason } : {}),
+    ...(r.memoSkipped !== undefined ? { memoSkipped: r.memoSkipped } : {}),
+    ...orphans,
+    gateJobs,
+  };
+}
+
+function addCounts(
+  a: Readonly<Record<string, number>> | undefined,
+  b: Readonly<Record<string, number>> | undefined,
+): Record<string, number> {
+  // A Map keeps codes such as `constructor` and `__proto__` plain keys, never inherited members.
+  const sum = new Map<string, number>(Object.entries(a ?? {}));
+  for (const [code, n] of Object.entries(b ?? {})) {
+    sum.set(code, (sum.get(code) ?? 0) + n);
+  }
+  return Object.fromEntries(sum);
+}
+
+/** Merge the summaries of successive batches of one manual sweep (counts add; the last idle report and retry flag stand). */
+function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary): WorktreeGcSummary {
+  if (total === null) {
+    return next;
+  }
+  const a = total.runWorktrees;
+  const b = next.runWorktrees;
+  const runWorktrees: WorktreeGcSummary['runWorktrees'] =
+    a.outcome === 'reaped' && b.outcome === 'reaped'
+      ? {
+          outcome: 'reaped',
+          removed: a.removed + b.removed,
+          alreadyRemoved: a.alreadyRemoved + b.alreadyRemoved,
+          refused: a.refused + b.refused,
+          skipped: Math.max(a.skipped, b.skipped),
+          journalFailed: a.journalFailed + b.journalFailed,
+          capped: b.capped,
+          nextCursor: b.nextCursor ?? null,
+          refusedByCode: addCounts(a.refusedByCode, b.refusedByCode),
+          // Each batch scans a later slice of the run list (the cursor), so these add.
+          skippedByReason: addCounts(a.skippedByReason, b.skippedByReason),
+          memoSkipped: (a.memoSkipped ?? 0) + (b.memoSkipped ?? 0),
+        }
+      : a.outcome === 'reaped'
+        ? a // a later batch that could not run (lease lost) never erases what the earlier ones removed
+        : b;
+  return {
+    dryRun: next.dryRun,
+    runWorktrees,
+    idleWorktrees: next.idleWorktrees,
+    orphanWorktrees: next.orphanWorktrees ?? total.orphanWorktrees ?? null,
+    gateJobs: next.gateJobs ?? total.gateJobs ?? null,
+    retrySoon: next.retrySoon,
+    refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
+  };
+}
+
+/** The longest one manual batch runs, and the lease each batch is renewed for (batch budget plus one call timeout). */
+export const WORKTREE_GC_MANUAL_BATCH_MS = 120_000;
+
+/**
+ * A live manual sweep in bounded batches: the lease is renewed before every
+ * batch (and lasts only one batch plus a call timeout), and the loop stops
+ * the moment the lease is gone, so a long backlog never outlives its lease.
+ */
+export async function sweepInBatches(input: {
+  readonly runtime: FleetCliRuntime;
+  readonly reaper: ResolvedConductorReaperPolicy;
+  readonly nowIso: () => string;
+  readonly gate: WorktreeGcGate;
+  readonly maxBatches?: number;
+}): Promise<WorktreeGcSummary> {
+  const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
+  let total: WorktreeGcSummary | null = null;
+  let leaseLost = false;
+  // Resume where the last sweep stopped, and keep skipping what it refused.
+  let cursor: string | null = input.gate.currentCursor();
+  const memoSkips = input.gate.skipList(Date.parse(input.nowIso()));
+  for (let batch = 0; batch < (input.maxBatches ?? 1000); batch += 1) {
+    const summary: WorktreeGcSummary = await sweepWorktrees({
+      runtime: input.runtime,
+      reaper: input.reaper,
+      nowIso: input.nowIso(),
+      dryRun: false,
+      maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+      deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
+      skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
+      cursor,
+      renew: async () => {
+        const ok = await input.gate.renew(Date.parse(input.nowIso()), leaseMs);
+        leaseLost = !ok;
+        return ok;
+      },
+    });
+    total = mergeBatches(total, summary);
+    const reaped = summary.runWorktrees;
+    if (leaseLost || reaped.outcome !== 'reaped') {
+      break;
+    }
+    // The scan position is kept after every batch, so an interrupted sweep resumes there.
+    const next = typeof reaped.nextCursor === 'string' ? reaped.nextCursor : null;
+    await input.gate.recordProgress(Date.parse(input.nowIso()), next, summary.refusedRunIds);
+    // Stop at the end of the run list (null or absent) and when a batch made no progress.
+    if (next === null || next === cursor) {
+      break;
+    }
+    cursor = next;
+  }
+  return total as WorktreeGcSummary;
 }

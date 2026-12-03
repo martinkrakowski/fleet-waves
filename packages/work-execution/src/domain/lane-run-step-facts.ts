@@ -42,6 +42,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'pushed', 'forge-refused', 'forge-ambiguous', 'grant-refused', 'merged', 'merge-not-merged', 'merge-waiting',
   'merge-off', 'notice-recorded', 'notice-refused', 'no-in-scope-findings',
   'gate-congested', // KF-30c2: a gate run that exhausted the gate-slot wait limit; the conductor may retry it
+  'gate-run-refused', // GC2: an explicit gate run was refused before anything ran; not an unknown read, never a retry
   'gate-unknown-retried', // GU1: the final `overtaken` result written on an ambiguous gate key when a retry key starts
   'premerge-success', 'premerge-failure', 'premerge-overtaken', // KS7a-2: the merge hold's `premerge` commit status
   // KS7b: the `merge-enqueue` step's final results. The detail of `merge-dropped` / `merge-held` names the
@@ -294,7 +295,7 @@ export function laneRunGateCongestion(
  */
 export function laneRunGateUnknown(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, head12: string | null,
-): { readonly retry: number; readonly operatorAbandoned: boolean } | null {
+): { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null {
   if (head12 === null) {
     return null;
   }
@@ -306,8 +307,23 @@ export function laneRunGateUnknown(
   if (result === null) {
     return null;
   }
-  if (result.reasonCode === 'gate-passed' || result.reasonCode === 'gate-failed' || result.reasonCode === 'gate-congested') {
+  if (
+    result.reasonCode === 'gate-passed' || result.reasonCode === 'gate-failed' ||
+    result.reasonCode === 'gate-congested'
+  ) {
     return null;
+  }
+  // GC2: a refused run (`gate-run-refused`) is flagged so the decider parks it
+  // instead of minting a retry (it never counts as an unknown read).
+  if (result.reasonCode === 'gate-run-refused') {
+    // An operator resume recorded after the refusal grants one more gate run
+    // (as an abandoned unknown does); until then the refusal parks the run.
+    const resumed = entries.slice(entries.indexOf(result) + 1).some(
+      (entry) => entry.kind === 'result' && entry.reasonCode === 'resumed',
+    );
+    return resumed
+      ? { retry: latest.retry, operatorAbandoned: true }
+      : { retry: latest.retry, operatorAbandoned: false, refused: true };
   }
   return { retry: latest.retry, operatorAbandoned: result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE };
 }

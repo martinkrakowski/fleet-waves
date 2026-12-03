@@ -83,6 +83,7 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       retentionHours: 24,
       maxRemovalsPerPass: 10,
       passBudgetSeconds: 120,
+      gateJobRetentionDays: 3,
     });
     expect(defaults.disk).toEqual({ minFreePercent: 15, clearFreePercent: 20 });
     expect(defaults.repairs['merged-worktree']).toBe(false);
@@ -102,21 +103,29 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
     expect(Object.isFrozen(resolved.reaper.repairs)).toBe(true);
   });
 
+  it('the gate-job retention defaults to 3 days and takes a bounded override', () => {
+    expect(resolveWith({ enabled: true }).worktrees.gateJobRetentionDays).toBe(3);
+    expect(resolveWith({ enabled: true, worktrees: { gateJobRetentionDays: 7 } }).worktrees.gateJobRetentionDays).toBe(7);
+  });
+
   it('defaults fill only absent fields', () => {
     expect(resolveWith({ enabled: true, worktrees: { retentionHours: 48 } }).worktrees).toEqual({
       retentionHours: 48,
       maxRemovalsPerPass: 10,
       passBudgetSeconds: 120,
+      gateJobRetentionDays: 3,
     });
     expect(resolveWith({ enabled: true, worktrees: { maxRemovalsPerPass: 20 } }).worktrees).toEqual({
       retentionHours: 24,
       maxRemovalsPerPass: 20,
       passBudgetSeconds: 120,
+      gateJobRetentionDays: 3,
     });
     expect(resolveWith({ enabled: true, worktrees: { passBudgetSeconds: 300 } }).worktrees).toEqual({
       retentionHours: 24,
       maxRemovalsPerPass: 10,
       passBudgetSeconds: 300,
+      gateJobRetentionDays: 3,
     });
     expect(resolveWith({ enabled: true, disk: { minFreePercent: 5 } }).disk).toEqual({
       minFreePercent: 5,
@@ -129,6 +138,20 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
     expect(
       resolveWith({ enabled: true, repairs: { 'merged-worktree': true } }).repairs['merged-worktree'],
     ).toBe(true);
+    // The nightly archive bundle is off until a destination is configured; retention defaults to 30 days.
+    expect(Object.isFrozen(resolveWith({ enabled: true }).archive.excludeProjects)).toBe(true);
+    expect(resolveWith({ enabled: true }).archive).toEqual({ destination: null, retentionDays: 30, excludeProjects: [] });
+    expect(
+      resolveWith({ enabled: true, archive: { destination: '/mnt/tank/archive/git-archive/<project>' } }).archive,
+    ).toEqual({ destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30, excludeProjects: [] });
+    expect(resolveWith({ enabled: true, archive: { retentionDays: 7 } }).archive).toEqual({
+      destination: null,
+      retentionDays: 7,
+      excludeProjects: [],
+    });
+    expect(
+      resolveWith({ enabled: true, archive: { excludeProjects: ['fleet-v2-midnight'] } }).archive.excludeProjects,
+    ).toEqual(['fleet-v2-midnight']);
     const all = resolveWith({
       enabled: true,
       worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
@@ -139,6 +162,7 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       retentionHours: 48,
       maxRemovalsPerPass: 20,
       passBudgetSeconds: 300,
+      gateJobRetentionDays: 3,
     });
     expect(all.disk).toEqual({ minFreePercent: 5, clearFreePercent: 30 });
     expect(all.repairs['merged-worktree']).toBe(true);
@@ -153,11 +177,11 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       {
         reaper: {
           enabled: true,
-          worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
+          worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300, gateJobRetentionDays: 7 },
           disk: { minFreePercent: 5, clearFreePercent: 30 },
           repairs: { 'merged-worktree': true },
         },
-        worktreesKeys: ['retentionHours', 'maxRemovalsPerPass', 'passBudgetSeconds'],
+        worktreesKeys: ['retentionHours', 'maxRemovalsPerPass', 'passBudgetSeconds', 'gateJobRetentionDays'],
         diskKeys: ['minFreePercent', 'clearFreePercent'],
       },
       {
@@ -232,7 +256,17 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       [{ worktrees: { passBudgetSeconds: '120' } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
       [{ worktrees: { passBudgetSeconds: 120.5 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
       [{ worktrees: { passBudgetSeconds: 0 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
+      [{ worktrees: { gateJobRetentionDays: 0 } }, 'policy.conductor.reaper.worktrees.gateJobRetentionDays: must be an integer 1..365'],
+      [{ worktrees: { gateJobRetentionDays: 366 } }, 'policy.conductor.reaper.worktrees.gateJobRetentionDays: must be an integer 1..365'],
+      [{ worktrees: { gateJobRetentionDays: 1.5 } }, 'policy.conductor.reaper.worktrees.gateJobRetentionDays: must be an integer 1..365'],
       [{ worktrees: { passBudgetSeconds: 3601 } }, 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600'],
+      [{ archive: { retentionDays: 0 } }, 'policy.conductor.reaper.archive.retentionDays: must be an integer 1..3650'],
+      [{ archive: { destination: 'relative/dir' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
+      [{ archive: { destination: '/a/../b' } }, 'policy.conductor.reaper.archive.destination: must be an absolute directory path with no ".." segment'],
+      [{ archive: { excludeProjects: 'fleet-v2-midnight' } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)'],
+      [{ archive: { excludeProjects: ['ok', '../x'] } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)'],
+      [{ archive: { excludeProjects: ['a', 'a'] } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)'],
+      [{ archive: { excludeProjects: Array.from({ length: 257 }, (_, i) => 'p' + i) } }, 'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)'],
       [{ disk: { minFreePercent: '15', clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: 15.5, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
       [{ disk: { minFreePercent: -1, clearFreePercent: 30 } }, 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100'],
@@ -340,6 +374,7 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       'retentionHours',
       'maxRemovalsPerPass',
       'passBudgetSeconds',
+      'gateJobRetentionDays',
       'minFreePercent',
       'clearFreePercent',
     ] as const;
@@ -347,6 +382,7 @@ describe('policy.conductor.reaper worktrees/disk (KWp)', () => {
       retentionHours: 'policy.conductor.reaper.worktrees.retentionHours: must be an integer 1..8760',
       maxRemovalsPerPass: 'policy.conductor.reaper.worktrees.maxRemovalsPerPass: must be an integer 1..1000',
       passBudgetSeconds: 'policy.conductor.reaper.worktrees.passBudgetSeconds: must be an integer 1..3600',
+      gateJobRetentionDays: 'policy.conductor.reaper.worktrees.gateJobRetentionDays: must be an integer 1..365',
       minFreePercent: 'policy.conductor.reaper.disk.minFreePercent: must be an integer 0..100',
       clearFreePercent: 'policy.conductor.reaper.disk.clearFreePercent: must be an integer 0..100',
     };

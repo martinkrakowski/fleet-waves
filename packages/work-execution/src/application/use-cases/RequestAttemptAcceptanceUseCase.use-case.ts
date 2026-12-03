@@ -45,6 +45,7 @@ import type {
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
@@ -1173,13 +1174,43 @@ export class RequestAttemptAcceptanceUseCase
     if (requestedRun === 'latest') {
       effectiveRun = highestStoredGateRun(resolutionEntries, id, candidateHeadSha, expected);
     } else {
-      if (requestedRun >= 1) {
+      // GC2: the run granted is the highest STORED run + 1, never the caller's
+      // lane retry index. A lane retry whose earlier gate runs were refused (so
+      // nothing was stored for them) would otherwise ask for a run whose
+      // predecessor does not exist and be refused again on every resume.
+      let grantedRun = requestedRun;
+      let continuingInFlight = false;
+      if (
+        requestedRun >= 1 &&
+        readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, requestedRun).kind === 'none'
+      ) {
+        let highestStored = -1;
+        let highestStoredIncomplete = false;
+        for (let run = Math.min(requestedRun - 1, GATE_RUN_MAX); run >= 0; run -= 1) {
+          const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
+          if (stored.kind !== 'none') {
+            highestStored = run;
+            highestStoredIncomplete = stored.kind === 'incomplete';
+            break;
+          }
+        }
+        // GRF1: an in-flight (incomplete) highest run is continued, not stepped
+        // over. The stored outcome is read under this head's own key prefix, so a
+        // run started at another head is never found here and never continued.
+        if (highestStoredIncomplete && allowPending) {
+          grantedRun = highestStored;
+          continuingInFlight = true;
+        } else {
+          grantedRun = Math.min(requestedRun, highestStored + 1);
+        }
+      }
+      if (grantedRun >= 1 && !continuingInFlight) {
         const priorRun = readStoredGateOutcome(
           resolutionEntries,
           id,
           candidateHeadSha,
           expected,
-          requestedRun - 1,
+          grantedRun - 1,
         );
         // H30: an `unknown` prior run (congested or not: a diff-check I/O
         // error, a no-exit-code timeout, an ssh failure) is transient
@@ -1197,7 +1228,7 @@ export class RequestAttemptAcceptanceUseCase
         // pass, a non-congestion unknown, nothing stored) refuses without
         // running anything.
         let failedRuns = 0;
-        for (let run = 0; run < requestedRun; run += 1) {
+        for (let run = 0; run < grantedRun; run += 1) {
           const stored = readStoredGateOutcome(resolutionEntries, id, candidateHeadSha, expected, run);
           if (stored.kind === 'completed' && stored.verdict.verdict === 'failed') {
             failedRuns += 1;
@@ -1208,20 +1239,23 @@ export class RequestAttemptAcceptanceUseCase
           (priorRun.verdict.verdict === 'unknown' ||
             (priorRun.verdict.verdict === 'failed' && failedRuns === 1));
         if (!priorEligible) {
-          return gateUnknown(
-            'Unknown: gate run ' + String(requestedRun) +
-              ' requires a stored congested, unknown or failed gate run ' + String(requestedRun - 1) +
+          // GC2: a refusal runs nothing and journals nothing; it carries a typed
+          // `refused` signal so the caller never mistakes it for an unknown
+          // gate read. Two stored failures route to the failure path.
+          return {
+            verdict: 'unknown',
+            reason:
+              'Unknown: gate run ' + String(grantedRun) +
+              ' requires a stored congested, unknown or failed gate run ' + String(grantedRun - 1) +
               ' for head ' + candidateHeadSha,
-          );
+            refused: failedRuns >= 2 ? 'failures-exhausted' : 'prior-run-ineligible',
+          };
         }
       }
-      effectiveRun = requestedRun;
+      effectiveRun = grantedRun;
     }
 
-    const gateKey =
-      effectiveRun === 0
-        ? `${id}:${candidateHeadSha}`
-        : `${id}:${candidateHeadSha}/g${effectiveRun}`;
+    const gateKey = gateJobKey(id, candidateHeadSha, effectiveRun);
     let journalInFlight = inFlightGateRuns.get(journal);
     if (journalInFlight === undefined) {
       journalInFlight = new Map<string, Promise<void>>();

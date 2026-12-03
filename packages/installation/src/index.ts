@@ -18,3 +18,4 @@ export {
   SEATS_POLICY_KEYS,
   TELEMETRY_POLICY_KEYS,
 } from './keys.js';
+export * from './config-health.js';

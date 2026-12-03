@@ -216,9 +216,14 @@ type RemoveFake = (
   request: RemoveWorktreeRequest,
 ) => Promise<RemoveWorktreeResult> | RemoveWorktreeResult;
 
-type WorkspaceFake = Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree'> & {
+type WorkspaceFake = Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree' | 'archiveWorktreeHead'> & {
   readonly inspectCalls: InspectWorktreeForRemovalRequest[];
   readonly removeCalls: RemoveWorktreeRequest[];
+  readonly archiveCalls: { writeRef: boolean; head: string; runId: string }[];
+  /** Replace to change the archive answer; the default is a published HEAD (no ref needed). */
+  archive: (writeRef: boolean) => Awaited<ReturnType<NonNullable<WorkspacePort['archiveWorktreeHead']>>>;
+  /** Call order across the fake's archive and remove calls. */
+  readonly order: string[];
 };
 
 function makeWorkspace(
@@ -227,18 +232,29 @@ function makeWorkspace(
 ): WorkspaceFake {
   const inspectCalls: InspectWorktreeForRemovalRequest[] = [];
   const removeCalls: RemoveWorktreeRequest[] = [];
-  return {
+  const order: string[] = [];
+  const fake: WorkspaceFake = {
     inspectCalls,
     removeCalls,
+    archiveCalls: [],
+    order,
+    archive: () => ({ outcome: 'published' }),
+    async archiveWorktreeHead(request) {
+      fake.archiveCalls.push({ writeRef: request.writeRef, head: request.head, runId: request.runId });
+      order.push('archive');
+      return fake.archive(request.writeRef);
+    },
     async inspectWorktreeForRemoval(request) {
       inspectCalls.push(request);
       return inspect(request);
     },
     async removeWorktree(request) {
       removeCalls.push(request);
+      order.push('remove');
       return remove(request);
     },
   };
+  return fake;
 }
 
 type AttemptArtifactFake =
@@ -458,6 +474,109 @@ function eligibleSeed(): {
     journalStates: new Map([[RUN_1, 'merged']]),
   };
 }
+
+describe('the archive rule', () => {
+  const OLD = '2026-10-20T00:00:00.000Z';
+  const withState = (state: 'merged' | 'stopped', activityIso: string) => {
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a', { state })],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts() })],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] })],
+      journalStates: new Map([[RUN_1, state]]),
+      inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ lastActivity: { iso: activityIso, unknown: false } }) }),
+    });
+    return h;
+  };
+
+  it('names the ref the archive step actually wrote in the journal, sibling included, and asks against the qualified default ref', async () => {
+    const h = withState('merged', NOW);
+    const calls: unknown[] = [];
+    const original = h.workspace!.archiveWorktreeHead!;
+    h.workspace!.archiveWorktreeHead = async (request) => {
+      calls.push(request.defaultRef);
+      await original.call(h.workspace!, request);
+      return { outcome: 'archived', ref: `refs/archive/${RUN_1}.aaaaaaaaaaaa` };
+    };
+    await reap(h, { dryRun: false, nowIso: NOW });
+    expect(calls).toEqual(['refs/remotes/origin/main']);
+    expect(JSON.stringify(h.journal)).toContain(`archived refs/archive/${RUN_1}.aaaaaaaaaaaa`);
+  });
+
+  it('refuses an archived answer that names no archive ref', async () => {
+    const h = withState('merged', NOW);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: 'refs/heads/main' });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'archive-unknown' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a dry run never calls the archive step, so it writes no ref', async () => {
+    const h = withState('merged', NOW);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: 'x' });
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(h.workspace!.archiveCalls).toEqual([]);
+  });
+
+  it('a merged run with unpublished work is archived before it is removed, and the journal says so', async () => {
+    const h = withState('merged', NOW);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: `refs/archive/${RUN_1}` });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.removed.map((e) => e.runId)).toEqual([RUN_1]);
+    expect(h.workspace!.order).toEqual(['archive', 'remove']);
+    expect(h.workspace!.archiveCalls).toEqual([{ writeRef: true, head: COMMIT, runId: RUN_1 }]);
+    expect(JSON.stringify(h.journal)).toContain(`archived refs/archive/${RUN_1}`);
+  });
+
+  it('a recently active stopped run with unpublished work is kept and nothing is written', async () => {
+    const h = withState('stopped', NOW);
+    h.workspace!.archive = (writeRef) => (writeRef ? { outcome: 'archived', ref: 'x' } : { outcome: 'unpublished' });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(h.workspace!.archiveCalls).toEqual([{ writeRef: false, head: COMMIT, runId: RUN_1 }]);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a stopped run idle for seven days is archived and removed', async () => {
+    const h = withState('stopped', OLD);
+    h.workspace!.archive = () => ({ outcome: 'archived', ref: `refs/archive/${RUN_1}` });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(h.workspace!.archiveCalls[0]!.writeRef).toBe(true);
+    expect(result.removed.map((e) => e.runId)).toEqual([RUN_1]);
+  });
+
+  it('a stopped recent run whose commits are patch-equivalent to main is removed with no ref', async () => {
+    const h = withState('stopped', NOW);
+    h.workspace!.archive = () => ({ outcome: 'patch-equivalent' });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.removed.map((e) => e.runId)).toEqual([RUN_1]);
+    expect(JSON.stringify(h.journal)).not.toContain('archived refs/archive');
+  });
+
+  it('a HEAD already on main needs no ref', async () => {
+    const h = withState('merged', NOW);
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.removed).toHaveLength(1);
+    expect(h.workspace!.archiveCalls[0]!.writeRef).toBe(true);
+  });
+
+  it('an archive failure or refusal keeps the worktree and removes nothing', async () => {
+    for (const answer of [{ outcome: 'unknown', reason: 'x' }, { outcome: 'refused', reason: 'unknown-commit' }] as const) {
+      const h = withState('merged', NOW);
+      h.workspace!.archive = () => answer;
+      const result = await reap(h, { dryRun: false, nowIso: NOW });
+      expect(result.removed).toHaveLength(0);
+      expect(result.refused).toHaveLength(1);
+      expect(h.removeCalls()).toHaveLength(0);
+    }
+  });
+
+  it('a workspace that cannot archive refuses not-configured', async () => {
+    const h = withState('merged', NOW);
+    (h.workspace as { archiveWorktreeHead?: unknown }).archiveWorktreeHead = undefined;
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+  });
+});
 
 describe('ReapLaneWorktreesUseCase', () => {
   it('removes a terminal candidate through inspect + remove, journals its branchTip, and issues no branch command', async () => {
@@ -725,6 +844,9 @@ describe('ReapLaneWorktreesUseCase', () => {
     // Runs a previous sweep refused are passed over, so they cannot starve the rest.
     const skipped = await reap(build(), { dryRun: true, skipRunIds: [RUN_1, RUN_2] });
     expect(skipped.removed.map((e) => e.runId)).toEqual([runC]);
+    // GCU4: memo skips are counted apart from the evaluated skips, so the summary can tell them apart.
+    expect(skipped.memoSkipped).toBe(2);
+    expect(dry.memoSkipped).toBeUndefined();
     // A deadline already past starts no run; a bad deadline is refused.
     const late = await reap(build(), { dryRun: true, deadlineAtMs: Date.now() - 1 });
     expect(late.removed).toHaveLength(0);

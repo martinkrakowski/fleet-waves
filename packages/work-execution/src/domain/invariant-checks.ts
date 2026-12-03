@@ -1,0 +1,793 @@
+/**
+ * Pure sentinel invariant checks (INV1..INV13). One typed snapshot of probe
+ * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
+ * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
+ * an exception. A reading that is missing, unavailable or malformed is never
+ * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
+ *
+ * Cost bound: the snapshot and thresholds are each copied once through
+ * `snapshotPlainData` with tight limits (at most 2048 nodes, 512 items per
+ * array), so every check below runs in time linear in at most 512 items.
+ */
+
+import { snapshotPlainData } from "@fleet/shared";
+import type { IsProxy, PlainDataLimits } from "@fleet/shared";
+import { isZonedIsoDateTime } from "./conductor-halt.js";
+import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
+
+export const INVARIANT_IDS = [
+  "INV1",
+  "INV2",
+  "INV3",
+  "INV4",
+  "INV5",
+  "INV6",
+  "INV7",
+  "INV8",
+  "INV9",
+  "INV10",
+  "INV11",
+  "INV12",
+  "INV13",
+] as const;
+export type InvariantId = (typeof INVARIANT_IDS)[number];
+
+export type InvariantVerdict = "ok" | "fail" | "unknown";
+
+export type InvariantRefusalReason =
+  | "invalid-clock"
+  | "invalid-thresholds"
+  | "invalid-snapshot"
+  | "probe-unavailable"
+  | "malformed-field"
+  | "hostile-input";
+
+export type InvariantProbe<T> =
+  T | { readonly unavailable: true; readonly reason?: string };
+
+export interface InvariantResult {
+  readonly id: InvariantId;
+  readonly verdict: InvariantVerdict;
+  /** At most 8 entries of at most 200 characters: ids, counts, codes, ISO times. */
+  readonly evidence: readonly string[];
+  readonly observedAt: string;
+}
+
+export interface InvariantThresholds {
+  readonly gatingStallMinutes: number;
+  readonly gatingStallMinCount: number;
+  readonly worktreeMargin: number;
+  readonly minFreeDiskGiB: Readonly<Record<string, number>>;
+  readonly creditMinUsd: number;
+  readonly seatErrorRateMax: number;
+  readonly driverRestartWindow: {
+    readonly windowMinutes: number;
+    readonly maxRestarts: number;
+  };
+  /** A driver-lease lapse shorter than this (minutes) is healthy: it lapses between `--once` passes. */
+  readonly driverLeaseLapseMinutes: number;
+  /** A seat's error rate can fail only once it has at least this many samples. */
+  readonly seatMinSample: number;
+  /** A gating run with no job counts as stalled only after this many minutes of gating. */
+  readonly missingJobGraceMinutes: number;
+  /** INV10: an active run that records no worktree counts as a phantom only after this many minutes in its state. */
+  readonly phantomRunGraceMinutes: number;
+  /** INV11: the median duration (seconds) of the last `slowPassWindow` passes above which the check fails. */
+  readonly slowPassP50Seconds: number;
+  /** INV11: any single pass in the window longer than this (seconds) fails the check. */
+  readonly slowPassMaxSeconds: number;
+  /** INV11: how many of the most recent passes the check reads. */
+  readonly slowPassWindow: number;
+}
+
+export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
+  gatingStallMinutes: 30,
+  gatingStallMinCount: 5,
+  worktreeMargin: 2,
+  minFreeDiskGiB: Object.freeze({}),
+  creditMinUsd: 5,
+  seatErrorRateMax: 0.25,
+  driverRestartWindow: Object.freeze({ windowMinutes: 60, maxRestarts: 3 }),
+  driverLeaseLapseMinutes: 15,
+  seatMinSample: 10,
+  missingJobGraceMinutes: 2,
+  phantomRunGraceMinutes: PHANTOM_GRACE_MINUTES_DEFAULT,
+  slowPassP50Seconds: 120,
+  slowPassMaxSeconds: 900,
+  slowPassWindow: 10,
+});
+
+export interface InvariantSnapshot {
+  readonly gatingStalls: InvariantProbe<
+    readonly {
+      readonly runId: string;
+      readonly gatingSinceIso: string;
+      readonly jobPresent: boolean;
+    }[]
+  >;
+  readonly worktreeCapacity: InvariantProbe<{
+    readonly available: number;
+    readonly active: number;
+  }>;
+  readonly diskFreeGiB: InvariantProbe<
+    readonly { readonly root: string; readonly freeGiB: number }[]
+  >;
+  readonly creditBalance: InvariantProbe<{ readonly usd: number }>;
+  readonly seatStats: InvariantProbe<
+    readonly {
+      readonly seat: string;
+      readonly errors: number;
+      readonly total: number;
+    }[]
+  >;
+  readonly driverRestarts: InvariantProbe<readonly string[]>;
+  readonly driverLease: InvariantProbe<{
+    readonly present: boolean;
+    readonly lapsed: boolean;
+    readonly activeRuns: number;
+    /** When the lease ran out; absent when the probe could not say. */
+    readonly leaseUntilIso?: string;
+  }>;
+  readonly haltMarker: InvariantProbe<{
+    readonly state: "clear" | "halted" | "unreadable";
+  }>;
+  readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  /**
+   * INV10: the runs in an active state (running, gating, collecting, fixing) with whether each records a
+   * worktree and host, and the existence probe's answer for a recorded one. Run ids and codes only.
+   */
+  readonly activeRunWorktrees: InvariantProbe<
+    readonly {
+      readonly runId: string;
+      readonly state: string;
+      readonly enteredAtIso?: string;
+      readonly hasPlacement: boolean;
+      readonly existence?: "present" | "absent" | "unknown";
+    }[]
+  >;
+  /** INV11: the timed conductor passes, oldest first; the check reads the last `slowPassWindow`. */
+  readonly passTimings: InvariantProbe<
+    readonly {
+      /** Null for a recorded pass that carries no timing. */
+      readonly durationMs: number | null;
+      /** The pass's slowest phase token; null when no phase spent time. */
+      readonly slowestPhase: string | null;
+      readonly slowestPhaseCalls: number;
+    }[]
+  >;
+  /**
+   * INV12: one row per configured chain. `usable` counts the seats a dispatch could still reach;
+   * `unavailable` names each seat that cannot be used and why (a fixed reason code).
+   */
+  readonly seatChains: InvariantProbe<
+    readonly {
+      readonly role: string;
+      readonly steps: number;
+      readonly usable: number;
+      readonly unavailable: readonly { readonly seatId: string; readonly reason: string }[];
+    }[]
+  >;
+  /** INV13: how the installation's worktree reaper reads. */
+  readonly worktreeGc: InvariantProbe<{
+    readonly state: "enabled" | "disabled" | "absent" | "unreadable";
+  }>;
+}
+
+export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
+export const INVARIANT_EVIDENCE_MAX_CHARS = 200;
+
+const LIMITS: PlainDataLimits = {
+  maxDepth: 5,
+  maxKeys: 32,
+  maxArrayLength: 512,
+  maxNodes: 2048,
+  maxStringLength: 256,
+};
+
+const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
+  INV1: "gatingStalls",
+  INV2: "worktreeCapacity",
+  INV3: "diskFreeGiB",
+  INV4: "creditBalance",
+  INV5: "seatStats",
+  INV6: "driverRestarts",
+  INV7: "driverLease",
+  INV8: "haltMarker",
+  INV9: "journalIntegrity",
+  INV10: "activeRunWorktrees",
+  INV11: "passTimings",
+  INV12: "seatChains",
+  INV13: "worktreeGc",
+};
+
+type Rec = Readonly<Record<string, unknown>>;
+type Outcome = {
+  readonly verdict: InvariantVerdict;
+  readonly evidence: readonly string[];
+};
+type Thresholds = InvariantThresholds;
+
+const MALFORMED: Outcome = {
+  verdict: "unknown",
+  evidence: ["refusal:malformed-field"],
+};
+const UNAVAILABLE: Outcome = {
+  verdict: "unknown",
+  evidence: ["refusal:probe-unavailable"],
+};
+
+/** Replaces control characters (code below 0x20, or 0x7f) with `?` so evidence is one printable line. */
+function printable(text: string): string {
+  let out = '';
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    out += code < 0x20 || code === 0x7f ? '?' : char;
+  }
+  return out;
+}
+
+function bound(evidence: readonly string[]): readonly string[] {
+  return evidence
+    .slice(0, INVARIANT_EVIDENCE_MAX_ITEMS)
+    .map((entry) => printable(entry).slice(0, INVARIANT_EVIDENCE_MAX_CHARS));
+}
+
+function allUnknown(
+  reason: InvariantRefusalReason,
+  observedAt: string,
+): readonly InvariantResult[] {
+  return INVARIANT_IDS.map((id) => ({
+    id,
+    verdict: "unknown" as const,
+    evidence: [`refusal:${reason}`],
+    observedAt,
+  }));
+}
+
+function isRec(v: unknown): v is Rec {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function own(rec: Rec, key: string): unknown {
+  return Object.hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+function isNonNegFinite(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  let stalled = 0;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const since = own(raw, "gatingSinceIso");
+    const jobPresent = own(raw, "jobPresent");
+    if (
+      typeof own(raw, "runId") !== "string" ||
+      !isZonedIsoDateTime(since) ||
+      typeof jobPresent !== "boolean"
+    ) {
+      return MALFORMED;
+    }
+    const ageMs = nowMs - Date.parse(since);
+    if (
+      ageMs >= t.gatingStallMinutes * 60_000 ||
+      (!jobPresent && ageMs >= t.missingJobGraceMinutes * 60_000)
+    )
+      stalled += 1;
+  }
+  const fail = stalled >= t.gatingStallMinCount;
+  return {
+    verdict: fail ? "fail" : "ok",
+    evidence: [`stalled=${stalled}`, `min=${t.gatingStallMinCount}`],
+  };
+}
+
+function inv2(p: unknown, t: Thresholds): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const available = own(p, "available");
+  const active = own(p, "active");
+  if (!isNonNegFinite(available) || !isNonNegFinite(active)) return MALFORMED;
+  const margin = available - active;
+  return {
+    verdict: margin < t.worktreeMargin ? "fail" : "ok",
+    evidence: [`margin=${margin}`, `required=${t.worktreeMargin}`],
+  };
+}
+
+function inv3(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  // With no minimum configured for any root the check proves nothing: unknown, never ok.
+  if (Object.keys(t.minFreeDiskGiB).length === 0) {
+    return { verdict: "unknown", evidence: ["refusal:no-min-free-configured"] };
+  }
+  const seen = new Map<string, number>();
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const root = own(raw, "root");
+    const free = own(raw, "freeGiB");
+    if (
+      typeof root !== "string" ||
+      typeof free !== "number" ||
+      !Number.isFinite(free)
+    )
+      return MALFORMED;
+    seen.set(root, free);
+  }
+  const low: string[] = [];
+  for (const [root, free] of seen) {
+    const min = Object.hasOwn(t.minFreeDiskGiB, root)
+      ? t.minFreeDiskGiB[root]
+      : 0;
+    if (free < (min ?? 0)) low.push(`below-min=${low.length + 1}`);
+  }
+  // Evidence carries counts, never the root paths.
+  if (low.length > 0) {
+    return { verdict: "fail", evidence: [`roots-below-min=${low.length}`] };
+  }
+  const missing = Object.keys(t.minFreeDiskGiB).filter((r) => !seen.has(r));
+  if (missing.length > 0) {
+    return { verdict: "unknown", evidence: [`roots-missing=${missing.length}`] };
+  }
+  return { verdict: "ok", evidence: [`roots=${seen.size}`] };
+}
+
+function inv4(p: unknown, t: Thresholds): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const usd = own(p, "usd");
+  if (typeof usd !== "number" || !Number.isFinite(usd)) return MALFORMED;
+  return {
+    verdict: usd < t.creditMinUsd ? "fail" : "ok",
+    evidence: [`usd=${usd}`, `min=${t.creditMinUsd}`],
+  };
+}
+
+function inv5(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const high: string[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const seat = own(raw, "seat");
+    const errors = own(raw, "errors");
+    const total = own(raw, "total");
+    if (
+      typeof seat !== "string" ||
+      !isNonNegInt(errors) ||
+      !isNonNegInt(total) ||
+      errors > total
+    ) {
+      return MALFORMED;
+    }
+    if (total >= t.seatMinSample && total > 0 && errors / total > t.seatErrorRateMax) {
+      high.push(`errors=${errors} total=${total}`);
+    }
+  }
+  // Counts only: a seat id is operator-chosen text and evidence is model input.
+  return high.length > 0
+    ? { verdict: "fail", evidence: [`seatsHigh=${high.length} seats=${p.length}`, ...high.slice(0, 5)] }
+    : { verdict: "ok", evidence: [`seats=${p.length}`] };
+}
+
+function inv6(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const from = nowMs - t.driverRestartWindow.windowMinutes * 60_000;
+  let count = 0;
+  for (const raw of p as unknown[]) {
+    if (!isZonedIsoDateTime(raw)) return MALFORMED;
+    const ms = Date.parse(raw);
+    if (ms >= from && ms <= nowMs) count += 1;
+  }
+  return {
+    verdict: count > t.driverRestartWindow.maxRestarts ? "fail" : "ok",
+    evidence: [`restarts=${count}`, `max=${t.driverRestartWindow.maxRestarts}`],
+  };
+}
+
+function inv7(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const present = own(p, "present");
+  const lapsed = own(p, "lapsed");
+  const activeRuns = own(p, "activeRuns");
+  const until = own(p, "leaseUntilIso");
+  if (
+    typeof present !== "boolean" ||
+    typeof lapsed !== "boolean" ||
+    !isNonNegInt(activeRuns) ||
+    (until !== undefined && !isZonedIsoDateTime(until))
+  ) {
+    return MALFORMED;
+  }
+  const base = [`present=${present}`, `lapsed=${lapsed}`, `activeRuns=${activeRuns}`];
+  if (activeRuns === 0 || (present && !lapsed)) return { verdict: "ok", evidence: base };
+  if (!present) return { verdict: "fail", evidence: base };
+  // Lapsed with active runs: healthy while the lapse is shorter than the expected gap between passes.
+  if (until === undefined) {
+    return { verdict: "unknown", evidence: [...base, "refusal:lease-expiry-missing"] };
+  }
+  const lapsedMinutes = (nowMs - Date.parse(until)) / 60_000;
+  return {
+    verdict: lapsedMinutes >= t.driverLeaseLapseMinutes ? "fail" : "ok",
+    evidence: [...base, `lapsedMin=${Math.max(0, Math.floor(lapsedMinutes))}`, `max=${t.driverLeaseLapseMinutes}`],
+  };
+}
+
+function inv8(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const state = own(p, "state");
+  if (state !== "clear" && state !== "halted" && state !== "unreadable")
+    return MALFORMED;
+  return {
+    verdict: state === "unreadable" ? "fail" : "ok",
+    evidence: [`state=${state}`],
+  };
+}
+
+function inv9(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const n = own(p, "corruptCount");
+  if (!isNonNegInt(n)) return MALFORMED;
+  return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+}
+
+function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  let phantoms = 0;
+  let unknown = 0;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const runId = own(raw, "runId");
+    const state = own(raw, "state");
+    const hasPlacement = own(raw, "hasPlacement");
+    const entered = own(raw, "enteredAtIso");
+    const existence = own(raw, "existence");
+    if (typeof runId !== "string" || typeof state !== "string" || typeof hasPlacement !== "boolean") {
+      return MALFORMED;
+    }
+    if (entered !== undefined && !isZonedIsoDateTime(entered)) return MALFORMED;
+    if (existence !== undefined && existence !== "present" && existence !== "absent" && existence !== "unknown") {
+      return MALFORMED;
+    }
+    // A run with no recorded placement needs its state time to be judged at all.
+    if (!hasPlacement && entered === undefined) return MALFORMED;
+    const verdict = decidePhantomRun({
+      state,
+      enteredAtIso: entered === undefined ? null : entered,
+      nowIso,
+      hasPlacement,
+      existence: existence === undefined ? null : existence,
+      graceMinutes: t.phantomRunGraceMinutes,
+      priorUnknowns: 0,
+      maxUnknowns: 1,
+    });
+    if (verdict === "park") phantoms += 1;
+    else if (verdict === "unknown-retry" || verdict === "unknown-attention") unknown += 1;
+  }
+  const evidence = [
+    `phantoms=${phantoms}`,
+    `unknown=${unknown}`,
+    `active=${p.length}`,
+    `grace=${t.phantomRunGraceMinutes}`,
+  ];
+  // A phantom is a finding even beside unreadable probes; unreadable alone is never ok.
+  return { verdict: phantoms > 0 ? "fail" : unknown > 0 ? "unknown" : "ok", evidence };
+}
+
+/** Phase names are fixed tokens; anything else in evidence is refused as malformed. */
+const PHASE_TOKEN = /^[a-z][a-z-]{0,31}$/;
+
+function inv11(p: unknown, t: Thresholds): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const rows: { readonly ms: number | null; readonly phase: string | null; readonly calls: number }[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const ms = own(raw, "durationMs");
+    const phase = own(raw, "slowestPhase");
+    const calls = own(raw, "slowestPhaseCalls");
+    if (
+      !(ms === null || isNonNegFinite(ms)) ||
+      !isNonNegInt(calls) ||
+      !(phase === null || (typeof phase === "string" && PHASE_TOKEN.test(phase)))
+    ) {
+      return MALFORMED;
+    }
+    rows.push({ ms, phase, calls });
+  }
+  // No timed pass yet: nothing was observed, which is unknown and never ok.
+  if (rows.length === 0) {
+    return { verdict: "unknown", evidence: ["refusal:no-timed-passes"] };
+  }
+  const recent = rows.slice(-t.slowPassWindow);
+  // A recent pass without timing could be the slow one: the window cannot be judged, never ok.
+  if (recent.some((r) => r.ms === null)) {
+    return { verdict: "unknown", evidence: [`refusal:untimed-passes=${recent.filter((r) => r.ms === null).length}`] };
+  }
+  const window = recent as { readonly ms: number; readonly phase: string | null; readonly calls: number }[];
+  const sorted = window.map((r) => r.ms).sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  const medianMs = sorted.length % 2 === 1 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+  const p50Seconds = medianMs / 1000;
+  let slowest = window[0] as (typeof window)[number];
+  for (const row of window) {
+    if (row.ms > slowest.ms) slowest = row;
+  }
+  const maxSeconds = slowest.ms / 1000;
+  const overP50 = p50Seconds > t.slowPassP50Seconds;
+  const overMax = maxSeconds > t.slowPassMaxSeconds;
+  return {
+    verdict: overP50 || overMax ? "fail" : "ok",
+    evidence: [
+      `p50s=${Math.round(p50Seconds)} max=${t.slowPassP50Seconds}`,
+      `maxs=${Math.round(maxSeconds)} limit=${t.slowPassMaxSeconds}`,
+      `passes=${window.length}`,
+      `slowestPhase=${slowest.phase ?? "none"} calls=${slowest.calls}`,
+    ],
+  };
+}
+
+/** Chain roles, seat ids and reason codes are fixed tokens; anything else is refused as malformed. */
+const CHAIN_ROLE_TOKEN = /^[a-z][a-z-]{0,31}$/;
+const SEAT_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const SEAT_REASONS: readonly string[] = ["unknown-seat", "unhealthy", "no-provider", "unreadable"];
+
+function inv12(p: unknown): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const failing: string[] = [];
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const role = own(raw, "role");
+    const steps = own(raw, "steps");
+    const usable = own(raw, "usable");
+    const unavailable = own(raw, "unavailable");
+    if (
+      typeof role !== "string" ||
+      !CHAIN_ROLE_TOKEN.test(role) ||
+      !isNonNegInt(steps) ||
+      !isNonNegInt(usable) ||
+      usable > steps ||
+      !Array.isArray(unavailable)
+    ) {
+      return MALFORMED;
+    }
+    // The counts must agree: every step is either usable or named as unavailable.
+    if ((unavailable as unknown[]).length !== steps - usable) return MALFORMED;
+    const names: string[] = [];
+    for (const entry of unavailable as unknown[]) {
+      if (!isRec(entry)) return MALFORMED;
+      const seatId = own(entry, "seatId");
+      const reason = own(entry, "reason");
+      if (
+        typeof seatId !== "string" ||
+        !SEAT_ID_TOKEN.test(seatId) ||
+        typeof reason !== "string" ||
+        !SEAT_REASONS.includes(reason)
+      ) {
+        return MALFORMED;
+      }
+      names.push(`${seatId}:${reason}`);
+    }
+    if (names.length > 0 || (steps > 0 && usable === 0)) {
+      failing.push(`${role} usable=${usable}/${steps}${usable === 0 ? " error" : ""} ${names.join(",")}`.trim());
+    }
+  }
+  return failing.length === 0
+    ? { verdict: "ok", evidence: [`chains=${p.length}`] }
+    : { verdict: "fail", evidence: failing };
+}
+
+function inv13(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const state = own(p, "state");
+  if (state !== "enabled" && state !== "disabled" && state !== "absent" && state !== "unreadable")
+    return MALFORMED;
+  // An unreadable reaper section is a reading nobody could take, never a pass and never a finding.
+  if (state === "unreadable") return { verdict: "unknown", evidence: ["refusal:malformed-field"] };
+  return { verdict: state === "enabled" ? "ok" : "fail", evidence: [`reaper=${state}`] };
+}
+
+function readThresholds(raw: unknown): Thresholds | null {
+  if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
+  if (!isRec(raw)) return null;
+  const pick = (key: keyof Thresholds): unknown =>
+    Object.hasOwn(raw, key) ? raw[key] : undefined;
+  const int = (v: unknown, d: number, min: number, max: number): number | null =>
+    v === undefined
+      ? d
+      : typeof v === "number" && Number.isInteger(v) && v >= min && v <= max
+        ? v
+        : null;
+  const fin = (v: unknown, d: number, max: number): number | null =>
+    v === undefined
+      ? d
+      : typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max
+        ? v
+        : null;
+
+  const gatingStallMinutes = int(pick("gatingStallMinutes"), 30, 1, 1440);
+  const gatingStallMinCount = int(pick("gatingStallMinCount"), 5, 1, 1000);
+  const worktreeMargin = int(pick("worktreeMargin"), 2, 0, 1000);
+  const creditMinUsd = fin(pick("creditMinUsd"), 5, 1_000_000);
+  const seatErrorRateMax = fin(pick("seatErrorRateMax"), 0.25, 1);
+  if (
+    gatingStallMinutes === null ||
+    gatingStallMinCount === null ||
+    worktreeMargin === null ||
+    creditMinUsd === null ||
+    seatErrorRateMax === null
+  ) {
+    return null;
+  }
+  const disk = pick("minFreeDiskGiB");
+  const minFreeDiskGiB: Record<string, number> = {};
+  if (disk !== undefined) {
+    if (!isRec(disk)) return null;
+    for (const key of Object.keys(disk)) {
+      const v = disk[key];
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1_000_000) return null;
+      Object.defineProperty(minFreeDiskGiB, key, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  const leaseLapse = int(pick("driverLeaseLapseMinutes"), 15, 1, 1440);
+  const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
+  const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
+  const phantomGrace = int(
+    pick("phantomRunGraceMinutes"),
+    PHANTOM_GRACE_MINUTES_DEFAULT,
+    PHANTOM_GRACE_MINUTES_BOUNDS.min,
+    PHANTOM_GRACE_MINUTES_BOUNDS.max,
+  );
+  const slowPassP50Seconds = int(pick("slowPassP50Seconds"), 120, 1, 86_400);
+  const slowPassMaxSeconds = int(pick("slowPassMaxSeconds"), 900, 1, 86_400);
+  const slowPassWindow = int(pick("slowPassWindow"), 10, 1, 32);
+  if (
+    leaseLapse === null ||
+    seatMinSample === null ||
+    missingJobGrace === null ||
+    phantomGrace === null ||
+    slowPassP50Seconds === null ||
+    slowPassMaxSeconds === null ||
+    slowPassWindow === null
+  ) {
+    return null;
+  }
+  const win = pick("driverRestartWindow");
+  let windowMinutes = 60;
+  let maxRestarts = 3;
+  if (win !== undefined) {
+    if (!isRec(win)) return null;
+    const wm = own(win, "windowMinutes");
+    const mr = own(win, "maxRestarts");
+    const wmv =
+      wm === undefined
+        ? 60
+        : typeof wm === "number" && Number.isFinite(wm) && wm > 0 && wm <= 1440
+          ? wm
+          : null;
+    const mrv = mr === undefined ? 3 : isNonNegInt(mr) && mr <= 1000 ? mr : null;
+    if (wmv === null || mrv === null) return null;
+    windowMinutes = wmv;
+    maxRestarts = mrv;
+  }
+  return {
+    gatingStallMinutes,
+    gatingStallMinCount,
+    worktreeMargin,
+    minFreeDiskGiB,
+    creditMinUsd,
+    seatErrorRateMax,
+    driverRestartWindow: { windowMinutes, maxRestarts },
+    driverLeaseLapseMinutes: leaseLapse,
+    seatMinSample,
+    missingJobGraceMinutes: missingJobGrace,
+    phantomRunGraceMinutes: phantomGrace,
+    slowPassP50Seconds,
+    slowPassMaxSeconds,
+    slowPassWindow,
+  };
+}
+
+/**
+ * Evaluates every check in `INVARIANT_IDS`. Never throws; always returns one result per check, in order.
+ * `thresholds` may omit any key (defaults apply); a present-but-invalid value
+ * makes every result `unknown`.
+ */
+export function evaluateInvariants(
+  snapshot: InvariantSnapshot,
+  thresholds: Partial<InvariantThresholds> | undefined,
+  nowIso: string,
+  isProxy: IsProxy = () => false,
+): readonly InvariantResult[] {
+  try {
+    if (!isZonedIsoDateTime(nowIso)) return allUnknown("invalid-clock", "");
+    const nowMs = Date.parse(nowIso);
+
+    const snap = snapshotPlainData(snapshot, isProxy, LIMITS);
+    if (!snap.ok) return allUnknown("hostile-input", nowIso);
+    const tsnap = snapshotPlainData(
+      thresholds === undefined ? null : thresholds,
+      isProxy,
+      LIMITS,
+    );
+    if (!tsnap.ok) return allUnknown("hostile-input", nowIso);
+
+    if (!isRec(snap.value)) return allUnknown("invalid-snapshot", nowIso);
+    const t = readThresholds(tsnap.value === null ? undefined : tsnap.value);
+    if (t === null) return allUnknown("invalid-thresholds", nowIso);
+    const s = snap.value;
+
+    return INVARIANT_IDS.map((id): InvariantResult => {
+      const probe = own(s, PROBE_KEYS[id]);
+      let outcome: Outcome;
+      if (probe === undefined || probe === null) {
+        outcome = {
+          verdict: "unknown",
+          evidence: ["refusal:invalid-snapshot"],
+        };
+      } else if (isRec(probe) && own(probe, "unavailable") === true) {
+        outcome = UNAVAILABLE;
+      } else {
+        switch (id) {
+          case "INV1":
+            outcome = inv1(probe, t, nowMs);
+            break;
+          case "INV2":
+            outcome = inv2(probe, t);
+            break;
+          case "INV3":
+            outcome = inv3(probe, t);
+            break;
+          case "INV4":
+            outcome = inv4(probe, t);
+            break;
+          case "INV5":
+            outcome = inv5(probe, t);
+            break;
+          case "INV6":
+            outcome = inv6(probe, t, nowMs);
+            break;
+          case "INV7":
+            outcome = inv7(probe, t, nowMs);
+            break;
+          case "INV8":
+            outcome = inv8(probe);
+            break;
+          case "INV9":
+            outcome = inv9(probe);
+            break;
+          case "INV10":
+            outcome = inv10(probe, t, nowIso);
+            break;
+          case "INV11":
+            outcome = inv11(probe, t);
+            break;
+          case "INV12":
+            outcome = inv12(probe);
+            break;
+          default:
+            outcome = inv13(probe);
+            break;
+        }
+      }
+      return {
+        id,
+        verdict: outcome.verdict,
+        evidence: bound(outcome.evidence),
+        observedAt: nowIso,
+      };
+    });
+  } catch {
+    return allUnknown(
+      "hostile-input",
+      isZonedIsoDateTime(nowIso) ? nowIso : "",
+    );
+  }
+}

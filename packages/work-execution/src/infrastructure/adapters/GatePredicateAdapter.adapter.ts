@@ -44,6 +44,7 @@ export interface GateSlotConfiguration {
   readonly slots: number;
 }
 import { LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
+import { inCurrentPhase } from './PassPhaseRecorder.adapter.js';
 import type {
   LaneDiffCheckPort,
   LaneDiffCheckResult,
@@ -51,6 +52,22 @@ import type {
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFile } from './GateFailingFile.helper.js';
+import {
+  DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
+  HOST_ROUND_TAGS,
+  HOST_ROUND_TIMEOUT_MS,
+  TURBO_JSON_MAX_BYTES as BATCH_TURBO_JSON_MAX_BYTES,
+  VERSION_PROBE_MAX_BYTES as BATCH_VERSION_PROBE_MAX_BYTES,
+  WORKTREE_ROUND_TAGS,
+  WORKTREE_ROUND_TIMEOUT_MS,
+  WorktreeProbeCache,
+  digestOf,
+  hostRoundArgv,
+  runProbeRound,
+  singleRecord,
+  worktreeRoundArgv,
+} from './WorktreeProbeBatch.helper.js';
+import type { ProbeRecord } from './WorktreeProbeBatch.helper.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
@@ -74,7 +91,7 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -118,6 +135,20 @@ export interface GateReceiptReuseWiring {
   readonly port: GateReceiptReusePort;
   readonly toolchainVersions: (executor: CommandExecutorPort, worktreePath: string) => Promise<unknown>;
   readonly declaredEnvironmentDigest: (executor: CommandExecutorPort, worktreePath: string) => Promise<unknown>;
+}
+
+/**
+ * The key of the machine a request runs on. The ssh alias names the machine for both a v2 record and a legacy
+ * one, so it wins; the host name is the key only for a host with no alias (a local one).
+ */
+function hostKeyFor(request: EvaluateGatePredicatesRequest): string {
+  const hostName = request.runner?.hostName;
+  const alias = request.runner?.host;
+  return typeof alias === 'string' && alias.length > 0
+    ? 'alias:' + alias
+    : typeof hostName === 'string' && hostName.length > 0
+      ? 'name:' + hostName
+      : 'legacy';
 }
 
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
@@ -177,6 +208,23 @@ function ciEnvPrefix(command: GateCommand): readonly string[] {
     return CI_TEST_ENV_PREFIX;
   }
   return [];
+}
+
+/** H52: the identity a cached commit/diff pass is valid for. */
+function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
+  return createHash('sha256')
+    .update(
+      [
+        String((request as { jobKey?: unknown }).jobKey ?? ''),
+        String(request.runner?.host ?? ''),
+        String(request.runner?.hostName ?? ''),
+        request.worktreePath,
+        request.candidateHeadSha,
+        request.baseCommit,
+        (request.allowedPathPrefixes ?? []).map((prefix) => String(prefix.length) + ':' + prefix).join(','),
+      ].join('\u0000'),
+    )
+    .digest('hex');
 }
 
 /** Per-gate-run state of the CI-parity time budgets: what `yarn build` spent. */
@@ -959,6 +1007,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
+  /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
+  private readonly probeCache = new WorktreeProbeCache();
   /** Passing runs in flight by receipt key, so an identical predicate on another lane waits instead of running twice. */
   private readonly inFlight = new Map<string, Promise<GatePredicateResult>>();
 
@@ -999,16 +1049,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
     const capacity =
       this.maxConcurrentPredicates === undefined ? declared : Math.min(declared, this.maxConcurrentPredicates);
-    const hostName = request.runner?.hostName;
-    // The ssh alias names the machine for both a v2 record and a legacy one, so it wins; the host name is
-    // the key only for a host with no alias (a local one).
-    const alias = request.runner?.host;
-    const id =
-      typeof alias === 'string' && alias.length > 0
-        ? 'alias:' + alias
-        : typeof hostName === 'string' && hostName.length > 0
-          ? 'name:' + hostName
-          : 'legacy';
+    const id = hostKeyFor(request);
     const existing = this.budgets.get(id);
     if (existing !== undefined) {
       existing.reconcile(capacity);
@@ -1018,6 +1059,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     this.budgets.set(id, created);
     return created;
   }
+
+  /** H52: passing commit and diff results by (worktree, head, base, path policy); reused only mid-gate, never for a verdict. */
+  private readonly predicateCache = new Map<string, { commit: GatePredicateResult; diff: GatePredicateResult }>();
 
   private async evaluateGuarded(
     untrustedRequest: unknown,
@@ -1052,19 +1096,81 @@ export class GatePredicateAdapter implements GatePredicatePort {
           };
     const budget = this.budgetFor(request, gateSlot);
 
+    // H51: a gate whose every command job is already journalled and still running decides nothing this
+    // call, so poll the jobs and answer pending without re-running the commit and diff predicates (the
+    // diff check is hundreds of ssh round trips and was repeated on every conductor pass). Once no job
+    // is running, the full evaluation below runs the predicates once, as before.
+    const early = this.detachedContextFor(executor, request, budget);
+    // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
+    // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
+    // the poll alone decides pending; the predicates run once no job runs.
+    const sequentialSet = budget.capacity === 1 || isCiOrderedGateCommandList(request.spec.commands);
+    let allStarted = false;
+    if (early !== undefined && request.spec.commands.length > 0) {
+      allStarted = true;
+      let anyStarted = false;
+      for (let index = 0; index < request.spec.commands.length; index += 1) {
+        if (early.known.has(early.keyHash + '-c' + String(index))) {
+          anyStarted = true;
+        } else {
+          allStarted = false;
+        }
+      }
+      if (allStarted || (sequentialSet && anyStarted)) {
+        await this.holdWhileKnownJobsRun(early);
+        if (early.running.length > 0) {
+          return { outcome: 'pending', jobs: [...early.running] };
+        }
+      }
+    }
+
     // Commit and diff check run first, one at a time, inside the budget; they gate every command.
-    const commitRun = await budget.run(() => this.commitPredicate(executor, request));
-    const commit = commitRun.ok
-      ? commitRun.value
-      : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
-    let diff: GatePredicateResult;
-    if (commit.verdict === 'pass') {
-      const diffRun = await budget.run(() => this.diffPredicate(executor, request));
-      diff = diffRun.ok
-        ? diffRun.value
-        : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
-    } else {
-      diff = skipped('diff-check', 'diff-check');
+    // H52: while commands are still unstarted this call cannot produce a verdict (a job it starts is
+    // pending), so a result for the exact same worktree, head, base and path policy may be reused,
+    // after one cheap HEAD read confirms the key. The call that could decide (every command started)
+    // never reuses, and neither does a failing or unknown result: those are always re-run.
+    const mayReuse = early !== undefined && request.spec.commands.length > 0 && !allStarted;
+    const cacheKey = predicateCacheKey(request);
+    let commit: GatePredicateResult | undefined;
+    let diff: GatePredicateResult | undefined;
+    let reused = false;
+    const cached = mayReuse ? this.predicateCache.get(cacheKey) : undefined;
+    if (cached !== undefined) {
+      const headRun = await budget.run(() => this.runGit(executor, request.worktreePath, ['rev-parse', 'HEAD']));
+      if (
+        headRun.ok &&
+        !gitFailed(headRun.value) &&
+        headRun.value.exitCode === 0 &&
+        headRun.value.stdout.trim() === request.candidateHeadSha
+      ) {
+        commit = cached.commit;
+        diff = cached.diff;
+        reused = true;
+      } else {
+        this.predicateCache.delete(cacheKey);
+      }
+    }
+    if (commit === undefined || diff === undefined) {
+      const commitRun = await budget.run(() => this.commitPredicate(executor, request));
+      commit = commitRun.ok
+        ? commitRun.value
+        : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
+      if (commit.verdict === 'pass') {
+        const diffRun = await budget.run(() => this.diffPredicate(executor, request));
+        diff = diffRun.ok
+          ? diffRun.value
+          : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
+      } else {
+        diff = skipped('diff-check', 'diff-check');
+      }
+      if (commit.verdict === 'pass' && diff.verdict === 'pass') {
+        if (this.predicateCache.size >= 64) {
+          this.predicateCache.clear();
+        }
+        this.predicateCache.set(cacheKey, { commit, diff });
+      } else {
+        this.predicateCache.delete(cacheKey);
+      }
     }
 
     const gated = diff.verdict !== 'pass';
@@ -1103,9 +1209,29 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { outcome: 'pending', jobs: [...detached.running] };
     }
 
+    // H52: a call that decides never rests on a reused predicate (a receipt hit or a job read as done can
+    // end the gate while commands looked unstarted): commit and diff run fresh and replace the cached ones.
+    let finalCommit = commit;
+    let finalDiff = diff;
+    if (reused) {
+      const freshCommit = await budget.run(() => this.commitPredicate(executor, request));
+      finalCommit = freshCommit.ok
+        ? freshCommit.value
+        : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
+      if (finalCommit.verdict === 'pass') {
+        const freshDiff = await budget.run(() => this.diffPredicate(executor, request));
+        finalDiff = freshDiff.ok
+          ? freshDiff.value
+          : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
+      } else {
+        finalDiff = skipped('diff-check', 'diff-check');
+      }
+      this.predicateCache.delete(cacheKey);
+    }
+
     return {
       outcome: 'evaluated',
-      results: [commit, diff, ...commandResults].map(withBoundedDetail),
+      results: [finalCommit, finalDiff, ...commandResults].map(withBoundedDetail),
     };
   }
 
@@ -1161,7 +1287,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           : 'local';
     return {
       jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
-      keyHash: createHash('sha256').update(key.value).digest('hex').slice(0, 24),
+      keyHash: gateJobKeyHash(key.value),
       runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
       host,
       known,
@@ -1332,6 +1458,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return null;
     }
     const read = await budget.run(async () => {
+      if (
+        wiring.toolchainVersions === readGateToolchainVersions &&
+        wiring.declaredEnvironmentDigest === readGateDeclaredEnvironmentDigest
+      ) {
+        // PF1: the stock readers are served by one batched round per worktree and one per host on a cache miss.
+        return readGateReceiptInputsBatched(
+          executor,
+          request.worktreePath,
+          request.candidateHeadSha,
+          hostKeyFor(request),
+          this.probeCache,
+          this.nowMs,
+        );
+      }
       const tree = await this.runGit(executor, request.worktreePath, [
         'rev-parse',
         '--verify',
@@ -1819,11 +1959,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const laneDiffCheck = this.laneDiffCheckFor(executor);
     let result: LaneDiffCheckResult;
     try {
-      result = await laneDiffCheck.checkLaneDiff({
-        worktreePath: request.worktreePath,
-        baseCommit: request.baseCommit,
-        allowedPathPrefixes: request.allowedPathPrefixes,
-      });
+      result = await inCurrentPhase('diff-check', async () =>
+        await laneDiffCheck.checkLaneDiff({
+          worktreePath: request.worktreePath,
+          baseCommit: request.baseCommit,
+          allowedPathPrefixes: request.allowedPathPrefixes,
+        }),
+      );
     } catch {
       return this.diffUnknown(started, 'diff check threw');
     }
@@ -2295,5 +2437,171 @@ export async function readGateDeclaredEnvironmentDigest(
       .digest('hex');
   } catch {
     return undefined;
+  }
+}
+
+/** The receipt-key inputs read with the batched probes. Each part is undefined when unreadable (a receipt miss). */
+export interface BatchedReceiptInputs {
+  readonly treeHash: string | undefined;
+  readonly toolchainVersions: GateReceiptToolchainVersions | undefined;
+  readonly declaredEnvironmentDigest: string | undefined;
+}
+
+type ToolVersions = Readonly<Record<'yarn' | 'hexagen' | 'turbo', string>>;
+
+function versionOf(record: ProbeRecord | undefined): string | undefined {
+  if (record === undefined || record.rc !== 0 || record.bytes > BATCH_VERSION_PROBE_MAX_BYTES) {
+    return undefined;
+  }
+  return parseToolchainVersion(record.text);
+}
+
+/**
+ * The same three receipt inputs as the per-call path (candidate tree, toolchain versions, declared
+ * environment digest), from ONE remote round per worktree plus at most one per host on a cold cache.
+ * Worktree values are cached while the key read in the same round matches (the lock files for the
+ * toolchain, HEAD plus the digest of `turbo.json` for its declared names); host values (`node`, the
+ * declared variables) for five minutes. A failure is never cached, and any failure is undefined.
+ * Never throws.
+ */
+export async function readGateReceiptInputsBatched(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  candidateHeadSha: string,
+  hostKey: string,
+  cache: WorktreeProbeCache,
+  nowMs: () => number,
+): Promise<BatchedReceiptInputs> {
+  const unreadable: BatchedReceiptInputs = {
+    treeHash: undefined,
+    toolchainVersions: undefined,
+    declaredEnvironmentDigest: undefined,
+  };
+  try {
+    const records = await runProbeRound(
+      executor,
+      worktreeRoundArgv({
+        worktreePath,
+        receipt: {
+          candidateRevision: candidateHeadSha,
+          lockDigest: cache.expectedLockDigest(worktreePath, hostKey, nowMs()),
+          turboKey: cache.expectedTurboKey(worktreePath, hostKey),
+        },
+      }),
+      WORKTREE_ROUND_TAGS,
+      WORKTREE_ROUND_TIMEOUT_MS,
+      worktreePath,
+    );
+    if (records === null) {
+      return unreadable;
+    }
+    const tree = singleRecord(records, 'TR');
+    const treeHash = tree !== undefined && tree.rc === 0 ? tree.text.trim() : undefined;
+
+    // Toolchain (yarn, hexagen, turbo): served from the cache only while the lock digest read now matches it.
+    const lock = digestOf(singleRecord(records, 'LK'));
+    let tools: ToolVersions | undefined;
+    if (singleRecord(records, 'TH') !== undefined) {
+      tools = lock === undefined ? undefined : cache.toolchain(worktreePath, lock, hostKey, nowMs());
+    } else {
+      const yarn = versionOf(singleRecord(records, 'YV'));
+      const hexagen = versionOf(singleRecord(records, 'HV'));
+      const turbo = versionOf(singleRecord(records, 'TV'));
+      if (yarn !== undefined && hexagen !== undefined && turbo !== undefined) {
+        tools = { yarn, hexagen, turbo };
+        if (lock !== undefined) {
+          cache.setToolchain(worktreePath, lock, tools, hostKey, nowMs());
+        }
+      }
+    }
+
+    // turbo.json's declared names: keyed on HEAD and the digest of the bytes read in the same round.
+    const head = singleRecord(records, 'HD');
+    const turboDigest = digestOf(singleRecord(records, 'TD'));
+    const headSha = head !== undefined && head.rc === 0 ? head.text.trim() : undefined;
+    const turboKey =
+      headSha !== undefined && COMMIT_PATTERN.test(headSha) && turboDigest !== undefined
+        ? headSha + ':' + turboDigest
+        : undefined;
+    let names: readonly string[] | undefined;
+    if (singleRecord(records, 'TX') !== undefined) {
+      names = turboKey === undefined ? undefined : cache.turboNames(worktreePath, turboKey, hostKey);
+    } else {
+      const turboJson = singleRecord(records, 'TJ');
+      if (turboJson !== undefined && turboJson.rc === 0 && turboJson.bytes <= BATCH_TURBO_JSON_MAX_BYTES) {
+        names = declaredEnvironmentNames(turboJson.text);
+        if (names !== undefined && turboKey !== undefined) {
+          cache.setTurboNames(worktreePath, turboKey, names, hostKey);
+        }
+      }
+    }
+
+    // Host values: live cache entries first, then one round for whatever is missing.
+    const values = new Map<string, string>();
+    let node = cache.hostValue(hostKey, 'node', nowMs());
+    const missing: string[] = [];
+    for (const name of names ?? []) {
+      const cached = cache.hostValue(hostKey, 'env:' + name, nowMs());
+      if (cached === undefined) {
+        missing.push(name);
+      } else {
+        values.set(name, cached);
+      }
+    }
+    if (node === undefined || missing.length > 0) {
+      const argv = hostRoundArgv(node === undefined, missing, worktreePath);
+      // Concurrent cold reads of one worktree on one host share a single round.
+      const host =
+        argv === null
+          ? null
+          : await cache.coalesce(JSON.stringify([hostKey, worktreePath, argv]), () =>
+              runProbeRound(executor, argv, HOST_ROUND_TAGS, HOST_ROUND_TIMEOUT_MS, worktreePath),
+            );
+      if (host !== null) {
+        if (node === undefined) {
+          const nodeVersion = versionOf(singleRecord(host, 'NV'));
+          if (nodeVersion !== undefined) {
+            node = nodeVersion;
+            cache.setHostValue(hostKey, 'node', nodeVersion, nowMs());
+          }
+        }
+        const answers = host.get('EV') ?? [];
+        if (answers.length === missing.length) {
+          missing.forEach((name, index) => {
+            const answer = answers[index];
+            // printenv exits 1 for a variable that is not set: its value is the empty string.
+            if (answer === undefined || (answer.rc !== 0 && answer.rc !== 1)) {
+              return;
+            }
+            if (answer.bytes > BATCH_DECLARED_VALUE_MAX_BYTES) {
+              return;
+            }
+            const value = answer.rc === 1 ? '' : answer.text.replace(/\n$/, '');
+            if (Buffer.byteLength(value, 'utf8') > BATCH_DECLARED_VALUE_MAX_BYTES) {
+              return;
+            }
+            values.set(name, value);
+            cache.setHostValue(hostKey, 'env:' + name, value, nowMs());
+          });
+        }
+      }
+    }
+
+    const toolchainVersions: GateReceiptToolchainVersions | undefined =
+      tools === undefined || node === undefined ? undefined : { node, ...tools };
+    let declaredEnvironmentDigest: string | undefined;
+    if (names !== undefined && names.every((name) => values.has(name))) {
+      declaredEnvironmentDigest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            names,
+            values: Object.fromEntries(names.map((name): [string, string] => [name, values.get(name) ?? ''])),
+          }),
+        )
+        .digest('hex');
+    }
+    return { treeHash, toolchainVersions, declaredEnvironmentDigest };
+  } catch {
+    return unreadable;
   }
 }

@@ -87,6 +87,26 @@ export type ListOpenPullRequestsByBaseResult =
   | { readonly outcome: 'listed'; readonly pullRequests: readonly OpenPullRequestSummary[] }
   | { readonly outcome: 'unavailable'; readonly reason: string };
 
+// --- H21: read-only open-PR head listing -------------------------------------
+
+export interface ListOpenPullRequestHeadsRequest {
+  readonly repository?: ForgeRepositoryRef;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** One open pull request of the base repository: number and branch names only; forks are never listed. */
+export interface OpenPullRequestHeadSummary {
+  readonly number: number;
+  readonly headRef: string;
+  readonly baseRef: string;
+}
+
+/** A partial or unreadable answer is `unavailable`, never a shorter list. */
+export type ListOpenPullRequestHeadsResult =
+  | { readonly outcome: 'listed'; readonly pullRequests: readonly OpenPullRequestHeadSummary[] }
+  | { readonly outcome: 'unavailable'; readonly reason: string };
+
 // --- CO20: read-only merged-PR CI cost --------------------------------------
 
 export interface ReadPullRequestCiCostRequest {
@@ -330,6 +350,13 @@ export interface ForgeReadPort {
    * mutates nothing.
    */
   listOpenPullRequestsByBase(request: ListOpenPullRequestsByBaseRequest): Promise<ListOpenPullRequestsByBaseResult>;
+  /**
+   * List every open pull request of the base repository whose head branch
+   * lives in that repository (number, head and base branch names), fully
+   * paginated; mutates nothing. Optional so a port without it refuses the
+   * orphan reconciliation instead of breaking the port's other consumers.
+   */
+  listOpenPullRequestHeads?(request: ListOpenPullRequestHeadsRequest): Promise<ListOpenPullRequestHeadsResult>;
   /** Whether a transport and a repository are configured. */
   isConfigured(): boolean;
 }

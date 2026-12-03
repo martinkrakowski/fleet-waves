@@ -54,6 +54,13 @@ export interface AdvanceLaneRunRequest {
   readonly nowIso: string;
   /** The session-start gate to consult before a dispatch or review intent; when absent nothing is gated. */
   readonly startGate?: SessionStartGate;
+  /**
+   * PF2: the conductor pass probed this run's worktree and decided the run is a
+   * phantom (absent on its recorded host, or never recorded past the grace
+   * window). The decider then parks the run `no-worktree` when it is in an
+   * active state with no pending intent. Absent or false: no finding.
+   */
+  readonly worktreePhantom?: boolean;
 }
 
 export type AdvanceLaneRunRefusal =

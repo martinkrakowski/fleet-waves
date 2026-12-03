@@ -713,26 +713,24 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(passedGate.requests).toHaveLength(1);
   });
 
-  it('refuses an explicit retry run without a stored congested prior run and runs nothing', async () => {
+  it('GC2: an explicit run past the stored runs is granted as the highest stored run + 1, never refused for a missing predecessor', async () => {
     const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
     const { deps, journal } = makeDeps({ gate });
     const useCase = new RequestAttemptAcceptanceUseCase(deps);
 
-    // No run stored at all: run 1 needs a congested or failed run 0.
-    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 1 }));
-    expect(refused).toEqual({
-      verdict: 'unknown',
-      reason:
-        'Unknown: gate run 1 requires a stored congested, unknown or failed gate run 0 for head ' + HEAD_SHA,
-    });
+    // Nothing stored: a lane retry index of 3 grants run 0 (stored + 1), and
+    // the gate runs once under the plain key instead of refusing forever.
+    const granted = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 3 }));
+    expect(granted.verdict).toBe('passed');
+    expect(gate.requests).toHaveLength(1);
+    expect(journal.entries.some((entry) => entry.id.includes('/g3'))).toBe(false);
 
-    // A passed run 0 is stored: run 2 is refused because run 1 is not stored,
-    // not because run 0 passed.
-    const first = await useCase.evaluateAttemptGate(gateRequest());
-    expect(first.verdict).toBe('passed');
+    // A passed run 0 is stored: run 2 clamps to run 1, which a passed run 0
+    // does not grant, so it is refused with the typed signal and runs nothing.
     const refused2 = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
     expect(refused2.verdict).toBe('unknown');
     expect(refused2.verdict === 'unknown' && refused2.congested).toBeUndefined();
+    expect(refused2.verdict === 'unknown' && refused2.refused).toBe('prior-run-ineligible');
 
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
@@ -751,6 +749,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
       verdict: 'unknown',
       reason:
         'Unknown: gate run 1 requires a stored congested, unknown or failed gate run 0 for head ' + HEAD_SHA,
+      refused: 'prior-run-ineligible',
     });
     expect(gate.requests).toHaveLength(1);
     expect(journal.entries.every((entry) => !entry.id.includes('/g'))).toBe(true);
@@ -919,6 +918,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
       verdict: 'unknown',
       reason:
         'Unknown: gate run 2 requires a stored congested, unknown or failed gate run 1 for head ' + HEAD_SHA,
+      refused: 'failures-exhausted',
     });
     expect(gate.requests).toHaveLength(2);
     expect(journal.entries.some((entry) => entry.id.includes('/g2'))).toBe(false);
@@ -1008,13 +1008,12 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const run0 = await useCase.evaluateAttemptGate(gateRequest());
     expect(run0).toMatchObject({ verdict: 'unknown', congested: true });
 
-    const refused = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
-    expect(refused).toEqual({
-      verdict: 'unknown',
-      reason:
-        'Unknown: gate run 2 requires a stored congested, unknown or failed gate run 1 for head ' + HEAD_SHA,
-    });
-    expect(gate.requests).toHaveLength(1);
+    // GC2: run 2 is requested but only run 0 is stored, so the granted run is
+    // stored + 1 = run 1 (a congested run 0 grants it); run 2 never journals.
+    const granted = await useCase.evaluateAttemptGate(gateRequest({ gateRun: 2 }));
+    expect(granted).toMatchObject({ verdict: 'unknown', congested: true });
+    expect(gate.requests).toHaveLength(2);
+    expect(journal.entries.some((entry) => entry.id.includes('/g1'))).toBe(true);
     expect(journal.entries.every((entry) => !entry.id.includes('/g2'))).toBe(true);
   });
 

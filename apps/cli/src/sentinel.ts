@@ -1,0 +1,621 @@
+/**
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV13.
+ * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
+ * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
+ * (or the pass was refused), 2 on a usage error.
+ *
+ * Output discipline: stdout and stderr carry check ids, verdicts, counts, fixed reason codes and ISO times
+ * only. A usage error prints a fixed line and the help text and never echoes the rejected argument. The
+ * command never throws.
+ *
+ * Probe configuration lives in the operator environment, never in the command line: FLEET_SENTINEL_DRIVER_UNIT,
+ * FLEET_SENTINEL_WORKTREE_CLONE, FLEET_SENTINEL_WORKTREE_LIMIT, FLEET_SENTINEL_WORKTREE_FS (optional),
+ * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
+ * provider credit read. A probe without its configuration is `unknown`, never `ok`.
+ */
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { types } from 'node:util';
+import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
+import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
+import {
+  AttemptRepositoryAdapter,
+  ConductorDriverLeaseAdapter,
+  ConductorHaltAdapter,
+  ConductorPassTraceAdapter,
+  DiagnoseInvariantFailureUseCase,
+  DoctorAttentionAdapter,
+  DoctorNtfyAdapter,
+  FileLockTimeoutError,
+  FindingsLogJsonlAdapter,
+  InvariantJournalAdapter,
+  InvariantSnapshotAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  LocalExecutor,
+  LunaDoctorDiagnosisAdapter,
+  RunInvariantChecksUseCase,
+  SshExecutor,
+  createFetchDoctorGenerate,
+  readInvariantCredit,
+  readInvariantRunFacts,
+  readInvariantActiveRunWorktrees,
+  WorktreeExistenceAdapter,
+  ExecutorForHost,
+  type WorktreeExistencePort,
+  latestGateJobKey,
+  gateJobKeyHash,
+  ExecutionJournalAdapter,
+  readInvariantSeatStats,
+  slowestPhaseOf,
+  withBlindFailures,
+  withFileLock,
+  type DiagnoseInvariantFailureRequest,
+  type DiagnoseInvariantFailureResult,
+  type BlindCheck,
+  type InvariantProbeReader,
+  type InvariantThresholds,
+  type RunInvariantChecksRequest,
+  type RunInvariantChecksResult,
+} from '@fleet/work-execution';
+
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult } from '@fleet/installation';
+
+import type { CliIo } from './index.js';
+
+export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
+  sentinel invariants [--json]            run the invariant checks once, read-only
+  sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
+
+/** The overall deadline of one pass, in milliseconds. */
+export const SENTINEL_DEADLINE_MS = 60_000;
+
+/** The deadline of the optional doctor pass that follows, in milliseconds. */
+export const SENTINEL_DOCTOR_DEADLINE_MS = 120_000;
+
+/** How long a doctor pass waits for another pass's lock, in milliseconds. */
+const DOCTOR_LOCK_WAIT_MS = 2000;
+
+/** The Lane Doctor's project id when none is configured. */
+const DEFAULT_DOCTOR_PROJECT_ID = 'fleet-v2';
+
+const MAX_ARGV = 16;
+const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
+const CREDIT_BODY_MAX_BYTES = 64 * 1024;
+const SAFE_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /]{0,200}$/;
+
+export interface SentinelCliOptions {
+  readonly stateDir?: string;
+  readonly now?: () => string;
+  /** The environment the probes are configured from; defaults to `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Replaces the composed pass (tests only). */
+  readonly run?: (request: RunInvariantChecksRequest) => Promise<RunInvariantChecksResult>;
+  /** Replaces the composed doctor pass (tests only). */
+  readonly doctor?: (request: DiagnoseInvariantFailureRequest) => Promise<DiagnoseInvariantFailureResult>;
+  /** The credit transport (tests only); production reads the key proxy named by FLEET_REVIEW_API_BASE_URL. */
+  /** Replaces the installation loader (tests only). */
+  readonly loadInstallation?: () => LoadResult;
+  readonly creditTransport?: (timeoutMs: number) => Promise<unknown>;
+  /** INV10's existence probe (tests only); production resolves each recorded host through the installation. */
+  readonly worktreeExistence?: WorktreeExistencePort;
+}
+
+function isValidArgv(argv: unknown): argv is readonly string[] {
+  try {
+    if (!Array.isArray(argv) || argv.length > MAX_ARGV) return false;
+    for (let index = 0; index < argv.length; index += 1) {
+      if (!Object.hasOwn(argv, index) || typeof argv[index] !== 'string') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when argv asks for help: `help`, `--help`, `-h`, or `invariants --help|-h` and nothing else. Never throws. */
+export function sentinelHelpRequested(argv: readonly string[]): boolean {
+  try {
+    if (!Array.isArray(argv) || argv.length === 0) return false;
+    const first: unknown = argv[0];
+    if (typeof first !== 'string') return false;
+    if (HELP_TOKENS.includes(first)) return true;
+    return first === 'invariants' && argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
+  } catch {
+    return false;
+  }
+}
+
+function usage(io: CliIo): number {
+  io.stderr(`Invalid sentinel arguments\n${SENTINEL_HELP}\n`);
+  return 2;
+}
+
+function safeText(value: unknown, pattern: RegExp, fallback: string): string {
+  return typeof value === 'string' && pattern.test(value) ? value : fallback;
+}
+
+function envValue(env: Readonly<Record<string, string | undefined>>, key: string): string | undefined {
+  const value = env[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** The provider credit in dollars through the key proxy; the key is added by the proxy, never read here. */
+function proxyCreditTransport(baseUrl: string): (timeoutMs: number) => Promise<unknown> {
+  return async (timeoutMs) => {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/credits`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+    });
+    if (!response.ok) return undefined;
+    const declared = Number(response.headers.get('content-length') ?? '0');
+    if (Number.isFinite(declared) && declared > CREDIT_BODY_MAX_BYTES) return undefined;
+    const text = await response.text();
+    if (text.length > CREDIT_BODY_MAX_BYTES) return undefined;
+    const data = (JSON.parse(text) as { data?: { total_credits?: unknown; total_usage?: unknown } }).data;
+    const total = data?.total_credits;
+    const used = data?.total_usage;
+    return typeof total === 'number' && typeof used === 'number' ? total - used : undefined;
+  };
+}
+
+/**
+ * The environment of the driver-unit probes: the executor's usual host variables plus XDG_RUNTIME_DIR
+ * (a directory path, not a credential), which a `systemctl --user` call needs to reach the user manager.
+ */
+export function driverUnitEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_RUNTIME_DIR']) {
+    const value = env[key] ?? process.env[key];
+    if (value !== undefined && value !== '') out[key] = value;
+  }
+  return out;
+}
+
+/** Composes the real pass over read-only stores. Never takes the driver lease. */
+export function composeSentinelRun(
+  options: SentinelCliOptions,
+): (request: RunInvariantChecksRequest) => Promise<RunInvariantChecksResult> {
+  const env = options.env ?? process.env;
+  const stateDir = options.stateDir;
+  const executor = new LocalExecutor();
+  const gateHost = envValue(env, 'FLEET_SENTINEL_GATE_HOST');
+  const gateName = gateHost === undefined ? undefined : gateHost === 'local' ? 'local' : gateHost.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
+  const gateExecutor = gateHost === undefined ? undefined : gateHost === 'local' ? executor : new SshExecutor({ host: gateHost });
+  const clone = envValue(env, 'FLEET_SENTINEL_WORKTREE_CLONE');
+  const limit = Number(envValue(env, 'FLEET_SENTINEL_WORKTREE_LIMIT'));
+
+  const runRepo = stateDir === undefined ? undefined : new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
+  const runJournal = stateDir === undefined ? undefined : new LaneRunJournalAdapter({ stateDir, readOnly: true });
+  const attemptRepo = stateDir === undefined ? undefined : new AttemptRepositoryAdapter({ stateDir, readOnly: true });
+  const actionJournal = stateDir === undefined ? undefined : new ExecutionJournalAdapter({ stateDir, readOnly: true });
+  const halt = stateDir === undefined ? undefined : new ConductorHaltAdapter({ stateDir, readOnly: true });
+  const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
+  const nowMs = (): number => Date.now();
+  const unavailable = { unavailable: true } as const;
+  const existence = composeWorktreeExistence(options, executor);
+
+  const runFacts = async (ms: number) =>
+    runRepo === undefined || runJournal === undefined
+      ? unavailable
+      : readInvariantRunFacts({ runRepo, runJournal, ...(gateName === undefined ? {} : { gateHost: gateName }) }, ms);
+
+  const readers: Record<string, InvariantProbeReader> = {
+    gatingRuns: async (ms) => {
+      const facts = await runFacts(ms);
+      if ('unavailable' in facts) return unavailable;
+      if (facts.gatingRuns.length === 0) return facts.gatingRuns;
+      if (actionJournal === undefined) return unavailable;
+      // Each run's gate jobs are named from the hash of its latest gate key; a run that cannot be keyed stays unidentified.
+      const keyed: unknown[] = [];
+      const hashByAttempt = new Map<string, string | null | undefined>();
+      for (const { attemptId, ...run } of facts.gatingRuns) {
+        if (attemptId === undefined) {
+          keyed.push(run);
+          continue;
+        }
+        if (!hashByAttempt.has(attemptId)) {
+          try {
+            const key = latestGateJobKey(await actionJournal.listJournalEntriesForAttempt(attemptId), attemptId);
+            hashByAttempt.set(attemptId, key === 'malformed' ? undefined : key === null ? null : gateJobKeyHash(key));
+          } catch {
+            hashByAttempt.set(attemptId, undefined);
+          }
+        }
+        const hash = hashByAttempt.get(attemptId);
+        keyed.push(hash === undefined ? run : { ...run, gateKeyHash: hash });
+      }
+      return keyed;
+    },
+    driverLease: async (ms) => {
+      if (lease === undefined) return unavailable;
+      const facts = await runFacts(ms);
+      if ('unavailable' in facts) return unavailable;
+      const record = await lease.read();
+      const present = record !== null;
+      const lapsed = present && Date.parse(record.leaseUntilIso) <= nowMs();
+      return { present, lapsed, activeRuns: facts.activeRuns, ...(present ? { leaseUntilIso: record.leaseUntilIso } : {}) };
+    },
+    haltMarker: async () => {
+      if (halt === undefined) return unavailable;
+      const state = await halt.read();
+      return { state: state.state };
+    },
+    // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
+    journalIntegrity: async (ms) => {
+      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
+      const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
+      // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
+      if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
+      if (attempts.status === 'rejected') return { corruptCount: 1 };
+      // A readable store must also answer a dense list of records that carry an id; anything else is unknown.
+      const rows: unknown = attempts.value;
+      if (!Array.isArray(rows)) return unavailable;
+      for (let i = 0; i < rows.length; i += 1) {
+        const row: unknown = Object.getOwnPropertyDescriptor(rows, i)?.value;
+        if (typeof row !== 'object' || row === null || typeof Object.getOwnPropertyDescriptor(row, 'id')?.value !== 'string') {
+          return unavailable;
+        }
+      }
+      return { corruptCount: 0 };
+    },
+    // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
+    // through the installation's own host resolution; without an installation the reading is unavailable.
+    activeRunWorktrees: async (ms) => {
+      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined || existence === undefined) {
+        return unavailable;
+      }
+      return readInvariantActiveRunWorktrees(
+        { runRepo, runJournal, attemptRepo, worktreeExistence: existence },
+        ms,
+      );
+    },
+    creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
+    seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
+    // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
+    passTimings: async () => {
+      if (stateDir === undefined) return unavailable;
+      const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+      if (listed.outcome !== 'listed') return unavailable;
+      const rows: { durationMs: number | null; slowestPhase: string | null; slowestPhaseCalls: number }[] = [];
+      for (const trace of listed.traces) {
+        if (trace.timing === undefined) {
+          rows.push({ durationMs: null, slowestPhase: null, slowestPhaseCalls: 0 });
+          continue;
+        }
+        const slowest = slowestPhaseOf(trace.timing);
+        rows.push({
+          durationMs: trace.timing.durationMs,
+          slowestPhase: slowest === null ? null : slowest.phase,
+          slowestPhaseCalls: slowest === null ? 0 : slowest.remoteCalls,
+        });
+      }
+      return rows;
+    },
+  };
+
+  // INV12 and INV13 read the installation file itself; a missing or invalid file is unknown, never a pass.
+  const configHealth = (): ConfigHealth | undefined => {
+    try {
+      const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+      return loaded.status === 'loaded' ? assessConfigHealth(loaded.model) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  readers.seatChains = async () => {
+    const health = configHealth();
+    return health === undefined
+      ? unavailable
+      : health.chains.map((chain) => ({
+          role: chain.role,
+          steps: chain.steps,
+          usable: chain.usable,
+          unavailable: chain.unavailable.map((entry) => ({ seatId: entry.seatId, reason: entry.reason })),
+        }));
+  };
+  readers.worktreeGc = async () => {
+    const health = configHealth();
+    return health === undefined ? unavailable : { state: health.reaper };
+  };
+
+  const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
+  const fsPath = envValue(env, 'FLEET_SENTINEL_WORKTREE_FS') ?? clone;
+  const restartWindow = sentinelThresholds(options).driverRestartWindow?.windowMinutes;
+  const snapshotPort = new InvariantSnapshotAdapter({
+    executor,
+    ...(restartWindow === undefined ? {} : { restartWindowMinutes: restartWindow }),
+    ...(gateName === undefined || gateExecutor === undefined ? {} : { hostExecutors: { [gateName]: gateExecutor } }),
+    driverUnitName: unit as string,
+    worktreeClonePath: clone as string,
+    worktreeLimit: limit,
+    worktreeFilesystemPath: fsPath as string,
+    // The clone and filesystem paths are on the gate/lane host when one is configured.
+    ...(gateName === undefined ? {} : { worktreeHostName: gateName }),
+    driverUnitEnv: driverUnitEnv(env),
+    readers,
+  });
+  const useCase = new RunInvariantChecksUseCase({
+    snapshotPort,
+    journalPort: new InvariantJournalAdapter(stateDir === undefined ? {} : { stateDir }),
+    isProxy: types.isProxy,
+  });
+  return (request) => useCase.runInvariantChecks(request);
+}
+
+/**
+ * INV10's existence probe: each recorded host is resolved through the installation's own hosts, exactly as the
+ * conductor resolves it. Without a valid installation there is no host to ask, so the reading is unavailable.
+ */
+function composeWorktreeExistence(options: SentinelCliOptions, legacyExecutor: LocalExecutor): WorktreeExistencePort | undefined {
+  if (options.worktreeExistence !== undefined) return options.worktreeExistence;
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    if (loaded.status === 'invalid') return undefined;
+    const hosts = (loaded.installation as { hosts?: ConstructorParameters<typeof ExecutorForHost>[0]['hosts'] }).hosts;
+    if (hosts === undefined) return undefined;
+    const resolver = new ExecutorForHost({ hosts, legacyExecutor });
+    return new WorktreeExistenceAdapter({ executorForRecordedHost: (recorded) => resolver.executorForRecordedHost(recorded) });
+  } catch {
+    return undefined;
+  }
+}
+
+/** INV10 judges a run with no recorded worktree by the conductor's own grace window, so the two never disagree. */
+function conductorPhantomGraceMinutes(options: SentinelCliOptions): number {
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    const policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+    return resolveConductorPolicy(policy as Parameters<typeof resolveConductorPolicy>[0]).phantomRunGraceMinutes;
+  } catch {
+    return resolveConductorPolicy(undefined).phantomRunGraceMinutes;
+  }
+}
+
+function resolvedInvariantsPolicy(options: SentinelCliOptions): ReturnType<typeof resolveSentinelPolicy>['invariants'] {
+  let policy: unknown;
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+  } catch {
+    policy = undefined;
+  }
+  return resolveSentinelPolicy(policy).invariants;
+}
+
+/** Consecutive unknown runs before a check is reported blind: `policy.sentinel.invariants.blindAfterRuns`, default 6. */
+export function sentinelBlindAfterRuns(options: SentinelCliOptions): number {
+  return resolvedInvariantsPolicy(options).blindAfterRuns;
+}
+
+/** Minutes the doctor stays quiet about a check whose evidence digest is unchanged: `policy.sentinel.invariants.doctorUnchangedDebounceMinutes`, default 360. */
+export function sentinelDoctorUnchangedDebounceMinutes(options: SentinelCliOptions): number {
+  return resolvedInvariantsPolicy(options).doctorUnchangedDebounceMinutes;
+}
+
+/** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
+export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
+  const p = resolvedInvariantsPolicy(options);
+  return {
+    gatingStallMinutes: p.gatingStallMinutes,
+    gatingStallMinCount: p.gatingStallMinCount,
+    worktreeMargin: p.worktreeMargin,
+    minFreeDiskGiB: p.minFreeDiskGiB,
+    creditMinUsd: p.creditMinUsd,
+    seatErrorRateMax: p.seatErrorRateMax,
+    driverRestartWindow: { windowMinutes: p.driverRestartWindow, maxRestarts: 3 },
+    driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
+    seatMinSample: p.seatMinSample,
+    missingJobGraceMinutes: p.missingJobGraceMinutes,
+    phantomRunGraceMinutes: conductorPhantomGraceMinutes(options),
+    slowPassP50Seconds: p.slowPassP50Seconds,
+    slowPassMaxSeconds: p.slowPassMaxSeconds,
+    slowPassWindow: p.slowPassWindow,
+  };
+}
+
+/**
+ * Composes the suggest-only Lane Doctor pass from the operator environment, or returns a fixed reason
+ * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
+ * FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA (the key is added by the proxy, never read here);
+ * FLEET_DOCTOR_MODEL names the seat and FLEET_DOCTOR_IMPLEMENTER_MODELS (comma separated) lists models it
+ * may never be (required: without it the step is skipped). FLEET_DOCTOR_NTFY_ENDPOINT and FLEET_DOCTOR_NTFY_TOKEN_FILE (both or neither) enable the
+ * notice. FLEET_DOCTOR_PROJECT_ID names the attention item's project. Nothing here changes run state.
+ */
+export function composeSentinelDoctor(
+  options: SentinelCliOptions,
+):
+  | { readonly ok: true; readonly run: (request: DiagnoseInvariantFailureRequest) => Promise<DiagnoseInvariantFailureResult> }
+  | { readonly ok: false; readonly reason: string } {
+  const env = options.env ?? process.env;
+  const stateDir = options.stateDir;
+  if (stateDir === undefined) return { ok: false, reason: 'state-dir-missing' };
+  const model = envValue(env, 'FLEET_DOCTOR_MODEL');
+  if (model === undefined) return { ok: false, reason: 'doctor-model-missing' };
+  const api = resolveApiReviewSettings(env);
+  if (api.problemCode !== undefined) return { ok: false, reason: 'review-api-misconfigured' };
+  if (api.apiBaseURL === undefined || api.apiSchemaEnforcement === undefined) return { ok: false, reason: 'review-api-missing' };
+  const ntfyEndpoint = envValue(env, 'FLEET_DOCTOR_NTFY_ENDPOINT');
+  const ntfyTokenFile = envValue(env, 'FLEET_DOCTOR_NTFY_TOKEN_FILE');
+  if ((ntfyEndpoint === undefined) !== (ntfyTokenFile === undefined)) return { ok: false, reason: 'ntfy-half-configured' };
+  const implementerModels = (envValue(env, 'FLEET_DOCTOR_IMPLEMENTER_MODELS') ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  // Fail closed: with no list there is nothing to prove the seat is not an implementer.
+  if (implementerModels.length === 0) return { ok: false, reason: 'implementer-models-missing' };
+  const nowIso = options.now ?? (() => new Date().toISOString());
+  const attentionClock = { nowIso: () => new Date().toISOString() };
+  const recordAttention = new RecordAttentionItemUseCase({
+    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
+    clock: attentionClock,
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
+  });
+  const useCase = new DiagnoseInvariantFailureUseCase({
+    diagnosis: new LunaDoctorDiagnosisAdapter({
+      generate: createFetchDoctorGenerate({ baseURL: api.apiBaseURL, model, schemaEnforcement: api.apiSchemaEnforcement }),
+      model,
+      implementerModels,
+      nowMs: () => Date.parse(nowIso()),
+    }),
+    attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
+    findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
+    now: nowIso,
+    isProxy: types.isProxy,
+    ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
+      ? {}
+      : { notifier: new DoctorNtfyAdapter({ endpoint: ntfyEndpoint, tokenFile: ntfyTokenFile }) }),
+  });
+  // Two passes must not read the findings, both find nothing recent and both call the model: the
+  // whole pass runs under one lock, so the second reads the first's finding and is debounced. A lock
+  // held past the wait is reported as busy; one left by a killed run names its holder and needs the
+  // operator to remove it once that process is gone.
+  const lockPath = join(stateDir, 'sentinel', 'doctor.lock');
+  return {
+    ok: true,
+    run: async (request) => {
+      try {
+        await mkdir(join(stateDir, 'sentinel'), { recursive: true, mode: 0o700 });
+        return await withFileLock(lockPath, () => useCase.diagnoseInvariantFailures(request), { timeoutMs: DOCTOR_LOCK_WAIT_MS });
+      } catch (error) {
+        if (error instanceof FileLockTimeoutError) {
+          return { outcome: 'refused', exitCode: 1, reasonCode: 'doctor-busy' };
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+function doctorProjectId(options: SentinelCliOptions): string {
+  const configured = envValue(options.env ?? process.env, 'FLEET_DOCTOR_PROJECT_ID');
+  return configured !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(configured) ? configured : DEFAULT_DOCTOR_PROJECT_ID;
+}
+
+function doctorDebounce(options: SentinelCliOptions): { readonly debounceMinutes?: number } {
+  const raw = envValue(options.env ?? process.env, 'FLEET_DOCTOR_DEBOUNCE_MINUTES');
+  if (raw === undefined || !/^[0-9]{1,5}$/.test(raw)) return {};
+  return { debounceMinutes: Number(raw) };
+}
+
+/** The doctor's counts and fixed codes as one summary object; ids, codes and counts only. */
+type DoctorSummary =
+  | { readonly status: 'skipped'; readonly reason: string }
+  | { readonly status: 'refused'; readonly reason: string }
+  | { readonly status: 'ran'; readonly outcome: string; readonly counts: Readonly<Record<string, number | boolean>> };
+
+function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary {
+  if (result.outcome === 'refused') return { status: 'refused', reason: safeText(result.reasonCode, SAFE_CODE, 'unknown') };
+  const { outcome, exitCode, ...counts } = result;
+  void exitCode;
+  return { status: 'ran', outcome, counts };
+}
+
+function doctorText(summary: DoctorSummary): string {
+  if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
+  const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
+  return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
+}
+
+async function runDoctor(
+  options: SentinelCliOptions,
+  results: RunInvariantChecksResult['results'],
+  nowIso: string,
+  blind: readonly BlindCheck[] = [],
+  verdictHistory: NonNullable<Extract<RunInvariantChecksResult, { outcome: 'ok' }>['verdictHistory']> = {},
+): Promise<DoctorSummary> {
+  try {
+    // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
+    const doctorResults = withBlindFailures(results ?? [], blind);
+    const failed = doctorResults.some((r) => r.verdict === 'fail');
+    if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
+    let run = options.doctor;
+    if (run === undefined) {
+      const composed = composeSentinelDoctor(options);
+      if (!composed.ok) return { status: 'skipped', reason: composed.reason };
+      run = composed.run;
+    }
+    const request: DiagnoseInvariantFailureRequest = {
+      projectId: doctorProjectId(options),
+      results: doctorResults,
+      deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
+      ...doctorDebounce(options),
+      unchangedDebounceMinutes: sentinelDoctorUnchangedDebounceMinutes(options),
+      ...(Object.keys(verdictHistory).length === 0 ? {} : { verdictHistoryByInvariant: verdictHistory }),
+    };
+    return summarizeDoctor(await run(request));
+  } catch {
+    return { status: 'refused', reason: 'doctor-failed' };
+  }
+}
+
+function blindOf(result: RunInvariantChecksResult): readonly BlindCheck[] {
+  return result.outcome === 'ok' ? (result.blind ?? []) : [];
+}
+
+function formatText(result: RunInvariantChecksResult): string {
+  if (result.outcome === 'refused') {
+    const lines = [`refused ${safeText(result.reason, SAFE_CODE, 'unknown')}`];
+    for (const r of result.results ?? []) {
+      lines.push(`${r.id} ${r.verdict} ${r.evidence.map((e) => safeText(e, SAFE_EVIDENCE, '?')).join(' ')}`.trimEnd());
+    }
+    return `${lines.join('\n')}\n`;
+  }
+  const lines = result.results.map((r) =>
+    `${r.id} ${r.verdict} ${r.evidence.map((e) => safeText(e, SAFE_EVIDENCE, '?')).join(' ')}`.trimEnd(),
+  );
+  for (const entry of blindOf(result)) lines.push(`sentinel-blind ${entry.id} consecutive-unknown=${entry.consecutive}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
+  const results = (result.results ?? []).map((r) => ({
+    id: r.id,
+    verdict: r.verdict,
+    evidence: r.evidence.map((e) => safeText(e, SAFE_EVIDENCE, '?')),
+    observedAt: r.observedAt,
+  }));
+  return `${JSON.stringify({
+    outcome: result.outcome,
+    exitCode: result.exitCode,
+    ...(result.outcome === 'refused' ? { reason: safeText(result.reason, SAFE_CODE, 'unknown') } : {}),
+    results,
+    observedAt,
+    ...(blindOf(result).length === 0 ? {} : { blind: blindOf(result).map((b) => ({ id: b.id, consecutive: b.consecutive })) }),
+    ...(doctor === undefined ? {} : { doctor }),
+  })}\n`;
+}
+
+export async function sentinelCommand(
+  argv: readonly string[],
+  io: CliIo,
+  options: SentinelCliOptions = {},
+): Promise<number> {
+  try {
+    if (!isValidArgv(argv) || argv.length === 0) return usage(io);
+    if (sentinelHelpRequested(argv)) {
+      io.stdout(`${SENTINEL_HELP}\n`);
+      return 0;
+    }
+    if (argv[0] !== 'invariants') return usage(io);
+    const rest = argv.slice(1);
+    if (rest.length > 2 || rest.some((arg) => arg !== '--json' && arg !== '--doctor') || new Set(rest).size !== rest.length) {
+      return usage(io);
+    }
+    const json = rest.includes('--json');
+    const withDoctor = rest.includes('--doctor');
+
+    const nowIso = (options.now ?? (() => new Date().toISOString()))();
+    const run = options.run ?? composeSentinelRun(options);
+    const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
+    const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
+    io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
+    return result.exitCode === 0 ? 0 : 1;
+  } catch {
+    io.stderr('sentinel invariants could not complete\n');
+    return 1;
+  }
+}

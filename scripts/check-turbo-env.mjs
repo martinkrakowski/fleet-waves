@@ -49,6 +49,17 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Lane Doctor operator configuration, read once at the sentinel CLI boundary; no build or test output depends on them.
+  "FLEET_DOCTOR_IMPLEMENTER_MODELS",
+  "FLEET_DOCTOR_MODEL",
+  "FLEET_DOCTOR_NTFY_ENDPOINT",
+  // Operator probe configuration for `fleet-v2 sentinel invariants` (apps/cli/src/sentinel.ts): read once at the CLI
+  // boundary to locate the worktree clone and filesystem; they change no build or test output, so they are not task inputs.
+  "FLEET_SENTINEL_DRIVER_UNIT",
+  "FLEET_SENTINEL_GATE_HOST",
+  "FLEET_SENTINEL_WORKTREE_CLONE",
+  "FLEET_SENTINEL_WORKTREE_FS",
+  "FLEET_SENTINEL_WORKTREE_LIMIT",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
@@ -128,6 +139,8 @@ const RUNTIME_ONLY = new Set([
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never
 // hashed and never passed into a task. Code reads them only at runtime; tests plant fakes.
 const CREDENTIAL = new Set([
+  // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
+  "FLEET_DOCTOR_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",
   "GH_ENTERPRISE_TOKEN",
   "GITHUB_ENTERPRISE_TOKEN",
