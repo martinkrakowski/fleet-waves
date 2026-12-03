@@ -17,8 +17,12 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
+import { resolveTestWorkers } from './vitest.workers.ts';
+
 const runsFromRepositoryRoot = () =>
   realpathSync(process.cwd()) === realpathSync(import.meta.dirname);
+
+const maxWorkers = resolveTestWorkers(process.env);
 
 const globalTmpSetup = resolve(import.meta.dirname, 'vitest.global-tmp.ts');
 
@@ -27,6 +31,7 @@ export default defineConfig(
     ? {
         test: {
           globalSetup: [globalTmpSetup],
+          maxWorkers,
           passWithNoTests: true,
           projects: [
             { root: 'packages/brief-knowledge', test: { name: '@fleet/brief-knowledge', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
@@ -52,5 +57,5 @@ export default defineConfig(
           },
         },
       }
-    : { test: { globalSetup: [globalTmpSetup] } },
+    : { test: { globalSetup: [globalTmpSetup], maxWorkers } },
 );
