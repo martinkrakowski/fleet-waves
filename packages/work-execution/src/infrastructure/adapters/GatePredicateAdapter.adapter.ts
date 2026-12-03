@@ -44,6 +44,7 @@ export interface GateSlotConfiguration {
   readonly slots: number;
 }
 import { LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
+import { inCurrentPhase } from './PassPhaseRecorder.adapter.js';
 import type {
   LaneDiffCheckPort,
   LaneDiffCheckResult,
@@ -1958,11 +1959,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const laneDiffCheck = this.laneDiffCheckFor(executor);
     let result: LaneDiffCheckResult;
     try {
-      result = await laneDiffCheck.checkLaneDiff({
-        worktreePath: request.worktreePath,
-        baseCommit: request.baseCommit,
-        allowedPathPrefixes: request.allowedPathPrefixes,
-      });
+      result = await inCurrentPhase('diff-check', async () =>
+        await laneDiffCheck.checkLaneDiff({
+          worktreePath: request.worktreePath,
+          baseCommit: request.baseCommit,
+          allowedPathPrefixes: request.allowedPathPrefixes,
+        }),
+      );
     } catch {
       return this.diffUnknown(started, 'diff check threw');
     }

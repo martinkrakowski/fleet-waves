@@ -1,7 +1,7 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV9 and INV11.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
- * under a 60 s overall deadline. Exit codes: 0 when all nine are `ok`, 1 when any is `fail` or `unknown`
+ * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
  *
  * Output discipline: stdout and stderr carry check ids, verdicts, counts, fixed reason codes and ISO times
@@ -22,6 +22,7 @@ import {
   AttemptRepositoryAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
+  ConductorPassTraceAdapter,
   DiagnoseInvariantFailureUseCase,
   DoctorAttentionAdapter,
   DoctorNtfyAdapter,
@@ -42,6 +43,7 @@ import {
   gateJobKeyHash,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
+  slowestPhaseOf,
   withBlindFailures,
   withFileLock,
   type DiagnoseInvariantFailureRequest,
@@ -58,7 +60,7 @@ import { loadInstallation, resolveSentinelPolicy, type LoadResult } from '@fleet
 import type { CliIo } from './index.js';
 
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
-  sentinel invariants [--json]            run the nine invariant checks once, read-only
+  sentinel invariants [--json]            run the invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
@@ -255,6 +257,26 @@ export function composeSentinelRun(
     },
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
+    // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
+    passTimings: async () => {
+      if (stateDir === undefined) return unavailable;
+      const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+      if (listed.outcome !== 'listed') return unavailable;
+      const rows: { durationMs: number | null; slowestPhase: string | null; slowestPhaseCalls: number }[] = [];
+      for (const trace of listed.traces) {
+        if (trace.timing === undefined) {
+          rows.push({ durationMs: null, slowestPhase: null, slowestPhaseCalls: 0 });
+          continue;
+        }
+        const slowest = slowestPhaseOf(trace.timing);
+        rows.push({
+          durationMs: trace.timing.durationMs,
+          slowestPhase: slowest === null ? null : slowest.phase,
+          slowestPhaseCalls: slowest === null ? 0 : slowest.remoteCalls,
+        });
+      }
+      return rows;
+    },
   };
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
@@ -316,6 +338,9 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
     driverLeaseLapseMinutes: p.driverLeaseLapseMinutes,
     seatMinSample: p.seatMinSample,
     missingJobGraceMinutes: p.missingJobGraceMinutes,
+    slowPassP50Seconds: p.slowPassP50Seconds,
+    slowPassMaxSeconds: p.slowPassMaxSeconds,
+    slowPassWindow: p.slowPassWindow,
   };
 }
 

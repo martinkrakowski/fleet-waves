@@ -107,6 +107,8 @@ export * from "./OtlpJsonEncoder.helper.js";
 export * from "./OwnerDecisionAdapter.adapter.js";
 export * from "./OwnerItemsReadAdapter.adapter.js";
 export * from "./OwnerItemsWriteAdapter.adapter.js";
+export * from "./PassMetrics.helper.js";
+export * from "./PassPhaseRecorder.adapter.js";
 export * from "./PolicyMergeGrantAdapter.adapter.js";
 export * from "./ProcessTreeTerminationAdapter.adapter.js";
 export * from "./ProjectProbeAdapter.adapter.js";

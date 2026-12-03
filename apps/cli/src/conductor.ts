@@ -55,6 +55,8 @@ import {
   type ListLaneRunsResult,
   type ConductorScheduleRow,
   type ConductorPassTraceInput,
+  type ConductorPassTiming,
+  slowestPhaseOf,
   type ConductorPassTracePort,
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
@@ -1713,7 +1715,7 @@ async function runCommand(
       releaseTunnel: () => tunnel.release(),
       heartbeatDuringPass: beatNow,
       nextBeatDelayMs,
-      eachPass: async (pass, result, nowIso) => {
+      eachPass: async (pass, result, nowIso, timing) => {
         io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
         logAdmissionWaits(io, result);
         if (result.outcome === 'refused') {
@@ -1751,7 +1753,11 @@ async function runCommand(
           progressed: result.progressed,
           runs: result.runs,
           attention: result.attention,
+          ...(timing === null || timing === undefined ? {} : { timing }),
         });
+        if (timing !== null && timing !== undefined) {
+          await driver.passMetrics?.record(timing);
+        }
         // OT5: mark every advanced run after its pass has journalled its result
         // (only advanced passes journalled results; the exporter re-reads the
         // records, so the root is emitted whenever the run is already terminal).
@@ -2096,7 +2102,13 @@ async function pollConductorPasses(options: {
    * the forward running: detached lanes still talk to the server through it.
    */
   readonly releaseTunnel?: () => Promise<void>;
-  readonly eachPass: (pass: number, result: RunConductorPassResult, nowIso: string) => Promise<PollPassOutcome>;
+  readonly eachPass: (
+    pass: number,
+    result: RunConductorPassResult,
+    nowIso: string,
+    /** PF3: the pass duration and phase breakdown; null when not measured (dry-run). */
+    timing?: ConductorPassTiming | null,
+  ) => Promise<PollPassOutcome>;
   /**
    * O9 fix: heartbeats the registered orchestrator session while a pass runs.
    * A pass can outlive the 90 s lease, so the live conductor renews during the
@@ -2125,11 +2137,15 @@ async function pollConductorPasses(options: {
   try {
     for (let pass = 1; ; pass += 1) {
       const passNowIso = options.nowIso();
-      const result = await runPassWithHeartbeat(options, {
-        holderId: options.holderId,
-        nowIso: passNowIso,
-      });
-      const outcome = await options.eachPass(pass, result, passNowIso);
+      const runOnePass = (): ReturnType<typeof runPassWithHeartbeat> =>
+        runPassWithHeartbeat(options, { holderId: options.holderId, nowIso: passNowIso });
+      const recorder = options.driver.passRecorder;
+      const measured =
+        recorder === undefined
+          ? { result: await runOnePass(), timing: null }
+          : await recorder.measure(runOnePass);
+      const result = measured.result;
+      const outcome = await options.eachPass(pass, result, passNowIso, measured.timing);
       if (outcome.exitCode !== undefined) {
         exitCode = outcome.exitCode;
       }
@@ -2758,7 +2774,7 @@ async function printSchedulePasses(io: CliIo, runtime: FleetCliRuntime): Promise
   io.stdout(`passes ${passesResult.total} recorded\n`);
   for (const pass of passesResult.passes) {
     io.stdout(
-      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}\n`,
+      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}${pass.timing === undefined ? '' : ` duration ${Math.round(pass.timing.durationMs / 100) / 10}s`}\n`,
     );
   }
   return 0;
@@ -2895,6 +2911,40 @@ async function conductorStalledExit(
   return exitFor(result);
 }
 
+/** PF3: the newest recorded pass that carries a timing, as fixed-shape numbers and a phase token; null when none. */
+async function lastPassSummary(
+  conductor: FleetCliRuntime['conductor'],
+): Promise<{
+  readonly passId: string;
+  readonly nowIso: string;
+  readonly durationSeconds: number;
+  readonly slowestPhase: string | null;
+  readonly slowestPhaseSeconds: number | null;
+  readonly slowestPhaseRemoteCalls: number | null;
+} | null> {
+  try {
+    const listed = await conductor.listConductorPasses.listConductorPasses({});
+    if (listed.outcome !== 'listed') {
+      return null;
+    }
+    const pass = listed.passes.find((candidate) => candidate.timing !== undefined);
+    if (pass?.timing === undefined) {
+      return null;
+    }
+    const slowest = slowestPhaseOf(pass.timing);
+    return {
+      passId: pass.passId,
+      nowIso: pass.nowIso,
+      durationSeconds: Math.round(pass.timing.durationMs / 100) / 10,
+      slowestPhase: slowest === null ? null : slowest.phase,
+      slowestPhaseSeconds: slowest === null ? null : Math.round(slowest.ms / 100) / 10,
+      slowestPhaseRemoteCalls: slowest === null ? null : slowest.remoteCalls,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** `conductor status`: one JSON document describing lane runs (`--live` omits terminal runs). */
 async function conductorStatusExit(
   conductor: FleetCliRuntime['conductor'],
@@ -2903,11 +2953,14 @@ async function conductorStatusExit(
   runId: string | undefined,
   live: boolean,
 ): Promise<number> {
-  const result = await conductor.inspectLaneRuns.inspectLaneRuns({
+  const inspected = await conductor.inspectLaneRuns.inspectLaneRuns({
     nowIso,
     ...(runId !== undefined ? { runId } : {}),
     ...(live ? { live: true } : {}),
   });
+  // PF3: the last timed pass (duration, slowest phase and its remote calls), only when one is recorded.
+  const lastPass = await lastPassSummary(conductor);
+  const result = lastPass === null || inspected.outcome !== 'listed' ? inspected : { ...inspected, lastPass };
   // The status document carries `crashedStarts` only; an incomplete scan is told on stderr, not as an extra field.
   if (result.outcome === 'listed' && result.crashedStartsIncomplete === true) {
     io.stdout(`${JSON.stringify(result, (key: string, value: unknown) => (key === 'crashedStartsIncomplete' ? undefined : value))}\n`);
