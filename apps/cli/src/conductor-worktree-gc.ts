@@ -39,6 +39,8 @@ export const WORKTREE_GC_RETRY_MS = 10 * 60 * 1000;
 export const WORKTREE_GC_MAX_REMOVALS = 20;
 /** The longest a sweep may run: past it no new project or removal batch starts, and the driver stops waiting. */
 export const WORKTREE_GC_DEADLINE_MS = 45_000;
+/** Most gate-job directories one driver-scheduled sweep removes (they are small; the bound keeps the host call short). */
+export const GATE_JOB_GC_MAX_REMOVALS = 200;
 
 /** The summary of one sweep: counts and codes only, never a path. */
 export interface WorktreeGcSummary {
@@ -66,6 +68,23 @@ export interface WorktreeGcSummary {
     readonly repaired: number;
     readonly unknown: number;
   } | null;
+  /**
+   * The detached gate-job directory sweep: counts only. `null` when it did not run (deadline, lease lost);
+   * `unknown` carries a code. A dry run counts what it would remove.
+   */
+  readonly gateJobs:
+    | {
+        readonly outcome: 'swept';
+        readonly removed: number;
+        readonly keptLive: number;
+        readonly keptYoung: number;
+        readonly keptNoExit: number;
+        readonly refused: number;
+        readonly hostsFailed: number;
+        readonly capped: boolean;
+      }
+    | { readonly outcome: 'unknown'; readonly reason: string }
+    | null;
   /** True when this sweep wants an early retry (capped, refused or failed). */
   readonly retrySoon: boolean;
   /** The runs this sweep's terminal pass refused (kept), for the next sweep to skip. */
@@ -185,7 +204,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   let capped = false;
   let refusedRunIds: readonly string[] = [];
   if (input.renew !== undefined && !(await input.renew())) {
-    return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, retrySoon: true, refusedRunIds: [] };
+    return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] };
   }
   // The idle pass gets its own share of a bounded sweep, so a long run backlog
   // can never leave it with no time at all.
@@ -245,15 +264,65 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     // The bound was spent by the terminal-run pass: the idle pass waits for the next sweep.
     capped = true;
   }
+  // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
+  let gateJobs: WorktreeGcSummary['gateJobs'] = null;
+  // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
+  // composition that never configured one, makes no host call from this sweep.
+  if (
+    reaper.enabled &&
+    (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
+    (input.renew === undefined || (await input.renew()))
+  ) {
+    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : GATE_JOB_GC_MAX_REMOVALS, input.hold, input.renew);
+  }
   const retrySoon =
     capped ||
+    (gateJobs !== null && gateJobs.outcome === 'swept' && gateJobs.capped) ||
     (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) ||
     runWorktrees.outcome !== 'reaped' ||
     runWorktrees.journalFailed > 0 ||
     // The scan stopped early (budget or bound): more runs are waiting after the cursor.
     (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0);
-  return { dryRun, runWorktrees, idleWorktrees, retrySoon, refusedRunIds };
+  return { dryRun, runWorktrees, idleWorktrees, gateJobs, retrySoon, refusedRunIds };
+}
+
+async function sweepGateJobDirs(
+  runtime: FleetCliRuntime,
+  reaper: ResolvedConductorReaperPolicy,
+  dryRun: boolean,
+  maxRemovals: number,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renew?: () => Promise<boolean>,
+): Promise<NonNullable<WorktreeGcSummary['gateJobs']>> {
+  try {
+    const result = await withTimeout(
+      runtime.conductor.sweepGateJobs.sweep({
+        retentionDays: reaper.worktrees.gateJobRetentionDays,
+        maxRemovals,
+        dryRun,
+        timeoutMs: WORKTREE_GC_CALL_TIMEOUT_MS,
+        ...(renew === undefined ? {} : { keepGoing: renew }),
+      }),
+      WORKTREE_GC_CALL_TIMEOUT_MS * 6,
+      hold,
+    );
+    if (result.outcome !== 'swept') {
+      return { outcome: 'unknown', reason: result.reason };
+    }
+    return {
+      outcome: 'swept',
+      removed: result.removed,
+      keptLive: result.keptLive,
+      keptYoung: result.keptYoung,
+      keptNoExit: result.keptNoExit,
+      refused: result.refused,
+      hostsFailed: result.hostsFailed,
+      capped: result.capped,
+    };
+  } catch (error) {
+    return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
+  }
 }
 
 async function sweepIdleWorktrees(
@@ -694,6 +763,8 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     r.refused > 0 ||
     r.journalFailed > 0 ||
     summary.retrySoon ||
+    (summary.gateJobs?.outcome === 'swept' && (summary.gateJobs.removed > 0 || summary.gateJobs.refused > 0)) ||
+    (summary.gateJobs?.outcome === 'unknown') ||
     (idle !== null && (idle.repaired > 0 || idle.unknown > 0))
   );
 }
@@ -710,6 +781,7 @@ export type WorktreeGcDecision =
       readonly refused: number;
       readonly capped: boolean;
       readonly idle: 'disabled' | 'not-run' | { readonly repaired: number; readonly unknown: number };
+      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean } | { readonly unknown: string };
       readonly problem?: string;
       readonly refusedByCode?: Readonly<Record<string, number>>;
     };
@@ -726,10 +798,17 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
         ? ('not-run' as const)
         : ('disabled' as const)
       : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
+  const g = summary.gateJobs ?? null;
+  const gateJobs: Extract<WorktreeGcDecision, { decision: 'ran' }>['gateJobs'] =
+    g === null
+      ? 'not-run'
+      : g.outcome === 'unknown'
+        ? { unknown: g.reason }
+        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
   if (r.outcome !== 'reaped') {
-    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, problem: r.reason };
+    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason };
   }
-  return { decision: 'ran', removed: r.removed, skipped: r.skipped, refused: r.refused, capped: r.capped, idle, refusedByCode: r.refusedByCode ?? {} };
+  return { decision: 'ran', removed: r.removed, skipped: r.skipped, refused: r.refused, capped: r.capped, idle, refusedByCode: r.refusedByCode ?? {}, gateJobs };
 }
 
 function addCounts(
@@ -771,6 +850,7 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     dryRun: next.dryRun,
     runWorktrees,
     idleWorktrees: next.idleWorktrees,
+    gateJobs: next.gateJobs ?? total.gateJobs ?? null,
     retrySoon: next.retrySoon,
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
   };

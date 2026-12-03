@@ -161,6 +161,7 @@ import {
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
   BundleArchiveRefsUseCase,
+  GateJobSweeper,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   ResumeLaneRunUseCase,
@@ -1222,6 +1223,8 @@ export interface FleetCliRuntime {
     readonly reapOrphanReservationsDryRun: ReapOrphanReservationsUseCase;
     /** KW4b': the zombie reaper pass. */
     readonly reapZombies: ReapZombiesUseCase;
+    /** The sweep of finished detached gate-job directories no live run names. */
+    readonly sweepGateJobs: GateJobSweeper;
     /** The nightly off-disk bundle of each project's refs/archive/*. */
     readonly bundleArchiveRefs: BundleArchiveRefsUseCase;
     /** KW4b': the reaper's findings store (file-backed with a state dir). */

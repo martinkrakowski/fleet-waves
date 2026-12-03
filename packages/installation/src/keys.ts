@@ -416,6 +416,7 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
     'retentionHours',
     'maxRemovalsPerPass',
     'passBudgetSeconds',
+    'gateJobRetentionDays',
   ]);
 
 export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =

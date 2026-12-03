@@ -208,7 +208,7 @@ const fullV2File = {
           'merged-worktree': true,
           'orphan-session': true,
         },
-        worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300 },
+        worktrees: { retentionHours: 48, maxRemovalsPerPass: 20, passBudgetSeconds: 300, gateJobRetentionDays: 7 },
         disk: { minFreePercent: 5, clearFreePercent: 30 },
         archive: { destination: '/mnt/tank/archive/git-archive/<project>', retentionDays: 30 },
       },
