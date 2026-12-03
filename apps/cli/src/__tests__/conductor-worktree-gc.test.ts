@@ -1108,3 +1108,11 @@ describe('GCU4: skip reasons in the summary', () => {
     expect(decisionOfSummary(summary)).toMatchObject({ skippedByReason: { 'run-not-terminal': 2 }, memoSkipped: 7 });
   });
 });
+
+describe('GCU4: the log keeps the orphan counts when the run pass failed', () => {
+  it('a refused terminal-run reap still reports what the orphan pass did', async () => {
+    const reap = vi.fn(async () => ({ outcome: 'refused' as const, reason: 'invalid-request' }));
+    const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), reap), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(decisionOfSummary(summary)).toMatchObject({ problem: 'invalid-request', orphans: { removed: 4, eligible: 4 } });
+  });
+});

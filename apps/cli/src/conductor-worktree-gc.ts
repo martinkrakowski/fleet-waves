@@ -890,6 +890,11 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
         ? ('not-run' as const)
         : ('disabled' as const)
       : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
+  const o = summary.orphanWorktrees ?? null;
+  const orphans =
+    o === null
+      ? {}
+      : { orphans: o.outcome === 'unknown' ? { unknown: o.reason } : { removed: o.removed, eligible: o.eligible, refused: o.refused, unknown: o.unknown, capped: o.capped } };
   const g = summary.gateJobs ?? null;
   const gateJobs: Extract<WorktreeGcDecision, { decision: 'ran' }>['gateJobs'] =
     g === null
@@ -898,9 +903,8 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
         ? { unknown: g.reason }
         : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
   if (r.outcome !== 'reaped') {
-    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason };
+    return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason, ...orphans };
   }
-  const o = summary.orphanWorktrees ?? null;
   return {
     decision: 'ran',
     removed: r.removed,
@@ -911,9 +915,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     refusedByCode: r.refusedByCode ?? {},
     ...(r.skippedByReason !== undefined ? { skippedByReason: r.skippedByReason } : {}),
     ...(r.memoSkipped !== undefined ? { memoSkipped: r.memoSkipped } : {}),
-    ...(o === null
-      ? {}
-      : { orphans: o.outcome === 'unknown' ? { unknown: o.reason } : { removed: o.removed, eligible: o.eligible, refused: o.refused, unknown: o.unknown, capped: o.capped } }),
+    ...orphans,
     gateJobs,
   };
 }
