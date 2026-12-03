@@ -2,11 +2,11 @@
 /**
  * RunInvariantChecksUseCase implements RunInvariantChecksPort: one bounded,
  * read-only pass. It reads one snapshot through InvariantSnapshotPort,
- * evaluates the pure INV1..INV9 checks and journals one fact per check
+ * evaluates the pure INV1..INV9 and INV11 checks and journals one fact per check
  * through InvariantJournalPort. It never takes a lock and never throws.
  *
  * Unknown is never success: a refused pass, an unavailable probe and a failed
- * check are all exit code 1; exit code 0 means all nine verdicts are `ok`.
+ * check are all exit code 1; exit code 0 means every verdict are `ok`.
  *
  * Hostile-input rule: the request, the snapshot port's answer and the journal
  * port's answer are each copied once through `snapshotPlainData` (with the
@@ -118,7 +118,7 @@ function own(record: Readonly<Record<string, unknown>>, key: string): unknown {
   return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
-/** Nine results in INV1..INV9 order, each well-formed and within the evidence bounds, else null. */
+/** One result per check in `INVARIANT_IDS` order, each well-formed and within the evidence bounds, else null. */
 function validateResults(value: unknown): readonly InvariantResult[] | null {
   if (!Array.isArray(value) || value.length !== INVARIANT_IDS.length) {
     return null;

@@ -67,6 +67,9 @@ describe('policy.sentinel (invariant thresholds)', () => {
         driverLeaseLapseMinutes: 15,
         seatMinSample: 10,
         missingJobGraceMinutes: 2,
+        slowPassP50Seconds: 120,
+        slowPassMaxSeconds: 900,
+        slowPassWindow: 10,
         blindAfterRuns: 6,
         doctorUnchangedDebounceMinutes: 360,
       },
@@ -106,6 +109,9 @@ describe('policy.sentinel (invariant thresholds)', () => {
       driverLeaseLapseMinutes: 15,
       seatMinSample: 10,
       missingJobGraceMinutes: 2,
+      slowPassP50Seconds: 120,
+      slowPassMaxSeconds: 900,
+      slowPassWindow: 10,
       blindAfterRuns: 6,
       doctorUnchangedDebounceMinutes: 360,
     });
@@ -118,6 +124,25 @@ describe('policy.sentinel (invariant thresholds)', () => {
     const policy = (parsed.installation as { policy?: unknown }).policy;
     expect(resolveSentinelPolicy(policy).invariants.doctorUnchangedDebounceMinutes).toBe(720);
     expect(resolveSentinelPolicy(undefined).invariants.doctorUnchangedDebounceMinutes).toBe(360);
+  });
+
+  it('resolves the slow-pass thresholds and bounds them', () => {
+    expect(readSentinelPolicyBlock({ invariants: { slowPassP50Seconds: 1, slowPassMaxSeconds: 86_400, slowPassWindow: 32 } }).ok).toBe(true);
+    for (const invariants of [
+      { slowPassP50Seconds: 0 },
+      { slowPassMaxSeconds: 86_401 },
+      { slowPassWindow: 33 },
+      { slowPassWindow: 0 },
+      { slowPassWindow: 2.5 },
+      { slowPassP50Seconds: '120' },
+    ]) {
+      expect(readSentinelPolicyBlock({ invariants }).ok).toBe(false);
+    }
+    const parsed = parseInstallation(withSentinel({ invariants: { slowPassP50Seconds: 60 } }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const resolved = resolveSentinelPolicy((parsed.installation as { policy?: unknown }).policy).invariants;
+    expect(resolved).toMatchObject({ slowPassP50Seconds: 60, slowPassMaxSeconds: 900, slowPassWindow: 10 });
   });
 
   it('accepts an empty block and an empty invariants block', () => {

@@ -82,9 +82,9 @@ describe('slowestPhaseOf and medianOf', () => {
     expect(slowestPhaseOf(conductorPassTimingOf(0, {})!)).toBeNull();
   });
 
-  it('takes the lower middle of an even count and null for none', () => {
+  it('takes the mean of the two middle values for an even count and null for none', () => {
     expect(medianOf([5, 1, 3])).toBe(3);
-    expect(medianOf([4, 1, 3, 2])).toBe(2);
+    expect(medianOf([4, 1, 3, 2])).toBe(2.5);
     expect(medianOf([])).toBeNull();
   });
 });
