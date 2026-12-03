@@ -41,6 +41,11 @@ export const WORKTREE_GC_MAX_REMOVALS = 20;
 export const WORKTREE_GC_DEADLINE_MS = 45_000;
 /** Most gate-job directories one driver-scheduled sweep removes (they are small; the bound keeps the host call short). */
 export const GATE_JOB_GC_MAX_REMOVALS = 200;
+/**
+ * The hosts whose clones the automatic orphan pass scans: the lane host only. Runs recorded on the retired midnight
+ * host are never judged here (only the manual `worktrees orphans` command reaches that clone).
+ */
+export const ORPHAN_SWEEP_HOST_NAMES: readonly string[] = ['solstice'];
 
 /** The summary of one sweep: counts and codes only, never a path. */
 export interface WorktreeGcSummary {
@@ -348,6 +353,7 @@ async function sweepOrphanWorktrees(
       runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
         dryRun,
         nowIso,
+        hostNames: ORPHAN_SWEEP_HOST_NAMES,
         // The use case bounds a pass to 1..1000 removals; a spent bound never reaches here.
         ...(maxRemovals !== undefined ? { maxRemovals: Math.min(1000, Math.max(1, maxRemovals)) } : {}),
         ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),

@@ -29,7 +29,6 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
-import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -133,6 +132,7 @@ interface ValidRequest {
   readonly deadlineAtMs: number | null;
   readonly nowIso: string | null;
   readonly renew: (() => Promise<boolean>) | null;
+  readonly hostNames: readonly string[] | null;
 }
 
 /**
@@ -176,7 +176,15 @@ function validateRequest(input: unknown): ValidRequest | null {
   if (renew !== undefined && typeof renew !== 'function') {
     return null;
   }
+  const hostNames = readBoundedDenseArray(snap['hostNames'], 64);
+  if (
+    snap['hostNames'] !== undefined &&
+    (hostNames === null || hostNames.array.some((name) => typeof name !== 'string' || name === ''))
+  ) {
+    return null;
+  }
   return {
+    hostNames: hostNames === null ? null : (hostNames.array as readonly string[]),
     dryRun: snap['dryRun'],
     retentionMs: retentionHours * 3_600_000,
     maxRemovals,
@@ -184,6 +192,11 @@ function validateRequest(input: unknown): ValidRequest | null {
     nowIso: nowIso === undefined ? null : nowIso,
     renew: renew === undefined ? null : (renew as () => Promise<boolean>),
   };
+}
+
+/** A helper's branch (`helper/...`), whatever the worktree directory is called: never touched. */
+function isHelperBranch(branch: string | null): boolean {
+  return branch !== null && /^(?:refs\/heads\/)?helper\//.test(branch);
 }
 
 /** What live runs, attempts and reservations own: worktree paths and names. */
@@ -308,7 +321,8 @@ function readFacts(raw: unknown): Facts | null {
     branch,
     detached: facts['detached'] === true || branch === null,
     dirty: tracked > 0 || untracked > 0 || unmerged > 0,
-    busy: facts['locked'] === true || operations.length > 0,
+    // An unanswered process probe (null) is busy; a probe the adapter does not run (absent) is not.
+    busy: facts['locked'] === true || operations.length > 0 || facts['processInside'] === true || facts['processInside'] === null,
     activityIso: iso,
     activityUnknown: activity['unknown'] === true || iso === null,
   };
@@ -360,6 +374,8 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     if (!profiles.ok) {
       return { outcome: 'unknown', reason: profiles.reason, removedPaths: [] };
     }
+    const hostFilter = req.hostNames;
+    const clonesToScan = hostFilter === null ? profiles.value : profiles.value.filter((clone) => hostFilter.includes(clone.hostName));
     const live = await this.readLive(budget);
     if (!live.ok) {
       return { outcome: 'unknown', reason: live.reason, removedPaths: [] };
@@ -367,7 +383,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
 
     // Read every clone's listings first: a clone that cannot be read stops the pass before any removal.
     const listings: { readonly clone: Clone; readonly worktrees: readonly RegisteredWorktree[]; readonly entries: readonly { readonly name: string; readonly kind: 'dir' | 'file' }[] }[] = [];
-    for (const clone of profiles.value) {
+    for (const clone of clonesToScan) {
       if (expired()) {
         capped = true;
         break;
@@ -399,7 +415,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       const candidates: RegisteredWorktree[] = [];
       for (const worktree of worktrees) {
         counts.registered += 1;
-        if (HELPER_PREFIX_RE.test(worktree.name)) {
+        if (HELPER_PREFIX_RE.test(worktree.name) || isHelperBranch(worktree.branch)) {
           counts.helperPrefixed += 1;
         } else if (ownedByLive(live.value, worktree)) {
           counts.liveReferenced += 1;
@@ -430,6 +446,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           }
           if (facts.detached) {
             counts.detachedHead += 1;
+            continue;
+          }
+          if (isHelperBranch(facts.branch)) {
+            counts.helperPrefixed += 1;
             continue;
           }
           if (facts.dirty || facts.busy) {
@@ -611,6 +631,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       });
     }
 
+    const runAttemptIds = new Set<string>();
+    for (const run of runEntries) {
+      for (const id of run.attemptIds) runAttemptIds.add(id);
+    }
     // A worktree that belongs to ANY lane run, terminal or not, is the run GC's to remove (it holds the
     // artifact-collection gate); only a worktree no run or attempt names is a candidate here.
     for (const run of runEntries) {
@@ -660,11 +684,13 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         return { ok: false, reason: 'record-malformed' };
       }
       if (
+        !runAttemptIds.has(attempt['id']) &&
         typeof attempt['workOrderId'] === 'string' &&
         closedWorkOrders.has(attempt['workOrderId']) &&
-        (CAPACITY_RELEASE_STATES as readonly unknown[]).includes(attempt['state'])
+        (attempt['state'] === 'collected' || attempt['state'] === 'cancelled')
       ) {
-        // Released, and its work order takes no further dispatch: only the run (above) can still own the name.
+        // Collected or cancelled (an `ended` attempt's artifacts are not sealed yet), its work order takes no
+        // further dispatch, and no run lists it: nothing owns this worktree through it.
         continue;
       }
       paths.add(attempt['worktreePath']);

@@ -3108,6 +3108,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     // 10. Last activity.
     const lastActivity = await this.readLastActivity(removalActivityExecutor(executor), worktreePath);
 
+    // 10b. A live process whose current directory is inside the worktree.
+    const processInside = await this.readProcessInside(executor, worktreePath);
+
     // 11. Size (budgeted; a failure is null, never a guess).
     const sizeBytes = await this.readWorktreeSize(removalActivityExecutor(executor), worktreePath);
 
@@ -3122,10 +3125,31 @@ export class WorkspaceAdapter implements WorkspacePort {
         status: statusResult.status,
         locked,
         inProgressOperations: inProgressResult.operations,
+        processInside,
         lastActivity,
         sizeBytes,
       },
     };
+  }
+
+  /**
+   * Whether any process on the executor's host has its working directory at or below `worktreePath`
+   * (a `find` over `/proc/<pid>/cwd` symlinks). Over-matching is the safe direction; no answer is null.
+   */
+  private async readProcessInside(executor: CommandExecutorPort, worktreePath: string): Promise<boolean | null> {
+    const glob = worktreePath.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`);
+    try {
+      const run = await removalActivityExecutor(executor).run(
+        ['find', '/proc', '-maxdepth', '2', '-name', 'cwd', '(', '-lname', glob, '-o', '-lname', `${glob}/*`, ')', '-print'],
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (run.exitCode === null || run.error !== undefined) return null;
+      if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
+      // Unreadable /proc entries of other users make find exit 1 with nothing printed: no match is still no match.
+      return run.exitCode === 0 || run.exitCode === 1 ? false : null;
+    } catch {
+      return null;
+    }
   }
 
   private async findLinkedWorktreeEntry(

@@ -14,6 +14,7 @@ import type { FleetCliRuntime } from '../composition.js';
 import { maybeSweepWorktrees } from '../conductor.js';
 import { lockHostTag, withFileLock } from '../file-store.js';
 import {
+  ORPHAN_SWEEP_HOST_NAMES,
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
   decisionOfSummary,
@@ -1057,6 +1058,13 @@ describe('GCU4: the sweep runs the orphan pass', () => {
     expect(JSON.stringify(summary)).not.toContain('/never/in/summary');
     expect(decisionOfSummary(summary)).toMatchObject({ orphans: { removed: 4, eligible: 4 } });
     expect(worktreeSweepIsNotable(summary)).toBe(true);
+  });
+
+  it('scans only the lane host clones, never the retired midnight one', async () => {
+    const reapOrphans = vi.fn(async () => orphanResult());
+    await sweepWorktrees({ runtime: runtimeWithOrphans(reapOrphans), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(reapOrphans).toHaveBeenCalledWith(expect.objectContaining({ hostNames: ['solstice'] }));
+    expect(ORPHAN_SWEEP_HOST_NAMES).not.toContain('midnight');
   });
 
   it('a dry run is passed through, and the bound the earlier passes spent is not given again', async () => {

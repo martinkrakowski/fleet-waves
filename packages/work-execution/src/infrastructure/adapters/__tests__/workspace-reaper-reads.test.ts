@@ -47,7 +47,10 @@ function fakeExecutor(
         const call: RunCall = { argv, options };
         calls.push(call);
         const joined = argv.join(' ');
-        const marker = Object.keys(canned).find((key) => joined.includes(key));
+        // The process probe also runs `find`: only a '/proc' entry may answer it.
+        const marker = Object.keys(canned).find(
+          (key) => joined.includes(key) && (key === '/proc' || !joined.includes(' /proc ')),
+        );
         const partial =
           marker !== undefined ? { exitCode: 0, ...canned[marker] } : { exitCode: 2 };
         return { signal: null, stdout: '', stderr: '', ...partial };
@@ -396,6 +399,36 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     );
     expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     expect(calls).toHaveLength(0);
+  });
+
+  it('GCU4: inspectWorktreeForRemoval reports a live process inside the worktree, none, and an unanswered probe', async () => {
+    const base = {
+      [LIST_MARKER]: { stdout: worktreeListWith() },
+      [PWD_MARKER]: { stdout: `${CLONE}\n` },
+      [MERGE_BASE_MARKER]: { exitCode: 0 },
+      [STATUS_MARKER]: { stdout: '' },
+      [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+      [TEST_E_MARKER]: { exitCode: 1 },
+      [REFLOG_MARKER]: { stdout: '2026-01-01T00:00:00+00:00\n' },
+      [INDEX_PATH_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
+      [FIND_MARKER]: { stdout: '1767225600\n' },
+      [STAT_GNU_MARKER]: { stdout: '1767225600\n' },
+      [DU_MARKER]: { stdout: `8\t${WORKTREE}\n` },
+    };
+    const probe = async (proc: Partial<CommandRunResult> | null) => {
+      const { executor, calls } = fakeExecutor(proc === null ? base : { '/proc': proc, ...base });
+      const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+      const result = await adapter.inspectWorktreeForRemoval(inspectRequest());
+      if (result.outcome !== 'inspected') throw new Error('not inspected');
+      return { value: result.facts.processInside, calls };
+    };
+    const yes = await probe({ stdout: '/proc/123/cwd\n' });
+    expect(yes.value).toBe(true);
+    const probeCall = yes.calls.find((call) => call.argv.includes('/proc'));
+    expect(probeCall?.argv).toEqual(expect.arrayContaining([WORKTREE, `${WORKTREE}/*`]));
+    expect((await probe({ stdout: '', exitCode: 0 })).value).toBe(false);
+    expect((await probe({ stdout: '', exitCode: 1 })).value).toBe(false);
+    expect((await probe(null)).value).toBeNull();
   });
 
   it('inspectWorktreeForRemoval never runs a mutating command', async () => {
