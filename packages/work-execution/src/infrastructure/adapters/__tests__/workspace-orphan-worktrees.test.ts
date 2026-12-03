@@ -144,11 +144,12 @@ describe('removeOrphanWorktree', () => {
   });
 
   it('answers unknown, never removed, when the remove or the post-checks do not report', async () => {
-    for (const overrides of [
+    const scenarios: readonly Readonly<Record<string, CannedSpec>>[] = [
       { 'worktree remove': { exitCode: null } },
-      { 'test -e': ({ argv }: { argv: readonly string[] }) => (argv.includes(WORKTREE) && argv.length === 3 ? { exitCode: null } : { exitCode: 1 }) },
-      { 'worktree list --porcelain': ({ callIndex }: { callIndex: number }) => (callIndex === 0 ? { stdout: listing } : { exitCode: 128 }) },
-    ] as const) {
+      { 'test -e': ({ argv }) => (argv.includes(WORKTREE) && argv.length === 3 ? { exitCode: null } : { exitCode: 1 }) },
+      { 'worktree list --porcelain': ({ callIndex }) => (callIndex === 0 ? { stdout: listing } : { exitCode: 128 }) },
+    ];
+    for (const overrides of scenarios) {
       const { executor } = fakeExecutor(cleanCanned(overrides));
       const result = await adapterFor(executor).removeOrphanWorktree(request());
       expect(result.outcome).not.toBe('removed');
