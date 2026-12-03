@@ -106,6 +106,11 @@ describe('HostPressureAdapter', () => {
     expect(script).toContain('waiting=');
     expect(script).toContain('oldest_wait_s=');
     expect(script).toContain('/proc/locks');
+    expect(script).toContain('if ($1 + 0 > m) m = $1 + 0');
+    expect(script).toContain('c++');
+    // An existing lock file whose inode cannot be read makes held unknown, never 0.
+    expect(script).toContain('[ -n "$ino" ] || ok=0');
+    expect(script).toContain('[ "$ok" = 1 ] && echo "held=$held"');
   });
 
   it('returns command-failed on non-zero exit, null exitCode, signal, spawn error, or max-buffer', async () => {
