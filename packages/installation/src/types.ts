@@ -343,6 +343,8 @@ export interface ConductorReaperWorktreePolicy {
   readonly retentionHours?: number;
   readonly maxRemovalsPerPass?: number;
   readonly passBudgetSeconds?: number;
+  /** Days a finished detached gate job directory is kept on its host before the sweep may remove it. */
+  readonly gateJobRetentionDays?: number;
 }
 
 /** The v2 `policy.conductor.reaper.disk` block as written (§3.10.4, §3.10.6); absent fields default. */
@@ -433,6 +435,7 @@ export interface ResolvedConductorReaperWorktreePolicy {
   readonly retentionHours: number;
   readonly maxRemovalsPerPass: number;
   readonly passBudgetSeconds: number;
+  readonly gateJobRetentionDays: number;
 }
 
 /** The effective `policy.conductor.reaper.disk` block: every field present (§3.10.4). */

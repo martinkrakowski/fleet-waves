@@ -681,6 +681,7 @@ export const CONDUCTOR_REAPER_WORKTREE_BOUNDS: Readonly<
   retentionHours: Object.freeze({ min: 1, max: 8760 }),
   maxRemovalsPerPass: Object.freeze({ min: 1, max: 1000 }),
   passBudgetSeconds: Object.freeze({ min: 1, max: 3600 }),
+  gateJobRetentionDays: Object.freeze({ min: 1, max: 365 }),
 });
 
 /** Inclusive integer bounds for `policy.conductor.reaper.archive`. */
@@ -773,10 +774,18 @@ function readConductorWorktrees(
   if (Object.hasOwn(value, 'passBudgetSeconds') && passBudgetSeconds === undefined) {
     return undefined;
   }
+  const gateJobRetentionDays = readBoundedInteger(
+    readOwnDataProperty(value, 'gateJobRetentionDays'),
+    CONDUCTOR_REAPER_WORKTREE_BOUNDS.gateJobRetentionDays,
+  );
+  if (Object.hasOwn(value, 'gateJobRetentionDays') && gateJobRetentionDays === undefined) {
+    return undefined;
+  }
   return Object.freeze({
     retentionHours: retentionHours ?? 24,
     maxRemovalsPerPass: maxRemovalsPerPass ?? 10,
     passBudgetSeconds: passBudgetSeconds ?? 120,
+    gateJobRetentionDays: gateJobRetentionDays ?? 3,
   });
 }
 
@@ -857,6 +866,7 @@ function freshDefaultConductorWorktrees(): ResolvedConductorReaperWorktreePolicy
     retentionHours: 24,
     maxRemovalsPerPass: 10,
     passBudgetSeconds: 120,
+    gateJobRetentionDays: 3,
   });
 }
 
