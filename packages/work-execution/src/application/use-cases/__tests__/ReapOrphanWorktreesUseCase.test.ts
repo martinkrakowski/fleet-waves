@@ -9,11 +9,9 @@ import { describe, expect, it } from 'vitest';
 
 import type {
   ArchiveWorktreeHeadRequest,
-  ArchiveWorktreeHeadResult,
   InspectWorktreeForRemovalResult,
   ListedWorktree,
   RemoveOrphanWorktreeRequest,
-  RemoveOrphanWorktreeResult,
   WorktreeRemovalFacts,
 } from '../../ports/out/WorkspacePort.out-port.js';
 import type { ReapOrphanWorktreesResult } from '../../ports/in/ReapOrphanWorktreesPort.in-port.js';
@@ -38,8 +36,8 @@ interface Scenario {
   readonly worktrees?: readonly Partial<ListedWorktree>[];
   readonly entries?: readonly { readonly name: string; readonly kind: 'dir' | 'file' }[];
   readonly facts?: Readonly<Record<string, Facts>>;
-  readonly archive?: (request: ArchiveWorktreeHeadRequest) => ArchiveWorktreeHeadResult | Promise<unknown>;
-  readonly remove?: (request: RemoveOrphanWorktreeRequest) => RemoveOrphanWorktreeResult | Promise<unknown>;
+  readonly archive?: (request: ArchiveWorktreeHeadRequest) => unknown;
+  readonly remove?: (request: RemoveOrphanWorktreeRequest) => unknown;
   readonly runs?: unknown;
   readonly attempts?: unknown;
   readonly reservations?: unknown;
@@ -167,7 +165,7 @@ describe('ReapOrphanWorktreesUseCase', () => {
   it('dry run lists wouldRemove paths and calls neither writeRef true nor removeOrphanWorktree', async () => {
     const h = harness({ worktrees: [wt('xa1111'), wt('xb2222')] });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: true }));
-    expect(result.wouldRemove.sort()).toEqual([`${ROOT}/xa1111`, `${ROOT}/xb2222`]);
+    expect([...result.wouldRemove].sort()).toEqual([`${ROOT}/xa1111`, `${ROOT}/xb2222`]);
     expect(result.removedPaths).toEqual([]);
     expect(result.counts.eligible).toBe(2);
     expect(h.removeCalls).toEqual([]);
@@ -202,7 +200,7 @@ describe('ReapOrphanWorktreesUseCase', () => {
       },
     });
     const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false }));
-    expect(result.removedPaths.sort()).toEqual([`${ROOT}/archived1`, `${ROOT}/patcheq1`, `${ROOT}/published1`]);
+    expect([...result.removedPaths].sort()).toEqual([`${ROOT}/archived1`, `${ROOT}/patcheq1`, `${ROOT}/published1`]);
     expect(result.counts).toMatchObject({ removed: 3, refused: 1, unknown: 1 });
     expect(h.archiveCalls.every((call) => call.writeRef === true && call.defaultRef === 'refs/remotes/origin/main')).toBe(true);
     expect(h.removeCalls.map((call) => call.worktreePath).sort()).toEqual(result.removedPaths.slice().sort());
