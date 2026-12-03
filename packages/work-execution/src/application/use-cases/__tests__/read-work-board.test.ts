@@ -555,6 +555,165 @@ describe('ReadWorkBoardUseCase', () => {
     expect((result as { code: string }).code).toBe('invalid-request');
   });
 
+  describe('projectId filter', () => {
+    const OTHER = 'other-project';
+    const OTHER_PLAN = 'plan-b';
+    const OTHER_KEY = `${OTHER}/${OTHER_PLAN}/B1`;
+    const OWN_KEY = `${PROJECT_ID}/${PLAN_ID}/A1`;
+    const OLD = '2026-08-01T10:00:00.000Z';
+
+    function multiProjectDeps() {
+      const base = completeDeps();
+      const otherPlan: LanePlanRecord = {
+        ...PLAN_RECORD,
+        projectId: OTHER,
+        planId: OTHER_PLAN,
+        lanes: [{ ...PLAN_LANE, laneId: 'B1' }],
+      };
+      const items = [
+        ownerItem(),
+        ownerItem({
+          itemId: 'item-other-gates',
+          projectId: OTHER,
+          blocks: [{ kind: 'lane', ref: OWN_KEY }],
+        }),
+        ownerItem({
+          itemId: 'item-other-names',
+          projectId: OTHER,
+          refs: [{ kind: 'lane', planId: OTHER_PLAN, laneId: 'B1' }],
+        }),
+      ];
+      return {
+        ...base,
+        plans: { ...base.plans, listLanePlans: async () => [PLAN_RECORD, otherPlan] },
+        merges: {
+          listMergeRecords: async () => [
+            MERGE_RECORD,
+            { ...MERGE_RECORD, repository: 'nowhere-repo', number: 9 },
+            { ...MERGE_RECORD, repository: 'other-repo', number: 11 },
+            { ...MERGE_RECORD, repository: 'old-repo', number: 12, mergedAtIso: OLD, firstSeenAtIso: OLD },
+          ],
+        },
+        profiles: new ProjectProfileReadAdapter({
+          list: (async () => ({
+            outcome: 'listed' as const,
+            profiles: [PROFILE_VIEW, { ...PROFILE_VIEW, projectId: OTHER, repository: 'other-repo' }],
+          })) as unknown as ListProjectProfilesPort['listProjectProfiles'],
+        }),
+        ownerItems: {
+          readOwnerItems: async () => ({ outcome: 'read' as const, readAtIso: NOW, items }),
+          readQuestions: async () => ({ outcome: 'read' as const, readAtIso: NOW, questions: [question()] }),
+        },
+      };
+    }
+
+    async function read(projectId?: string) {
+      const useCase = new ReadWorkBoardUseCase({ ...multiProjectDeps(), nowIso: () => NOW });
+      const result = await useCase.readWorkBoard(projectId === undefined ? { slotBudget: 4 } : { slotBudget: 4, projectId });
+      if (result.outcome !== 'read') throw new Error(`refused: ${result.reason}`);
+      return result.board;
+    }
+
+    it('filters lanes and columns by projectId without altering sources honesty', async () => {
+      const all = await read();
+      const own = await read(PROJECT_ID);
+      expect(all.lanes.map((l) => l.key)).toContain(OTHER_KEY);
+      expect(own.lanes.map((l) => l.key)).toEqual([OWN_KEY]);
+      const keep = new Set([OWN_KEY]);
+      expect(own.columns.inFlight.keys).toEqual(all.columns.inFlight.keys.filter((k) => keep.has(k)));
+      expect(own.columns.queued.keys).toEqual(all.columns.queued.keys.filter((k) => keep.has(k)));
+      expect(own.columns.waiting.entries.filter((e) => e.kind === 'lane')).toEqual(
+        all.columns.waiting.entries.filter((e) => e.kind === 'lane' && keep.has(e.key)),
+      );
+      expect(own.columns.done.entries.filter((e) => e.kind === 'lane')).toEqual(
+        all.columns.done.entries.filter((e) => e.kind === 'lane' && keep.has(e.key)),
+      );
+      expect(own.sources).toEqual(all.sources);
+      expect(own.complete).toEqual(all.complete);
+      expect(own.complete).toBe(false);
+      // attention is not configured for either read: the not-read reading survives the filter.
+      expect(readingOf(own.sources, 'attention')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+      expect(own.readAtIso).toBe(all.readAtIso);
+      expect(own.policy).toEqual(all.policy);
+      expect(own.doneCutoffIso).toBe(all.doneCutoffIso);
+    });
+
+    it('keeps unattributable entries and pins the over-inclusion semantics', async () => {
+      const all = await read();
+      const own = await read(PROJECT_ID);
+      const ids = own.ownerItems.map((e) => `${e.origin}:${e.id}`);
+      expect(ids).toContain('owner-item:item-example-1');
+      expect(ids).toContain('question:q-example-1');
+      expect(ids).toContain('owner-item:item-other-gates');
+      expect(ids).not.toContain('owner-item:item-other-names');
+      expect(all.ownerItems.map((e) => e.id)).toContain('item-other-names');
+      // gatesLanes / namesLanes are passed through as derived.
+      for (const entry of own.ownerItems) {
+        expect(entry).toEqual(all.ownerItems.find((e) => e.origin === entry.origin && e.id === entry.id));
+      }
+      const merges = (board: typeof own) =>
+        board.columns.done.entries.flatMap((e) => (e.kind === 'unlinked-merge' ? [`${e.repository}#${e.number}:${e.projectId}`] : []));
+      expect(merges(all)).toEqual(expect.arrayContaining(['nowhere-repo#9:null', `other-repo#11:${OTHER}`]));
+      expect(merges(own)).toContain('nowhere-repo#9:null');
+      expect(merges(own)).not.toContain(`other-repo#11:${OTHER}`);
+      const keptIds = new Set(ids);
+      for (const entry of own.columns.waiting.entries) {
+        if (entry.kind === 'owner') expect(keptIds.has(`${entry.origin}:${entry.id}`)).toBe(true);
+      }
+      // hiddenByWindow stays installation-wide.
+      expect(all.columns.done.hiddenByWindow).toBeGreaterThan(0);
+      expect(own.columns.done.hiddenByWindow).toBe(all.columns.done.hiddenByWindow);
+    });
+
+    it('returns an empty read for a projectId matching no lanes', async () => {
+      const all = await read();
+      const none = await read('no-such-project');
+      expect(none.lanes).toEqual([]);
+      expect(none.columns.inFlight.keys).toEqual([]);
+      expect(none.columns.queued.keys).toEqual([]);
+      expect(none.columns.done.entries.filter((e) => e.kind === 'lane')).toEqual([]);
+      expect(none.columns.waiting.entries.filter((e) => e.kind === 'lane')).toEqual([]);
+      expect(none.sources).toEqual(all.sources);
+      expect(none.complete).toBe(all.complete);
+    });
+
+    it('still reports unconfigured dependencies before validating projectId', async () => {
+      const result = await new ReadWorkBoardUseCase().readWorkBoard({ projectId: '' });
+      expect(result).toEqual({
+        outcome: 'refused',
+        code: 'unreadable-facts',
+        reason: 'work board dependencies are not configured',
+      });
+    });
+
+    it('refuses invalid, empty, and throwing-getter projectId values', async () => {
+      const useCase = new ReadWorkBoardUseCase(completeDeps());
+      for (const bad of [null, 7, true, {}, '', '   ']) {
+        const result = await useCase.readWorkBoard({ nowIso: NOW, projectId: bad as never });
+        expect(result).toEqual({ outcome: 'refused', code: 'invalid-request', reason: 'projectId is not a non-empty string' });
+      }
+      const undef = await useCase.readWorkBoard({ nowIso: NOW, projectId: undefined } as never);
+      expect(undef).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+        reason: 'the request is not a plain record with only board-read keys',
+      });
+      const hostile: Record<string, unknown> = {};
+      Object.defineProperty(hostile, 'projectId', {
+        enumerable: true,
+        get() {
+          throw new Error('hostile getter');
+        },
+      });
+      const result = await useCase.readWorkBoard(hostile as never);
+      expect(result).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+        reason: 'the request is not a plain record with only board-read keys',
+      });
+    });
+  });
+
   it('refuses non-canonical nowIso and sinceIso', async () => {
     const useCase = new ReadWorkBoardUseCase(completeDeps());
     let result = await useCase.readWorkBoard({ nowIso: '2026-10-27T10:00Z' });
