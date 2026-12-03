@@ -321,6 +321,36 @@ describe('ReapOrphanWorktreesUseCase', () => {
     expect(some.removedPaths).toHaveLength(2);
   });
 
+  it('re-reads the live set before each removal and keeps a worktree a reservation started naming meanwhile', async () => {
+    let reservationReads = 0;
+    const h = harness({ worktrees: [wt('xa1111'), wt('xb2222')] });
+    const deps = (h.useCase as unknown as { deps: { executionJournal: { listActiveReservations: () => Promise<unknown> } } }).deps;
+    deps.executionJournal.listActiveReservations = async () => {
+      reservationReads += 1;
+      return reservationReads >= 2 ? [{ attemptId: 'late', worktreePath: `${ROOT}/xa1111` }] : [];
+    };
+    const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false }));
+    expect(result.removedPaths).toEqual([`${ROOT}/xb2222`]);
+    expect(result.counts.liveReferenced).toBe(1);
+    // An unreadable re-read removes nothing for that worktree.
+    const broken = harness({ worktrees: [wt('xa1111')] });
+    let reads = 0;
+    (broken.useCase as unknown as { deps: { runRepo: { list: () => Promise<unknown> } } }).deps.runRepo.list = async () => {
+      reads += 1;
+      return reads >= 2 ? 'nope' : [];
+    };
+    const unreadable = completed(await broken.useCase.reapOrphanWorktrees({ dryRun: false }));
+    expect(unreadable.counts).toMatchObject({ unknown: 1, removed: 0 });
+    expect(broken.removeCalls).toEqual([]);
+  });
+
+  it('an already expired deadline makes no outbound call at all', async () => {
+    const h = harness({ worktrees: [wt('xa1111')] });
+    const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: false, deadlineAtMs: Date.now() - 1 }));
+    expect(result.capped).toBe(true);
+    expect(h.allCalls()).toBe(0);
+  });
+
   it('refuses null, primitive, and throwing-getter requests without calling any port', async () => {
     const h = harness({ worktrees: [wt('xa1111')] });
     const throwing = {

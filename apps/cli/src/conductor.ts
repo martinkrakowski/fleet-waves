@@ -206,8 +206,8 @@ worktrees are never touched; unregistered directories and plain files under a
 worktree root are only counted. Without --apply nothing is written or
 removed. One pass removes at most 20 worktrees within two minutes (run it
 again for more); --apply takes the same worktree schedule lease as gc and
-exits 1 if the lease is held or unusable, or any worktree could not be
-decided.
+exits 1 if the lease is held or unusable, or any eligible worktree was
+refused or could not be decided.
 
 conductor run --live dispatches real lanes. Run it only with the owner's
 explicit authority; it also needs policy.conductor.enabled and a state
@@ -2700,8 +2700,8 @@ const WORKTREE_ORPHANS_DRY_RUN_MS = 600_000;
  * classifies every registered worktree and removes and writes nothing; --apply
  * claims the same worktree-schedule lease as `gc`, renews it before each
  * removal and releases it in `finally`. Prints one JSON document of counts and
- * paths. Exit 0 when every worktree was decided, 1 for a refused, unknown or
- * incomplete pass or a held lease, 2 on a usage error.
+ * paths. Exit 0 when every eligible worktree was handled, 1 for a refused or
+ * unknown worktree, an incomplete pass or a held lease, 2 on a usage error.
  */
 async function worktreesOrphansCommand(
   rest: readonly string[],
@@ -2749,7 +2749,7 @@ async function worktreesOrphansCommand(
   if (result.outcome !== 'completed') {
     return 1;
   }
-  return result.counts.unknown === 0 ? 0 : 1;
+  return result.counts.unknown === 0 && result.counts.refused === 0 ? 0 : 1;
 }
 
 /**

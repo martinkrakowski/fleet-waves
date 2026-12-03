@@ -335,6 +335,12 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
 
+    const expired = (): boolean => req.deadlineAtMs !== null && Date.now() >= req.deadlineAtMs;
+    let capped = false;
+    if (expired()) {
+      return { outcome: 'completed', dryRun: req.dryRun, capped: true, counts: newCounts(), wouldRemove: [], removedPaths: [] };
+    }
+
     const profiles = await this.readClones(budget);
     if (!profiles.ok) {
       return { outcome: 'unknown', reason: profiles.reason, removedPaths: [] };
@@ -347,6 +353,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     // Read every clone's listings first: a clone that cannot be read stops the pass before any removal.
     const listings: { readonly clone: Clone; readonly worktrees: readonly RegisteredWorktree[]; readonly entries: readonly { readonly name: string; readonly kind: 'dir' | 'file' }[] }[] = [];
     for (const clone of profiles.value) {
+      if (expired()) {
+        capped = true;
+        break;
+      }
       const listed = await this.readListing(clone, budget);
       if (!listed.ok) {
         return { outcome: 'unknown', reason: listed.reason, removedPaths: [] };
@@ -357,8 +367,6 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     const counts = newCounts();
     const wouldRemove: string[] = [];
     const removedPaths: string[] = [];
-    let capped = false;
-    const expired = (): boolean => req.deadlineAtMs !== null && Date.now() >= req.deadlineAtMs;
 
     for (const { clone, worktrees, entries } of listings) {
       counts.clones += 1;
@@ -439,6 +447,18 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
             }
             if (!leaseHeld) {
               return { outcome: 'unknown', reason: 'lease-lost', removedPaths };
+            }
+          }
+          if (!req.dryRun) {
+            // A run, attempt or reservation may have started naming this path since the first read.
+            const again = await this.readLive(budget);
+            if (!again.ok) {
+              counts.unknown += 1;
+              continue;
+            }
+            if (again.value.paths.has(worktree.path) || again.value.names.has(worktree.name)) {
+              counts.liveReferenced += 1;
+              continue;
             }
           }
           const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget);
