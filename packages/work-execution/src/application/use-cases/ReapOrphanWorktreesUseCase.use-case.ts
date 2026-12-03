@@ -28,6 +28,7 @@
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -45,6 +46,12 @@ export interface ReapOrphanWorktreesDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAllAttempts'>;
   readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations'>;
+  /**
+   * When present, a released attempt (ended, collected or cancelled) whose work order is merged or stopped no
+   * longer owns its worktree: no further dispatch can reuse it. Absent: every attempt owns its worktree, as before.
+   * A work order that is missing, unreadable or in any other state keeps its attempts' worktrees owned.
+   */
+  readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   /** Absent (or without `listActiveProfiles`): the sweep answers `not-configured`. */
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: Pick<
@@ -78,6 +85,7 @@ const MAX_RUNS = 20_000;
 const MAX_RUN_ATTEMPT_IDS = 1_024;
 const MAX_ATTEMPTS = 100_000;
 const MAX_RESERVATIONS = 10_000;
+const MAX_WORK_ORDERS = 100_000;
 const MAX_WORKTREES_PER_CLONE = 20_000;
 const MAX_ROOT_ENTRIES_PER_CLONE = 50_000;
 const MAX_IN_PROGRESS = 64;
@@ -124,6 +132,7 @@ interface ValidRequest {
   readonly deadlineAtMs: number | null;
   readonly nowIso: string | null;
   readonly renew: (() => Promise<boolean>) | null;
+  readonly hostNames: readonly string[] | null;
 }
 
 /**
@@ -167,7 +176,15 @@ function validateRequest(input: unknown): ValidRequest | null {
   if (renew !== undefined && typeof renew !== 'function') {
     return null;
   }
+  const hostNames = readBoundedDenseArray(snap['hostNames'], 64);
+  if (
+    snap['hostNames'] !== undefined &&
+    (hostNames === null || hostNames.array.some((name) => typeof name !== 'string' || name === ''))
+  ) {
+    return null;
+  }
   return {
+    hostNames: hostNames === null ? null : (hostNames.array as readonly string[]),
     dryRun: snap['dryRun'],
     retentionMs: retentionHours * 3_600_000,
     maxRemovals,
@@ -175,6 +192,11 @@ function validateRequest(input: unknown): ValidRequest | null {
     nowIso: nowIso === undefined ? null : nowIso,
     renew: renew === undefined ? null : (renew as () => Promise<boolean>),
   };
+}
+
+/** A helper's branch (`helper/...`), whatever the worktree directory is called: never touched. */
+function isHelperBranch(branch: string | null): boolean {
+  return branch !== null && /^(?:refs\/heads\/)?helper\//.test(branch);
 }
 
 /** What live runs, attempts and reservations own: worktree paths and names. */
@@ -299,7 +321,8 @@ function readFacts(raw: unknown): Facts | null {
     branch,
     detached: facts['detached'] === true || branch === null,
     dirty: tracked > 0 || untracked > 0 || unmerged > 0,
-    busy: facts['locked'] === true || operations.length > 0,
+    // An unanswered process probe (null) is busy; a probe the adapter does not run (absent) is not.
+    busy: facts['locked'] === true || operations.length > 0 || facts['processInside'] === true || facts['processInside'] === null,
     activityIso: iso,
     activityUnknown: activity['unknown'] === true || iso === null,
   };
@@ -351,6 +374,8 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     if (!profiles.ok) {
       return { outcome: 'unknown', reason: profiles.reason, removedPaths: [] };
     }
+    const hostFilter = req.hostNames;
+    const clonesToScan = hostFilter === null ? profiles.value : profiles.value.filter((clone) => hostFilter.includes(clone.hostName));
     const live = await this.readLive(budget);
     if (!live.ok) {
       return { outcome: 'unknown', reason: live.reason, removedPaths: [] };
@@ -358,7 +383,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
 
     // Read every clone's listings first: a clone that cannot be read stops the pass before any removal.
     const listings: { readonly clone: Clone; readonly worktrees: readonly RegisteredWorktree[]; readonly entries: readonly { readonly name: string; readonly kind: 'dir' | 'file' }[] }[] = [];
-    for (const clone of profiles.value) {
+    for (const clone of clonesToScan) {
       if (expired()) {
         capped = true;
         break;
@@ -390,7 +415,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       const candidates: RegisteredWorktree[] = [];
       for (const worktree of worktrees) {
         counts.registered += 1;
-        if (HELPER_PREFIX_RE.test(worktree.name)) {
+        if (HELPER_PREFIX_RE.test(worktree.name) || isHelperBranch(worktree.branch)) {
           counts.helperPrefixed += 1;
         } else if (ownedByLive(live.value, worktree)) {
           counts.liveReferenced += 1;
@@ -421,6 +446,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           }
           if (facts.detached) {
             counts.detachedHead += 1;
+            continue;
+          }
+          if (isHelperBranch(facts.branch)) {
+            counts.helperPrefixed += 1;
             continue;
           }
           if (facts.dirty || facts.busy) {
@@ -602,12 +631,38 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       });
     }
 
+    const runAttemptIds = new Set<string>();
+    for (const run of runEntries) {
+      for (const id of run.attemptIds) runAttemptIds.add(id);
+    }
     // A worktree that belongs to ANY lane run, terminal or not, is the run GC's to remove (it holds the
     // artifact-collection gate); only a worktree no run or attempt names is a candidate here.
     for (const run of runEntries) {
       names.add(run.runId);
       if (run.branchName !== null) {
         names.add(run.branchName.replace(/^fleet\//, ''));
+      }
+    }
+
+    // Work orders that accept no further dispatch (merged or stopped): their released attempts own nothing.
+    const closedWorkOrders = new Set<string>();
+    if (this.deps.workOrderRepo !== undefined) {
+      const ordersCall = await this.guarded(() => (this.deps.workOrderRepo as NonNullable<ReapOrphanWorktreesDependencies['workOrderRepo']>).listWorkOrdersByProject(), budget);
+      if (!ordersCall.ok) {
+        return { ok: false, reason: ordersCall.failure === 'timeout' ? 'timeout' : 'store-unreadable' };
+      }
+      const orders = readBoundedDenseArray(ordersCall.value, MAX_WORK_ORDERS);
+      if (orders === null) {
+        return { ok: false, reason: 'store-unreadable' };
+      }
+      for (const item of orders.array) {
+        const order = snapshotPlainDataRecord(item);
+        if (order === null || typeof order['id'] !== 'string') {
+          return { ok: false, reason: 'record-malformed' };
+        }
+        if (order['state'] === 'merged' || order['state'] === 'stopped') {
+          closedWorkOrders.add(order['id']);
+        }
       }
     }
 
@@ -627,6 +682,16 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         !isSafePath(attempt['worktreePath'])
       ) {
         return { ok: false, reason: 'record-malformed' };
+      }
+      if (
+        !runAttemptIds.has(attempt['id']) &&
+        typeof attempt['workOrderId'] === 'string' &&
+        closedWorkOrders.has(attempt['workOrderId']) &&
+        (attempt['state'] === 'collected' || attempt['state'] === 'cancelled')
+      ) {
+        // Collected or cancelled (an `ended` attempt's artifacts are not sealed yet), its work order takes no
+        // further dispatch, and no run lists it: nothing owns this worktree through it.
+        continue;
       }
       paths.add(attempt['worktreePath']);
       names.add(lastSegment(attempt['worktreePath']));

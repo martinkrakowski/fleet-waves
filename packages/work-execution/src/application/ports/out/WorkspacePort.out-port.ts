@@ -456,6 +456,11 @@ export interface WorktreeRemovalFacts {
   readonly locked: boolean;
   /** The in-progress operation files present in the worktree's git directory. */
   readonly inProgressOperations: readonly string[];
+  /**
+   * A live process on the worktree's host has its current directory inside the worktree. `null` when the probe
+   * could not answer (callers treat that as busy); absent on adapters that do not probe.
+   */
+  readonly processInside?: boolean | null;
   readonly lastActivity: WorktreeLastActivity;
   /** The worktree's size in bytes, or null when the measurement ran out of budget. */
   readonly sizeBytes: number | null;

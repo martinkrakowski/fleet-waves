@@ -80,6 +80,8 @@ const listingWithout = `worktree ${CLONE}\nHEAD ${'c'.repeat(40)}\nbranch refs/h
 /** Every answer a clean, quiet, removable worktree needs; `overrides` replace single markers. */
 function cleanCanned(overrides: Readonly<Record<string, CannedSpec>> = {}): Readonly<Record<string, CannedSpec>> {
   return {
+    // GCU4: the live-process probe (a clean scan prints nothing and exits 0); it must come before `find`.
+    '/proc': { stdout: '', exitCode: 0 },
     'worktree list --porcelain': ({ callIndex }) => ({ stdout: callIndex === 0 ? listing : listingWithout }),
     'pwd -P': ({ argv }) => ({ stdout: `${argv[argv.length - 1]}\n` }),
     'rev-parse HEAD': { stdout: `${HEAD}\n` },
@@ -104,6 +106,14 @@ describe('removeOrphanWorktree', () => {
     const tokens = calls.flatMap((call) => [...call.argv]);
     for (const banned of ['--force', 'prune', 'branch', 'checkout', 'fetch', 'push', 'reset', 'clean', 'update-ref', 'rm']) {
       expect(tokens).not.toContain(banned);
+    }
+  });
+
+  it('GCU4: refuses busy, and removes nothing, when a live process is inside or the probe cannot answer', async () => {
+    for (const probe of [{ stdout: '/proc/42/cwd\n', exitCode: 0 }, { stdout: '', exitCode: 1 }, { stdout: '', exitCode: 2 }]) {
+      const { executor, calls } = fakeExecutor(cleanCanned({ '/proc': probe }));
+      expect(await adapterFor(executor).removeOrphanWorktree(request())).toEqual({ outcome: 'refused', reason: 'busy' });
+      expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
     }
   });
 
