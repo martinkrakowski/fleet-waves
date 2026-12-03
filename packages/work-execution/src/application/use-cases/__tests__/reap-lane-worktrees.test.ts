@@ -844,6 +844,9 @@ describe('ReapLaneWorktreesUseCase', () => {
     // Runs a previous sweep refused are passed over, so they cannot starve the rest.
     const skipped = await reap(build(), { dryRun: true, skipRunIds: [RUN_1, RUN_2] });
     expect(skipped.removed.map((e) => e.runId)).toEqual([runC]);
+    // GCU4: memo skips are counted apart from the evaluated skips, so the summary can tell them apart.
+    expect(skipped.memoSkipped).toBe(2);
+    expect(dry.memoSkipped).toBeUndefined();
     // A deadline already past starts no run; a bad deadline is refused.
     const late = await reap(build(), { dryRun: true, deadlineAtMs: Date.now() - 1 });
     expect(late.removed).toHaveLength(0);

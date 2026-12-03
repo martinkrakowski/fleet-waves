@@ -28,6 +28,8 @@
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -45,6 +47,12 @@ export interface ReapOrphanWorktreesDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAllAttempts'>;
   readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations'>;
+  /**
+   * When present, a released attempt (ended, collected or cancelled) whose work order is merged or stopped no
+   * longer owns its worktree: no further dispatch can reuse it. Absent: every attempt owns its worktree, as before.
+   * A work order that is missing, unreadable or in any other state keeps its attempts' worktrees owned.
+   */
+  readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   /** Absent (or without `listActiveProfiles`): the sweep answers `not-configured`. */
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: Pick<
@@ -78,6 +86,7 @@ const MAX_RUNS = 20_000;
 const MAX_RUN_ATTEMPT_IDS = 1_024;
 const MAX_ATTEMPTS = 100_000;
 const MAX_RESERVATIONS = 10_000;
+const MAX_WORK_ORDERS = 100_000;
 const MAX_WORKTREES_PER_CLONE = 20_000;
 const MAX_ROOT_ENTRIES_PER_CLONE = 50_000;
 const MAX_IN_PROGRESS = 64;
@@ -611,6 +620,28 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       }
     }
 
+    // Work orders that accept no further dispatch (merged or stopped): their released attempts own nothing.
+    const closedWorkOrders = new Set<string>();
+    if (this.deps.workOrderRepo !== undefined) {
+      const ordersCall = await this.guarded(() => (this.deps.workOrderRepo as NonNullable<ReapOrphanWorktreesDependencies['workOrderRepo']>).listWorkOrdersByProject(), budget);
+      if (!ordersCall.ok) {
+        return { ok: false, reason: ordersCall.failure === 'timeout' ? 'timeout' : 'store-unreadable' };
+      }
+      const orders = readBoundedDenseArray(ordersCall.value, MAX_WORK_ORDERS);
+      if (orders === null) {
+        return { ok: false, reason: 'store-unreadable' };
+      }
+      for (const item of orders.array) {
+        const order = snapshotPlainDataRecord(item);
+        if (order === null || typeof order['id'] !== 'string') {
+          return { ok: false, reason: 'record-malformed' };
+        }
+        if (order['state'] === 'merged' || order['state'] === 'stopped') {
+          closedWorkOrders.add(order['id']);
+        }
+      }
+    }
+
     const attemptsCall = await this.guarded(() => this.deps.attemptRepo.listAllAttempts(), budget);
     if (!attemptsCall.ok) {
       return { ok: false, reason: attemptsCall.failure === 'timeout' ? 'timeout' : 'store-unreadable' };
@@ -627,6 +658,14 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         !isSafePath(attempt['worktreePath'])
       ) {
         return { ok: false, reason: 'record-malformed' };
+      }
+      if (
+        typeof attempt['workOrderId'] === 'string' &&
+        closedWorkOrders.has(attempt['workOrderId']) &&
+        (CAPACITY_RELEASE_STATES as readonly unknown[]).includes(attempt['state'])
+      ) {
+        // Released, and its work order takes no further dispatch: only the run (above) can still own the name.
+        continue;
       }
       paths.add(attempt['worktreePath']);
       names.add(lastSegment(attempt['worktreePath']));

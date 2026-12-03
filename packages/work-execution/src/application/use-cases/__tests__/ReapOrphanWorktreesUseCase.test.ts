@@ -40,6 +40,8 @@ interface Scenario {
   readonly remove?: (request: RemoveOrphanWorktreeRequest) => unknown;
   readonly runs?: unknown;
   readonly attempts?: unknown;
+  /** Absent: no work-order repository is wired (every attempt owns its worktree). */
+  readonly workOrders?: unknown;
   readonly reservations?: unknown;
   readonly profiles?: unknown;
   readonly listWorktrees?: () => Promise<unknown>;
@@ -132,6 +134,7 @@ function harness(scenario: Scenario = {}): Harness {
       listForRuns: async (ids: readonly string[]) => new Map(ids.map((id) => [id, []])),
     },
     attemptRepo: { listAllAttempts: async () => count(scenario.attempts ?? []) },
+    ...(scenario.workOrders === undefined ? {} : { workOrderRepo: { listWorkOrdersByProject: async () => count(scenario.workOrders) } }),
     executionJournal: { listActiveReservations: async () => count(scenario.reservations ?? []) },
     profileRead: {
       readProjectProfile: async () => null,
@@ -270,6 +273,47 @@ describe('ReapOrphanWorktreesUseCase', () => {
     // A finished (even uncollected) attempt's worktree belongs to the run GC, never to this sweep.
     expect(result.counts.liveReferenced).toBe(5);
     expect(result.removedPaths).toEqual([]);
+    expect(h.removeCalls).toEqual([]);
+  });
+
+  it('GCU4: a released attempt of a merged or stopped work order owns nothing; any other work order, or none known, still does', async () => {
+    const h = harness({
+      worktrees: [wt('stopped1'), wt('merged1'), wt('approved1'), wt('running1'), wt('unknownwo1'), wt('cancelledstopped1')],
+      attempts: [
+        { id: 'a1', state: 'collected', workOrderId: 'wo-stopped', worktreePath: `${ROOT}/stopped1` },
+        { id: 'a2', state: 'ended', workOrderId: 'wo-merged', worktreePath: `${ROOT}/merged1` },
+        { id: 'a3', state: 'collected', workOrderId: 'wo-approved', worktreePath: `${ROOT}/approved1` },
+        { id: 'a4', state: 'running', workOrderId: 'wo-stopped', worktreePath: `${ROOT}/running1` },
+        { id: 'a5', state: 'collected', workOrderId: 'wo-missing', worktreePath: `${ROOT}/unknownwo1` },
+        { id: 'a6', state: 'cancelled', workOrderId: 'wo-stopped', worktreePath: `${ROOT}/cancelledstopped1` },
+      ],
+      workOrders: [
+        { id: 'wo-stopped', state: 'stopped' },
+        { id: 'wo-merged', state: 'merged' },
+        { id: 'wo-approved', state: 'approved' },
+      ],
+    });
+    const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: true }));
+    expect(result.counts.liveReferenced).toBe(3);
+    expect([...result.wouldRemove].sort()).toEqual([`${ROOT}/cancelledstopped1`, `${ROOT}/merged1`, `${ROOT}/stopped1`]);
+  });
+
+  it('GCU4: a worktree a run still names stays owned even when its attempts are released against a stopped work order', async () => {
+    const h = harness({
+      worktrees: [wt(RUN_LIVE)],
+      runs: [{ runId: RUN_LIVE, attemptIds: ['a1'], branchName: `fleet/${RUN_LIVE}` }],
+      attempts: [{ id: 'a1', state: 'collected', workOrderId: 'wo-stopped', worktreePath: `${ROOT}/${RUN_LIVE}` }],
+      workOrders: [{ id: 'wo-stopped', state: 'stopped' }],
+    });
+    const result = completed(await h.useCase.reapOrphanWorktrees({ dryRun: true }));
+    expect(result.counts.liveReferenced).toBe(1);
+    expect(result.wouldRemove).toEqual([]);
+  });
+
+  it('GCU4: an unreadable work-order list fails closed with nothing inspected', async () => {
+    const h = harness({ worktrees: [wt('x1')], workOrders: 'not-an-array' });
+    const result = await h.useCase.reapOrphanWorktrees({ dryRun: false });
+    expect(result.outcome).toBe('unknown');
     expect(h.removeCalls).toEqual([]);
   });
 
