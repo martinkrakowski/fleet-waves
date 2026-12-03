@@ -19,6 +19,8 @@ export interface ReapOrphanWorktreesRequest {
   readonly maxRemovals?: number;
   /** Epoch ms after which the scan starts no further inspection or removal; absent means no limit. */
   readonly deadlineAtMs?: number;
+  /** Scan only the clones recorded on these host names; absent scans every host. */
+  readonly hostNames?: readonly string[];
   /** Clock override for tests; absent falls back to the system clock. */
   readonly nowIso?: string;
   /** Extends the sweep's lease before each removal; false (lease gone) stops all removals. */

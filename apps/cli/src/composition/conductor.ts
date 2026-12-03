@@ -54,6 +54,7 @@ import {
   consumptionId,
   type AuthorizeUnsealedWorktreeRemovalRequest,
   type AuthorizeUnsealedWorktreeRemovalResult,
+  type AttemptRunnerRecord,
   type ExecutionRunnerPort,
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
@@ -491,6 +492,7 @@ export function composeConductor(input: ComposeConductorInput) {
     reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({
       runRepo: laneRunRepository,
             attemptRepo: attemptRepository,
+      workOrderRepo: workOrderRepository,
       executionJournal,
       // The sweep lists every active profile's clones; the shared read adapter only inspects one.
       profileRead: {
@@ -505,20 +507,7 @@ export function composeConductor(input: ComposeConductorInput) {
       },
       workspace,
       // The recorded-host resolver confirms the alias and runner port against the installation.
-      recordedHostFor: (hostName) => {
-        const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
-        const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
-        const kind = spec?.runner?.kind ?? 'opencode';
-        return {
-          kind,
-          remotePort: kind === 'agy' ? null : (spec?.runner?.port ?? null),
-          host: alias === '' ? null : alias,
-          hostName,
-          agent: null,
-          model: null,
-          variant: null,
-        };
-      },
+      recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.
@@ -1005,18 +994,38 @@ function readApprovedOneWayQuestion(
 }
 
 /**
+ * The routing block a recorded host name resolves to: the ssh alias and runner port the installation confirms
+ * (a local host records no alias; an agy host records no port). Shared by the orphan sweep and the gate-job sweep,
+ * so a host the recorded-host confirmation accepts for one is accepted for the other.
+ */
+export function recordedHostRecord(installation: FleetInstallation | undefined, hostName: string): AttemptRunnerRecord {
+  const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
+  const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
+  const kind = spec?.runner?.kind ?? 'opencode';
+  return {
+    kind,
+    remotePort: kind === 'agy' ? null : (spec?.runner?.port ?? null),
+    host: alias === '' ? null : alias,
+    hostName,
+    agent: null,
+    model: null,
+    variant: null,
+  };
+}
+
+/**
  * The executors of the installation's lane-runner hosts, the hosts a gate job can run on. A host that does not
  * resolve is left out (the sweep then simply has no listing from it); the live set is global, so a host that
  * lists nothing never removes anything.
  */
-function gateHostExecutors(
+export function gateHostExecutors(
   installation: FleetInstallation | undefined,
   resolve: ComposeConductorInput['executorForRecordedHost'],
 ): readonly CommandExecutorPort[] {
   const out: CommandExecutorPort[] = [];
   for (const [name, spec] of Object.entries(installation?.hosts ?? {})) {
     if (spec.roles !== undefined && !spec.roles.includes('lane-runner')) continue;
-    const resolved = resolve({ kind: 'opencode', remotePort: null, host: null, hostName: name, agent: null, model: null, variant: null });
+    const resolved = resolve(recordedHostRecord(installation, name));
     if (resolved.ok && !out.includes(resolved.executor)) out.push(resolved.executor);
   }
   return out;

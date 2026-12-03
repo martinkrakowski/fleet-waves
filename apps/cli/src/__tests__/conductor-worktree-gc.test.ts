@@ -14,6 +14,7 @@ import type { FleetCliRuntime } from '../composition.js';
 import { maybeSweepWorktrees } from '../conductor.js';
 import { lockHostTag, withFileLock } from '../file-store.js';
 import {
+  ORPHAN_SWEEP_HOST_NAMES,
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
   decisionOfSummary,
@@ -593,7 +594,7 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
     await settle();
     expect(out).toEqual([
-      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, gateJobs: 'not-run' } }),
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, skippedByReason: { 'run-not-terminal': 1 }, memoSkipped: 0, gateJobs: 'not-run' } }),
     ]);
   });
 
@@ -1019,5 +1020,107 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// GCU4: the orphan pass runs inside the sweep, and the summary says why runs were skipped.
+function orphanResult(over: Record<string, unknown> = {}) {
+  return {
+    outcome: 'completed' as const,
+    dryRun: false,
+    capped: false,
+    counts: { clones: 1, registered: 9, helperPrefixed: 0, unregisteredDirs: 0, nonDirFiles: 0, liveReferenced: 3, detachedHead: 0, dirtyOrBusy: 0, recentOrActive: 0, prunable: 0, eligible: 4, removed: 4, refused: 0, unknown: 0 },
+    wouldRemove: [],
+    removedPaths: ['/never/in/summary'],
+    ...over,
+  };
+}
+
+function runtimeWithOrphans(reapOrphans: ReturnType<typeof vi.fn>, reap?: ReturnType<typeof vi.fn>): FleetCliRuntime {
+  const base = fakeRuntime(reap === undefined ? {} : { reap });
+  return {
+    ...base,
+    conductor: { ...base.conductor, reapOrphanWorktrees: { reapOrphanWorktrees: reapOrphans } },
+  } as unknown as FleetCliRuntime;
+}
+
+describe('GCU4: the sweep runs the orphan pass', () => {
+  it('calls the orphan pass with the remaining bound, the deadline and the lease check, and reports counts only', async () => {
+    const reapOrphans = vi.fn(async () => orphanResult());
+    const renew = vi.fn(async () => true);
+    const deadlineAtMs = Date.now() + 60_000;
+    const summary = await sweepWorktrees({
+      runtime: runtimeWithOrphans(reapOrphans), reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 20, deadlineAtMs, renew,
+    });
+    expect(reapOrphans).toHaveBeenCalledTimes(1);
+    expect(reapOrphans).toHaveBeenCalledWith(expect.objectContaining({ dryRun: false, maxRemovals: 18, deadlineAtMs, renew }));
+    expect(summary.orphanWorktrees).toEqual({ outcome: 'completed', registered: 9, liveReferenced: 3, eligible: 4, removed: 4, refused: 0, unknown: 0, capped: false });
+    expect(JSON.stringify(summary)).not.toContain('/never/in/summary');
+    expect(decisionOfSummary(summary)).toMatchObject({ orphans: { removed: 4, eligible: 4 } });
+    expect(worktreeSweepIsNotable(summary)).toBe(true);
+  });
+
+  it('scans only the lane host clones, never the retired midnight one', async () => {
+    const reapOrphans = vi.fn(async () => orphanResult());
+    await sweepWorktrees({ runtime: runtimeWithOrphans(reapOrphans), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(reapOrphans).toHaveBeenCalledWith(expect.objectContaining({ hostNames: ['solstice'] }));
+    expect(ORPHAN_SWEEP_HOST_NAMES).not.toContain('midnight');
+  });
+
+  it('a dry run is passed through, and the bound the earlier passes spent is not given again', async () => {
+    const dry = vi.fn(async () => orphanResult({ dryRun: true }));
+    await sweepWorktrees({ runtime: runtimeWithOrphans(dry), reaper: REAPER, nowIso: NOW, dryRun: true });
+    expect(dry).toHaveBeenCalledWith(expect.objectContaining({ dryRun: true }));
+
+    const spent = vi.fn(async () => orphanResult());
+    const reap = vi.fn(async () => reaped(Array.from({ length: 20 }, (_, i) => `run-${i}`)));
+    const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(spent, reap), reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 20 });
+    expect(spent).not.toHaveBeenCalled();
+    expect(summary.retrySoon).toBe(true);
+  });
+
+  it('is not run while the reaper is off, and a throwing or unknown orphan pass never breaks the sweep', async () => {
+    const off = vi.fn(async () => orphanResult());
+    await sweepWorktrees({ runtime: runtimeWithOrphans(off), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false });
+    expect(off).not.toHaveBeenCalled();
+
+    const boom = vi.fn(async () => { throw new Error('/secret/path exploded'); });
+    const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(boom), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(summary.orphanWorktrees).toEqual({ outcome: 'unknown', reason: 'sweep-threw:Error' });
+    expect(summary.runWorktrees.outcome).toBe('reaped');
+    expect(summary.retrySoon).toBe(true);
+  });
+
+  it('a runtime with no orphan port simply skips the pass', async () => {
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(summary.orphanWorktrees).toBeNull();
+  });
+});
+
+describe('GCU4: skip reasons in the summary', () => {
+  it('counts skipped runs by reason and memo skips separately', async () => {
+    const reap = vi.fn(async () => ({
+      ...reaped([]),
+      skipped: [
+        { runId: 'a', reason: 'run-not-terminal' }, { runId: 'b', reason: 'run-not-terminal' },
+        { runId: 'c', reason: 'no-clone' }, { runId: 'd', reason: '/not/a/code path' },
+      ],
+      memoSkipped: 7,
+    }));
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(summary.runWorktrees).toMatchObject({
+      outcome: 'reaped', skipped: 4,
+      skippedByReason: { 'run-not-terminal': 2, 'no-clone': 1, other: 1 },
+      memoSkipped: 7,
+    });
+    expect(decisionOfSummary(summary)).toMatchObject({ skippedByReason: { 'run-not-terminal': 2 }, memoSkipped: 7 });
+  });
+});
+
+describe('GCU4: the log keeps the orphan counts when the run pass failed', () => {
+  it('a refused terminal-run reap still reports what the orphan pass did', async () => {
+    const reap = vi.fn(async () => ({ outcome: 'refused' as const, reason: 'invalid-request' }));
+    const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), reap), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(decisionOfSummary(summary)).toMatchObject({ problem: 'invalid-request', orphans: { removed: 4, eligible: 4 } });
   });
 });

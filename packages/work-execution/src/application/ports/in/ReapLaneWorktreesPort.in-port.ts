@@ -78,6 +78,8 @@ export type ReapLaneWorktreesResult =
       readonly journalFailed: readonly ReapWorktreeJournalFailureEntry[];
       /** The last run id evaluated when the scan stopped early (budget or bound); absent or null when it reached the end of the run list. */
       readonly nextCursor?: string | null;
+      /** Present only when above zero: runs the scan passed over because the request's `skipRunIds` (the sweeps' refused-run memo) named them; absent on older callers. */
+      readonly memoSkipped?: number;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };

@@ -438,6 +438,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     const alreadyRemoved: { readonly runId: string }[] = [];
     const skipped: { readonly runId: string; readonly reason: string }[] = [];
     const journalFailed: ReapWorktreeJournalFailureEntry[] = [];
+    let memoSkipped = 0;
 
     const workOrderCache = new Map<string, unknown>();
     const attemptsCache = new Map<string, unknown>();
@@ -475,6 +476,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       }
       lastVisitedRunId = run.runId;
       if (skipRunIds.has(run.runId)) {
+        memoSkipped += 1;
         continue;
       }
       try {
@@ -533,6 +535,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       refused,
       skipped,
       journalFailed,
+      ...(memoSkipped > 0 ? { memoSkipped } : {}),
       ...(nextCursor !== null ? { nextCursor } : {}),
     };
   }

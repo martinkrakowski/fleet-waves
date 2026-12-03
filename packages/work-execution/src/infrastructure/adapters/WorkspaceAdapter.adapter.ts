@@ -682,6 +682,19 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
   };
 }
 
+// `Permission denied` on a cwd link, or a process that exited during the scan (`/proc/<pid>` or its cwd gone).
+const CWD_PERMISSION_DENIED_LINE =
+  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|[\u2019'`"]?: No such file or directory|\/cwd[\u2019'`"]?: No such file or directory)$/;
+
+/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link. */
+export function onlyCwdPermissionDenied(stderr: string): boolean {
+  const lines = stderr
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  return lines.length > 0 && lines.every((line) => CWD_PERMISSION_DENIED_LINE.test(line));
+}
+
 /** One entry of `git worktree list --porcelain`, as far as this adapter reads it. */
 interface ListedWorktreeEntry {
   readonly path: string;
@@ -2532,7 +2545,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
     try {
-      return await this.removeCheckedListedWorktree(gated, executor, true);
+      return await this.removeCheckedListedWorktree(gated, executor, true, true);
     } catch {
       return { outcome: 'unknown', reason: 'the removal did not report' };
     }
@@ -2608,6 +2621,8 @@ export class WorkspaceAdapter implements WorkspacePort {
     executor: CommandExecutorPort,
     /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
     skipManifest = false,
+    /** GCU4: re-probe for a live process inside the worktree right before removal (the orphan path). */
+    probeProcess = false,
   ): Promise<RemoveWorktreeResult> {
     const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
       request;
@@ -2709,6 +2724,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: inProgressResult.reason };
     }
     if (inProgressResult.operations.length > 0) {
+      return { outcome: 'refused', reason: 'busy' };
+    }
+
+    //    A live process whose working directory is inside the worktree (GCU4): unknown is busy.
+    if (probeProcess && (await this.readProcessInside(executor, worktreePath)) !== false) {
       return { outcome: 'refused', reason: 'busy' };
     }
 
@@ -3108,6 +3128,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     // 10. Last activity.
     const lastActivity = await this.readLastActivity(removalActivityExecutor(executor), worktreePath);
 
+    // 10b. A live process whose current directory is inside the worktree.
+    const processInside = await this.readProcessInside(executor, worktreePath);
+
     // 11. Size (budgeted; a failure is null, never a guess).
     const sizeBytes = await this.readWorktreeSize(removalActivityExecutor(executor), worktreePath);
 
@@ -3122,10 +3145,38 @@ export class WorkspaceAdapter implements WorkspacePort {
         status: statusResult.status,
         locked,
         inProgressOperations: inProgressResult.operations,
+        processInside,
         lastActivity,
         sizeBytes,
       },
     };
+  }
+
+  /**
+   * Whether any process on the executor's host has its working directory at or below `worktreePath`
+   * (a `find` over `/proc/<pid>/cwd` symlinks). Over-matching is the safe direction; no answer is null.
+   */
+  private async readProcessInside(executor: CommandExecutorPort, worktreePath: string): Promise<boolean | null> {
+    const glob = worktreePath.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`);
+    try {
+      const run = await removalActivityExecutor(executor).run(
+        ['find', '/proc', '-maxdepth', '2', '-name', 'cwd', '(', '-lname', glob, '-o', '-lname', `${glob}/*`, ')', '-print'],
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (run.exitCode === null || run.error !== undefined) return null;
+      if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
+      // Fail closed. "No process" is a clean scan (exit 0), or exit 1 with nothing printed where every stderr
+      // line is a `Permission denied` on a `/proc/<pid>/cwd` link (or a pid that exited mid-scan; both seen on solstice). Any other stderr line, a missing /proc, an
+      // ssh error or a timeout is unknown (null), and callers refuse on unknown.
+      // LIMIT: processes of other users (including LXD lane containers, whose host-side cwd links this user
+      // cannot read) are NOT visible to this probe; those worktrees stay protected by the run/attempt liveness
+      // checks and the retention-window mtime guard.
+      if (run.exitCode === 0) return false;
+      if (run.exitCode === 1 && typeof run.stderr === 'string' && onlyCwdPermissionDenied(run.stderr)) return false;
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   private async findLinkedWorktreeEntry(
