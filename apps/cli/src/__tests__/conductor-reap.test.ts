@@ -1483,7 +1483,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
 
   /** The production use case's own dependencies with the workspace swapped for a fake. */
   function useCaseWith(runtime: FleetCliRuntime, workspace: Record<string, unknown>): ReapLaneWorktreesUseCase {
-    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0] }).deps;
+    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: NonNullable<ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0]> }).deps;
     return new ReapLaneWorktreesUseCase({ ...deps, workspace: workspace as never });
   }
 
@@ -1584,7 +1584,7 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
   it('a listing that times out falls back to per-run inspection', async () => {
     const runtime = createFleetCliRuntime({});
     await seedRuns(runtime, 2);
-    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0] }).deps;
+    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: NonNullable<ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0]> }).deps;
     const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
     const result = await new ReapLaneWorktreesUseCase({
       ...deps,

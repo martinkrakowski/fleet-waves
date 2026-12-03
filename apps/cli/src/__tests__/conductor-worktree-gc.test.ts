@@ -815,7 +815,7 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
       await first.release();
       const second = new WorktreeGcGate(undefined, undefined, undefined, store);
       expect(second.currentCursor()).toBe('run-c');
-      expect(second.skipList(t + 1).sort()).toEqual(['run-x', 'run-y']);
+      expect([...second.skipList(t + 1)].sort()).toEqual(['run-x', 'run-y']);
       expect(second.skipList(t + 6 * 60 * 60 * 1000 + 1)).toEqual([]); // memo expiry
       expect(store.load()).toMatchObject({ cursor: 'run-c', refusedMemo: { 'run-x': t + 6 * 60 * 60 * 1000 } });
       // A gate that does not hold the lease records nothing.
@@ -840,7 +840,7 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
       const log = { stdout: () => undefined, stderr: () => undefined };
       for (const iso of ['2026-12-02T00:00:00.000Z', '2026-12-02T00:20:00.000Z']) {
         await maybeSweepWorktrees('live', log, fakeRuntime({ reap }), { now: () => iso } as never, { ...REAPER, enabled: false }, new WorktreeGcGate(undefined, undefined, undefined, store), completed);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setTimeout(resolve, 60));
       }
       expect(seen).toEqual([undefined, 'c1']); // an early stop retries at the retry spacing, from the cursor
       expect(store.load()?.cursor).toBeUndefined(); // the second sweep reached the end
