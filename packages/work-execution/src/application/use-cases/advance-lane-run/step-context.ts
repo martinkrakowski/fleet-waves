@@ -685,6 +685,13 @@ export async function tryEscalatePark(
   if (!Number.isSafeInteger(record.round) || record.round >= 2) {
     return STAY_PARKED;
   }
+  // PF8: only a `fix-no-progress` park is ever escalated (`decideParkEscalation`
+  // stays parked for every other reason), so the worktree inspection (several
+  // remote calls) runs for that reason alone. The stay is the same one the
+  // check below would return.
+  if (record.parked?.reason !== 'fix-no-progress') {
+    return STAY_PARKED;
+  }
   const dirtyWorktree = await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
   // The escalation history is a fresh journal read. The value is untrusted:
   // a non-array, a throwing Proxy or an over-long list stays parked inside
