@@ -15,10 +15,7 @@ import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunConductEntry,
   laneRunIntentEntry,
-  laneRunResultEntry,
-  type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { WorktreeInspectionRequest } from '../../ports/out/WorkspacePort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -311,6 +308,21 @@ describe('PF8 parked runs skip remote probes', () => {
     const counted = withVerifyCount(harness);
     await advance(counted.deps);
     expect(counted.verifies()).toBe(0);
+  });
+
+  it('a parked run with an unread gate intent still verifies the manifest', async () => {
+    const harness = await parkedHarness({ reason: 'owner-merge' });
+    const built = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: null,
+    });
+    if (!built.ok) {
+      throw new Error('fixture must build a gate key');
+    }
+    const appended = await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, built.key, null, NOW));
+    expect(appended.outcome).toBe('appended');
+    const counted = withVerifyCount(harness);
+    await advance(counted.deps);
+    expect(counted.verifies()).toBeGreaterThan(0);
   });
 
   it('a collecting run still verifies the manifest', async () => {
