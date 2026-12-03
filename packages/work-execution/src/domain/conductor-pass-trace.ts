@@ -7,6 +7,7 @@
  */
 
 import { isZonedIsoDateTime } from './conductor-halt.js';
+import { readConductorPassTiming, type ConductorPassTiming } from './conductor-pass-timing.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
 import {
@@ -51,6 +52,8 @@ export interface ConductorPassTraceRecord {
   readonly dispatchStaggerMs: number;
   readonly runs: readonly { readonly runId: string; readonly report: ConductorTraceRunReport }[];
   readonly attention: readonly { readonly runId: string; readonly kind: string }[];
+  /** PF3: the pass duration and per-phase breakdown; absent on records written before PF3. */
+  readonly timing?: ConductorPassTiming;
 }
 
 export type ConductorPassTraceRead = VersionedRecordRead<ConductorPassTraceRecord>;
@@ -265,6 +268,11 @@ function readConductorPassTraceUnchecked(input: unknown, currentVersion: number)
   if (attention === null) {
     return malformed();
   }
+  // PF3: an optional field; a present but unreadable timing makes the record malformed, never a guess.
+  const timing = input.timing === undefined ? undefined : readConductorPassTiming(input.timing);
+  if (timing === null) {
+    return malformed();
+  }
   return {
     ok: true,
     record: {
@@ -279,6 +287,7 @@ function readConductorPassTraceUnchecked(input: unknown, currentVersion: number)
       dispatchStaggerMs: header.fields.get('dispatchStaggerMs') as number,
       runs,
       attention,
+      ...(timing === undefined ? {} : { timing }),
     },
   };
 }
@@ -348,6 +357,8 @@ export interface ConductorPassTraceInput {
     readonly reason?: string;
   }[];
   readonly attention: readonly { readonly runId: string; readonly kind: string }[];
+  /** PF3: the pass timing; omitted when not measured. */
+  readonly timing?: ConductorPassTiming;
 }
 
 export function conductorPassTraceOf(
@@ -379,6 +390,7 @@ export function conductorPassTraceOf(
       ...limits,
       runs,
       attention: input.attention,
+      ...(input.timing === undefined || readConductorPassTiming(input.timing) === null ? {} : { timing: input.timing }),
       schemaVersion: CONDUCTOR_PASS_TRACE_SCHEMA_VERSION,
     });
   } catch {
