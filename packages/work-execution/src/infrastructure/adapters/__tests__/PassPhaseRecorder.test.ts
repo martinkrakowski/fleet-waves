@@ -78,6 +78,134 @@ describe('PassPhaseRecorder', () => {
     expect(by['collect']?.remoteCalls).toBe(1);
     expect(by['pr-ops']?.remoteCalls).toBe(2);
   });
+
+  it('summarises per-call durations exactly: sum, p50 and max per phase', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('collect', async () => {
+        for (const duration of [100, 300, 200, 50]) {
+          const finish = noteRemoteCall();
+          clock.advance(duration);
+          finish();
+        }
+      });
+    });
+    const collect = timing?.phases.find((p) => p.phase === 'collect');
+    expect(collect?.remoteCallMs).toEqual({ sumMs: 650, p50Ms: 150, maxMs: 300 });
+  });
+
+  it('is consistent: per-phase remoteCallMs.sumMs never exceeds the phase ms total', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      clock.advance(500);
+      await recorder.inPhase('pr-ops', async () => {
+        const finish = noteRemoteCall();
+        clock.advance(700);
+        finish();
+        clock.advance(200);
+      });
+    });
+    const prOps = timing?.phases.find((p) => p.phase === 'pr-ops');
+    expect(prOps?.ms).toBe(900);
+    expect(prOps?.remoteCallMs?.sumMs).toBe(700);
+    expect(prOps?.remoteCallMs?.sumMs ?? 0).toBeLessThanOrEqual(prOps?.ms ?? 0);
+  });
+
+  it('omits remoteCallMs when no finished call duration was recorded', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        noteRemoteCall();
+      });
+    });
+    const gatePoll = timing?.phases.find((p) => p.phase === 'gate-poll');
+    expect(gatePoll?.remoteCalls).toBe(1);
+    expect('remoteCallMs' in (gatePoll ?? {})).toBe(false);
+  });
+
+  it('returns a no-op callback outside a pass that records nothing', () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const outside = noteRemoteCall();
+    expect(typeof outside).toBe('function');
+    expect(() => outside()).not.toThrow();
+    const { timing } = recorder.measure(async () => {
+      clock.advance(123);
+      outside();
+      return null;
+    });
+    // The callback was taken outside any pass, so firing it inside records nothing.
+    expect(timing).not.toBeNull();
+    for (const phase of timing?.phases ?? []) {
+      expect(phase.remoteCalls).toBe(0);
+      expect('remoteCallMs' in phase).toBe(false);
+    }
+  });
+
+  it('does not double-count when the finish callback fires twice', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('diff-check', async () => {
+        const finish = noteRemoteCall();
+        clock.advance(120);
+        finish();
+        clock.advance(80);
+        finish();
+      });
+    });
+    const diffCheck = timing?.phases.find((p) => p.phase === 'diff-check');
+    expect(diffCheck?.remoteCallMs).toEqual({ sumMs: 120, p50Ms: 120, maxMs: 120 });
+  });
+
+  it('bounds the stored samples at MAX_REMOTE_CALL_SAMPLES_PER_PHASE without losing the summary', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('remote-probe', async () => {
+        for (let i = 1; i <= 300; i += 1) {
+          const finish = noteRemoteCall();
+          clock.advance(i);
+          finish();
+        }
+      });
+    });
+    const probe = timing?.phases.find((p) => p.phase === 'remote-probe');
+    // sum and max cover all 300 calls (1..300 => 45150, max 300); the p50 is the
+    // median of the first 256 samples (1..256 => 128.5), the bounded set.
+    expect(probe?.remoteCallMs?.sumMs).toBe(45_150);
+    expect(probe?.remoteCallMs?.maxMs).toBe(300);
+    expect(probe?.remoteCallMs?.p50Ms).toBe(129); // round((128 + 129) / 2)
+  });
+
+  it('rethrows the original error from a throwing spawn wrapped in try/finally, still recording the duration', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const original = new Error('boom');
+    let caught: unknown;
+    const { timing } = await recorder.measure(async () => {
+      try {
+        await recorder.inPhase('pr-ops', async () => {
+          const finishRemoteCall = noteRemoteCall();
+          try {
+            clock.advance(90);
+            throw original;
+          } finally {
+            finishRemoteCall();
+          }
+        });
+      } catch (error) {
+        caught = error;
+      }
+    });
+    expect(caught).toBe(original);
+    const prOps = timing?.phases.find((p) => p.phase === 'pr-ops');
+    expect(prOps?.remoteCalls).toBe(1);
+    expect(prOps?.remoteCallMs).toEqual({ sumMs: 90, p50Ms: 90, maxMs: 90 });
+  });
 });
 
 describe('instrumentPort', () => {

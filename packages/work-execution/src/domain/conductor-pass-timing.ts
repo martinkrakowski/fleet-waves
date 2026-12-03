@@ -17,14 +17,24 @@ export const CONDUCTOR_PASS_PHASES = [
 export type ConductorPassPhase = (typeof CONDUCTOR_PASS_PHASES)[number];
 
 import { isPlainRecordObject } from './record-schema-version.js';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 const MAX_COUNT = 1_000_000_000;
+
+/** Per-phase remote-call duration summary (milliseconds, rounded). */
+export interface RemoteCallDurationSummary {
+  readonly sumMs: number;
+  readonly p50Ms: number;
+  readonly maxMs: number;
+}
 
 export interface ConductorPassPhaseTiming {
   readonly phase: ConductorPassPhase;
   readonly ms: number;
   /** Remote executor calls made while this phase was active. */
   readonly remoteCalls: number;
+  /** Wall-time summary of those calls' durations; absent when none recorded. */
+  readonly remoteCallMs?: RemoteCallDurationSummary;
 }
 
 export interface ConductorPassTiming {
@@ -41,13 +51,30 @@ function isPhase(value: unknown): value is ConductorPassPhase {
   return typeof value === 'string' && (CONDUCTOR_PASS_PHASES as readonly string[]).includes(value);
 }
 
+/** Reads a remote-call duration summary; anything unreadable is undefined. */
+function readRemoteCallMs(value: unknown): RemoteCallDurationSummary | undefined {
+  if (!isPlainRecordObject(value)) {
+    return undefined;
+  }
+  const record: Record<string, unknown> = value;
+  const sumMs = Math.round(record.sumMs as number);
+  const p50Ms = Math.round(record.p50Ms as number);
+  const maxMs = Math.round(record.maxMs as number);
+  if (!isCount(sumMs) || !isCount(p50Ms) || !isCount(maxMs)) {
+    return undefined;
+  }
+  return { sumMs, p50Ms, maxMs };
+}
+
 /**
  * Builds the stored timing from raw per-phase readings: `decide` is the pass
  * time no other phase accounted for (never negative); every phase is present.
  */
 export function conductorPassTimingOf(
   durationMs: number,
-  readings: Readonly<Partial<Record<ConductorPassPhase, { readonly ms: number; readonly remoteCalls: number }>>>,
+  readings: Readonly<
+    Partial<Record<ConductorPassPhase, { readonly ms: number; readonly remoteCalls: number; readonly remoteCallMs?: RemoteCallDurationSummary }>>
+  >,
 ): ConductorPassTiming | null {
   try {
     if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || !isCount(Math.round(durationMs))) {
@@ -67,8 +94,9 @@ export function conductorPassTimingOf(
       if (!isCount(ms) || !isCount(calls)) {
         return null;
       }
+      const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : readRemoteCallMs(reading.remoteCallMs);
       accounted += ms;
-      phases.push({ phase, ms, remoteCalls: calls });
+      phases.push({ phase, ms, remoteCalls: calls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
     const decideReading = readings.decide;
     phases[0] = {
@@ -83,26 +111,33 @@ export function conductorPassTimingOf(
 }
 
 /** Reads a stored timing; anything unreadable is null. */
-export function readConductorPassTiming(raw: unknown): ConductorPassTiming | null {
+export function readConductorPassTiming(raw: unknown, isProxy: IsProxy = () => false): ConductorPassTiming | null {
   try {
-    if (!isPlainRecordObject(raw) || !isCount(raw.durationMs) || !Array.isArray(raw.phases)) {
+    const snap = snapshotPlainData(raw, isProxy);
+    if (!snap.ok || !isPlainRecordObject(snap.value)) {
       return null;
     }
-    if (raw.phases.length !== CONDUCTOR_PASS_PHASES.length) {
+    const record: Record<string, unknown> = snap.value;
+    if (!isCount(record.durationMs) || !Array.isArray(record.phases)) {
+      return null;
+    }
+    if (record.phases.length !== CONDUCTOR_PASS_PHASES.length) {
       return null;
     }
     const phases: ConductorPassPhaseTiming[] = [];
     for (let i = 0; i < CONDUCTOR_PASS_PHASES.length; i += 1) {
-      const item: unknown = raw.phases[i];
+      const item: unknown = record.phases[i];
       if (!isPlainRecordObject(item) || item.phase !== CONDUCTOR_PASS_PHASES[i]) {
         return null;
       }
-      if (!isPhase(item.phase) || !isCount(item.ms) || !isCount(item.remoteCalls)) {
+      const phase: Record<string, unknown> = item;
+      if (!isPhase(phase.phase) || !isCount(phase.ms) || !isCount(phase.remoteCalls)) {
         return null;
       }
-      phases.push({ phase: item.phase, ms: item.ms, remoteCalls: item.remoteCalls });
+      const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
+      phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
-    return { durationMs: raw.durationMs, phases };
+    return { durationMs: record.durationMs, phases };
   } catch {
     return null;
   }
