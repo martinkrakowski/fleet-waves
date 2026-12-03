@@ -682,6 +682,19 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
   };
 }
 
+// `Permission denied` on a cwd link, or a process that exited during the scan (`/proc/<pid>` or its cwd gone).
+const CWD_PERMISSION_DENIED_LINE =
+  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|[\u2019'`"]?: No such file or directory|\/cwd[\u2019'`"]?: No such file or directory)$/;
+
+/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link. */
+export function onlyCwdPermissionDenied(stderr: string): boolean {
+  const lines = stderr
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  return lines.length > 0 && lines.every((line) => CWD_PERMISSION_DENIED_LINE.test(line));
+}
+
 /** One entry of `git worktree list --porcelain`, as far as this adapter reads it. */
 interface ListedWorktreeEntry {
   readonly path: string;
@@ -3152,9 +3165,15 @@ export class WorkspaceAdapter implements WorkspacePort {
       );
       if (run.exitCode === null || run.error !== undefined) return null;
       if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
-      // Fail closed: only a clean scan (exit 0, nothing printed) is "no process". A missing /proc or an
-      // unreadable cwd link (another user's process) makes find exit non-zero, and that is unknown.
-      return run.exitCode === 0 ? false : null;
+      // Fail closed. "No process" is a clean scan (exit 0), or exit 1 with nothing printed where every stderr
+      // line is a `Permission denied` on a `/proc/<pid>/cwd` link (or a pid that exited mid-scan; both seen on solstice). Any other stderr line, a missing /proc, an
+      // ssh error or a timeout is unknown (null), and callers refuse on unknown.
+      // LIMIT: processes of other users (including LXD lane containers, whose host-side cwd links this user
+      // cannot read) are NOT visible to this probe; those worktrees stay protected by the run/attempt liveness
+      // checks and the retention-window mtime guard.
+      if (run.exitCode === 0) return false;
+      if (run.exitCode === 1 && typeof run.stderr === 'string' && onlyCwdPermissionDenied(run.stderr)) return false;
+      return null;
     } catch {
       return null;
     }

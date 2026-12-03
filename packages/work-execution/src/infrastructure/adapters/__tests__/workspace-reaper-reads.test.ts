@@ -428,6 +428,14 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(probeCall?.argv).toEqual(expect.arrayContaining([WORKTREE, `${WORKTREE}/*`]));
     expect((await probe({ stdout: '', exitCode: 0 })).value).toBe(false);
     expect((await probe({ stdout: '', exitCode: 1 })).value).toBeNull();
+    const denied = "find: \u2018/proc/77/cwd\u2019: Permission denied\nfind: '/proc/78/cwd': Permission denied\n";
+    expect((await probe({ stdout: '', exitCode: 1, stderr: denied })).value).toBe(false);
+    const gone = denied + 'find: \u2018/proc/41\u2019: No such file or directory\n';
+    expect((await probe({ stdout: '', exitCode: 1, stderr: gone })).value).toBe(false);
+    expect((await probe({ stdout: '', exitCode: 1, stderr: denied + "find: '/proc/9/fd': Permission denied\n" })).value).toBeNull();
+    expect((await probe({ stdout: '', exitCode: 1, stderr: 'find: /proc: No such file or directory\n' })).value).toBeNull();
+    expect((await probe({ stdout: '', exitCode: 2, stderr: denied })).value).toBeNull();
+    expect((await probe({ stdout: '/proc/5/cwd\n', exitCode: 1, stderr: denied })).value).toBe(true);
     expect((await probe(null)).value).toBeNull();
   });
 
