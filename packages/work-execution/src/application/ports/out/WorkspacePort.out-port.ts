@@ -513,6 +513,43 @@ export type IsStrictDescendantResult =
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: string };
 
+/**
+ * GCU3: the request to list the entries directly under one worktree root, so
+ * the orphan sweep can report directories and files git does not know. A
+ * read only: it never removes, prunes or follows anything.
+ */
+export interface ListWorktreeRootEntriesRequest {
+  /** The worktree root to list (absolute, normalised). */
+  readonly worktreeRoot: string;
+  /** The recorded runner block: the read runs on that host's executor. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+/** One entry directly under a worktree root: its plain name and whether it is a directory. */
+export interface WorktreeRootEntry {
+  /** The entry's name: no `/`, no NUL, never empty. */
+  readonly name: string;
+  /** `dir` for a directory; `file` for everything else, symlinks included. */
+  readonly kind: 'dir' | 'file';
+}
+
+export type ListWorktreeRootEntriesResult =
+  | { readonly outcome: 'listed'; readonly entries: readonly WorktreeRootEntry[] }
+  /** The command did not answer, or answered unreadably: nothing is known. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
+ * GCU3: the request to remove one registered worktree no run owns. It carries
+ * every field of `RemoveWorktreeRequest` except the sealed-artifact manifest:
+ * an orphan has no attempt and therefore no manifest. Every other guard (the
+ * path containment, HEAD, branch, clean, lock, in-progress and bounded
+ * activity re-reads) is the same as `removeWorktree`'s.
+ */
+export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'>;
+
+/** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
+export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;
+
 export interface WorkspacePort {
   /** Inspect the worktree as a typed record; part of readiness, once per prepared environment. */
   inspectWorktree(request: WorktreeInspectionRequest): Promise<WorktreeInspection>;
@@ -636,6 +673,21 @@ export interface WorkspacePort {
   inspectWorktreeForRemoval?(
     request: InspectWorktreeForRemovalRequest,
   ): Promise<InspectWorktreeForRemovalResult>;
+
+  /**
+   * GCU3: list the entries directly under a worktree root, as directories or
+   * other files. Read-only; an unanswered or unparseable command is `unknown`.
+   */
+  listWorktreeRootEntries?(
+    request: ListWorktreeRootEntriesRequest,
+  ): Promise<ListWorktreeRootEntriesResult>;
+
+  /**
+   * GCU3: remove one registered worktree no run owns, after the same re-reads
+   * as `removeWorktree` but without the artifact-manifest gate. Never
+   * `--force`, never a branch command, never `prune`, never `rm`.
+   */
+  removeOrphanWorktree?(request: RemoveOrphanWorktreeRequest): Promise<RemoveOrphanWorktreeResult>;
 
   /**
    * KW2: read the free and total bytes of the filesystem holding a path.

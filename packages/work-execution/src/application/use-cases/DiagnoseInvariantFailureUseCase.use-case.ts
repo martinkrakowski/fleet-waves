@@ -241,6 +241,13 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const matching = recent
       .filter((entry) => isRecord(entry) && entry.invariantId === bundle.invariantId)
       .filter((entry) => !this.isExpiredClaim(entry as Record<string, unknown>, claimNowMs))
+      // An escalation (the seat was down, timed out or answered badly) holds the same evidence only for the short
+      // window, so a seat outage is retried soon instead of holding re-diagnosis for the long unchanged window.
+      .filter((entry) => !this.isStaleEscalation(entry as Record<string, unknown>, claimNowMs, validated.debounceMinutes))
+      // The debounce reads only the rows of this exact evidence, so rows of other evidence never crowd them out of
+      // the bound, and the bound keeps the NEWEST rows whatever order the log lists them in.
+      .filter((entry) => (entry as Record<string, unknown>).evidenceDigest === bundle.evidenceDigest)
+      .sort((a, b) => recordedAtMs(b as Record<string, unknown>) - recordedAtMs(a as Record<string, unknown>))
       .slice(0, MAX_RECENT_FINDINGS)
       .map((entry) => {
         const record = entry as Record<string, unknown>;
@@ -345,6 +352,14 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   }
 
   /** A pending claim past its lease with nothing completed after it: a crashed pass, treated as absent. */
+  /** True for an escalation row older than the short debounce window: it no longer holds the long one. */
+  private isStaleEscalation(entry: Record<string, unknown>, nowMs: number, shortWindowMinutes: number): boolean {
+    if (entry.escalated !== true || typeof entry.recordedAtIso !== 'string') {
+      return false;
+    }
+    return nowMs - Date.parse(entry.recordedAtIso) >= shortWindowMinutes * 60_000;
+  }
+
   private isExpiredClaim(entry: Record<string, unknown>, nowMs: number): boolean {
     if (entry.reasonCode !== 'diagnosis-pending' || typeof entry.recordedAtIso !== 'string') {
       return false;
@@ -586,4 +601,10 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       }
     }
   }
+}
+
+/** A row's time; an unreadable time sorts first, so the trigger still sees it and refuses the bad timestamp. */
+function recordedAtMs(entry: Record<string, unknown>): number {
+  const at = typeof entry.recordedAtIso === 'string' ? Date.parse(entry.recordedAtIso) : Number.NaN;
+  return Number.isNaN(at) ? Number.POSITIVE_INFINITY : at;
 }

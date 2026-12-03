@@ -102,6 +102,7 @@ export interface InvariantSnapshotAdapterOptions {
     readonly seatStats?: InvariantProbeReader;
     /** INV10: the active runs' worktree placement and existence (see `readInvariantActiveRunWorktrees`). */
     readonly activeRunWorktrees?: InvariantProbeReader;
+    readonly passTimings?: InvariantProbeReader;
   };
 }
 
@@ -251,7 +252,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -327,6 +328,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         creditBalance,
         seatStats,
         activeRunWorktrees,
+        passTimings,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -338,6 +340,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('creditBalance'),
         injected('seatStats'),
         injected('activeRunWorktrees'),
+        injected('passTimings'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -350,6 +353,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         haltMarker,
         journalIntegrity,
         activeRunWorktrees,
+        passTimings,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -500,6 +504,7 @@ function allUnavailable(): InvariantSnapshot {
     haltMarker: UNAVAILABLE,
     journalIntegrity: UNAVAILABLE,
     activeRunWorktrees: UNAVAILABLE,
+    passTimings: UNAVAILABLE,
   };
 }
 

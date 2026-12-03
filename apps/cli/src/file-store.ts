@@ -1,6 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { hostname } from 'node:os';
 import * as path from 'node:path';
+
+/**
+ * The host part of a lock token: this machine's name reduced to letters, digits and dots, so a lock in a
+ * state directory shared between hosts says whose process id it names (a pid means nothing on another host).
+ */
+export function lockHostTag(): string {
+  return hostname().replace(/[^A-Za-z0-9.]/g, '_').slice(0, 64) || 'host';
+}
 
 export interface FileLockOptions {
   /** Maximum wait time in milliseconds before timing out. Defaults to 10000ms. */
@@ -90,7 +99,7 @@ export async function withFileLock<T>(
   const timeoutMs = options?.timeoutMs ?? 10_000;
   const pollIntervalMs = 25;
   const startTime = Date.now();
-  const token = `${process.pid}-${randomBytes(8).toString('hex')}-${Date.now()}`;
+  const token = `${process.pid}-${randomBytes(8).toString('hex')}-${Date.now()}-${lockHostTag()}`;
 
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
 

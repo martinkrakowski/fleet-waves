@@ -25,6 +25,11 @@ function healthy(): Record<string, unknown> {
     haltMarker: { state: "clear" },
     journalIntegrity: { corruptCount: 0 },
     activeRunWorktrees: [],
+    passTimings: [
+      { durationMs: 20_000, slowestPhase: "gate-poll", slowestPhaseCalls: 4 },
+      { durationMs: 30_000, slowestPhase: "gate-poll", slowestPhaseCalls: 5 },
+      { durationMs: 25_000, slowestPhase: "pr-ops", slowestPhaseCalls: 2 },
+    ],
   };
 }
 
@@ -55,20 +60,20 @@ function verdictOf(
 const UNAVAILABLE = { unavailable: true, reason: "command-failed" };
 
 describe("evaluateInvariants shape", () => {
-  it("returns ok for all ten invariants on a healthy snapshot, in order", () => {
+  it("returns ok for every invariant on a healthy snapshot, in order", () => {
     const r = run();
     expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("ok"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("ok"));
     expect(r.every((x) => x.observedAt === NOW)).toBe(true);
   });
 
-  it("returns 10 unknown verdicts in order for an all-unavailable snapshot", () => {
+  it("returns an unknown verdict per check in order for an all-unavailable snapshot", () => {
     const all = Object.fromEntries(
       Object.keys(healthy()).map((k) => [k, { unavailable: true }]),
     );
     const r = run(all);
     expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
   });
 
   it("bounds evidence to 8 items of at most 200 characters", () => {
@@ -486,6 +491,85 @@ describe("INV10 active run without a worktree", () => {
   });
 });
 
+describe("INV11 slow pass", () => {
+  const pass = (seconds: number, phase: string | null = "gate-poll", calls = 3) => ({
+    durationMs: seconds * 1000,
+    slowestPhase: phase,
+    slowestPhaseCalls: calls,
+  });
+  const inv11 = (passTimings: unknown, thresholds?: unknown) =>
+    run({ passTimings }, thresholds ?? { minFreeDiskGiB: { "/a": 10 } }).find((r) => r.id === "INV11")!;
+
+  it("is ok when the median and the slowest pass are within their limits", () => {
+    const r = inv11([pass(30), pass(60), pass(90)]);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toContain("passes=3");
+  });
+
+  it("fails when the median of the window exceeds the limit, naming the slowest phase and its calls", () => {
+    const r = inv11([pass(130), pass(200, "diff-check", 41), pass(150)]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("p50s=150 max=120");
+    expect(r.evidence).toContain("slowestPhase=diff-check calls=41");
+  });
+
+  it("fails on any single pass over the hard limit even when the median is fine", () => {
+    const r = inv11([pass(10), pass(20), pass(901, "remote-probe", 120)]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("slowestPhase=remote-probe calls=120");
+  });
+
+  it("is ok at exactly the limits", () => {
+    expect(inv11([pass(120), pass(120), pass(900)]).verdict).toBe("ok");
+  });
+
+  it("judges a short window by its median too, so one slow pass fails", () => {
+    expect(inv11([pass(500)]).verdict).toBe("fail");
+    expect(inv11([pass(100), pass(900)]).verdict).toBe("fail");
+    expect(inv11([pass(100)]).verdict).toBe("ok");
+  });
+
+  it("uses the mean of the two middle values for an even window", () => {
+    const r = inv11([pass(10), pass(10), pass(130), pass(130)], { minFreeDiskGiB: { "/a": 10 }, slowPassP50Seconds: 60 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("p50s=70 max=60");
+  });
+
+  it("reads only the last window of passes", () => {
+    const old = Array.from({ length: 5 }, () => pass(800));
+    const recent = [pass(10), pass(10), pass(10)];
+    expect(inv11([...old, ...recent], { minFreeDiskGiB: { "/a": 10 }, slowPassWindow: 3 }).verdict).toBe("ok");
+    expect(inv11([...old, ...recent], { minFreeDiskGiB: { "/a": 10 }, slowPassWindow: 8 }).verdict).toBe("fail");
+  });
+
+  it("honours policy thresholds", () => {
+    const passes = [pass(50), pass(50), pass(50)];
+    expect(inv11(passes, { minFreeDiskGiB: { "/a": 10 }, slowPassP50Seconds: 40 }).verdict).toBe("fail");
+    expect(inv11(passes, { minFreeDiskGiB: { "/a": 10 }, slowPassMaxSeconds: 40 }).verdict).toBe("fail");
+  });
+
+  it("is unknown when any of the last window passes has no timing, even if the timed rest looks fine", () => {
+    const untimed = { durationMs: null, slowestPhase: null, slowestPhaseCalls: 0 };
+    expect(inv11([pass(10), pass(10), untimed]).verdict).toBe("unknown");
+    expect(inv11([untimed, pass(10), pass(10), pass(10)], { minFreeDiskGiB: { "/a": 10 }, slowPassWindow: 3 }).verdict).toBe("ok");
+  });
+
+  it("is unknown, never ok, with no timed pass, an unavailable probe, or a malformed row", () => {
+    expect(inv11([]).verdict).toBe("unknown");
+    expect(inv11({ unavailable: true }).verdict).toBe("unknown");
+    expect(inv11([{ durationMs: -1, slowestPhase: null, slowestPhaseCalls: 0 }]).verdict).toBe("unknown");
+    expect(inv11([{ durationMs: 1, slowestPhase: "Bad Phase!", slowestPhaseCalls: 0 }]).verdict).toBe("unknown");
+    expect(inv11([{ durationMs: 1, slowestPhase: null, slowestPhaseCalls: 1.5 }]).verdict).toBe("unknown");
+    expect(inv11("slow").verdict).toBe("unknown");
+  });
+
+  it("names no phase when none spent time, and refuses invalid thresholds as unknown", () => {
+    expect(inv11([pass(1000, null, 0), pass(1, null, 0), pass(1, null, 0)]).evidence).toContain("slowestPhase=none calls=0");
+    expect(inv11([pass(1)], { slowPassWindow: 0 }).verdict).toBe("unknown");
+    expect(inv11([pass(1)], { slowPassP50Seconds: 1.5 }).verdict).toBe("unknown");
+  });
+});
+
 describe("refusals", () => {
   it("returns unknown when a probe reports a failed or empty command", () => {
     for (const reason of ["command-failed", "command-empty"]) {
@@ -580,12 +664,12 @@ describe("refusals", () => {
       NOW,
       types.isProxy,
     );
-    expect(r2.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r2.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
     expect(r2[0]!.evidence).toEqual(["refusal:invalid-snapshot"]);
   });
   it("returns unknown for an invalid clock with an empty observedAt", () => {
     const r = run({}, undefined, "not-a-date");
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
     expect(r[0]).toMatchObject({
       observedAt: "",
       evidence: ["refusal:invalid-clock"],
@@ -610,7 +694,7 @@ describe("refusals", () => {
       "nope",
     ]) {
       const r = run({}, bad);
-      expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+      expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
       expect(r[0]!.evidence).toEqual(["refusal:invalid-thresholds"]);
     }
   });
@@ -618,7 +702,7 @@ describe("refusals", () => {
 
 describe("hostile input", () => {
   const allUnknownHostile = (r: ReturnType<typeof run>) => {
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
     expect(r[0]!.evidence).toEqual(["refusal:hostile-input"]);
   };
   it("returns unknown without throwing when a getter throws", () => {
@@ -672,7 +756,7 @@ describe("hostile input", () => {
   });
   it("returns unknown, never ok, when a number is non-finite", () => {
     const r = run({ creditBalance: { usd: Number.NaN } });
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
   });
   it("refuses a Proxy snapshot or Proxy probe without reading it", () => {
     let reads = 0;
@@ -750,7 +834,7 @@ describe("hostile input", () => {
       NOW,
       types.isProxy,
     );
-    expect(r.map((x) => x.verdict)).toEqual(Array(10).fill("unknown"));
+    expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
     expect(r[3]!.evidence).toEqual(["refusal:invalid-snapshot"]);
     expect(({} as Record<string, unknown>).usd).toBeUndefined();
     const inherited = Object.create({ creditBalance: { usd: 0 } }) as Record<
@@ -780,7 +864,7 @@ describe("hostile input", () => {
         NOW,
         types.isProxy,
       );
-      expect(r).toHaveLength(10);
+      expect(r).toHaveLength(INVARIANT_IDS.length);
       expect(r.every((x) => x.verdict === "unknown")).toBe(true);
     }
   });

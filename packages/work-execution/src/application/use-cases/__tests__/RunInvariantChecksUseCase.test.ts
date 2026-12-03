@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
 import type { InvariantResult, InvariantSnapshot } from '../../../domain/invariant-checks.js';
 import type {
   InvariantJournalAppendResult,
@@ -27,6 +28,7 @@ function healthySnapshot(): Record<string, unknown> {
     haltMarker: { state: 'clear' },
     journalIntegrity: { corruptCount: 0 },
     activeRunWorktrees: [],
+    passTimings: [{ durationMs: 20000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 21000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 22000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }],
   };
 }
 
@@ -74,19 +76,19 @@ const okSnapshot = (over: Record<string, unknown> = {}) => () => ({
 const REQUEST = { nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } } };
 
 describe('RunInvariantChecksUseCase', () => {
-  it('returns exit code 0 and journals ten facts when all checks are ok', async () => {
+  it('returns exit code 0 and journals one fact per check when all checks are ok', async () => {
     const { useCase, journal, snapshotPort } = build(okSnapshot());
     const r = await useCase.runInvariantChecks(REQUEST);
     expect(r.outcome).toBe('ok');
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(0);
-    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10']);
+    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11']);
     expect(r.results.every((x) => x.verdict === 'ok')).toBe(true);
     expect(snapshotPort.calls).toEqual([5000]);
     expect(journal.journal).toHaveLength(1);
     const last = await journal.readLast();
     expect(last).toEqual({ ok: true, results: r.results });
-    expect(last.ok && last.results?.length).toBe(10);
+    expect(last.ok && last.results?.length).toBe(INVARIANT_IDS.length);
   });
 
   it('returns exit code 1 when a check fails', async () => {
@@ -105,7 +107,7 @@ describe('RunInvariantChecksUseCase', () => {
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(1);
     expect(r.results[7]).toMatchObject({ verdict: 'unknown' });
-    expect(r.results.filter((x) => x.verdict === 'ok')).toHaveLength(9);
+    expect(r.results.filter((x) => x.verdict === 'ok')).toHaveLength(INVARIANT_IDS.length - 1);
   });
 
   it('journals one fact per check per run', async () => {
@@ -113,7 +115,7 @@ describe('RunInvariantChecksUseCase', () => {
     await useCase.runInvariantChecks(REQUEST);
     await useCase.runInvariantChecks(REQUEST);
     expect(journal.journal).toHaveLength(2);
-    expect(journal.journal.every((run) => run.length === 10)).toBe(true);
+    expect(journal.journal.every((run) => run.length === INVARIANT_IDS.length)).toBe(true);
   });
 
   it('applies request thresholds to the evaluation', async () => {
@@ -141,7 +143,7 @@ describe('RunInvariantChecksUseCase', () => {
     const { useCase } = build(okSnapshot(), journal);
     const r = await useCase.runInvariantChecks(REQUEST);
     expect(r).toMatchObject({ outcome: 'refused', exitCode: 1, reason: 'journal-unwritable' });
-    expect(r.results).toHaveLength(10);
+    expect(r.results).toHaveLength(INVARIANT_IDS.length);
   });
 
   it('refuses malformed port payloads', async () => {
@@ -239,7 +241,7 @@ describe('RunInvariantChecksUseCase', () => {
     const { useCase } = build(okSnapshot(), journal);
     const r = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 30 });
     expect(r).toMatchObject({ outcome: 'refused', exitCode: 1, reason: 'journal-unwritable' });
-    expect(r.results).toHaveLength(10);
+    expect(r.results).toHaveLength(INVARIANT_IDS.length);
   });
 
   it('gives the journal only the budget the snapshot left, and skips it when none is left', async () => {
@@ -259,7 +261,7 @@ describe('RunInvariantChecksUseCase', () => {
     clock = 0;
     const spent = await useCase.runInvariantChecks({ nowIso: NOW, deadlineMs: 500 });
     expect(spent).toMatchObject({ outcome: 'refused', reason: 'journal-unwritable' });
-    expect(spent.results).toHaveLength(10);
+    expect(spent.results).toHaveLength(INVARIANT_IDS.length);
     expect(journal.appendCalls).toBe(1);
   });
 

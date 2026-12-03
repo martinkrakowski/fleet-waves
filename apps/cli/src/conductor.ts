@@ -55,6 +55,8 @@ import {
   type ListLaneRunsResult,
   type ConductorScheduleRow,
   type ConductorPassTraceInput,
+  type ConductorPassTiming,
+  slowestPhaseOf,
   type ConductorPassTracePort,
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
@@ -138,6 +140,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
        fleet-v2 conductor worktrees gc [--dry-run]
        fleet-v2 conductor worktrees bundle
+       fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
 
 conductor status --stalled lists the runs held longer than
@@ -195,6 +198,18 @@ Notices go to stderr; a release whose outcome is unknown may have completed.
 active-run cap the start's admission check uses. --pass-concurrency on
 conductor run is how many live runs one pass advances concurrently
 (default 1, the serial pass), capped at 4 and at --max-active-runs.
+
+conductor worktrees orphans reports, per configured project clone, the registered
+worktrees no run owns and (with --apply) removes the eligible ones: clean,
+unlocked, on a branch, idle for at least 168 hours, named by no live run,
+attempt or reservation, and with any unpublished HEAD archived under
+refs/archive/* first; the branch is kept. Helper-prefixed and detached
+worktrees are never touched; unregistered directories and plain files under a
+worktree root are only counted. Without --apply nothing is written or
+removed. One pass removes at most 20 worktrees within two minutes (run it
+again for more); --apply takes the same worktree schedule lease as gc and
+exits 1 if the lease is held or unusable, or any eligible worktree was
+refused or could not be decided.
 
 conductor run --live dispatches real lanes. Run it only with the owner's
 explicit authority; it also needs policy.conductor.enabled and a state
@@ -1713,7 +1728,7 @@ async function runCommand(
       releaseTunnel: () => tunnel.release(),
       heartbeatDuringPass: beatNow,
       nextBeatDelayMs,
-      eachPass: async (pass, result, nowIso) => {
+      eachPass: async (pass, result, nowIso, timing) => {
         io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
         logAdmissionWaits(io, result);
         if (result.outcome === 'refused') {
@@ -1751,7 +1766,11 @@ async function runCommand(
           progressed: result.progressed,
           runs: result.runs,
           attention: result.attention,
+          ...(timing === null || timing === undefined ? {} : { timing }),
         });
+        if (timing !== null && timing !== undefined) {
+          await driver.passMetrics?.record(timing);
+        }
         // OT5: mark every advanced run after its pass has journalled its result
         // (only advanced passes journalled results; the exporter re-reads the
         // records, so the root is emitted whenever the run is already terminal).
@@ -1825,11 +1844,12 @@ export async function maybeSweepWorktrees(
     gate.start(
       nowMs,
       WORKTREE_GC_DEADLINE_MS,
-      (deadlineAtMs, skipRunIds, hold) =>
+      (deadlineAtMs, skipRunIds, hold, cursor) =>
         sweepWorktrees({
           deadlineAtMs,
           hold,
           skipRunIds,
+          cursor,
           runtime,
           reaper,
           nowIso: nowIsoOf(options),
@@ -2095,7 +2115,13 @@ async function pollConductorPasses(options: {
    * the forward running: detached lanes still talk to the server through it.
    */
   readonly releaseTunnel?: () => Promise<void>;
-  readonly eachPass: (pass: number, result: RunConductorPassResult, nowIso: string) => Promise<PollPassOutcome>;
+  readonly eachPass: (
+    pass: number,
+    result: RunConductorPassResult,
+    nowIso: string,
+    /** PF3: the pass duration and phase breakdown; null when not measured (dry-run). */
+    timing?: ConductorPassTiming | null,
+  ) => Promise<PollPassOutcome>;
   /**
    * O9 fix: heartbeats the registered orchestrator session while a pass runs.
    * A pass can outlive the 90 s lease, so the live conductor renews during the
@@ -2124,11 +2150,15 @@ async function pollConductorPasses(options: {
   try {
     for (let pass = 1; ; pass += 1) {
       const passNowIso = options.nowIso();
-      const result = await runPassWithHeartbeat(options, {
-        holderId: options.holderId,
-        nowIso: passNowIso,
-      });
-      const outcome = await options.eachPass(pass, result, passNowIso);
+      const runOnePass = (): ReturnType<typeof runPassWithHeartbeat> =>
+        runPassWithHeartbeat(options, { holderId: options.holderId, nowIso: passNowIso });
+      const recorder = options.driver.passRecorder;
+      const measured =
+        recorder === undefined
+          ? { result: await runOnePass(), timing: null }
+          : await recorder.measure(runOnePass);
+      const result = measured.result;
+      const outcome = await options.eachPass(pass, result, passNowIso, measured.timing);
       if (outcome.exitCode !== undefined) {
         exitCode = outcome.exitCode;
       }
@@ -2621,8 +2651,11 @@ async function worktreesCommand(
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle\n${CONDUCTOR_HELP}\n`;
+  const usage = `conductor worktrees takes exactly: gc [--dry-run] | bundle | orphans [--apply]\n${CONDUCTOR_HELP}\n`;
   const [action, ...rest] = argv;
+  if (action === 'orphans') {
+    return worktreesOrphansCommand(rest, usage, io, runtime, options);
+  }
   if (action === 'bundle' && rest.length === 0) {
     // The nightly archive bundle, on demand: the same run the driver schedules.
     const archive = resolveConductorPolicy(runtime.installation?.policy).reaper.archive;
@@ -2674,6 +2707,73 @@ async function worktreesCommand(
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0)
     ? 0
     : 1;
+}
+
+/** The longest one dry-run survey of orphan worktrees runs before it reports `capped`. */
+const WORKTREE_ORPHANS_DRY_RUN_MS = 600_000;
+
+/**
+ * GCU3: `conductor worktrees orphans [--apply]`. A dry run (the default)
+ * classifies every registered worktree and removes and writes nothing; --apply
+ * claims the same worktree-schedule lease as `gc`, renews it before each
+ * removal and releases it in `finally`. Prints one JSON document of counts and
+ * paths. Exit 0 when every eligible worktree was handled, 1 for a refused or
+ * unknown worktree, an incomplete pass or a held lease, 2 on a usage error.
+ */
+async function worktreesOrphansCommand(
+  rest: readonly string[],
+  usage: string,
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+): Promise<number> {
+  if (rest.length > 1 || rest.some((arg) => arg !== '--apply')) {
+    io.stderr(usage);
+    return 2;
+  }
+  if (options.stateDir === undefined) {
+    io.stderr(
+      `conductor worktrees orphans needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`,
+    );
+    return 2;
+  }
+  const apply = rest.length === 1;
+  const gate = apply
+    ? new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(options.stateDir))
+    : null;
+  // Longest worst case after a renew: three store reads, an archive call and a removal (90 s) stay well inside it.
+  const leaseMs = 240_000;
+  if (gate !== null) {
+    const blocked = await gate.claim(Date.parse(nowIsoOf(options)), false, leaseMs, true);
+    if (blocked !== null) {
+      io.stderr('conductor worktrees orphans: the worktree schedule is held or unusable (' + blocked + '); try again later\n');
+      return 1;
+    }
+  }
+  let result: Awaited<ReturnType<typeof runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees>>;
+  let pendingRemoval = false;
+  try {
+    result = await runtime.conductor.reapOrphanWorktrees.reapOrphanWorktrees({
+      dryRun: !apply,
+      deadlineAtMs: Date.now() + (apply ? WORKTREE_GC_MANUAL_BATCH_MS : WORKTREE_ORPHANS_DRY_RUN_MS),
+      nowIso: nowIsoOf(options),
+      ...(gate === null
+        ? {}
+        : { renew: async () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs) }),
+    });
+    pendingRemoval = result.outcome === 'unknown' && result.reason === 'removal-timeout';
+  } finally {
+    // An unanswered removal may still be running: its lease is left to expire (it outlasts the longest
+    // removal), never released under it.
+    if (!pendingRemoval) {
+      await gate?.release();
+    }
+  }
+  io.stdout(`${JSON.stringify(result)}\n`);
+  if (result.outcome !== 'completed') {
+    return 1;
+  }
+  return result.counts.unknown === 0 && result.counts.refused === 0 ? 0 : 1;
 }
 
 /**
@@ -2757,7 +2857,7 @@ async function printSchedulePasses(io: CliIo, runtime: FleetCliRuntime): Promise
   io.stdout(`passes ${passesResult.total} recorded\n`);
   for (const pass of passesResult.passes) {
     io.stdout(
-      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}\n`,
+      `pass ${pass.passId} ${pass.nowIso} runs ${pass.runs.length} progressed ${pass.progressed} halted ${pass.halted} cap ${pass.maxActiveRuns}${pass.timing === undefined ? '' : ` duration ${Math.round(pass.timing.durationMs / 100) / 10}s`}\n`,
     );
   }
   return 0;
@@ -2894,6 +2994,40 @@ async function conductorStalledExit(
   return exitFor(result);
 }
 
+/** PF3: the newest recorded pass that carries a timing, as fixed-shape numbers and a phase token; null when none. */
+async function lastPassSummary(
+  conductor: FleetCliRuntime['conductor'],
+): Promise<{
+  readonly passId: string;
+  readonly nowIso: string;
+  readonly durationSeconds: number;
+  readonly slowestPhase: string | null;
+  readonly slowestPhaseSeconds: number | null;
+  readonly slowestPhaseRemoteCalls: number | null;
+} | null> {
+  try {
+    const listed = await conductor.listConductorPasses.listConductorPasses({});
+    if (listed.outcome !== 'listed') {
+      return null;
+    }
+    const pass = listed.passes.find((candidate) => candidate.timing !== undefined);
+    if (pass?.timing === undefined) {
+      return null;
+    }
+    const slowest = slowestPhaseOf(pass.timing);
+    return {
+      passId: pass.passId,
+      nowIso: pass.nowIso,
+      durationSeconds: Math.round(pass.timing.durationMs / 100) / 10,
+      slowestPhase: slowest === null ? null : slowest.phase,
+      slowestPhaseSeconds: slowest === null ? null : Math.round(slowest.ms / 100) / 10,
+      slowestPhaseRemoteCalls: slowest === null ? null : slowest.remoteCalls,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** `conductor status`: one JSON document describing lane runs (`--live` omits terminal runs). */
 async function conductorStatusExit(
   conductor: FleetCliRuntime['conductor'],
@@ -2902,11 +3036,14 @@ async function conductorStatusExit(
   runId: string | undefined,
   live: boolean,
 ): Promise<number> {
-  const result = await conductor.inspectLaneRuns.inspectLaneRuns({
+  const inspected = await conductor.inspectLaneRuns.inspectLaneRuns({
     nowIso,
     ...(runId !== undefined ? { runId } : {}),
     ...(live ? { live: true } : {}),
   });
+  // PF3: the last timed pass (duration, slowest phase and its remote calls), only when one is recorded.
+  const lastPass = await lastPassSummary(conductor);
+  const result = lastPass === null || inspected.outcome !== 'listed' ? inspected : { ...inspected, lastPass };
   // The status document carries `crashedStarts` only; an incomplete scan is told on stderr, not as an extra field.
   if (result.outcome === 'listed' && result.crashedStartsIncomplete === true) {
     io.stdout(`${JSON.stringify(result, (key: string, value: unknown) => (key === 'crashedStartsIncomplete' ? undefined : value))}\n`);

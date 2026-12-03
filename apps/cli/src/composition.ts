@@ -157,6 +157,7 @@ import {
   ShadowEvidenceAdapter,
   WORK_EXECUTION_STATE_FILES,
   ReapLaneWorktreesUseCase,
+  ReapOrphanWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
@@ -1214,6 +1215,8 @@ export interface FleetCliRuntime {
     readonly resumeLaneRun: ResumeLaneRunUseCase;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
+    /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
+    readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */
     readonly reapOrphanSessions: ReapOrphanSessionsUseCase;
     /** OG22b: the operator-opt-in orphan-reservation reap (conductor reap --reservations --yes). */

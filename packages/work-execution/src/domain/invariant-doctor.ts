@@ -69,6 +69,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV8: 'Checks the halt marker; fails when it cannot be read, usually a damaged or permission-broken state file (a deliberate halt is not a failure).',
   INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit.',
   INV10: 'Checks that each active run (running, gating, collecting, fixing) has its worktree on its recorded host; fails when one is missing, or never recorded past the grace window, usually a reaped or never-created worktree under a run that is still marked active.',
+  INV11: 'Checks conductor pass duration; fails when the median of the recent passes, or any one of them, is over its limit; the evidence names the slowest phase and its remote call count, usually per-call ssh probes or a slow forge.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -83,6 +84,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV8: Object.freeze(['none'] as const),
   INV9: Object.freeze(['none'] as const),
   INV10: Object.freeze(['none'] as const),
+  INV11: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */
@@ -109,6 +111,7 @@ export const DOCTOR_CATEGORIES = [
   'driver-lease',
   'halt-marker',
   'journal-corruption',
+  'slow-pass',
   'probe-unavailable',
   'transient',
   'unknown',

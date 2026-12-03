@@ -457,6 +457,32 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
   });
 
+  it('keeps the NEWEST rows when the log lists more than the bound, in any order', async () => {
+    const other = '0000000000000000';
+    const noise = Array.from({ length: 70 }, (_, i) => finding({ evidenceDigest: other, recordedAtIso: `2026-12-02T0${i % 6}:00:00.000Z` }));
+    const hit = finding({ recordedAtIso: '2026-12-02T11:30:00.000Z' });
+    // The relevant row is last, newest and behind more than 64 rows of other evidence: it must still debounce.
+    const h = harness({ list: { outcome: 'listed', findings: [...noise, hit] } });
+    expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+    const reversed = harness({ list: { outcome: 'listed', findings: [hit, ...noise] } });
+    expect(await reversed.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+    // More than 64 rows of the SAME evidence, the newest last and in the window: still debounced.
+    const many = Array.from({ length: 70 }, (_, i) => finding({ recordedAtIso: i === 69 ? '2026-12-02T11:30:00.000Z' : '2026-12-01T00:00:00.000Z' }));
+    const same = harness({ list: { outcome: 'listed', findings: many } });
+    expect(await same.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+  });
+
+  it('an escalation row holds re-diagnosis only for the short window, a real finding for the long one', async () => {
+    const escalation = (recordedAtIso: string) => finding({ recordedAtIso, escalated: true, reasonCode: 'diagnosis-timeout', action: 'none' });
+    // 90 minutes old: past the 30 minute short window, inside the 6 hour long one.
+    const retried = harness({ list: { outcome: 'listed', findings: [escalation('2026-12-02T10:30:00.000Z')] } });
+    expect(await retried.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
+    const recent = harness({ list: { outcome: 'listed', findings: [escalation('2026-12-02T11:45:00.000Z')] } });
+    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+    const real = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T10:30:00.000Z' })] } });
+    expect(await real.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+  });
+
   it('looks back far enough to see the long window when listing findings', async () => {
     let since = '';
     const probe = harnessWithSince((value) => {
