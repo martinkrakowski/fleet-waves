@@ -13,7 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { withFileLock } from './file-store.js';
+import { lockHostTag, withFileLock } from './file-store.js';
 
 /** The gate's persisted schedule. */
 export interface WorktreeGcSchedule {
@@ -74,31 +74,89 @@ function finite(value: unknown): value is number {
 }
 
 /**
- * A lock file whose holder process is gone (token `<pid>-...`, same host) is
- * removed, so a crashed sweeper cannot block the schedule forever. A live or
- * unparseable holder is left alone.
+ * A lock file whose holder process is gone (token `<pid>-<nonce>-<time>[-<host>]`, same host) is
+ * removed, so a crashed sweeper cannot block the schedule forever. A live or unparseable holder is
+ * left alone, and so is a holder on ANOTHER host: its pid says nothing here (a token with no host
+ * part predates the host tag and is judged as before).
+ *
+ * The check and the removal are serialized by an exclusive `<lock>.reclaim` guard holding its owner's
+ * token, so two reclaimers never race on one dead lock. The guard is released only while it still holds
+ * this caller's own token, and a guard left by a crashed reclaimer (same host, owner pid gone) is
+ * cleared only when its content is still that dead owner's token.
  */
 export function reclaimDeadLock(lockPath: string): void {
+  const guard = `${lockPath}.reclaim`;
+  const mine = `${process.pid}-${randomBytes(8).toString('hex')}-${Date.now()}-${lockHostTag()}`;
+  let held = false;
   try {
-    const holder = readFileSync(lockPath, 'utf8');
-    const pid = Number(/^(\d+)-/.exec(holder)?.[1]);
-    if (!Number.isInteger(pid) || pid <= 0) {
+    held = takeReclaimGuard(guard, mine);
+    if (!held) {
       return;
     }
-    try {
-      process.kill(pid, 0);
-      return; // alive (EPERM also throws, below)
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ESRCH') {
-        return;
-      }
+    const holder = readFileSync(lockPath, 'utf8');
+    if (!holderIsDeadHere(holder)) {
+      return;
     }
     if (readFileSync(lockPath, 'utf8') === holder) {
       unlinkSync(lockPath);
     }
   } catch {
     // no lock, or not ours to judge
+  } finally {
+    if (held) {
+      try {
+        if (readFileSync(guard, 'utf8') === mine) {
+          unlinkSync(guard);
+        }
+      } catch {
+        // already gone
+      }
+    }
   }
+}
+
+/** True when the token names a process of THIS host that no longer exists. */
+function holderIsDeadHere(token: string): boolean {
+  const parsed = /^(\d+)-[0-9a-f]+-\d+(?:-([A-Za-z0-9._]+))?$/.exec(token.trim());
+  const pid = Number(parsed?.[1]);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (parsed?.[2] !== undefined && parsed[2] !== lockHostTag()) {
+    return false; // another host's process: not ours to judge
+  }
+  try {
+    process.kill(pid, 0);
+    return false; // alive (EPERM also throws, below)
+  } catch (error) {
+    return (error as { code?: string }).code === 'ESRCH';
+  }
+}
+
+/** True when this process now holds the exclusive reclaim guard, written with its own token. */
+function takeReclaimGuard(guard: string, token: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(guard, token, { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') {
+        return false;
+      }
+      try {
+        const owner = readFileSync(guard, 'utf8');
+        if (!holderIsDeadHere(owner)) {
+          return false; // another live reclaimer is at work (or an unreadable guard: never judged)
+        }
+        if (readFileSync(guard, 'utf8') === owner) {
+          unlinkSync(guard);
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 /** The schedule store backed by `<stateDir>/worktree-gc-state.json` (write is atomic; a failed write throws). */

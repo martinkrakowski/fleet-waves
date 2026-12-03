@@ -2,7 +2,7 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { maybeSweepWorktrees } from '../conductor.js';
+import { lockHostTag, withFileLock } from '../file-store.js';
 import {
   WORKTREE_GC_INTERVAL_MS,
   WorktreeGcGate,
@@ -750,6 +751,50 @@ describe('GC1: one claim across concurrent processes', () => {
       expect(existsSync(lock)).toBe(true); // a live holder is left alone
       rmSync(lock);
       expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(10, false, 1, true)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('judges only a holder on this host, and a token written now carries the host tag', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-host-'));
+    try {
+      const lock = join(dir, 'x.lock');
+      writeFileSync(lock, '2147483646-deadbeef-1-some.other.host');
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(true); // a dead-looking pid on another host is left alone
+      writeFileSync(lock, `2147483646-deadbeef-1-${lockHostTag()}`);
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(false); // the same host's dead holder is reclaimed
+      let seen = '';
+      await withFileLock(lock, () => { seen = readFileSync(lock, 'utf8'); });
+      expect(seen).toMatch(new RegExp(`^${process.pid}-[0-9a-f]{16}-\\d+-${lockHostTag().replace(/\./g, '\\.')}$`));
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes reclaimers: a held guard blocks a reclaim, a crashed reclaimer guard is cleared, and the guard never outlives the call', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc1-guard-'));
+    try {
+      const lock = join(dir, 'x.lock');
+      const guard = `${lock}.reclaim`;
+      writeFileSync(lock, '2147483646-deadbeef-1');
+      writeFileSync(guard, `${process.pid}-live-1`);
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(true); // another live reclaimer is at work: nothing is removed
+      expect(existsSync(guard)).toBe(true); // and its guard is not ours to remove
+      writeFileSync(guard, '2147483646-deadbeef-1'); // a crashed reclaimer's guard
+      reclaimDeadLock(lock);
+      expect(existsSync(lock)).toBe(false); // a crashed reclaimer's guard no longer blocks
+      expect(existsSync(guard)).toBe(false);
+      for (const holder of [`${process.pid}-live-1`, 'not-a-token']) {
+        writeFileSync(lock, holder);
+        reclaimDeadLock(lock);
+        expect(existsSync(lock)).toBe(true);
+        expect(existsSync(guard)).toBe(false);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

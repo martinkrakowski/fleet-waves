@@ -2481,8 +2481,8 @@ export async function readGateReceiptInputsBatched(
         worktreePath,
         receipt: {
           candidateRevision: candidateHeadSha,
-          lockDigest: cache.expectedLockDigest(worktreePath),
-          turboKey: cache.expectedTurboKey(worktreePath),
+          lockDigest: cache.expectedLockDigest(worktreePath, hostKey, nowMs()),
+          turboKey: cache.expectedTurboKey(worktreePath, hostKey),
         },
       }),
       WORKTREE_ROUND_TAGS,
@@ -2499,7 +2499,7 @@ export async function readGateReceiptInputsBatched(
     const lock = digestOf(singleRecord(records, 'LK'));
     let tools: ToolVersions | undefined;
     if (singleRecord(records, 'TH') !== undefined) {
-      tools = lock === undefined ? undefined : cache.toolchain(worktreePath, lock);
+      tools = lock === undefined ? undefined : cache.toolchain(worktreePath, lock, hostKey, nowMs());
     } else {
       const yarn = versionOf(singleRecord(records, 'YV'));
       const hexagen = versionOf(singleRecord(records, 'HV'));
@@ -2507,7 +2507,7 @@ export async function readGateReceiptInputsBatched(
       if (yarn !== undefined && hexagen !== undefined && turbo !== undefined) {
         tools = { yarn, hexagen, turbo };
         if (lock !== undefined) {
-          cache.setToolchain(worktreePath, lock, tools);
+          cache.setToolchain(worktreePath, lock, tools, hostKey, nowMs());
         }
       }
     }
@@ -2522,13 +2522,13 @@ export async function readGateReceiptInputsBatched(
         : undefined;
     let names: readonly string[] | undefined;
     if (singleRecord(records, 'TX') !== undefined) {
-      names = turboKey === undefined ? undefined : cache.turboNames(worktreePath, turboKey);
+      names = turboKey === undefined ? undefined : cache.turboNames(worktreePath, turboKey, hostKey);
     } else {
       const turboJson = singleRecord(records, 'TJ');
       if (turboJson !== undefined && turboJson.rc === 0 && turboJson.bytes <= BATCH_TURBO_JSON_MAX_BYTES) {
         names = declaredEnvironmentNames(turboJson.text);
         if (names !== undefined && turboKey !== undefined) {
-          cache.setTurboNames(worktreePath, turboKey, names);
+          cache.setTurboNames(worktreePath, turboKey, names, hostKey);
         }
       }
     }
@@ -2546,9 +2546,14 @@ export async function readGateReceiptInputsBatched(
       }
     }
     if (node === undefined || missing.length > 0) {
-      const argv = hostRoundArgv(node === undefined, missing);
+      const argv = hostRoundArgv(node === undefined, missing, worktreePath);
+      // Concurrent cold reads of one worktree on one host share a single round.
       const host =
-        argv === null ? null : await runProbeRound(executor, argv, HOST_ROUND_TAGS, HOST_ROUND_TIMEOUT_MS, worktreePath);
+        argv === null
+          ? null
+          : await cache.coalesce(JSON.stringify([hostKey, worktreePath, argv]), () =>
+              runProbeRound(executor, argv, HOST_ROUND_TAGS, HOST_ROUND_TIMEOUT_MS, worktreePath),
+            );
       if (host !== null) {
         if (node === undefined) {
           const nodeVersion = versionOf(singleRecord(host, 'NV'));

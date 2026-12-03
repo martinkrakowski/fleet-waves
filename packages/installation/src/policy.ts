@@ -701,10 +701,14 @@ export function isArchiveDestination(value: unknown): value is string {
   );
 }
 
-/** The bundle project-id rule (the use case's own PROJECT_ID): an array of distinct ids. */
+/** The most project ids `excludeProjects` may list (a bound on the setting, far above any real installation). */
+export const ARCHIVE_EXCLUDE_PROJECTS_MAX = 256;
+
+/** The bundle project-id rule (the use case's own PROJECT_ID): an array of at most 256 distinct ids. */
 export function isArchiveProjectIdList(value: unknown): value is readonly string[] {
   return (
     Array.isArray(value) &&
+    value.length <= ARCHIVE_EXCLUDE_PROJECTS_MAX &&
     value.every((id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) &&
     new Set(value).size === value.length
   );
@@ -799,7 +803,7 @@ function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePol
   if (Object.hasOwn(value, 'retentionDays') && retentionDays === undefined) {
     return undefined;
   }
-  let excludeProjects: readonly string[] = [];
+  let excludeProjects: readonly string[] = Object.freeze([]);
   if (Object.hasOwn(value, 'excludeProjects')) {
     const raw = readOwnDataProperty(value, 'excludeProjects');
     if (!isArchiveProjectIdList(raw)) {

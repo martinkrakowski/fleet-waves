@@ -110,7 +110,7 @@ describe('BundleArchiveRefsUseCase', () => {
       projects: [{ projectId: 'fleet-v2-midnight', status: 'skipped', reason: 'excluded' }, { projectId: 'fleet-v2', status: 'written' }],
     });
     expect(calls).toEqual(['write', 'verify', 'publish', 'list']);
-    expect(entries[0]).toMatchObject({ projectId: 'fleet-v2-midnight', status: 'skipped' });
+    expect(entries[0]).toMatchObject({ projectId: 'fleet-v2-midnight', status: 'skipped', reason: 'excluded' });
   });
 
   it('a write failure or a publish failure discards the partial, raises attention and does not throw', async () => {
@@ -156,7 +156,7 @@ describe('BundleArchiveRefsUseCase', () => {
     expect(await useCase.bundleArchiveRefs(request({ destination: '/a/../b' }))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
     const late = await useCase.bundleArchiveRefs(request({ deadlineAtMs: Date.now() - 1 }));
     expect(late).toEqual({ outcome: 'completed', projects: [{ projectId: 'fleet-v2', status: 'skipped', reason: 'deadline' }] });
-    expect(entries).toEqual([expect.objectContaining({ projectId: 'fleet-v2', status: 'skipped' })]);
+    expect(entries).toEqual([expect.objectContaining({ projectId: 'fleet-v2', status: 'skipped', reason: 'deadline' })]);
     expect(port.writePartial).not.toHaveBeenCalled();
   });
 
