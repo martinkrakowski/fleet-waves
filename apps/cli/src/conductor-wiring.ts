@@ -16,6 +16,9 @@ import {
   AdvanceLaneRunUseCase,
   CancelPreparedAttemptUseCase,
   ConductorPassTraceAdapter,
+  PassMetrics,
+  PassPhaseRecorder,
+  instrumentPort,
   LaneRunAdmissionAdapter,
   createAdmissionSerializer,
   PrepareFixAttemptUseCase,
@@ -141,6 +144,10 @@ export interface ConductorDriver {
   readonly runPolicyRevision: string; // 'policy:conductor@' + conductorRevision(policy)
   /** VZ5b: appends completed pass traces; absent in the dry-run driver. */
   readonly passTrace?: Pick<ConductorPassTracePort, 'append'>;
+  /** PF3: measures each pass and its phases; absent in the dry-run driver. */
+  readonly passRecorder?: PassPhaseRecorder;
+  /** PF3: writes the pass metrics file; absent in the dry-run driver. */
+  readonly passMetrics?: PassMetrics;
 }
 
 /**
@@ -168,8 +175,10 @@ function buildConductorDriver(parts: {
   /** PT1a: the stall attention wiring; absent in the dry-run driver, which raises nothing. */
   readonly stall?: Pick<
     ConstructorParameters<typeof RunConductorPassUseCase>[0],
-    'stallAttention' | 'workOrderRepo' | 'stallAfterMinutes'
+    'stallAttention' | 'workOrderRepo' | 'stallAfterMinutes' | 'orphanPullRequests'
   >;
+  /** PF2: the phantom-run guard wiring; absent in the dry-run driver, which probes no host. */
+  readonly phantomGuard?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['phantomGuard'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -183,6 +192,7 @@ function buildConductorDriver(parts: {
     ...(parts.dispatchStaggerMs === undefined ? {} : { dispatchStaggerMs: parts.dispatchStaggerMs }),
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
+    ...(parts.phantomGuard === undefined ? {} : { phantomGuard: parts.phantomGuard }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -301,6 +311,8 @@ export function buildLiveConductorDriver(
     attemptRepo: execution.attemptRepository,
     journal: execution.executionJournal,
   });
+  // PF3: each port below runs its calls in a named phase of the pass timing.
+  const passRecorder = new PassPhaseRecorder();
   const advance = new AdvanceLaneRunUseCase({
     runRepo: conductor.laneRunRepository,
     runJournal: conductor.laneRunJournal,
@@ -308,7 +320,7 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     artifactPort: execution.attemptArtifact,
     computeDigest: sha256HexDigest,
-    reconcileAttempt: execution.reconcileAttempt,
+    reconcileAttempt: instrumentPort(execution.reconcileAttempt, passRecorder, { '*': 'remote-probe' }),
     admission,
     isProxy: types.isProxy,
     newUlid: conductor.newUlid,
@@ -316,14 +328,14 @@ export function buildLiveConductorDriver(
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
-    worktreeRecovery: execution.workspace,
+    worktreeRecovery: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     // GD1: the same workspace port reads a fix attempt's worktree clean state.
-    worktreeInspect: execution.workspace,
+    worktreeInspect: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     installationSchemaVersion: runtime.installation?.schemaVersion,
     stopAttempt: execution.stopAttempt,
-    collectAttemptArtifacts: execution.collectAttemptArtifacts,
+    collectAttemptArtifacts: instrumentPort(execution.collectAttemptArtifacts, passRecorder, { '*': 'collect' }),
     commitEditOnlyAttempt: execution.commitEditOnlyAttempt,
-    evaluateAttemptGate: conductorGateOf(runtime),
+    evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,
@@ -337,13 +349,13 @@ export function buildLiveConductorDriver(
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
-    ciState: conductor.ciState,
-    forgeRead: execution.forgeRead,
+    ciState: instrumentPort(conductor.ciState, passRecorder, { '*': 'pr-ops' }),
+    forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
-    forgeAncestry: execution.forgeRead,
+    forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     conductorForgeGrant: conductor.conductorForgeGrant,
-    executeForgeAction: execution.executeAuthorizedForgeAction,
-    enqueueMerge: execution.enqueueMerge,
+    executeForgeAction: instrumentPort(execution.executeAuthorizedForgeAction, passRecorder, { '*': 'pr-ops' }),
+    enqueueMerge: instrumentPort(execution.enqueueMerge, passRecorder, { '*': 'pr-ops' }),
     mergeQueue: execution.mergeQueueRepository,
     forgeRepository: forgeRepositoryOf(runtime.installation),
     parkNotice: conductor.parkNotice,
@@ -398,9 +410,18 @@ export function buildLiveConductorDriver(
         stallAttention: conductor.stallAttention,
         workOrderRepo: execution.workOrderRepository,
         stallAfterMinutes: conductor.stallAfterMinutes,
+        ...(conductor.orphanPullRequests === undefined ? {} : { orphanPullRequests: conductor.orphanPullRequests }),
+      },
+      // PF2: one batched existence probe per pass over each active run's recorded worktree host.
+      phantomGuard: {
+        attemptRepo: execution.attemptRepository,
+        worktreeExistence: execution.worktreeExistence,
+        graceMinutes: policy.phantomRunGraceMinutes,
       },
     }),
     passTrace,
+    passRecorder,
+    passMetrics: new PassMetrics(options.stateDir),
   };
 }
 

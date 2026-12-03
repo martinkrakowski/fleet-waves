@@ -17,9 +17,18 @@
  */
 
 import { isConductorHalted, isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { laneRunJournalPendingIntent, laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { parkAutoEscalationDue } from '../../domain/park-auto-escalation.js';
 import { parkedAtIsoOf } from '../../domain/stall-attention.js';
+import {
+  PHANTOM_GRACE_MINUTES_DEFAULT,
+  PHANTOM_MAX_UNKNOWNS_DEFAULT,
+  decidePhantomRun,
+  isPhantomGuardState,
+} from '../../domain/phantom-run-guard.js';
+import { runnerHasHostName } from '../../domain/execution-records.js';
+import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { WorktreeExistencePort, WorktreeExistenceRequest } from '../ports/out/WorktreeExistencePort.out-port.js';
 import type { LeaseAcquireRequest, LeaseRenewRequest } from '../../domain/lane-run-lease.js';
 import type { LaneRunLeaseRecord, LaneRunRecord } from '../../domain/lane-run-records.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -44,6 +53,7 @@ import type {
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
 import type { StallAttentionPort } from '../ports/out/StallAttentionPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { stalledRunsOf } from '../../domain/stall-attention.js';
@@ -94,6 +104,14 @@ export interface RunConductorPassDependencies {
    * leaves `parked`. Absent: the pass raises and clears nothing.
    */
   readonly stallAttention?: StallAttentionPort;
+  /**
+   * H21: the orphan pull request reconciliation, run after the stall attention on
+   * every completed pass. It bounds itself (interval, one at a time, deadline), is
+   * awaited only up to `orphanReconcileDeadlineMs` and never fails the pass.
+   */
+  readonly orphanPullRequests?: ReconcileOrphanPullRequestsPort;
+  /** H21: how long a pass waits for the orphan reconciliation; default 30000. */
+  readonly orphanReconcileDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
@@ -102,6 +120,22 @@ export interface RunConductorPassDependencies {
    * B2: one automatic resume per run for a park of an eligible reason older
    * than `afterMinutes`. Absent: the pass resumes nothing.
    */
+  /**
+   * PF2: the phantom-run guard. Once per pass, one batched existence probe of the
+   * worktree each active run records (never one probe per call); a run whose
+   * worktree is absent on its recorded host, or which records none past the
+   * grace window, is advanced with `worktreePhantom` so the decider parks it
+   * `no-worktree`. A probe that did not answer never parks. Both ports are
+   * required for the guard; absent, the pass guards nothing.
+   */
+  readonly phantomGuard?: {
+    readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById'>;
+    readonly worktreeExistence: WorktreeExistencePort;
+    /** `policy.conductor.phantomRunGraceMinutes`; absent reads as 15. */
+    readonly graceMinutes?: number;
+    /** Consecutive unknown answers before an attention item is raised; absent reads as 3. */
+    readonly maxUnknowns?: number;
+  };
   readonly autoEscalate?: {
     readonly resume: Pick<ResumeLaneRunPort, 'requestResume'>;
     readonly newUlid: () => string;
@@ -145,6 +179,8 @@ interface AdvanceRunContext {
   readonly driverKeeper: ConductorDriverLeaseKeeper;
   /** The pass-start now: reused for the first live run's first lease decision. */
   readonly passNowIso: string;
+  /** PF2: the runs the phantom guard decided to park this pass. */
+  readonly phantomRunIds: ReadonlySet<string>;
   /**
    * KF-34b: the pass's one latched stop. A worker sets it on a driver-lease
    * loss, an invalid clock or its own rejection; once set, no worker starts
@@ -189,6 +225,127 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
   /** B2: `<runId>#<parkCount>` already requested by this process, so a refusal is tried once per park. */
   private readonly autoEscalateTried = new Set<string>();
+
+  /** PF2: consecutive unknown probe answers per run; a definite answer or a run leaving the live set clears it. */
+  private readonly phantomUnknowns = new Map<string, number>();
+
+  /**
+   * PF2: the runs whose recorded worktree is missing. One batched probe per pass
+   * covers every active run that records a placement; a run with none is judged
+   * by the grace window alone. Never throws: any failure is `unknown`, which
+   * never parks (it counts toward an attention item after `maxUnknowns`).
+   */
+  private async probePhantomRuns(
+    liveRuns: readonly LaneRunRecord[],
+    journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
+    passNowIso: string,
+    attention: ConductorAttentionItem[],
+  ): Promise<ReadonlySet<string>> {
+    const config = this.deps.phantomGuard;
+    const parks = new Set<string>();
+    if (config === undefined) {
+      return parks;
+    }
+    try {
+      interface Candidate {
+        readonly record: LaneRunRecord;
+        readonly state: string;
+        readonly enteredAtIso: string | null;
+        readonly request: WorktreeExistenceRequest | null;
+        /** False when the attempt could not be read: nothing is known about its placement. */
+        readonly readable: boolean;
+      }
+      const candidates: Candidate[] = [];
+      for (const record of liveRuns) {
+        const entries = journals.get(record.runId) ?? [];
+        const state = laneRunJournalState(entries, record.runId);
+        if (!isPhantomGuardState(state) || laneRunJournalPendingIntent(entries, record.runId) !== null) {
+          continue;
+        }
+        let enteredAtIso: string | null = null;
+        for (const entry of entries) {
+          if (entry.kind === 'conduct' && entry.runId === record.runId && entry.state === state) {
+            enteredAtIso = entry.recordedAtIso;
+          }
+        }
+        let request: WorktreeExistenceRequest | null = null;
+        let readable = true;
+        const latestId = record.attemptIds.length === 0 ? undefined : record.attemptIds[record.attemptIds.length - 1];
+        if (latestId !== undefined) {
+          try {
+            const attempt = await config.attemptRepo.findAttemptById(latestId);
+            if (attempt === null || typeof attempt !== 'object') {
+              readable = false;
+            } else if (
+              runnerHasHostName(attempt.runner) &&
+              attempt.runner !== null &&
+              attempt.runner !== undefined &&
+              typeof attempt.worktreePath === 'string' &&
+              attempt.worktreePath.trim() !== ''
+            ) {
+              request = { runner: attempt.runner, worktreePath: attempt.worktreePath };
+            }
+          } catch {
+            readable = false;
+          }
+        }
+        candidates.push({ record, state, enteredAtIso, request, readable });
+      }
+      const requests = candidates.flatMap((candidate) => (candidate.request === null ? [] : [candidate.request]));
+      let answers: readonly unknown[] = [];
+      if (requests.length > 0) {
+        try {
+          const probed: unknown = await config.worktreeExistence.probeExistence(requests);
+          answers = Array.isArray(probed) && probed.length === requests.length ? probed : [];
+        } catch {
+          answers = [];
+        }
+      }
+      let next = 0;
+      const live = new Set<string>();
+      for (const candidate of candidates) {
+        const runId = candidate.record.runId;
+        live.add(runId);
+        let existence: 'present' | 'absent' | 'unknown' | null = null;
+        if (candidate.request !== null) {
+          const answer = answers[next];
+          next += 1;
+          existence = answer === 'present' || answer === 'absent' ? answer : 'unknown';
+        }
+        // An attempt that could not be read says nothing about placement: unknown, never "no worktree".
+        const verdict = decidePhantomRun({
+          state: candidate.state,
+          enteredAtIso: candidate.enteredAtIso,
+          nowIso: passNowIso,
+          hasPlacement: candidate.request !== null || !candidate.readable,
+          existence: candidate.readable ? existence : 'unknown',
+          graceMinutes: config.graceMinutes ?? PHANTOM_GRACE_MINUTES_DEFAULT,
+          priorUnknowns: this.phantomUnknowns.get(runId) ?? 0,
+          maxUnknowns: config.maxUnknowns ?? PHANTOM_MAX_UNKNOWNS_DEFAULT,
+        });
+        if (verdict === 'park') {
+          parks.add(runId);
+          this.phantomUnknowns.delete(runId);
+        } else if (verdict === 'unknown-retry' || verdict === 'unknown-attention') {
+          this.phantomUnknowns.set(runId, (this.phantomUnknowns.get(runId) ?? 0) + 1);
+          if (verdict === 'unknown-attention') {
+            attention.push({ runId, kind: 'worktree-probe-unknown' });
+          }
+        } else {
+          this.phantomUnknowns.delete(runId);
+        }
+      }
+      for (const runId of [...this.phantomUnknowns.keys()]) {
+        if (!live.has(runId)) {
+          this.phantomUnknowns.delete(runId);
+        }
+      }
+    } catch {
+      // Swallowed on purpose: the guard is advisory and the next pass repeats it.
+      parks.clear();
+    }
+    return parks;
+  }
 
   async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult> {
     if (!isValidHolderId(request.holderId)) {
@@ -295,7 +452,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       },
       sawKillallHalted: (): boolean => killallHaltedSeen,
     };
-    const ctx: AdvanceRunContext = { request, halted, startGate, driverKeeper, passNowIso, control };
+    const phantomRunIds = halted
+      ? new Set<string>()
+      : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention);
+    const ctx: AdvanceRunContext = { request, halted, startGate, driverKeeper, passNowIso, control, phantomRunIds };
 
     // KF-34b: the pass's worker pool. `passConcurrency` workers (default 1, the
     // serial pass) take live runs from one queue in list order; each runs
@@ -373,6 +533,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     );
     await this.reconcileStallAttention();
     await this.resolveTerminalRunAttention();
+    await this.reconcileOrphanPullRequests();
     return {
       outcome: 'completed',
       halted: control.sawHalted(),
@@ -517,6 +678,33 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
     } catch {
       // Swallowed on purpose: stall attention is advisory and the next pass repeats it.
+    }
+  }
+
+  /**
+   * H21: flag (and label) the open conducted pull requests no live run
+   * conducts. The reconciliation is interval-bound and one-at-a-time inside
+   * the port; here the pass waits for it only up to the deadline, so a slow
+   * forge never holds the pass. A refusal, a throw or a timeout is swallowed
+   * and the next due pass repeats it.
+   */
+  private async reconcileOrphanPullRequests(): Promise<void> {
+    const port = this.deps.orphanPullRequests;
+    if (port === undefined) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.deps.orphanReconcileDeadlineMs ?? 30_000);
+      });
+      await Promise.race([port.reconcileOrphanPullRequests().then(() => undefined), deadline]);
+    } catch {
+      // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
@@ -758,6 +946,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           halted: haltedNow,
           nowIso: stepNowIso,
           startGate: ctx.startGate,
+          ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),
         });
         steps.push(step);
         if (step.outcome === 'waiting' && step.reason === 'stop-grace-exceeded') {

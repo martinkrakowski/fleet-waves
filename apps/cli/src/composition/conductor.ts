@@ -2,6 +2,7 @@
  * Conductor composition (SPLIT-2): builds the conductor object from the shared
  * root inputs; called by the CLI composition root.
  */
+import { randomBytes } from 'node:crypto';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 
@@ -27,9 +28,15 @@ import {
   ListStalledRunsUseCase,
   StallAttentionAdapter,
   ReapLaneWorktreesUseCase,
+  ReapOrphanWorktreesUseCase,
   ReapOrphanReservationsUseCase,
   ReapOrphanSessionsUseCase,
   ReapZombiesUseCase,
+  ArchiveBundleAdapter,
+  ArchiveBundleJournalAdapter,
+  BundleArchiveRefsUseCase,
+  GateJobSweeper,
+  type CommandExecutorPort,
   ReaperFindingRepositoryAdapter,
   InMemoryReaperFindingRepositoryAdapter,
   AuthorityEventJournalAdapter,
@@ -47,10 +54,12 @@ import {
   consumptionId,
   type AuthorizeUnsealedWorktreeRemovalRequest,
   type AuthorizeUnsealedWorktreeRemovalResult,
+  type AttemptRunnerRecord,
   type ExecutionRunnerPort,
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
   type ProjectProfileReadPort,
+  type ProjectProfileView,
   type ReconcileAttemptUseCase,
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
@@ -119,6 +128,8 @@ export interface ComposeConductorInput {
   readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
   /** The direct runner port, for the reaper's worktree holds and checks. */
   readonly runner: ExecutionRunnerPort;
+  /** Resolves the executor of a project clone's recorded host (the nightly archive bundle). */
+  readonly executorForRecordedHost: ConstructorParameters<typeof ArchiveBundleAdapter>[0]['executorForRecordedHost'];
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -141,6 +152,7 @@ export function composeConductor(input: ComposeConductorInput) {
     reconcileAttempt,
     mergeRecordRepository,
     runner,
+    executorForRecordedHost,
   } = input;
 
   // K7: the conductor's stores and its record-only controls. Nothing here
@@ -476,6 +488,27 @@ export function composeConductor(input: ComposeConductorInput) {
       runnerForAttempt,
       computeDigest: sha256HexDigest,
     }),
+    // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
+    reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({
+      runRepo: laneRunRepository,
+            attemptRepo: attemptRepository,
+      workOrderRepo: workOrderRepository,
+      executionJournal,
+      // The sweep lists every active profile's clones; the shared read adapter only inspects one.
+      profileRead: {
+        readProjectProfile: (projectId) => profileRead.readProjectProfile(projectId),
+        listActiveProfiles: async () => {
+          const listed = await coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
+          if (listed.outcome !== 'listed') {
+            throw new Error('project profiles could not be listed');
+          }
+          return listed.profiles as unknown as readonly ProjectProfileView[];
+        },
+      },
+      workspace,
+      // The recorded-host resolver confirms the alias and runner port against the installation.
+      recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
+    }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.
     reapOrphanSessions: new ReapOrphanSessionsUseCase({
@@ -525,6 +558,22 @@ export function composeConductor(input: ComposeConductorInput) {
       // The reaper's subjects are 12-hex digests (D1); the full sha256 is
       // truncated to that shape.
       computeDigest: (text) => sha256HexDigest(text).slice(0, 12),
+    }),
+    // The nightly off-disk copy of each project's refs/archive/*: a failure is
+    // journalled and raises one attention item; it never blocks a pass.
+    bundleArchiveRefs: new BundleArchiveRefsUseCase({
+      bundles: new ArchiveBundleAdapter({ executorForRecordedHost }),
+      journal: new ArchiveBundleJournalAdapter({ stateDir }),
+      attention: reaperAttention,
+      // A run token in each bundle's file name, so two runs of one day never share a file.
+      newNonce: () => randomBytes(5).toString('hex'),
+    }),
+    // The detached gate-job directory sweep: finished directories past the retention that no live run names.
+    sweepGateJobs: new GateJobSweeper({
+      runRepo: laneRunRepository,
+      runJournal: laneRunJournal,
+      executionJournal,
+      hostExecutors: () => gateHostExecutors(installation, executorForRecordedHost),
     }),
     reaperFindingRepository,
     newUlid: conductorNewUlid,
@@ -942,4 +991,42 @@ function readApprovedOneWayQuestion(
     return null;
   }
   return { questionId, linkedRequestId };
+}
+
+/**
+ * The routing block a recorded host name resolves to: the ssh alias and runner port the installation confirms
+ * (a local host records no alias; an agy host records no port). Shared by the orphan sweep and the gate-job sweep,
+ * so a host the recorded-host confirmation accepts for one is accepted for the other.
+ */
+export function recordedHostRecord(installation: FleetInstallation | undefined, hostName: string): AttemptRunnerRecord {
+  const spec = installation !== undefined && installation.schemaVersion === 2 ? installation.hosts?.[hostName] : undefined;
+  const alias = spec?.transport === 'ssh' ? (spec.sshAlias?.trim() ?? '') : '';
+  const kind = spec?.runner?.kind ?? 'opencode';
+  return {
+    kind,
+    remotePort: kind === 'agy' ? null : (spec?.runner?.port ?? null),
+    host: alias === '' ? null : alias,
+    hostName,
+    agent: null,
+    model: null,
+    variant: null,
+  };
+}
+
+/**
+ * The executors of the installation's lane-runner hosts, the hosts a gate job can run on. A host that does not
+ * resolve is left out (the sweep then simply has no listing from it); the live set is global, so a host that
+ * lists nothing never removes anything.
+ */
+export function gateHostExecutors(
+  installation: FleetInstallation | undefined,
+  resolve: ComposeConductorInput['executorForRecordedHost'],
+): readonly CommandExecutorPort[] {
+  const out: CommandExecutorPort[] = [];
+  for (const [name, spec] of Object.entries(installation?.hosts ?? {})) {
+    if (spec.roles !== undefined && !spec.roles.includes('lane-runner')) continue;
+    const resolved = resolve(recordedHostRecord(installation, name));
+    if (resolved.ok && !out.includes(resolved.executor)) out.push(resolved.executor);
+  }
+  return out;
 }

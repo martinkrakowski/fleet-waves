@@ -42,6 +42,7 @@ import type { LaneRunFailureCause, RunStopMode } from './lane-run-transitions.js
 import type { LaneRunMergeEnqueueFact } from './lane-run-step-facts.js';
 import { isUncertainStep } from './lane-run-uncertain.js';
 import { premergeCarryMatches } from './receipt-carry.js';
+import { isPhantomGuardState } from './phantom-run-guard.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import { SEAT_TRIGGER_CLASSES } from './value-objects/StopReason.vo.js';
@@ -476,7 +477,7 @@ export interface LaneRunFacts {
    * final result is neither a pass, fail nor congestion, with its retry and
    * whether an operator abandoned it. Non-null only when `gate === 'unknown'`.
    */
-  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean } | null;
+  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null;
   /**
    * GD1: the round of the gate intent at `head12` with the highest round, then
    * highest retry (0 = run 0); null when there is no gate intent at the head.
@@ -497,6 +498,12 @@ export interface LaneRunFacts {
    * not-clean, so a re-gate never fires on a guess.
    */
   readonly worktreeCleanForReGate?: boolean;
+  /**
+   * PF2: the conductor pass probed this run's recorded worktree and decided it is
+   * a phantom (absent on its host, or never recorded past the grace window).
+   * Absent or false reads as no finding: only a decided park ever sets it.
+   */
+  readonly worktreePhantom?: boolean;
   /** Receipts per (reviewer, kind) at `head12` (RW1) (PC/K5). */
   readonly briefCheck: LaneRunReviewFact;
   readonly codeReview: LaneRunReviewFact;
@@ -1283,6 +1290,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         if (gateUnknown === null || !Number.isSafeInteger(gateUnknown.retry) || gateUnknown.retry < 0) {
           return WAIT_FACTS_INCONSISTENT;
         }
+        // GC2: a refused gate run is neither an unknown read nor a retry budget
+        // spend; it parks (resumable, visible) rather than waiting forever.
+        if (gateUnknown.refused === true) {
+          return park('ambiguous', 'gate');
+        }
         const next = gateUnknown.retry + 1;
         const cap = gateUnknown.operatorAbandoned ? LANE_RUN_MAX_RETRY : GATE_UNKNOWN_MAX_RETRIES;
         if (next <= cap) {
@@ -1621,8 +1633,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       // the operator never read): it falls through to G3d/G4a instead of
       // reconciling, so the run ends without waiting on the review. A graceful
       // stop keeps reconciling the premerge hold.
+      // The same holds for an unread `merge-enqueue` intent: its reconcile waits for ever
+      // when the queue's tip for the run is never final (a superseded entry whose
+      // successor belongs to no run), which left a merging run un-stoppable.
+      // Only while the PR cannot still merge (read as closed; an unreadable PR is null and keeps reconciling): with an open PR the queue
+      // entry survives the stop and the merge pass would merge it under a stopped run, so an
+      // open PR keeps reconciling (the operator closes the PR or drops the entry first).
       const forceStopOverPremerge =
-        facts.pendingIntent.step === 'premerge' && facts.stopMode === 'force';
+        facts.stopMode === 'force' &&
+        (facts.pendingIntent.step === 'premerge' ||
+          (facts.pendingIntent.step === 'merge-enqueue' && facts.pr !== null && facts.pr.state === 'closed'));
       // U6: a pending `premerge` post whose PR head moved by something the carry
       // evidence refused parks `branch-behind` instead of reconciling forever.
       const refusedMove =
@@ -1900,6 +1920,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')
     ) {
       return park('step-refused', 'prepare');
+    }
+
+    // PF2: a phantom run (no worktree on its recorded host) parks instead of sitting in its state.
+    if (facts.worktreePhantom === true && isPhantomGuardState(facts.state)) {
+      return park('no-worktree', null);
     }
 
     switch (facts.state) {

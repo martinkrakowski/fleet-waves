@@ -52,6 +52,19 @@ import type {
 } from "../../domain/lane-diff-check.js";
 import { checkLaneDiff } from "../../domain/lane-diff-check.js";
 import { LANE_DIFF_SECRET_PATTERNS } from "@fleet/shared";
+import {
+  parseBatchOutput,
+  roundOneScript,
+  roundTwoScript,
+  ROUND_MAX_BUFFER_BYTES,
+  ROUND_ONE_FIELD_COUNTS,
+  ROUND_ONE_TAGS,
+  ROUND_ONE_TIMEOUT_MS,
+  ROUND_TWO_FIELD_COUNTS,
+  ROUND_TWO_TAGS,
+  ROUND_TWO_TIMEOUT_MS,
+  type BatchRecord,
+} from "./LaneDiffCheckBatch.helper.js";
 
 interface CommandOutcome {
   readonly ok: boolean;
@@ -231,6 +244,13 @@ function flattenContentLines(
 export interface LaneDiffCheckAdapterOptions {
   /** Secret shapes to scan with; absent is the shared registry. */
   readonly secretPatterns?: readonly LaneDiffSecretPattern[];
+  /**
+   * How the worktree scan reaches git. `batched` (the default) runs one
+   * fixed script per round, two commands in all, so an ssh executor pays two
+   * round trips per evaluation; `per-call` is the original one command per
+   * git call, kept as the reference the batched form is tested against.
+   */
+  readonly strategy?: "batched" | "per-call";
 }
 
 /** The `checkLaneDiffBaselineOff` request: no caller-supplied base commit. */
@@ -257,6 +277,15 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     return this.runScan(request, "trusted");
   }
 
+  private runScan(
+    request: LaneDiffCheckRequest,
+    mode: "trusted" | "off",
+  ): Promise<LaneDiffCheckResult> {
+    return this.options?.strategy === "per-call"
+      ? this.runScanPerCall(request, mode)
+      : this.runScanBatched(request, mode);
+  }
+
   /**
    * The baseline-off variant behind `lane diff-check` without a trusted
    * `--base` sha: the same change set is collected and scanned, but no
@@ -277,7 +306,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     return this.runScan({ ...request, baseCommit: "" }, "off");
   }
 
-  private async runScan(
+  private async runScanPerCall(
     request: LaneDiffCheckRequest,
     mode: "trusted" | "off",
   ): Promise<LaneDiffCheckResult> {
@@ -689,6 +718,31 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       ? `${configKeys.stdout}\0${worktreeKeys.stdout}`
       : configKeys.stdout;
 
+    return this.assembleVerdict(
+      request,
+      changed,
+      contentVersions,
+      baseLinesByPath,
+      isSymlinkByPath,
+      combinedConfigKeys,
+    );
+  }
+
+  /** The shared tail of both scan strategies: the pure check over the collected facts. */
+  private assembleVerdict(
+    request: LaneDiffCheckRequest,
+    changed: ReadonlyMap<string, LaneDiffChangedPath>,
+    contentVersions: ReadonlyMap<
+      string,
+      {
+        worktree?: { line: number; text: string }[];
+        index?: { line: number; text: string }[];
+      }
+    >,
+    baseLinesByPath: ReadonlyMap<string, readonly string[] | null>,
+    isSymlinkByPath: ReadonlyMap<string, boolean>,
+    combinedConfigKeys: string,
+  ): LaneDiffCheckResult {
     // One changed-path entry per scanned version (CB8): the worktree content
     // and the index content are each matched by the pure check against the
     // FULL base counts of the path, so a base fixture shifted by an edit
@@ -741,6 +795,279 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     // and rule only, never a matched value.
     if (verdict.ok) return { outcome: "clean" };
     return { outcome: "findings", findings: dedupeFindings(verdict.findings) };
+  }
+
+  /**
+   * The batched scan (H53): the same commands, hardening, decisions and
+   * fail-closed reasons as `runScanPerCall`, with the git work of one
+   * evaluation run inside two fixed `sh -c` scripts (see
+   * LaneDiffCheckBatch.helper.ts) instead of one command per call. Round 1
+   * collects the base verification, the status, both name-statuses and the
+   * config key names; round 2 reads every changed path (worktree copy, index
+   * blob, verified base blob). The decision tree below replays the per-call
+   * order, so a verdict and its reason come out identical.
+   */
+  private async runScanBatched(
+    request: LaneDiffCheckRequest,
+    mode: "trusted" | "off",
+  ): Promise<LaneDiffCheckResult> {
+    const trusted = mode === "trusted";
+    const round = async (
+      script: string,
+      args: readonly string[],
+      tags: ReadonlySet<string>,
+      counts: Readonly<Record<string, number>>,
+      timeoutMs: number,
+      input?: string,
+    ): Promise<BatchRecord[] | null> => {
+      const run = await this.commandExecutor.run(
+        ["sh", "-c", script, "sh", ...args],
+        {
+          cwd: request.worktreePath,
+          timeoutMs,
+          maxBufferBytes: ROUND_MAX_BUFFER_BYTES,
+          ...(input !== undefined ? { input } : {}),
+        },
+      );
+      if (run.error !== undefined || run.exitCode !== 0) return null;
+      return parseBatchOutput(run.stdout, tags, counts);
+    };
+    const text = (record: BatchRecord): string => record.payload.toString("utf8");
+    const rc = (record: BatchRecord): number => Number(record.fields[0]);
+
+    const one = await round(
+      roundOneScript(GIT_CONFIG_ARGS),
+      [
+        request.worktreePath,
+        mode,
+        trusted ? request.baseCommit : "HEAD",
+        trusted ? request.baseCommit : "-",
+      ],
+      ROUND_ONE_TAGS,
+      ROUND_ONE_FIELD_COUNTS,
+      ROUND_ONE_TIMEOUT_MS,
+    );
+    const failedList = "lane diff check: could not list the changed files";
+    if (one === null) return { outcome: "error", reason: failedList };
+    const first = new Map(one.map((record) => [record.tag, record]));
+    const bt = first.get("BT");
+    const status = first.get("ST");
+    const nameStatus = first.get("NS");
+    const cachedNames = first.get("CN");
+    const configKeys = first.get("CL");
+    const worktreeKeys = first.get("CW");
+    if (
+      bt === undefined ||
+      status === undefined ||
+      nameStatus === undefined ||
+      cachedNames === undefined ||
+      configKeys === undefined ||
+      worktreeKeys === undefined ||
+      first.size !== one.length
+    ) {
+      return { outcome: "error", reason: failedList };
+    }
+    const baseTreeId = trusted && bt.fields[0] !== "-" ? bt.fields[0] : null;
+
+    if (rc(status) !== 0) return { outcome: "error", reason: failedList };
+    const changed = new Map<string, LaneDiffChangedPath>();
+    const worktreeDeleted = new Set<string>();
+    this.collectStatusEntries(text(status), changed, worktreeDeleted);
+    if (rc(nameStatus) !== 0) {
+      return {
+        outcome: "error",
+        reason: "lane diff check: could not list the committed and staged files",
+      };
+    }
+    this.collectNameStatusEntries(text(nameStatus), changed);
+    if (rc(cachedNames) !== 0) {
+      return {
+        outcome: "error",
+        reason: "lane diff check: could not list the staged files",
+      };
+    }
+    this.collectNameStatusEntries(text(cachedNames), changed);
+
+    for (const path of changed.keys()) {
+      if (hasUnsupportedPathCharacters(path)) {
+        return { outcome: "error", reason: "unsupported-path-characters" };
+      }
+    }
+
+    const contentVersions = new Map<
+      string,
+      {
+        worktree?: { line: number; text: string }[];
+        index?: { line: number; text: string }[];
+      }
+    >();
+    const baseLinesByPath = new Map<string, readonly string[] | null>();
+    const isSymlinkByPath = new Map<string, boolean>();
+
+    const scanned = [...changed.values()].filter(
+      (entry) => entry.status !== "deleted",
+    );
+    if (scanned.length > 0) {
+      const lines = scanned.map(
+        (entry) =>
+          `${worktreeDeleted.has(entry.path) ? "" : "w"}${
+            entry.status === "untracked" ? "" : "i"
+          }\t${entry.path}\n`,
+      );
+      const two = await round(
+        roundTwoScript(GIT_CONFIG_ARGS),
+        [
+          request.worktreePath,
+          mode,
+          trusted ? request.baseCommit : "-",
+          baseTreeId ?? "-",
+        ],
+        ROUND_TWO_TAGS,
+        ROUND_TWO_FIELD_COUNTS,
+        ROUND_TWO_TIMEOUT_MS,
+        lines.join(""),
+      );
+      if (two === null) {
+        return {
+          outcome: "error",
+          reason:
+            "lane diff check: could not read a changed file's worktree content",
+        };
+      }
+      const byPath = new Map<string, Map<string, BatchRecord>>();
+      for (const record of two) {
+        const key = record.fields[0];
+        const perPath = byPath.get(key) ?? new Map<string, BatchRecord>();
+        if (perPath.has(record.tag)) {
+          return {
+            outcome: "error",
+            reason:
+              "lane diff check: could not read a changed file's worktree content",
+          };
+        }
+        perPath.set(record.tag, record);
+        byPath.set(key, perPath);
+      }
+      // Exactly the records the request asked for, no more: an extra or
+      // misplaced record is malformed output, never ignored.
+      let expectedRecords = 0;
+      for (const entry of scanned) {
+        if (!worktreeDeleted.has(entry.path)) expectedRecords += 1;
+        if (entry.status !== "untracked") expectedRecords += trusted ? 2 : 1;
+      }
+      if (two.length !== expectedRecords) {
+        return {
+          outcome: "error",
+          reason:
+            "lane diff check: could not read a changed file's worktree content",
+        };
+      }
+      for (const [offset, entry] of scanned.entries()) {
+        const records = byPath.get(String(offset + 1));
+        const wantWorktree = !worktreeDeleted.has(entry.path);
+        const wantIndex = entry.status !== "untracked";
+        const versions: {
+          worktree?: { line: number; text: string }[];
+          index?: { line: number; text: string }[];
+        } = {};
+        let scannedHasNul = false;
+        let baseRaw: string | null = null;
+        if (wantWorktree) {
+          const record = records?.get("W");
+          if (record === undefined) {
+            return {
+              outcome: "error",
+              reason:
+                "lane diff check: could not read a changed file's worktree content",
+            };
+          }
+          const isLink = record.fields[1] === "1";
+          const readRc = Number(record.fields[2]);
+          isSymlinkByPath.set(entry.path, isLink);
+          if (readRc === 2) {
+            return {
+              outcome: "error",
+              reason:
+                "lane diff check: a changed worktree path is not a regular file or a symbolic link",
+            };
+          }
+          if (readRc !== 0) {
+            return {
+              outcome: "error",
+              reason:
+                "lane diff check: could not read a changed file's worktree content",
+            };
+          }
+          const content = text(record);
+          versions.worktree = contentLines(content);
+          scannedHasNul = content.includes("\u0000");
+        }
+        if (wantIndex) {
+          const record = records?.get("I");
+          if (record === undefined || Number(record.fields[1]) !== 0) {
+            return {
+              outcome: "error",
+              reason:
+                "lane diff check: could not probe a changed file's index blob",
+            };
+          }
+          if (Number(record.fields[2]) !== 0) {
+            return {
+              outcome: "error",
+              reason: "lane diff check: could not read a changed file's index blob",
+            };
+          }
+          const content = text(record);
+          versions.index = contentLines(content);
+          if (content.includes("\u0000")) scannedHasNul = true;
+          if (trusted) {
+            const base = records?.get("B");
+            if (base === undefined) {
+              return {
+                outcome: "error",
+                reason:
+                  "lane diff check: could not probe a changed file's base blob",
+              };
+            }
+            const probeRc = Number(base.fields[1]);
+            if (probeRc !== 0 && probeRc !== 128) {
+              return {
+                outcome: "error",
+                reason:
+                  "lane diff check: could not probe a changed file's base blob",
+              };
+            }
+            if (probeRc === 0 && base.fields[2] === "0") baseRaw = text(base);
+          }
+        }
+        contentVersions.set(entry.path, versions);
+        baseLinesByPath.set(
+          entry.path,
+          baseRaw !== null && !baseRaw.includes("\u0000") && !scannedHasNul
+            ? baseRaw.split("\n")
+            : null,
+        );
+      }
+    }
+
+    if (rc(configKeys) !== 0) {
+      return {
+        outcome: "error",
+        reason: "lane diff check: could not read the repository's config key names",
+      };
+    }
+    const combinedConfigKeys =
+      rc(worktreeKeys) === 0
+        ? `${text(configKeys)}\0${text(worktreeKeys)}`
+        : text(configKeys);
+    return this.assembleVerdict(
+      request,
+      changed,
+      contentVersions,
+      baseLinesByPath,
+      isSymlinkByPath,
+      combinedConfigKeys,
+    );
   }
 
   /**

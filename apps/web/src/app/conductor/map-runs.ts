@@ -143,6 +143,7 @@ const PARK_REASONS: readonly string[] = [
   "owner-merge",
   "fix-no-progress",
   "gate-infrastructure",
+  "no-worktree",
 ];
 /** A base branch is `main` or `chain/<name>` of lowercase-dash segments. */
 const BASE_BRANCH_MAIN = /^main$/;

@@ -347,6 +347,39 @@ export interface VerifySavedPatchRequest {
 }
 
 /**
+ * The request to archive one worktree's HEAD before the worktree is removed:
+ * decide whether the HEAD is already published or patch-equivalent to the
+ * default branch, and otherwise write `refs/archive/<runId>` in the main
+ * clone pointing at it.
+ */
+export interface ArchiveWorktreeHeadRequest {
+  /** The registered clone the worktree belongs to (absolute, normalised). */
+  readonly repositoryRoot: string;
+  /** The run id the archive ref is named for; ref-safe characters only. */
+  readonly runId: string;
+  /** The HEAD the caller read (40+ lowercase hex); the archive ref points exactly here. */
+  readonly head: string;
+  /** The remote-tracking default branch, e.g. `origin/main`. */
+  readonly defaultRef: string;
+  /** False: only classify; write no ref (the caller is not yet sure the removal is allowed). */
+  readonly writeRef: boolean;
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type ArchiveWorktreeHeadResult =
+  /** HEAD is reachable from the default branch: nothing to archive. */
+  | { readonly outcome: 'published' }
+  /** Every commit of HEAD has a patch-equivalent on the default branch (`git cherry` shows no `+`). */
+  | { readonly outcome: 'patch-equivalent' }
+  /** Unpublished work, and `refs/archive/<runId>` now points at HEAD (verified). */
+  | { readonly outcome: 'archived'; readonly ref: string }
+  /** Unpublished work and `writeRef` was false: nothing written. */
+  | { readonly outcome: 'unpublished' }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'unknown-commit' }
+  /** The executor did not answer, or a command failed: nothing may be assumed archived. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
  * KW2 (D18): the request to list one registered clone's worktrees. The read
  * runs on the recorded host's executor. A clone that is not registered is
  * never read (D18: no host-wide scan, no unregistered repository).
@@ -423,6 +456,11 @@ export interface WorktreeRemovalFacts {
   readonly locked: boolean;
   /** The in-progress operation files present in the worktree's git directory. */
   readonly inProgressOperations: readonly string[];
+  /**
+   * A live process on the worktree's host has its current directory inside the worktree. `null` when the probe
+   * could not answer (callers treat that as busy); absent on adapters that do not probe.
+   */
+  readonly processInside?: boolean | null;
   readonly lastActivity: WorktreeLastActivity;
   /** The worktree's size in bytes, or null when the measurement ran out of budget. */
   readonly sizeBytes: number | null;
@@ -479,6 +517,43 @@ export type IsStrictDescendantResult =
   | { readonly outcome: 'not-descendant' }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
+ * GCU3: the request to list the entries directly under one worktree root, so
+ * the orphan sweep can report directories and files git does not know. A
+ * read only: it never removes, prunes or follows anything.
+ */
+export interface ListWorktreeRootEntriesRequest {
+  /** The worktree root to list (absolute, normalised). */
+  readonly worktreeRoot: string;
+  /** The recorded runner block: the read runs on that host's executor. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+/** One entry directly under a worktree root: its plain name and whether it is a directory. */
+export interface WorktreeRootEntry {
+  /** The entry's name: no `/`, no NUL, never empty. */
+  readonly name: string;
+  /** `dir` for a directory; `file` for everything else, symlinks included. */
+  readonly kind: 'dir' | 'file';
+}
+
+export type ListWorktreeRootEntriesResult =
+  | { readonly outcome: 'listed'; readonly entries: readonly WorktreeRootEntry[] }
+  /** The command did not answer, or answered unreadably: nothing is known. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
+ * GCU3: the request to remove one registered worktree no run owns. It carries
+ * every field of `RemoveWorktreeRequest` except the sealed-artifact manifest:
+ * an orphan has no attempt and therefore no manifest. Every other guard (the
+ * path containment, HEAD, branch, clean, lock, in-progress and bounded
+ * activity re-reads) is the same as `removeWorktree`'s.
+ */
+export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'>;
+
+/** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
+export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;
 
 export interface WorkspacePort {
   /** Inspect the worktree as a typed record; part of readiness, once per prepared environment. */
@@ -582,6 +657,13 @@ export interface WorkspacePort {
   removeWorktree?(request: RemoveWorktreeRequest): Promise<RemoveWorktreeResult>;
 
   /**
+   * Before a removal: classify the worktree's HEAD against the default branch
+   * and, for unpublished work, write `refs/archive/<runId>` in the main clone.
+   * It only ever creates or re-verifies that one ref.
+   */
+  archiveWorktreeHead?(request: ArchiveWorktreeHeadRequest): Promise<ArchiveWorktreeHeadResult>;
+
+  /**
    * KW2 (D18): list one registered clone's worktrees. Read-only: it never
    * prunes, removes, locks or fetches anything, and it never scans a host.
    */
@@ -596,6 +678,21 @@ export interface WorkspacePort {
   inspectWorktreeForRemoval?(
     request: InspectWorktreeForRemovalRequest,
   ): Promise<InspectWorktreeForRemovalResult>;
+
+  /**
+   * GCU3: list the entries directly under a worktree root, as directories or
+   * other files. Read-only; an unanswered or unparseable command is `unknown`.
+   */
+  listWorktreeRootEntries?(
+    request: ListWorktreeRootEntriesRequest,
+  ): Promise<ListWorktreeRootEntriesResult>;
+
+  /**
+   * GCU3: remove one registered worktree no run owns, after the same re-reads
+   * as `removeWorktree` but without the artifact-manifest gate. Never
+   * `--force`, never a branch command, never `prune`, never `rm`.
+   */
+  removeOrphanWorktree?(request: RemoveOrphanWorktreeRequest): Promise<RemoveOrphanWorktreeResult>;
 
   /**
    * KW2: read the free and total bytes of the filesystem holding a path.

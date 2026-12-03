@@ -18,6 +18,7 @@ import type {
   ChainsSection,
   ClaimTriageSettings,
   ConductorPolicy,
+  ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
   CiRunnerSlotSection,
@@ -57,6 +58,8 @@ import type {
   RunnerSection,
   SeatSection,
   SeatsPolicy,
+  SentinelInvariantsPolicy,
+  SentinelPolicy,
   ShelfSection,
   TelemetryPolicy,
   VerificationProcedure,
@@ -354,6 +357,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'board',
   'telemetry',
   'seats',
+  'sentinel',
   'merge',
   'daemon',
 ]);
@@ -380,6 +384,7 @@ export const AUTO_MERGE_KEYS: readonly string[] = freezeKeys<AutoMergePolicy>()(
 export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'enabled',
   'stopGraceMinutes',
+  'phantomRunGraceMinutes',
   'premergeMode',
   'reaper',
 ]);
@@ -392,6 +397,7 @@ export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReap
   'repairs',
   'worktrees',
   'disk',
+  'archive',
 ]);
 
 /** Repair kinds in canonical order; the first four are record-only (D14); `merged-worktree` and
@@ -411,7 +417,11 @@ export const CONDUCTOR_REAPER_WORKTREE_KEYS: readonly string[] =
     'retentionHours',
     'maxRemovalsPerPass',
     'passBudgetSeconds',
+    'gateJobRetentionDays',
   ]);
+
+export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
+  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays', 'excludeProjects']);
 
 export const CONDUCTOR_REAPER_DISK_KEYS: readonly string[] =
   freezeKeys<ConductorReaperDiskPolicy>()(['minFreePercent', 'clearFreePercent']);
@@ -438,6 +448,26 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'rotate',
   'cooldownMinutes',
   'observationCooldownMinutes',
+]);
+
+export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);
+
+export const SENTINEL_INVARIANTS_KEYS: readonly string[] = freezeKeys<SentinelInvariantsPolicy>()([
+  'gatingStallMinutes',
+  'gatingStallMinCount',
+  'worktreeMargin',
+  'minFreeDiskGiB',
+  'creditMinUsd',
+  'seatErrorRateMax',
+  'driverRestartWindow',
+  'driverLeaseLapseMinutes',
+  'seatMinSample',
+  'missingJobGraceMinutes',
+  'slowPassP50Seconds',
+  'slowPassMaxSeconds',
+  'slowPassWindow',
+  'blindAfterRuns',
+  'doctorUnchangedDebounceMinutes',
 ]);
 
 export const MERGE_KEYS: readonly string[] = freezeKeys<MergePolicySection>()(['repos']);

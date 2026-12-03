@@ -30,4 +30,11 @@ export interface ProjectProfileView {
 
 export interface ProjectProfileReadPort {
   readProjectProfile(projectId: string): Promise<ProjectProfileView | null>;
+  /**
+   * Every active profile, for the work board's `project-profiles` source
+   * (WB6). Optional: when the delegate does not declare the list, the board
+   * reports the source `not-read` with `not-configured`. Malformed or
+   * rejected supplier answers surface as thrown errors through the adapter.
+   */
+  listActiveProfiles?(): Promise<readonly ProjectProfileView[]>;
 }
