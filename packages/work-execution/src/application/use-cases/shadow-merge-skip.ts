@@ -25,6 +25,16 @@ export type AlreadyMergedIndex =
   | ({ readonly outcome: 'indexed' } & ShadowSkipIndex)
   | { readonly outcome: 'budget-exhausted' };
 
+/**
+ * The largest `listForKeyPrefix` answer the skip index is willing to scan. The
+ * merge queue itself is capped (the pass refuses more than 5000 records), so a
+ * `merge/<repoDigest>/` listing beyond this bound is a hostile or corrupted
+ * answer: the read fails open to empty sets instead of scanning an enormous
+ * listing. Exceeding the bound is never a pass refusal — every entry stays
+ * live and is forge-read.
+ */
+export const SHADOW_SKIP_MAX_RECORDS = 50_000;
+
 export function openShadowSkipIndex(): Extract<AlreadyMergedIndex, { outcome: 'indexed' }> {
   return {
     outcome: 'indexed',
@@ -167,8 +177,9 @@ export interface ReadJournaledWouldAlreadyMergedInput {
 /**
  * Journaled shadow dry-runs for this repository, from one `listForKeyPrefix`
  * of `merge/<repoDigest>/`. Live passes do not read. A missing method, a
- * throw, or a non-array answer fails open to empty sets. A spent budget
- * does not call the port. A record counts only when it is a `dry-run`
+ * throw, a non-array answer, an oversized listing, or a hostile iterable
+ * (a Proxy whose iterator trap throws) fails open to empty sets. A spent
+ * budget does not call the port. A record counts only when it is a `dry-run`
  * result whose reasonCode is the parsed merge action.
  */
 export async function readJournaledWouldAlreadyMerged(
@@ -194,7 +205,25 @@ export async function readJournaledWouldAlreadyMerged(
   if (!Array.isArray(records)) {
     return openShadowSkipIndex();
   }
-  const index = shadowSkipIndexFromRecords(records, input.repoDigest);
+  // One O(1) length read bounds the scan: an enormous claimed length is never
+  // iterated, and a lying length getter fails open too.
+  let oversized: boolean;
+  try {
+    oversized = records.length > SHADOW_SKIP_MAX_RECORDS;
+  } catch {
+    return openShadowSkipIndex();
+  }
+  if (oversized) {
+    return openShadowSkipIndex();
+  }
+  let index: ShadowSkipIndex;
+  try {
+    index = shadowSkipIndexFromRecords(records, input.repoDigest);
+  } catch {
+    // A hostile iterable (a Proxy whose iterator trap throws, for example)
+    // fails open to empty sets; it never escapes this read as `pass-failed`.
+    return openShadowSkipIndex();
+  }
   return {
     outcome: 'indexed',
     alreadyMergedKeys: index.alreadyMergedKeys,
