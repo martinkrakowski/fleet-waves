@@ -40,6 +40,7 @@ describe('conductorPassTimingOf', () => {
   it('refuses a non-finite or negative duration', () => {
     expect(conductorPassTimingOf(Number.NaN, {})).toBeNull();
     expect(conductorPassTimingOf(-5, {})).toBeNull();
+    expect(conductorPassTimingOf(-0.4, {})).toBeNull();
   });
 });
 

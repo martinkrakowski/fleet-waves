@@ -50,7 +50,7 @@ export function conductorPassTimingOf(
   readings: Readonly<Partial<Record<ConductorPassPhase, { readonly ms: number; readonly remoteCalls: number }>>>,
 ): ConductorPassTiming | null {
   try {
-    if (!isCount(Math.round(durationMs))) {
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || !isCount(Math.round(durationMs))) {
       return null;
     }
     const total = Math.round(durationMs);
