@@ -700,7 +700,7 @@ describe('GC1: one claim across concurrent processes', () => {
   it('a manual sweep renews its lease before every batch and stops when the lease is gone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-batches-'));
     try {
-      const reap = vi.fn(async () => { ...reaped(new Array(20).fill(0).map((_, i) => `r${i}`)), nextCursor: 'more' });
+      const reap = vi.fn(async () => ({ ...reaped(new Array(20).fill(0).map((_, i) => `r${i}`)), nextCursor: 'more' }));
       const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
       const t = Date.parse(NOW);
       expect(await gate.claim(t, false, 135_000, true)).toBeNull();
