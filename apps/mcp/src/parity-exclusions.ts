@@ -99,79 +99,296 @@ function refuse(code: string, message: string): ParityRefusal {
   return { ok: false, code, message };
 }
 
+/** A private step result: either the extracted value or a typed refusal. */
+type PhaseStep<T> = { readonly ok: true; readonly value: T } | ParityRefusal;
+
+/** Mutable scanner state for comment stripping. */
+interface CommentScanState {
+  inString: string | null;
+  inLineComment: boolean;
+  inBlockComment: boolean;
+}
+
+/** Advance one character inside a `//` line comment. */
+function scanLineCommentChar(
+  source: string,
+  i: number,
+  out: string[],
+  state: CommentScanState,
+): number {
+  const ch = source[i];
+  if (ch === "\n") {
+    state.inLineComment = false;
+    out.push(ch);
+  } else {
+    out.push(" ");
+  }
+  return i + 1;
+}
+
+/** Advance one character inside a `/* ... *\/` block comment. */
+function scanBlockCommentChar(
+  source: string,
+  i: number,
+  out: string[],
+  state: CommentScanState,
+): number {
+  const ch = source[i];
+  const next = i + 1 < source.length ? source[i + 1] : "";
+  if (ch === "*" && next === "/") {
+    state.inBlockComment = false;
+    out.push("  ");
+    return i + 2;
+  }
+  out.push(ch === "\n" ? "\n" : " ");
+  return i + 1;
+}
+
+/** Advance one character inside a string literal, honoring escapes. */
+function scanStringChar(
+  source: string,
+  i: number,
+  out: string[],
+  state: CommentScanState,
+): number {
+  const ch = source[i];
+  const next = i + 1 < source.length ? source[i + 1] : "";
+  out.push(ch);
+  if (ch === "\\") {
+    out.push(next);
+    return i + 2;
+  }
+  if (ch === state.inString) {
+    state.inString = null;
+  }
+  return i + 1;
+}
+
+/** Advance one character of bare code, opening comments or strings. */
+function scanCodeChar(
+  source: string,
+  i: number,
+  out: string[],
+  state: CommentScanState,
+): number {
+  const ch = source[i];
+  const next = i + 1 < source.length ? source[i + 1] : "";
+  if (ch === '"' || ch === "'" || ch === "`") {
+    state.inString = ch;
+    out.push(ch);
+    return i + 1;
+  }
+  if (ch === "/" && next === "/") {
+    state.inLineComment = true;
+    out.push("  ");
+    return i + 2;
+  }
+  if (ch === "/" && next === "*") {
+    state.inBlockComment = true;
+    out.push("  ");
+    return i + 2;
+  }
+  out.push(ch);
+  return i + 1;
+}
+
+/** Dispatch one character to the scanner phase its state selects. */
+function scanCommentStateChar(
+  source: string,
+  i: number,
+  out: string[],
+  state: CommentScanState,
+): number {
+  if (state.inLineComment) {
+    return scanLineCommentChar(source, i, out, state);
+  }
+  if (state.inBlockComment) {
+    return scanBlockCommentChar(source, i, out, state);
+  }
+  if (state.inString !== null) {
+    return scanStringChar(source, i, out, state);
+  }
+  return scanCodeChar(source, i, out, state);
+}
+
+function stripComments(source: string): string {
+  const out: string[] = [];
+  const state: CommentScanState = {
+    inString: null,
+    inLineComment: false,
+    inBlockComment: false,
+  };
+  let i = 0;
+  while (i < source.length) {
+    i = scanCommentStateChar(source, i, out, state);
+  }
+  return out.join("");
+}
+
 /**
  * Strip `//` line comments and `/* ... *\/` block comments while preserving
  * newlines, so a fake assignment inside a comment can never spoof a
  * declaration. Cost: O(n) in file bytes, bounded by MAX_FILE_BYTES. String
  * literals are respected so a comment marker inside a string survives.
  */
-function stripComments(source: string): string {
-  const out: string[] = [];
-  let inString: string | null = null;
-  let inLineComment = false;
-  let inBlockComment = false;
-  for (let i = 0; i < source.length; i++) {
-    const ch = source[i];
-    const next = i + 1 < source.length ? source[i + 1] : "";
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out.push(ch);
-      } else {
-        out.push(" ");
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        out.push("  ");
-        i++;
-      } else {
-        out.push(ch === "\n" ? "\n" : " ");
-      }
-      continue;
-    }
-    if (inString !== null) {
-      out.push(ch);
-      if (ch === "\\") {
-        out.push(next);
-        i++;
-      } else if (ch === inString) {
-        inString = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      inString = ch;
-      out.push(ch);
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      out.push("  ");
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      out.push("  ");
-      i++;
-      continue;
-    }
-    out.push(ch);
-  }
-  return out.join("");
+/** One located `MUTATION_ROUTE_RULES` declaration with its byte offset. */
+interface Declaration {
+  readonly line: string;
+  readonly nameEnd: number;
+  readonly offset: number;
 }
 
-const DECLARATION_PATTERN = /^(?:export\s+)?const\s+MUTATION_ROUTE_RULES\b/;
+/** Collect the real declarations and their byte offsets, line by line. */
+function collectDeclarations(lines: readonly string[]): Declaration[] {
+  const declarations: Declaration[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    const match = DECLARATION_PATTERN.exec(line);
+    if (match) {
+      declarations.push({ line, nameEnd: match.index + match[0].length, offset });
+    }
+    offset += line.length + 1;
+  }
+  return declarations;
+}
+
+/** Refuse unless exactly one declaration was found. */
+function declarationCountRefusal(count: number): ParityRefusal | null {
+  if (count === 0) {
+    return refuse(
+      "insufficient-rules",
+      "No MUTATION_ROUTE_RULES declaration found in the source.",
+    );
+  }
+  if (count > 1) {
+    return refuse(
+      "ambiguous-declaration",
+      `Expected exactly one MUTATION_ROUTE_RULES declaration, found ${count}.`,
+    );
+  }
+  return null;
+}
 
 /**
- * The only accepted rule-line shape. Cost: O(lines) regex applications, each
- * O(line length), bounded by MAX_FILE_BYTES.
+ * Skip one string literal starting at its opening quote, returning the index
+ * just past its closing quote (or the end of the input when unterminated).
  */
-const RULE_LINE_PATTERN =
-  /^\s*\["(GET|POST|PUT|PATCH|DELETE)",\s*"(\/v1\/[^"]+)",\s*"([a-z]+)"\],?\s*$/;
+function skipStringLiteral(stripped: string, quoteIndex: number): number {
+  const quote = stripped[quoteIndex];
+  let i = quoteIndex + 1;
+  while (i < stripped.length) {
+    if (stripped[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (stripped[i] === quote) {
+      return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+/** Locate the `]` matching the `[` at openIndex, respecting string literals. */
+function findMatchingBracket(stripped: string, openIndex: number): number {
+  let depth = 1;
+  for (let i = openIndex + 1; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      i = skipStringLiteral(stripped, i) - 1;
+      continue;
+    }
+    if (ch === "[") {
+      depth++;
+    } else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Locate the array literal as the initializer of THAT declaration: the token
+ * right after its `=`, never the first `[` anywhere later in the file. Returns
+ * the byte range of the array body.
+ */
+function locateRulesArray(
+  stripped: string,
+  declaration: Declaration,
+): PhaseStep<{ cursor: number; end: number }> {
+  const equalsIndex = declaration.line.indexOf("=", declaration.nameEnd);
+  if (equalsIndex === -1) {
+    return refuse(
+      "missing-array-initializer",
+      "The MUTATION_ROUTE_RULES declaration has no initializer.",
+    );
+  }
+  let cursor = declaration.offset + equalsIndex + 1;
+  while (cursor < stripped.length && /\s/.test(stripped[cursor])) {
+    cursor++;
+  }
+  if (cursor >= stripped.length || stripped[cursor] !== "[") {
+    return refuse(
+      "missing-array-initializer",
+      "The MUTATION_ROUTE_RULES initializer is not an array literal.",
+    );
+  }
+  const end = findMatchingBracket(stripped, cursor);
+  if (end === -1) {
+    return refuse(
+      "unterminated-rules-array",
+      "The MUTATION_ROUTE_RULES array literal is never closed.",
+    );
+  }
+  return { ok: true, value: { cursor, end } };
+}
+
+/** Parse the rule lines inside the array body, enforcing the strict shape. */
+function parseRuleLines(
+  body: string,
+): PhaseStep<readonly ParsedRouteRule[]> {
+  const rules: ParsedRouteRule[] = [];
+  const bodyLines = body.split(/\r?\n/);
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    if (line.trim().length === 0) {
+      continue;
+    }
+    const match = RULE_LINE_PATTERN.exec(line);
+    if (!match) {
+      return refuse(
+        "malformed-rule-line",
+        `Rule line ${i + 1} inside MUTATION_ROUTE_RULES does not match the strict [method, pattern, scope] shape.`,
+      );
+    }
+    rules.push({
+      method: match[1],
+      pattern: match[2],
+      scope: match[3],
+    });
+  }
+  return { ok: true, value: rules };
+}
+
+/** Refuse a rule count outside the [MIN_RULES, MAX_RULES] window. */
+function ruleCountRefusal(count: number): ParityRefusal | null {
+  if (count < MIN_RULES) {
+    return refuse(
+      "insufficient-rules",
+      `Only ${count} rules extracted; at least ${MIN_RULES} are required.`,
+    );
+  }
+  if (count > MAX_RULES) {
+    return refuse(
+      "too-many-rules",
+      `${count} rules exceed MAX_RULES (${MAX_RULES}).`,
+    );
+  }
+  return null;
+}
 
 /**
  * Parse the private API mapping out of the `route-scopes.ts` text.
@@ -196,120 +413,38 @@ export function parseMutationRouteRules(source: unknown): RuleParseResult {
     );
   }
   const stripped = stripComments(source);
-  const lines = stripped.split(/\r?\n/);
 
   // Exactly one real declaration may exist; a comment can never produce one.
-  // Offsets are tracked per line so the initializer search is byte-accurate.
-  const declarations: Array<{ line: string; nameEnd: number; offset: number }> = [];
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const match = DECLARATION_PATTERN.exec(line);
-    if (match) {
-      declarations.push({ line, nameEnd: match.index + match[0].length, offset });
-    }
-    offset += line.length + 1;
-  }
-  if (declarations.length === 0) {
-    return refuse(
-      "insufficient-rules",
-      "No MUTATION_ROUTE_RULES declaration found in the source.",
-    );
-  }
-  if (declarations.length > 1) {
-    return refuse(
-      "ambiguous-declaration",
-      `Expected exactly one MUTATION_ROUTE_RULES declaration, found ${declarations.length}.`,
-    );
+  const declarations = collectDeclarations(stripped.split(/\r?\n/));
+  const countRefusal = declarationCountRefusal(declarations.length);
+  if (countRefusal !== null) {
+    return countRefusal;
   }
 
-  // Locate the array literal only as the initializer of THAT declaration: the
-  // token right after its `=`, never the first `[` anywhere later in the file.
-  const declaration = declarations[0];
-  const equalsIndex = declaration.line.indexOf("=", declaration.nameEnd);
-  if (equalsIndex === -1) {
-    return refuse(
-      "missing-array-initializer",
-      "The MUTATION_ROUTE_RULES declaration has no initializer.",
-    );
-  }
-  let cursor = declaration.offset + equalsIndex + 1;
-  while (cursor < stripped.length && /\s/.test(stripped[cursor])) {
-    cursor++;
-  }
-  if (cursor >= stripped.length || stripped[cursor] !== "[") {
-    return refuse(
-      "missing-array-initializer",
-      "The MUTATION_ROUTE_RULES initializer is not an array literal.",
-    );
+  const located = locateRulesArray(stripped, declarations[0]);
+  if (!located.ok) {
+    return located;
   }
 
-  // Scan to the matching closing bracket, respecting string literals.
-  let depth = 1;
-  let end = -1;
-  for (let i = cursor + 1; i < stripped.length; i++) {
-    const ch = stripped[i];
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i++;
-      while (i < stripped.length && stripped[i] !== ch) {
-        if (stripped[i] === "\\") {
-          i++;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "[") {
-      depth++;
-    } else if (ch === "]") {
-      depth--;
-      if (depth === 0) {
-        end = i;
-        break;
-      }
-    }
+  const parsed = parseRuleLines(stripped.slice(located.value.cursor + 1, located.value.end));
+  if (!parsed.ok) {
+    return parsed;
   }
-  if (end === -1) {
-    return refuse(
-      "unterminated-rules-array",
-      "The MUTATION_ROUTE_RULES array literal is never closed.",
-    );
+  const sizeRefusal = ruleCountRefusal(parsed.value.length);
+  if (sizeRefusal !== null) {
+    return sizeRefusal;
   }
-
-  const rules: ParsedRouteRule[] = [];
-  const bodyLines = stripped.slice(cursor + 1, end).split(/\r?\n/);
-  for (let i = 0; i < bodyLines.length; i++) {
-    const line = bodyLines[i];
-    if (line.trim().length === 0) {
-      continue;
-    }
-    const match = RULE_LINE_PATTERN.exec(line);
-    if (!match) {
-      return refuse(
-        "malformed-rule-line",
-        `Rule line ${i + 1} inside MUTATION_ROUTE_RULES does not match the strict [method, pattern, scope] shape.`,
-      );
-    }
-    rules.push({
-      method: match[1],
-      pattern: match[2],
-      scope: match[3],
-    });
-  }
-  if (rules.length < MIN_RULES) {
-    return refuse(
-      "insufficient-rules",
-      `Only ${rules.length} rules extracted; at least ${MIN_RULES} are required.`,
-    );
-  }
-  if (rules.length > MAX_RULES) {
-    return refuse(
-      "too-many-rules",
-      `${rules.length} rules exceed MAX_RULES (${MAX_RULES}).`,
-    );
-  }
-  return { ok: true, rules };
+  return { ok: true, rules: parsed.value };
 }
+
+const DECLARATION_PATTERN = /^(?:export\s+)?const\s+MUTATION_ROUTE_RULES\b/;
+
+/**
+ * The only accepted rule-line shape. Cost: O(lines) regex applications, each
+ * O(line length), bounded by MAX_FILE_BYTES.
+ */
+const RULE_LINE_PATTERN =
+  /^\s*\["(GET|POST|PUT|PATCH|DELETE)",\s*"(\/v1\/[^"]+)",\s*"([a-z]+)"\],?\s*$/;
 
 /**
  * Normalize a `/v1/` route pattern for comparison: strip the query string and
@@ -359,6 +494,132 @@ export function normalizeRoutePattern(pattern: unknown): string | null {
  * and missing/non-string fields. A blank reason gets its own empty-reason
  * refusal.
  */
+/** Read one exclusion slot without ever invoking a getter. */
+function readOwnNonGetterSlot(
+  exclusions: readonly unknown[],
+  index: number,
+): PhaseStep<Record<string, unknown>> {
+  if (!(index in exclusions)) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion list has a hole at index ${index}.`,
+    );
+  }
+  // Inspect the descriptor, never invoke a getter.
+  const slot = Object.getOwnPropertyDescriptor(exclusions, index);
+  if (!slot || slot.get !== undefined) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion at index ${index} is missing or served by a getter.`,
+    );
+  }
+  const entry: unknown = slot.value;
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion at index ${index} is not a plain object.`,
+    );
+  }
+  const keys = Object.getOwnPropertyNames(entry);
+  if (keys.some((key) => POLLUTING_KEYS.has(key))) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion at index ${index} carries a prototype-polluting key.`,
+    );
+  }
+  return { ok: true, value: entry as Record<string, unknown> };
+}
+
+/** Validate `"method"`, `"pattern"` and `"reason"` via their descriptors. */
+function readExclusionFields(
+  entry: object,
+  index: number,
+): PhaseStep<Record<"method" | "pattern" | "reason", string>> {
+  const values: Record<"method" | "pattern" | "reason", string> = {
+    method: "",
+    pattern: "",
+    reason: "",
+  };
+  for (const field of ["method", "pattern", "reason"] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(entry, field);
+    if (!descriptor || descriptor.get !== undefined) {
+      return refuse(
+        "invalid-exclusions",
+        `Exclusion at index ${index} is missing the "${field}" field or serves it through a getter.`,
+      );
+    }
+    if (typeof descriptor.value !== "string") {
+      return refuse(
+        "invalid-exclusions",
+        `Exclusion at index ${index} has a non-string "${field}" field.`,
+      );
+    }
+    values[field] = descriptor.value;
+  }
+  return { ok: true, value: values };
+}
+
+/** Validate one exclusion's method, reason and pattern in that order. */
+function validateExclusionValues(
+  values: Record<"method" | "pattern" | "reason", string>,
+  index: number,
+): PhaseStep<ParityExclusion> {
+  if (!HTTP_METHODS.has(values.method)) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion at index ${index} has an unsupported method "${values.method}".`,
+    );
+  }
+  if (values.reason.trim().length === 0) {
+    return refuse(
+      "empty-reason",
+      `Exclusion ${values.method} ${values.pattern} has an empty reason.`,
+    );
+  }
+  let normalizedPattern: string | null;
+  try {
+    normalizedPattern = normalizeRoutePattern(values.pattern);
+  } catch (error) {
+    if (error instanceof PathRefusalError) {
+      return refuse(
+        "invalid-exclusions",
+        `Exclusion at index ${index} has a refused pattern: ${error.message}`,
+      );
+    }
+    throw error;
+  }
+  if (normalizedPattern === null) {
+    return refuse(
+      "invalid-exclusions",
+      `Exclusion at index ${index} has a pattern that is not a /v1/ path.`,
+    );
+  }
+  return {
+    ok: true,
+    value: {
+      method: values.method,
+      pattern: values.pattern,
+      reason: values.reason,
+    },
+  };
+}
+
+/** Validate one exclusion entry end to end. */
+function validateExclusionEntry(
+  exclusions: readonly unknown[],
+  index: number,
+): PhaseStep<ParityExclusion> {
+  const slot = readOwnNonGetterSlot(exclusions, index);
+  if (!slot.ok) {
+    return slot;
+  }
+  const fields = readExclusionFields(slot.value, index);
+  if (!fields.ok) {
+    return fields;
+  }
+  return validateExclusionValues(fields.value, index);
+}
+
 export function validateExclusions(exclusions: unknown): ExclusionValidationResult {
   if (!Array.isArray(exclusions)) {
     return refuse(
@@ -374,86 +635,11 @@ export function validateExclusions(exclusions: unknown): ExclusionValidationResu
   }
   const entries: ParityExclusion[] = [];
   for (let i = 0; i < exclusions.length; i++) {
-    if (!(i in exclusions)) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion list has a hole at index ${i}.`,
-      );
+    const entry = validateExclusionEntry(exclusions, i);
+    if (!entry.ok) {
+      return entry;
     }
-    // Inspect the descriptor, never invoke a getter.
-    const slot = Object.getOwnPropertyDescriptor(exclusions, i);
-    if (!slot || slot.get !== undefined) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion at index ${i} is missing or served by a getter.`,
-      );
-    }
-    const entry: unknown = slot.value;
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion at index ${i} is not a plain object.`,
-      );
-    }
-    const keys = Object.getOwnPropertyNames(entry);
-    if (keys.some((key) => POLLUTING_KEYS.has(key))) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion at index ${i} carries a prototype-polluting key.`,
-      );
-    }
-    const values: Record<string, string> = {};
-    for (const field of ["method", "pattern", "reason"] as const) {
-      const descriptor = Object.getOwnPropertyDescriptor(entry, field);
-      if (!descriptor || descriptor.get !== undefined) {
-        return refuse(
-          "invalid-exclusions",
-          `Exclusion at index ${i} is missing the "${field}" field or serves it through a getter.`,
-        );
-      }
-      if (typeof descriptor.value !== "string") {
-        return refuse(
-          "invalid-exclusions",
-          `Exclusion at index ${i} has a non-string "${field}" field.`,
-        );
-      }
-      values[field] = descriptor.value;
-    }
-    if (!HTTP_METHODS.has(values.method)) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion at index ${i} has an unsupported method "${values.method}".`,
-      );
-    }
-    if (values.reason.trim().length === 0) {
-      return refuse(
-        "empty-reason",
-        `Exclusion ${values.method} ${values.pattern} has an empty reason.`,
-      );
-    }
-    let normalizedPattern: string | null;
-    try {
-      normalizedPattern = normalizeRoutePattern(values.pattern);
-    } catch (error) {
-      if (error instanceof PathRefusalError) {
-        return refuse(
-          "invalid-exclusions",
-          `Exclusion at index ${i} has a refused pattern: ${error.message}`,
-        );
-      }
-      throw error;
-    }
-    if (normalizedPattern === null) {
-      return refuse(
-        "invalid-exclusions",
-        `Exclusion at index ${i} has a pattern that is not a /v1/ path.`,
-      );
-    }
-    entries.push({
-      method: values.method,
-      pattern: values.pattern,
-      reason: values.reason,
-    });
+    entries.push(entry.value);
   }
   return { ok: true, entries };
 }
@@ -542,41 +728,47 @@ function ruleKey(method: string, pattern: string): string {
  * by a registered MCP tool), an uncovered message/operate route, and an
  * exhausted match budget.
  */
-export function checkRouteParity(
-  rules: readonly ParsedRouteRule[],
-  toolRoutes: readonly RouteKey[],
-  exclusions: unknown,
-): ParityCheckResult {
-  if (!Array.isArray(rules) || rules.length === 0 || rules.length > MAX_RULES) {
-    return refuse(
-      "invalid-rules",
-      "Rules must be a non-empty array bounded by MAX_RULES.",
-    );
-  }
+/** Named predicate for a `[method, pattern, scope]` record shape. */
+function isValidRuleShape(rule: unknown): rule is ParsedRouteRule {
+  return (
+    typeof rule === "object" &&
+    rule !== null &&
+    typeof (rule as ParsedRouteRule).method === "string" &&
+    typeof (rule as ParsedRouteRule).pattern === "string" &&
+    typeof (rule as ParsedRouteRule).scope === "string"
+  );
+}
+
+/** Named predicate for a `{method, path}` record shape. */
+function isValidRouteKeyShape(route: unknown): route is RouteKey {
+  return (
+    typeof route === "object" &&
+    route !== null &&
+    typeof (route as RouteKey).method === "string" &&
+    typeof (route as RouteKey).path === "string"
+  );
+}
+
+/** Validate every rules entry, refusing holes and malformed records. */
+function validateRulesArray(rules: readonly unknown[]): ParityRefusal | null {
   for (let i = 0; i < rules.length; i++) {
     if (!(i in rules)) {
       return refuse("invalid-rules", `Rules has a hole at index ${i}.`);
     }
-    const rule: unknown = rules[i];
-    if (
-      typeof rule !== "object" ||
-      rule === null ||
-      typeof (rule as ParsedRouteRule).method !== "string" ||
-      typeof (rule as ParsedRouteRule).pattern !== "string" ||
-      typeof (rule as ParsedRouteRule).scope !== "string"
-    ) {
+    if (!isValidRuleShape(rules[i])) {
       return refuse(
         "invalid-rules",
         `Rule at index ${i} is not a [method, pattern, scope] triple.`,
       );
     }
   }
-  if (!Array.isArray(toolRoutes) || toolRoutes.length > MAX_RULES) {
-    return refuse(
-      "invalid-tool-routes",
-      "Tool routes must be an array bounded by MAX_RULES.",
-    );
-  }
+  return null;
+}
+
+/** Validate every tool-route entry, refusing holes and malformed records. */
+function validateToolRoutesArray(
+  toolRoutes: readonly unknown[],
+): ParityRefusal | null {
   for (let i = 0; i < toolRoutes.length; i++) {
     if (!(i in toolRoutes)) {
       return refuse(
@@ -584,68 +776,61 @@ export function checkRouteParity(
         `Tool routes has a hole at index ${i}.`,
       );
     }
-    const route: unknown = toolRoutes[i];
-    if (
-      typeof route !== "object" ||
-      route === null ||
-      typeof (route as RouteKey).method !== "string" ||
-      typeof (route as RouteKey).path !== "string"
-    ) {
+    if (!isValidRouteKeyShape(toolRoutes[i])) {
       return refuse(
         "invalid-tool-routes",
         `Tool route at index ${i} is not a {method, path} pair.`,
       );
     }
   }
+  return null;
+}
 
-  const mutationRules = rules.filter(
-    (rule) => rule.scope === "message" || rule.scope === "operate",
-  );
-  const mutationPatterns = new Set(
-    mutationRules.map((rule) =>
-      ruleKey(rule.method, normalizeRoutePattern(rule.pattern) ?? rule.pattern),
-    ),
-  );
-
-  // Which message/operate patterns does the live tool surface already reach?
-  // The trie stores the NORMALIZED pattern (`:param` form) so a concrete tool
-  // path that matches a parameterized rule yields exactly the same key the
-  // mutationPatterns set and the exclusion keys use — a raw `:id` pattern
-  // stored here would never equal a normalized `:param` key.
-  const trie = newTrieNode();
-  for (const rule of mutationRules) {
-    insertPattern(
-      trie,
-      rule.method.toUpperCase(),
-      normalizeRoutePattern(rule.pattern) ?? rule.pattern,
-    );
+/** Normalize one tool route path into its refusal-typed step result. */
+function normalizeToolRoutePath(route: RouteKey): PhaseStep<string> {
+  try {
+    const normalizedPath = normalizeRoutePattern(route.path);
+    if (normalizedPath === null) {
+      return refuse(
+        "invalid-tool-routes",
+        `Tool route ${route.method} ${route.path} is not a /v1/ path.`,
+      );
+    }
+    return { ok: true, value: normalizedPath };
+  } catch (error) {
+    if (error instanceof PathRefusalError) {
+      return refuse(
+        "invalid-tool-routes",
+        `Tool route ${route.method} ${route.path} is refused: ${error.message}`,
+      );
+    }
+    throw error;
   }
+}
+
+/**
+ * Which message/operate patterns does the live tool surface already reach?
+ * The trie stores the NORMALIZED pattern (`:param` form) so a concrete tool
+ * path that matches a parameterized rule yields exactly the same key the
+ * mutationPatterns set and the exclusion keys use — a raw `:id` pattern
+ * stored here would never equal a normalized `:param` key.
+ */
+function collectCoveredPatterns(
+  trie: TrieNode,
+  toolRoutes: readonly RouteKey[],
+): PhaseStep<ReadonlySet<string>> {
   const covered = new Set<string>();
   const budget = { steps: 0 };
   try {
     for (const route of toolRoutes) {
-      let normalizedPath: string | null;
-      try {
-        normalizedPath = normalizeRoutePattern(route.path);
-      } catch (error) {
-        if (error instanceof PathRefusalError) {
-          return refuse(
-            "invalid-tool-routes",
-            `Tool route ${route.method} ${route.path} is refused: ${error.message}`,
-          );
-        }
-        throw error;
-      }
-      if (normalizedPath === null) {
-        return refuse(
-          "invalid-tool-routes",
-          `Tool route ${route.method} ${route.path} is not a /v1/ path.`,
-        );
+      const normalized = normalizeToolRoutePath(route);
+      if (!normalized.ok) {
+        return normalized;
       }
       const matched = new Set<string>();
       collectMatches(
         trie,
-        normalizedPath.split("/").filter((segment) => segment !== ""),
+        normalized.value.split("/").filter((segment) => segment !== ""),
         0,
         route.method.toUpperCase(),
         matched,
@@ -661,13 +846,17 @@ export function checkRouteParity(
     }
     throw error;
   }
+  return { ok: true, value: covered };
+}
 
-  const validated = validateExclusions(exclusions);
-  if (!validated.ok) {
-    return validated;
-  }
+/** Validate the exclusions against the mutation patterns and coverage. */
+function collectExcludedKeys(
+  entries: readonly ParityExclusion[],
+  mutationPatterns: ReadonlySet<string>,
+  covered: ReadonlySet<string>,
+): PhaseStep<ReadonlySet<string>> {
   const excluded = new Set<string>();
-  for (const entry of validated.entries) {
+  for (const entry of entries) {
     const normalizedPattern = normalizeRoutePattern(entry.pattern);
     if (normalizedPattern === null) {
       return refuse(
@@ -690,7 +879,15 @@ export function checkRouteParity(
     }
     excluded.add(key);
   }
+  return { ok: true, value: excluded };
+}
 
+/** Return the missing-parity refusal for the first uncovered rule, if any. */
+function findUncoveredRule(
+  mutationRules: readonly ParsedRouteRule[],
+  covered: ReadonlySet<string>,
+  excluded: ReadonlySet<string>,
+): ParityRefusal | null {
   for (const rule of mutationRules) {
     const key = ruleKey(
       rule.method,
@@ -702,6 +899,75 @@ export function checkRouteParity(
         `Missing MCP parity for ${rule.method.toUpperCase()} ${rule.pattern}: add an MCP tool or an exclusion with a reason`,
       );
     }
+  }
+  return null;
+}
+
+export function checkRouteParity(
+  rules: readonly ParsedRouteRule[],
+  toolRoutes: readonly RouteKey[],
+  exclusions: unknown,
+): ParityCheckResult {
+  if (!Array.isArray(rules) || rules.length === 0 || rules.length > MAX_RULES) {
+    return refuse(
+      "invalid-rules",
+      "Rules must be a non-empty array bounded by MAX_RULES.",
+    );
+  }
+  const ruleRefusal = validateRulesArray(rules);
+  if (ruleRefusal !== null) {
+    return ruleRefusal;
+  }
+  if (!Array.isArray(toolRoutes) || toolRoutes.length > MAX_RULES) {
+    return refuse(
+      "invalid-tool-routes",
+      "Tool routes must be an array bounded by MAX_RULES.",
+    );
+  }
+  const toolRouteRefusal = validateToolRoutesArray(toolRoutes);
+  if (toolRouteRefusal !== null) {
+    return toolRouteRefusal;
+  }
+
+  const mutationRules = rules.filter(
+    (rule) => rule.scope === "message" || rule.scope === "operate",
+  );
+  const mutationPatterns = new Set(
+    mutationRules.map((rule) =>
+      ruleKey(rule.method, normalizeRoutePattern(rule.pattern) ?? rule.pattern),
+    ),
+  );
+
+  const trie = newTrieNode();
+  for (const rule of mutationRules) {
+    insertPattern(
+      trie,
+      rule.method.toUpperCase(),
+      normalizeRoutePattern(rule.pattern) ?? rule.pattern,
+    );
+  }
+  const coveredStep = collectCoveredPatterns(trie, toolRoutes);
+  if (!coveredStep.ok) {
+    return coveredStep;
+  }
+  const covered = coveredStep.value;
+
+  const validated = validateExclusions(exclusions);
+  if (!validated.ok) {
+    return validated;
+  }
+  const excludedStep = collectExcludedKeys(
+    validated.entries,
+    mutationPatterns,
+    covered,
+  );
+  if (!excludedStep.ok) {
+    return excludedStep;
+  }
+
+  const missing = findUncoveredRule(mutationRules, covered, excludedStep.value);
+  if (missing !== null) {
+    return missing;
   }
   return { ok: true };
 }
