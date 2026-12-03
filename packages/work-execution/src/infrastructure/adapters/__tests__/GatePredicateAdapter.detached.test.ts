@@ -155,20 +155,39 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     expect(() => readFileSync(ran)).toThrow();
   });
 
-  it('an unjournalled restart of the same run re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
+  it('an unjournalled restart of the same run in a NEW process re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
     const counter = join(worktree, 'starts');
     const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
-    const subject = adapter();
-    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    const first = await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(first.outcome).toBe('pending');
-    // The journal record was lost: the next call carries no knownJobs.
-    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    // The journal record was lost and the process restarted: the next call carries no knownJobs and the
+    // retained key is gone, so the key is new and the finished result cannot authenticate.
+    const restarted = adapter();
+    const second = await restarted.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(second.outcome).toBe('pending');
     await sleep(1800);
-    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
+    const done = await restarted.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'unknown' });
+    }
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 20_000);
+
+  it('a job record that failed to journal is reused from this process: the next call keeps the same key and the result authenticates', async () => {
+    const counter = join(worktree, 'starts');
+    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const subject = adapter();
+    const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
+    const firstJobs = jobsOf(first);
+    // The journal append failed: the next call carries no knownJobs.
+    const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
+    expect(jobsOf(second)[0]?.key).toBe(firstJobs[0]?.key);
+    await sleep(1800);
+    const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-retained' }));
+    expect(done.outcome).toBe('evaluated');
+    if (done.outcome === 'evaluated') {
+      expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
     }
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
   }, 20_000);

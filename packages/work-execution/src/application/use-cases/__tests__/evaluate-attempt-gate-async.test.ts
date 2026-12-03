@@ -155,6 +155,7 @@ function useCaseOver(
 }
 
 const REQUEST = { attemptId: 'attempt-1', candidateHeadSha: HEAD, allowPending: true as const };
+const reasonOf = (result: { readonly verdict: string; readonly reason?: string }): string => result.reason ?? '';
 const isResult = (entry: ActionJournalEntryRecord): boolean => /:accept:[0-9a-f]+:[1-9]\d*$/.test(entry.id);
 
 describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
@@ -301,13 +302,19 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(gate.requests[0]?.jobKey).toBeUndefined();
   });
 
-  it('propagates a non-duplicate failure appending a gate job record instead of treating it as already journalled', async () => {
+  it('a non-duplicate failure appending a gate job record is not success: the gate stays pending, nothing throws, and the next pass journals it', async () => {
     const journal = new Journal();
     journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
-    const useCase = useCaseOver(journal, new ScriptedGate(1));
+    const useCase = useCaseOver(journal, new ScriptedGate(2));
 
-    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('File lock timeout');
+    const first = await useCase.evaluateAttemptGate(REQUEST);
+    expect(first.verdict).toBe('pending');
+    expect(reasonOf(first)).toContain('not journalled');
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(0);
+
+    journal.failJobAppendWith = null;
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
   });
 
   it('still swallows a duplicate-entry failure appending a gate job record (an earlier poll already journalled it)', async () => {
@@ -320,15 +327,26 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
   });
 
-  it('propagates an ordinary Error whose message merely resembles a duplicate-entry error (matching is by type)', async () => {
+  it('an ordinary Error whose message merely resembles a duplicate-entry error is not swallowed (matching is by type): later records are not appended', async () => {
+    const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs };
+      },
+    };
     const journal = new Journal();
     journal.failJobAppendWith = new Error('Duplicate journal entry id: look-alike');
-    const useCase = useCaseOver(journal, new ScriptedGate(1));
+    let attempts = 0;
+    journal.onJobAppend = () => {
+      attempts += 1;
+    };
+    const useCase = useCaseOver(journal, gate);
 
-    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('Duplicate journal entry id: look-alike');
+    expect(reasonOf(await useCase.evaluateAttemptGate(REQUEST))).toContain('not journalled');
+    expect(attempts).toBe(1);
   });
 
-  it('bounds a batch of three job-record appends by one shared budget and propagates the timeout', async () => {
+  it('bounds a batch of three job-record appends by one shared budget; a timeout leaves the gate pending, not thrown', async () => {
     const jobs = ['1', '2', '3'].map((n) => ({ ...JOB, jobRef: n.repeat(24) + '-c' + n }));
     const gate: GatePredicatePort = {
       async evaluateGatePredicates() {
@@ -347,7 +365,7 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     };
     const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
 
-    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('File lock timeout');
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
     expect(given).toEqual([120_000]);
     expect(clockMs).toBeLessThanOrEqual(120_000);
   });
@@ -369,7 +387,9 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     };
     const useCase = useCaseOver(journal, gate, { nowMs: () => clockMs });
 
-    await expect(useCase.evaluateAttemptGate(REQUEST)).rejects.toThrow('budget spent');
+    const verdict = await useCase.evaluateAttemptGate(REQUEST);
+    expect(verdict.verdict).toBe('pending');
+    expect(reasonOf(verdict)).toContain('budget spent');
     expect(given).toEqual([120_000, 50_000]);
   });
 

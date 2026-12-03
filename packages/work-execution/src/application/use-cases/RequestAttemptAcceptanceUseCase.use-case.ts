@@ -1380,8 +1380,8 @@ export class RequestAttemptAcceptanceUseCase
           lastMs = tickMs;
           const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
           if (remainingMs <= 0) {
-            // The whole batch shares one budget inside the conductor lease: stop and let the next pass retry.
-            throw new Error('Gate job record append budget spent; the next pass retries');
+            // The whole batch shares one budget inside the conductor lease: stop; the next pass re-polls.
+            return { verdict: 'pending', reason: 'gate job records not journalled (append budget spent) for head ' + candidateHeadSha };
           }
           try {
             await journal.appendJournalEntry({
@@ -1396,10 +1396,11 @@ export class RequestAttemptAcceptanceUseCase
               detail: record.detail,
             }, { lockTimeoutMs: remainingMs });
           } catch (error: unknown) {
-            // Already journalled by an earlier poll of the same job. Any other failure
-            // (for example a lock timeout) must propagate so the pass fails and retries.
+            // Already journalled by an earlier poll of the same job. Any other failure (for example a
+            // lock timeout) is not success, and must not end the pass for every run: this gate stays
+            // pending, the remaining records are not appended, and the next pass re-polls.
             if (!(error instanceof DuplicateJournalEntryError)) {
-              throw error;
+              return { verdict: 'pending', reason: 'gate job record not journalled for head ' + candidateHeadSha };
             }
           }
         }
