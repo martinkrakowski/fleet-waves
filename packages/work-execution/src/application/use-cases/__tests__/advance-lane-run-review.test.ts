@@ -2071,6 +2071,35 @@ describe('review cause codes reach the run journal (RV2)', () => {
       expect(models).toHaveLength(LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS);
     });
 
+    it('a seat pinned by a recorded fail stays pinned through an unavailable result (same seat, no fall-through)', () => {
+      const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+      const mint = makeUlidMinter();
+      const failedKey = reviewKey('code-review', 1, HEAD12_A);
+      const busyKey = reviewKey('code-review', 1, HEAD12_B);
+      const entries = [
+        laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, failedKey, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, failedKey, 'completed', 'review-failed', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, busyKey, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, busyKey, 'completed', 'seat-busy', NOW, 'seat-busy'),
+      ];
+      const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    });
+
+    it('a payload over the transport cap (transport-failed) is a refusal that never falls through', () => {
+      const ctx = { deps: { sameModelFamily: (left: string, right: string) => left === right } } as unknown as AdvanceStepContext;
+      const mint = makeUlidMinter();
+      const key = reviewKey('code-review', 0, HEAD12_A);
+      const entries = [
+        laneRunConductEntry(mint(), RUN_ID, 'code-review', NOW),
+        laneRunIntentEntry(mint(), RUN_ID, key, null, NOW),
+        laneRunResultEntry(mint(), RUN_ID, key, 'completed', 'review-no-receipt', NOW, 'transport-failed'),
+      ];
+      const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_A, [collectedAttempt()]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    });
+
     it('a review verdict (failed) never falls through to another seat', async () => {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
       await conduct(harness, 'brief-check', NOW);

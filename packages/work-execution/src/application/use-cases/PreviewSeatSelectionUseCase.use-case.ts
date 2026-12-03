@@ -314,7 +314,7 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
 
     // Review and pre-merge honour the pin first (§3.5.7): a pinned seat is the
     // answer unless it is unavailable or (RM2) spent at this head.
-    if (request.role === 'review' && pin !== null && !exhaustedSeatIndexes.has(pin.seatIndex)) {
+    if (request.role === 'review' && pin !== null && !spentSeatIndexes.has(pin.seatIndex)) {
       const seat = seats[pin.seatIndex];
       const unavailableNow =
         seat === undefined ||

@@ -408,11 +408,11 @@ export function laneReviewSeatOf(input: {
     laneRunReviewSeatAvailability(input.entries, input.runId, input.kind, input.head12).excludedSeatIndexes,
   );
   const withUnavailable = new Set([...spent, ...unavailable]);
-  const first = reviewSeatChoice(input, withUnavailable);
+  const first = reviewSeatChoice(input, withUnavailable, spent);
   if (first.ok || unavailable.size === 0) {
     return first;
   }
-  return reviewSeatChoice(input, spent);
+  return reviewSeatChoice(input, spent, spent);
 }
 
 function reviewSeatChoice(
@@ -426,9 +426,13 @@ function reviewSeatChoice(
     readonly sameFamily?: SameModelFamily;
   },
   exhausted: ReadonlySet<number>,
+  spent: ReadonlySet<number>,
 ): LaneRunSeatFact {
+  // PF7: a seat pinned by a recorded FAIL (D10) stays pinned through unavailability:
+  // the same seat is retried with backoff and the run parks, never moving the
+  // re-review to another seat. Only an RM2-spent seat (`spent`) yields the pin.
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, input.kind);
-  if (pinned !== null && !exhausted.has(pinned)) {
+  if (pinned !== null && !spent.has(pinned)) {
     return pinned < input.plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
   }
   const sameFamily = input.sameFamily;

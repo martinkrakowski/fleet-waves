@@ -107,7 +107,7 @@ export function laneRunReviewIntentIgnored(
  * set: falling through on those would be shopping for a reviewer.
  */
 export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_DETAILS: ReadonlySet<string> = new Set([
-  'seat-busy', 'transport', 'timeout', 'transport-failed', 'transport-missing', 'seat-none',
+  'seat-busy', 'transport', 'timeout', 'transport-missing', 'seat-none',
 ]);
 
 /** Unavailable results one seat may give at one head before the next seat is tried (PF7). */

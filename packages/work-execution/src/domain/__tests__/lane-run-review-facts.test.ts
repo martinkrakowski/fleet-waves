@@ -173,6 +173,7 @@ describe('laneRunReviewFact', () => {
 describe('laneRunReviewSeatAvailability (PF7)', () => {
   const key0 = reviewKey('brief-check', { seatIndex: 0, head12: HEAD });
   const key1 = reviewKey('brief-check', { seatIndex: 1, head12: HEAD });
+  const key2 = reviewKey('brief-check', { seatIndex: 2, head12: HEAD });
   const none = { unavailableBySeat: [], excludedSeatIndexes: [] };
   const withDetail = (key: string, reason: LaneRunResultReasonCode, detail: string | null): LaneRunJournalEntryRecord =>
     laneRunResultEntry(nextEntryId(), RUN_ID, key, 'completed', reason, NOW, detail);
@@ -189,6 +190,7 @@ describe('laneRunReviewSeatAvailability (PF7)', () => {
     const entries = [
       intent(key0), withDetail(key0, 'review-no-receipt', 'timeout'),
       intent(key1), withDetail(key1, 'review-no-receipt', 'not-read-only'),
+      intent(key2), withDetail(key2, 'review-no-receipt', 'transport-failed'),
     ];
     expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).excludedSeatIndexes).toEqual([0]);
     for (const reason of ['review-failed', 'review-passed', 'review-unknown', 'review-refused'] as const) {
