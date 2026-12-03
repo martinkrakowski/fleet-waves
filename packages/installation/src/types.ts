@@ -512,6 +512,12 @@ export interface SentinelInvariantsPolicy {
   readonly seatMinSample?: number;
   /** Minutes of gating before a missing job counts as stalled in INV1 (default 2). */
   readonly missingJobGraceMinutes?: number;
+  /** INV11: the median pass duration in seconds above which the check fails (default 120). */
+  readonly slowPassP50Seconds?: number;
+  /** INV11: any single pass longer than this many seconds fails the check (default 900). */
+  readonly slowPassMaxSeconds?: number;
+  /** INV11: how many of the most recent passes the check reads (default 10). */
+  readonly slowPassWindow?: number;
   /** Consecutive sentinel runs one check may stay `unknown` before it is reported as blind (default 6). */
   readonly blindAfterRuns?: number;
   /** Minutes the Lane Doctor stays quiet about a check whose evidence digest is unchanged (default 360, 30 to 1440). */
@@ -530,6 +536,9 @@ export interface ResolvedSentinelInvariantsPolicy {
   readonly driverLeaseLapseMinutes: number;
   readonly seatMinSample: number;
   readonly missingJobGraceMinutes: number;
+  readonly slowPassP50Seconds: number;
+  readonly slowPassMaxSeconds: number;
+  readonly slowPassWindow: number;
   readonly blindAfterRuns: number;
   readonly doctorUnchangedDebounceMinutes: number;
 }

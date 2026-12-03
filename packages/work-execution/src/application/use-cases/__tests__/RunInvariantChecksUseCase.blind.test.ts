@@ -18,6 +18,7 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     driverLease: { present: true, lapsed: false, activeRuns: 1 },
     haltMarker: { state: 'clear' },
     journalIntegrity: { corruptCount: 0 },
+    passTimings: [{ durationMs: 20000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 21000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 22000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }],
   };
 }
 

@@ -157,7 +157,9 @@ class ScriptedExecutor implements CommandExecutorPort {
       }
       return reply(out + 'END\n');
     }
-    const [want, ...names] = args;
+    // The host round names the worktree it reads `node --version` in right after the node flag.
+    const [want, round, ...names] = args;
+    expect(round).toBe(WORKTREE);
     let out = '';
     if (want === 'node') {
       out += failing('node --version') ? record('NV', 1, '') : record('NV', 0, (this.versions['node'] ?? '') + '\n');

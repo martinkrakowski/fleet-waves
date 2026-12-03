@@ -2779,7 +2779,7 @@ function parseConductorArchive(
       excludeProjects = [...raw];
     } else {
       errors.push(
-        'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates)',
+        'policy.conductor.reaper.archive.excludeProjects: must be an array of project ids (letters, digits, ".", "_", "-"; at most 64 characters; no duplicates; at most 256 ids)',
       );
     }
   }

@@ -702,10 +702,14 @@ export function isArchiveDestination(value: unknown): value is string {
   );
 }
 
-/** The bundle project-id rule (the use case's own PROJECT_ID): an array of distinct ids. */
+/** The most project ids `excludeProjects` may list (a bound on the setting, far above any real installation). */
+export const ARCHIVE_EXCLUDE_PROJECTS_MAX = 256;
+
+/** The bundle project-id rule (the use case's own PROJECT_ID): an array of at most 256 distinct ids. */
 export function isArchiveProjectIdList(value: unknown): value is readonly string[] {
   return (
     Array.isArray(value) &&
+    value.length <= ARCHIVE_EXCLUDE_PROJECTS_MAX &&
     value.every((id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) &&
     new Set(value).size === value.length
   );
@@ -808,7 +812,7 @@ function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePol
   if (Object.hasOwn(value, 'retentionDays') && retentionDays === undefined) {
     return undefined;
   }
-  let excludeProjects: readonly string[] = [];
+  let excludeProjects: readonly string[] = Object.freeze([]);
   if (Object.hasOwn(value, 'excludeProjects')) {
     const raw = readOwnDataProperty(value, 'excludeProjects');
     if (!isArchiveProjectIdList(raw)) {
@@ -1829,6 +1833,9 @@ export const SENTINEL_INVARIANTS_BOUNDS = Object.freeze({
   driverLeaseLapseMinutes: Object.freeze({ min: 1, max: 1440 }),
   seatMinSample: Object.freeze({ min: 1, max: 1000 }),
   missingJobGraceMinutes: Object.freeze({ min: 0, max: 60 }),
+  slowPassP50Seconds: Object.freeze({ min: 1, max: 86_400 }),
+  slowPassMaxSeconds: Object.freeze({ min: 1, max: 86_400 }),
+  slowPassWindow: Object.freeze({ min: 1, max: 32 }),
   blindAfterRuns: Object.freeze({ min: 2, max: 64 }),
   doctorUnchangedDebounceMinutes: Object.freeze({ min: 30, max: 1440 }),
   minFreeDiskGiB: Object.freeze({ min: 0, max: 1_000_000 }),
@@ -1849,6 +1856,9 @@ export const DEFAULT_SENTINEL_INVARIANTS_POLICY: ResolvedSentinelInvariantsPolic
   driverLeaseLapseMinutes: 15,
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
+  slowPassP50Seconds: 120,
+  slowPassMaxSeconds: 900,
+  slowPassWindow: 10,
   blindAfterRuns: 6,
   doctorUnchangedDebounceMinutes: 360,
 });
@@ -1927,6 +1937,9 @@ function readSentinelInvariantsBlock(value: unknown): SentinelInvariantsPolicy |
     'driverLeaseLapseMinutes',
     'seatMinSample',
     'missingJobGraceMinutes',
+    'slowPassP50Seconds',
+    'slowPassMaxSeconds',
+    'slowPassWindow',
     'blindAfterRuns',
     'doctorUnchangedDebounceMinutes',
   ] as const;
@@ -2029,6 +2042,9 @@ export function resolveSentinelPolicy(policy: unknown): ResolvedSentinelPolicy {
         driverLeaseLapseMinutes: block.driverLeaseLapseMinutes ?? defaults.driverLeaseLapseMinutes,
         seatMinSample: block.seatMinSample ?? defaults.seatMinSample,
         missingJobGraceMinutes: block.missingJobGraceMinutes ?? defaults.missingJobGraceMinutes,
+        slowPassP50Seconds: block.slowPassP50Seconds ?? defaults.slowPassP50Seconds,
+        slowPassMaxSeconds: block.slowPassMaxSeconds ?? defaults.slowPassMaxSeconds,
+        slowPassWindow: block.slowPassWindow ?? defaults.slowPassWindow,
         blindAfterRuns: block.blindAfterRuns ?? defaults.blindAfterRuns,
         doctorUnchangedDebounceMinutes: block.doctorUnchangedDebounceMinutes ?? defaults.doctorUnchangedDebounceMinutes,
       }),
