@@ -92,6 +92,30 @@ describe('DetachedGateJobs.readStatuses against a real shell', () => {
     });
   });
 
+  it('reports DIED, never RUNNING, when the process answers kill -0 but its /proc cmdline is unreadable', async () => {
+    const hash = gateJobKeyHash('run-opaque');
+    const now = Math.floor(Date.now() / 1000);
+    const start = now - 100;
+    const deadline = now + 300;
+    // pid `-1` passes `kill -0` (the caller may signal) while `/proc/-1/cmdline` does not
+    // exist, so alive() cannot confirm the job directory there. The batch must not report
+    // RUNNING on an unverified cmdline: it reports DIED and the caller falls through to the
+    // per-job poll, which alone decides.
+    job(root, `${hash}-c0`, `${start} ${deadline} ${RUN_A}\n`, { pid: '-1\n' });
+    const batch = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    expect(batch.statuses.get(`${hash}-c0`)).toEqual({
+      jobRef: `${hash}-c0`,
+      state: 'DIED',
+      startSec: start,
+      deadlineSec: deadline,
+      exitCode: null,
+      endedSec: null,
+      mac: null,
+    });
+  });
+
   it('never changes the job directories', async () => {
     const hash = gateJobKeyHash('run-readonly');
     const deadline = Math.floor(Date.now() / 1000) + 300;

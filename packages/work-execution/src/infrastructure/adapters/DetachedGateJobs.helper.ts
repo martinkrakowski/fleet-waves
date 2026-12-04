@@ -164,6 +164,9 @@ done`;
  * is readable, then `END <n>`. It signals nothing (the `kill -0` liveness probe only), writes nothing and
  * never verifies a MAC; the caller keeps the per-job authenticated `poll`. A 1025th job emits a malformed
  * sentinel line and no `END`, so the whole batch is refused instead of being silently cut at 1024.
+ *
+ * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
+ * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
  */
 const STATUS_SCRIPT = String.raw`root=$1; shift
 if [ -z "$root" ]; then
@@ -176,7 +179,7 @@ alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
-  return 0
+  return 1
 }
 n=0
 for prefix in "$@"; do
