@@ -1004,8 +1004,10 @@ const NORMALIZED_COLLECT_REFUSAL_REASONS: readonly string[] = [
 
 /**
  * True when the run's latest final step-key result is a `collect` refusal at `round` whose reason code is one
- * of the three that normalize the worktree before they are journalled (SN1 / CB8), so a fix round may start
- * from the clean tree. Any other entry, round or reason reads false. Pure; never throws.
+ * of the three that claim the worktree was normalized (SN1 / CB8). This is the journal's claim only: the
+ * collect gate's cleanup is best-effort and can return early or fail after the refusal was journalled, so the
+ * facts gatherer must confirm the claim with a clean-worktree inspection before the decider may route the run
+ * into a fix round. Any other entry, round or reason reads false. Pure; never throws.
  */
 export function laneRunCollectRefusalNormalized(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): boolean {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {

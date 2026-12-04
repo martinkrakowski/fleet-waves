@@ -299,9 +299,21 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     (gateLatestRound === null || gateLatestRound < attempt.round) &&
     latest !== null &&
     latest.artifacts !== null;
-  const worktreeCleanForReGate = reGateCandidate && latest !== null
+  // The journal's normalized-collect-refusal claim (SN1 / CB8). The claim is
+  // not proof: the collect gate's cleanup is best-effort and can return early
+  // or fail after the refusal was journalled, so the worktree read below must
+  // confirm it before the decider may route the run into `fixing`.
+  const collectRefusalNormalizedClaimed = laneRunCollectRefusalNormalized(entries, record.runId, record.round);
+  const collectRefusalWorktreeCandidate =
+    collectRefusalNormalizedClaimed && (state === 'collecting' || state === 'fixing') && latest !== null;
+  // The worktree read is made exactly once, only for a collecting fix round the
+  // gate drove at an unchanged head that has not already been re-gated this
+  // round and only when the attempt has collected artifacts to gate, or for a
+  // claimed normalized collect refusal whose worktree cleanliness is unproven.
+  const worktreeCleanRead = (reGateCandidate || collectRefusalWorktreeCandidate) && latest !== null
     ? await worktreeCleanForReGateOf(ctx, latest)
     : false;
+  const worktreeCleanForReGate = reGateCandidate && worktreeCleanRead;
 
   const facts: LaneRunFacts = {
     state,
@@ -347,7 +359,9 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
-    collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
+    // The journal claim only counts once the worktree read above proved the
+    // tree clean; a failed or skipped cleanup reads false and the run parks.
+    collectRefusalNormalized: collectRefusalNormalizedClaimed && worktreeCleanRead,
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
@@ -364,7 +378,9 @@ function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunReque
  * untracked paths — read through the `worktreeInspect` port. Fail closed:
  * an unwired port, a legacy attempt with no recorded host, a throwing read,
  * a non-object answer, or a non-array or non-empty path list all read dirty,
- * so a re-gate never fires on a guess.
+ * so a re-gate never fires on a guess. The same read backs the normalized
+ * collect-refusal fact: the collect gate's cleanup is best-effort, so its
+ * journalled claim is only believed over a verified clean tree.
  */
 async function worktreeCleanForReGateOf(
   ctx: AdvanceStepContext,
@@ -454,7 +470,12 @@ export function refreshGatheredJournalFacts(
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
-      collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
+      // Synchronous: no port is called here, so the journal claim can never
+      // exceed what the gather's worktree read proved — a claim that was not
+      // confirmed at gather time stays false until the next pass re-gathers.
+      collectRefusalNormalized:
+        laneRunCollectRefusalNormalized(entries, record.runId, record.round) &&
+        gathered.facts.collectRefusalNormalized === true,
     },
   };
 }

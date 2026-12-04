@@ -569,7 +569,7 @@ export interface LaneRunFacts {
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
-  /** The latest refusal is a `collect` refusal whose worktree was normalized (SN1 / CB8) in this round; absent reads as false. */
+  /** The latest refusal is a `collect` refusal whose worktree the gatherer verified clean after the refusal (SN1 / CB8: the journal's claim alone is not proof — the cleanup is best-effort); absent reads as false. */
   readonly collectRefusalNormalized?: boolean;
   /** An unreadable door reads true; `policyGrant` per AM4a (K6). KS7b: the branch and the train belong to the merge queue. */
   readonly merge: { readonly oneWayDoor: boolean; readonly policyGrant: boolean };
@@ -1917,7 +1917,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     // G8 / G8b: a refused step parks; a refused prepare is never re-sent under its spent key.
     const stepOfState = (LANE_RUN_STEP_OF_STATE as Partial<Record<LaneRunStateValue, LaneRunKeyStep>>)[facts.state];
     if (facts.refusedStep !== null && stepOfState !== undefined && facts.refusedStep === stepOfState) {
-      // A normalized collect refusal (the worktree is clean) in round 1 or 2 goes to the next fix round.
+      // A normalized collect refusal — journalled claim AND a verified clean
+      // worktree — in round 1 or 2 goes to the next fix round.
       if (
         facts.state === 'collecting' &&
         facts.refusedStep === 'collect' &&

@@ -3274,6 +3274,19 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
     return stepKey({ round: 2, step: 'prepare', seatIndex: 0, attemptOrdinal: 3, head12: null });
   }
 
+  /**
+   * The normalized-collect-refusal route into `fixing` only fires over a
+   * verified clean worktree: the journal's reason code alone is not proof,
+   * because the collect gate's cleanup is best-effort. The inspection must
+   * report no uncommitted and no untracked paths; anything else fails closed
+   * to the `step-refused` park.
+   */
+  function inspectWorktreeAs(harness: Harness, answer: { readonly uncommittedPaths: readonly string[]; readonly untrackedPaths: readonly string[] }): void {
+    (harness.deps as { worktreeInspect?: unknown }).worktreeInspect = {
+      inspectWorktree: async () => answer,
+    };
+  }
+
   /** A round-1 run whose fix attempt ended and is being collected, with a recovery port that normalizes the worktree. */
   async function roundOneCollectingHarness(overrides: Record<string, unknown> = {}): Promise<Harness> {
     const prior = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
@@ -3336,6 +3349,7 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
     });
     expect(harness.collectRequests).toHaveLength(0);
 
+    inspectWorktreeAs(harness, { uncommittedPaths: [], untrackedPaths: [] });
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
 
@@ -3363,6 +3377,7 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
     });
     expect(applied.outcome).toBe('resumed');
 
+    inspectWorktreeAs(harness, { uncommittedPaths: [], untrackedPaths: [] });
     expect(await advance(harness, { nowIso: '2026-10-27T10:03:00.000Z' })).toEqual({ outcome: 'entered', state: 'fixing' });
     await advance(harness, { nowIso: '2026-10-27T10:04:00.000Z' });
     const entries = await harness.runJournal.listForRun(RUN_ID);
@@ -3379,6 +3394,50 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
       result: 'refused',
       reasonCode: 'edit-only-refused',
     });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(intentKeys(entries)).not.toContain(roundTwoPrepareKey());
+  });
+
+  it('a normalized collect refusal over a worktree the inspection reports dirty still parks step-refused/collect', async () => {
+    const harness = await roundOneCollectingHarness();
+    harness.setCommitAnswer({
+      outcome: 'refused',
+      reason: 'diff-findings',
+      findings: [{ path: 'packages/example/secret.txt', line: 3, rule: 'secret-shape' }],
+    });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'collect',
+      key: roundOneCollectKey(),
+      result: 'refused',
+      reasonCode: 'edit-only-diff-findings',
+    });
+
+    // The journal claims the worktree was normalized, but the inspection still
+    // finds edits: the cleanup is best-effort, so the run fails closed.
+    inspectWorktreeAs(harness, { uncommittedPaths: ['packages/example/leftover.txt'], untrackedPaths: [] });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(intentKeys(entries)).not.toContain(roundTwoPrepareKey());
+  });
+
+  it('a normalized collect refusal with no worktree inspection wired still parks step-refused/collect', async () => {
+    const harness = await roundOneCollectingHarness();
+    harness.setCommitAnswer({
+      outcome: 'refused',
+      reason: 'diff-findings',
+      findings: [{ path: 'packages/example/secret.txt', line: 3, rule: 'secret-shape' }],
+    });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'collect',
+      key: roundOneCollectKey(),
+      result: 'refused',
+      reasonCode: 'edit-only-diff-findings',
+    });
+
+    // No port, no proof: the journalled claim alone never enters a fix round.
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(intentKeys(entries)).not.toContain(roundTwoPrepareKey());
