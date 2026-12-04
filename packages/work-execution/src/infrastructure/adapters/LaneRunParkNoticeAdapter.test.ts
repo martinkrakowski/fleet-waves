@@ -160,6 +160,128 @@ describe('LaneRunParkNoticeAdapter', () => {
     });
   });
 
+  describe('recordPremergeWaitAttention', () => {
+    const HEAD_A = 'a'.repeat(40);
+    const HEAD_B = 'b'.repeat(40);
+    const WAIT_REQUEST = {
+      projectId: 'proj-1',
+      workOrderId: 'wo-7',
+      runId: 'run-42',
+      prNumber: 12,
+      headSha: HEAD_A,
+    } as const;
+
+    it('refuses as not-configured when unbound', async () => {
+      const adapter = new LaneRunParkNoticeAdapter();
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({
+        outcome: 'refused',
+        reason: 'not-configured',
+      });
+    });
+
+    it('raises conductor-premerge-wait naming run id, PR number, full head sha, and attest command', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+      const [body, actor] = recordAttentionItem.mock.calls[0]!;
+      expect(actor).toBe('conductor');
+      expect(body).toMatchObject({
+        projectId: 'proj-1',
+        kind: 'conductor-premerge-wait',
+        subject: { kind: 'run', ref: 'run-42' },
+        workOrderId: 'wo-7',
+      });
+      const summary = (body as { summary: string }).summary;
+      expect(summary.length).toBeLessThan(1024);
+      expect(summary).toMatch(/^[\x20-\x7e]+$/);
+      expect(summary).toContain('run-42');
+      expect(summary).toContain('PR #12');
+      expect(summary).toContain(HEAD_A);
+      expect(summary).toContain('fleet-v2 conductor premerge attest --run run-42 --yes');
+    });
+
+    it('names PR pending when no PR number is known', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      await adapter.recordPremergeWaitAttention({ ...WAIT_REQUEST, prNumber: null });
+      expect((recordAttentionItem.mock.calls[0]![0] as { summary: string }).summary).toContain('PR pending');
+    });
+
+    it('dedupes repeat calls at the same (projectId, runId, headSha) without calling recordAttentionItem again', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps a refreshed answer to exists and caches the head', async () => {
+      const recordAttentionItem = vi.fn(async () => ({ outcome: 'refreshed' }));
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('raises a new attention item when headSha changes for the same run', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      await adapter.recordPremergeWaitAttention(WAIT_REQUEST);
+      expect(await adapter.recordPremergeWaitAttention({ ...WAIT_REQUEST, headSha: HEAD_B })).toEqual({
+        outcome: 'recorded',
+      });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(2);
+      expect((recordAttentionItem.mock.calls[1]![0] as { summary: string }).summary).toContain(HEAD_B);
+    });
+
+    it('refuses invalid headSha or invalid prNumber with invalid-request without calling recordAttentionItem', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      const invalid = [
+        { ...WAIT_REQUEST, headSha: 'a'.repeat(12) },
+        { ...WAIT_REQUEST, headSha: 'A'.repeat(40) },
+        { ...WAIT_REQUEST, headSha: 'g'.repeat(40) },
+        { ...WAIT_REQUEST, prNumber: 0 },
+        { ...WAIT_REQUEST, prNumber: -3 },
+        { ...WAIT_REQUEST, prNumber: 1.5 },
+        { ...WAIT_REQUEST, prNumber: Number.NaN },
+      ];
+      for (const request of invalid) {
+        expect(await adapter.recordPremergeWaitAttention(request)).toEqual({
+          outcome: 'refused',
+          reason: 'invalid-request',
+        });
+      }
+      expect(recordAttentionItem).not.toHaveBeenCalled();
+    });
+
+    it('maps refused or throwing delegate to refused unreadable without caching in dedupe map', async () => {
+      const answers: Array<'throw' | unknown> = ['throw', { outcome: 'refused' }, 'garbage'];
+      const recordAttentionItem = vi.fn(async (_body: unknown, _actor: string): Promise<unknown> => {
+        const answer = answers.shift();
+        if (answer === 'throw') {
+          throw new Error('attention store unavailable');
+        }
+        if (answer === undefined) {
+          return { outcome: 'raised' };
+        }
+        return answer;
+      });
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({
+          outcome: 'refused',
+          reason: 'unreadable',
+        });
+      }
+      // None of the failures cached the head, so the next pass retries and records.
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(4);
+    });
+  });
+
   describe('askParkQuestion', () => {
     it('refuses as not-configured when unbound', async () => {
       const adapter = new LaneRunParkNoticeAdapter();

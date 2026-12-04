@@ -711,6 +711,7 @@ async function makeHarness(
               parkNoticeRequests.push(request);
               return { outcome: 'recorded', question: { questionId: 'q-park' } };
             },
+            recordPremergeWaitAttention: async () => ({ outcome: 'recorded' }),
             findParkQuestion: async () => ({ outcome: 'not-found' }),
           },
         }

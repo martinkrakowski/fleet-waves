@@ -33,6 +33,7 @@ import type {
 } from '../../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../../ports/out/ReviewRequestPort.out-port.js';
 import type { PremergeMode } from '../../../../domain/lane-run-transitions.js';
+import type { LaneRunParkNoticePort } from '../../../ports/out/LaneRunParkNoticePort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -209,7 +210,7 @@ interface Harness {
 async function makeHarness(
   record: LaneRunRecord,
   attempts: readonly AttemptRecord[],
-  options: { readonly premergeMode?: unknown; readonly prHeadSha?: string } = {},
+  options: { readonly premergeMode?: unknown; readonly prHeadSha?: string; readonly parkNotice?: LaneRunParkNoticePort } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -361,6 +362,7 @@ async function makeHarness(
     ...(options.premergeMode !== undefined
       ? { premergeMode: options.premergeMode as PremergeMode }
       : {}),
+    ...(options.parkNotice !== undefined ? { parkNotice: options.parkNotice } : {}),
   };
 
   return {
@@ -428,7 +430,7 @@ async function appendResult(
 
 /** A `merging` run accepted at the collected head, PR open at the head. */
 async function mergingHarness(
-  options: { readonly premergeMode?: unknown; readonly prHeadSha?: string } = {},
+  options: { readonly premergeMode?: unknown; readonly prHeadSha?: string; readonly parkNotice?: LaneRunParkNoticePort } = {},
   record: LaneRunRecord = runRecord(),
 ): Promise<Harness> {
   const harness = await makeHarness(record, [attemptFixture()], options);
@@ -539,6 +541,31 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
     const reconciled = await advance(harness);
     expect(reconciled).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     expect(successStatuses(harness)).toHaveLength(0);
+  });
+
+  it('PMW1: Tier 2 without an exact-head owner receipt raises the premerge-wait notice and never posts success', async () => {
+    const waitRequests: Parameters<LaneRunParkNoticePort['recordPremergeWaitAttention']>[0][] = [];
+    const parkNotice: LaneRunParkNoticePort = {
+      recordParkAttention: async () => ({ outcome: 'recorded' }),
+      askParkQuestion: async () => ({ outcome: 'recorded' }),
+      findParkQuestion: async () => ({ outcome: 'not-found' }),
+      recordPremergeWaitAttention: async (request) => {
+        waitRequests.push(request);
+        return { outcome: 'recorded' };
+      },
+    };
+    const harness = await mergingHarness({ premergeMode: 'auto-attest', parkNotice });
+    await journalPassedPreMergeReview(harness);
+    harness.setReceiptAnswer(automatedReceipt());
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(waitRequests).toEqual([
+      { projectId: PROJECT_ID, workOrderId: WORK_ORDER_ID, runId: RUN_ID, prNumber: null, headSha: COMMIT },
+    ]);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(waitRequests.length).toBeGreaterThanOrEqual(1);
+    expect(waitRequests.every((request) => request.headSha === COMMIT && request.runId === RUN_ID)).toBe(true);
+    expect(successStatuses(harness)).toHaveLength(0);
+    expect(harness.forgeRequests.every((request) => request.status?.state === 'pending')).toBe(true);
   });
 
   it('keeps Tier 2 pending when the owner receipt is for an older head or the PR head differs', async () => {

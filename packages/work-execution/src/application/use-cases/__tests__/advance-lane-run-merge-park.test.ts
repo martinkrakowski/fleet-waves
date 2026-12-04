@@ -609,6 +609,7 @@ async function makeHarness(
               questionStore.set(request.key, { outcome: 'recorded', questionId: QUESTION_ID });
               return { outcome: 'recorded', questionId: QUESTION_ID };
             },
+            recordPremergeWaitAttention: async () => ({ outcome: 'recorded' }),
             findParkQuestion: async () => ({ outcome: 'not-found' }),
           },
         }),

@@ -28,6 +28,7 @@ import type {
   LaneRunParkNoticeResult,
   LaneRunParkQuestionState,
   LaneRunParkRequest,
+  LaneRunPremergeWaitRequest,
 } from '../../application/ports/out/LaneRunParkNoticePort.out-port.js';
 
 /** Supplier-side delegates; the composition root binds the real use cases. */
@@ -41,6 +42,12 @@ export interface LaneRunParkNoticeDelegate {
 
 /** The attention kind every conductor park notice carries. */
 export const PARK_ATTENTION_KIND = 'conductor-park';
+
+/** The attention kind of a Tier 2 run waiting at `premerge-pending`. */
+export const PREMERGE_WAIT_ATTENTION_KIND = 'conductor-premerge-wait';
+
+/** Full lowercase 40-hex commit sha. */
+const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/;
 
 /** The actor the conductor raises park notices as. */
 export const PARK_ACTOR = 'conductor';
@@ -171,7 +178,49 @@ function findingsBodyBlock(findings: readonly LaneRunParkFindingView[] | undefin
 }
 
 export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
+  /** Last head whose premerge-wait raise succeeded, per `${projectId}\0${runId}`. */
+  private readonly premergeWaitHeads = new Map<string, string>();
+
   constructor(private readonly delegate?: LaneRunParkNoticeDelegate) {}
+
+  async recordPremergeWaitAttention(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult> {
+    const recordAttentionItem = this.delegate?.recordAttentionItem;
+    if (!recordAttentionItem) {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    if (
+      !HEAD_SHA_PATTERN.test(request.headSha) ||
+      !(request.prNumber === null || (Number.isSafeInteger(request.prNumber) && request.prNumber >= 1))
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const dedupeKey = `${request.projectId}\0${request.runId}`;
+    if (this.premergeWaitHeads.get(dedupeKey) === request.headSha) {
+      return { outcome: 'exists' };
+    }
+    const pr = request.prNumber === null ? 'PR pending' : `PR #${request.prNumber}`;
+    const body = {
+      projectId: request.projectId,
+      kind: PREMERGE_WAIT_ATTENTION_KIND,
+      subject: { kind: 'run', ref: request.runId },
+      workOrderId: request.workOrderId,
+      summary: `Tier 2 run ${request.runId} (${pr}) is waiting at premerge-pending for head ${request.headSha}. Required: an independent pre-merge review receipt at that head, then run: fleet-v2 conductor premerge attest --run ${request.runId} --yes`,
+    };
+    try {
+      const answer = await recordAttentionItem(body, PARK_ACTOR);
+      if (isPlainObject(answer) && (answer.outcome === 'raised' || answer.outcome === 'reopened')) {
+        this.premergeWaitHeads.set(dedupeKey, request.headSha);
+        return { outcome: 'recorded' };
+      }
+      if (isPlainObject(answer) && answer.outcome === 'refreshed') {
+        this.premergeWaitHeads.set(dedupeKey, request.headSha);
+        return { outcome: 'exists' };
+      }
+      return { outcome: 'refused', reason: 'unreadable' };
+    } catch {
+      return { outcome: 'refused', reason: 'unreadable' };
+    }
+  }
 
   async recordParkAttention(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult> {
     const recordAttentionItem = this.delegate?.recordAttentionItem;

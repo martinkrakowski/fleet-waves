@@ -10,7 +10,7 @@
  * forge, no subprocess, no network (the harness calls no forge binary).
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -30,6 +30,8 @@ import type {
   ExecuteAuthorizedForgeActionResult,
 } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../ports/out/ReviewRequestPort.out-port.js';
+import type { LaneRunParkNoticePort } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
+import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -203,7 +205,7 @@ interface Harness {
 async function makeHarness(
   record: LaneRunRecord,
   attempts: readonly AttemptRecord[],
-  options: { readonly premergeMode?: unknown } = {},
+  options: { readonly premergeMode?: unknown; readonly parkNotice?: LaneRunParkNoticePort } = {},
 ): Promise<Harness> {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -362,6 +364,7 @@ async function makeHarness(
     ...(options.premergeMode !== undefined
       ? { premergeMode: options.premergeMode as PremergeMode }
       : {}),
+    ...(options.parkNotice !== undefined ? { parkNotice: options.parkNotice } : {}),
   };
 
   return {
@@ -431,7 +434,7 @@ async function appendResult(
 /** A collected attempt in `merging`, accepted at the collected head, PR open at the head. */
 async function mergingHarness(
   record: LaneRunRecord = runRecord(),
-  options: { readonly premergeMode?: unknown } = {},
+  options: { readonly premergeMode?: unknown; readonly parkNotice?: LaneRunParkNoticePort } = {},
 ): Promise<Harness> {
   const harness = await makeHarness(record, [attemptFixture()], options);
   await conduct(harness, 'merging', NOW);
@@ -1062,7 +1065,7 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
 
     /** A round-0 run whose collected attempt head is HEAD_B (no fix round needed). */
     async function headBHarness(
-      options: { readonly premergeMode?: unknown } = {},
+      options: { readonly premergeMode?: unknown; readonly parkNotice?: LaneRunParkNoticePort } = {},
     ): Promise<Harness> {
       const attempt = attemptFixture({
         artifacts: { ...COLLECTED_ARTIFACTS, headCommit: HEAD_B },
@@ -1171,6 +1174,85 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(heldHarness.forgeRequests).toHaveLength(1);
       expect(heldHarness.forgeRequests.every((request) => request.status?.state !== 'success')).toBe(true);
       expect(heldHarness.grantRequests).toHaveLength(1);
+    });
+
+    describe('PMW1: one attention item for a Tier 2 run waiting at premerge-pending', () => {
+      function recordingPort(overrides: Partial<LaneRunParkNoticePort> = {}) {
+        const waitRequests: Parameters<LaneRunParkNoticePort['recordPremergeWaitAttention']>[0][] = [];
+        const port: LaneRunParkNoticePort = {
+          recordParkAttention: async () => ({ outcome: 'recorded' }),
+          askParkQuestion: async () => ({ outcome: 'recorded' }),
+          findParkQuestion: async () => ({ outcome: 'not-found' }),
+          recordPremergeWaitAttention: async (request) => {
+            waitRequests.push(request);
+            return { outcome: 'recorded' };
+          },
+          ...overrides,
+        };
+        return { port, waitRequests };
+      }
+
+      function attentionDelegate() {
+        return vi.fn(async (_body: unknown, _actor: string) => ({ outcome: 'raised' }));
+      }
+
+      it('Tier 2, passed pre-merge, human-gate: the pending post raises one notice carrying run id, PR number and full head', async () => {
+        const { port, waitRequests } = recordingPort();
+        const harness = await mergingHarness(runRecord({ prNumber: 7 }), { premergeMode: 'human-gate', parkNotice: port });
+        harness.setReceiptAnswer(passedReceipt());
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(harness.forgeRequests).toHaveLength(1);
+        expect(harness.forgeRequests[0]!.status).toMatchObject({ context: 'premerge', state: 'pending' });
+        expect(waitRequests).toEqual([
+          { projectId: PROJECT_ID, workOrderId: WORK_ORDER_ID, runId: RUN_ID, prNumber: 7, headSha: COMMIT },
+        ]);
+      });
+
+      it('a second reconcile at the same head adds no recordAttentionItem call; a new head raises a new item', async () => {
+        const recordAttentionItem = attentionDelegate();
+        const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+        const harness = await mergingHarness(runRecord({ prNumber: 7 }), { premergeMode: 'human-gate', parkNotice: adapter });
+        harness.setReceiptAnswer(passedReceipt());
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+        expect(recordAttentionItem.mock.calls[0]![0]).toMatchObject({
+          kind: 'conductor-premerge-wait',
+          subject: { kind: 'run', ref: RUN_ID },
+          workOrderId: WORK_ORDER_ID,
+        });
+        expect((recordAttentionItem.mock.calls[0]![0] as { summary: string }).summary).toContain(COMMIT);
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+
+        const moved = await headBHarness({ premergeMode: 'human-gate', parkNotice: adapter });
+        moved.setReceiptAnswer({ outcome: 'not-found' });
+        expect(await advance(moved)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordAttentionItem).toHaveBeenCalledTimes(2);
+        expect((recordAttentionItem.mock.calls[1]![0] as { summary: string }).summary).toContain(HEAD_B);
+      });
+
+      it('Tier 1 never calls recordPremergeWaitAttention', async () => {
+        const { port, waitRequests } = recordingPort();
+        const harness = await mergingHarness(runRecord({ tier: 1 }), { premergeMode: 'human-gate', parkNotice: port });
+        harness.setReceiptAnswer(passedReceipt());
+        await advance(harness);
+        await advance(harness);
+        expect(waitRequests).toEqual([]);
+      });
+
+      it('returns waiting premerge-pending when recordPremergeWaitAttention throws', async () => {
+        const { port } = recordingPort({
+          recordPremergeWaitAttention: async () => {
+            throw new Error('notice unavailable');
+          },
+        });
+        const harness = await mergingHarness(runRecord(), { premergeMode: 'human-gate', parkNotice: port });
+        harness.setReceiptAnswer(passedReceipt());
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(harness.forgeRequests.every((request) => request.status?.state !== 'success')).toBe(true);
+      });
     });
   });
 });
