@@ -122,7 +122,7 @@ export function reviewFactsOf(
     state === 'brief-check' || state === 'code-review'
       ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12)
       : state === 'awaiting-premerge' || state === 'merging'
-        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords)
+        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
         : { ok: false };
   return { reviewSeat, briefCheck, codeReview, preMergeReview };
 }

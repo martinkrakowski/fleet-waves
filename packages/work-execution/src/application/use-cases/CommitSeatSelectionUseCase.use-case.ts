@@ -391,6 +391,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: gathered.seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
           : selectReviewSeat({
@@ -400,6 +401,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: gathered.seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
         : selectSeat({
