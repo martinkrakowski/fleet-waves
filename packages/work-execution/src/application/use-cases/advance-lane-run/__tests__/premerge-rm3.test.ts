@@ -33,6 +33,10 @@ import type {
 } from '../../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../../ports/out/ReviewRequestPort.out-port.js';
 import type { PremergeMode } from '../../../../domain/lane-run-transitions.js';
+import type {
+  LaneRunParkNoticePort,
+  LaneRunPremergeWaitRequest,
+} from '../../../ports/out/LaneRunParkNoticePort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -916,5 +920,65 @@ describe('premerge RM3: a manual owner receipt written through RecordReviewRecei
       reasonCode: 'premerge-success',
     });
     expect(successStatuses(tier1)).toHaveLength(1);
+  });
+});
+
+describe('premerge RM3 / PMW1: the Tier 2 wait raises a notice and never success', () => {
+  function recordingNotice(): { readonly port: LaneRunParkNoticePort; readonly waits: LaneRunPremergeWaitRequest[] } {
+    const waits: LaneRunPremergeWaitRequest[] = [];
+    return {
+      waits,
+      port: {
+        recordParkAttention: async () => ({ outcome: 'recorded' }),
+        recordPremergeWaitAttention: async (request) => {
+          waits.push(request);
+          return { outcome: 'recorded' };
+        },
+        askParkQuestion: async () => ({ outcome: 'recorded' }),
+        findParkQuestion: async () => ({ outcome: 'not-found' }),
+      },
+    };
+  }
+
+  it('raises the wait notice without an exact-head owner receipt, under both modes, and never posts success', async () => {
+    for (const premergeMode of ['human-gate', 'auto-attest']) {
+      const harness = await mergingHarness({ premergeMode });
+      await journalPassedPreMergeReview(harness);
+      harness.setReceiptAnswer(automatedReceipt());
+      const notice = recordingNotice();
+      (harness.deps as { parkNotice: LaneRunParkNoticePort }).parkNotice = notice.port;
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+      expect(successStatuses(harness)).toHaveLength(0);
+      expect(harness.forgeRequests).toHaveLength(1);
+      expect(harness.forgeRequests[0]!.status).toMatchObject({ context: 'premerge', state: 'pending' });
+      expect(notice.waits.length).toBeGreaterThanOrEqual(1);
+      for (const wait of notice.waits) {
+        expect(wait).toMatchObject({ runId: RUN_ID, workOrderId: WORK_ORDER_ID, projectId: PROJECT_ID, headSha: COMMIT });
+      }
+    }
+  });
+
+  it('raises the wait notice for a Tier 2 run parked owner-merge, without a grant or forge call', async () => {
+    const harness = await makeHarness(
+      runRecord({
+        parked: { reason: 'owner-merge', qualifier: null, parkedFrom: 'merging', questionId: null },
+        parkCount: 1,
+      }),
+      [attemptFixture()],
+    );
+    await conduct(harness, 'parked', NOW);
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'accepted', NOW);
+    await appendIntent(harness, premergeKey(), 'forge-example-1', NOW);
+    harness.setReceiptAnswer(ownerReceipt());
+    const notice = recordingNotice();
+    (harness.deps as { parkNotice: LaneRunParkNoticePort }).parkNotice = notice.port;
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(notice.waits).toHaveLength(1);
+    expect(notice.waits[0]).toMatchObject({ runId: RUN_ID, headSha: COMMIT });
+    expect(harness.grantRequests).toHaveLength(0);
+    expect(harness.forgeRequests).toHaveLength(0);
+    expect(successStatuses(harness)).toHaveLength(0);
   });
 });

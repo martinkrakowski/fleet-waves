@@ -556,6 +556,10 @@ export function createDryRunFakes(
       recordCall('parkNotice', request);
       return { outcome: 'recorded' };
     },
+    recordPremergeWaitAttention: async (request) => {
+      recordCall('parkNotice', request);
+      return { outcome: 'recorded' };
+    },
     askParkQuestion: async (request) => {
       recordCall('parkNotice', request);
       questionSequence += 1;
