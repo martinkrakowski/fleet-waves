@@ -743,7 +743,13 @@ export async function gatherSeatSelectionFacts(
       );
       if (receiptRead !== null && receiptRead.outcome === 'found' && receiptRead.receipt.verdict === 'failed') {
         headReviewFail = true;
-        pin = pinFromReviewerModel(roleSeats, receiptRead.receipt.reviewerModel, 'recorded-fail');
+        const receiptPin = pinFromReviewerModel(roleSeats, receiptRead.receipt.reviewerModel, 'recorded-fail');
+        // A seat that answered `seat-none` at this head no longer exists: the
+        // journal pin was cleared above, and a failed receipt must not
+        // recreate a recorded-fail pin for the vanished seat.
+        if (receiptPin !== null && !seatNoneSeatIndexes.has(receiptPin.seatIndex)) {
+          pin = receiptPin;
+        }
       }
       // §3.5.7: the receipts at the head are read even when the request port
       // answers nothing; a fail the request port could not attribute still

@@ -33,6 +33,7 @@ import {
 } from '../../../domain/lane-run-decider.js';
 import type { SameModelFamily } from '../../../domain/seat-selection.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { ReviewRequestPort } from '../../ports/out/ReviewRequestPort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -3329,6 +3330,7 @@ describe('RSF1: a review seat that answers seat-none falls through', () => {
     entries: readonly LaneRunJournalEntryRecord[],
     kind: 'code-review' | 'pre-merge',
     attempt: AttemptRecord = collectedAttempt(COMMIT_B),
+    reviewRequest?: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'>,
   ) {
     const preview = new PreviewSeatSelectionUseCase({
       seatCatalog: {
@@ -3348,6 +3350,7 @@ describe('RSF1: a review seat that answers seat-none falls through', () => {
       laneRunJournal: { listForRun: async () => entries },
       runId: RUN_ID,
       sameModelFamily: sameFamily,
+      ...(reviewRequest === undefined ? {} : { reviewRequest }),
     });
     return preview.execute({
       projectId: 'project-example-1',
@@ -3439,6 +3442,37 @@ describe('RSF1: a review seat that answers seat-none falls through', () => {
     const entries = journalOf([FAILED_ON_SEAT_0, seatNoneOn(1)]);
     expect(reviewSeatOf(entries)).toEqual({ ok: true, seatIndex: 0 });
     await expect(previewOf(entries, 'code-review')).resolves.toMatchObject({ outcome: 'pinned', seatIndex: 0 });
+  });
+
+  it('a failed receipt does not recreate the recorded-fail pin the journal cleared for seat-none', async () => {
+    // The receipt port answers with a failed receipt attributed to seat 0's
+    // model at the current head.
+    const failedReceiptPort = {
+      findLatestReceiptOfKind: async (request: { attemptId: string; candidateHeadSha: string; kind: string }) =>
+        request.kind === 'code-review' && request.candidateHeadSha === COMMIT_B
+          ? {
+              outcome: 'found' as const,
+              receipt: {
+                receiptId: 'rcpt-recreated',
+                requestId: 'req-recreated',
+                kind: 'code-review' as const,
+                reviewerModel: 'review-model-1',
+                candidateHeadSha: COMMIT_B,
+                verdict: 'failed' as const,
+                findings: [],
+              },
+            }
+          : ({ outcome: 'not-found' } as const),
+    };
+    // Control: with the receipt and no journal result the receipt alone pins seat 0.
+    const failedOnly = previewOf(journalOf([]), 'code-review', undefined, failedReceiptPort);
+    await expect(failedOnly).resolves.toMatchObject({ outcome: 'pinned', pinReason: 'recorded-fail', seatIndex: 0 });
+    // With the seat-none answer the journal pin was cleared; the receipt must
+    // not recreate it and the preview falls through to seat 1.
+    const vanished = previewOf(journalOf([FAILED_ON_SEAT_0, seatNoneOn(0)]), 'code-review', undefined, failedReceiptPort);
+    const preview = await vanished;
+    expect(preview).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    expect(preview.outcome === 'selected' && preview.seat.id).toBe('rev-2');
   });
 
   it('the first seat-none at a head with no recorded fail creates no retry-once pin: preview picks seat 1', async () => {
