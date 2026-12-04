@@ -594,6 +594,7 @@ async function makeHarness(
               attentionStore.set(request.key, { outcome: 'recorded' });
               return { outcome: 'recorded' };
             },
+            recordPremergeWaitAttention: async () => ({ outcome: 'recorded' }),
             askParkQuestion: async (request) => {
               askParkQuestionCalls.push(request);
               portCalls.push('park-question');

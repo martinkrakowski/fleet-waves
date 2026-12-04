@@ -23,6 +23,16 @@ export interface LaneRunParkRequest {
   readonly findings?: readonly LaneRunParkFindingView[];
 }
 
+/** One Tier 2 run waiting at `premerge-pending` on one exact head; ids and a PR number only. */
+export interface LaneRunPremergeWaitRequest {
+  readonly projectId: string;
+  readonly workOrderId: string;
+  readonly runId: string;
+  readonly prNumber: number | null;
+  /** The full 40-lowercase-hex head the pending status is pinned to. */
+  readonly headSha: string;
+}
+
 export type LaneRunParkNoticeResult =
   | { readonly outcome: 'recorded'; readonly questionId?: string }
   | { readonly outcome: 'exists'; readonly questionId?: string }
@@ -39,6 +49,8 @@ export type LaneRunParkFindResult =
 export interface LaneRunParkNoticePort {
   /** Raise the run's attention item; a repeat of the same park occurrence writes nothing; a new park of the run refreshes or reopens it. */
   recordParkAttention(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult>;
+  /** Raise the one durable attention item of a Tier 2 run waiting at premerge-pending, per (run, head); a repeat at the same head writes nothing and never reopens a cleared item. */
+  recordPremergeWaitAttention(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult>;
   /** Ask the keyed owner question for reasons the owner must decide; a repeat returns the stored question. */
   askParkQuestion(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult>;
   /** Read the question previously asked under the key; reads write nothing. */

@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  AttentionItem,
+  AttentionItemRepositoryAdapter,
+  attentionItemKey,
+  RecordAttentionItemUseCase,
+} from '@fleet/operator-coordination';
+
 import { LaneRunParkNoticeAdapter } from './LaneRunParkNoticeAdapter.adapter.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 
@@ -157,6 +164,221 @@ describe('LaneRunParkNoticeAdapter', () => {
         }),
       });
       expect(await thrown.recordParkAttention(REQUEST)).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    });
+  });
+
+  describe('recordPremergeWaitAttention', () => {
+    const HEAD_A = 'a'.repeat(40);
+    const HEAD_B = 'b'.repeat(40);
+    const WAIT_REQUEST = {
+      projectId: 'proj-1',
+      workOrderId: 'wo-7',
+      runId: 'run-42',
+      prNumber: 77,
+      headSha: HEAD_A,
+    } as const;
+
+    it('refuses as not-configured when unbound', async () => {
+      const adapter = new LaneRunParkNoticeAdapter();
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({
+        outcome: 'refused',
+        reason: 'not-configured',
+      });
+    });
+
+    it('raises the fixed summary naming the run, PR number, full head and attest command', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+      expect(recordAttentionItem).toHaveBeenCalledWith(
+        {
+          projectId: 'proj-1',
+          kind: 'conductor-premerge-wait',
+          subject: { kind: 'run', ref: 'run-42' },
+          workOrderId: 'wo-7',
+          summary: `The conductor is holding run-42 at premerge-pending (PR #77, head ${HEAD_A}); a Tier 2 run needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run run-42 --yes\`.`,
+        },
+        'conductor',
+      );
+    });
+
+    it('names an unknown PR number when the request carries none', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      await adapter.recordPremergeWaitAttention({ ...WAIT_REQUEST, prNumber: null });
+      const body = recordAttentionItem.mock.calls[0]?.[0] as { summary: string };
+      expect(body.summary).toContain('(PR unknown, head ' + HEAD_A + ')');
+    });
+
+    it('refuses null, throwing-getter, and malformed requests with invalid-request without raising', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      const throwing = (field: string): unknown =>
+        Object.defineProperty({ ...WAIT_REQUEST }, field, {
+          enumerable: true,
+          get() {
+            throw new Error('hostile getter');
+          },
+        });
+      const bad: readonly unknown[] = [
+        null,
+        undefined,
+        'run-42',
+        [],
+        Object.create({ ...WAIT_REQUEST }) as unknown,
+        throwing('projectId'),
+        throwing('workOrderId'),
+        throwing('runId'),
+        throwing('prNumber'),
+        throwing('headSha'),
+        { ...WAIT_REQUEST, headSha: 'A'.repeat(40) },
+        { ...WAIT_REQUEST, headSha: 'a'.repeat(12) },
+        { ...WAIT_REQUEST, headSha: 'a'.repeat(41) },
+        { ...WAIT_REQUEST, headSha: 42 },
+        { ...WAIT_REQUEST, prNumber: 0 },
+        { ...WAIT_REQUEST, prNumber: -3 },
+        { ...WAIT_REQUEST, prNumber: 1.5 },
+        { ...WAIT_REQUEST, prNumber: Number.MAX_SAFE_INTEGER + 1 },
+        { ...WAIT_REQUEST, prNumber: '77' },
+        { ...WAIT_REQUEST, prNumber: undefined },
+        { ...WAIT_REQUEST, projectId: '' },
+        { ...WAIT_REQUEST, workOrderId: '' },
+        { ...WAIT_REQUEST, runId: '' },
+        { ...WAIT_REQUEST, runId: '../run' },
+      ];
+      for (const request of bad) {
+        expect(await adapter.recordPremergeWaitAttention(request as never)).toEqual({
+          outcome: 'refused',
+          reason: 'invalid-request',
+        });
+      }
+      expect(recordAttentionItem).not.toHaveBeenCalled();
+    });
+
+    it('maps refreshed to exists and raised/reopened to recorded', async () => {
+      const refreshed = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => ({ outcome: 'refreshed', item: {}, revision: 2 })),
+      });
+      expect(await refreshed.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+      for (const outcome of ['raised', 'reopened']) {
+        const adapter = new LaneRunParkNoticeAdapter({
+          recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => ({ outcome, item: {}, revision: 2 })),
+        });
+        expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+      }
+    });
+
+    it('maps a refused delegate answer, unknown outcome, and a throw to refused unreadable', async () => {
+      const answers: readonly unknown[] = [
+        { outcome: 'refused', code: 'request', reason: 'bad' },
+        { outcome: 'mystery' },
+        null,
+        'raised',
+      ];
+      for (const answer of answers) {
+        const adapter = new LaneRunParkNoticeAdapter({
+          recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => answer),
+        });
+        expect(await adapter.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({
+          outcome: 'refused',
+          reason: 'unreadable',
+        });
+      }
+      const thrown = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => {
+          throw new Error('store down');
+        }),
+      });
+      expect(await thrown.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'refused', reason: 'unreadable' });
+      const syncThrown = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn((_body: unknown, _actor: string): Promise<unknown> => {
+          throw new Error('sync down');
+        }),
+      });
+      expect(await syncThrown.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    });
+
+    describe('durability across separate instances over one store', () => {
+      const BASE_MS = Date.parse('2026-12-04T10:00:00.000Z');
+
+      function instance(store: AttentionItemRepositoryAdapter, label: string, startMs = BASE_MS) {
+        let calls = 0;
+        const useCase = new RecordAttentionItemUseCase({
+          itemRepo: store,
+          clock: { nowIso: () => new Date(startMs + 20_000 * calls++).toISOString() },
+          ids: { newItemId: () => `att-${label}` },
+        });
+        return new LaneRunParkNoticeAdapter({
+          recordAttentionItem: (body, actor) => useCase.recordAttentionItem(body, actor),
+        });
+      }
+
+      const KEY = attentionItemKey('proj-1', { kind: 'run', ref: 'run-42' }, 'conductor-premerge-wait');
+
+      it('writes nothing for a second instance at the same head', async () => {
+        const store = new AttentionItemRepositoryAdapter();
+        const first = instance(store, 'one');
+        const second = instance(store, 'two', BASE_MS + 1_200_000);
+        expect(await first.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'recorded' });
+        const save = vi.spyOn(store, 'save');
+        expect(await second.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+        expect(await second.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+        expect(save).not.toHaveBeenCalled();
+        const stored = await store.findByKey(KEY);
+        expect(stored?.revision).toBe(1);
+        expect(stored?.item.raisedCount).toBe(1);
+      });
+
+      it('does not reopen an owner-cleared item at the same head, and reopens it for a new head', async () => {
+        const store = new AttentionItemRepositoryAdapter();
+        const first = instance(store, 'one');
+        const second = instance(store, 'two', BASE_MS + 1_200_000);
+        await first.recordPremergeWaitAttention(WAIT_REQUEST);
+
+        const raised = await store.findByKey(KEY);
+        expect(raised).not.toBeNull();
+        const loaded = AttentionItem.create(raised!.item);
+        expect(loaded.success).toBe(true);
+        if (!loaded.success) {
+          return;
+        }
+        const cleared = loaded.value.clear(
+          { reason: 'dismissed', via: 'cli', by: 'example-owner' },
+          new Date(BASE_MS + 600_000).toISOString(),
+        );
+        expect(cleared.success).toBe(true);
+        if (!cleared.success) {
+          return;
+        }
+        await store.save(cleared.value.toRecord(), raised!.revision);
+
+        const save = vi.spyOn(store, 'save');
+        expect(await second.recordPremergeWaitAttention(WAIT_REQUEST)).toEqual({ outcome: 'exists' });
+        expect(save).not.toHaveBeenCalled();
+        expect((await store.findByKey(KEY))?.item.state).toBe('cleared');
+
+        expect(await second.recordPremergeWaitAttention({ ...WAIT_REQUEST, headSha: HEAD_B })).toEqual({
+          outcome: 'recorded',
+        });
+        expect(save).toHaveBeenCalledTimes(1);
+        const reopened = await store.findByKey(KEY);
+        expect(reopened?.item.state).toBe('open');
+        expect(reopened?.item.summary).toContain(HEAD_B);
+        expect(reopened?.item.summary).not.toContain(HEAD_A);
+      });
+
+      it('updates an open item for a new head', async () => {
+        const store = new AttentionItemRepositoryAdapter();
+        const first = instance(store, 'one');
+        const second = instance(store, 'two', BASE_MS + 1_200_000);
+        await first.recordPremergeWaitAttention(WAIT_REQUEST);
+        expect(await second.recordPremergeWaitAttention({ ...WAIT_REQUEST, headSha: HEAD_B })).toEqual({
+          outcome: 'exists',
+        });
+        const stored = await store.findByKey(KEY);
+        expect(stored?.revision).toBe(2);
+        expect(stored?.item.summary).toContain(HEAD_B);
+      });
     });
   });
 

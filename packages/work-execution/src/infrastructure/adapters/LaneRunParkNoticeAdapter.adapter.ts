@@ -28,6 +28,7 @@ import type {
   LaneRunParkNoticeResult,
   LaneRunParkQuestionState,
   LaneRunParkRequest,
+  LaneRunPremergeWaitRequest,
 } from '../../application/ports/out/LaneRunParkNoticePort.out-port.js';
 
 /** Supplier-side delegates; the composition root binds the real use cases. */
@@ -41,6 +42,9 @@ export interface LaneRunParkNoticeDelegate {
 
 /** The attention kind every conductor park notice carries. */
 export const PARK_ATTENTION_KIND = 'conductor-park';
+
+/** The attention kind of the notice for a Tier 2 run waiting at `premerge-pending`. */
+export const PREMERGE_WAIT_ATTENTION_KIND = 'conductor-premerge-wait';
 
 /** The actor the conductor raises park notices as. */
 export const PARK_ACTOR = 'conductor';
@@ -141,6 +145,54 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+/** An id slug, never a path. */
+const SLUG_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** The exact 40-lowercase-hex head. */
+const HEX_40 = /^[0-9a-f]{40}$/;
+
+/**
+ * The validated premerge-wait request, or null for anything but a plain
+ * object with slug ids, a 40-hex head and a null or positive safe-integer PR
+ * number. Every property is read once inside a try, so a throwing getter reads
+ * as invalid.
+ */
+function premergeWaitFieldsOf(request: unknown): LaneRunPremergeWaitRequest | null {
+  try {
+    if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+      return null;
+    }
+    const prototype = Object.getPrototypeOf(request);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return null;
+    }
+    const fields = request as Record<string, unknown>;
+    const projectId = fields.projectId;
+    const workOrderId = fields.workOrderId;
+    const runId = fields.runId;
+    const prNumber = fields.prNumber;
+    const headSha = fields.headSha;
+    if (
+      typeof projectId !== 'string' ||
+      projectId.length === 0 ||
+      typeof workOrderId !== 'string' ||
+      !SLUG_REF.test(workOrderId) ||
+      typeof runId !== 'string' ||
+      !SLUG_REF.test(runId) ||
+      typeof headSha !== 'string' ||
+      !HEX_40.test(headSha)
+    ) {
+      return null;
+    }
+    if (prNumber !== null && !(typeof prNumber === 'number' && Number.isSafeInteger(prNumber) && prNumber >= 1)) {
+      return null;
+    }
+    return { projectId, workOrderId, runId, prNumber, headSha };
+  } catch {
+    return null;
+  }
+}
+
 function questionIdOf(answer: unknown): string | undefined {
   if (isPlainObject(answer) && isPlainObject(answer.question) && typeof answer.question.questionId === 'string') {
     return answer.question.questionId;
@@ -198,6 +250,37 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
       summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${occurrence}.`,
+    };
+    try {
+      const answer = await recordAttentionItem(body, PARK_ACTOR);
+      if (isPlainObject(answer) && answer.outcome === 'refreshed') {
+        return { outcome: 'exists' };
+      }
+      if (isPlainObject(answer) && (answer.outcome === 'raised' || answer.outcome === 'reopened')) {
+        return { outcome: 'recorded' };
+      }
+      return { outcome: 'refused', reason: 'unreadable' };
+    } catch {
+      return { outcome: 'refused', reason: 'unreadable' };
+    }
+  }
+
+  async recordPremergeWaitAttention(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult> {
+    const recordAttentionItem = this.delegate?.recordAttentionItem;
+    if (!recordAttentionItem) {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    const fields = premergeWaitFieldsOf(request);
+    if (fields === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const pullRequest = fields.prNumber === null ? 'unknown' : `#${fields.prNumber}`;
+    const body = {
+      projectId: fields.projectId,
+      kind: PREMERGE_WAIT_ATTENTION_KIND,
+      subject: { kind: 'run', ref: fields.runId },
+      workOrderId: fields.workOrderId,
+      summary: `The conductor is holding ${fields.runId} at premerge-pending (PR ${pullRequest}, head ${fields.headSha}); a Tier 2 run needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run ${fields.runId} --yes\`.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);

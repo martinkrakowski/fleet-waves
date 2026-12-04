@@ -707,6 +707,7 @@ async function makeHarness(
               parkNoticeRequests.push(request);
               return { outcome: 'recorded', item: {}, revision: 1 };
             },
+            recordPremergeWaitAttention: async () => ({ outcome: 'recorded' }),
             askParkQuestion: async (request) => {
               parkNoticeRequests.push(request);
               return { outcome: 'recorded', question: { questionId: 'q-park' } };

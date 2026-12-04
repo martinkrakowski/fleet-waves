@@ -10,7 +10,14 @@
  * forge, no subprocess, no network (the harness calls no forge binary).
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  AttentionItem,
+  AttentionItemRepositoryAdapter,
+  attentionItemKey,
+  RecordAttentionItemUseCase,
+} from '@fleet/operator-coordination';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -30,6 +37,12 @@ import type {
   ExecuteAuthorizedForgeActionResult,
 } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../ports/out/ReviewRequestPort.out-port.js';
+import type {
+  LaneRunParkNoticePort,
+  LaneRunParkNoticeResult,
+  LaneRunPremergeWaitRequest,
+} from '../../ports/out/LaneRunParkNoticePort.out-port.js';
+import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -1171,6 +1184,209 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       expect(heldHarness.forgeRequests).toHaveLength(1);
       expect(heldHarness.forgeRequests.every((request) => request.status?.state !== 'success')).toBe(true);
       expect(heldHarness.grantRequests).toHaveLength(1);
+    });
+
+    describe('PMW1: one durable conductor-premerge-wait attention item per (run, head)', () => {
+      const WAIT_KEY = attentionItemKey(PROJECT_ID, { kind: 'run', ref: RUN_ID }, 'conductor-premerge-wait');
+
+      /** The real adapter over the real record use case and one in-memory store, with a spy on the port. */
+      function attentionChain() {
+        const store = new AttentionItemRepositoryAdapter();
+        let tick = 0;
+        let nextId = 0;
+        const useCase = new RecordAttentionItemUseCase({
+          itemRepo: store,
+          clock: { nowIso: () => new Date(Date.parse(NOW) + 20_000 * tick++).toISOString() },
+          ids: { newItemId: () => `att-pmw1-${nextId++}` },
+        });
+        const adapter = new LaneRunParkNoticeAdapter({
+          recordAttentionItem: (body, actor) => useCase.recordAttentionItem(body, actor),
+        });
+        const recordPremergeWaitAttention = vi.fn((request: LaneRunPremergeWaitRequest) =>
+          adapter.recordPremergeWaitAttention(request),
+        );
+        const port = portWith(recordPremergeWaitAttention);
+        return { store, port, recordPremergeWaitAttention };
+      }
+
+      function portWith(
+        recordPremergeWaitAttention: (request: LaneRunPremergeWaitRequest) => Promise<LaneRunParkNoticeResult>,
+      ): LaneRunParkNoticePort {
+        return {
+          recordParkAttention: async () => ({ outcome: 'recorded' }),
+          recordPremergeWaitAttention,
+          askParkQuestion: async () => ({ outcome: 'recorded' }),
+          findParkQuestion: async () => ({ outcome: 'not-found' }),
+        };
+      }
+
+      function wire(harness: Harness, port: LaneRunParkNoticePort): void {
+        (harness.deps as { parkNotice?: LaneRunParkNoticePort }).parkNotice = port;
+      }
+
+      /** Report a different PR number from the forge read, as gathered facts see it. */
+      function forgePullRequestNumber(harness: Harness, number: number): void {
+        const original = harness.deps.forgeRead!;
+        const forgeRead = {
+          ...original,
+          readPullRequest: async (
+            ...args: Parameters<typeof original.readPullRequest>
+          ): Promise<Awaited<ReturnType<typeof original.readPullRequest>>> => {
+            const result = await original.readPullRequest(...args);
+            if (result.outcome !== 'found') {
+              return result;
+            }
+            return { ...result, pullRequest: { ...result.pullRequest, number } };
+          },
+        };
+        (harness.deps as { forgeRead: typeof forgeRead }).forgeRead = forgeRead;
+      }
+
+      it('Tier 2 human-gate with a passed review: pending is posted and one notice carries run, PR number and full head; a repeat pass adds no item; a new head raises a new occurrence', async () => {
+        const { store, port, recordPremergeWaitAttention } = attentionChain();
+        const harness = await mergingHarness(runRecord({ prNumber: 7 }), { premergeMode: 'human-gate' });
+        harness.setReceiptAnswer(passedReceipt());
+        wire(harness, port);
+
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending']);
+        expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+        expect(recordPremergeWaitAttention).toHaveBeenCalledWith({
+          projectId: PROJECT_ID,
+          workOrderId: WORK_ORDER_ID,
+          runId: RUN_ID,
+          prNumber: 7,
+          headSha: COMMIT,
+        });
+        const raised = await store.findByKey(WAIT_KEY);
+        expect(raised?.item.summary).toContain(RUN_ID);
+        expect(raised?.item.summary).toContain('PR #7');
+        expect(raised?.item.summary).toContain(COMMIT);
+        expect(raised?.item.summary).toContain(`fleet-v2 conductor premerge attest --run ${RUN_ID} --yes`);
+
+        // The reconcile pass at the same head repeats the call and writes nothing.
+        const save = vi.spyOn(store, 'save');
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(2);
+        expect(save).not.toHaveBeenCalled();
+        expect(await store.list()).toHaveLength(1);
+        expect((await store.findByKey(WAIT_KEY))?.revision).toBe(1);
+        expect(harness.forgeRequests.every((request) => request.status?.state !== 'success')).toBe(true);
+
+        // A new head is a new occurrence of the one run item.
+        const headB = await headBHarness({ premergeMode: 'human-gate' });
+        headB.setReceiptAnswer({ outcome: 'not-found' });
+        wire(headB, port);
+        expect(await advance(headB)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordPremergeWaitAttention).toHaveBeenLastCalledWith(
+          expect.objectContaining({ runId: RUN_ID, headSha: HEAD_B }),
+        );
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(await store.list()).toHaveLength(1);
+        const moved = await store.findByKey(WAIT_KEY);
+        expect(moved?.item.summary).toContain(HEAD_B);
+        expect(moved?.item.raisedCount).toBe(2);
+      });
+
+      it('an owner-cleared item is not reopened by a repeat pass, even once gathered facts expose a PR number the record lacks', async () => {
+        const { store, port, recordPremergeWaitAttention } = attentionChain();
+        const harness = await mergingHarness(runRecord(), { premergeMode: 'human-gate' });
+        harness.setReceiptAnswer(passedReceipt());
+        wire(harness, port);
+
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordPremergeWaitAttention).toHaveBeenCalledWith(expect.objectContaining({ prNumber: null }));
+        const raised = await store.findByKey(WAIT_KEY);
+        expect(raised?.item.summary).toContain('PR unknown');
+
+        const loaded = AttentionItem.create(raised!.item);
+        expect(loaded.success).toBe(true);
+        if (!loaded.success) {
+          return;
+        }
+        const cleared = loaded.value.clear(
+          { reason: 'dismissed', via: 'cli', by: 'example-owner' },
+          new Date(Date.parse(NOW) + 600_000).toISOString(),
+        );
+        expect(cleared.success).toBe(true);
+        if (!cleared.success) {
+          return;
+        }
+        await store.save(cleared.value.toRecord(), raised!.revision);
+
+        forgePullRequestNumber(harness, 42);
+        const save = vi.spyOn(store, 'save');
+        expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(2);
+        expect(recordPremergeWaitAttention).toHaveBeenLastCalledWith(expect.objectContaining({ prNumber: null }));
+        expect(save).not.toHaveBeenCalled();
+        const after = await store.findByKey(WAIT_KEY);
+        expect(after?.item.state).toBe('cleared');
+        expect(after?.item.summary).toBe(raised?.item.summary);
+        expect(after?.item.summary).not.toContain('42');
+      });
+
+      it('Tier 1 reaching performPremerge posts success and never calls recordPremergeWaitAttention', async () => {
+        const { port, recordPremergeWaitAttention } = attentionChain();
+        const harness = await mergingHarness(runRecord({ tier: 1 }));
+        wire(harness, port);
+        expect(await advance(harness)).toEqual({
+          outcome: 'acted',
+          step: 'premerge',
+          key: premergeKey(),
+          result: 'completed',
+          reasonCode: 'premerge-success',
+        });
+        expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(0);
+      });
+
+      it('a throwing or refusing parkNotice port still returns waiting premerge-pending without posting success', async () => {
+        const answers: ReadonlyArray<(request: LaneRunPremergeWaitRequest) => Promise<LaneRunParkNoticeResult>> = [
+          async () => {
+            throw new Error('notice unavailable');
+          },
+          () => {
+            throw new Error('notice unavailable synchronously');
+          },
+          async () => ({ outcome: 'refused', reason: 'unreadable' }),
+          async () => null as never,
+        ];
+        for (const answer of answers) {
+          const harness = await mergingHarness(runRecord(), { premergeMode: 'human-gate' });
+          harness.setReceiptAnswer(passedReceipt());
+          const recordPremergeWaitAttention = vi.fn(answer);
+          wire(harness, portWith(recordPremergeWaitAttention));
+          expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+          expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+          expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(2);
+          expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending']);
+        }
+      });
+
+      it('missing parkNotice wiring and a missing or throwing work order read still return waiting premerge-pending', async () => {
+        const unwired = await mergingHarness(runRecord(), { premergeMode: 'human-gate' });
+        expect(await advance(unwired)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+        expect(await advance(unwired)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+
+        for (const lookup of [
+          async () => null,
+          async () => {
+            throw new Error('work order store down');
+          },
+        ] as const) {
+          const { port, recordPremergeWaitAttention } = attentionChain();
+          const harness = await mergingHarness(runRecord(), { premergeMode: 'human-gate' });
+          wire(harness, port);
+          // The act reads the work order itself; once it has posted pending, the
+          // reconcile's notice must tolerate a missing or throwing read.
+          expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+          expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+          (harness.deps as { workOrderRepo: unknown }).workOrderRepo = { findWorkOrderById: lookup };
+          expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+          expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+          expect(harness.forgeRequests.every((request) => request.status?.state !== 'success')).toBe(true);
+        }
+      });
     });
   });
 });

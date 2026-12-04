@@ -12,7 +12,7 @@
  * no forge, no subprocess, no network.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
@@ -33,6 +33,11 @@ import type {
 } from '../../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../../ports/out/ReviewRequestPort.out-port.js';
 import type { PremergeMode } from '../../../../domain/lane-run-transitions.js';
+import type {
+  LaneRunParkNoticePort,
+  LaneRunParkNoticeResult,
+  LaneRunPremergeWaitRequest,
+} from '../../../ports/out/LaneRunParkNoticePort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -484,6 +489,21 @@ async function journalPassedPreMergeReview(harness: Harness): Promise<void> {
   await appendResult(harness, key, 'completed', 'review-passed', NOW);
 }
 
+/** Wires a recording park notice port and returns its premerge-wait spy. */
+function wireParkNotice(harness: Harness) {
+  const recordPremergeWaitAttention = vi.fn(
+    async (_request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult> => ({ outcome: 'recorded' }),
+  );
+  const parkNotice: LaneRunParkNoticePort = {
+    recordParkAttention: async () => ({ outcome: 'recorded' }),
+    recordPremergeWaitAttention,
+    askParkQuestion: async () => ({ outcome: 'recorded' }),
+    findParkQuestion: async () => ({ outcome: 'not-found' }),
+  };
+  (harness.deps as { parkNotice?: LaneRunParkNoticePort }).parkNotice = parkNotice;
+  return recordPremergeWaitAttention;
+}
+
 const successStatuses = (harness: Harness): (string | undefined)[] =>
   harness.forgeRequests.map((request) => request.status?.state).filter((state) => state === 'success');
 
@@ -527,6 +547,7 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
     const harness = await mergingHarness({ premergeMode: 'auto-attest' });
     await journalPassedPreMergeReview(harness);
     harness.setReceiptAnswer(automatedReceipt());
+    const recordPremergeWaitAttention = wireParkNotice(harness);
     const posted = await advance(harness);
     expect(posted).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     expect(successStatuses(harness)).toHaveLength(0);
@@ -535,9 +556,34 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
       state: 'pending',
       description: 'waiting for the pre-merge review',
     });
+    expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      workOrderId: WORK_ORDER_ID,
+      runId: RUN_ID,
+      prNumber: null,
+      headSha: COMMIT,
+    });
     // The reconcile under the same pending intent never posts success either.
     const reconciled = await advance(harness);
     expect(reconciled).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(successStatuses(harness)).toHaveLength(0);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(2);
+  });
+
+  it('raises the premerge-wait notice once on the act when a Tier 2 run waits without an owner receipt, and never posts success', async () => {
+    const harness = await mergingHarness({ premergeMode: 'auto-attest' }, runRecord({ prNumber: 7 }));
+    harness.setReceiptAnswer({ outcome: 'not-found' });
+    const recordPremergeWaitAttention = wireParkNotice(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledWith({
+      projectId: PROJECT_ID,
+      workOrderId: WORK_ORDER_ID,
+      runId: RUN_ID,
+      prNumber: 7,
+      headSha: COMMIT,
+    });
     expect(successStatuses(harness)).toHaveLength(0);
   });
 
@@ -592,10 +638,13 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
     await appendResult(harness, acceptKey(), 'completed', 'accepted', NOW);
     await appendIntent(harness, premergeKey(), 'forge-example-1', NOW);
     harness.setReceiptAnswer(ownerReceipt());
+    const recordPremergeWaitAttention = wireParkNotice(harness);
     const reconciled = await advance(harness);
     expect(reconciled).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     expect(harness.forgeRequests).toHaveLength(0);
     expect(successStatuses(harness)).toHaveLength(0);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(1);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledWith(expect.objectContaining({ runId: RUN_ID, headSha: COMMIT }));
   });
 
   it('publishes Tier 1 success without any pre-merge receipt', async () => {
@@ -607,6 +656,7 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
     await conduct(tier1, 'merging', NOW);
     await appendIntent(tier1, acceptKey(), null, NOW);
     await appendResult(tier1, acceptKey(), 'completed', 'accepted', NOW);
+    const recordPremergeWaitAttention = wireParkNotice(tier1);
     const posted = await advance(tier1);
     expect(posted).toEqual({
       outcome: 'acted',
@@ -616,6 +666,7 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
       reasonCode: 'premerge-success',
     });
     expect(successStatuses(tier1)).toHaveLength(1);
+    expect(recordPremergeWaitAttention).toHaveBeenCalledTimes(0);
   });
 
   it('refuses a throwing reviewRequest port: the act parks ambiguous pre-merge and the reconcile appends ambiguous review-unknown, without calling forge', async () => {

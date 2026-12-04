@@ -104,6 +104,45 @@ async function refuseKeyedPremerge(
   return appendPremergeResult(ctx, request, decision, 'refused', reasonCode);
 }
 
+/**
+ * PMW1: raise the one durable `conductor-premerge-wait` attention item of a
+ * Tier 2 run waiting at `premerge-pending`, per (run, head). Failure-tolerant:
+ * missing wiring, a missing work order, a refusal or a throw is swallowed and
+ * never changes the `waiting` advance result. The PR number comes only from
+ * `record.prNumber` so the summary stays stable for the whole (run, head)
+ * occurrence; nothing here posts a status or self-attests.
+ */
+async function raisePremergeWaitAttentionForRun(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  headSha: unknown,
+  loadedWorkOrder: WorkOrderRecord | null,
+): Promise<void> {
+  try {
+    if (record.tier !== 2 || typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
+      return;
+    }
+    const parkNotice = ctx.deps.parkNotice;
+    const workOrderRepo = ctx.deps.workOrderRepo;
+    if (parkNotice === undefined || workOrderRepo === undefined) {
+      return;
+    }
+    const workOrder = loadedWorkOrder ?? (await workOrderRepo.findWorkOrderById(record.workOrderId));
+    if (workOrder === null) {
+      return;
+    }
+    await parkNotice.recordPremergeWaitAttention({
+      projectId: workOrder.projectId,
+      workOrderId: record.workOrderId,
+      runId: record.runId,
+      prNumber: record.prNumber ?? null,
+      headSha,
+    });
+  } catch {
+    // A notice failure or throw never blocks or changes the pending wait.
+  }
+}
+
 /** The grant's acceptance receipt id. A `fail` hold is authorised by the
  * re-read FAILED pre-merge receipt itself (its own receipt id, never a
  * receipts pass); a `wait` or `released` hold is authorised by the receipts
@@ -461,6 +500,7 @@ async function postPremerge(
   if (hold.kind === 'wait') {
     // Pending posted once: no final result, so the intent stays unread and the
     // reconcile re-reads the hold; it never posts again under this key.
+    await raisePremergeWaitAttentionForRun(ctx, record, postHeadSha, workOrder);
     return { outcome: 'waiting', reason: 'premerge-pending' };
   }
   const terminal = terminalResultOf(hold);
@@ -720,13 +760,16 @@ export async function reconcilePremerge(
   }
   // RM3: a Tier 2 run parked `owner-merge` never publishes success: it keeps
   // waiting on the exact-head owner receipt with no grant and no forge call.
+  const waitingHeadSha = carry === null ? reviewedHeadSha : carry.toHeadSha;
   if (record.tier === 2 && record.parked !== null && record.parked.reason === 'owner-merge') {
+    await raisePremergeWaitAttentionForRun(ctx, record, waitingHeadSha, null);
     return { outcome: 'waiting', reason: 'premerge-pending' };
   }
   // AP1: the mode gate applies on the gathered fact hold too, so a pending
   // intent under a released fact stays `premerge-pending` under `human-gate`.
   const factHold = effectivePremergeHold(rawFactHold, record.tier, ctx.deps.premergeMode);
   if (factHold.kind === 'wait') {
+    await raisePremergeWaitAttentionForRun(ctx, record, waitingHeadSha, null);
     return { outcome: 'waiting', reason: 'premerge-pending' };
   }
   if (
@@ -770,6 +813,7 @@ export async function reconcilePremerge(
       ? ({ kind: 'wait', status: 'pending' } as LaneRunMergeHold)
       : modeHold;
   if (hold.kind === 'wait') {
+    await raisePremergeWaitAttentionForRun(ctx, record, carry === null ? headSha : carry.toHeadSha, null);
     return { outcome: 'waiting', reason: 'premerge-pending' };
   }
   let workOrder: WorkOrderRecord | null;
