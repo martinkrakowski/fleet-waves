@@ -404,15 +404,17 @@ export function laneReviewSeatOf(input: {
   // A review outcome never reaches this set. When every eligible seat is
   // unavailable the choice is made without that skip, so the transport retry
   // budget (not a seat count) decides when the run parks.
-  const unavailable = new Set(
-    laneRunReviewSeatAvailability(input.entries, input.runId, input.kind, input.head12).excludedSeatIndexes,
-  );
-  const withUnavailable = new Set([...spent, ...unavailable]);
-  const first = reviewSeatChoice(input, withUnavailable, spent);
+  // A seat that answered `seat-none` no longer exists: it stays excluded in the
+  // fallback and, unlike the other unavailable seats, yields a recorded-fail pin.
+  const availability = laneRunReviewSeatAvailability(input.entries, input.runId, input.kind, input.head12);
+  const unavailable = new Set(availability.excludedSeatIndexes);
+  const seatNone = new Set(availability.seatNoneSeatIndexes);
+  const pinYields = new Set([...spent, ...seatNone]);
+  const first = reviewSeatChoice(input, new Set([...spent, ...unavailable]), pinYields);
   if (first.ok || unavailable.size === 0) {
     return first;
   }
-  return reviewSeatChoice(input, spent, spent);
+  return reviewSeatChoice(input, pinYields, pinYields);
 }
 
 function reviewSeatChoice(
@@ -426,13 +428,13 @@ function reviewSeatChoice(
     readonly sameFamily?: SameModelFamily;
   },
   exhausted: ReadonlySet<number>,
-  spent: ReadonlySet<number>,
+  pinYields: ReadonlySet<number>,
 ): LaneRunSeatFact {
   // PF7: a seat pinned by a recorded FAIL (D10) stays pinned through unavailability:
   // the same seat is retried with backoff and the run parks, never moving the
-  // re-review to another seat. Only an RM2-spent seat (`spent`) yields the pin.
+  // re-review to another seat. Only an RM2-spent or `seat-none` seat (`pinYields`) yields the pin.
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, input.kind);
-  if (pinned !== null && !spent.has(pinned)) {
+  if (pinned !== null && !pinYields.has(pinned)) {
     return pinned < input.plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
   }
   const sameFamily = input.sameFamily;
@@ -466,6 +468,7 @@ function lanePreMergeSeatOf(input: {
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly runId: string;
   readonly attemptRecords: readonly (AttemptRecord | null)[];
+  readonly head12: string | null;
   readonly sameFamily?: SameModelFamily;
 }): LaneRunSeatFact {
   const sameFamily = input.sameFamily;
@@ -481,7 +484,10 @@ function lanePreMergeSeatOf(input: {
   }
   const seats = input.plan.getSeats('review');
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, 'pre-merge');
-  if (pinned !== null) {
+  const availability = laneRunReviewSeatAvailability(input.entries, input.runId, 'pre-merge', input.head12);
+  const unavailable = new Set(availability.excludedSeatIndexes);
+  const seatNone = new Set(availability.seatNoneSeatIndexes);
+  if (pinned !== null && !seatNone.has(pinned)) {
     const seat = seats[pinned];
     const models = strictImplementerModelsOf(attempts);
     if (
@@ -494,7 +500,10 @@ function lanePreMergeSeatOf(input: {
     }
     return { ok: true, seatIndex: pinned };
   }
-  const selected = selectPreMergeSeat({ seats, attempts, sameFamily });
+  let selected = selectPreMergeSeat({ seats, attempts, sameFamily, excludedSeatIndexes: unavailable });
+  if (!selected.ok && seatNone.size > 0 && unavailable.size > seatNone.size) {
+    selected = selectPreMergeSeat({ seats, attempts, sameFamily, excludedSeatIndexes: seatNone });
+  }
   return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
@@ -691,6 +700,7 @@ export async function gatherSeatSelectionFacts(
   let pin: SeatSelectionPin | null = null;
   let exhaustedSeatIndexes: ReadonlySet<number> = new Set();
   let unavailableSeatIndexes: ReadonlySet<number> = new Set();
+  let seatNoneSeatIndexes: ReadonlySet<number> = new Set();
   let headReviewFail = false;
   if (request.role === 'review') {
     const kind = request.kind ?? 'code-review';
@@ -698,13 +708,13 @@ export async function gatherSeatSelectionFacts(
       exhaustedSeatIndexes = new Set(
         laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
       );
-      unavailableSeatIndexes = new Set(
-        laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12).excludedSeatIndexes,
-      );
+      const availability = laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12);
+      unavailableSeatIndexes = new Set(availability.excludedSeatIndexes);
+      seatNoneSeatIndexes = new Set(availability.seatNoneSeatIndexes);
     }
     if (journalWired) {
       const pinned = pinnedReviewSeatIndex(entries, deps.runId!, kind);
-      if (pinned !== null && !exhaustedSeatIndexes.has(pinned)) {
+      if (pinned !== null && !exhaustedSeatIndexes.has(pinned) && !seatNoneSeatIndexes.has(pinned)) {
         pin = { seatIndex: pinned, pinReason: 'recorded-fail' };
       } else if (pinned === null && head12 !== null) {
         const fact = laneRunReviewFact(entries, deps.runId!, kind, head12);
