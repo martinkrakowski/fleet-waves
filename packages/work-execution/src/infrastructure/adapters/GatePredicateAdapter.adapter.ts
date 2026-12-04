@@ -91,7 +91,7 @@ import {
   invokesPackageScript,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, gateJobKeyHash } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -261,6 +261,12 @@ interface DetachedGateContext {
   /** Jobs read or started by this call that have not ended; bounded by the host's slot budget. */
   active: number;
   readonly capacity: number;
+  /**
+   * At most ONE batched status read per evaluation, shared by every detached decision of this call (the
+   * pass is a fresh process, so the memo does not outlive it). Created lazily on the first read and
+   * awaited, never re-run.
+   */
+  batchStatuses?: Promise<BatchJobStatusResult>;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
@@ -1195,7 +1201,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Per-gate-run environment readiness, memoized: the worktree's dependency
     // state is probed once and at most one bounded install runs, even when
     // several command predicates start concurrently under the slot budget.
-    const detached = this.detachedContextFor(executor, request, budget);
+    const detached = early ?? this.detachedContextFor(executor, request, budget);
     const environmentReady = this.environmentInstaller(executor, request.worktreePath, gateSlot, budget, detached);
     // Every command starts at once; the budget decides how many really run. Each
     // predicateForCommand call settles on its own and never throws, so one
@@ -1248,9 +1254,26 @@ export class GatePredicateAdapter implements GatePredicatePort {
     };
   }
 
-  /** Marks every journalled job that is still running (or unreachable inside its deadline plus grace) as pending. */
+  /**
+   * Marks every journalled job that is still running (or unreachable inside its deadline plus grace) as
+   * pending. The pass reads every job's status in ONE batched call; only a batch-detected RUNNING job
+   * within its deadline is held without a per-job poll. Any other state — finished, timed out, died, past
+   * deadline, missing from the batch, or a failed batch — falls through to the per-job `poll`, which
+   * alone verifies the MAC, kills and marks a timeout and reads the tails.
+   */
   private async holdWhileKnownJobsRun(detached: DetachedGateContext): Promise<void> {
+    const batch = await this.batchStatusesFor(detached);
     for (const known of detached.known.values()) {
+      const status = batch.ok ? batch.statuses.get(known.jobRef) : undefined;
+      if (
+        batch.ok &&
+        status !== undefined &&
+        status.state === 'RUNNING' &&
+        this.nowMs() <= status.deadlineSec * 1000
+      ) {
+        detached.running.push(known);
+        continue;
+      }
       const polled = await detached.jobs.poll({
         jobRef: known.jobRef,
         key: known.key,
@@ -1266,6 +1289,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
       }
     }
+  }
+
+  /**
+   * The pass's shared batched status read: at most one `readStatuses` run per evaluation, whatever the
+   * number of journalled jobs or concurrent command predicates. Never throws.
+   */
+  private batchStatusesFor(detached: DetachedGateContext): Promise<BatchJobStatusResult> {
+    if (detached.batchStatuses === undefined) {
+      detached.batchStatuses = detached.jobs.readStatuses([detached.keyHash]);
+    }
+    return detached.batchStatuses;
   }
 
   /** The detached-job context of one evaluation, or undefined when the request or the adapter did not opt in. */
@@ -1343,6 +1377,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // The host's slot budget bounds how many of this gate's jobs run at once.
       detached.queued = true;
       return JOB_PENDING;
+    }
+    // ASYNC-GATE: one batched status read serves every journalled job of this pass. A batch-detected
+    // RUNNING job within its deadline is held without a per-job poll (and reserves one start slot);
+    // any other state — finished, timed out, died, past deadline, missing from the batch, or a failed
+    // batch — falls through to the per-job `poll`, which alone verifies the MAC, kills and marks a
+    // timeout and reads the tails.
+    if (known !== undefined) {
+      const batch = await this.batchStatusesFor(detached);
+      const status = batch.ok ? batch.statuses.get(jobRef) : undefined;
+      if (batch.ok && status?.state === 'RUNNING' && this.nowMs() <= status.deadlineSec * 1000) {
+        detached.active += 1;
+        detached.running.push(known);
+        return JOB_PENDING;
+      }
     }
     const key = known?.key ?? randomBytes(32).toString('hex');
     // The record (with its key) is journalled BEFORE the job starts: if that fails the job is never started,
