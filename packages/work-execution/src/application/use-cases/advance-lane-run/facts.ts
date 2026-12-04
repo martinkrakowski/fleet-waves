@@ -23,6 +23,7 @@ import {
   laneRunPremergePost,
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
+  laneRunCollectRefusalNormalized,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
@@ -346,6 +347,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
+    collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
@@ -452,6 +454,7 @@ export function refreshGatheredJournalFacts(
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
+      collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
     },
   };
 }

@@ -595,6 +595,55 @@ describe('global rules', () => {
     }
   });
 
+  it('G8c: a normalized collect refusal in round 1 enters fixing', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const facts = baseFacts({
+      state: 'collecting',
+      attempt: attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' }),
+      refusedStep: 'collect',
+      collectRefusalNormalized: true,
+    });
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'fixing' });
+  });
+
+  it('G8c: a normalized collect refusal in round 2 parks blocker-after-round-2', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const facts = baseFacts({
+      state: 'collecting',
+      attempt: attemptFact({ attemptId: 'a3', round: 2, phase: 'ended' }),
+      refusedStep: 'collect',
+      collectRefusalNormalized: true,
+    });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'collecting',
+    });
+  });
+
+  it('G8c: a collect refusal in round 0, or one not normalized, still parks step-refused', () => {
+    const round0 = record({});
+    const normalizedRound0 = baseFacts({
+      state: 'collecting',
+      attempt: attemptFact({ phase: 'ended' }),
+      refusedStep: 'collect',
+      collectRefusalNormalized: true,
+    });
+    assertDecision(normalizedRound0, round0, decide(round0, normalizedRound0), {
+      kind: 'park', reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting',
+    });
+    const round1 = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    for (const collectRefusalNormalized of [false, undefined]) {
+      const facts = baseFacts({
+        state: 'collecting',
+        attempt: attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' }),
+        refusedStep: 'collect',
+        ...(collectRefusalNormalized === undefined ? {} : { collectRefusalNormalized }),
+      });
+      assertDecision(facts, round1, decide(round1, facts), {
+        kind: 'park', reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting',
+      });
+    }
+  });
+
   it('a pending unread intent wins over a stop request in either mode', () => {
     const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'unread' as const };
     for (const stopMode of ['force', 'graceful'] as const) {
@@ -1534,6 +1583,46 @@ describe('fixing state', () => {
     expect(decide(rec, facts)).toEqual({
       kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/0/a3`, round: 2, seatIndex: 0, head12: null, retry: null,
     });
+  });
+
+  it('fixing round 1 with an ended round-1 attempt and a normalized collect refusal prepares round 2', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' }),
+      collectRefusalNormalized: true,
+    });
+    expect(decide(rec, facts)).toEqual({
+      kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/0/a3`, round: 2, seatIndex: 0, head12: null, retry: null,
+    });
+  });
+
+  it('fixing round 1 with an ended attempt from another round still waits prior-not-ended', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ round: 0, phase: 'ended' }),
+      collectRefusalNormalized: true,
+    });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+  });
+
+  it('fixing round 1 with an ended round-1 attempt and no normalized collect refusal still waits prior-not-ended', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    for (const collectRefusalNormalized of [false, undefined]) {
+      const facts = baseFacts({
+        state: 'fixing',
+        attempt: attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' }),
+        ...(collectRefusalNormalized === undefined ? {} : { collectRefusalNormalized }),
+      });
+      expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+    }
+  });
+
+  it('fixing with no attempt waits facts-inconsistent even with a normalized collect refusal', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const facts = baseFacts({ state: 'fixing', attempt: null, collectRefusalNormalized: true });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 
   it('KF-17: a cancelled round-1 attempt with no dispatch record (a burned ordinal) is not this round: round 2 is prepared', () => {

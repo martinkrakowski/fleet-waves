@@ -3262,3 +3262,125 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     ]);
   });
 });
+
+describe('CDR1: a normalized collect refusal routes into the next fix round', () => {
+  const FIX_ID = 'attempt-fx-1';
+
+  function roundOneCollectKey(): string {
+    return stepKey({ round: 1, step: 'collect', seatIndex: 0, attemptOrdinal: 2, head12: null });
+  }
+
+  function roundTwoPrepareKey(): string {
+    return stepKey({ round: 2, step: 'prepare', seatIndex: 0, attemptOrdinal: 3, head12: null });
+  }
+
+  /** A round-1 run whose fix attempt ended and is being collected, with a recovery port that normalizes the worktree. */
+  async function roundOneCollectingHarness(overrides: Record<string, unknown> = {}): Promise<Harness> {
+    const prior = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const fix = endedAttempt({
+      id: FIX_ID,
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      completionReceipt: receipt({ attemptId: FIX_ID }),
+    });
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', FIX_ID], ...overrides }),
+      [prior, fix],
+    );
+    Object.assign(harness.deps, {
+      // Wired so the round-2 prepare reaches its journalled intent; its ports refuse whatever they are asked.
+      prepareFixAttempt: { prepareFixAttempt: async () => ({ outcome: 'refused', reason: 'not-used' }) },
+      prepareBrief: { prepareBrief: async () => ({ outcome: 'refused', reason: 'not-used' }) },
+      reviewRequest: {
+        requestReview: async () => ({ outcome: 'unavailable', reason: 'not-used' }),
+        findReviewReceipt: async () => ({ outcome: 'not-found' }),
+        findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
+      },
+      worktreeRecovery: {
+        preserveWorktreeEdits: async (request: { readonly patchPath: string }) => ({
+          outcome: 'preserved' as const, patchPath: request.patchPath, patchBytes: 1,
+        }),
+        resetWorktreeToHead: async () => ({ outcome: 'reset' as const, headCommit: COMMIT }),
+        removeUntrackedFiles: async () => ({ outcome: 'removed' as const }),
+      },
+    });
+    // The round-0 gate failure that sent the run into its first fix round is the fix source of round 2.
+    const round0Gate = stepKey({ round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+    await appendIntent(harness, round0Gate, null, NOW);
+    await appendResult(harness, round0Gate, 'completed', 'gate-failed', NOW);
+    const prepare = stepKey({ round: 1, step: 'prepare', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    await appendIntent(harness, prepare, FIX_ID, NOW);
+    await appendResult(harness, prepare, 'completed', 'prepared', NOW);
+    await conduct(harness, 'collecting', NOW);
+    return harness;
+  }
+
+  function intentKeys(entries: readonly LaneRunJournalEntryRecord[]): readonly (string | null)[] {
+    return entries.filter((entry) => entry.kind === 'intent').map((entry) => entry.key);
+  }
+
+  it('a round-1 diff-findings commit refusal enters fixing and journals a prepare intent at r2', async () => {
+    const harness = await roundOneCollectingHarness();
+    harness.setCommitAnswer({
+      outcome: 'refused',
+      reason: 'diff-findings',
+      findings: [{ path: 'packages/example/secret.txt', line: 3, rule: 'secret-shape' }],
+    });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'collect',
+      key: roundOneCollectKey(),
+      result: 'refused',
+      reasonCode: 'edit-only-diff-findings',
+    });
+    expect(harness.collectRequests).toHaveLength(0);
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+
+    await advance(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(intentKeys(entries)).toContain(roundTwoPrepareKey());
+  });
+
+  it('a round-1 run parked step-refused/collect with edit-only-diff-findings enters fixing once resumed', async () => {
+    const parked = { reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting', questionId: null };
+    const harness = await roundOneCollectingHarness({ parked, parkCount: 1 });
+    await appendIntent(harness, roundOneCollectKey(), null, NOW);
+    await appendResult(harness, roundOneCollectKey(), 'refused', 'edit-only-diff-findings', NOW);
+    await conduct(harness, 'parked', NOW);
+
+    const saved = await harness.runRepo.get(RUN_ID);
+    const resume = new ResumeLaneRunUseCase({ runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid });
+    const requested = await resume.requestResume({
+      runId: RUN_ID, via: 'cli', expectedRevision: saved?.revision, entryId: harness.deps.newUlid(),
+      nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(applied.outcome).toBe('resumed');
+
+    expect(await advance(harness, { nowIso: '2026-10-27T10:03:00.000Z' })).toEqual({ outcome: 'entered', state: 'fixing' });
+    await advance(harness, { nowIso: '2026-10-27T10:04:00.000Z' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(intentKeys(entries)).toContain(roundTwoPrepareKey());
+  });
+
+  it('a round-1 edit-only-refused commit refusal still parks step-refused/collect', async () => {
+    const harness = await roundOneCollectingHarness();
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'merge-state-present', findings: [] });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'collect',
+      key: roundOneCollectKey(),
+      result: 'refused',
+      reasonCode: 'edit-only-refused',
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(intentKeys(entries)).not.toContain(roundTwoPrepareKey());
+  });
+});

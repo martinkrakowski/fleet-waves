@@ -37,7 +37,8 @@ export const LANE_RUN_EXITS = {
   dispatching: ['running', 'seat-failed'],
   running: ['collecting', 'seat-failed'],
   'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed'],
+  // A normalized collect refusal (SN1 / CB8) in round 1 goes to the next fix round.
+  collecting: ['gating', 'seat-failed', 'fixing'],
   gating: ['brief-check', 'fixing'],
   'brief-check': ['code-review', 'fixing'],
   'code-review': ['accepting', 'fixing'],

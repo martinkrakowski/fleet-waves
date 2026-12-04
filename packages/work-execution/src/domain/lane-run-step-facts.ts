@@ -996,6 +996,42 @@ export function laneRunRecordedSeatAdvance(
   return parsed.step;
 }
 
+const NORMALIZED_COLLECT_REFUSAL_REASONS: readonly string[] = [
+  'edit-only-diff-findings',
+  'edits-outside-owned-paths',
+  'staged-content-findings',
+];
+
+/**
+ * True when the run's latest final step-key result is a `collect` refusal at `round` whose reason code is one
+ * of the three that normalize the worktree before they are journalled (SN1 / CB8), so a fix round may start
+ * from the clean tree. Any other entry, round or reason reads false. Pure; never throws.
+ */
+export function laneRunCollectRefusalNormalized(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): boolean {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return false;
+  }
+  let latest: LaneRunJournalEntryRecord | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+      continue;
+    }
+    latest = entry;
+  }
+  if (latest === null || latest.key === null || latest.kind !== 'result' || latest.outcome !== 'refused') {
+    return false;
+  }
+  const parsed = parseLaneRunKey(latest.key);
+  if (parsed === null || parsed.kind !== 'step' || parsed.round !== round || parsed.step !== 'collect') {
+    return false;
+  }
+  return typeof latest.reasonCode === 'string' && NORMALIZED_COLLECT_REFUSAL_REASONS.includes(latest.reasonCode);
+}
+
 /**
  * GB4: true when this run has a final `ci` result with reason `ci-failed`
  * at `head12` in `round` — the CI failure is already journalled and only the
