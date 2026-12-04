@@ -30,6 +30,14 @@ const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The detached shell writes its counter asynchronously: wait for the file to hold `lines` lines, then assert. */
+const expectCounterLines = async (counter: string, lines: number): Promise<void> => {
+  const read = (): string[] => (existsSync(counter) ? readFileSync(counter, 'utf8').trim().split('\n').filter((l) => l !== '') : []);
+  const deadline = Date.now() + 5000;
+  while (read().length < lines && Date.now() < deadline) await sleep(25);
+  expect(read()).toHaveLength(lines);
+};
+
 /** Git and probe calls are answered by a fake; the job poll, status and tail calls reach a real shell. */
 class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
@@ -145,7 +153,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       expect(done.results[2]?.exitCode).toBe(0);
       expect(done.results[2]?.durationMs).toBeGreaterThanOrEqual(1500);
     }
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   const jobRefFor = (jobKey: string): string => createHash('sha256').update(jobKey).digest('hex').slice(0, 24) + '-c0';
@@ -179,7 +187,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'unknown' });
     }
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   it('a job whose record cannot be journalled is not started; the next call from a NEW adapter journals it first and its result authenticates', async () => {
@@ -218,7 +226,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
     }
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   it('a host name with a lone surrogate is refused before any job starts (H30)', async () => {
@@ -309,7 +317,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     await sleep(1500);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   it('a failed first poll where nothing started reads as lost (unknown), never as a pass', async () => {
@@ -652,15 +660,17 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const ref = jobs[0]!.jobRef;
       const variants: CommandRunResult[] = [
         { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' },
-        { exitCode: 0, signal: null, stdout: `J ${ref} RUNNING 1 2\n`, stderr: '' },
+        { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\n`, stderr: '' },
+        { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\nEND 5\n`, stderr: '' },
         { exitCode: 0, signal: null, stdout: `J ${ref} BOGUS 1 2\nEND 1\n`, stderr: '' },
         { exitCode: 0, signal: null, stdout: 'J 0 0 0 0\n', stderr: '' },
       ];
       for (const bad of variants) {
         executor = Object.assign(new HybridExecutor(), { run: statusAnswerRef(real, bad) });
         const during = await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-badbatch', knownJobs: jobs }));
+        expect(during.outcome).not.toBe('evaluated');
         expect(during.outcome).toBe('pending');
-        expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+        await expectCounterLines(counter, 1);
       }
     }, 20_000);
 
@@ -678,9 +688,11 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const subject = adapter();
       const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing' })));
       executor = Object.assign(real, { run: statusAnswer('END 0\n') });
+      const pollsBefore = real.pollCalls;
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
-      expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+      expect(real.pollCalls).toBeGreaterThan(pollsBefore);
+      await expectCounterLines(counter, 1);
     }, 20_000);
 
     it('a batch claiming FINISHED exit 0 with a forged MAC decides unknown via the per-job poll while a sibling decides normally', async () => {
@@ -711,14 +723,14 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       });
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
-      expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+      await expectCounterLines(counter, 1);
       await sleep(2500);
       const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
       expect(done.outcome).toBe('evaluated');
       if (done.outcome === 'evaluated') {
         expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
       }
-      expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+      await expectCounterLines(counter, 1);
     }, 20_000);
 
     it('a batch-detected RUNNING job past its deadline falls through to the per-job poll, which marks the timeout', async () => {
@@ -775,7 +787,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-opt', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
       expect(executor.statusCalls).toBe(1);
-      expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+      await expectCounterLines(counter, 1);
     }, 20_000);
   });
 });

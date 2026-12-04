@@ -6,7 +6,7 @@
 // alone verifies MACs, kills timeouts and reads tails.
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -121,10 +121,13 @@ describe('DetachedGateJobs.readStatuses against a real shell', () => {
     const deadline = Math.floor(Date.now() / 1000) + 300;
     job(root, `${hash}-c0`, `100 ${deadline} ${RUN_A}\n`, { pid: '999999999\n' });
     const names = () => readdirSync(root).sort().join(',');
+    const snapshot = () =>
+      names() + '|' + readdirSync(root).sort().map((d) => readdirSync(join(root, d)).sort().map((f) => `${d}/${f}=${readFileSync(join(root, d, f), 'utf8')}`).join(';')).join(';');
+    const before = snapshot();
     const first = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
     const again = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
     expect(first.ok && again.ok && again.statuses.get(`${hash}-c0`)?.state).toBe('DIED');
-    expect(names()).toBe(names());
+    expect(snapshot()).toBe(before);
   });
 
   it('answers an empty batch for a hash with no directories, and a root that does not exist fails closed', async () => {
