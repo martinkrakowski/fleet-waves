@@ -1,3 +1,4 @@
+import { OwnerItem, OwnerItemRepositoryAdapter } from '@fleet/operator-coordination';
 import { describe, expect, it } from 'vitest';
 import {
   ChangeFeed,
@@ -241,7 +242,6 @@ describe('ChangeFeed', () => {
 
 describe('ChangeFeed owner-item signals', () => {
   it('emits owner-item on OwnerItemRepositoryAdapter save and read returns it', async () => {
-    const { OwnerItem, OwnerItemRepositoryAdapter } = await import('@fleet/operator-coordination');
     const feed = new ChangeFeed({ streamId: 'stream' });
     const adapter = new OwnerItemRepositoryAdapter({ changeSignal: feed });
     const opened = OwnerItem.open(
