@@ -1,6 +1,8 @@
 // The finished-job sweep against a real local shell (job directories written by hand): it removes only a
 // real directory with a real exit file past the retention that no live key hash names, and it never throws.
 
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,18 +18,42 @@ const HASH_C = 'c1b2c3d4e5f60718293a4b5c';
 const DAY = 86_400;
 const NOW = Math.floor(Date.now() / 1000);
 
-function job(root: string, ref: string, options: { exitAgeSec?: number; noExit?: boolean } = {}): string {
+const RUN_OWN = createHash('sha256').update('gate-run:own').digest('hex');
+const RUN_FOREIGN = createHash('sha256').update('gate-run:foreign').digest('hex');
+const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+/** 24-hex job hashes that never collide with HASH_A..C. */
+const hashN = (n: number): string => sha(`job-${n}`).slice(0, 24);
+
+/** The pid of a process that has already exited: not alive now. */
+const DEAD_PID = String(spawnSync('true').pid);
+
+interface JobOptions {
+  exitAgeSec?: number;
+  noExit?: boolean;
+  /** The meta file's content; null writes none. Default: an ancient deadline and no run id. */
+  meta?: string | null;
+  /** The pid file's content; absent writes none. */
+  pid?: string;
+  /** Sets the directory's own mtime (after every file is written). */
+  dirAgeSec?: number;
+}
+
+function job(root: string, ref: string, options: JobOptions = {}): string {
   const dir = join(root, ref);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'meta'), `1 2 -\n`);
+  if (options.meta !== null) writeFileSync(join(dir, 'meta'), options.meta ?? `1 2 -\n`);
+  if (options.pid !== undefined) writeFileSync(join(dir, 'pid'), options.pid);
   if (options.noExit !== true) {
     const exit = join(dir, 'exit');
     writeFileSync(exit, '0 5 mac\n');
     const at = NOW - (options.exitAgeSec ?? 10 * DAY);
     utimesSync(exit, at, at);
   }
+  if (options.dirAgeSec !== undefined) utimesSync(dir, NOW - options.dirAgeSec, NOW - options.dirAgeSec);
   return dir;
 }
+
+const metaOf = (deadlineAgeSec: number, run: string): string => `${NOW - deadlineAgeSec - 60} ${NOW - deadlineAgeSec} ${run}\n`;
 
 describe('DetachedGateJobs.sweepFinished against a real shell', () => {
   let base: string;
@@ -62,7 +88,7 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
   });
 
   it('never touches a running job (no exit file)', async () => {
-    const running = job(root, `${HASH_A}-c3`, { noExit: true });
+    const running = job(root, `${HASH_A}-c3`, { noExit: true, pid: `${process.pid}\n` });
     expect(await sweep()).toMatchObject({ ok: true, removed: 0, keptNoExit: 1 });
     expect(existsSync(running)).toBe(true);
   });
@@ -137,5 +163,200 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(await new DetachedGateJobs(run({ exitCode: 1, signal: null, stdout: '', stderr: '' })).sweepFinished(request)).toEqual({ ok: false });
     expect(await new DetachedGateJobs(run({ exitCode: 0, signal: null, stdout: 'garbage', stderr: '' })).sweepFinished(request)).toEqual({ ok: false });
     expect(await new DetachedGateJobs({ run: async () => { throw new Error('x'); } }).sweepFinished(request)).toEqual({ ok: false });
+  });
+
+  it('returns ok false on empty output or malformed SWEEP counts', async () => {
+    const answer = (stdout: string): CommandExecutorPort => ({ run: async () => ({ exitCode: 0, signal: null, stdout, stderr: '' }) });
+    const request = { retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [] as string[] };
+    for (const stdout of ['', '\n', 'SWEEP 1 2 3', 'SWEEP a 0 0 0 0 0 0 0', 'SWEEP 0 0 0 0 0 0 2 0', 'SWEEP 0 0 0 0 0 0 0 0 0', 'SWEEP 0 0 0 0 0 0 0 -1']) {
+      expect(await new DetachedGateJobs(answer(stdout)).sweepFinished(request)).toEqual({ ok: false });
+    }
+  });
+
+  it('parses a legacy 7-field SWEEP line with removedNoExit defaulted to 0', async () => {
+    const answer = (stdout: string): CommandExecutorPort => ({ run: async () => ({ exitCode: 0, signal: null, stdout, stderr: '' }) });
+    const request = { retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [] as string[] };
+    expect(await new DetachedGateJobs(answer('SWEEP 5 2 1 1 0 0 1\n')).sweepFinished(request)).toEqual({
+      ok: true, examined: 5, removed: 2, removedNoExit: 0, keptLive: 1, keptYoung: 1, keptNoExit: 0, refused: 0, capped: true,
+    });
+    expect(await new DetachedGateJobs(answer('SWEEP 5 2 1 1 0 0 0 1\n')).sweepFinished(request)).toMatchObject({
+      ok: true, removed: 2, removedNoExit: 1, capped: false,
+    });
+  });
+
+  it('removes a dead no-exit directory older than retention and counts removedNoExit', async () => {
+    const dead = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(10 * DAY, RUN_OWN) });
+    const finished = job(root, `${HASH_B}-c1`, { meta: metaOf(10 * DAY, RUN_OWN) });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, examined: 2, removed: 2, removedNoExit: 1, refused: 0 });
+    expect(existsSync(dead)).toBe(false);
+    expect(existsSync(finished)).toBe(false);
+  });
+
+  it('removes a dead no-exit directory that never wrote a pid file', async () => {
+    const dir = job(root, `${HASH_A}-c1`, { noExit: true, meta: metaOf(10 * DAY, RUN_OWN) });
+    expect(await sweep()).toMatchObject({ ok: true, removed: 1, removedNoExit: 1 });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('keeps a running no-exit directory (pid alive) even when deadline is past retention', async () => {
+    const dir = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${process.pid}\n`, meta: metaOf(30 * DAY, RUN_OWN), dirAgeSec: 30 * DAY });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, removedNoExit: 0, keptNoExit: 1 });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('keeps a young dead no-exit directory whose deadline is within retention', async () => {
+    const dir = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(DAY, RUN_OWN), dirAgeSec: 30 * DAY });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, removedNoExit: 0, keptYoung: 1 });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('keeps a lost-meta no-exit directory under 2x retention and removes it past 2x retention', async () => {
+    const dir = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: null, dirAgeSec: 5 * DAY });
+    expect(await sweep()).toMatchObject({ ok: true, removed: 0, keptNoExit: 1 });
+    expect(existsSync(dir)).toBe(true);
+    utimesSync(dir, NOW - 7 * DAY, NOW - 7 * DAY);
+    expect(await sweep()).toMatchObject({ ok: true, removed: 1, removedNoExit: 1 });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('treats a meta without a numeric deadline like a lost meta', async () => {
+    const young = job(root, `${HASH_A}-c1`, { noExit: true, meta: 'x y z\n', dirAgeSec: 5 * DAY });
+    const old = job(root, `${HASH_B}-c1`, { noExit: true, meta: 'x y z\n', dirAgeSec: 7 * DAY });
+    expect(await sweep()).toMatchObject({ ok: true, removed: 1, removedNoExit: 1, keptNoExit: 1 });
+    expect(existsSync(young)).toBe(true);
+    expect(existsSync(old)).toBe(false);
+  });
+
+  it('honours a leading-zero or 13+ digit deadline directly, never the directory mtime', async () => {
+    // A zero-padded past deadline is removed although the directory itself is brand new.
+    const padded = job(root, `${HASH_A}-c1`, { noExit: true, meta: `1 00${NOW - 10 * DAY} ${RUN_OWN}\n` });
+    // Leading zeros that would be an invalid octal literal in shell arithmetic.
+    const octalLooking = job(root, `${HASH_B}-c1`, { noExit: true, meta: `1 0000000089 ${RUN_OWN}\n` });
+    // A 13-digit (far future) and a 25-digit deadline are young although the directory mtime is old.
+    const future13 = job(root, `${HASH_C}-c1`, { noExit: true, meta: `1 9999999999999 ${RUN_OWN}\n`, dirAgeSec: 30 * DAY });
+    const future25 = job(root, `${hashN(1)}-c1`, { noExit: true, meta: `1 ${'9'.repeat(25)} ${RUN_OWN}\n`, dirAgeSec: 30 * DAY });
+    // A zero-padded recent deadline is young although the directory mtime is old.
+    const paddedYoung = job(root, `${hashN(2)}-c1`, { noExit: true, meta: `1 00${NOW - DAY} ${RUN_OWN}\n`, dirAgeSec: 30 * DAY });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 2, removedNoExit: 2, keptYoung: 3, refused: 0 });
+    expect(existsSync(padded)).toBe(false);
+    expect(existsSync(octalLooking)).toBe(false);
+    for (const dir of [future13, future25, paddedYoung]) expect(existsSync(dir)).toBe(true);
+  });
+
+  it('refuses a no-exit directory whose pid file is damaged and never removes it', async () => {
+    const dirs = [
+      job(root, `${hashN(1)}-c1`, { noExit: true, pid: 'not-a-pid\n', meta: metaOf(30 * DAY, RUN_OWN) }),
+      job(root, `${hashN(2)}-c1`, { noExit: true, pid: '', meta: metaOf(30 * DAY, RUN_OWN) }),
+      job(root, `${hashN(3)}-c1`, { noExit: true, pid: '0\n', meta: metaOf(30 * DAY, RUN_OWN) }),
+      job(root, `${hashN(4)}-c1`, { noExit: true, pid: '12\n34\n', meta: metaOf(30 * DAY, RUN_OWN) }),
+      job(root, `${hashN(5)}-c1`, { noExit: true, pid: '99999999999999\n', meta: metaOf(30 * DAY, RUN_OWN) }),
+    ];
+    const notAFile = job(root, `${hashN(6)}-c1`, { noExit: true, meta: metaOf(30 * DAY, RUN_OWN) });
+    mkdirSync(join(notAFile, 'pid'));
+    dirs.push(notAFile);
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, removedNoExit: 0, refused: 6 });
+    for (const dir of dirs) expect(existsSync(dir)).toBe(true);
+  });
+
+  it('refuses symlinked meta or pid files', async () => {
+    const real = join(base, 'real');
+    mkdirSync(real);
+    writeFileSync(join(real, 'meta'), metaOf(30 * DAY, RUN_OWN));
+    writeFileSync(join(real, 'pid'), `${DEAD_PID}\n`);
+    const linkedPid = job(root, `${HASH_A}-c1`, { noExit: true, meta: metaOf(30 * DAY, RUN_OWN) });
+    symlinkSync(join(real, 'pid'), join(linkedPid, 'pid'));
+    const linkedMetaNoExit = job(root, `${HASH_B}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: null });
+    symlinkSync(join(real, 'meta'), join(linkedMetaNoExit, 'meta'));
+    const linkedMetaFinished = job(root, `${HASH_C}-c1`, { meta: null });
+    symlinkSync(join(real, 'meta'), join(linkedMetaFinished, 'meta'));
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, refused: 3 });
+    for (const dir of [linkedPid, linkedMetaNoExit, linkedMetaFinished, real]) expect(existsSync(dir)).toBe(true);
+  });
+
+  it('keeps a directory whose meta run id is not in knownRunIds', async () => {
+    const foreignFinished = job(root, `${HASH_A}-c1`, { meta: metaOf(10 * DAY, RUN_FOREIGN) });
+    const foreignNoExit = job(root, `${HASH_B}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(10 * DAY, RUN_FOREIGN) });
+    const own = job(root, `${HASH_C}-c1`, { meta: metaOf(10 * DAY, RUN_OWN) });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 1, removedNoExit: 0, refused: 2 });
+    expect(existsSync(foreignFinished)).toBe(true);
+    expect(existsSync(foreignNoExit)).toBe(true);
+    expect(existsSync(own)).toBe(false);
+  });
+
+  it('keeps every directory that names a run when the known set is empty, and enforces nothing when omitted', async () => {
+    const named = job(root, `${HASH_A}-c1`, { meta: metaOf(10 * DAY, RUN_FOREIGN) });
+    expect(await sweep({ knownRunIds: [] })).toMatchObject({ ok: true, removed: 0, refused: 1 });
+    expect(existsSync(named)).toBe(true);
+    expect(await sweep()).toMatchObject({ ok: true, removed: 1, refused: 0 });
+    expect(existsSync(named)).toBe(false);
+  });
+
+  it('refuses a meta run id with unexpected characters', async () => {
+    const dir = job(root, `${HASH_A}-c1`, { meta: `1 2 bad;id\n` });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, refused: 1 });
+    expect(await sweep()).toMatchObject({ ok: true, removed: 0, refused: 1 });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('keeps an unknown-owner (-) directory until 3x retention', async () => {
+    const finishedYoung = job(root, `${HASH_A}-c1`, { exitAgeSec: 8 * DAY });
+    const finishedOld = job(root, `${HASH_B}-c1`, { exitAgeSec: 10 * DAY });
+    const noMetaFinished = job(root, `${HASH_C}-c1`, { exitAgeSec: 8 * DAY, meta: null });
+    const noExitYoung = job(root, `${hashN(1)}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(8 * DAY, '-') });
+    const noExitOld = job(root, `${hashN(2)}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(10 * DAY, '-') });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 2, removedNoExit: 1, keptYoung: 3, refused: 0 });
+    for (const dir of [finishedYoung, noMetaFinished, noExitYoung]) expect(existsSync(dir)).toBe(true);
+    expect(existsSync(finishedOld)).toBe(false);
+    expect(existsSync(noExitOld)).toBe(false);
+  });
+
+  it('dry run counts removed and removedNoExit without deleting', async () => {
+    const dead = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: metaOf(10 * DAY, RUN_OWN) });
+    const finished = job(root, `${HASH_B}-c1`, { meta: metaOf(10 * DAY, RUN_OWN) });
+    expect(await sweep({ dryRun: true, knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 2, removedNoExit: 1 });
+    expect(existsSync(dead)).toBe(true);
+    expect(existsSync(finished)).toBe(true);
+  });
+
+  it('rejects knownRunIds over the cap or with invalid characters without running anything', async () => {
+    let ran = false;
+    const executor: CommandExecutorPort = { run: async () => { ran = true; return {} as CommandRunResult; } };
+    const jobs = new DetachedGateJobs(executor, { root });
+    const request = { retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [] as string[] };
+    const sparse = new Array<string>(2);
+    sparse[0] = RUN_OWN;
+    const getter = [RUN_OWN];
+    Object.defineProperty(getter, 0, { get: () => RUN_OWN });
+    const bad: unknown[] = [
+      Array.from({ length: 2001 }, (_, i) => sha(String(i))),
+      ['-'], [''], ['has space'], ['line\nbreak'], ['semi;colon'], ['x'.repeat(129)], [`.${RUN_OWN}`], [42], sparse, getter, 'not-an-array',
+    ];
+    for (const knownRunIds of bad) {
+      expect(await jobs.sweepFinished({ ...request, knownRunIds: knownRunIds as string[] })).toEqual({ ok: false });
+    }
+    expect(ran).toBe(false);
+    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 2000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
+    expect(ran).toBe(true);
+  });
+
+  it('sends the known run ids on stdin and the enforce flag as an argument, never the ids in argv', async () => {
+    const seen: { argv: readonly string[]; input: string | undefined }[] = [];
+    const executor: CommandExecutorPort = {
+      run: async (argv, options) => {
+        seen.push({ argv, input: options?.input });
+        return { exitCode: 0, signal: null, stdout: 'SWEEP 0 0 0 0 0 0 0 0\n', stderr: '' };
+      },
+    };
+    const jobs = new DetachedGateJobs(executor, { root });
+    const request = { retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [HASH_A] };
+    await jobs.sweepFinished({ ...request, knownRunIds: [RUN_OWN, 'run-2'] });
+    await jobs.sweepFinished({ ...request, knownRunIds: [] });
+    await jobs.sweepFinished(request);
+    expect(seen[0]?.input).toBe(`${RUN_OWN}\nrun-2\n`);
+    expect(seen[1]?.input).toBe('');
+    expect(seen[2]?.input).toBeUndefined();
+    expect(seen.map((call) => call.argv[8])).toEqual(['1', '1', '0']);
+    expect(seen.map((call) => call.argv[9])).toEqual([HASH_A, HASH_A, HASH_A]);
+    expect(seen.every((call) => !call.argv.includes(RUN_OWN))).toBe(true);
   });
 });

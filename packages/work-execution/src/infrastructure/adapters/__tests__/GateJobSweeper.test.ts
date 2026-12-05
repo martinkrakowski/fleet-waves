@@ -1,6 +1,8 @@
 // The sweep composes the live-run read, the journal's latest gate key and the host sweep: a live run's
 // directory is kept, and any doubt about the live set cancels the sweep before anything is removed.
 
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +17,11 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 const HEAD = 'a'.repeat(40);
 const DAY = 86_400;
 const NOW = Math.floor(Date.now() / 1000);
+/** The run id the gate adapter records in a job's meta for one gate job key. */
+const gateRunId = (key: string): string => createHash('sha256').update('gate-run:' + key).digest('hex');
+const FOREIGN_RUN = gateRunId('some-other-installation:' + HEAD);
+/** The pid of a process that has already exited. */
+const DEAD_PID = String(spawnSync('true').pid);
 
 function acceptEntry(attemptId: string, gateRun: number): unknown {
   const suffix = gateRun === 0 ? '' : `/g${gateRun}`;
@@ -34,12 +41,17 @@ describe('GateJobSweeper', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  function makeDir(ref: string): string {
+  function makeDir(ref: string, options: { run?: string; ageDays?: number; noExit?: boolean } = {}): string {
     const dir = join(root, ref);
+    const ageSec = (options.ageDays ?? 10) * DAY;
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'meta'), '1 2 -\n');
-    writeFileSync(join(dir, 'exit'), '0 5 mac\n');
-    utimesSync(join(dir, 'exit'), NOW - 10 * DAY, NOW - 10 * DAY);
+    writeFileSync(join(dir, 'meta'), `${NOW - ageSec - 60} ${NOW - ageSec} ${options.run ?? '-'}\n`);
+    if (options.noExit === true) {
+      writeFileSync(join(dir, 'pid'), `${DEAD_PID}\n`);
+    } else {
+      writeFileSync(join(dir, 'exit'), '0 5 mac\n');
+      utimesSync(join(dir, 'exit'), NOW - ageSec, NOW - ageSec);
+    }
     return dir;
   }
 
@@ -157,7 +169,9 @@ describe('GateJobSweeper', () => {
     const key = gateJobKey('att-real', HEAD, 0);
     const jobRef = `${gateJobKeyHash(key)}-c1`;
     const jobs = new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: ptrace });
-    const request = { jobRef, mode: 'start' as const, key: 'a'.repeat(64), timeoutMs: 20_000, argv: ['true'], maxOutputBytes: 1024 };
+    const request = {
+      jobRef, mode: 'start' as const, key: 'a'.repeat(64), runId: gateRunId(key), timeoutMs: 20_000, argv: ['true'], maxOutputBytes: 1024,
+    };
     let polled = await jobs.poll(request);
     for (let i = 0; i < 100 && polled.state === 'running'; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -179,6 +193,154 @@ describe('GateJobSweeper', () => {
     }).sweep(request0());
     expect(done).toMatchObject({ outcome: 'swept', removed: 1 });
     expect(existsSync(dir)).toBe(false);
+  });
+
+  it('removes a dead no-exit job of a terminal run and reports removedNoExit', async () => {
+    const key = gateJobKey('att-done', HEAD, 0);
+    const dead = makeDir(`${gateJobKeyHash(key)}-c1`, { run: gateRunId(key), noExit: true });
+    const finished = makeDir(`${gateJobKeyHash(key)}-install`, { run: gateRunId(key) });
+    const out = await sweeper({
+      runs: { 'run-done': { attempts: ['att-done'], state: 'merged' } },
+      journals: { 'att-done': [acceptEntry('att-done', 0)] },
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 2, removedNoExit: 1, refused: 0 });
+    expect(existsSync(dead)).toBe(false);
+    expect(existsSync(finished)).toBe(false);
+  });
+
+  it('keeps a dead no-exit job of a live run', async () => {
+    const key = gateJobKey('att-live', HEAD, 0);
+    const dead = makeDir(`${gateJobKeyHash(key)}-c1`, { run: gateRunId(key), noExit: true });
+    const out = await sweeper({
+      runs: { 'run-live': { attempts: ['att-live'], state: 'gating' } },
+      journals: { 'att-live': [acceptEntry('att-live', 0)] },
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 0, removedNoExit: 0, keptLive: 1 });
+    expect(existsSync(dead)).toBe(true);
+  });
+
+  it('keeps finished and dead no-exit jobs belonging to another installation', async () => {
+    const foreignFinished = makeDir(`${gateJobKeyHash('foreign-1')}-c1`, { run: FOREIGN_RUN });
+    const foreignNoExit = makeDir(`${gateJobKeyHash('foreign-2')}-c1`, { run: FOREIGN_RUN, noExit: true });
+    const key = gateJobKey('att-done', HEAD, 0);
+    const own = makeDir(`${gateJobKeyHash(key)}-c1`, { run: gateRunId(key) });
+    const out = await sweeper({
+      runs: { 'run-done': { attempts: ['att-done'], state: 'merged' } },
+      journals: { 'att-done': [acceptEntry('att-done', 0)] },
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 1, removedNoExit: 0, refused: 2 });
+    expect(existsSync(foreignFinished)).toBe(true);
+    expect(existsSync(foreignNoExit)).toBe(true);
+    expect(existsSync(own)).toBe(false);
+  });
+
+  it('sweeps this installation\'s jobs by the adapter\'s sha256(gate-run:key) id of every gate run, and keeps foreign hashes', async () => {
+    const run0 = gateJobKey('att-a', HEAD, 0);
+    const run2 = gateJobKey('att-a', HEAD, 2);
+    const other = gateJobKey('att-b', HEAD, 0);
+    const dirs = [run0, run2, other].map((key) => makeDir(`${gateJobKeyHash(key)}-c1`, { run: gateRunId(key) }));
+    // A job that recorded the stored run id itself (not the hash) is known too.
+    const rawRunId = makeDir(`${gateJobKeyHash('raw')}-c1`, { run: 'run-raw' });
+    const foreign = makeDir(`${gateJobKeyHash('foreign')}-c1`, { run: gateRunId(gateJobKey('att-never', HEAD, 0)) });
+    const out = await sweeper({
+      runs: {
+        'run-1': { attempts: ['att-a'], state: 'merged' },
+        'run-raw': { attempts: ['att-b'], state: 'stopped' },
+      },
+      journals: { 'att-a': [acceptEntry('att-a', 0), acceptEntry('att-a', 2)], 'att-b': [acceptEntry('att-b', 0)] },
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 4, refused: 1, keptYoung: 0 });
+    for (const dir of [...dirs, rawRunId]) expect(existsSync(dir)).toBe(false);
+    expect(existsSync(foreign)).toBe(true);
+  });
+
+  it('keeps an unknown-owner (-) job under 3x retention', async () => {
+    const young = makeDir(`${gateJobKeyHash('u1')}-c1`, { ageDays: 8 });
+    const youngNoExit = makeDir(`${gateJobKeyHash('u2')}-c1`, { ageDays: 8, noExit: true });
+    const old = makeDir(`${gateJobKeyHash('u3')}-c1`, { ageDays: 10 });
+    const oldNoExit = makeDir(`${gateJobKeyHash('u4')}-c1`, { ageDays: 10, noExit: true });
+    const out = await sweeper({ runs: {}, journals: {} }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 2, removedNoExit: 1, keptYoung: 2, refused: 0 });
+    expect(existsSync(young)).toBe(true);
+    expect(existsSync(youngNoExit)).toBe(true);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(oldNoExit)).toBe(false);
+  });
+
+  it('refuses when knownRunIds exceeds the cap', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const runs: Record<string, { attempts: string[]; state: string }> = {};
+    for (let i = 0; i < 2001; i += 1) runs[`run-${i}`] = { attempts: [], state: 'merged' };
+    expect(await sweeper({ runs, journals: {} }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    expect(existsSync(dir)).toBe(true);
+    // Journal-derived ids count too: 10 runs of 201 attempts, one gate evaluation each.
+    const many: Record<string, { attempts: string[]; state: string }> = {};
+    const journals: Record<string, unknown[]> = {};
+    for (let run = 0; run < 10; run += 1) {
+      const attempts = Array.from({ length: 201 }, (_, j) => `att-${run}-${j}`);
+      many[`run-m${run}`] = { attempts, state: 'merged' };
+      for (const attempt of attempts) journals[attempt] = [acceptEntry(attempt, 0)];
+    }
+    expect(await sweeper({ runs: many, journals }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('refuses non-array, null, or throwing getter in runRepo.list', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const getterRecord = {};
+    Object.defineProperty(getterRecord, 'runId', { get: () => { throw new Error('boom'); }, enumerable: true });
+    const getterAttempts = { runId: 'run-g' };
+    Object.defineProperty(getterAttempts, 'attemptIds', { get: () => ['att-1'], enumerable: true });
+    const sparseAttempts = new Array<string>(2);
+    const lists: unknown[] = [
+      'not-an-array', null, undefined, { length: 0 }, [null], [getterRecord], [getterAttempts],
+      [{ runId: 'bad id', attemptIds: [] }], [{ runId: 'run-s', attemptIds: sparseAttempts }], [{ runId: 'run-n', attemptIds: ['bad id!'] }],
+    ];
+    for (const list of lists) {
+      const out = await new GateJobSweeper({
+        runRepo: { list: async () => list as never },
+        runJournal: { listForRun: async () => [conduct('merged')] as never } as never,
+        executionJournal: { listJournalEntriesForAttempt: async () => [] as never },
+        hostExecutors: () => [new LocalExecutor()],
+        gateJobs: { root },
+      }).sweep(request);
+      expect(out).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    }
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('refuses when runJournal lacks listForRuns and listForRun', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const out = await new GateJobSweeper({
+      runRepo: { list: async () => [{ runId: 'run-1', attemptIds: ['att-1'] }] as never },
+      runJournal: {} as never,
+      executionJournal: { listJournalEntriesForAttempt: async () => [] as never },
+      hostExecutors: () => [new LocalExecutor()],
+      gateJobs: { root },
+    }).sweep(request);
+    expect(out).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('a run store that outlasts the budget ends the sweep with nothing removed', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    let calls = 0;
+    const out = await new GateJobSweeper({
+      runRepo: {
+        list: async () => {
+          calls += 1;
+          if (calls > 1) await new Promise((resolve) => setTimeout(resolve, 300));
+          return [] as never;
+        },
+      },
+      runJournal: { listForRun: async () => [conduct('merged')] as never } as never,
+      executionJournal: { listJournalEntriesForAttempt: async () => [] as never },
+      hostExecutors: () => [new LocalExecutor()],
+      gateJobs: { root },
+    }).sweep({ ...request, timeoutMs: 50 });
+    expect(out).toEqual({ outcome: 'unknown', reason: 'timeout' });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(existsSync(dir)).toBe(true);
   });
 });
 

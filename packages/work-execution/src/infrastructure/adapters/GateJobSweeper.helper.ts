@@ -1,20 +1,78 @@
 /**
  * Gate-job directory sweep (the cleanup the detached gate jobs never had): a finished job directory is removed
  * from its host only when its `exit` file is older than the retention AND no live run's gate job key hash
- * names it. A run is live unless its journal says terminal (a parked run is live). The live set is read
- * first and any doubt about it (an unreadable store or journal, a malformed record, an over-large set)
- * cancels the sweep: it never removes on a guess. The host script refuses symlinks and never touches a
- * directory without an `exit` file. Counts only, never a path or a key.
+ * names it; a dead no-exit directory (no live pid, deadline past the retention) is removed the same way. A run
+ * is live unless its journal says terminal (a parked run is live). The live set is read first and any doubt
+ * about it (an unreadable store or journal, a malformed record, an over-large set) cancels the sweep: it never
+ * removes on a guess. The host script refuses symlinks and never touches a job whose pid is alive.
+ *
+ * Shared hosts: a job directory records a run id in its `meta`, and one that names a run this installation
+ * does not know belongs to another installation and is never removed. The gate adapter records
+ * `sha256('gate-run:' + gateJobKey)` there, so the known set is every run id the run store holds plus that
+ * hash for every gate evaluation (every accept entry) of every attempt of every stored run, terminal ones
+ * included. Counts only, never a path, a key or a run id.
  */
+
+import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ExecutionJournalPort } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
-import { DetachedGateJobs, gateJobKeyHash, type DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
+import { gateJobKey } from '../../domain/execution-records.js';
 import {
+  DetachedGateJobs,
+  gateJobKeyHash,
+  SWEEP_MAX_KNOWN_RUN_IDS,
+  type DetachedGateJobsOptions,
+} from './DetachedGateJobs.helper.js';
+import {
+  INVARIANT_RUN_STORE_MAX_RUNS,
   latestGateJobKey,
   readLiveRunAttemptIds,
   type InvariantRunFactsDeps,
 } from './InvariantRunParkProbe.helper.js';
+
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ACCEPT_ENTRY_ID = /^(.+?):accept:([0-9a-f]{40}|[0-9a-f]{64})(?:\/g(\d{1,2}))?:/;
+
+function ownValue(record: unknown, key: string): unknown {
+  if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function denseArray(value: unknown, max: number): readonly unknown[] | null {
+  if (!Array.isArray(value) || types.isProxy(value) || value.length > max) return null;
+  const out: unknown[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, i);
+    if (descriptor === undefined || !('value' in descriptor)) return null;
+    out.push(descriptor.value);
+  }
+  return out;
+}
+
+/** The run id the gate adapter records in a job's `meta` for one gate job key. */
+function gateRunId(key: string): string {
+  return createHash('sha256').update('gate-run:' + key).digest('hex');
+}
+
+/**
+ * Every gate job key an attempt's journal names: one per accept entry (`<attemptId>:accept:<head>[/g<N>]:<step>`).
+ * An entry that does not parse is skipped: it adds no known run id, so its job can only be kept.
+ */
+function allGateJobKeys(entries: readonly unknown[], attemptId: string): readonly string[] {
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    const id = ownValue(entry, 'id');
+    if (typeof id !== 'string' || !id.startsWith(attemptId + ':accept:')) continue;
+    const match = ACCEPT_ENTRY_ID.exec(id);
+    if (match === null || match[1] !== attemptId) continue;
+    keys.add(gateJobKey(attemptId, match[2] as string, match[3] === undefined ? 0 : Number(match[3])));
+  }
+  return [...keys];
+}
 
 export interface GateJobSweeperDeps {
   readonly runRepo: InvariantRunFactsDeps['runRepo'];
@@ -43,6 +101,8 @@ export type GateJobSweepSummary =
       readonly hostsFailed: number;
       readonly examined: number;
       readonly removed: number;
+      /** Of `removed`: dead directories that had no `exit` file. */
+      readonly removedNoExit: number;
       readonly keptLive: number;
       readonly keptYoung: number;
       readonly keptNoExit: number;
@@ -67,12 +127,12 @@ export class GateJobSweeper {
       const timeoutMs = request.timeoutMs ?? 30_000;
       // The sweep ends itself: past this time no further read or host pass starts, whatever the caller still waits for.
       const deadlineMs = Date.now() + timeoutMs * 4;
-      const live = await this.liveKeyHashes(timeoutMs, deadlineMs);
-      if (live === 'timeout') return { outcome: 'unknown', reason: 'timeout' };
-      if (live === null) return { outcome: 'unknown', reason: 'live-set-unreadable' };
+      const sets = await this.readSets(timeoutMs, deadlineMs);
+      if (sets === 'timeout') return { outcome: 'unknown', reason: 'timeout' };
+      if (sets === null) return { outcome: 'unknown', reason: 'live-set-unreadable' };
       const executors = this.deps.hostExecutors();
       if (executors.length === 0) return { outcome: 'unknown', reason: 'no-hosts' };
-      const total = { examined: 0, removed: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0 };
+      const total = { examined: 0, removed: 0, removedNoExit: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0 };
       let hostsFailed = 0;
       let capped = false;
       let left = maxRemovals;
@@ -89,7 +149,8 @@ export class GateJobSweeper {
           retentionSeconds: retentionDays * 86_400,
           maxRemovals: left,
           dryRun: request.dryRun,
-          liveKeyHashes: live,
+          liveKeyHashes: sets.liveKeyHashes,
+          knownRunIds: sets.knownRunIds,
           timeoutMs,
         });
         if (!result.ok) {
@@ -98,6 +159,7 @@ export class GateJobSweeper {
         }
         total.examined += result.examined;
         total.removed += result.removed;
+        total.removedNoExit += result.removedNoExit;
         total.keptLive += result.keptLive;
         total.keptYoung += result.keptYoung;
         total.keptNoExit += result.keptNoExit;
@@ -118,29 +180,73 @@ export class GateJobSweeper {
     }
   }
 
-  /** The key hashes of every live run's gate jobs; null when the set cannot be trusted whole, 'timeout' when it ran out of time. */
-  private async liveKeyHashes(timeoutMs: number, deadlineMs: number): Promise<readonly string[] | null | 'timeout'> {
-    const attempts = await readLiveRunAttemptIds(this.deps, timeoutMs);
-    if ('unavailable' in attempts) return null;
+  /**
+   * The key hashes of every live run's gate jobs and every run id this installation knows (the stored run ids and
+   * the gate run id of every gate evaluation of every stored attempt). null when either set cannot be trusted
+   * whole (an unreadable store or journal, a malformed record, a known set over the cap), 'timeout' when it ran
+   * out of time. Each attempt's journal is read once.
+   */
+  private async readSets(
+    timeoutMs: number,
+    deadlineMs: number,
+  ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout'> {
+    const live = await readLiveRunAttemptIds(this.deps, timeoutMs);
+    if ('unavailable' in live) return null;
+    if (Date.now() >= deadlineMs) return 'timeout';
+    let listed: readonly unknown[] | null;
+    try {
+      const read = await withinMs(
+        Promise.resolve().then(() => this.deps.runRepo.list()),
+        Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
+      );
+      if (read === TIMED_OUT) return 'timeout';
+      listed = denseArray(read, INVARIANT_RUN_STORE_MAX_RUNS);
+    } catch {
+      return null;
+    }
+    if (listed === null) return null;
+    const known = new Set<string>();
+    const attemptIds = new Set<string>(live.attemptIds);
+    for (const record of listed) {
+      const runId = ownValue(record, 'runId');
+      if (typeof runId !== 'string' || !RUN_ID.test(runId)) return null;
+      known.add(runId);
+      const attempts = denseArray(ownValue(record, 'attemptIds'), 256);
+      if (attempts === null) return null;
+      for (const attemptId of attempts) {
+        if (typeof attemptId !== 'string' || !ATTEMPT_ID.test(attemptId)) return null;
+        attemptIds.add(attemptId);
+      }
+      if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return null;
+    }
+    const liveAttempts = new Set<string>(live.attemptIds);
     const hashes = new Set<string>();
-    for (const attemptId of attempts.attemptIds) {
+    for (const attemptId of attemptIds) {
       if (Date.now() >= deadlineMs) return 'timeout';
-      let entries: readonly unknown[];
+      let entries: readonly unknown[] | null;
       try {
         const read = await withinMs(
-          this.deps.executionJournal.listJournalEntriesForAttempt(attemptId),
+          Promise.resolve().then(() => this.deps.executionJournal.listJournalEntriesForAttempt(attemptId)),
           Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
         );
         if (read === TIMED_OUT) return 'timeout';
-        entries = read;
+        entries = denseArray(read, 100_000);
       } catch {
         return null;
       }
-      const key = latestGateJobKey(entries, attemptId);
-      if (key === 'malformed') return null;
-      if (key !== null) hashes.add(gateJobKeyHash(key));
+      if (entries === null) return null;
+      if (liveAttempts.has(attemptId)) {
+        const key = latestGateJobKey(entries, attemptId);
+        if (key === 'malformed') return null;
+        if (key !== null) hashes.add(gateJobKeyHash(key));
+      }
+      // An accept entry that cannot be read names no known run id: its job directory is only ever kept, never removed.
+      for (const key of allGateJobKeys(entries, attemptId)) {
+        known.add(gateRunId(key));
+        if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return null;
+      }
     }
-    return [...hashes];
+    return { liveKeyHashes: [...hashes], knownRunIds: [...known] };
   }
 }
 
