@@ -113,15 +113,22 @@ export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_DETAILS: ReadonlySet<string> = new
 /** Unavailable results one seat may give at one head before the next seat is tried (PF7). */
 export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_LIMIT = 1;
 
-/** Per-seat unavailable-result counts at one head, ascending by seat; `excludedSeatIndexes` are the seats at the limit. */
+/**
+ * Per-seat unavailable-result counts at one head, ascending by seat;
+ * `excludedSeatIndexes` are the seats at the limit and `seatNoneSeatIndexes`
+ * the seats at the limit whose unavailable result was `seat-none` (the seat no
+ * longer exists, so nothing may pin or retry it).
+ */
 export interface LaneRunReviewSeatAvailability {
   readonly unavailableBySeat: readonly { readonly seatIndex: number; readonly count: number }[];
   readonly excludedSeatIndexes: readonly number[];
+  readonly seatNoneSeatIndexes: readonly number[];
 }
 
 const ALL_SEATS_AVAILABLE: LaneRunReviewSeatAvailability = Object.freeze({
   unavailableBySeat: Object.freeze([]) as LaneRunReviewSeatAvailability['unavailableBySeat'],
   excludedSeatIndexes: Object.freeze([]) as readonly number[],
+  seatNoneSeatIndexes: Object.freeze([]) as readonly number[],
 });
 
 /**
@@ -129,9 +136,13 @@ const ALL_SEATS_AVAILABLE: LaneRunReviewSeatAvailability = Object.freeze({
  * for `kind` (the journal is the per-seat attempt record: the step key names
  * the seat). An intent counts when its final result is `seat-busy`, or
  * `review-no-receipt` with a detail in the unavailable set, after the latest
- * `review-retry` boundary. Read-only over a snapshot; never throws; a hostile
- * or malformed input, a bad run id, a null head or a kind other than
- * `brief-check` / `code-review` reads as every seat available.
+ * `review-retry` boundary. `seatNoneSeatIndexes` lists the seats whose final
+ * result was `review-no-receipt` / `seat-none`. Read-only over a snapshot, one
+ * pass for the latest final result per key and one for the intents (cost
+ * O(entries x fields), entries bounded by
+ * `LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES`); never throws; a hostile or
+ * malformed input, a bad run id, a null head or an unsupported kind reads as
+ * every seat available.
  */
 export function laneRunReviewSeatAvailability(
   entries: unknown,
@@ -143,22 +154,23 @@ export function laneRunReviewSeatAvailability(
     typeof runId !== 'string' ||
     !LANE_RUN_ID_PATTERN.test(runId) ||
     head12 === null ||
-    (kind !== 'brief-check' && kind !== 'code-review')
+    (kind !== 'brief-check' && kind !== 'code-review' && kind !== 'pre-merge')
   ) {
     return ALL_SEATS_AVAILABLE;
   }
-  let journal: readonly LaneRunJournalEntryRecord[] | null;
-  try {
-    journal = snapshotJournalForSeatUsage(entries);
-  } catch {
-    // A proxy whose trap throws is hostile input, never a crash.
-    return ALL_SEATS_AVAILABLE;
-  }
+  const journal = snapshotLaneRunJournal(entries);
   if (journal === null) {
     return ALL_SEATS_AVAILABLE;
   }
   const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(journal, runId);
+  const latestFinalByKey = new Map<string, { reasonCode: string | null; detail: unknown }>();
+  for (const entry of journal) {
+    if (entry.kind === 'result' && entry.key !== null && entry.outcome !== 'ambiguous') {
+      latestFinalByKey.set(entry.key, { reasonCode: entry.reasonCode, detail: entry.detail });
+    }
+  }
   const counts = new Map<number, number>();
+  const seatNoneCounts = new Map<number, number>();
   for (const entry of journal) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
       continue;
@@ -173,14 +185,9 @@ export function laneRunReviewSeatAvailability(
     if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
       continue;
     }
-    let finalReason: string | null | undefined = undefined;
-    let finalDetail: unknown = null;
-    for (const result of journal) {
-      if (result.kind === 'result' && result.key === entry.key && result.outcome !== 'ambiguous') {
-        finalReason = result.reasonCode;
-        finalDetail = result.detail;
-      }
-    }
+    const final = latestFinalByKey.get(entry.key);
+    const finalReason = final === undefined ? undefined : final.reasonCode;
+    const finalDetail: unknown = final === undefined ? null : final.detail;
     const unavailable =
       finalReason === 'seat-busy' ||
       (finalReason === 'review-no-receipt' &&
@@ -189,6 +196,9 @@ export function laneRunReviewSeatAvailability(
     if (unavailable) {
       counts.set(parsed.seatIndex, (counts.get(parsed.seatIndex) ?? 0) + 1);
     }
+    if (finalReason === 'review-no-receipt' && finalDetail === 'seat-none') {
+      seatNoneCounts.set(parsed.seatIndex, (seatNoneCounts.get(parsed.seatIndex) ?? 0) + 1);
+    }
   }
   if (counts.size === 0) {
     return ALL_SEATS_AVAILABLE;
@@ -196,11 +206,16 @@ export function laneRunReviewSeatAvailability(
   const bySeat = [...counts.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([seatIndex, count]) => Object.freeze({ seatIndex, count }));
+  const seatNone = [...seatNoneCounts.entries()]
+    .filter(([, count]) => count >= LANE_RUN_REVIEW_SEAT_UNAVAILABLE_LIMIT)
+    .map(([seatIndex]) => seatIndex)
+    .sort((a, b) => a - b);
   return Object.freeze({
     unavailableBySeat: Object.freeze(bySeat),
     excludedSeatIndexes: Object.freeze(
       bySeat.filter((seat) => seat.count >= LANE_RUN_REVIEW_SEAT_UNAVAILABLE_LIMIT).map((seat) => seat.seatIndex),
     ),
+    seatNoneSeatIndexes: Object.freeze(seatNone),
   });
 }
 
@@ -315,6 +330,14 @@ export function laneRunReviewFact(
     });
   }
 
+  if (verdict === 'no-receipt' && retries === 0) {
+    // A seat that answered `seat-none` no longer exists: the decider must not
+    // spend its one retry on it. Present only when the latest seat is one.
+    const seatNone = laneRunReviewSeatAvailability(entries, runId, kind, head12).seatNoneSeatIndexes;
+    if (seatNone.includes(latest.seatIndex)) {
+      return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries, seatNoneSeatIndexes: seatNone });
+    }
+  }
   return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries });
 }
 
@@ -438,6 +461,20 @@ function snapshotJournalForSeatUsage(entries: unknown): readonly LaneRunJournalE
 }
 
 /**
+ * The one read of an untrusted journal: `snapshotJournalForSeatUsage` behind a
+ * guard, so a `Proxy` whose trap throws is a refused read (null), never a crash.
+ * The result is plain data (own data fields only), so a caller that reads the
+ * journal more than once reads this snapshot, never the caller's array again.
+ */
+export function snapshotLaneRunJournal(entries: unknown): readonly LaneRunJournalEntryRecord[] | null {
+  try {
+    return snapshotJournalForSeatUsage(entries);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * RM2: how many of the review's counted intents each seat has used at `head12`.
  * Counts exactly the intents `laneRunReviewFact` counts (`matching`): this
  * run's step intents of `kind` at `head12`, after the latest `review-retry`
@@ -460,7 +497,7 @@ export function laneRunReviewSeatUsage(
   ) {
     return NO_SEAT_USAGE;
   }
-  const journal = snapshotJournalForSeatUsage(entries);
+  const journal = snapshotLaneRunJournal(entries);
   if (journal === null) {
     return NO_SEAT_USAGE;
   }

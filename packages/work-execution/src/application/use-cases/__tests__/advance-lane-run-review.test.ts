@@ -55,6 +55,7 @@ import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '..
 import type { AcceptanceAssessmentRequest } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
 import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
+import { laneReviewSeatOf, latestSeatPlanOf } from '../gather-seat-selection-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import { appendRunIntent, appendRunResult, performEnter } from '../advance-lane-run/step-context.js';
 import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
@@ -3225,5 +3226,313 @@ describe('SR4a2 — reviewFactsOf over the shared seat gathering', () => {
     expect(facts.reviewSeat.ok ? facts.reviewSeat.seatIndex : -1).toBe(
       result.outcome === 'selected' ? result.seatIndex : -2,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RSF1: a review seat that answers `seat-none` no longer exists, so a pin, a
+// retry-once and a pre-merge selection fall through to another seat instead of
+// parking the run on it.
+// ---------------------------------------------------------------------------
+
+describe('RSF1 — seat-none falls through to the next review seat', () => {
+  const sameFamily: SameModelFamily = (left, right) => left === right;
+  const ctx = { deps: { sameModelFamily: sameFamily } } as unknown as AdvanceStepContext;
+
+  function seatResult(
+    mint: () => string,
+    key: string,
+    reasonCode: LaneRunResultReasonCode,
+    detail: string | null,
+  ): LaneRunJournalEntryRecord[] {
+    return [
+      laneRunIntentEntry(mint(), RUN_ID, key, null, NOW),
+      laneRunResultEntry(mint(), RUN_ID, key, 'completed', reasonCode, NOW, detail),
+    ];
+  }
+
+  function previewOf(
+    entries: readonly LaneRunJournalEntryRecord[] | (() => Promise<readonly LaneRunJournalEntryRecord[]>),
+    kind: 'code-review' | 'pre-merge',
+    options: { readonly receiptReviewerModel?: string } = {},
+  ) {
+    const attempts = [collectedAttempt(COMMIT_B)];
+    return new PreviewSeatSelectionUseCase({
+      seatCatalog: {
+        readSeatCatalog: () => ({ outcome: 'ok', catalog: {} }),
+        readSeatPlan: () => ({ plan: REVIEW_SEAT_PLAN }),
+      },
+      workOrderRepo: {
+        findWorkOrderById: async (id) => (id === 'wo-example-1' ? WORK_ORDER : null),
+        listWorkOrdersByProject: async () => [WORK_ORDER],
+      },
+      attemptRepo: {
+        listAttemptsByWorkOrder: async () => [...attempts],
+        listAllAttempts: async () => [...attempts],
+      },
+      hosts: [],
+      nowIso: () => NOW,
+      laneRunJournal: { listForRun: typeof entries === 'function' ? entries : async () => entries },
+      runId: RUN_ID,
+      sameModelFamily: sameFamily,
+      ...(options.receiptReviewerModel !== undefined
+        ? {
+            reviewRequest: {
+              findLatestReceiptOfKind: async () =>
+                ({
+                  outcome: 'found',
+                  receipt: {
+                    receiptId: 'rcpt-1',
+                    requestId: 'req-1',
+                    kind: 'code-review',
+                    reviewerModel: options.receiptReviewerModel!,
+                    candidateHeadSha: COMMIT_B,
+                    verdict: 'failed',
+                    findings: [],
+                  },
+                }) as const,
+            },
+          }
+        : {}),
+    }).execute({
+      projectId: 'project-example-1',
+      role: 'review',
+      kind,
+      workOrderId: 'wo-example-1',
+      round: 0,
+      nowIso: NOW,
+    });
+  }
+
+  const failedOnSeat0 = (mint: () => string): LaneRunJournalEntryRecord[] =>
+    seatResult(mint, reviewKey('code-review', 0, HEAD12_A), 'review-failed', null);
+
+  it('a recorded-fail pin on a seat that answers seat-none at the new head yields to seat 1 (facts and preview)', async () => {
+    const mint = makeUlidMinter();
+    const pinnedOnly = failedOnSeat0(mint);
+    // Before the seat answers: the recorded fail pins seat 0 on both readers.
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', pinnedOnly, HEAD12_B, [collectedAttempt(COMMIT_B)]).reviewSeat)
+      .toEqual({ ok: true, seatIndex: 0 });
+    expect(await previewOf(pinnedOnly, 'code-review')).toMatchObject({ outcome: 'pinned', seatIndex: 0, pinReason: 'recorded-fail' });
+
+    const entries = [
+      ...pinnedOnly,
+      ...seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'seat-none'),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    const preview = await previewOf(entries, 'code-review');
+    expect(preview).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    expect(preview.outcome === 'selected' && preview.seat.id).toBe('rev-2');
+  });
+
+  it.each([
+    ['seat-busy', 'seat-busy', 'seat-busy'],
+    ['timeout', 'review-no-receipt', 'timeout'],
+    ['transport', 'review-no-receipt', 'transport'],
+  ] as const)('keeps the recorded-fail pin when the pinned seat answers %s', async (_name, reasonCode, detail) => {
+    const mint = makeUlidMinter();
+    const entries = [
+      ...failedOnSeat0(mint),
+      ...seatResult(mint, reviewKey('code-review', 0, HEAD12_B), reasonCode, detail),
+    ];
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    expect(await previewOf(entries, 'code-review')).toMatchObject({ outcome: 'pinned', seatIndex: 0, pinReason: 'recorded-fail' });
+  });
+
+  it('review fallback keeps the seat-none seat excluded and retries only the seat that merely timed out', async () => {
+    const mint = makeUlidMinter();
+    const attempt = [collectedAttempt(COMMIT_B)];
+    const noneThenTimeout = [
+      ...seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'seat-none'),
+      ...seatResult(mint, reviewKey('code-review', 1, HEAD12_B), 'review-no-receipt', 'timeout'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', noneThenTimeout, HEAD12_B, attempt).reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    expect(await previewOf(noneThenTimeout, 'code-review')).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    // Both timed out: the fallback retries without any skip, as before (seat 0).
+    const bothTimeout = [
+      ...seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'timeout'),
+      ...seatResult(mint, reviewKey('code-review', 1, HEAD12_B), 'review-no-receipt', 'timeout'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', bothTimeout, HEAD12_B, attempt).reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    // Both gone: nothing is left to retry.
+    const bothNone = [
+      ...seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'seat-none'),
+      ...seatResult(mint, reviewKey('code-review', 1, HEAD12_B), 'review-no-receipt', 'seat-none'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', bothNone, HEAD12_B, attempt).reviewSeat).toEqual({ ok: false });
+    expect(await previewOf(bothNone, 'code-review')).toMatchObject({ outcome: 'exhausted' });
+  });
+
+  it('a first seat-none with no recorded fail is never a retry-once pin: seat 1 is chosen, a timeout still is one', async () => {
+    const mint = makeUlidMinter();
+    const timeout = seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'timeout');
+    // Control: a timeout keeps the one-retry pin on seat 0.
+    expect(await previewOf(timeout, 'code-review')).toMatchObject({ outcome: 'pinned', seatIndex: 0, pinReason: 'retry-once' });
+
+    const entries = seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'seat-none');
+    expect(await previewOf(entries, 'code-review')).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    const facts = reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]);
+    expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    expect(facts.codeReview).toMatchObject({ verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNoneSeatIndexes: [0] });
+  });
+
+  it('a receipt-path pin on a seat that answered seat-none yields; without seat-none the receipt pins that seat', async () => {
+    const mint = makeUlidMinter();
+    const receiptOnly = await previewOf([], 'code-review', { receiptReviewerModel: 'review-model-1' });
+    expect(receiptOnly).toMatchObject({ outcome: 'pinned', seatIndex: 0, pinReason: 'recorded-fail' });
+    const entries = seatResult(mint, reviewKey('code-review', 0, HEAD12_B), 'review-no-receipt', 'seat-none');
+    const preview = await previewOf(entries, 'code-review', { receiptReviewerModel: 'review-model-1' });
+    expect(preview).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+  });
+
+  it('pre-merge with seat 0 answering seat-none twice selects seat 1, never a park, and never seat 0 again', async () => {
+    const mint = makeUlidMinter();
+    const attempts = [collectedAttempt(COMMIT_B)];
+    const once = seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'seat-none');
+    const twice = [...once, ...seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B, 1), 'review-no-receipt', 'seat-none')];
+    const none = [laneRunConductEntry(mint(), RUN_ID, 'awaiting-premerge', NOW)];
+    // Without seat-none the first eligible seat is seat 0.
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', none, HEAD12_B, attempts).reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    for (const state of ['awaiting-premerge', 'merging'] as const) {
+      expect(reviewFactsOf(ctx, runRecord(), state, twice, HEAD12_B, attempts).reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    }
+    expect(await previewOf(twice, 'pre-merge')).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    expect(await previewOf(none, 'pre-merge')).toMatchObject({ outcome: 'selected', seatIndex: 0 });
+  });
+
+  it('pre-merge keeps seat-none seats excluded and never retries without exclusions', async () => {
+    const mint = makeUlidMinter();
+    const attempts = [collectedAttempt(COMMIT_B)];
+    const bothNone = [
+      ...seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'seat-none'),
+      ...seatResult(mint, reviewKey('pre-merge', 1, HEAD12_B), 'review-no-receipt', 'seat-none'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', bothNone, HEAD12_B, attempts).reviewSeat).toEqual({ ok: false });
+    expect(await previewOf(bothNone, 'pre-merge')).toMatchObject({ outcome: 'exhausted' });
+    // Seat 0 is gone and seat 1 merely timed out: the fallback retries seat 1 only.
+    const noneThenTimeout = [
+      ...seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'seat-none'),
+      ...seatResult(mint, reviewKey('pre-merge', 1, HEAD12_B), 'review-no-receipt', 'timeout'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', noneThenTimeout, HEAD12_B, attempts).reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+    expect(await previewOf(noneThenTimeout, 'pre-merge')).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+  });
+
+  it('pre-merge unavailable seats that are not seat-none never take the seat-none fallback', async () => {
+    const mint = makeUlidMinter();
+    const attempts = [collectedAttempt(COMMIT_B)];
+    const bothTimeout = [
+      ...seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'timeout'),
+      ...seatResult(mint, reviewKey('pre-merge', 1, HEAD12_B), 'review-no-receipt', 'timeout'),
+    ];
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', bothTimeout, HEAD12_B, attempts).reviewSeat).toEqual({ ok: false });
+    expect(await previewOf(bothTimeout, 'pre-merge')).toMatchObject({ outcome: 'exhausted' });
+    // One timed-out seat is skipped for the next seat, as the other review kinds do.
+    const oneTimeout = seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'timeout');
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', oneTimeout, HEAD12_B, attempts).reviewSeat).toEqual({ ok: true, seatIndex: 1 });
+  });
+
+  it('pre-merge fails closed with an unbound family comparison or an unknown implementer model', () => {
+    const mint = makeUlidMinter();
+    const entries = seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'seat-none');
+    const unbound = { deps: {} } as unknown as AdvanceStepContext;
+    expect(reviewFactsOf(unbound, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [collectedAttempt(COMMIT_B)]).reviewSeat).toEqual({ ok: false });
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', entries, HEAD12_B, [null]).reviewSeat).toEqual({ ok: false });
+  });
+
+  it('a single-seat plan whose only seat answers seat-none reads no seat and the run parks without retrying it', async () => {
+    const onlySeat = { ...REVIEW_SEAT_PLAN, review: [REVIEW_SEAT_PLAN.review[0]!] };
+    const attempt = { ...collectedAttempt(), seatPlan: onlySeat };
+    const harness = await makeHarness(runRecord(), [attempt]);
+    await conduct(harness, 'code-review', NOW);
+    harness.setReviewAnswer(async () => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-none' }));
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'code-review',
+      key: reviewKey('code-review', 0, HEAD12_A),
+      reasonCode: 'review-no-receipt',
+      detail: 'seat-none',
+    });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_A, [attempt]).reviewSeat).toEqual({ ok: false });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
+    expect(harness.reviewRequests).toHaveLength(1);
+  });
+
+  it('AdvanceLaneRunUseCase skips a seat-none model 1 without retrying it and model 2 reviews', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'code-review', NOW);
+    harness.setReviewAnswer(async (request) =>
+      request.reviewerModel === 'review-model-1'
+        ? { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-none' }
+        : { outcome: 'receipt', receipt: receiptFor(request, 'passed') },
+    );
+    const first = await advance(harness);
+    expect(first).toMatchObject({ outcome: 'acted', key: reviewKey('code-review', 0, HEAD12_A), reasonCode: 'review-no-receipt', detail: 'seat-none' });
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', key: reviewKey('code-review', 1, HEAD12_A), reasonCode: 'review-passed' });
+    const modelsRequested = harness.reviewRequests.map((request) => request.reviewerModel);
+    expect(modelsRequested).toEqual(['review-model-1', 'review-model-2']);
+    expect(modelsRequested.filter((model) => model === 'review-model-1')).toHaveLength(1);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'accepting' });
+  });
+
+  it('a timeout no-receipt still retries the same seat once before falling through', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'code-review', NOW);
+    harness.setReviewAnswer(async () => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' }));
+    await advance(harness);
+    const second = await advance(harness);
+    expect(second).toMatchObject({ outcome: 'acted', key: reviewKey('code-review', 0, HEAD12_A, 1) });
+    expect(harness.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1', 'review-model-1']);
+  });
+
+  it('a stateful proxy that passes the first journal read cannot make pre-merge retry a seat-none seat', async () => {
+    const mint = makeUlidMinter();
+    const attempts = [collectedAttempt(COMMIT_B)];
+    const good = seatResult(mint, reviewKey('pre-merge', 0, HEAD12_B), 'review-no-receipt', 'seat-none');
+    const statefulOf = (): readonly LaneRunJournalEntryRecord[] => {
+      // One snapshot reads the length plus every slot once; any later read of
+      // the caller's array throws, so a second snapshot would be refused.
+      let reads = 0;
+      return new Proxy(good, {
+        getOwnPropertyDescriptor(target, property) {
+          reads += 1;
+          if (reads > good.length + 1) {
+            throw new Error('second snapshot of the caller array');
+          }
+          return Reflect.getOwnPropertyDescriptor(target, property);
+        },
+      });
+    };
+    const plan = latestSeatPlanOf(attempts);
+    expect(plan).not.toBeNull();
+    // The seat choice takes one snapshot: it answers seat 1, never seat 0.
+    expect(
+      laneReviewSeatOf({
+        plan: plan!,
+        kind: 'pre-merge',
+        entries: statefulOf(),
+        runId: RUN_ID,
+        round: 0,
+        attemptRecords: attempts,
+        head12: HEAD12_B,
+        sameFamily,
+      }),
+    ).toEqual({ ok: true, seatIndex: 1 });
+    expect(await previewOf(async () => statefulOf(), 'pre-merge')).toMatchObject({ outcome: 'selected', seatIndex: 1 });
+    // Through the conductor's facts the extra journal-fact reads may refuse the
+    // journal, which reads no seat (a park) — never the seat-none seat 0.
+    const viaFacts = reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', statefulOf(), HEAD12_B, attempts).reviewSeat;
+    expect(viaFacts).not.toEqual({ ok: true, seatIndex: 0 });
+  });
+
+  it('an unreadable journal refuses the preview and reads no review seat, never every seat available', async () => {
+    const hostile = new Proxy([], { getOwnPropertyDescriptor() { throw new Error('trap'); } });
+    expect(await previewOf(async () => hostile, 'pre-merge')).toMatchObject({ outcome: 'refused', reason: 'journal-unreadable' });
+    expect(reviewFactsOf(ctx, runRecord(), 'awaiting-premerge', hostile, HEAD12_B, [collectedAttempt(COMMIT_B)]).reviewSeat).toEqual({ ok: false });
+    expect(reviewFactsOf(ctx, runRecord(), 'code-review', hostile, HEAD12_B, [collectedAttempt(COMMIT_B)]).reviewSeat).toEqual({ ok: false });
   });
 });

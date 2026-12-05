@@ -66,7 +66,7 @@ import {
   laneRunAttemptPlacement,
   laneRunTimedOut,
 } from '../../domain/lane-run-step-facts.js';
-import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
+import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFact, laneRunReviewLatestIntent, snapshotLaneRunJournal, type LaneRunReviewKind } from '../../domain/lane-run-review-facts.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunSeatFact } from '../../domain/lane-run-decider.js';
@@ -247,6 +247,8 @@ export type GatherSeatSelectionFactsResult =
       readonly exhaustedSeatIndexes: ReadonlySet<number>;
       /** PF7: review seats with an unavailable result at this head (skipped while another seat remains). */
       readonly unavailableSeatIndexes: ReadonlySet<number>;
+      /** Review seats that answered `seat-none` at this head: never selected, never pinned, even in fallback. */
+      readonly seatNoneSeatIndexes: ReadonlySet<number>;
     }
   | { readonly outcome: 'refused'; readonly reason: string };
 
@@ -391,28 +393,37 @@ export function laneReviewSeatOf(input: {
   readonly head12: string | null;
   readonly sameFamily?: SameModelFamily;
 }): LaneRunSeatFact {
+  // The journal is read through ONE snapshot: every fact below comes from it,
+  // so a stateful hostile array cannot answer differently on a later read. An
+  // unreadable journal reads no seat (fail closed).
+  const journal = snapshotLaneRunJournal(input.entries);
+  if (journal === null) {
+    return { ok: false };
+  }
   if (input.kind === 'pre-merge') {
-    return lanePreMergeSeatOf(input);
+    return lanePreMergeSeatOf({ ...input, entries: journal });
   }
   // RM2: seats that gave two unparseable verdicts at this head are skipped, and
   // a D10 pin on such a seat yields to the next eligible seat.
   const spent = new Set(
-    laneRunReviewSeatUsage(input.entries, input.runId, input.kind, input.head12).exhaustedSeatIndexes,
+    laneRunReviewSeatUsage(journal, input.runId, input.kind, input.head12).exhaustedSeatIndexes,
   );
   // PF7: a seat that was UNAVAILABLE (transport, busy, timeout) at this head is
   // skipped the same way, so the review falls through to the next chain entry.
   // A review outcome never reaches this set. When every eligible seat is
   // unavailable the choice is made without that skip, so the transport retry
-  // budget (not a seat count) decides when the run parks.
-  const unavailable = new Set(
-    laneRunReviewSeatAvailability(input.entries, input.runId, input.kind, input.head12).excludedSeatIndexes,
-  );
-  const withUnavailable = new Set([...spent, ...unavailable]);
-  const first = reviewSeatChoice(input, withUnavailable, spent);
+  // budget (not a seat count) decides when the run parks. A `seat-none` seat no
+  // longer exists: it stays excluded even in that fallback, and a recorded-fail
+  // pin on it yields (`pinYields`); the other unavailable details keep the pin.
+  const availability = laneRunReviewSeatAvailability(journal, input.runId, input.kind, input.head12);
+  const unavailable = new Set(availability.excludedSeatIndexes);
+  const seatNone = new Set(availability.seatNoneSeatIndexes);
+  const pinYields = new Set([...spent, ...seatNone]);
+  const first = reviewSeatChoice({ ...input, entries: journal }, new Set([...spent, ...unavailable]), pinYields);
   if (first.ok || unavailable.size === 0) {
     return first;
   }
-  return reviewSeatChoice(input, spent, spent);
+  return reviewSeatChoice({ ...input, entries: journal }, pinYields, pinYields);
 }
 
 function reviewSeatChoice(
@@ -426,13 +437,13 @@ function reviewSeatChoice(
     readonly sameFamily?: SameModelFamily;
   },
   exhausted: ReadonlySet<number>,
-  spent: ReadonlySet<number>,
+  pinYields: ReadonlySet<number>,
 ): LaneRunSeatFact {
   // PF7: a seat pinned by a recorded FAIL (D10) stays pinned through unavailability:
   // the same seat is retried with backoff and the run parks, never moving the
-  // re-review to another seat. Only an RM2-spent seat (`spent`) yields the pin.
+  // re-review to another seat. Only an RM2-spent or `seat-none` seat yields the pin.
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, input.kind);
-  if (pinned !== null && !spent.has(pinned)) {
+  if (pinned !== null && !pinYields.has(pinned)) {
     return pinned < input.plan.getSeats('review').length ? { ok: true, seatIndex: pinned } : { ok: false };
   }
   const sameFamily = input.sameFamily;
@@ -466,6 +477,7 @@ function lanePreMergeSeatOf(input: {
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly runId: string;
   readonly attemptRecords: readonly (AttemptRecord | null)[];
+  readonly head12: string | null;
   readonly sameFamily?: SameModelFamily;
 }): LaneRunSeatFact {
   const sameFamily = input.sameFamily;
@@ -480,8 +492,11 @@ function lanePreMergeSeatOf(input: {
     attempts.push(attempt);
   }
   const seats = input.plan.getSeats('review');
+  const availability = laneRunReviewSeatAvailability(input.entries, input.runId, 'pre-merge', input.head12);
+  const unavailable = new Set(availability.excludedSeatIndexes);
+  const seatNone = new Set(availability.seatNoneSeatIndexes);
   const pinned = pinnedReviewSeatIndex(input.entries, input.runId, 'pre-merge');
-  if (pinned !== null) {
+  if (pinned !== null && !seatNone.has(pinned)) {
     const seat = seats[pinned];
     const models = strictImplementerModelsOf(attempts);
     if (
@@ -494,7 +509,12 @@ function lanePreMergeSeatOf(input: {
     }
     return { ok: true, seatIndex: pinned };
   }
-  const selected = selectPreMergeSeat({ seats, attempts, sameFamily });
+  let selected = selectPreMergeSeat({ seats, attempts, sameFamily, excludedSeatIndexes: unavailable });
+  if (!selected.ok && seatNone.size > 0 && unavailable.size > seatNone.size) {
+    // Seats that merely timed out or were busy may be retried; a `seat-none`
+    // seat never is, so the retry never runs with empty exclusions.
+    selected = selectPreMergeSeat({ seats, attempts, sameFamily, excludedSeatIndexes: seatNone });
+  }
   return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
@@ -691,24 +711,40 @@ export async function gatherSeatSelectionFacts(
   let pin: SeatSelectionPin | null = null;
   let exhaustedSeatIndexes: ReadonlySet<number> = new Set();
   let unavailableSeatIndexes: ReadonlySet<number> = new Set();
+  let seatNoneSeatIndexes: ReadonlySet<number> = new Set();
   let headReviewFail = false;
   if (request.role === 'review') {
     const kind = request.kind ?? 'code-review';
+    // The review facts below read the journal through ONE snapshot (plain data),
+    // so a stateful hostile array cannot pass the readability check and then
+    // answer differently on a later read. An unreadable journal is a refusal.
+    const journal = journalWired ? snapshotLaneRunJournal(entries) : [];
+    if (journal === null) {
+      return { outcome: 'refused', reason: 'journal-unreadable' };
+    }
     if (journalWired && head12 !== null) {
       exhaustedSeatIndexes = new Set(
-        laneRunReviewSeatUsage(entries, deps.runId!, kind, head12).exhaustedSeatIndexes,
+        laneRunReviewSeatUsage(journal, deps.runId!, kind, head12).exhaustedSeatIndexes,
       );
-      unavailableSeatIndexes = new Set(
-        laneRunReviewSeatAvailability(entries, deps.runId!, kind, head12).excludedSeatIndexes,
-      );
+      const availability = laneRunReviewSeatAvailability(journal, deps.runId!, kind, head12);
+      unavailableSeatIndexes = new Set(availability.excludedSeatIndexes);
+      seatNoneSeatIndexes = new Set(availability.seatNoneSeatIndexes);
     }
     if (journalWired) {
-      const pinned = pinnedReviewSeatIndex(entries, deps.runId!, kind);
-      if (pinned !== null && !exhaustedSeatIndexes.has(pinned)) {
+      const pinned = pinnedReviewSeatIndex(journal, deps.runId!, kind);
+      // A recorded-fail pin yields when its seat was spent (RM2) or answered
+      // `seat-none` (the seat no longer exists); `seat-busy`, `transport` and
+      // `timeout` keep the pin.
+      if (pinned !== null && !exhaustedSeatIndexes.has(pinned) && !seatNoneSeatIndexes.has(pinned)) {
         pin = { seatIndex: pinned, pinReason: 'recorded-fail' };
       } else if (pinned === null && head12 !== null) {
-        const fact = laneRunReviewFact(entries, deps.runId!, kind, head12);
-        if (fact.verdict === 'no-receipt' && fact.retries === 0 && fact.seatIndex !== null) {
+        const fact = laneRunReviewFact(journal, deps.runId!, kind, head12);
+        if (
+          fact.verdict === 'no-receipt' &&
+          fact.retries === 0 &&
+          fact.seatIndex !== null &&
+          !seatNoneSeatIndexes.has(fact.seatIndex)
+        ) {
           pin = { seatIndex: fact.seatIndex, pinReason: 'retry-once' };
         }
       }
@@ -724,6 +760,9 @@ export async function gatherSeatSelectionFacts(
       if (receiptRead !== null && receiptRead.outcome === 'found' && receiptRead.receipt.verdict === 'failed') {
         headReviewFail = true;
         pin = pinFromReviewerModel(roleSeats, receiptRead.receipt.reviewerModel, 'recorded-fail');
+        if (pin !== null && seatNoneSeatIndexes.has(pin.seatIndex)) {
+          pin = null;
+        }
       }
       // §3.5.7: the receipts at the head are read even when the request port
       // answers nothing; a fail the request port could not attribute still
@@ -825,6 +864,7 @@ export async function gatherSeatSelectionFacts(
     pin,
     exhaustedSeatIndexes,
     unavailableSeatIndexes,
+    seatNoneSeatIndexes,
   };
 }
 

@@ -420,6 +420,12 @@ export interface LaneRunReviewFact {
   readonly latestSeatIntents?: number;
   /** RM2: seats that gave two unparseable verdicts at this head; absent: none. */
   readonly exhaustedSeatIndexes?: readonly number[];
+  /**
+   * Seats that answered `review-no-receipt` / `seat-none` at this head (the
+   * seat no longer exists); absent: none. A `no-receipt` on such a seat is
+   * never retried on it.
+   */
+  readonly seatNoneSeatIndexes?: readonly number[];
 }
 
 export interface LaneRunFacts {
@@ -1036,7 +1042,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait(pendingReason);
       }
       if (review.verdict === 'no-receipt') {
-        if (review.retries === 0 && review.seatIndex !== null) {
+        if (
+          review.retries === 0 &&
+          review.seatIndex !== null &&
+          !(Array.isArray(review.seatNoneSeatIndexes) && review.seatNoneSeatIndexes.includes(review.seatIndex))
+        ) {
           return act({
             step: kind,
             round: record.round,

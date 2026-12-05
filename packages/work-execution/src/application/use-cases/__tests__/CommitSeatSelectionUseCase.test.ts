@@ -25,6 +25,12 @@ import type {
 } from '../CommitSeatSelectionUseCase.use-case.js';
 import { CommitSeatSelectionUseCase } from '../CommitSeatSelectionUseCase.use-case.js';
 import { CommitSeatSelectionUseCase as PackageRootUseCase } from '@fleet/work-execution';
+import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import {
+  laneRunIntentEntry,
+  laneRunResultEntry,
+  type LaneRunResultReasonCode,
+} from '../../../domain/lane-run-step-facts.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const PROJECT = 'project-example-1';
@@ -504,6 +510,97 @@ describe('CommitSeatSelectionUseCase', () => {
       const useCase = new CommitSeatSelectionUseCase();
       const result = await useCase.commitSeatSelection(request() as never);
       expect(result).toMatchObject({ outcome: 'refused', code: 'invalid-request' });
+    });
+  });
+
+  describe('RSF1: a review seat that answered seat-none is never committed again', () => {
+    const RUN_ID = 'run-01JB0000000000000000000000';
+    const COMMIT_B = 'b'.repeat(40);
+    const HEAD12_B = 'b'.repeat(12);
+    const RULES_OFF: SeatsPolicySnapshot = { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 0 };
+
+    function headAttempt(): AttemptRecord {
+      return {
+        ...usedSeatAttempt('fp-1', 0),
+        artifacts: { headCommit: COMMIT_B, commitsSinceBase: [COMMIT_B], collectedArtifactPaths: [], notes: 'present' },
+      };
+    }
+
+    let entryCounter = 0;
+    function stepEntries(step: 'code-review' | 'pre-merge', seatIndex: number, reasonCode: LaneRunResultReasonCode, detail: string | null) {
+      const built = buildLaneRunStepKey({
+        runId: RUN_ID, round: 0, step, seatIndex, attemptOrdinal: null, head12: HEAD12_B, retry: null,
+      });
+      if (!built.ok) {
+        throw new Error('fixture must build a review key');
+      }
+      const id = () => '01JB' + String(entryCounter++).padStart(22, '0');
+      return [
+        laneRunIntentEntry(id(), RUN_ID, built.key, null, NOW),
+        laneRunResultEntry(id(), RUN_ID, built.key, 'completed', reasonCode, NOW, detail),
+      ];
+    }
+
+    function commitDeps(entries: unknown) {
+      const store = makeStore({ attempts: [headAttempt()] });
+      const deps = depsOf(store, {
+        seatsPolicy: RULES_OFF,
+        laneRunJournal: { listForRun: async () => entries as never },
+        runId: RUN_ID,
+      });
+      return { store, useCase: new CommitSeatSelectionUseCase(deps) };
+    }
+
+    const reviewRequest = (role: 'review' | 'pre-merge') =>
+      request(role === 'review' ? { role: 'review', kind: 'code-review' } : { role: 'pre-merge' });
+
+    it.each([
+      ['review', 'code-review'],
+      ['pre-merge', 'pre-merge'],
+    ] as const)('a %s commit moves from seat 0 to seat 1 once seat 0 answered seat-none', async (role, step) => {
+      const before = commitDeps([]);
+      expect(await before.useCase.commitSeatSelection(reviewRequest(role) as never)).toMatchObject({
+        outcome: 'selected', seatIndex: 0, availableCount: 2,
+      });
+      const after = commitDeps(stepEntries(step, 0, 'review-no-receipt', 'seat-none'));
+      expect(await after.useCase.commitSeatSelection(reviewRequest(role) as never)).toMatchObject({
+        outcome: 'selected', seatIndex: 1, availableCount: 1,
+      });
+    });
+
+    it.each([
+      ['review', 'code-review'],
+      ['pre-merge', 'pre-merge'],
+    ] as const)('a %s commit keeps seat 0 when it answered timeout or seat-busy (only seat-none is gone)', async (role, step) => {
+      for (const [reasonCode, detail] of [['review-no-receipt', 'timeout'], ['seat-busy', 'seat-busy']] as const) {
+        const { useCase } = commitDeps(stepEntries(step, 0, reasonCode, detail));
+        expect(await useCase.commitSeatSelection(reviewRequest(role) as never)).toMatchObject({
+          outcome: 'selected', seatIndex: 0, availableCount: 2,
+        });
+      }
+    });
+
+    it('a review commit is exhausted when every seat answered seat-none', async () => {
+      const { useCase } = commitDeps([
+        ...stepEntries('code-review', 0, 'review-no-receipt', 'seat-none'),
+        ...stepEntries('code-review', 1, 'review-no-receipt', 'seat-none'),
+      ]);
+      expect(await useCase.commitSeatSelection(reviewRequest('review') as never)).toMatchObject({
+        outcome: 'exhausted', availableCount: 0,
+      });
+    });
+
+    it('an unreadable journal snapshot names the journal store, raises the attention item and takes no ticket', async () => {
+      const attention = vi.fn(async (_body: unknown, _actor: string) => ({ outcome: 'raised' }));
+      const store = makeStore({ attempts: [headAttempt()] });
+      const hostile = new Proxy([], { getOwnPropertyDescriptor() { throw new Error('trap'); } });
+      const useCase = new CommitSeatSelectionUseCase(
+        depsOf(store, { seatsPolicy: RULES_OFF, laneRunJournal: { listForRun: async () => hostile as never }, runId: RUN_ID, attention }),
+      );
+      const result = await useCase.commitSeatSelection(reviewRequest('review') as never);
+      expect(result).toMatchObject({ outcome: 'refused', code: 'corrupt-ticket-store', reason: 'journal store is unreadable' });
+      expect(attention).toHaveBeenCalledTimes(1);
+      expect(store.tickets.size).toBe(0);
     });
   });
 });

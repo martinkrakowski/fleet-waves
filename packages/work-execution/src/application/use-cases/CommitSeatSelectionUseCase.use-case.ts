@@ -142,10 +142,11 @@ function availableCountOf(input: {
   readonly facts: SeatSelectionFacts;
   readonly reviewKind: boolean;
   readonly sameFamily: SameModelFamily | undefined;
+  readonly excludedSeatIndexes: ReadonlySet<number>;
 }): number {
   let count = 0;
-  for (const seat of input.seats) {
-    if (seat.on !== undefined) {
+  for (const [seatIndex, seat] of input.seats.entries()) {
+    if (seat.on !== undefined || input.excludedSeatIndexes.has(seatIndex)) {
       continue;
     }
     if (input.facts.unhealthySeatIds.includes(seat.id) || input.facts.unavailable.has(seat.id)) {
@@ -295,12 +296,18 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
       if (gathered.reason === 'store-unreadable') {
         return raiseCorruption('seat store is unreadable');
       }
+      if (gathered.reason === 'journal-unreadable') {
+        return raiseCorruption('journal store is unreadable');
+      }
       if (gathered.reason === 'seat-catalog-not-wired' || gathered.reason === 'seat-catalog-unreadable') {
         return refused('no-seat-plan', gathered.reason);
       }
       return refused('no-seat-plan', gathered.reason);
     }
     let facts = gathered.facts;
+    // A review seat that answered `seat-none` at this head no longer exists:
+    // the commit never selects it again (the preview agrees with it).
+    const seatNoneSeatIndexes = gathered.seatNoneSeatIndexes;
     // The request's seat plan (a custom `--seatPlan`) overrides the gathered
     // catalogue plan: the frozen manifest carries the request plan, so the
     // commit must select from that same plan or the committed seat could be
@@ -372,7 +379,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         reason: 'same-model-family-required',
       };
     }
-    const availableCount = availableCountOf({ seats, facts, reviewKind, sameFamily });
+    const availableCount = availableCountOf({ seats, facts, reviewKind, sameFamily, excludedSeatIndexes: seatNoneSeatIndexes });
     if (availableCount === 0) {
       return {
         outcome: 'exhausted',
@@ -391,6 +398,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
           : selectReviewSeat({
@@ -400,6 +408,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
         : selectSeat({
