@@ -120,8 +120,11 @@ function openContainer(value: object): DecodeResult<readonly unknown[]> {
   if (types.isProxy(value)) return fail('invalid-field');
   if (Object.getOwnPropertySymbols(value).length > 0) return fail('invalid-field');
   const names = Object.getOwnPropertyNames(value);
+  if (names.includes('__proto__')) return fail('unknown-key');
   const items: unknown[] = [];
   if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return fail('invalid-field');
+
     // A hole or an extra own property makes the name count differ from the length.
     if (names.length !== value.length + 1) return fail('invalid-field');
     for (let index = 0; index < value.length; index += 1) {
@@ -132,7 +135,6 @@ function openContainer(value: object): DecodeResult<readonly unknown[]> {
     return succeed(items);
   }
   if (!hasPlainPrototype(value)) return fail('invalid-field');
-  if (names.includes('__proto__')) return fail('unknown-key');
   for (const name of names) {
     const read = dataValue(Object.getOwnPropertyDescriptor(value, name));
     if (read === undefined) return fail('invalid-field');

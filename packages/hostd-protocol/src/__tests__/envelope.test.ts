@@ -168,6 +168,28 @@ describe('decodeRequest', () => {
     expect(allowed.ok).toBe(true);
   });
 
+  it('refuses nested arrays with a custom prototype and arrays with an own __proto__ key', () => {
+    const inherited = Object.create(Array.prototype, { hidden: { value: 1 } }) as unknown[];
+    const customProto = Object.setPrototypeOf([1], { inheritedData: 'x', __proto__: Array.prototype });
+    const nullProto = Object.setPrototypeOf([1], null);
+    for (const list of [inherited, customProto, nullProto]) {
+      refused(decodeRequest({ ...request(), args: { list } }), 'invalid-field');
+      refused(decodeRequest({ ...request(), args: { a: [{ list }] } }), 'invalid-field');
+      refused(decodeHello({ ...hello(), verbs: list }), 'invalid-field');
+    }
+    expect(decodeRequest({ ...request(), args: { list: [1, [2]] } }).ok).toBe(true);
+
+    const withOwnProto = [1, 2];
+    Object.defineProperty(withOwnProto, '__proto__', { value: 1, enumerable: true, configurable: true, writable: true });
+    refused(decodeRequest({ ...request(), args: { list: withOwnProto } }), 'unknown-key');
+    refused(decodeRequest({ ...request(), args: { a: [[withOwnProto]] } }), 'unknown-key');
+    refused(decodeHello({ ...hello(), verbs: withOwnProto }), 'unknown-key');
+    const emptyWithOwnProto: unknown[] = [];
+    Object.defineProperty(emptyWithOwnProto, '__proto__', { value: 1, enumerable: true, configurable: true, writable: true });
+    refused(decodeRequest({ ...request(), args: { list: emptyWithOwnProto } }), 'unknown-key');
+    refused(decodeRequest(JSON.parse('{"v":1,"id":"a","epoch":0,"verb":"x","args":{"list":[{"__proto__":1}]}}')), 'unknown-key');
+  });
+
   it('accepts -0 and any id, verb and nesting depth without invented caps', () => {
     expect(decodeRequest({ ...request(), epoch: -0 }).ok).toBe(true);
     expect(decodeRequest({ ...request(), id: '', verb: '' }).ok).toBe(true);

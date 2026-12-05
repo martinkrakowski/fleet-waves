@@ -187,6 +187,31 @@ describe('FrameDecoder', () => {
     expect(decoder.push(bytes('{"n":1}\n'))).toEqual({ frames: [], error: 'stream-failed' });
   });
 
+  it('reads a Uint8Array subclass through intrinsics and never calls its overridden methods', () => {
+    class Hostile extends Uint8Array {
+      override indexOf(): number {
+        throw new Error('indexOf invoked');
+      }
+      override subarray(): Uint8Array<ArrayBuffer> {
+        throw new Error('subarray invoked');
+      }
+      override slice(): Uint8Array<ArrayBuffer> {
+        throw new Error('slice invoked');
+      }
+    }
+    const line = bytes('{"n":1}\n{"m":2}');
+    const hostile = new Hostile(line.length);
+    hostile.set(line);
+    Object.defineProperty(hostile, 'length', {
+      get() {
+        throw new Error('length invoked');
+      },
+    });
+    const decoder = new FrameDecoder();
+    expect(decoder.push(hostile)).toEqual({ frames: [{ n: 1 }] });
+    expect(decoder.push(bytes('\n'))).toEqual({ frames: [{ m: 2 }] });
+  });
+
   it('FrameDecoder poisons the stream after failure and returns stream-failed', () => {
     const decoder = new FrameDecoder();
     expect(decoder.push(bytes('\n')).error).toBe('not-an-object');
