@@ -5,10 +5,11 @@
 # Coverage of `MERGE_PARK_REASONS` is 12 of 12, split by what is reachable today:
 #   - through `daemon tick` + tests/e2e/fake-gh.sh (real CLI composition, real
 #     merge pass, real queue/journal/status files): `checks`, `threads`,
-#     `forge-error`, `update-refused`, `owner-merge`. A DIRTY pull request and
-#     an invalid installation are driven through the tick too, but the code
-#     reads them as `blocked` (a wait) and `policy-invalid` (a refusal), so
-#     `conflict` and `policy-unreadable` are proved at the decider seam.
+#     `forge-error`, `update-refused`, `owner-merge`, and `policy-unreadable`
+#     (a missing installation: the tick refuses with exit 1). A DIRTY pull
+#     request is driven through the tick too, but the forge read maps it to
+#     `blocked` (a wait), so `conflict` is proved at the decider seam. A
+#     present but invalid installation refuses `policy-invalid`.
 #   - straight through `decideMergeStep` (the seam, because the merge pass
 #     still defers `macos-verify`, `veto`, premerge carry and disjointness to
 #     DT9b/KS5 and always reports `premergeCarry: unknown` and
@@ -19,9 +20,10 @@
 # concurrent-tick lease contention, the §4.3(1) shadow `would-merge`
 # divergence comparison and the budget and refusal paths.
 #
-# Needs the built output: without it the file prints one SKIP line and exits 0
-# (CI's shell shard never builds); FLEET_E2E_DAEMON_REQUIRE_BUILD=1 turns a
-# missing build into a failure.
+# Needs the built output: without it the file fails clearly (exit 1), because a
+# silent skip would let `test:bin` pass without running the e2e coverage.
+# FLEET_E2E_DAEMON_ALLOW_SKIP=1 restores the skip (exit 0) for jobs that
+# deliberately run the shell shard without a build.
 set -u
 [ -n "${ZSH_VERSION:-}" ] && emulate sh
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,12 +35,12 @@ for built in apps/cli/dist/bin.js apps/cli/dist/index.js apps/cli/dist/compositi
   [ -f "$ROOT/$built" ] || missing="$missing $built"
 done
 if [ -n "$missing" ]; then
-  if [ "${FLEET_E2E_DAEMON_REQUIRE_BUILD:-0}" = 1 ]; then
-    echo "FAIL e2e-daemon-tick: not built (run yarn build):$missing"
-    exit 1
+  if [ "${FLEET_E2E_DAEMON_ALLOW_SKIP:-0}" = 1 ]; then
+    echo "SKIP e2e-daemon-tick: not built in this job (run yarn build):$missing"
+    exit 0
   fi
-  echo "SKIP e2e-daemon-tick: not built in this job (run yarn build):$missing"
-  exit 0
+  echo "FAIL e2e-daemon-tick: not built (run yarn build):$missing"
+  exit 1
 fi
 if ! command -v node >/dev/null 2>&1; then
   echo 'FAIL e2e-daemon-tick: node is not installed'
@@ -207,6 +209,17 @@ expect 'refusal_policy_unreadable: invalid installation exits 1' "$TICK_RC" 1
 expect 'refusal_policy_unreadable: outcome refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
 expect 'refusal_policy_unreadable: reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-invalid
 expect 'refusal_policy_unreadable: no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
+
+# A missing installation file reads as an absent model with no policy section:
+# the policy is unreadable, so the tick refuses `policy-unreadable` (exit 1).
+new_scenario policy-missing
+rm -f "$INSTALL_FILE"
+export FLEET_E2E_NOW=$NOW
+run_tick
+expect 'refusal_policy_unreadable: missing installation exits 1' "$TICK_RC" 1
+expect 'refusal_policy_unreadable: missing installation is refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
+expect 'refusal_policy_unreadable: missing installation reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-unreadable
+expect 'refusal_policy_unreadable: missing installation makes no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
 
 new_scenario status-corrupt
 write_installation true true false

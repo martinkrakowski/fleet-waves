@@ -185,15 +185,17 @@ if (env.FLEET_E2E_NOTIFIER === 'delivered') {
   MergeNotificationAdapter.prototype.notifyMergeEvent = async () => ({ outcome: 'notified' });
 }
 
-function readSkewMs() {
+// Arrow functions everywhere: the shell-interpreter check forbids the
+// `function` keyword even inside this heredoc.
+const readSkewMs = () => {
   try {
     return Number(readFileSync(env.FLEET_E2E_SKEW_FILE, 'utf8')) || 0;
   } catch {
     return 0;
   }
-}
+};
 
-function now() {
+const now = () => {
   if (env.FLEET_E2E_NOW) {
     return env.FLEET_E2E_NOW;
   }
@@ -308,7 +310,7 @@ const OWNER = 'fleet-org';
 const REPO = 'alpha';
 const DIGEST = wex.sha256HexDigest(`${OWNER}/${REPO}`).slice(0, 12);
 
-function baseEntry() {
+const baseEntry = () => {
   return {
     version: 1, entryId: '01ARZ3NDEKTSV4RRFFQ69G5FAV', repository: { owner: OWNER, repo: REPO },
     repoDigest: DIGEST, pullRequest: 1, headOid: HEAD, state: 'queued', reason: null, attempt: 0,
@@ -319,7 +321,7 @@ function baseEntry() {
   };
 }
 
-function baseFacts() {
+const baseFacts = () => {
   return {
     halted: false, paused: false, isQueueHead: true,
     pr: { status: 'open', headOid: HEAD, mergeStateStatus: 'CLEAN' },
@@ -331,7 +333,7 @@ function baseFacts() {
   };
 }
 
-function basePolicy() {
+const basePolicy = () => {
   return {
     policyRevision: '0123456789ab', shadow: false, unattended: true, requiredContexts: ['gate'],
     updateBranch: false, macosProcedure: null, maxAttempts: 9,
@@ -339,13 +341,13 @@ function basePolicy() {
   };
 }
 
-function throwingEntry() {
+const throwingEntry = () => {
   const hostile = baseEntry();
   Object.defineProperty(hostile, 'state', { enumerable: true, get() { throw new Error('hostile getter'); } });
   return hostile;
 }
 
-function buildInputs() {
+const buildInputs = () => {
   const entry = { ...baseEntry(), ...(spec.entry || {}) };
   const facts = { ...baseFacts(), ...(spec.facts || {}) };
   const policy = { ...basePolicy(), ...(spec.policy || {}) };
@@ -355,12 +357,12 @@ function buildInputs() {
   return { entry, facts, policy };
 }
 
-function runDecide() {
+const runDecide = () => {
   const { entry, facts, policy } = buildInputs();
   process.stdout.write(JSON.stringify(wex.decideMergeStep(entry, facts, policy, NOW)));
 }
 
-async function runPass() {
+const runPass = async () => {
   const entry = { ...baseEntry(), ...(spec.entry || {}) };
   const calls = { forgeReads: 0, queueWrites: 0, notifications: 0 };
   const deps = {

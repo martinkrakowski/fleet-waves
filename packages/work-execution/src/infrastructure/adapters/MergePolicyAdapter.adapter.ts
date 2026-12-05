@@ -361,6 +361,12 @@ function answerFor(source: unknown): MergePolicyAnswer {
   }
   const outcome = ownValue(source, 'outcome');
   if (outcome === 'invalid') {
+    // An absent installation reads as `policy-unreadable`: there is no policy
+    // section to read at all. Every other invalid policy collapses to
+    // `policy-invalid`; the underlying reason is never echoed.
+    if (ownValue(source, 'reason') === 'policy-unreadable') {
+      return Object.freeze({ outcome: 'unknown', reason: 'policy-unreadable' });
+    }
     return POLICY_INVALID;
   }
   if (outcome !== 'resolved') {

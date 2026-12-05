@@ -130,8 +130,14 @@ export interface ComposedDaemon {
 /**
  * The installation load → the merge-policy seam. An invalid file never has its
  * path or errors forwarded: the policy is simply unknown (`installation-invalid`).
+ * An absent file has no policy section to read at all, so the policy is
+ * unreadable (`policy-unreadable`), and every other invalid policy collapses
+ * to `policy-invalid`.
  */
 export function mergePolicySourceFromLoad(load: LoadResult): MergePolicySource {
+  if (load.status === 'absent') {
+    return { outcome: 'invalid', reason: 'policy-unreadable' };
+  }
   if (load.status === 'invalid') {
     return { outcome: 'invalid', reason: 'installation-invalid' };
   }
