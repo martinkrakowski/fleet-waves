@@ -52,6 +52,8 @@ import {
   KillallTrainPauseAdapter,
   LaneDiffCheckAdapter,
   LanePlanRepositoryAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
   MergeRecordRepositoryAdapter,
   LegacyTrainStateReadAdapter,
   ListMergeQueueUseCase,
@@ -616,6 +618,17 @@ export function composeExecution(input: ComposeExecutionInput) {
   // read-only handles (a CLI enqueue never quarantines or rewrites the
   // markers); without a durable state directory they stay in-memory.
   const enqueueDurable = stateDir !== undefined && stateDir.trim().length > 0;
+  // A fix round after a normalized collect refusal reads the lane-run stores
+  // (read-only) to tell an `ended` sibling attempt that left its worktree
+  // normalized from one still holding it. The conductor composes its own
+  // stores later; with a durable state directory both read the same files, and
+  // without one nothing is shared, so the guard keeps every `ended` sibling blocking.
+  const fixRoundRunStores = enqueueDurable
+    ? {
+        runRepo: new LaneRunRepositoryAdapter({ stateDir, readOnly: true }),
+        runJournal: new LaneRunJournalAdapter({ stateDir, readOnly: true }),
+      }
+    : {};
   const conductorHalt = enqueueDurable
     ? new ConductorHaltAdapter({ stateDir, readOnly: true })
     : new ConductorHaltAdapter();
@@ -832,6 +845,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     dispatchAttempt: new DispatchAttemptUseCase({
       workOrderRepo: workOrderRepository,
       attemptRepo: attemptRepository,
+      ...fixRoundRunStores,
       journal: executionJournal,
       workspace,
       runner,
@@ -911,7 +925,10 @@ export function composeExecution(input: ComposeExecutionInput) {
       spendLedger,
       isProxy: types.isProxy,
     }),
-    prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),
+    prepareFixAttempt: new PrepareFixAttemptUseCase({
+      attemptRepo: attemptRepository,
+      ...fixRoundRunStores,
+    }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({
       attemptRepo: attemptRepository,
       journal: executionJournal,

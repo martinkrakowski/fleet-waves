@@ -3860,3 +3860,80 @@ describe('AB-TP4B: review-transport busy backoff and retry window', () => {
     expect(decision!).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 });
+
+describe('normalized collect refusal routes into the next fix round', () => {
+  const collectingFacts = (overrides: Partial<LaneRunFacts> = {}): LaneRunFacts =>
+    baseFacts({
+      state: 'collecting',
+      attempt: attemptFact({ attemptId: 'a2', round: 1, phase: 'ended' }),
+      refusedStep: 'collect',
+      collectRefusalNormalized: true,
+      ...overrides,
+    });
+  const roundOne = (): LaneRunRecord => record({ round: 1, attemptIds: ['a1', 'a2'] });
+
+  it('round 1 enters fixing', () => {
+    const rec = roundOne();
+    const facts = collectingFacts();
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'fixing' });
+  });
+
+  it('round 2 parks blocker-after-round-2, keeping the two-round cap', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const facts = collectingFacts({ attempt: attemptFact({ attemptId: 'a3', round: 2, phase: 'ended' }) });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'collecting',
+    });
+  });
+
+  it('round 0 still parks step-refused even when normalized', () => {
+    const rec = record({ round: 0 });
+    const facts = collectingFacts({ attempt: attemptFact({ round: 0, phase: 'ended' }) });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting',
+    });
+  });
+
+  it.each([false, undefined])('round 1 with collectRefusalNormalized %s still parks step-refused', (flag) => {
+    const rec = roundOne();
+    const facts = collectingFacts({ collectRefusalNormalized: flag });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting',
+    });
+  });
+
+  it('fixing prepares round 2 after a same-round ended attempt with a normalized refusal', () => {
+    const rec = roundOne();
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ attemptId: 'a2', round: 1, phase: 'ended' }),
+      collectRefusalNormalized: true,
+    });
+    expect(decide(rec, facts)).toEqual({
+      kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/0/a3`, round: 2, seatIndex: 0, head12: null, retry: null,
+    });
+  });
+
+  it('fixing waits prior-not-ended when the ended attempt is from another round', () => {
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ attemptId: 'a1', round: 0, phase: 'ended' }),
+      collectRefusalNormalized: true,
+    });
+    expect(decide(roundOne(), facts)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+  });
+
+  it.each([false, undefined])('fixing waits prior-not-ended for an ended attempt with collectRefusalNormalized %s', (flag) => {
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ attemptId: 'a2', round: 1, phase: 'ended' }),
+      collectRefusalNormalized: flag,
+    });
+    expect(decide(roundOne(), facts)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+  });
+
+  it('fixing with no attempt waits facts-inconsistent even when the refusal reads normalized', () => {
+    const facts = baseFacts({ state: 'fixing', attempt: null, collectRefusalNormalized: true });
+    expect(decide(roundOne(), facts)).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+  });
+});

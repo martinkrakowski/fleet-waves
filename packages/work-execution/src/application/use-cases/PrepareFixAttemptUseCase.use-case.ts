@@ -12,6 +12,7 @@
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
+import { laneRunAttemptCollectRefusalNormalized } from '../../domain/lane-run-step-facts.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
@@ -25,10 +26,50 @@ import type {
   PrepareFixAttemptResult,
 } from '../ports/in/PrepareFixAttemptPort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 
-export interface PrepareFixAttemptDependencies {
+/**
+ * The lane-run stores that tell an `ended` sibling attempt apart from one still holding the shared worktree: a
+ * sibling whose `collect` the run journal records as refused with a normalizing reason left its worktree normalized,
+ * so the next fix round may start. Without them every `ended` sibling blocks, as before.
+ */
+export interface FixCollectRefusalStores {
+  readonly runRepo: LaneRunRepositoryPort;
+  readonly runJournal: LaneRunJournalPort;
+}
+
+export interface PrepareFixAttemptDependencies extends Partial<FixCollectRefusalStores> {
   readonly attemptRepo: AttemptRepositoryPort;
 }
+
+export function collectRefusalStoresOf(deps: Partial<FixCollectRefusalStores>): FixCollectRefusalStores | undefined {
+  return deps.runRepo !== undefined && deps.runJournal !== undefined
+    ? { runRepo: deps.runRepo, runJournal: deps.runJournal }
+    : undefined;
+}
+
+/** Fail closed: no stores, no run of the attempt, an unreadable store or a non-normalized refusal all read false. */
+async function collectRefusalNormalized(
+  stores: FixCollectRefusalStores | undefined,
+  attempt: AttemptRecord,
+): Promise<boolean> {
+  if (stores === undefined) {
+    return false;
+  }
+  try {
+    const runs = await stores.runRepo.list();
+    const run = runs.find((candidate) => candidate.workOrderId === attempt.workOrderId && candidate.attemptIds.includes(attempt.id));
+    if (run === undefined) {
+      return false;
+    }
+    const entries = await stores.runJournal.listForRun(run.runId);
+    return laneRunAttemptCollectRefusalNormalized(entries, run.runId, run.attemptIds.indexOf(attempt.id) + 1);
+  } catch {
+    return false;
+  }
+}
+
 
 export interface FixPriorCheckResult {
   readonly prior: AttemptRecord | null;
@@ -43,6 +84,7 @@ export interface FixPriorCheckResult {
 export async function checkFixPriorSettled(
   attemptRepo: AttemptRepositoryPort,
   fix: { readonly fixAttemptId: string; readonly workOrderId: string; readonly priorAttemptId: string | null },
+  collectRefusal?: FixCollectRefusalStores,
 ): Promise<FixPriorCheckResult> {
   if (!fix.priorAttemptId || fix.priorAttemptId.trim().length === 0) {
     return { prior: null, refusal: 'Prior attempt not found for work order' };
@@ -59,12 +101,17 @@ export async function checkFixPriorSettled(
     };
   }
   const siblings = await attemptRepo.listAttemptsByWorkOrder(fix.workOrderId);
-  const blocker = siblings.find(
-    (a) =>
-      a.id !== fix.fixAttemptId &&
-      a.id !== prior.id &&
-      !FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state),
-  );
+  let blocker: AttemptRecord | undefined;
+  for (const a of siblings) {
+    if (a.id === fix.fixAttemptId || a.id === prior.id || FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state)) {
+      continue;
+    }
+    if (a.state === 'ended' && (await collectRefusalNormalized(collectRefusal, a))) {
+      continue;
+    }
+    blocker = a;
+    break;
+  }
   if (blocker) {
     const blockerLabel = attemptStateLabel(blocker.state);
     return {
@@ -116,11 +163,15 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       return { outcome: 'refused', reason: 'briefDigest and briefPackagePath must be non-empty strings' };
     }
 
-    const check = await checkFixPriorSettled(this.deps.attemptRepo, {
-      fixAttemptId: request.fixAttemptId,
-      workOrderId: request.workOrderId,
-      priorAttemptId: request.priorAttemptId,
-    });
+    const check = await checkFixPriorSettled(
+      this.deps.attemptRepo,
+      {
+        fixAttemptId: request.fixAttemptId,
+        workOrderId: request.workOrderId,
+        priorAttemptId: request.priorAttemptId,
+      },
+      collectRefusalStoresOf(this.deps),
+    );
     if (check.refusal !== null || check.prior === null) {
       return { outcome: 'refused', reason: check.refusal ?? 'Prior attempt not found for work order' };
     }

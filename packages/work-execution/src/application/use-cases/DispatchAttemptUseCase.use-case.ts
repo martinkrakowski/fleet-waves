@@ -29,7 +29,7 @@ import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
-import { checkFixPriorSettled } from './PrepareFixAttemptUseCase.use-case.js';
+import { checkFixPriorSettled, collectRefusalStoresOf } from './PrepareFixAttemptUseCase.use-case.js';
 import { terminateAttemptProcessTree } from './StopAttemptUseCase.use-case.js';
 import type { DispatchAttemptPort, DispatchAttemptRequest, DispatchAttemptResult } from '../ports/in/DispatchAttemptPort.in-port.js';
 import type { RunnerIsolationCapabilities } from '../ports/out/ExecutionRunnerPort.out-port.js';
@@ -44,6 +44,8 @@ import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out
 import type { ExecutionObservationPort } from '../ports/out/ExecutionObservationPort.out-port.js';
 import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
   IsStrictDescendantResult,
@@ -106,6 +108,12 @@ export interface DispatchAttemptDependencies {
   readonly laneDiffCheckFor?: (recorded: AttemptRunnerRecord | null) => LaneDiffCheckPort | null;
   /** SN2: policy additions to the fixed protected-path list, passed through. */
   readonly policyProtectedPaths?: readonly string[];
+  /**
+   * The lane-run stores that let a fix dispatch treat an `ended` sibling whose collect was refused with a
+   * normalizing reason as settled (see `FixCollectRefusalStores`); both or neither.
+   */
+  readonly runRepo?: LaneRunRepositoryPort;
+  readonly runJournal?: LaneRunJournalPort;
 }
 
 /**
@@ -332,11 +340,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     let expectedCheckout = request.baseCommit;
     let dispatchedOnPriorHead = false;
     if (recordedAttempt?.kind === 'fix') {
-      const priorCheck = await checkFixPriorSettled(this.deps.attemptRepo, {
-        fixAttemptId: recordedAttempt.id,
-        workOrderId: recordedAttempt.workOrderId,
-        priorAttemptId: recordedAttempt.priorAttemptId,
-      });
+      const priorCheck = await checkFixPriorSettled(
+        this.deps.attemptRepo,
+        {
+          fixAttemptId: recordedAttempt.id,
+          workOrderId: recordedAttempt.workOrderId,
+          priorAttemptId: recordedAttempt.priorAttemptId,
+        },
+        collectRefusalStoresOf(this.deps),
+      );
       if (priorCheck.refusal !== null) {
         return { outcome: 'refused', reason: priorCheck.refusal };
       }

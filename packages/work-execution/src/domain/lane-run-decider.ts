@@ -576,6 +576,8 @@ export interface LaneRunFacts {
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
+  /** The refused `collect` of this round left the worktree normalized (its reason is one a fix round can follow); absent reads as false. */
+  readonly collectRefusalNormalized?: boolean;
   /** An unreadable door reads true; `policyGrant` per AM4a (K6). KS7b: the branch and the train belong to the merge queue. */
   readonly merge: { readonly oneWayDoor: boolean; readonly policyGrant: boolean };
 }
@@ -1379,7 +1381,9 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (attempt === null) {
         return WAIT_FACTS_INCONSISTENT;
       }
-      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled') {
+      const normalizedRefusal =
+        attempt.phase === 'ended' && facts.collectRefusalNormalized === true && attempt.round === record.round;
+      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusal) {
         return wait('prior-not-ended');
       }
       return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
@@ -1920,6 +1924,14 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     // G8 / G8b: a refused step parks; a refused prepare is never re-sent under its spent key.
     const stepOfState = (LANE_RUN_STEP_OF_STATE as Partial<Record<LaneRunStateValue, LaneRunKeyStep>>)[facts.state];
     if (facts.refusedStep !== null && stepOfState !== undefined && facts.refusedStep === stepOfState) {
+      if (
+        facts.state === 'collecting' &&
+        facts.refusedStep === 'collect' &&
+        facts.collectRefusalNormalized === true &&
+        record.round >= 1
+      ) {
+        return afterFailure(record.round, 'gate');
+      }
       return park('step-refused', facts.refusedStep);
     }
     if (

@@ -84,7 +84,7 @@ const EXPECTED_EXITS: Record<LaneRunStateValue, readonly LaneRunStateValue[]> = 
   dispatching: ['running', 'seat-failed'],
   running: ['collecting', 'seat-failed'],
   'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed'],
+  collecting: ['gating', 'seat-failed', 'fixing'],
   gating: ['brief-check', 'fixing'],
   'brief-check': ['code-review', 'fixing'],
   'code-review': ['accepting', 'fixing'],
@@ -132,6 +132,12 @@ describe('LaneRun exits', () => {
       }
     }
     expect(canEnterLaneRunState(state, FALSE_EXIT[state])).toBe(false);
+  });
+
+  it('collecting may enter fixing (a normalized collect refusal); an unknown state is never an exit', () => {
+    expect(canEnterLaneRunState('collecting', 'fixing')).toBe(true);
+    expect(canEnterLaneRunState('collecting', 'not-a-state' as unknown as LaneRunStateValue)).toBe(false);
+    expect(canEnterLaneRunState('not-a-state' as unknown as LaneRunStateValue, 'fixing')).toBe(false);
   });
 
   it('universal exits apply to every non-terminal state', () => {

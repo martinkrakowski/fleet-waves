@@ -27,7 +27,7 @@ import {
   laneRunResultEntry,
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
-import { laneRunGateUnknown } from '../../../domain/lane-run-step-facts.js';
+import { laneRunCollectRefusalNormalized, laneRunGateUnknown } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
@@ -67,7 +67,9 @@ import type {
   CancelPreparedAttemptResult,
 } from '../../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
+import type { PrepareFixAttemptRequest } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { PrepareFixAttemptUseCase, checkFixPriorSettled } from '../PrepareFixAttemptUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -3260,5 +3262,329 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     expect(harness.gateReceiptRequests[0]?.receipts).toEqual([
       { procedureName: 'build', result: 'fail', exitCode: 127 },
     ]);
+  });
+});
+
+describe('CDR1: a normalized collect refusal routes into the next fix round', () => {
+  const FIX_ID = 'attempt-fx-1';
+  const FIX_MANIFEST_JSON = JSON.stringify({
+    workOrderId: 'wo-example-1',
+    projectId: 'project-example-1',
+    taskId: 'task-example-1',
+    laneId: 'lane-example-1',
+    repository: 'example/repo',
+    baseCommit: COMMIT,
+    policyRevision: 'policy-example-1',
+    modelAssignment: { model: 'model-example-1', variant: 'default', fallbackModel: 'fallback-model', seatTool: 'opencode' },
+    independentReviewer: 'review-model-1',
+    ownedPaths: ['src'],
+    allowedPathPrefixes: ['src'],
+    permissions: ['filesystem:worktree'],
+    acceptanceChecks: ['check-1'],
+    acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] },
+    stepLimit: 100,
+    timeLimitSeconds: 2700,
+    resourceBounds: { cpu: '2' },
+    expectedArtifacts: [],
+    ownerDecisionReferences: [],
+    prNotes: { hardToUndo: 'undo', assumptions: 'assume', challengeThis: 'challenge' },
+  });
+
+  function key(round: number, step: 'prepare' | 'dispatch' | 'collect' | 'ci', seatIndex: number, attemptOrdinal: number | null, head12: string | null): string {
+    return stepKey({ round, step: step as 'prepare', seatIndex, attemptOrdinal, head12 });
+  }
+
+  const COLLECT_R1 = (): string => key(1, 'collect', 0, 2, null);
+  const PREPARE_R2 = (): string => key(2, 'prepare', 0, 3, null);
+
+  interface RoundOneOptions {
+    readonly parked?: boolean;
+    /** Wire the lane-run stores into the real PrepareFixAttemptUseCase and the dispatch guard (the production wiring). */
+    readonly wireStores?: boolean;
+    readonly wireInspect?: boolean;
+  }
+
+  interface RoundOne {
+    readonly harness: Harness;
+    readonly prepareRequests: readonly PrepareFixAttemptRequest[];
+    readonly dispatchRequests: readonly DispatchAttemptRequest[];
+  }
+
+  /**
+   * Round 1 mid-flight: a1 collected after a CI failure sent the run into
+   * fixing; the round-1 fix attempt a2 ended and is being collected. The
+   * prepare of round 2 goes through the REAL `PrepareFixAttemptUseCase`; the
+   * dispatch fake applies the real `checkFixPriorSettled` guard.
+   */
+  async function roundOne(options: RoundOneOptions = {}): Promise<RoundOne> {
+    const wireStores = options.wireStores !== false;
+    const prior = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const fix = endedAttempt({
+      id: FIX_ID,
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      completionReceipt: receipt({ attemptId: FIX_ID }),
+    });
+    const parked = options.parked === true
+      ? { parked: { reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting', questionId: null }, parkCount: 1 }
+      : {};
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', FIX_ID], ...parked }),
+      [prior, fix],
+      { wireReviewRequest: true },
+    );
+    await harness.setManifest(FIX_MANIFEST_JSON);
+    harness.setManifestVerdict('sealed');
+    const ci = key(0, 'ci', 0, null, HEAD12);
+    await appendIntent(harness, ci, null, NOW);
+    await appendResult(harness, ci, 'refused', 'ci-failed', NOW);
+    await conduct(harness, 'fixing', NOW);
+    await appendIntent(harness, key(1, 'prepare', 0, 2, null), FIX_ID, NOW);
+    await appendResult(harness, key(1, 'prepare', 0, 2, null), 'completed', 'prepared', NOW);
+    await appendIntent(harness, key(1, 'dispatch', 0, 2, null), FIX_ID, NOW);
+    await appendResult(harness, key(1, 'dispatch', 0, 2, null), 'completed', 'dispatch-started', NOW);
+    await conduct(harness, 'dispatching', NOW);
+    await conduct(harness, 'running', NOW);
+    await conduct(harness, 'collecting', NOW);
+    if (options.wireInspect !== false) {
+      Object.assign(harness.deps, {
+        worktreeInspect: { inspectWorktree: async () => ({ uncommittedPaths: [], untrackedPaths: [] }) },
+      });
+    }
+    const prepareRequests: PrepareFixAttemptRequest[] = [];
+    const dispatchRequests: DispatchAttemptRequest[] = [];
+    const stores = wireStores ? { runRepo: harness.runRepo, runJournal: harness.runJournal } : {};
+    const realPrepare = new PrepareFixAttemptUseCase({ attemptRepo: harness.attemptRepo, ...stores });
+    // A placed handover brief is what later verified reads of the brief serve.
+    let servedProse = PROSE;
+    Object.assign(harness.deps.artifactPort, { readBriefFile: async () => servedProse });
+    Object.assign(harness.deps, {
+      prepareFixAttempt: {
+        prepareFixAttempt: async (request: PrepareFixAttemptRequest) => {
+          prepareRequests.push(request);
+          return realPrepare.prepareFixAttempt(request);
+        },
+      },
+      prepareBrief: {
+        prepareBriefPackage: async (request: { readonly attemptId?: string; readonly proseMarkdown: string }) => {
+          servedProse = request.proseMarkdown;
+          return {
+            outcome: 'prepared',
+            prepared: {
+              attemptId: request.attemptId ?? '',
+              briefDigest: simpleDeterministicHexDigest(request.proseMarkdown + '\n' + FIX_MANIFEST_JSON),
+              prosePath: '.lane/brief.md',
+              manifestPath: '.lane/brief-manifest.json',
+              selectedKnowledgeVersions: [],
+            },
+          };
+        },
+        previewBriefPackage: async () => ({ outcome: 'rejected', reason: 'not used' }),
+      },
+      dispatchAttempt: {
+        dispatchAttempt: async (request: DispatchAttemptRequest): Promise<DispatchAttemptResult> => {
+          dispatchRequests.push(request);
+          const stored = await harness.attemptRepo.findAttemptById(request.attemptId);
+          if (stored === null) {
+            return { outcome: 'refused', reason: 'attempt missing' };
+          }
+          const settled = await checkFixPriorSettled(
+            harness.attemptRepo,
+            { fixAttemptId: stored.id, workOrderId: stored.workOrderId, priorAttemptId: stored.priorAttemptId },
+            stores.runRepo === undefined ? undefined : { runRepo: stores.runRepo, runJournal: stores.runJournal },
+          );
+          if (settled.refusal !== null) {
+            return { outcome: 'refused', reason: settled.refusal };
+          }
+          return { outcome: 'started', attempt: stored, sessionId: 'session-' + stored.id };
+        },
+      },
+    });
+    return { harness, prepareRequests, dispatchRequests };
+  }
+
+  async function resumeParked(harness: Harness): Promise<void> {
+    const saved = await harness.runRepo.get(RUN_ID);
+    const resume = new ResumeLaneRunUseCase({
+      runRepo: harness.runRepo,
+      runJournal: harness.runJournal,
+      newUlid: harness.deps.newUlid,
+    });
+    const requested = await resume.requestResume({
+      runId: RUN_ID,
+      via: 'cli',
+      expectedRevision: saved?.revision,
+      entryId: harness.deps.newUlid(),
+      nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      nowIso: '2026-10-27T10:02:00.000Z',
+    });
+    expect(applied.outcome).toBe('resumed');
+  }
+
+  it('a diff-findings refusal at round 1 enters fixing, and round 2 prepares through the real use case and dispatches', async () => {
+    const { harness, prepareRequests, dispatchRequests } = await roundOne();
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'diff-findings', findings: [] });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'collect', key: COLLECT_R1(), result: 'refused', reasonCode: 'edit-only-diff-findings',
+    });
+    expect(harness.collectRequests).toHaveLength(0);
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(await lastJournalState(harness)).toBe('fixing');
+
+    // The REAL PrepareFixAttemptUseCase: the refused a2 stays ended, yet it no longer blocks round 2.
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'prepare', key: PREPARE_R2(), result: 'completed', reasonCode: 'prepared',
+    });
+    expect(prepareRequests).toHaveLength(1);
+    expect(prepareRequests[0]).toMatchObject({ workOrderId: 'wo-example-1', priorAttemptId: 'attempt-example-1' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({ kind: 'intent', key: PREPARE_R2() }));
+    const run = await harness.runRepo.get(RUN_ID);
+    expect(run?.attemptIds).toHaveLength(3);
+    const newId = run?.attemptIds[2] as string;
+    expect(await harness.attemptRepo.findAttemptById(newId)).toMatchObject({
+      kind: 'fix', priorAttemptId: 'attempt-example-1', state: 'intent-recorded',
+    });
+    expect((await harness.attemptRepo.findAttemptById(FIX_ID))?.state).toBe('ended');
+
+    await admit(harness, newId);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'dispatch',
+      key: key(2, 'dispatch', 0, 3, null),
+      result: 'completed',
+      reasonCode: 'dispatch-started',
+    });
+    expect(dispatchRequests).toHaveLength(1);
+    expect(dispatchRequests[0]?.attemptId).toBe(newId);
+  });
+
+  it('without the lane-run stores the real prepare still refuses the ended refused sibling (the strict guard)', async () => {
+    const { harness, prepareRequests } = await roundOne({ wireStores: false });
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'diff-findings', findings: [] });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'prepare',
+      key: PREPARE_R2(),
+      result: 'refused',
+      reasonCode: 'prepare-refused',
+      detail: 'prepare-fix-refused',
+    });
+    expect(prepareRequests).toHaveLength(1);
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).toHaveLength(2);
+  });
+
+  it('a round-1 run parked step-refused/collect with edit-only-diff-findings enters fixing after resume and journals prepare at r2', async () => {
+    const { harness, prepareRequests } = await roundOne({ parked: true });
+    // The refusal is journalled and the run parked on it, as an older conductor left it.
+    await appendIntent(harness, COLLECT_R1(), null, NOW);
+    await appendResult(harness, COLLECT_R1(), 'refused', 'edit-only-diff-findings', NOW);
+    await conduct(harness, 'parked', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+
+    await resumeParked(harness);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(await advance(harness, { nowIso: '2026-10-27T10:03:00.000Z' })).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(await advance(harness, { nowIso: '2026-10-27T10:03:00.000Z' })).toEqual({
+      outcome: 'acted', step: 'prepare', key: PREPARE_R2(), result: 'completed', reasonCode: 'prepared',
+    });
+    expect(prepareRequests).toHaveLength(1);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({ kind: 'intent', key: PREPARE_R2() }));
+  });
+
+  it('an edit-only-refused commit refusal still parks step-refused/collect and never reaches a fix round', async () => {
+    // The worktree reads clean and the fix prepare is wired, so the park below
+    // can only come from the refusal's reason, never from a missing dependency.
+    const { harness, prepareRequests } = await roundOne();
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'dirty-worktree' } as unknown as CommitEditOnlyAttemptResult);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'collect', key: COLLECT_R1(), result: 'refused', reasonCode: 'edit-only-refused',
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    expect(prepareRequests).toHaveLength(0);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => entry.key === PREPARE_R2())).toBe(false);
+    expect(await lastJournalState(harness)).toBe('parked');
+  });
+});
+
+describe('CDR1: laneRunCollectRefusalNormalized', () => {
+  const OTHER_RUN = 'run-01JB0000000000000000000099';
+
+  function result(
+    id: string,
+    step: 'collect' | 'gate' | 'prepare',
+    round: number,
+    outcome: LaneRunJournalOutcome,
+    reasonCode: LaneRunResultReasonCode | null,
+    runId: string = RUN_ID,
+  ): LaneRunJournalEntryRecord {
+    const built = buildLaneRunStepKey({
+      runId,
+      round,
+      step,
+      seatIndex: 0,
+      attemptOrdinal: step === 'gate' ? null : 2,
+      head12: step === 'gate' ? HEAD12 : null,
+      retry: null,
+    });
+    if (!built.ok) {
+      throw new Error('fixture must build a step key');
+    }
+    return laneRunResultEntry(id, runId, built.key, outcome, reasonCode, NOW);
+  }
+
+  it.each(['edit-only-diff-findings', 'edits-outside-owned-paths', 'staged-content-findings'] as const)(
+    'is true for a round-1 collect refusal with %s',
+    (reasonCode) => {
+      expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'refused', reasonCode)], RUN_ID, 1)).toBe(true);
+    },
+  );
+
+  it.each(['edit-only-refused', 'collect-refused', 'no-completion-receipt', null] as const)(
+    'is false for a collect refusal with %s',
+    (reasonCode) => {
+      expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'refused', reasonCode)], RUN_ID, 1)).toBe(false);
+    },
+  );
+
+  it('is false for a non-refused outcome, a non-final outcome, another round or another step', () => {
+    expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'completed', 'edit-only-diff-findings')], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'ambiguous', 'edit-only-diff-findings')], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'refused', 'edit-only-diff-findings')], RUN_ID, 0)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'refused', 'edit-only-diff-findings')], RUN_ID, 2)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'gate', 1, 'refused', 'edit-only-diff-findings')], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'prepare', 1, 'refused', 'edit-only-diff-findings')], RUN_ID, 1)).toBe(false);
+  });
+
+  it('reads only the latest final step result: a later result of any step overrides the refusal', () => {
+    const refused = result('e1', 'collect', 1, 'refused', 'edit-only-diff-findings');
+    expect(laneRunCollectRefusalNormalized([refused, result('e2', 'collect', 1, 'completed', 'collected')], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([refused, result('e2', 'gate', 1, 'completed', 'gate-passed')], RUN_ID, 1)).toBe(false);
+    // A later non-final result does not override it.
+    expect(laneRunCollectRefusalNormalized([refused, result('e2', 'collect', 1, 'ambiguous', 'edit-only-unknown')], RUN_ID, 1)).toBe(true);
+  });
+
+  it('fails closed for a bad run id, another run id, a non-result entry and an unparsable key, and never throws', () => {
+    const refused = result('e1', 'collect', 1, 'refused', 'edit-only-diff-findings');
+    expect(laneRunCollectRefusalNormalized([refused], 'not-a-run', 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([refused], undefined as unknown as string, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([refused], OTHER_RUN, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([result('e1', 'collect', 1, 'refused', 'edit-only-diff-findings', OTHER_RUN)], RUN_ID, 1)).toBe(false);
+    const intent = laneRunIntentEntry('e3', RUN_ID, refused.key as string, null, NOW);
+    expect(laneRunCollectRefusalNormalized([intent], RUN_ID, 1)).toBe(false);
+    const garbage = { ...refused, key: 'not-a-lane-run-key' };
+    expect(laneRunCollectRefusalNormalized([garbage], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([], RUN_ID, 1)).toBe(false);
   });
 });

@@ -996,6 +996,80 @@ export function laneRunRecordedSeatAdvance(
   return parsed.step;
 }
 
+const NORMALIZED_COLLECT_REFUSAL_REASONS: readonly string[] = [
+  'edit-only-diff-findings',
+  'edits-outside-owned-paths',
+  'staged-content-findings',
+];
+
+/**
+ * True when the run's latest final step-key result is a `collect` refusal in `round` whose reason is one the
+ * worktree is normalized after (so a further fix round may start). Any other entry, reason or round is false.
+ * Pure; never throws.
+ */
+export function laneRunCollectRefusalNormalized(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): boolean {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return false;
+  }
+  let latest: LaneRunJournalEntryRecord | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+      continue;
+    }
+    latest = entry;
+  }
+  if (latest === null || latest.key === null || latest.outcome !== 'refused') {
+    return false;
+  }
+  const parsed = parseLaneRunKey(latest.key);
+  if (parsed === null || parsed.kind !== 'step' || parsed.round !== round || parsed.step !== 'collect') {
+    return false;
+  }
+  return typeof latest.reasonCode === 'string' && NORMALIZED_COLLECT_REFUSAL_REASONS.includes(latest.reasonCode);
+}
+
+/**
+ * True when the latest final `collect` result of the run's attempt number `attemptOrdinal` (1-based, its place in
+ * the run's attempt list) is a refusal with a normalizing reason: that attempt ended without being collected and
+ * left its worktree normalized, so it no longer holds the shared worktree. Pure; never throws.
+ */
+export function laneRunAttemptCollectRefusalNormalized(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  attemptOrdinal: number,
+): boolean {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || !Number.isInteger(attemptOrdinal)) {
+    return false;
+  }
+  let latest: LaneRunJournalEntryRecord | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (
+      parsed === null ||
+      parsed.kind !== 'step' ||
+      parsed.runId !== runId ||
+      parsed.step !== 'collect' ||
+      parsed.attemptOrdinal !== attemptOrdinal
+    ) {
+      continue;
+    }
+    latest = entry;
+  }
+  return (
+    latest !== null &&
+    latest.outcome === 'refused' &&
+    typeof latest.reasonCode === 'string' &&
+    NORMALIZED_COLLECT_REFUSAL_REASONS.includes(latest.reasonCode)
+  );
+}
+
 /**
  * GB4: true when this run has a final `ci` result with reason `ci-failed`
  * at `head12` in `round` — the CI failure is already journalled and only the

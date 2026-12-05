@@ -579,7 +579,7 @@ export function createConfiguredWorkComposition(
   const probeRecord = new ProjectProbeRecordAdapter(crossContext?.projectProfile);
 
   const guardedPrepareFixAttempt = withPendingFixLimit(
-    new PrepareFixAttemptUseCase({ attemptRepo }),
+    new PrepareFixAttemptUseCase({ attemptRepo, runRepo: laneRunRepo, runJournal: laneRunJournal }),
     attemptRepo,
   );
   const executeAuthorizedForgeAction = new ExecuteAuthorizedForgeActionUseCase({
@@ -686,6 +686,8 @@ export function createConfiguredWorkComposition(
     dispatchAttempt: new DispatchAttemptUseCase({
       workOrderRepo,
       attemptRepo,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
       journal,
       workspace,
       runner,
