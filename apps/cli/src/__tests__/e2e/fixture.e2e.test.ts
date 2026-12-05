@@ -6,10 +6,13 @@
  * installation file.
  */
 
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { isFleetInstallationV2, parseInstallation } from '@fleet/installation';
 import { ExecutorForHost, SshExecutor } from '@fleet/work-execution';
@@ -101,6 +104,150 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
     );
   },
 );
+
+interface Forwarder {
+  readonly dir: string;
+  readonly child: ChildProcess;
+  readonly pid: number;
+  readonly exited: Promise<void>;
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function killGroup(pid: number): void {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // already gone
+  }
+}
+
+async function runStop(args: readonly string[]): Promise<{ code: number; stderr: string }> {
+  const script = path.join(resolveE2eDir(), 'ssh-fixture.sh');
+  return await new Promise((resolve, reject) => {
+    execFile('sh', [script, ...args], (error, _stdout, stderr) => {
+      if (error === null) {
+        resolve({ code: 0, stderr });
+        return;
+      }
+      const code = (error as { code?: unknown }).code;
+      if (typeof code === 'number') {
+        resolve({ code, stderr });
+        return;
+      }
+      reject(error);
+    });
+  });
+}
+
+const hasPgrep = spawnSync('sh', ['-c', 'command -v pgrep && command -v ps'], {
+  stdio: 'ignore',
+}).status === 0;
+
+describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () => {
+  let root = '';
+  const forwarders: Forwarder[] = [];
+
+  async function forwarder(name: string, body: string): Promise<Forwarder> {
+    const dir = path.join(root, name);
+    await fs.mkdir(path.join(dir, 'home', '.ssh'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'home', '.ssh', 'config'), 'Host fleet-e2e\n');
+    const bin = path.join(root, `${name}-bin`);
+    await fs.mkdir(bin, { recursive: true });
+    const ssh = path.join(bin, 'ssh');
+    await fs.writeFile(ssh, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    // No -f: this is the argv RunnerTunnelAdapter spawns.
+    const child = spawn(
+      ssh,
+      [
+        '-F',
+        path.join(dir, 'home', '.ssh', 'config'),
+        '-N',
+        '-o',
+        'BatchMode=yes',
+        '-L',
+        '127.0.0.1:0:127.0.0.1:0',
+        '--',
+        'fleet-e2e',
+      ],
+      { detached: true, stdio: 'ignore' },
+    );
+    const exited = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', () => resolve());
+      child.once('error', reject);
+    });
+    const pid = child.pid;
+    if (pid === undefined) throw new Error('forwarder did not start');
+    const made = { dir, child, pid, exited };
+    forwarders.push(made);
+    // Wait until the script has exec'd its interpreter so ps shows the argv.
+    for (let i = 0; i < 50; i += 1) {
+      const out = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
+        encoding: 'utf8',
+      }).stdout;
+      if (out.includes(`${dir}/home/.ssh/config`)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return made;
+  }
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-ssh-stop-')));
+  });
+
+  afterEach(async () => {
+    for (const made of forwarders.splice(0)) killGroup(made.pid);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('exits 2 when stop is called without a fixture directory', async () => {
+    const result = await runStop(['stop']);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('usage:');
+  });
+
+  it(
+    'terminates ssh -N forwarders for the stopped fixture without touching another fixture\'s forwarder',
+    { timeout: 30000 },
+    async () => {
+      const a = await forwarder('dirA', 'sleep 30');
+      const b = await forwarder('dirB', 'sleep 30');
+      const result = await runStop(['stop', a.dir]);
+      expect(result.code).toBe(0);
+      await expect(fs.stat(a.dir)).rejects.toThrow();
+      await a.exited;
+      expect(isAlive(a.pid)).toBe(false);
+      expect(isAlive(b.pid)).toBe(true);
+      await expect(fs.stat(b.dir)).resolves.toBeDefined();
+    },
+  );
+
+  it(
+    'falls back to KILL for a forwarder that ignores TERM and still spares the other fixture',
+    { timeout: 30000 },
+    async () => {
+      const a = await forwarder('dirA', "trap '' TERM\nwhile :; do sleep 1; done");
+      const b = await forwarder('dirB', "trap '' TERM\nwhile :; do sleep 1; done");
+      const result = await runStop(['stop', a.dir]);
+      expect(result.code).toBe(0);
+      await expect(fs.stat(a.dir)).rejects.toThrow();
+      await a.exited;
+      expect(isAlive(a.pid)).toBe(false);
+      expect(isAlive(b.pid)).toBe(true);
+    },
+  );
+});
 
 describe('the e2e fixture is importable', () => {
   it('exposes startE2eFixture and the ssh fixture script exists and is executable', async () => {
