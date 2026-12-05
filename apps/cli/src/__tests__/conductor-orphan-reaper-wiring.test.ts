@@ -5,16 +5,30 @@
  * dispatches. The pass is the one `buildLiveConductorDriver` builds.
  */
 
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CapacityReservationRecord } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { buildLiveConductorDriver } from '../conductor-wiring.js';
+
+const tempDirs: string[] = [];
+
+function tempStateDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const HOLDER = 'driver-01M64ORR1X2MAZVQDYAYMZ7WNB';
 
@@ -55,7 +69,7 @@ async function heldIds(runtime: FleetCliRuntime): Promise<string[]> {
 
 describe('conductor orphan reservation reaper wiring (ORR1)', () => {
   it('the live driver passes the live reaper, not the dry-run one, to the pass', () => {
-    const runtime = runtimeOf(mkdtempSync(join(tmpdir(), 'fleet-v2-orr1-wiring-')));
+    const runtime = runtimeOf(tempStateDir('fleet-v2-orr1-wiring-'));
     const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
     const wired = (driver.pass as unknown as PassInternals).deps.orphanReservations;
     expect(wired).toBe(runtime.conductor.reapOrphanReservations);
@@ -63,7 +77,7 @@ describe('conductor orphan reservation reaper wiring (ORR1)', () => {
   });
 
   it('a completed pass releases a held reservation with no attempt past the grace window and keeps a young one', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-orr1-pass-'));
+    const stateDir = tempStateDir('fleet-v2-orr1-pass-');
     const runtime = runtimeOf(stateDir);
     const journal = runtime.execution.executionJournal;
     // A start that crashed after it reserved and before it wrote its attempt, an hour ago.
@@ -93,7 +107,7 @@ describe('conductor orphan reservation reaper wiring (ORR1)', () => {
   });
 
   it('the operator command path still reports a no-attempt reservation and releases nothing', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-orr1-operator-'));
+    const stateDir = tempStateDir('fleet-v2-orr1-operator-');
     const runtime = runtimeOf(stateDir);
     await runtime.execution.executionJournal.saveCapacityReservation(heldReservation('res-01M64ORR1CRASHED', 'attempt-crashed', 0, minutesAgo(60)));
 

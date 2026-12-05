@@ -87,7 +87,7 @@ export interface StartLaneRunDependencies {
   readonly capacity: LaneRunStartCapacityPort;
   readonly executionJournal: Pick<
     ExecutionJournalPort,
-    'listActiveReservations' | 'releaseCapacityReservation' | 'appendStartIncomplete'
+    'listActiveReservations' | 'saveCapacityReservation' | 'releaseCapacityReservation' | 'appendStartIncomplete'
   >;
   readonly workspace: Pick<WorkspacePort, 'prepareLaneWorktree' | 'resolveBaseTip'>;
   readonly prepareBrief: PrepareBriefPackagePort;
@@ -437,7 +437,19 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
 
     // Step 1: reserve (a retry reuses the held reservation).
-    const held = await this.heldReservationFor(request.attemptId);
+    let held = await this.heldReservationFor(request.attemptId);
+    if (held !== null) {
+      // ORR1: a retry restarts the reaper grace window at the retry's own time,
+      // so a reservation held since an earlier try is not released while this
+      // retry is still preparing its worktree and brief.
+      const refreshed = { ...held, reservedAtIso: request.nowIso };
+      try {
+        await deps.executionJournal.saveCapacityReservation(refreshed);
+      } catch {
+        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
+      }
+      held = refreshed;
+    }
     let hostName: string;
     let hostKind: 'opencode' | 'agy';
     let worktreePath: string;

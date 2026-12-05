@@ -1105,6 +1105,21 @@ describe('StartLaneRunUseCase', () => {
     expect(attempts[0]?.state).toBe('intent-recorded');
   });
 
+  it('test ORR1: a retry that reuses the held reservation restarts its grace window at the retry time', async () => {
+    const harness = makeHarness();
+    harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+    await harness.useCase.startLaneRun(requestFixture());
+    const before = (await harness.executionJournal.listActiveReservations()).find((r) => r.attemptId === ATTEMPT_ID);
+    expect(before?.reservedAtIso).toBe(NOW);
+
+    const retryAt = '2026-10-27T10:30:00.000Z';
+    await harness.useCase.startLaneRun(requestFixture({ nowIso: retryAt }));
+    const after = (await harness.executionJournal.listActiveReservations()).find((r) => r.attemptId === ATTEMPT_ID);
+    expect(after?.id).toBe(before?.id);
+    expect(after?.reservedAtIso).toBe(retryAt);
+    expect(harness.capacityCalls).toHaveLength(1);
+  });
+
   it('test 4c: a brief rejection classified acceptance-spec-shell maps to brief-acceptance-spec-shell', async () => {
     const harness = makeHarness();
     harness.setBriefAnswers([
