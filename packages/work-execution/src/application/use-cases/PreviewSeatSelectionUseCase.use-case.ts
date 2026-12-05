@@ -297,9 +297,11 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (gathered.outcome === 'refused') {
       return refusal(request, gathered.reason, request.nowIso ?? '');
     }
-    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes } = gathered;
+    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes, seatNoneSeatIndexes } = gathered;
     // PF7: an unavailable seat is skipped like a spent one while another seat remains.
     const exhaustedSeatIndexes: ReadonlySet<number> = new Set([...spentSeatIndexes, ...unavailableSeatIndexes]);
+    // RSF1: a seat that answered `seat-none` no longer exists, so the fallback keeps it excluded.
+    const fallbackExcludedSeatIndexes: ReadonlySet<number> = new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]);
     const costClassOf = (seatId: string): PreviewSeatCostClass | undefined => deps.seatCostClasses?.get(seatId);
     const seats = facts.plan.getSeats(request.role);
     const base = {
@@ -353,8 +355,9 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     }
     let selected: SeatPick = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
     if (!selected.ok && unavailableSeatIndexes.size > 0) {
-      // Every remaining seat is unavailable: choose as the conductor does, without that skip.
-      selected = selectSeatFor(request, facts, deps, seats, spentSeatIndexes);
+      // Every remaining seat is unavailable: choose as the conductor does, without that skip
+      // (a `seat-none` seat stays excluded).
+      selected = selectSeatFor(request, facts, deps, seats, fallbackExcludedSeatIndexes);
     }
     if (!selected.ok) {
       return exhaustedAnswer(request, base, seats, selected.reason, costClassOf);
@@ -389,6 +392,7 @@ function selectSeatFor(
         sameFamily,
         unhealthySeatIds: facts.unhealthySeatIds,
         unavailable: facts.unavailable,
+        excludedSeatIndexes: exhaustedSeatIndexes,
         ...(facts.rotationStart !== null && facts.policy.rotate.includes('pre-merge')
           ? { rotationStart: facts.rotationStart }
           : {}),
