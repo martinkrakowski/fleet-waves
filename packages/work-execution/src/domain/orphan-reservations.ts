@@ -640,9 +640,19 @@ export function classifyOrphanReservations(
     return unreadableResult('malformed-reservations');
   }
 
+  // Reservations past MAX_ORPHAN_RESERVATION_SCAN are never read, so the
+  // sweep is incomplete: entries beyond the cap could hold anything and the
+  // runs listing them were never consulted. Fail closed — the scanned head
+  // is classified no further than `unknown` exactly like an unreadable run
+  // listing, and nothing is released from a truncated sweep.
+  const runListings = collectRunListings(snap['runs'], snap['runStates'] as OrphanReservationRunStates | undefined);
+  const listings: RunListings = reservationsRead.kind === 'array' && reservationsRead.truncated
+    ? { byAttemptId: runListings.byAttemptId, incomplete: true }
+    : runListings;
+
   const nowRaw = snap['nowIso'];
   const context: ClassifyContext = {
-    listings: collectRunListings(snap['runs'], snap['runStates'] as OrphanReservationRunStates | undefined),
+    listings,
     attemptsById: (snap['attemptsById'] as OrphanReservationAttemptsById | undefined) ?? new Map(),
     nowMs: Date.parse(typeof nowRaw === 'string' ? nowRaw : ''),
     graceMs: graceOf(snap),

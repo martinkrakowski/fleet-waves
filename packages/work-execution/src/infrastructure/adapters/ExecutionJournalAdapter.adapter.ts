@@ -904,6 +904,22 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       held.id,
       normalizeReservationRecord({ ...held, held: false, releasedAtIso: request.releasedAtIso }),
     );
+    // The attempt store is read outside any reservation lock, so a writer can
+    // save a newer revision between the in-lock check above and this release.
+    // Re-read the revision after the write: if it moved, restore the prior
+    // record and report `changed` (or `attempt-unknown` when the attempt now
+    // reads absent); a failed re-read is not an absent attempt either.
+    let verifiedRevision: number | null;
+    try {
+      verifiedRevision = await request.readAttemptRevision();
+    } catch {
+      this.inMemoryReservationsById.set(held.id, held);
+      return { outcome: 'unknown', reason: 'attempt-unknown' };
+    }
+    if (verifiedRevision !== request.attemptRevision) {
+      this.inMemoryReservationsById.set(held.id, held);
+      return verifiedRevision === null ? { outcome: 'unknown', reason: 'attempt-unknown' } : { outcome: 'changed' };
+    }
     this.signal({ kind: 'capacity', id: held.id, stateFile: null, before: null, written: null });
     return { outcome: 'released', reservationId: held.id };
   }

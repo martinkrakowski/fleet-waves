@@ -515,8 +515,16 @@ describe('classifyOrphanReservations', () => {
       nowIso: NOW,
       graceMs: GRACE_MS,
     });
-    // Bounded: the single well-formed record classifies and nothing loops forever.
-    expect(result.reportOnly.map((entry) => entry.reservationId)).toEqual(['res-lying']);
+    // Bounded: nothing loops forever, and the lying enormous length truncates
+    // the sweep, so nothing is reportOnly. The one readable record is
+    // fail-closed `run-state-unknown`; the holes past index 0 read as
+    // `malformed-reservation`.
+    expect(result.reportOnly).toHaveLength(0);
+    expect(result.unknown.filter((entry) => entry.reservationId === 'res-lying')).toEqual([
+      expect.objectContaining({ reservationId: 'res-lying', reason: 'run-state-unknown' }),
+    ]);
+    expect(result.unknown.every((entry) => entry.reason === 'run-state-unknown' || entry.reason === 'malformed-reservation')).toBe(true);
+    expect(result.unknown).toHaveLength(MAX_ORPHAN_RESERVATION_SCAN);
 
     const huge: unknown[] = new Array(MAX_ORPHAN_RESERVATION_SCAN + 5_000);
     for (let index = 0; index < huge.length; index += 1) {
@@ -530,8 +538,39 @@ describe('classifyOrphanReservations', () => {
       nowIso: NOW,
       graceMs: GRACE_MS,
     });
-    // Past MAX_ORPHAN_RESERVATION_SCAN the rest is ignored, never classified or released.
-    expect(bounded.reportOnly).toHaveLength(MAX_ORPHAN_RESERVATION_SCAN);
+    // Past MAX_ORPHAN_RESERVATION_SCAN the rest is ignored, never classified
+    // or released — and the truncated sweep is incomplete, so even the
+    // scanned head is fail-closed `unknown`, never reportOnly and never
+    // releasable.
+    expect(bounded.reportOnly).toHaveLength(0);
+    expect(bounded.orphans).toHaveLength(0);
+    expect(bounded.skipped).toHaveLength(0);
+    expect(bounded.unknown).toHaveLength(MAX_ORPHAN_RESERVATION_SCAN);
+    expect(
+      bounded.unknown.every((entry) => entry.reason === 'run-state-unknown' && entry.attemptId === 'att-1'),
+    ).toBe(true);
+  });
+
+  it('marks the sweep incomplete and never releases when reservations exceed the scan cap', () => {
+    // att-1 is unlisted, past grace, and the caller opted into releasing
+    // no-attempt reservations: without the cap the reservation would be an
+    // orphan. Truncating the listing must fail closed instead.
+    const oversized: unknown[] = Array.from(
+      { length: MAX_ORPHAN_RESERVATION_SCAN + 1 },
+      (_, index) => reservation({ id: `res-over-${index}`, reservedAtIso: '2026-11-16T10:00:00.000Z' }),
+    );
+    const result = classifyOrphanReservations({
+      reservations: oversized,
+      runs: [],
+      runStates: new Map(),
+      attemptsById: new Map(),
+      nowIso: NOW,
+      graceMs: GRACE_MS,
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(result.orphans).toHaveLength(0);
+    expect(result.unknown).toHaveLength(MAX_ORPHAN_RESERVATION_SCAN);
+    expect(result.unknown.every((entry) => entry.reason === 'run-state-unknown')).toBe(true);
   });
 
   it('reads the first MAX_RUN_SCAN runs by index, drops the rest, and marks the sweep incomplete', () => {
