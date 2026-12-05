@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
@@ -55,6 +55,38 @@ function attempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   };
 }
 
+const SIBLING_RUNNER: AttemptRunnerRecord = {
+  kind: 'opencode',
+  remotePort: 4100,
+  host: 'lane-host',
+  hostName: 'lane-host',
+  agent: null,
+  model: null,
+  variant: null,
+};
+
+type Inspection = 'clean' | 'uncommitted' | 'untracked' | 'throws' | 'malformed' | 'unwired';
+
+function inspectionPort(kind: Inspection): { readonly port: Pick<WorkspacePort, 'inspectWorktree'>; readonly calls: unknown[] } {
+  const calls: unknown[] = [];
+  const port = {
+    async inspectWorktree(request: unknown) {
+      calls.push(request);
+      if (kind === 'throws') {
+        throw new Error('host unreachable');
+      }
+      if (kind === 'malformed') {
+        return { uncommittedPaths: 'none', untrackedPaths: [] };
+      }
+      return {
+        uncommittedPaths: kind === 'uncommitted' ? ['src/dirty.ts'] : [],
+        untrackedPaths: kind === 'untracked' ? ['stray.txt'] : [],
+      };
+    },
+  } as unknown as Pick<WorkspacePort, 'inspectWorktree'>;
+  return { port, calls };
+}
+
 function collectKey(round: number, ordinal: number): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -76,6 +108,8 @@ interface Setup {
   readonly runRepo: LaneRunRepositoryAdapter;
   readonly runJournal: LaneRunJournalAdapter;
   readonly useCase: PrepareFixAttemptUseCase;
+  readonly inspect: Pick<WorkspacePort, 'inspectWorktree'>;
+  readonly inspectCalls: unknown[];
 }
 
 /**
@@ -88,7 +122,10 @@ async function setup(options: {
   readonly collectOrdinal?: number;
   readonly runWorkOrderId?: string;
   readonly wireStores?: boolean;
+  readonly inspection?: Inspection;
+  readonly siblingHasHost?: boolean;
 }): Promise<Setup> {
+  const inspected = inspectionPort(options.inspection ?? 'clean');
   const attemptRepo = new AttemptRepositoryAdapter();
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -104,6 +141,7 @@ async function setup(options: {
       fixNumber: 1,
       priorAttemptId: 'attempt-1',
       state: options.siblingState ?? 'ended',
+      ...(options.siblingHasHost === false ? {} : { runner: SIBLING_RUNNER }),
     }),
   );
   const created = LaneRun.create({
@@ -138,9 +176,11 @@ async function setup(options: {
   }
   const useCase = new PrepareFixAttemptUseCase({
     attemptRepo,
-    ...(options.wireStores === false ? {} : { runRepo, runJournal }),
+    ...(options.wireStores === false || options.inspection === 'unwired'
+      ? {}
+      : { runRepo, runJournal, worktreeInspect: inspected.port }),
   });
-  return { attemptRepo, runRepo, runJournal, useCase };
+  return { attemptRepo, runRepo, runJournal, useCase, inspect: inspected.port, inspectCalls: inspected.calls };
 }
 
 const FIX_REQUEST = {
@@ -220,6 +260,51 @@ describe('PrepareFixAttemptUseCase after a normalized collect refusal', () => {
     expect(await useCase.prepareFixAttempt(FIX_REQUEST)).toEqual(SIBLING_REFUSAL);
   });
 
+  it('keeps the strict guard when the worktree inspection port is not wired', async () => {
+    const { useCase } = await setup({
+      refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
+      inspection: 'unwired',
+    });
+    expect(await useCase.prepareFixAttempt(FIX_REQUEST)).toEqual(SIBLING_REFUSAL);
+  });
+
+  it('inspects the sibling worktree through its recorded host before counting it settled', async () => {
+    const { useCase, inspectCalls } = await setup({
+      refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
+    });
+    expect((await useCase.prepareFixAttempt(FIX_REQUEST)).outcome).toBe('prepared');
+    expect(inspectCalls).toEqual([
+      {
+        worktreePath: '/lanes/attempt-1',
+        baseCommit: 'abc123',
+        expectedArtifactPaths: [],
+        recordedHost: SIBLING_RUNNER,
+      },
+    ]);
+  });
+
+  it.each(['uncommitted', 'untracked', 'throws', 'malformed'] as const)(
+    'still refuses a normalized-refused sibling whose worktree inspection reads %s (cleanup failed or unknown)',
+    async (inspection) => {
+      const { attemptRepo, useCase, inspectCalls } = await setup({
+        refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
+        inspection,
+      });
+      expect(await useCase.prepareFixAttempt(FIX_REQUEST)).toEqual(SIBLING_REFUSAL);
+      expect(inspectCalls).toHaveLength(1);
+      expect(await attemptRepo.findAttemptById('attempt-fix-2')).toBeNull();
+    },
+  );
+
+  it('still refuses without any inspection when the sibling has no recorded host', async () => {
+    const { useCase, inspectCalls } = await setup({
+      refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
+      siblingHasHost: false,
+    });
+    expect(await useCase.prepareFixAttempt(FIX_REQUEST)).toEqual(SIBLING_REFUSAL);
+    expect(inspectCalls).toHaveLength(0);
+  });
+
   it('fails closed when a lane-run store throws', async () => {
     const { attemptRepo, runJournal } = await setup({
       refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
@@ -229,7 +314,12 @@ describe('PrepareFixAttemptUseCase after a normalized collect refusal', () => {
         throw new Error('store unreadable');
       },
     } as unknown as LaneRunRepositoryPort;
-    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, runRepo: throwingRepo, runJournal });
+    const useCase = new PrepareFixAttemptUseCase({
+      attemptRepo,
+      runRepo: throwingRepo,
+      runJournal,
+      worktreeInspect: inspectionPort('clean').port,
+    });
     expect(await useCase.prepareFixAttempt(FIX_REQUEST)).toEqual(SIBLING_REFUSAL);
   });
 });
@@ -283,7 +373,7 @@ describe('DispatchAttemptUseCase after a normalized collect refusal', () => {
       workOrderRepo: workOrderRepo as unknown as WorkOrderRepositoryPort,
       attemptRepo: built.attemptRepo,
       journal: journal as unknown as ExecutionJournalPort,
-      workspace: {} as unknown as WorkspacePort,
+      workspace: { inspectWorktree: built.inspect.inspectWorktree } as unknown as WorkspacePort,
       runner: {} as unknown as ExecutionRunnerPort,
       ...(options.wireStores === false ? {} : { runRepo: built.runRepo, runJournal: built.runJournal }),
     });
@@ -314,6 +404,18 @@ describe('DispatchAttemptUseCase after a normalized collect refusal', () => {
     expect(await useCase.dispatchAttempt(dispatchRequest)).toEqual(SIBLING_REFUSAL);
     expect(reservationReads()).toBe(0);
   });
+
+  it.each(['uncommitted', 'untracked', 'throws'] as const)(
+    'still refuses a normalized-refused sibling whose worktree reads %s before any reservation read',
+    async (inspection) => {
+      const { useCase, reservationReads } = await dispatchSetup({
+        refusal: { outcome: 'refused', reasonCode: 'edit-only-diff-findings' },
+        inspection,
+      });
+      expect(await useCase.dispatchAttempt(dispatchRequest)).toEqual(SIBLING_REFUSAL);
+      expect(reservationReads()).toBe(0);
+    },
+  );
 
   it('keeps the strict guard when the lane-run stores are not wired', async () => {
     const { useCase, reservationReads } = await dispatchSetup({

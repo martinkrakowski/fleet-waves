@@ -58,6 +58,7 @@ import type {
 } from '../../ports/out/GateReceiptPort.out-port.js';
 import type { GatePredicatePort, EvaluateGatePredicatesResult } from '../../ports/out/GatePredicatePort.out-port.js';
 import type { ReviewRequest, ReviewRequestResult } from '../../ports/out/ReviewRequestPort.out-port.js';
+import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import type {
   DispatchAttemptRequest,
   DispatchAttemptResult,
@@ -3354,7 +3355,12 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
     }
     const prepareRequests: PrepareFixAttemptRequest[] = [];
     const dispatchRequests: DispatchAttemptRequest[] = [];
-    const stores = wireStores ? { runRepo: harness.runRepo, runJournal: harness.runJournal } : {};
+    // The same worktree read the conductor's facts use, resolved per call so a test may swap it.
+    const worktreeInspect = {
+      inspectWorktree: async (request: Parameters<WorkspacePort['inspectWorktree']>[0]) =>
+        (harness.deps.worktreeInspect as Pick<WorkspacePort, 'inspectWorktree'>).inspectWorktree(request),
+    };
+    const stores = wireStores ? { runRepo: harness.runRepo, runJournal: harness.runJournal, worktreeInspect } : {};
     const realPrepare = new PrepareFixAttemptUseCase({ attemptRepo: harness.attemptRepo, ...stores });
     // A placed handover brief is what later verified reads of the brief serve.
     let servedProse = PROSE;
@@ -3392,7 +3398,7 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
           const settled = await checkFixPriorSettled(
             harness.attemptRepo,
             { fixAttemptId: stored.id, workOrderId: stored.workOrderId, priorAttemptId: stored.priorAttemptId },
-            stores.runRepo === undefined ? undefined : { runRepo: stores.runRepo, runJournal: stores.runJournal },
+            stores.runRepo === undefined ? undefined : { runRepo: stores.runRepo, runJournal: stores.runJournal, worktreeInspect },
           );
           if (settled.refusal !== null) {
             return { outcome: 'refused', reason: settled.refusal };

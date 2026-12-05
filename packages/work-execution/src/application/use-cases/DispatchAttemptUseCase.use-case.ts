@@ -110,7 +110,8 @@ export interface DispatchAttemptDependencies {
   readonly policyProtectedPaths?: readonly string[];
   /**
    * The lane-run stores that let a fix dispatch treat an `ended` sibling whose collect was refused with a
-   * normalizing reason as settled (see `FixCollectRefusalStores`); both or neither.
+   * normalizing reason as settled once its worktree reads clean through `workspace` (see
+   * `FixCollectRefusalStores`); both or neither.
    */
   readonly runRepo?: LaneRunRepositoryPort;
   readonly runJournal?: LaneRunJournalPort;
@@ -347,7 +348,11 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           workOrderId: recordedAttempt.workOrderId,
           priorAttemptId: recordedAttempt.priorAttemptId,
         },
-        collectRefusalStoresOf(this.deps),
+        collectRefusalStoresOf({
+          runRepo: this.deps.runRepo,
+          runJournal: this.deps.runJournal,
+          worktreeInspect: this.deps.workspace,
+        }),
       );
       if (priorCheck.refusal !== null) {
         return { outcome: 'refused', reason: priorCheck.refusal };

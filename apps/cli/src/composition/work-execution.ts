@@ -928,6 +928,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     prepareFixAttempt: new PrepareFixAttemptUseCase({
       attemptRepo: attemptRepository,
       ...fixRoundRunStores,
+      ...(enqueueDurable ? { worktreeInspect: workspace } : {}),
     }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({
       attemptRepo: attemptRepository,

@@ -25,18 +25,22 @@ import type {
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
 } from '../ports/in/PrepareFixAttemptPort.in-port.js';
+import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 
 /**
- * The lane-run stores that tell an `ended` sibling attempt apart from one still holding the shared worktree: a
- * sibling whose `collect` the run journal records as refused with a normalizing reason left its worktree normalized,
- * so the next fix round may start. Without them every `ended` sibling blocks, as before.
+ * The stores that tell an `ended` sibling attempt apart from one still holding the shared worktree: a sibling
+ * whose `collect` the run journal records as refused with a normalizing reason and whose worktree reads clean now
+ * left its worktree normalized, so the next fix round may start. The reason alone never proves it: collect-gate
+ * journals the refusal before its best-effort cleanup, which may be absent or fail, so the worktree is inspected.
+ * Without all three every `ended` sibling blocks, as before.
  */
 export interface FixCollectRefusalStores {
   readonly runRepo: LaneRunRepositoryPort;
   readonly runJournal: LaneRunJournalPort;
+  readonly worktreeInspect: Pick<WorkspacePort, 'inspectWorktree'>;
 }
 
 export interface PrepareFixAttemptDependencies extends Partial<FixCollectRefusalStores> {
@@ -44,12 +48,16 @@ export interface PrepareFixAttemptDependencies extends Partial<FixCollectRefusal
 }
 
 export function collectRefusalStoresOf(deps: Partial<FixCollectRefusalStores>): FixCollectRefusalStores | undefined {
-  return deps.runRepo !== undefined && deps.runJournal !== undefined
-    ? { runRepo: deps.runRepo, runJournal: deps.runJournal }
+  return deps.runRepo !== undefined && deps.runJournal !== undefined && deps.worktreeInspect !== undefined
+    ? { runRepo: deps.runRepo, runJournal: deps.runJournal, worktreeInspect: deps.worktreeInspect }
     : undefined;
 }
 
-/** Fail closed: no stores, no run of the attempt, an unreadable store or a non-normalized refusal all read false. */
+/**
+ * Fail closed: no stores, no run of the attempt, an unreadable store, a non-normalized refusal, an attempt with no
+ * recorded host (never read through the local executor), an unreadable worktree or any uncommitted or untracked
+ * path all read false.
+ */
 async function collectRefusalNormalized(
   stores: FixCollectRefusalStores | undefined,
   attempt: AttemptRecord,
@@ -64,7 +72,27 @@ async function collectRefusalNormalized(
       return false;
     }
     const entries = await stores.runJournal.listForRun(run.runId);
-    return laneRunAttemptCollectRefusalNormalized(entries, run.runId, run.attemptIds.indexOf(attempt.id) + 1);
+    if (!laneRunAttemptCollectRefusalNormalized(entries, run.runId, run.attemptIds.indexOf(attempt.id) + 1)) {
+      return false;
+    }
+    const recordedHost = attempt.runner;
+    if (recordedHost === null || recordedHost === undefined || !runnerHasHostName(recordedHost)) {
+      return false;
+    }
+    const inspection: unknown = await stores.worktreeInspect.inspectWorktree({
+      worktreePath: attempt.worktreePath,
+      baseCommit: attempt.baseCommit,
+      expectedArtifactPaths: [],
+      recordedHost,
+    });
+    if (typeof inspection !== 'object' || inspection === null) {
+      return false;
+    }
+    const paths = inspection as { uncommittedPaths?: unknown; untrackedPaths?: unknown };
+    return (
+      Array.isArray(paths.uncommittedPaths) && paths.uncommittedPaths.length === 0 &&
+      Array.isArray(paths.untrackedPaths) && paths.untrackedPaths.length === 0
+    );
   } catch {
     return false;
   }

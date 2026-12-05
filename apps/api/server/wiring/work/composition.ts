@@ -579,7 +579,12 @@ export function createConfiguredWorkComposition(
   const probeRecord = new ProjectProbeRecordAdapter(crossContext?.projectProfile);
 
   const guardedPrepareFixAttempt = withPendingFixLimit(
-    new PrepareFixAttemptUseCase({ attemptRepo, runRepo: laneRunRepo, runJournal: laneRunJournal }),
+    new PrepareFixAttemptUseCase({
+      attemptRepo,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
+      worktreeInspect: workspace,
+    }),
     attemptRepo,
   );
   const executeAuthorizedForgeAction = new ExecuteAuthorizedForgeActionUseCase({
