@@ -295,6 +295,9 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
       if (gathered.reason === 'store-unreadable') {
         return raiseCorruption('seat store is unreadable');
       }
+      if (gathered.reason === 'journal-unreadable') {
+        return raiseCorruption('journal store is unreadable');
+      }
       if (gathered.reason === 'seat-catalog-not-wired' || gathered.reason === 'seat-catalog-unreadable') {
         return refused('no-seat-plan', gathered.reason);
       }
@@ -382,37 +385,52 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         reason: 'no available ' + gatherRole + ' seat',
       };
     }
-    const selected =
-      gatherRole === 'review'
-        ? gatherKind === 'pre-merge'
-          ? selectPreMergeSeat({
-              seats,
-              attempts: projectAttempts,
-              sameFamily: sameFamily!,
-              unhealthySeatIds: facts.unhealthySeatIds,
-              unavailable: facts.unavailable,
-              ...(rotationStart !== undefined ? { rotationStart } : {}),
-            })
-          : selectReviewSeat({
-              plan: facts.plan,
-              round: request.round ?? 0,
-              implementerModels: facts.implementerModels,
-              sameFamily: sameFamily!,
-              unhealthySeatIds: facts.unhealthySeatIds,
-              unavailable: facts.unavailable,
-              ...(rotationStart !== undefined ? { rotationStart } : {}),
-            })
-        : selectSeat({
-            plan: facts.plan,
-            role: gatherRole as 'first-pass' | 'fix',
-            // The gathered lane history advances the cursor past the seat this
-            // role used last, rotation on or off; an empty history would
-            // re-select the first seat every commit.
-            history: facts.history,
+    // The journal's seat state, as the preview reads it: a spent (RM2) or
+    // unavailable (PF7) review seat is skipped while another remains, and a
+    // seat that answered `seat-none` (RSF1) is never selected again.
+    const spentSeatIndexes = gathered.exhaustedSeatIndexes;
+    const unavailableSeatIndexes = gathered.unavailableSeatIndexes;
+    const seatNoneSeatIndexes = gathered.seatNoneSeatIndexes;
+    const selectReview = (excluded: ReadonlySet<number>) =>
+      gatherKind === 'pre-merge'
+        ? selectPreMergeSeat({
+            seats,
+            attempts: projectAttempts,
+            sameFamily: sameFamily!,
             unhealthySeatIds: facts.unhealthySeatIds,
             unavailable: facts.unavailable,
+            excludedSeatIndexes: excluded,
+            ...(rotationStart !== undefined ? { rotationStart } : {}),
+          })
+        : selectReviewSeat({
+            plan: facts.plan,
+            round: request.round ?? 0,
+            implementerModels: facts.implementerModels,
+            sameFamily: sameFamily!,
+            unhealthySeatIds: facts.unhealthySeatIds,
+            unavailable: facts.unavailable,
+            excludedSeatIndexes: excluded,
             ...(rotationStart !== undefined ? { rotationStart } : {}),
           });
+    let selected;
+    if (gatherRole === 'review') {
+      selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes]));
+      if (!selected.ok && unavailableSeatIndexes.size > 0) {
+        selected = selectReview(new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]));
+      }
+    } else {
+      selected = selectSeat({
+        plan: facts.plan,
+        role: gatherRole as 'first-pass' | 'fix',
+        // The gathered lane history advances the cursor past the seat this
+        // role used last, rotation on or off; an empty history would
+        // re-select the first seat every commit.
+        history: facts.history,
+        unhealthySeatIds: facts.unhealthySeatIds,
+        unavailable: facts.unavailable,
+        ...(rotationStart !== undefined ? { rotationStart } : {}),
+      });
+    }
     if (!selected.ok) {
       return {
         outcome: 'exhausted',

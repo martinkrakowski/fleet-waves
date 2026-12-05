@@ -1390,6 +1390,34 @@ describe('review rules per kind', () => {
     });
   });
 
+  it.each(['brief-check', 'code-review'] as const)('V6d: %s first no-receipt on a seat-none seat moves to the next seat and never retries the vanished seat, while other details still retry', (kind) => {
+    const seatNone = reviewFacts(
+      kind,
+      { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      { reviewSeat: { ok: true, seatIndex: 1 } },
+    );
+    expect(decide(record({}), seatNone)).toEqual({
+      kind: 'act', step: kind, key: `${RUN_ID}/r0/${kind}/1@${HEAD}`, round: 0, seatIndex: 1, head12: HEAD, retry: null,
+    });
+    const otherDetail = reviewFacts(
+      kind,
+      { verdict: 'no-receipt', seatIndex: 0, retries: 0 },
+      { reviewSeat: { ok: true, seatIndex: 1 } },
+    );
+    expect(decide(record({}), otherDetail)).toEqual({
+      kind: 'act', step: kind, key: `${RUN_ID}/r0/${kind}/0@${HEAD}/retry1`, round: 0, seatIndex: 0, head12: HEAD, retry: 1,
+    });
+  });
+
+  it.each(['brief-check', 'code-review'] as const)('V6e: %s first no-receipt on a seat-none seat with no other seat parks review-seat-unavailable instead of retrying it', (kind) => {
+    for (const reviewSeat of [{ ok: false } as const, { ok: true, seatIndex: 0 } as const]) {
+      const facts = reviewFacts(kind, { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true }, { reviewSeat });
+      assertDecision(facts, record({}), decide(record({}), facts), {
+        kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: kind,
+      });
+    }
+  });
+
   it.each(['brief-check', 'code-review'] as const)('V7: %s a review verdict the conductor could not read retries the same seat once', (kind) => {
     const facts = reviewFacts(kind, { verdict: 'unknown', seatIndex: 0, retries: 0 });
     expect(decide(record({}), facts)).toEqual({
@@ -1711,6 +1739,21 @@ describe('accepting, premerge, PR and CI states', () => {
       reviewSeat: { ok: false },
     });
     expect(decide(record({}), noSeat)).toEqual({
+      kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'awaiting-premerge',
+    });
+  });
+
+  it('P1c2: a pre-merge no-receipt on a seat-none seat moves to the next seat without the retry', () => {
+    const vanished = awaitingPremerge({
+      preMergeReview: { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      reviewSeat: { ok: true, seatIndex: 1 },
+    });
+    expect(decide(record({}), vanished)).toEqual(premergeAct(1, null));
+    const onlySeat = awaitingPremerge({
+      preMergeReview: { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      reviewSeat: { ok: false },
+    });
+    expect(decide(record({}), onlySeat)).toEqual({
       kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'awaiting-premerge',
     });
   });
