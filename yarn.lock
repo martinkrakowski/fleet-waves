@@ -492,6 +492,31 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@fleet/hostd-protocol@workspace:*, @fleet/hostd-protocol@workspace:packages/hostd-protocol":
+  version: 0.0.0-use.local
+  resolution: "@fleet/hostd-protocol@workspace:packages/hostd-protocol"
+  dependencies:
+    "@eslint/js": "npm:^9.0.0"
+    eslint: "npm:^9.0.0"
+    typescript: "npm:^5.5.4"
+    typescript-eslint: "npm:^8.0.0"
+    vitest: "npm:^4.1.9"
+  languageName: unknown
+  linkType: soft
+
+"@fleet/hostd@workspace:apps/hostd":
+  version: 0.0.0-use.local
+  resolution: "@fleet/hostd@workspace:apps/hostd"
+  dependencies:
+    "@eslint/js": "npm:^9.0.0"
+    "@fleet/hostd-protocol": "workspace:*"
+    eslint: "npm:^9.0.0"
+    typescript: "npm:^5.5.4"
+    typescript-eslint: "npm:^8.0.0"
+    vitest: "npm:^4.1.9"
+  languageName: unknown
+  linkType: soft
+
 "@fleet/installation@workspace:*, @fleet/installation@workspace:packages/installation":
   version: 0.0.0-use.local
   resolution: "@fleet/installation@workspace:packages/installation"
@@ -645,6 +670,7 @@ __metadata:
     "@eslint/js": "npm:^9.0.0"
     "@fleet/brief-knowledge": "workspace:*"
     "@fleet/evidence-and-acceptance": "workspace:*"
+    "@fleet/hostd-protocol": "workspace:*"
     "@fleet/operator-coordination": "workspace:*"
     "@fleet/shared": "workspace:*"
     eslint: "npm:^9.0.0"
