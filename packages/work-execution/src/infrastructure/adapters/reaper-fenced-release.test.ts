@@ -213,6 +213,61 @@ describe('ExecutionJournalAdapter fenced capacity release (plan §3.9.2)', () =>
     expect((await adapter.listActiveReservations()).map((r) => r.id)).toEqual(['res-mem']);
   });
 
+  it('reports changed and restores the held reservation when the revision moves after an in-memory release', async () => {
+    const signals: ChangeSignal[] = [];
+    const signalPort: ChangeSignalPort = {
+      emit(signal: ChangeSignal): void {
+        signals.push(signal);
+      },
+    };
+    const adapter = new ExecutionJournalAdapter({ changeSignal: signalPort });
+    await adapter.saveCapacityReservation(heldReservation({ id: 'res-mem', attemptId: 'att-mem' }));
+    signals.length = 0;
+    let reads = 0;
+
+    const result = await adapter.releaseCapacityReservationIfUnchanged(
+      fencedRequest({
+        attemptId: 'att-mem',
+        reservationId: 'res-mem',
+        readAttemptRevision: () => Promise.resolve(++reads === 1 ? 3 : 4),
+      }),
+    );
+
+    expect(result).toEqual({ outcome: 'changed' });
+    const active = await adapter.listActiveReservations();
+    expect(active.map((r) => r.id)).toEqual(['res-mem']);
+    expect(active[0]?.releasedAtIso).toBeNull();
+    expect(signals.filter((signal) => signal.kind === 'capacity')).toHaveLength(0);
+  });
+
+  it('reports attempt-unknown and restores the held reservation when the post-write attempt read throws in memory', async () => {
+    const adapter = new ExecutionJournalAdapter();
+    await adapter.saveCapacityReservation(heldReservation({ id: 'res-mem', attemptId: 'att-mem' }));
+
+    // A caught `null` would equal the observed `null` attemptRevision; the
+    // re-read must be treated as a failed read, never as an absent attempt.
+    const result = await adapter.releaseCapacityReservationIfUnchanged(
+      fencedRequest({
+        attemptId: 'att-mem',
+        reservationId: 'res-mem',
+        attemptRevision: null,
+        readAttemptRevision: (() => {
+          let reads = 0;
+          return () => {
+            reads += 1;
+            if (reads === 1) return Promise.resolve(null);
+            return Promise.reject(new Error('attempt store unavailable'));
+          };
+        })() as ReleaseCapacityReservationIfUnchangedRequest['readAttemptRevision'],
+      }),
+    );
+
+    expect(result).toEqual({ outcome: 'unknown', reason: 'attempt-unknown' });
+    const active = await adapter.listActiveReservations();
+    expect(active.map((r) => r.id)).toEqual(['res-mem']);
+    expect(active[0]?.releasedAtIso).toBeNull();
+  });
+
   it('serialises concurrent in-memory releases so exactly one reports released', async () => {
     const signals: ChangeSignal[] = [];
     const signalPort: ChangeSignalPort = {
