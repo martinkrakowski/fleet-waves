@@ -251,7 +251,7 @@ with any other open unit on that file. WO12 is not dispatched until D7 is decide
 
 ## 11. Owner decisions
 
-**All ten accepted as recommended (owner, 2026-12-05).**
+**All eleven accepted as recommended (owner, 2026-12-05).**
 
 1. D1 Home: a separate `ordering` tick, or a step of `sentinel invariants --doctor`?
    Recommendation: separate tick, plus one sentinel freshness invariant.
@@ -271,7 +271,7 @@ with any other open unit on that file. WO12 is not dispatched until D7 is decide
    merge-to-merge.
 10. D10 Throttle: may the order use fewer slots than the cap when pass time or the gate queue is
     high? Recommendation: yes in shadow (recorded only); decide for live with D7.
-11. D11 Telemetry (added 2026-12-05, open): besides the journal records in section 6, should each
+11. D11 Telemetry (added 2026-12-05; ACCEPTED as recommended, owner 2026-12-05): besides the journal records in section 6, should each
     ordering tick also emit to the lane-run telemetry pipeline
     (`2026-10-27_lane-run-telemetry-plan.md`): one span per tick with policy, mode, input digest
     and duration, and metrics for suggested-versus-actual agreement, idle slots and pin overrides?
