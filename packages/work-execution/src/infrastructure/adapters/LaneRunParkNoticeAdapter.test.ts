@@ -632,6 +632,25 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_B, 2) });
     });
 
+    it('guards A -> B -> A across instances: a fresh adapter never reopens the cleared item at the old head', async () => {
+      const store = sharedStore();
+      const first = store.adapter();
+      await first.recordPremergeWaitAttention(WAIT);
+      await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B });
+      await first.clearPremergeWaitAttention(CLEAR);
+      store.save.mockClear();
+
+      // A second instance has no memory of head A, so its first sight of it
+      // proposes a lower ordinal than the stored head B holds; the cleared
+      // holder must never be bumped above or reopened, in either pass.
+      const restarted = store.adapter();
+      expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_B, 2) });
+      expect((await store.items())).toHaveLength(1);
+    });
+
     it('keys on the full 40-hex head: A, A2 sharing a 12-hex prefix, then A again keeps its first ordinal', async () => {
       const store = sharedStore();
       const adapter = store.adapter();

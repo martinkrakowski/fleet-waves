@@ -219,8 +219,10 @@ function readPremergeWaitClearRequest(raw: unknown): LaneRunPremergeWaitClearReq
   }
 }
 
-/** The head and ordinal the stored premerge-wait summary names, or null when the answer carries none. */
-function storedWaitOf(answer: Record<string, unknown>): { readonly headSha: string; readonly ordinal: number } | null {
+/** The head, ordinal and state of the stored premerge-wait answer, or null when the answer carries none. */
+function storedWaitOf(
+  answer: Record<string, unknown>,
+): { readonly headSha: string; readonly ordinal: number; readonly state: string } | null {
   const item = answer.item;
   if (!isPlainObject(item) || typeof item.summary !== 'string') {
     return null;
@@ -230,7 +232,11 @@ function storedWaitOf(answer: Record<string, unknown>): { readonly headSha: stri
   if (head === null || ordinal === null) {
     return null;
   }
-  return { headSha: head[1], ordinal: Number.parseInt(ordinal[1], 10) };
+  return {
+    headSha: head[1],
+    ordinal: Number.parseInt(ordinal[1], 10),
+    state: typeof item.state === 'string' ? item.state : 'unknown',
+  };
 }
 
 function questionIdOf(answer: unknown): string | undefined {
@@ -329,8 +335,12 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       // At most one retry. An item another instance stored for a different head
       // answers `refreshed` with its own head and ordinal when ours is not
       // higher; a head this instance has never seen is taken as newer, so the
-      // retry names the next ordinal after the stored one. A head this
-      // instance did see keeps its first ordinal and writes nothing.
+      // retry names the next ordinal after the stored one — but only while the
+      // stored holder is open. A cleared holder's wait already ended, so a head
+      // this instance has not seen and that names no higher ordinal than the
+      // cleared one is an old head (A -> B -> A across instances, e.g. after a
+      // restart): bumping above it would reopen the cleared item, so nothing
+      // is written. A head this instance did see keeps its first ordinal.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const answer = await recordAttentionItem(
           {
@@ -344,7 +354,14 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
         );
         if (isPlainObject(answer) && answer.outcome === 'refreshed') {
           const stored = storedWaitOf(answer);
-          if (attempt === 0 && !seenBefore && stored !== null && stored.headSha !== wait.headSha && stored.ordinal >= ordinal) {
+          if (
+            attempt === 0 &&
+            !seenBefore &&
+            stored !== null &&
+            stored.headSha !== wait.headSha &&
+            stored.ordinal >= ordinal &&
+            stored.state !== 'cleared'
+          ) {
             ordinal = this.waitOrdinalOf(runKey, wait.headSha, stored.ordinal);
             continue;
           }
