@@ -5,7 +5,12 @@ import type { LaneRunKeyResult } from '../lane-run-keys.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../lane-run-journal.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
-import { laneRunReviewFact, laneRunReviewSeatAvailability } from '../lane-run-review-facts.js';
+import {
+  LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES,
+  laneRunReviewFact,
+  laneRunReviewSeatAvailability,
+  snapshotLaneRunJournalForSeatUsage,
+} from '../lane-run-review-facts.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const OTHER_RUN_ID = 'run-01JB0000000000000000000001';
@@ -174,16 +179,138 @@ describe('laneRunReviewSeatAvailability (PF7)', () => {
   const key0 = reviewKey('brief-check', { seatIndex: 0, head12: HEAD });
   const key1 = reviewKey('brief-check', { seatIndex: 1, head12: HEAD });
   const key2 = reviewKey('brief-check', { seatIndex: 2, head12: HEAD });
-  const none = { unavailableBySeat: [], excludedSeatIndexes: [] };
+  const none = { unavailableBySeat: [], excludedSeatIndexes: [], seatNoneSeatIndexes: [] };
   const withDetail = (key: string, reason: LaneRunResultReasonCode, detail: string | null): LaneRunJournalEntryRecord =>
     laneRunResultEntry(nextEntryId(), RUN_ID, key, 'completed', reason, NOW, detail);
+  const withOutcome = (
+    key: string,
+    outcome: LaneRunJournalOutcome,
+    reason: LaneRunResultReasonCode,
+    detail: string | null,
+  ): LaneRunJournalEntryRecord => laneRunResultEntry(nextEntryId(), RUN_ID, key, outcome, reason, NOW, detail);
 
   it('counts a seat-busy result per seat and excludes the seat', () => {
     const entries = [intent(key0), result(key0, 'completed', 'seat-busy')];
     expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD)).toEqual({
       unavailableBySeat: [{ seatIndex: 0, count: 1 }],
       excludedSeatIndexes: [0],
+      seatNoneSeatIndexes: [],
     });
+  });
+
+  it('exposes seatNoneSeatIndexes only for seat-none and never for seat-busy, transport, timeout or transport-missing', () => {
+    const keyBusy = key1;
+    const keyTimeout = key2;
+    const keyTransport = reviewKey('brief-check', { seatIndex: 3 });
+    const keyMissing = reviewKey('brief-check', { seatIndex: 4 });
+    const keyNone = reviewKey('brief-check', { seatIndex: 5 });
+    const before = [
+      intent(keyBusy), result(keyBusy, 'completed', 'seat-busy'),
+      intent(keyTimeout), withDetail(keyTimeout, 'review-no-receipt', 'timeout'),
+      intent(keyTransport), withDetail(keyTransport, 'review-no-receipt', 'transport'),
+      intent(keyMissing), withDetail(keyMissing, 'review-no-receipt', 'transport-missing'),
+    ];
+    const without = laneRunReviewSeatAvailability(before, RUN_ID, 'brief-check', HEAD);
+    expect(without.excludedSeatIndexes).toEqual([1, 2, 3, 4]);
+    expect(without.seatNoneSeatIndexes).toEqual([]);
+
+    const after = [...before, intent(keyNone), withDetail(keyNone, 'review-no-receipt', 'seat-none')];
+    const withNone = laneRunReviewSeatAvailability(after, RUN_ID, 'brief-check', HEAD);
+    expect(withNone.excludedSeatIndexes).toEqual([1, 2, 3, 4, 5]);
+    expect(withNone.seatNoneSeatIndexes).toEqual([5]);
+  });
+
+  it('lists several seat-none seats ascending whatever the journal order', () => {
+    const entries = [
+      intent(key2), withDetail(key2, 'review-no-receipt', 'seat-none'),
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      intent(key1), result(key1, 'completed', 'seat-busy'),
+    ];
+    const availability = laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD);
+    expect(availability.seatNoneSeatIndexes).toEqual([0, 2]);
+    expect(availability.excludedSeatIndexes).toEqual([0, 1, 2]);
+  });
+
+  it('reads pre-merge availability and keeps it apart from the other kinds', () => {
+    const preMerge0 = reviewKey('pre-merge', { seatIndex: 0 });
+    const preMerge1 = reviewKey('pre-merge', { seatIndex: 1 });
+    const entries = [
+      intent(preMerge0), withDetail(preMerge0, 'review-no-receipt', 'seat-none'),
+      intent(preMerge1), result(preMerge1, 'completed', 'seat-busy'),
+      intent(key2), withDetail(key2, 'review-no-receipt', 'seat-none'),
+    ];
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'pre-merge', HEAD)).toEqual({
+      unavailableBySeat: [{ seatIndex: 0, count: 1 }, { seatIndex: 1, count: 1 }],
+      excludedSeatIndexes: [0, 1],
+      seatNoneSeatIndexes: [0],
+    });
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([2]);
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'code-review', HEAD)).toEqual(none);
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'pre-merge', OTHER_HEAD)).toEqual(none);
+  });
+
+  it('lets the latest non-ambiguous result of a key supersede an earlier one', () => {
+    const supersededBySeatNone = [
+      intent(key0), result(key0, 'completed', 'seat-busy'),
+      withDetail(key0, 'review-no-receipt', 'seat-none'),
+    ];
+    expect(laneRunReviewSeatAvailability(supersededBySeatNone, RUN_ID, 'brief-check', HEAD)).toEqual({
+      unavailableBySeat: [{ seatIndex: 0, count: 1 }],
+      excludedSeatIndexes: [0],
+      seatNoneSeatIndexes: [0],
+    });
+    const supersededByVerdict = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      result(key0, 'completed', 'review-passed'),
+    ];
+    expect(laneRunReviewSeatAvailability(supersededByVerdict, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+    const ambiguousIsNotFinal = [
+      intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none'),
+      withOutcome(key0, 'ambiguous', 'review-passed', null),
+    ];
+    expect(laneRunReviewSeatAvailability(ambiguousIsNotFinal, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([0]);
+  });
+
+  it('ignores a malformed detail: it never selects or excludes a seat', () => {
+    const malformed: unknown[] = [5, null, undefined, {}, ['seat-none'], true, 'SEAT-NONE', ' seat-none', 'seat-none ', ''];
+    for (const detail of malformed) {
+      const entries = [
+        intent(key0),
+        laneRunResultEntry(nextEntryId(), RUN_ID, key0, 'completed', 'review-no-receipt', NOW, detail as string | null),
+      ];
+      expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+    }
+    const valid = [intent(key0), withDetail(key0, 'review-no-receipt', 'seat-none')];
+    expect(laneRunReviewSeatAvailability(valid, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([0]);
+  });
+
+  it('reads only the declared fields: constructor and prototype keys never matter', () => {
+    const polluted = (entry: LaneRunJournalEntryRecord): LaneRunJournalEntryRecord =>
+      ({ ...entry, constructor: 'seat-none', prototype: { kind: 'intent' } }) as unknown as LaneRunJournalEntryRecord;
+    const entries = [
+      polluted(intent(key0)),
+      polluted(withDetail(key0, 'review-no-receipt', 'seat-none')),
+    ];
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).seatNoneSeatIndexes).toEqual([0]);
+  });
+
+  it('refuses a journal past the entry bound in O(1) instead of reading it', () => {
+    const oversized: unknown[] = new Array<unknown>(LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES + 1);
+    expect(laneRunReviewSeatAvailability(oversized, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+  });
+
+  it('pairs each intent with its own key final result across many interleaved keys', () => {
+    const seats = Array.from({ length: 30 }, (_, seatIndex) => seatIndex);
+    const entries: LaneRunJournalEntryRecord[] = [];
+    for (const seatIndex of seats) {
+      entries.push(intent(reviewKey('code-review', { seatIndex })));
+    }
+    for (const seatIndex of [...seats].reverse()) {
+      entries.push(withDetail(reviewKey('code-review', { seatIndex }), 'review-no-receipt', seatIndex % 2 === 0 ? 'seat-none' : 'timeout'));
+    }
+    const availability = laneRunReviewSeatAvailability(entries, RUN_ID, 'code-review', HEAD);
+    expect(availability.excludedSeatIndexes).toEqual(seats);
+    expect(availability.seatNoneSeatIndexes).toEqual(seats.filter((seatIndex) => seatIndex % 2 === 0));
   });
 
   it('counts a timeout no-receipt as unavailable but never a verdict, not-read-only, invalid-receipt or unknown', () => {
@@ -209,6 +336,10 @@ describe('laneRunReviewSeatAvailability (PF7)', () => {
     expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'pre-merge', HEAD)).toEqual(none);
     expect(laneRunReviewSeatAvailability(entries, BAD_RUN_ID, 'brief-check', HEAD)).toEqual(none);
     expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', null)).toEqual(none);
+    expect(laneRunReviewSeatAvailability(entries, RUN_ID, 'brief-check', HEAD).excludedSeatIndexes).toEqual([0]);
+    expect(
+      laneRunReviewSeatAvailability(entries, RUN_ID, 'unsupported' as unknown as 'brief-check', HEAD),
+    ).toEqual(none);
   });
 
   it('hostile input reads as every seat available and never throws', () => {
@@ -222,9 +353,36 @@ describe('laneRunReviewSeatAvailability (PF7)', () => {
     const enormous = Object.defineProperty([], 'length', { value: 10 ** 9 });
     const protoKey = JSON.parse('[{"__proto__": {"kind": "intent"}}]') as unknown;
     const wrongPrimitive = [{ kind: 5, runId: RUN_ID, key: key0, recordedAtIso: NOW }];
+    // Positive control: the same journal, unwrapped, is read; so a constant answer cannot pass the loop.
+    expect(laneRunReviewSeatAvailability(good, RUN_ID, 'brief-check', HEAD).excludedSeatIndexes).toEqual([0]);
     for (const hostile of [undefined, null, 5, 'text', {}, accessor, proxy, hole, arrayLike, enormous, protoKey, wrongPrimitive, [null], [[]]]) {
       expect(() => laneRunReviewSeatAvailability(hostile, RUN_ID, 'brief-check', HEAD)).not.toThrow();
       expect(laneRunReviewSeatAvailability(hostile, RUN_ID, 'brief-check', HEAD)).toEqual(none);
+    }
+  });
+});
+
+describe('snapshotLaneRunJournalForSeatUsage', () => {
+  const key0 = reviewKey('brief-check', { seatIndex: 0, head12: HEAD });
+
+  it('copies a valid journal into a plain array that no longer reads the input', () => {
+    const entries = [intent(key0), result(key0, 'completed', 'seat-busy')];
+    const snapshot = snapshotLaneRunJournalForSeatUsage(entries);
+    expect(snapshot).not.toBeNull();
+    expect(snapshot).not.toBe(entries);
+    expect(snapshot).toHaveLength(2);
+    expect(snapshot![1]).toMatchObject({ kind: 'result', key: key0, reasonCode: 'seat-busy' });
+    entries.length = 0;
+    expect(snapshot).toHaveLength(2);
+  });
+
+  it('returns null, never a throw, for a Proxy whose trap throws and for other hostile input', () => {
+    const good = [intent(key0)];
+    const proxy = new Proxy(good, { getOwnPropertyDescriptor() { throw new Error('proxy ran'); } });
+    expect(snapshotLaneRunJournalForSeatUsage(good)).not.toBeNull();
+    for (const hostile of [proxy, undefined, null, 5, {}, [null], new Array<unknown>(2)]) {
+      expect(() => snapshotLaneRunJournalForSeatUsage(hostile)).not.toThrow();
+      expect(snapshotLaneRunJournalForSeatUsage(hostile)).toBeNull();
     }
   });
 });

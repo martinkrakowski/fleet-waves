@@ -297,7 +297,13 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (gathered.outcome === 'refused') {
       return refusal(request, gathered.reason, request.nowIso ?? '');
     }
-    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes } = gathered;
+    const {
+      facts,
+      pin,
+      exhaustedSeatIndexes: spentSeatIndexes,
+      unavailableSeatIndexes,
+      seatNoneSeatIndexes,
+    } = gathered;
     // PF7: an unavailable seat is skipped like a spent one while another seat remains.
     const exhaustedSeatIndexes: ReadonlySet<number> = new Set([...spentSeatIndexes, ...unavailableSeatIndexes]);
     const costClassOf = (seatId: string): PreviewSeatCostClass | undefined => deps.seatCostClasses?.get(seatId);
@@ -352,9 +358,21 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
       return refusal(request, 'same-model-family-required', facts.asOfIso);
     }
     let selected: SeatPick = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
-    if (!selected.ok && unavailableSeatIndexes.size > 0) {
+    // Pre-merge (as the conductor's seat fact) retries only past `seat-none` seats, never with empty exclusions.
+    const mayFallBack =
+      request.kind === 'pre-merge'
+        ? seatNoneSeatIndexes.size > 0 && unavailableSeatIndexes.size > seatNoneSeatIndexes.size
+        : unavailableSeatIndexes.size > 0;
+    if (!selected.ok && mayFallBack) {
       // Every remaining seat is unavailable: choose as the conductor does, without that skip.
-      selected = selectSeatFor(request, facts, deps, seats, spentSeatIndexes);
+      // A seat that answered `seat-none` no longer exists and stays excluded.
+      selected = selectSeatFor(
+        request,
+        facts,
+        deps,
+        seats,
+        new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]),
+      );
     }
     if (!selected.ok) {
       return exhaustedAnswer(request, base, seats, selected.reason, costClassOf);
@@ -389,6 +407,7 @@ function selectSeatFor(
         sameFamily,
         unhealthySeatIds: facts.unhealthySeatIds,
         unavailable: facts.unavailable,
+        excludedSeatIndexes: exhaustedSeatIndexes,
         ...(facts.rotationStart !== null && facts.policy.rotate.includes('pre-merge')
           ? { rotationStart: facts.rotationStart }
           : {}),

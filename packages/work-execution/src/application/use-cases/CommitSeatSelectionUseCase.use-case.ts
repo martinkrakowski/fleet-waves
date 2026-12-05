@@ -142,10 +142,12 @@ function availableCountOf(input: {
   readonly facts: SeatSelectionFacts;
   readonly reviewKind: boolean;
   readonly sameFamily: SameModelFamily | undefined;
+  /** PF7: review seats that answered `seat-none` at the head; they no longer exist. */
+  readonly seatNoneSeatIndexes: ReadonlySet<number>;
 }): number {
   let count = 0;
-  for (const seat of input.seats) {
-    if (seat.on !== undefined) {
+  for (const [seatIndex, seat] of input.seats.entries()) {
+    if (seat.on !== undefined || input.seatNoneSeatIndexes.has(seatIndex)) {
       continue;
     }
     if (input.facts.unhealthySeatIds.includes(seat.id) || input.facts.unavailable.has(seat.id)) {
@@ -372,7 +374,13 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         reason: 'same-model-family-required',
       };
     }
-    const availableCount = availableCountOf({ seats, facts, reviewKind, sameFamily });
+    const availableCount = availableCountOf({
+      seats,
+      facts,
+      reviewKind,
+      sameFamily,
+      seatNoneSeatIndexes: gathered.seatNoneSeatIndexes,
+    });
     if (availableCount === 0) {
       return {
         outcome: 'exhausted',
@@ -391,6 +399,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: gathered.seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
           : selectReviewSeat({
@@ -400,6 +409,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               sameFamily: sameFamily!,
               unhealthySeatIds: facts.unhealthySeatIds,
               unavailable: facts.unavailable,
+              excludedSeatIndexes: gathered.seatNoneSeatIndexes,
               ...(rotationStart !== undefined ? { rotationStart } : {}),
             })
         : selectSeat({
