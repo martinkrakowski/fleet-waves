@@ -122,7 +122,14 @@ export type ReleaseCapacityReservationIfUnchangedResult =
 
 export interface ExecutionJournalPort {
   /** Append one journal entry; the journal is append-only evidence. */
-  appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void>;
+  /**
+   * `options.lockTimeoutMs` lowers (never raises) the lock wait for this append, so a
+   * caller sharing one deadline across several appends can bound the whole batch.
+   */
+  appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void>;
 
   /** List the journal entries for one attempt in recorded order. */
   listJournalEntriesForAttempt(attemptId: string): Promise<readonly ActionJournalEntryRecord[]>;
@@ -179,3 +186,18 @@ export interface ExecutionJournalPort {
     attemptId: string,
   ): Promise<{ outcome: 'listed'; facts: readonly StartIncompleteFact[] } | { outcome: 'unreadable' }>;
 }
+
+/**
+ * Raised by `appendJournalEntry` when an entry with the same id already exists.
+ * Callers that treat "already journalled" as success match this type only; any
+ * other append failure (for example a lock timeout) is a real failure.
+ */
+export class DuplicateJournalEntryError extends Error {
+  constructor(readonly entryId: string) {
+    super(`Duplicate journal entry id: ${entryId}`);
+    this.name = 'DuplicateJournalEntryError';
+  }
+}
+
+/** Total time one pending gate batch may spend appending job records (inside the conductor lease). */
+export const GATE_JOB_RECORD_APPEND_BUDGET_MS = 120_000;

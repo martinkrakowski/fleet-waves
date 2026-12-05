@@ -25,6 +25,7 @@
   "dependencies": {
     "@fleet/brief-knowledge": "workspace:*",
     "@fleet/evidence-and-acceptance": "workspace:*",
+    "@fleet/hostd-protocol": "workspace:*",
     "@fleet/operator-coordination": "workspace:*",
     "@fleet/shared": "workspace:*"
   },
