@@ -507,6 +507,7 @@ describe('performStop stop-timeout preserve (CB3)', () => {
       deadlineUnknown: false,
       latestAttempt: latest,
       attemptRecords: latest === null ? [] : [latest],
+      collectRefusalWorktreeClean: false,
     };
   }
 

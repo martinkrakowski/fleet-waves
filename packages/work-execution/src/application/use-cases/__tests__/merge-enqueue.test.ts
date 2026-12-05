@@ -63,6 +63,7 @@ describe('merge-enqueue under a killall halt (KA3-1)', () => {
         artifacts: { headCommit: HEAD_SHA },
       } as never,
       attemptRecords: [],
+      collectRefusalWorktreeClean: false,
     };
     const decision = {
       kind: 'act',

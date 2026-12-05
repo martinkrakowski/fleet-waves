@@ -1004,8 +1004,12 @@ const NORMALIZED_COLLECT_REFUSAL_REASONS: readonly string[] = [
 
 /**
  * True when the run's latest final step-key result is a `collect` refusal in `round` whose reason is one the
- * worktree is normalized after (so a further fix round may start). Any other entry, reason or round is false.
- * Pure; never throws.
+ * worktree is normalized after. Any other entry, reason or round is false. Pure; never throws.
+ *
+ * SN1 fix round: the reason alone never proves the best-effort recovery ran
+ * (collect-gate journals it before the cleanup, which may be absent or fail);
+ * the caller additionally verifies the worktree clean before the flag may
+ * advance a fix round.
  */
 export function laneRunCollectRefusalNormalized(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number): boolean {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {

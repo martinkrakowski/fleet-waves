@@ -300,8 +300,20 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     latest !== null &&
     latest.artifacts !== null;
   const worktreeCleanForReGate = reGateCandidate && latest !== null
-    ? await worktreeCleanForReGateOf(ctx, latest)
+    ? await worktreeCleanFactOf(ctx, latest)
     : false;
+  // SN1 fix round: a normalizing collect-refusal reason does not prove the
+  // worktree recovery ran — collect-gate journals the reason before the
+  // best-effort cleanup, which may be absent or fail and is ignored. The
+  // flag advances fixing and lets prepare treat the ended sibling as
+  // settled, so it fires only when the refused attempt's worktree verifies
+  // clean now, fail-closed (an unwired port, a missing host, a throw or a
+  // dirty read reads false and parks `step-refused`).
+  const collectRefusalReasonNormalized = laneRunCollectRefusalNormalized(entries, record.runId, record.round);
+  const collectRefusalWorktreeClean =
+    collectRefusalReasonNormalized && latest !== null
+      ? await worktreeCleanFactOf(ctx, latest)
+      : false;
 
   const facts: LaneRunFacts = {
     state,
@@ -347,10 +359,10 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
-    collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
+    collectRefusalNormalized: collectRefusalWorktreeClean,
     merge: acceptance.merge,
   };
-  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, collectRefusalWorktreeClean };
 }
 
 /** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */
@@ -360,13 +372,17 @@ function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunReque
 }
 
 /**
- * GD1: whether the attempt's worktree is clean — no uncommitted and no
+ * GD1: whether an attempt's worktree is clean — no uncommitted and no
  * untracked paths — read through the `worktreeInspect` port. Fail closed:
  * an unwired port, a legacy attempt with no recorded host, a throwing read,
  * a non-object answer, or a non-array or non-empty path list all read dirty,
  * so a re-gate never fires on a guess.
+ *
+ * SN1 fix round: the same fact verifies a collect refusal's normalizing
+ * reason before the run may advance fixing — the reason alone never proves
+ * the best-effort recovery ran.
  */
-async function worktreeCleanForReGateOf(
+async function worktreeCleanFactOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
 ): Promise<boolean> {
@@ -454,7 +470,11 @@ export function refreshGatheredJournalFacts(
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
-      collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
+      // Pure and synchronous: the worktree cleanliness of the gather's live
+      // read (which the reason alone never proves) is carried, not re-read.
+      collectRefusalNormalized:
+        laneRunCollectRefusalNormalized(entries, record.runId, record.round) &&
+        gathered.collectRefusalWorktreeClean,
     },
   };
 }

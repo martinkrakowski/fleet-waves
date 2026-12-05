@@ -624,6 +624,7 @@ describe('readVerifiedFrozenManifest and manifestVerdictOf go through the record
       deadlineUnknown: false,
       latestAttempt: latest,
       attemptRecords: [latest],
+      collectRefusalWorktreeClean: false,
     };
     const decision: Extract<LaneRunDecision, { kind: 'act' }> = {
       kind: 'act',

@@ -212,6 +212,7 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
       deadlineUnknown: false,
       latestAttempt: mockCancelledAttempt,
       attemptRecords: [mockCancelledAttempt],
+      collectRefusalWorktreeClean: false,
     };
 
     // When recovery preservation fails, it parks step-refused prepare rather than preparing next seat
@@ -334,6 +335,7 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
       deadlineUnknown: false,
       latestAttempt: round0Attempt,
       attemptRecords: [round0Attempt],
+      collectRefusalWorktreeClean: false,
     };
 
     const result = await performPrepare(ctx, round0Record, gathered, round0Decision, mockRequest);

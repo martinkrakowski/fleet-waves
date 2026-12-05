@@ -3516,6 +3516,37 @@ describe('CDR1: a normalized collect refusal routes into the next fix round', ()
     expect(entries.some((entry) => entry.key === PREPARE_R2())).toBe(false);
     expect(await lastJournalState(harness)).toBe('parked');
   });
+
+  it('a normalizing reason with a dirty worktree does not advance fixing: the next advance parks step-refused', async () => {
+    const { harness, prepareRequests } = await roundOne();
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'diff-findings', findings: [] });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'collect', key: COLLECT_R1(), result: 'refused', reasonCode: 'edit-only-diff-findings',
+    });
+    // The reason is journalled before the best-effort recovery, which may be
+    // absent or fail: a normalizing reason alone never proves the cleanup.
+    // A dirty inspection reads fail-closed, so the flag stays false and the
+    // run parks for the owner instead of preparing round 2.
+    Object.assign(harness.deps, {
+      worktreeInspect: {
+        inspectWorktree: async () => ({ uncommittedPaths: ['src/leftover.ts'], untrackedPaths: [] }),
+      },
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    expect(prepareRequests).toHaveLength(0);
+    expect(await lastJournalState(harness)).toBe('parked');
+  });
+
+  it('a normalizing reason with an unwired worktreeInspect parks step-refused too (fail-closed)', async () => {
+    const { harness, prepareRequests } = await roundOne({ wireInspect: false });
+    harness.setCommitAnswer({ outcome: 'refused', reason: 'diff-findings', findings: [] });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'collect', key: COLLECT_R1(), result: 'refused', reasonCode: 'edit-only-diff-findings',
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+    expect(prepareRequests).toHaveLength(0);
+    expect(await lastJournalState(harness)).toBe('parked');
+  });
 });
 
 describe('CDR1: laneRunCollectRefusalNormalized', () => {

@@ -66,6 +66,13 @@ export interface GatheredLaneRunFacts {
   readonly latestAttempt: AttemptRecord | null;
   /** The run's attempt records in `attemptIds` order (null where a record is missing), for the prepare act. */
   readonly attemptRecords: readonly (AttemptRecord | null)[];
+  /**
+   * SN1 fix round: the live worktree-cleanliness verdict gathered for the
+   * latest attempt when its collect refusal carries a normalizing reason
+   * (`false` otherwise). A synchronous refresh carries it — the reason alone
+   * never proves the best-effort recovery ran.
+   */
+  readonly collectRefusalWorktreeClean: boolean;
 }
 
 export async function performEnter(ctx: AdvanceStepContext,
@@ -584,7 +591,7 @@ const STAY_PARKED: AdvanceLaneRunResult = { outcome: 'waiting', reason: 'parked'
 
 /**
  * The dirty-worktree fact for a park escalation (CE1w), modelled on
- * `worktreeCleanForReGateOf`. An unwired port, a missing recorded host
+ * `worktreeCleanFactOf`. An unwired port, a missing recorded host
  * (Q2a-2: never the local executor), a throw (a timeout included) or a
  * malformed `uncommittedPaths` is `undefined` (`missing-dirty-worktree-fact`),
  * never a guess and never a throw. The path list is read through its own
