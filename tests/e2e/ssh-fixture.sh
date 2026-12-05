@@ -70,8 +70,21 @@ if [ "$cmd" = stop ]; then
         if matches_fixture "$cargv"; then echo "$cpid"; fi
       done
     }
+    # Signal one pid only after its argv is re-checked right now: a pid that
+    # exited and was reused between the snapshot and the signal names a
+    # different argv, matches_fixture refuses it, and nothing is signaled.
+    # A ps that fails or comes back empty is treated as "no longer this
+    # fixture's forwarder" and left alone; cleanup continues regardless.
+    signal_fixture() {
+      spid=$1
+      ssignal=$2
+      sargv=$(ps -ww -p "$spid" -o args= 2>/dev/null) || return 0
+      [ -n "$sargv" ] || return 0
+      matches_fixture "$sargv" || return 0
+      kill -"$ssignal" "$spid" 2>/dev/null || true
+    }
     for fpid in $(fixture_pids); do
-      kill -TERM "$fpid" 2>/dev/null || true
+      signal_fixture "$fpid" TERM
     done
     i=0
     while [ "$i" -lt 20 ]; do
@@ -80,7 +93,7 @@ if [ "$cmd" = stop ]; then
       i=$((i + 1))
     done
     for fpid in $(fixture_pids); do
-      kill -KILL "$fpid" 2>/dev/null || true
+      signal_fixture "$fpid" KILL
     done
   fi
   pidfile="$d/sshd.pid"

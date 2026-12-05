@@ -234,6 +234,32 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
   );
 
   it(
+    'never signals a pid whose argv no longer matches the fixture (fail-closed pid reuse)',
+    { timeout: 30000 },
+    async () => {
+      // On TERM this forwarder execs `sleep 30` in place: the pid survives
+      // with a different argv, which is exactly what a reused pid looks like
+      // between the snapshot and the signal. The script must re-check the
+      // argv immediately before every signal and leave this pid alone.
+      const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\nwhile :; do sleep 1; done");
+      const b = await forwarder('dirB', 'sleep 30');
+      const result = await runStop(['stop', a.dir]);
+      expect(result.code).toBe(0);
+      await expect(fs.stat(a.dir)).rejects.toThrow();
+      // Still alive, and never SIGKILLed by the fallback.
+      expect(isAlive(a.pid)).toBe(true);
+      // The other fixture's forwarder is untouched.
+      expect(isAlive(b.pid)).toBe(true);
+      await expect(fs.stat(b.dir)).resolves.toBeDefined();
+      // The exec'd sleep is the same pid, now with the new argv.
+      const args = spawnSync('ps', ['-ww', '-p', String(a.pid), '-o', 'args='], {
+        encoding: 'utf8',
+      }).stdout;
+      expect(args).toContain('sleep 30');
+    },
+  );
+
+  it(
     'falls back to KILL for a forwarder that ignores TERM and still spares the other fixture',
     { timeout: 30000 },
     async () => {
