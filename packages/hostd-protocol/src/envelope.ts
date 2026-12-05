@@ -119,6 +119,12 @@ function checkOpaque(root: unknown): DecodeErrorCode | null {
     }
     seen.add(value);
     const keys = Reflect.ownKeys(value);
+    // `__proto__` is checked before any shape check, so it is reported as `unknown-key` even when it
+    // sits in an object or array that would otherwise fail the dense-array or prototype check.
+    if (keys.includes('__proto__')) {
+      sawProto = true;
+      continue;
+    }
     if (Array.isArray(value)) {
       if (keys.length !== value.length + 1) {
         sawInvalid = true;
@@ -137,10 +143,6 @@ function checkOpaque(root: unknown): DecodeErrorCode | null {
       continue;
     }
     for (const key of keys) {
-      if (key === '__proto__') {
-        sawProto = true;
-        continue;
-      }
       const descriptor = typeof key === 'string' ? Object.getOwnPropertyDescriptor(value, key) : undefined;
       if (descriptor === undefined || !('value' in descriptor)) sawInvalid = true;
       else pending.push(descriptor.value);

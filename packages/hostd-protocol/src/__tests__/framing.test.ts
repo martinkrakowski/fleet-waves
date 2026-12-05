@@ -185,4 +185,18 @@ describe('FrameDecoder', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(decodeHello(result.frames[0])).toEqual({ ok: false, code: 'unknown-key' });
   });
+
+  it('FrameDecoder reads a Uint8Array subclass with a throwing indexOf override', () => {
+    class Hostile extends Uint8Array {
+      override indexOf(searchElement: number, fromIndex?: number): number {
+        void searchElement;
+        void fromIndex;
+        throw new Error('indexOf must not be called');
+      }
+    }
+    const decoder = new FrameDecoder();
+    const hostile = new Hostile(text('{"n":1}\n'));
+    expect(() => hostile.indexOf(0x7b)).toThrow();
+    expect(decoder.push(hostile)).toEqual({ frames: [{ n: 1 }] });
+  });
 });

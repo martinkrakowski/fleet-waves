@@ -56,18 +56,22 @@ export class FrameDecoder {
   push(chunk: Uint8Array): FrameDecoderResult {
     if (this.failed) return { frames: [], error: 'stream-failed' };
     if (!types.isUint8Array(chunk)) return this.fail([], 'not-an-object');
+    // A Uint8Array subclass may override `indexOf` or the view getters to throw. Copying through the
+    // typed-array constructor reads only internal slots, so every later method call lands on a plain
+    // instance the decoder controls and hostile overrides cannot make `push` throw.
+    const data = new Uint8Array(chunk);
     const frames: Record<string, unknown>[] = [];
     let offset = 0;
-    while (offset < chunk.length) {
-      const newline = chunk.indexOf(NEWLINE, offset);
-      const end = newline === -1 ? chunk.length : newline;
+    while (offset < data.length) {
+      const newline = data.indexOf(NEWLINE, offset);
+      const end = newline === -1 ? data.length : newline;
       if (this.pendingLength + (end - offset) > MAX_FRAME_BYTES) return this.fail(frames, 'frame-too-long');
       if (newline === -1) {
-        this.pending.push(chunk.slice(offset, end));
+        this.pending.push(data.slice(offset, end));
         this.pendingLength += end - offset;
         break;
       }
-      const tail = chunk.subarray(offset, end);
+      const tail = data.subarray(offset, end);
       const line = this.pendingLength === 0 ? tail : join([...this.pending, tail], this.pendingLength + tail.length);
       this.pending = [];
       this.pendingLength = 0;

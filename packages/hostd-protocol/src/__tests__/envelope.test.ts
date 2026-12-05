@@ -131,6 +131,14 @@ describe('decodeRequest', () => {
     refused(decodeBytes(polluted('{"bytes":0,"b64":"","__proto__":{}}')), 'unknown-key');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
+    // An own `__proto__` key can also sit on a nested array itself, where only the dense-array shape
+    // check would otherwise answer before the `__proto__` check runs.
+    const arrayProto = [1, 2];
+    Object.defineProperty(arrayProto, '__proto__', { value: { polluted: true }, enumerable: true, writable: true, configurable: true });
+    refused(decodeRequest({ ...request, args: { a: arrayProto } }), 'unknown-key');
+    refused(decodeResponse({ v: 1, id: 'r1', ok: true, result: { r: arrayProto } }), 'unknown-key');
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
     const allowed = decodeRequest(
       polluted('{"v":1,"id":"a","epoch":0,"verb":"x","args":{"constructor":{"prototype":1},"prototype":{"constructor":2}}}'),
     );
