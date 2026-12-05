@@ -400,8 +400,8 @@ describe('LaneRunParkNoticeAdapter', () => {
     const WAIT = { projectId: 'proj-1', workOrderId: 'wo-7', runId: 'run-42', prNumber: 12, headSha: HEAD_A } as const;
     const CLEAR = { projectId: 'proj-1', runId: 'run-42' } as const;
 
-    const summaryOf = (headSha: string, ordinal: number, pr = '#12'): string =>
-      `The conductor is waiting on run-42 (PR ${pr}) at pre-merge pending at head ${headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run run-42 --yes\` (wait ${ordinal}).`;
+    const summaryOf = (headSha: string, ordinal: number, pr = '#12', earlier: readonly string[] = []): string =>
+      `The conductor is waiting on run-42 (PR ${pr}) at pre-merge pending at head ${headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run run-42 --yes\`${earlier.length === 0 ? '' : ` (earlier heads: ${earlier.join(' ')})`} (wait ${ordinal}).`;
 
     /** Real coordination use cases over one shared store: what two conductor processes share. */
     function sharedStore() {
@@ -590,18 +590,24 @@ describe('LaneRunParkNoticeAdapter', () => {
       const first = store.adapter();
       await first.recordPremergeWaitAttention(WAIT);
       expect(await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B })).toEqual({ outcome: 'exists' });
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_B, 2) });
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_B, 2, '#12', [HEAD_A]) });
 
       await first.clearPremergeWaitAttention(CLEAR);
       expect(await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_C })).toEqual({ outcome: 'recorded' });
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_C, 3) });
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'open',
+        summary: summaryOf(HEAD_C, 3, '#12', [HEAD_A, HEAD_B]),
+      });
 
-      // A second instance has no memory of the heads, so its first sight of a
-      // new head names the next ordinal after the stored one instead of being
-      // taken for an older raise.
+      // A second instance has no memory of the heads, but the stored summary
+      // names the heads already left: a head it does not name is new and takes
+      // the next ordinal after the stored one.
       const restarted = store.adapter();
       expect(await restarted.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_A2, 4) });
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'open',
+        summary: summaryOf(HEAD_A2, 4, '#12', [HEAD_A, HEAD_B, HEAD_C]),
+      });
       expect(await restarted.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
       expect((await store.items())).toHaveLength(1);
     });
@@ -629,7 +635,44 @@ describe('LaneRunParkNoticeAdapter', () => {
 
       expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
       expect(store.save).not.toHaveBeenCalled();
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_B, 2) });
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'cleared',
+        summary: summaryOf(HEAD_B, 2, '#12', [HEAD_A]),
+      });
+    });
+
+    it('guards A -> B -> A across instances while B is open: a fresh adapter never overwrites the newer item', async () => {
+      const store = sharedStore();
+      const first = store.adapter();
+      await first.recordPremergeWaitAttention(WAIT);
+      await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B });
+      store.save.mockClear();
+
+      const restarted = store.adapter();
+      expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'open',
+        summary: summaryOf(HEAD_B, 2, '#12', [HEAD_A]),
+      });
+    });
+
+    it('guards A -> B -> A after the ordinal memory was evicted: the stored summary still names the old head', async () => {
+      const store = sharedStore();
+      const adapter = store.adapter();
+      await adapter.recordPremergeWaitAttention(WAIT);
+      await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B });
+      // Enough other runs to push run-42 out of the per-instance memory.
+      for (let index = 0; index < 300; index += 1) {
+        await adapter.recordPremergeWaitAttention({ ...WAIT, runId: `run-evict-${index}` });
+      }
+      store.save.mockClear();
+
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      const item = (await store.items()).find((entry) => entry.item.subject.ref === 'run-42')?.item;
+      expect(item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_B, 2, '#12', [HEAD_A]) });
     });
 
     it('guards A -> B -> A across instances: a fresh adapter never reopens the cleared item at the old head', async () => {
@@ -647,7 +690,10 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
       expect(await restarted.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
       expect(store.save).not.toHaveBeenCalled();
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_B, 2) });
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'cleared',
+        summary: summaryOf(HEAD_B, 2, '#12', [HEAD_A]),
+      });
       expect((await store.items())).toHaveLength(1);
     });
 
@@ -657,7 +703,7 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'recorded' });
       expect((await store.items())[0]?.item.summary).toBe(summaryOf(HEAD_A, 1));
       expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
-      expect((await store.items())[0]?.item.summary).toBe(summaryOf(HEAD_A2, 2));
+      expect((await store.items())[0]?.item.summary).toBe(summaryOf(HEAD_A2, 2, '#12', [HEAD_A]));
       await adapter.clearPremergeWaitAttention(CLEAR);
       store.save.mockClear();
 
@@ -665,7 +711,10 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
       expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
       expect(store.save).not.toHaveBeenCalled();
-      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_A2, 2) });
+      expect((await store.items())[0]?.item).toMatchObject({
+        state: 'cleared',
+        summary: summaryOf(HEAD_A2, 2, '#12', [HEAD_A]),
+      });
     });
 
     it('bounds the ordinal memory without throwing', async () => {

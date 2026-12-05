@@ -73,6 +73,9 @@ const WAIT_ID_MAX_CHARS = 256;
 const WAIT_ORDINAL_MAX_RUNS = 256;
 const WAIT_ORDINAL_MAX_HEADS = 64;
 
+/** How many earlier heads a stored summary names, so a fresh instance can tell an old head from a new one. */
+const WAIT_EARLIER_HEADS_MAX = 6;
+
 /** Lowercase code shape a qualifier must match when present. */
 const QUALIFIER_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -219,10 +222,13 @@ function readPremergeWaitClearRequest(raw: unknown): LaneRunPremergeWaitClearReq
   }
 }
 
-/** The head, ordinal and state of the stored premerge-wait answer, or null when the answer carries none. */
-function storedWaitOf(
-  answer: Record<string, unknown>,
-): { readonly headSha: string; readonly ordinal: number; readonly state: string } | null {
+/** The head, earlier heads, ordinal and state of the stored premerge-wait answer, or null when the answer carries none. */
+function storedWaitOf(answer: Record<string, unknown>): {
+  readonly headSha: string;
+  readonly earlier: readonly string[];
+  readonly ordinal: number;
+  readonly state: string;
+} | null {
   const item = answer.item;
   if (!isPlainObject(item) || typeof item.summary !== 'string') {
     return null;
@@ -232,8 +238,10 @@ function storedWaitOf(
   if (head === null || ordinal === null) {
     return null;
   }
+  const earlier = / \(earlier heads: ((?:[0-9a-f]{40})(?: [0-9a-f]{40})*)\) \(wait \d+\)\.$/.exec(item.summary);
   return {
     headSha: head[1],
+    earlier: earlier === null ? [] : earlier[1].split(' '),
     ordinal: Number.parseInt(ordinal[1], 10),
     state: typeof item.state === 'string' ? item.state : 'unknown',
   };
@@ -316,6 +324,13 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     return ordinal;
   }
 
+  /** The heads this instance saw for the run before the given one, oldest first, bounded. */
+  private earlierHeadsOf(runKey: string, headSha: string): readonly string[] {
+    const heads = [...(this.waitOrdinals.get(runKey)?.heads.keys() ?? [])];
+    const at = heads.indexOf(headSha);
+    return heads.slice(0, at === -1 ? heads.length : at).slice(-WAIT_EARLIER_HEADS_MAX);
+  }
+
   async recordPremergeWaitAttention(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult> {
     const recordAttentionItem = this.delegate?.recordAttentionItem;
     if (!recordAttentionItem) {
@@ -327,20 +342,23 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     }
     const runKey = `${wait.projectId}\u0000${wait.runId}`;
     const pr = wait.prNumber === null ? 'unknown' : `#${wait.prNumber}`;
-    const summaryAt = (ordinal: number): string =>
-      `The conductor is waiting on ${wait.runId} (PR ${pr}) at pre-merge pending at head ${wait.headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run ${wait.runId} --yes\` (wait ${ordinal}).`;
+    const summaryAt = (ordinal: number, earlier: readonly string[]): string => {
+      const history = earlier.length === 0 ? '' : ` (earlier heads: ${earlier.join(' ')})`;
+      return `The conductor is waiting on ${wait.runId} (PR ${pr}) at pre-merge pending at head ${wait.headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run ${wait.runId} --yes\`${history} (wait ${ordinal}).`;
+    };
     try {
       const seenBefore = this.waitOrdinals.get(runKey)?.heads.has(wait.headSha) === true;
       let ordinal = this.waitOrdinalOf(runKey, wait.headSha);
-      // At most one retry. An item another instance stored for a different head
-      // answers `refreshed` with its own head and ordinal when ours is not
-      // higher; a head this instance has never seen is taken as newer, so the
-      // retry names the next ordinal after the stored one — but only while the
-      // stored holder is open. A cleared holder's wait already ended, so a head
-      // this instance has not seen and that names no higher ordinal than the
-      // cleared one is an old head (A -> B -> A across instances, e.g. after a
-      // restart): bumping above it would reopen the cleared item, so nothing
-      // is written. A head this instance did see keeps its first ordinal.
+      let earlier = this.earlierHeadsOf(runKey, wait.headSha);
+      // At most one retry. An item another instance stored answers `refreshed`
+      // with its own head, earlier heads and ordinal when ours is not higher.
+      // The stored summary names the heads the run already left, so a head it
+      // names (A -> B -> A, open or cleared, in another instance or after this
+      // instance's memory was evicted) is an old head: nothing is written and
+      // the newer item is never overwritten or reopened. Only a head neither
+      // this instance nor the stored summary has seen is new; it takes the next
+      // ordinal after the stored one and names the stored head among its
+      // earlier heads. A head this instance did see keeps its first ordinal.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const answer = await recordAttentionItem(
           {
@@ -348,7 +366,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
             kind: PREMERGE_WAIT_ATTENTION_KIND,
             subject: { kind: 'run', ref: wait.runId },
             workOrderId: wait.workOrderId,
-            summary: summaryAt(ordinal),
+            summary: summaryAt(ordinal, earlier),
           },
           PARK_ACTOR,
         );
@@ -359,10 +377,11 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
             !seenBefore &&
             stored !== null &&
             stored.headSha !== wait.headSha &&
-            stored.ordinal >= ordinal &&
-            stored.state !== 'cleared'
+            !stored.earlier.includes(wait.headSha) &&
+            stored.ordinal >= ordinal
           ) {
             ordinal = this.waitOrdinalOf(runKey, wait.headSha, stored.ordinal);
+            earlier = [...stored.earlier, stored.headSha].slice(-WAIT_EARLIER_HEADS_MAX);
             continue;
           }
           return { outcome: 'exists' };

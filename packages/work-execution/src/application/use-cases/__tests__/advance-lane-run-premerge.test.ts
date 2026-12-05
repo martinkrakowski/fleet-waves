@@ -1418,7 +1418,8 @@ describe('PMW1: the Tier 2 premerge wait notice (conductor-premerge-wait)', () =
     expect(items).toHaveLength(1);
     expect(items[0]!.item.state).toBe('open');
     expect(items[0]!.item.summary).toContain(HEAD_B);
-    expect(items[0]!.item.summary).not.toContain(COMMIT);
+    expect(items[0]!.item.summary).not.toContain(`at head ${COMMIT}`);
+    expect(items[0]!.item.summary).toContain(`(earlier heads: ${COMMIT})`);
     expect(items[0]!.item.summary).toMatch(/\(wait 2\)\.$/);
   });
 
