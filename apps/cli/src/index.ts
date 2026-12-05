@@ -298,7 +298,21 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
         }
       }
     }
-    Object.assign(payload, jsonPayload);
+    // Merge through own-property definition, never `Object.assign` (or plain
+    // assignment): a JSON `"__proto__"` key is an own enumerable key of the
+    // parsed object, and `Object.assign` invokes the inherited prototype
+    // setter for it, planting an inherited value that every own-key
+    // whitelist (`Object.keys`) cannot see. Defining it as an own property
+    // keeps it visible to `Object.keys`, so command groups reject it as the
+    // unknown option it is.
+    for (const key of Object.keys(jsonPayload)) {
+      Object.defineProperty(payload, key, {
+        value: jsonPayload[key],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
   if (positionals.length > 0) {
     payload['positional'] = positionals;

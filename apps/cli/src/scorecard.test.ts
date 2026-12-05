@@ -247,6 +247,17 @@ describe('fleet-v2 scorecard usage errors (exit 2, nothing written)', () => {
     expect(result.err).toContain('Unknown option for scorecard append: x.');
   });
 
+  it('refuses a __proto__ key inside --json as an unknown option without polluting Object.prototype', async () => {
+    const runtime = runtimeFor();
+    const before = JSON.stringify(Object.getOwnPropertyDescriptor(Object.prototype, '__proto__'));
+    const result = await run(runtime, ['scorecard', 'append', '--json', `{"__proto__":{"runId":"${RUN_ID}"}}`]);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain('Unknown option for scorecard append: __proto__.');
+    expect(existsSync(scorecardFile())).toBe(false);
+    expect(JSON.stringify(Object.getOwnPropertyDescriptor(Object.prototype, '__proto__'))).toBe(before);
+    expect(({} as Record<string, unknown>)['runId']).toBeUndefined();
+  });
+
   it('refuses malformed --json payload with exit code 2 and no write', async () => {
     const runtime = runtimeFor();
     for (const raw of ['{bad', '[]', 'null', '123', '"text"', '']) {
