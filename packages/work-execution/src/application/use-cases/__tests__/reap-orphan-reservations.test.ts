@@ -747,7 +747,7 @@ describe('ReapOrphanReservationsUseCase', () => {
     };
     const expectFencedCall = (harness: Harness): void => {
       expect(harness.releaseCalls).toEqual([
-        { attemptId: 'att-1', reservationId: 'res-1', attemptRevision: 3, releasedAtIso: NOW, readAttemptRevision: expect.any(Function) },
+        { attemptId: 'att-1', reservationId: 'res-1', attemptRevision: 3, releasedAtIso: NOW, reservedAtIso: '2026-11-16T10:00:00.000Z', readAttemptRevision: expect.any(Function) },
       ]);
     };
 

@@ -26,6 +26,8 @@ import {
 import type {
   CapacityReservationClaim,
   ExecutionJournalPort,
+  RefreshCapacityReservationIfHeldRequest,
+  RefreshCapacityReservationIfHeldResult,
   ReleaseCapacityReservationIfUnchangedRequest,
   ReleaseCapacityReservationIfUnchangedResult,
   ReserveCapacityAtomicallyRequest,
@@ -161,8 +163,16 @@ function validateFencedReleaseRequest(request: ReleaseCapacityReservationIfUncha
     }
     const value = request as unknown as Record<string, unknown>;
     const keys = Reflect.ownKeys(value);
-    if (keys.length !== FENCED_RELEASE_REQUEST_KEYS.size || keys.some((key) => typeof key !== 'string' || !FENCED_RELEASE_REQUEST_KEYS.has(key))) {
+    const hasObserved = keys.includes('reservedAtIso');
+    const expectedKeys = FENCED_RELEASE_REQUEST_KEYS.size + (hasObserved ? 1 : 0);
+    if (
+      keys.length !== expectedKeys ||
+      keys.some((key) => typeof key !== 'string' || !(FENCED_RELEASE_REQUEST_KEYS.has(key) || key === 'reservedAtIso'))
+    ) {
       return 'unknown-or-missing-key';
+    }
+    if (hasObserved && typeof value['reservedAtIso'] !== 'string') {
+      return 'invalid-timestamp';
     }
     for (const field of ['attemptId', 'reservationId'] as const) {
       const candidate = value[field];
@@ -285,6 +295,10 @@ async function checkFencedReleaseHeld(
   );
   if (held === undefined) return { outcome: 'not-held' };
   if (held.id !== request.reservationId) return { outcome: 'changed' };
+  // A retry refreshed the reservation after the caller classified it: stale.
+  if (request.reservedAtIso !== undefined && held.reservedAtIso !== request.reservedAtIso) {
+    return { outcome: 'changed' };
+  }
   let currentRevision: number | null;
   try {
     currentRevision = await request.readAttemptRevision();
@@ -768,6 +782,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
         reservationId: rawRequest.reservationId,
         attemptRevision: rawRequest.attemptRevision,
         releasedAtIso: rawRequest.releasedAtIso,
+        ...(rawRequest.reservedAtIso === undefined ? {} : { reservedAtIso: rawRequest.reservedAtIso }),
         readAttemptRevision: rawRequest.readAttemptRevision,
       };
 
@@ -865,6 +880,80 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     }
   }
 
+  async refreshCapacityReservationIfHeld(
+    request: RefreshCapacityReservationIfHeldRequest,
+  ): Promise<RefreshCapacityReservationIfHeldResult> {
+    assertStoreWritable(this.options?.readOnly === true, 'ExecutionJournalAdapter');
+    const decide = (
+      reservations: Iterable<CapacityReservationRecord>,
+    ): { readonly outcome: 'go'; readonly held: CapacityReservationRecord } | { readonly outcome: 'changed' | 'not-held' } => {
+      const held = [...reservations].find(
+        (reservation) => reservation.attemptId === request.attemptId && reservation.held === true,
+      );
+      if (held === undefined) return { outcome: 'not-held' };
+      if (held.id !== request.reservationId || held.reservedAtIso !== request.observedReservedAtIso) {
+        return { outcome: 'changed' };
+      }
+      return { outcome: 'go', held };
+    };
+
+    const stateDir = this.options?.stateDir;
+    if (stateDir === undefined) {
+      // No await between the read and the write: atomic in this process.
+      const decision = decide(this.inMemoryReservationsById.values());
+      if (decision.outcome !== 'go') return decision;
+      const refreshed = normalizeReservationRecord({ ...decision.held, reservedAtIso: request.refreshedAtIso });
+      this.inMemoryReservationsById.set(refreshed.id, refreshed);
+      this.signal({ kind: 'capacity', id: refreshed.id, stateFile: null, before: null, written: null });
+      return { outcome: 'refreshed', reservation: refreshed };
+    }
+
+    const target = path.join(stateDir, 'reservations.json');
+    const lockPath = path.join(stateDir, 'reservations.json.lock');
+    let before: ChangeSignal['before'] = null;
+    let written: ChangeSignal['written'] = null;
+    try {
+      const result = await withFileLock(lockPath, async (): Promise<RefreshCapacityReservationIfHeldResult> => {
+        try {
+          const stat = await fs.stat(target);
+          before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+        } catch {
+          before = null;
+        }
+        let reservations: Map<string, CapacityReservationRecord>;
+        try {
+          reservations = await this.readReservationsFromDisk(target);
+        } catch (error) {
+          if (error instanceof StateFileUnreadableError || error instanceof StateFileUnknownVersionError) {
+            return { outcome: 'unknown', reason: 'unreadable' };
+          }
+          throw error;
+        }
+        const decision = decide(reservations.values());
+        if (decision.outcome !== 'go') return decision;
+        const refreshed = normalizeReservationRecord({ ...decision.held, reservedAtIso: request.refreshedAtIso });
+        reservations.set(refreshed.id, refreshed);
+        await writeJsonAtomically(target, [...reservations.values()]);
+        try {
+          const stat = await fs.stat(target);
+          written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+        } catch {
+          written = null;
+        }
+        return { outcome: 'refreshed', reservation: refreshed };
+      });
+      if (result.outcome === 'refreshed') {
+        this.signal({ kind: 'capacity', id: result.reservation.id, stateFile: path.resolve(target), before, written });
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'unknown', reason: 'lock-timeout' };
+      }
+      return { outcome: 'unknown', reason: 'unreadable' };
+    }
+  }
+
   private releaseInMemoryIfUnchanged(
     request: ReleaseCapacityReservationIfUnchangedRequest,
   ): Promise<ReleaseCapacityReservationIfUnchangedResult> {
@@ -900,6 +989,11 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       return check;
     }
     const held = check.held;
+    // The check awaited the attempt read; a refresh may have landed meanwhile.
+    const current = this.inMemoryReservationsById.get(held.id);
+    if (current === undefined || current.held !== true || current.reservedAtIso !== held.reservedAtIso) {
+      return { outcome: 'changed' };
+    }
     this.inMemoryReservationsById.set(
       held.id,
       normalizeReservationRecord({ ...held, held: false, releasedAtIso: request.releasedAtIso }),

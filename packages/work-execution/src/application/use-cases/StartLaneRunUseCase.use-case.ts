@@ -87,7 +87,7 @@ export interface StartLaneRunDependencies {
   readonly capacity: LaneRunStartCapacityPort;
   readonly executionJournal: Pick<
     ExecutionJournalPort,
-    'listActiveReservations' | 'saveCapacityReservation' | 'releaseCapacityReservation' | 'appendStartIncomplete'
+    'listActiveReservations' | 'refreshCapacityReservationIfHeld' | 'releaseCapacityReservation' | 'appendStartIncomplete'
   >;
   readonly workspace: Pick<WorkspacePort, 'prepareLaneWorktree' | 'resolveBaseTip'>;
   readonly prepareBrief: PrepareBriefPackagePort;
@@ -442,13 +442,28 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // ORR1: a retry restarts the reaper grace window at the retry's own time,
       // so a reservation held since an earlier try is not released while this
       // retry is still preparing its worktree and brief.
-      const refreshed = { ...held, reservedAtIso: request.nowIso };
+      // The refresh is conditional under the reservations lock: a reservation
+      // reaped or re-granted since it was read is never re-held, and the start
+      // fails closed.
+      const refresh = deps.executionJournal.refreshCapacityReservationIfHeld;
+      if (refresh === undefined) {
+        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
+      }
+      let refreshedResult: Awaited<ReturnType<typeof refresh>>;
       try {
-        await deps.executionJournal.saveCapacityReservation(refreshed);
+        refreshedResult = await refresh.call(deps.executionJournal, {
+          attemptId: request.attemptId,
+          reservationId: held.id,
+          observedReservedAtIso: held.reservedAtIso,
+          refreshedAtIso: request.nowIso,
+        });
       } catch {
         return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
       }
-      held = refreshed;
+      if (refreshedResult.outcome !== 'refreshed') {
+        return await this.recordIncomplete(request, 'reserve', 'reservation-refresh-failed');
+      }
+      held = refreshedResult.reservation;
     }
     let hostName: string;
     let hostKind: 'opencode' | 'agy';

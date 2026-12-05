@@ -104,6 +104,11 @@ export interface ReleaseCapacityReservationIfUnchangedRequest {
   /** The moment the release is recorded. */
   readonly releasedAtIso: string;
   /**
+   * The `reservedAtIso` the caller read. When present, a held reservation
+   * whose `reservedAtIso` differs (a retry refreshed it) is `changed`.
+   */
+  readonly reservedAtIso?: string;
+  /**
    * Re-reads the attempt's current revision while the reservations lock is
    * held — the same in-lock callback shape as `checkBusyWorktree` in
    * `reserveCapacityAtomically`. It returns the attempt's current revision, or
@@ -120,6 +125,23 @@ export type ReleaseCapacityReservationIfUnchangedResult =
   | { readonly outcome: 'not-held' }
   | { readonly outcome: 'unknown'; readonly reason: 'unreadable' | 'attempt-unknown' | 'lock-timeout' }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' };
+
+/** A conditional refresh of one held reservation's `reservedAtIso` (a retry reusing it). */
+export interface RefreshCapacityReservationIfHeldRequest {
+  readonly attemptId: string;
+  /** The reservation the caller read. */
+  readonly reservationId: string;
+  /** The `reservedAtIso` the caller read; any other value is `changed`. */
+  readonly observedReservedAtIso: string;
+  /** The new `reservedAtIso`. */
+  readonly refreshedAtIso: string;
+}
+
+export type RefreshCapacityReservationIfHeldResult =
+  | { readonly outcome: 'refreshed'; readonly reservation: CapacityReservationRecord }
+  | { readonly outcome: 'changed' }
+  | { readonly outcome: 'not-held' }
+  | { readonly outcome: 'unknown'; readonly reason: 'unreadable' | 'lock-timeout' };
 
 export interface ExecutionJournalPort {
   /** Append one journal entry; the journal is append-only evidence. */
@@ -170,6 +192,18 @@ export interface ExecutionJournalPort {
   releaseCapacityReservationIfUnchanged?(
     request: ReleaseCapacityReservationIfUnchangedRequest,
   ): Promise<ReleaseCapacityReservationIfUnchangedResult>;
+
+  /**
+   * Under the reservations lock, set `reservedAtIso` of the attempt's held
+   * reservation only while it is still held with the same id and the same
+   * observed `reservedAtIso`; otherwise nothing is written. Never an upsert:
+   * a reservation released or re-granted in between is `changed` or
+   * `not-held` and is not re-held. An absent implementation is a refusal for
+   * the caller to fail closed on.
+   */
+  refreshCapacityReservationIfHeld?(
+    request: RefreshCapacityReservationIfHeldRequest,
+  ): Promise<RefreshCapacityReservationIfHeldResult>;
 
   /**
    * Append one closed-code start-incomplete fact. A fact the domain parser

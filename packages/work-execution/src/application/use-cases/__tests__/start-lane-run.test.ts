@@ -37,6 +37,7 @@ import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-ca
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../CancelPreparedAttemptUseCase.use-case.js';
 import { StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
+import { ReapOrphanReservationsUseCase } from '../ReapOrphanReservationsUseCase.use-case.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
@@ -1118,6 +1119,139 @@ describe('StartLaneRunUseCase', () => {
     expect(after?.id).toBe(before?.id);
     expect(after?.reservedAtIso).toBe(retryAt);
     expect(harness.capacityCalls).toHaveLength(1);
+  });
+
+  describe('ORR1 reaper and retry race', () => {
+    const GRACE_MS = 5 * 60_000;
+
+    function reaperOver(harness: ReturnType<typeof makeHarness>): ReapOrphanReservationsUseCase {
+      let counter = 0;
+      return new ReapOrphanReservationsUseCase({
+        executionJournal: harness.executionJournal,
+        runRepo: { list: async () => [] },
+        runJournal: {
+          append: async (entry) => ({ outcome: 'appended' as const, entry }),
+          listForRun: async () => [],
+        },
+        attemptRepo: { findAttemptById: (id: string) => harness.attemptRepoStore.findAttemptById(id) },
+        newUlid: () => {
+          counter += 1;
+          return `01JB${'0'.repeat(18)}${String(counter).padStart(4, '0')}`;
+        },
+      });
+    }
+
+    async function crashedStart(harness: ReturnType<typeof makeHarness>): Promise<void> {
+      harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+      const first = await harness.useCase.startLaneRun(requestFixture());
+      expect(first).toMatchObject({ outcome: 'incomplete', step: 'worktree' });
+    }
+
+    async function heldReservations(harness: ReturnType<typeof makeHarness>) {
+      return await harness.executionJournal.listActiveReservations();
+    }
+
+    it('reap then retry: the reaper releases the stale reservation and the retry re-reserves cleanly', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      const retryAt = '2026-10-27T11:00:00.000Z';
+      const reaped = await reaperOver(harness).reapOrphanReservations({
+        dryRun: false,
+        nowIso: retryAt,
+        releaseUnstartedNoAttempt: true,
+      });
+      expect(reaped).toMatchObject({ outcome: 'reaped' });
+      expect(await heldReservations(harness)).toHaveLength(0);
+
+      const retry = await harness.useCase.startLaneRun(requestFixture({ nowIso: retryAt }));
+      expect(retry).toMatchObject({ outcome: 'started' });
+      expect(harness.capacityCalls).toHaveLength(2);
+      expect(await heldReservations(harness)).toHaveLength(1);
+    });
+
+    it('retry then reap: the refreshed reservation is within grace and survives the pass', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      const retryAt = '2026-10-27T11:00:00.000Z';
+      harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+      const retry = await harness.useCase.startLaneRun(requestFixture({ nowIso: retryAt }));
+      expect(retry).toMatchObject({ outcome: 'incomplete', step: 'worktree' });
+
+      const reaped = await reaperOver(harness).reapOrphanReservations({
+        dryRun: false,
+        nowIso: '2026-10-27T11:01:00.000Z',
+        releaseUnstartedNoAttempt: true,
+      });
+      expect(reaped).toMatchObject({ outcome: 'reaped', released: [] });
+      expect(await heldReservations(harness)).toHaveLength(1);
+    });
+
+    it('a release fenced on the pre-retry timestamp is refused once the retry refreshed the reservation', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      const [before] = await heldReservations(harness);
+      harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+      await harness.useCase.startLaneRun(requestFixture({ nowIso: '2026-10-27T11:00:00.000Z' }));
+      const released = await harness.executionJournal.releaseCapacityReservationIfUnchanged!({
+        attemptId: ATTEMPT_ID,
+        reservationId: before!.id,
+        attemptRevision: null,
+        releasedAtIso: '2026-10-27T11:00:01.000Z',
+        reservedAtIso: before!.reservedAtIso,
+        readAttemptRevision: async () => null,
+      });
+      expect(released).toEqual({ outcome: 'changed' });
+      expect(await heldReservations(harness)).toHaveLength(1);
+    });
+
+    it('the grace boundary: exactly graceMs old is released, one millisecond younger is not', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      const reservedMs = Date.parse(NOW);
+      const younger = await reaperOver(harness).reapOrphanReservations({
+        dryRun: false,
+        nowIso: new Date(reservedMs + GRACE_MS - 1).toISOString(),
+        releaseUnstartedNoAttempt: true,
+      });
+      expect(younger).toMatchObject({ outcome: 'reaped', released: [] });
+      expect(await heldReservations(harness)).toHaveLength(1);
+
+      const exact = await reaperOver(harness).reapOrphanReservations({
+        dryRun: false,
+        nowIso: new Date(reservedMs + GRACE_MS).toISOString(),
+        releaseUnstartedNoAttempt: true,
+      });
+      expect(exact).toMatchObject({ outcome: 'reaped' });
+      expect(await heldReservations(harness)).toHaveLength(0);
+    });
+
+    it('a refresh that throws fails closed as incomplete at reserve and runs nothing further', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      vi.spyOn(harness.executionJournal, 'refreshCapacityReservationIfHeld').mockRejectedValueOnce(new Error('boom'));
+      const result = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+      expect(result).toEqual({
+        outcome: 'incomplete',
+        runId: RUN_ID,
+        attemptId: ATTEMPT_ID,
+        step: 'reserve',
+        reason: 'reservation-refresh-failed',
+      });
+      expect(harness.worktreeCalls).toHaveLength(1);
+    });
+
+    it('a reservation reaped between the read and the refresh is not re-held: the start fails closed', async () => {
+      const harness = makeHarness();
+      await crashedStart(harness);
+      const real = harness.executionJournal.refreshCapacityReservationIfHeld!.bind(harness.executionJournal);
+      vi.spyOn(harness.executionJournal, 'refreshCapacityReservationIfHeld').mockImplementationOnce(async (request) => {
+        await harness.executionJournal.releaseCapacityReservation(ATTEMPT_ID, LATER);
+        return await real(request);
+      });
+      const result = await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }));
+      expect(result).toMatchObject({ outcome: 'incomplete', step: 'reserve', reason: 'reservation-refresh-failed' });
+      expect(await heldReservations(harness)).toHaveLength(0);
+    });
   });
 
   it('test 4c: a brief rejection classified acceptance-spec-shell maps to brief-acceptance-spec-shell', async () => {

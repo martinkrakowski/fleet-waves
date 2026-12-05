@@ -594,6 +594,8 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
           reservationId: orphan.reservationId,
           attemptRevision,
           releasedAtIso: nowIso,
+          // Fence on the timestamp this pass classified: a retry that refreshed it is not an orphan.
+          ...(orphan.reservedAtIso === '' ? {} : { reservedAtIso: orphan.reservedAtIso }),
           // A failed or timed-out re-read, an `undefined` attempt and an invalid revision
           // throw out of here: the fenced release answers them as `attempt-unknown`.
           readAttemptRevision: async () => {
