@@ -656,6 +656,22 @@ describe('ReapOrphanReservationsUseCase', () => {
     }
   });
 
+  it('records a present attempt with an invalid revision as ambiguous without calling the fenced release', async () => {
+    for (const revision of ['3', -1, 1.5, null, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+      const harness = orphanHarness({
+        attempts: new Map([['att-1', attemptRecord('att-1', { revision: revision as never })]]),
+        releaseImpl: async () => ({ outcome: 'refused' }),
+      });
+      const result = await run(harness, { dryRun: false, nowIso: NOW });
+      expect(result.outcome, String(revision)).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(harness.releaseCalls, String(revision)).toHaveLength(0);
+      expect(result.released, String(revision)).toEqual([]);
+      expect(result.failed, String(revision)).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'ambiguous' }]);
+      expect(harness.journalEntries[1]?.outcome, String(revision)).toBe('ambiguous');
+    }
+  });
+
   it('does not starve a 65th orphan: 64 attempts without a revision release, the next sweep takes the rest', async () => {
     const total = 65;
     const held = new Map<string, CapacityReservationRecord>();

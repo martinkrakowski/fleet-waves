@@ -584,13 +584,15 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
 
     // `null` is the attempt read as absent (a start that crashed before it wrote the attempt).
     const attemptRead = attemptsById.get(orphan.attemptId);
-    const attempt = typeof attemptRead === 'object' && attemptRead !== null ? (attemptRead as { readonly revision?: number }) : null;
     const release = await callStore(
-      () =>
-        this.deps.executionJournal.releaseCapacityReservationIfUnchanged!({
+      async () => {
+        // A present attempt whose revision is invalid never reaches the adapter, whose request
+        // validation would answer `refused`: the throw here records it as ambiguous instead.
+        const attemptRevision = revisionOf(attemptRead as { readonly revision?: unknown } | null | undefined);
+        return this.deps.executionJournal.releaseCapacityReservationIfUnchanged!({
           attemptId: orphan.attemptId,
           reservationId: orphan.reservationId,
-          attemptRevision: attempt === null ? null : (attempt.revision ?? 0),
+          attemptRevision,
           releasedAtIso: nowIso,
           // A failed or timed-out re-read, an `undefined` attempt and an invalid revision
           // throw out of here: the fenced release answers them as `attempt-unknown`.
@@ -598,7 +600,8 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
             const fresh = await withBudget(this.deps.attemptRepo.findAttemptById(orphan.attemptId), timeoutMs);
             return revisionOf(fresh);
           },
-        }),
+        });
+      },
       timeoutMs,
     );
 
