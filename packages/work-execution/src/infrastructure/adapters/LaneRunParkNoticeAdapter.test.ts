@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  AttentionItemRepositoryAdapter,
+  ClearAttentionItemUseCase,
+  RecordAttentionItemUseCase,
+} from '@fleet/operator-coordination';
+
 import { LaneRunParkNoticeAdapter } from './LaneRunParkNoticeAdapter.adapter.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 
@@ -381,6 +387,346 @@ describe('LaneRunParkNoticeAdapter', () => {
         }),
       });
       expect(await thrown.findParkQuestion({ key: REQUEST.key })).toEqual({ outcome: 'unavailable' });
+    });
+  });
+
+  describe('recordPremergeWaitAttention', () => {
+    const PREFIX = 'abc123abc123';
+    const HEAD_A = PREFIX + '0'.repeat(28);
+    /** Shares HEAD_A's 12-hex prefix; only the full 40-hex sha tells them apart. */
+    const HEAD_A2 = PREFIX + '1'.repeat(28);
+    const HEAD_B = 'def456def456' + '2'.repeat(28);
+    const HEAD_C = '0f1e2d3c4b5a' + '3'.repeat(28);
+    const WAIT = { projectId: 'proj-1', workOrderId: 'wo-7', runId: 'run-42', prNumber: 12, headSha: HEAD_A } as const;
+    const CLEAR = { projectId: 'proj-1', runId: 'run-42' } as const;
+
+    const summaryOf = (headSha: string, ordinal: number, pr = '#12'): string =>
+      `The conductor is waiting on run-42 (PR ${pr}) at pre-merge pending at head ${headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run run-42 --yes\` (wait ${ordinal}).`;
+
+    /** Real coordination use cases over one shared store: what two conductor processes share. */
+    function sharedStore() {
+      const itemRepo = new AttentionItemRepositoryAdapter();
+      let tick = 0;
+      const clock = { nowIso: () => new Date(Date.UTC(2026, 11, 5, 10, 0, tick++)).toISOString() };
+      let ids = 0;
+      const record = new RecordAttentionItemUseCase({ itemRepo, clock, ids: { newItemId: () => `att-${++ids}` } });
+      const clear = new ClearAttentionItemUseCase({ itemRepo, clock });
+      const save = vi.spyOn(itemRepo, 'save');
+      return {
+        save,
+        adapter: () =>
+          new LaneRunParkNoticeAdapter({
+            recordAttentionItem: (body, actor) => record.recordAttentionItem(body, actor),
+            clearAttentionItem: (request, via, actor) =>
+              clear.clearAttentionItem(
+                request as Parameters<typeof clear.clearAttentionItem>[0],
+                via as Parameters<typeof clear.clearAttentionItem>[1],
+                actor,
+              ),
+          }),
+        items: () => itemRepo.list(),
+      };
+    }
+
+    it('refuses as not-configured when unbound', async () => {
+      const adapter = new LaneRunParkNoticeAdapter();
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'refused', reason: 'not-configured' });
+      expect(await new LaneRunParkNoticeAdapter({}).recordPremergeWaitAttention(WAIT)).toEqual({
+        outcome: 'refused',
+        reason: 'not-configured',
+      });
+    });
+
+    it('raises one fixed summary naming the run, PR number, full head and the attest command', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'recorded' });
+      expect(recordAttentionItem).toHaveBeenCalledWith(
+        {
+          projectId: 'proj-1',
+          kind: 'conductor-premerge-wait',
+          subject: { kind: 'run', ref: 'run-42' },
+          workOrderId: 'wo-7',
+          summary: summaryOf(HEAD_A, 1),
+        },
+        'conductor',
+      );
+      const summary = String((recordAttentionItem.mock.calls[0]?.[0] as { summary: string }).summary);
+      expect(summary).toContain('run-42');
+      expect(summary).toContain('#12');
+      expect(summary).toContain(HEAD_A);
+      expect(summary).toContain('`fleet-v2 conductor premerge attest --run run-42 --yes`');
+    });
+
+    it('names an unknown PR number as unknown', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      await adapter.recordPremergeWaitAttention({ ...WAIT, prNumber: null });
+      expect(recordAttentionItem.mock.calls[0]?.[0]).toMatchObject({ summary: summaryOf(HEAD_A, 1, 'unknown') });
+    });
+
+    it('refuses null, throwing-getter, and malformed requests with invalid-request without raising', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      const refused = { outcome: 'refused', reason: 'invalid-request' };
+      expect(await adapter.recordPremergeWaitAttention(null as never)).toEqual(refused);
+      expect(await adapter.recordPremergeWaitAttention(undefined as never)).toEqual(refused);
+
+      for (const field of ['projectId', 'workOrderId', 'runId', 'prNumber', 'headSha'] as const) {
+        const hostile = { ...WAIT };
+        Object.defineProperty(hostile, field, {
+          enumerable: true,
+          get: () => {
+            throw new Error('getter ran');
+          },
+        });
+        expect(await adapter.recordPremergeWaitAttention(hostile)).toEqual(refused);
+      }
+      const throwingProxy = new Proxy(
+        { ...WAIT },
+        {
+          getOwnPropertyDescriptor: () => {
+            throw new Error('trap ran');
+          },
+        },
+      );
+      expect(await adapter.recordPremergeWaitAttention(throwingProxy)).toEqual(refused);
+
+      for (const headSha of [HEAD_A.slice(0, 12), HEAD_A.slice(0, 39), HEAD_A + '0', HEAD_A.toUpperCase(), 'g'.repeat(40), '']) {
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha })).toEqual(refused);
+      }
+      for (const prNumber of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, '7', undefined]) {
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, prNumber } as never)).toEqual(refused);
+      }
+      for (const field of ['projectId', 'workOrderId', 'runId'] as const) {
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, [field]: '' })).toEqual(refused);
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, [field]: 7 } as never)).toEqual(refused);
+      }
+      expect(recordAttentionItem).not.toHaveBeenCalled();
+    });
+
+    it('refuses non-plain and inherited-field requests with invalid-request', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      const refused = { outcome: 'refused', reason: 'invalid-request' };
+      class WaitRequest {
+        readonly projectId = WAIT.projectId;
+        readonly workOrderId = WAIT.workOrderId;
+        readonly runId = WAIT.runId;
+        readonly prNumber = WAIT.prNumber;
+        readonly headSha = WAIT.headSha;
+      }
+      expect(await adapter.recordPremergeWaitAttention(new WaitRequest())).toEqual(refused);
+      expect(await adapter.recordPremergeWaitAttention(Object.assign([], WAIT) as never)).toEqual(refused);
+      expect(await adapter.recordPremergeWaitAttention(Object.create(WAIT) as never)).toEqual(refused);
+      expect(await adapter.recordPremergeWaitAttention(Object.create(null, { projectId: { value: 'proj-1' } }) as never)).toEqual(refused);
+      expect(await adapter.recordPremergeWaitAttention('run-42' as never)).toEqual(refused);
+      const nullPrototype = Object.assign(Object.create(null), WAIT);
+      expect(await adapter.recordPremergeWaitAttention(nullPrototype)).toEqual({ outcome: 'recorded' });
+      expect(recordAttentionItem).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps a refused delegate answer, unknown outcome, and a throw to refused unreadable', async () => {
+      const unreadable = { outcome: 'refused', reason: 'unreadable' };
+      for (const answer of [{ outcome: 'refused', code: 'request', reason: 'bad' }, null, undefined, 'raised', { outcome: 'mystery' }, {}]) {
+        const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => answer) });
+        expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual(unreadable);
+      }
+      const thrown = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => {
+          throw new Error('store down');
+        }),
+      });
+      expect(await thrown.recordPremergeWaitAttention(WAIT)).toEqual(unreadable);
+      const syncThrow = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn((_body: unknown, _actor: string): Promise<unknown> => {
+          throw new Error('sync');
+        }),
+      });
+      expect(await syncThrow.recordPremergeWaitAttention(WAIT)).toEqual(unreadable);
+    });
+
+    it('maps refreshed to exists and raised/reopened to recorded', async () => {
+      const refreshed = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => ({ outcome: 'refreshed', item: {}, revision: 2 })),
+      });
+      expect(await refreshed.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      for (const outcome of ['raised', 'reopened']) {
+        const adapter = new LaneRunParkNoticeAdapter({
+          recordAttentionItem: vi.fn(async (_body: unknown, _actor: string) => ({ outcome, item: {}, revision: 2 })),
+        });
+        expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'recorded' });
+      }
+    });
+
+    it('raises through the real attention use case, and a second instance at the same head writes nothing', async () => {
+      const store = sharedStore();
+      expect(await store.adapter().recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'recorded' });
+      expect(store.save).toHaveBeenCalledTimes(1);
+      store.save.mockClear();
+
+      expect(await store.adapter().recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      const items = await store.items();
+      expect(items).toHaveLength(1);
+      expect(items[0]?.item).toMatchObject({ kind: 'conductor-premerge-wait', state: 'open', summary: summaryOf(HEAD_A, 1) });
+    });
+
+    it('does not reopen an owner-cleared item at the same head, in either instance', async () => {
+      const store = sharedStore();
+      const first = store.adapter();
+      await first.recordPremergeWaitAttention(WAIT);
+      expect(await first.clearPremergeWaitAttention(CLEAR)).toEqual({ outcome: 'recorded' });
+      store.save.mockClear();
+
+      expect(await first.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(await store.adapter().recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item.state).toBe('cleared');
+    });
+
+    it('raises a new head as the next occurrence, reopening a cleared item, from the same or a second instance', async () => {
+      const store = sharedStore();
+      const first = store.adapter();
+      await first.recordPremergeWaitAttention(WAIT);
+      expect(await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B })).toEqual({ outcome: 'exists' });
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_B, 2) });
+
+      await first.clearPremergeWaitAttention(CLEAR);
+      expect(await first.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_C })).toEqual({ outcome: 'recorded' });
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_C, 3) });
+
+      // A second instance has no memory of the heads, so its first sight of a
+      // new head names the next ordinal after the stored one instead of being
+      // taken for an older raise.
+      const restarted = store.adapter();
+      expect(await restarted.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'open', summary: summaryOf(HEAD_A2, 4) });
+      expect(await restarted.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
+      expect((await store.items())).toHaveLength(1);
+    });
+
+    it('keeps the PR number of the first raise for the whole (run, head) occurrence', async () => {
+      const store = sharedStore();
+      const adapter = store.adapter();
+      await adapter.recordPremergeWaitAttention({ ...WAIT, prNumber: null });
+      await adapter.clearPremergeWaitAttention(CLEAR);
+      store.save.mockClear();
+      // The caller passes the record's number for the occurrence: a repeat with
+      // the same input is identical and writes nothing, even once cleared.
+      expect(await store.adapter().recordPremergeWaitAttention({ ...WAIT, prNumber: null })).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_A, 1, 'unknown') });
+    });
+
+    it('guards A -> B -> A: a head the run left never refreshes or reopens the newer item', async () => {
+      const store = sharedStore();
+      const adapter = store.adapter();
+      await adapter.recordPremergeWaitAttention(WAIT);
+      await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_B });
+      await adapter.clearPremergeWaitAttention(CLEAR);
+      store.save.mockClear();
+
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_B, 2) });
+    });
+
+    it('keys on the full 40-hex head: A, A2 sharing a 12-hex prefix, then A again keeps its first ordinal', async () => {
+      const store = sharedStore();
+      const adapter = store.adapter();
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'recorded' });
+      expect((await store.items())[0]?.item.summary).toBe(summaryOf(HEAD_A, 1));
+      expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
+      expect((await store.items())[0]?.item.summary).toBe(summaryOf(HEAD_A2, 2));
+      await adapter.clearPremergeWaitAttention(CLEAR);
+      store.save.mockClear();
+
+      // Repeating A keeps ordinal 1 (below A2's 2): no new ordinal, no reopen.
+      expect(await adapter.recordPremergeWaitAttention(WAIT)).toEqual({ outcome: 'exists' });
+      expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha: HEAD_A2 })).toEqual({ outcome: 'exists' });
+      expect(store.save).not.toHaveBeenCalled();
+      expect((await store.items())[0]?.item).toMatchObject({ state: 'cleared', summary: summaryOf(HEAD_A2, 2) });
+    });
+
+    it('bounds the ordinal memory without throwing', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      for (let index = 0; index < 300; index += 1) {
+        await adapter.recordPremergeWaitAttention({ ...WAIT, runId: `run-${index}` });
+      }
+      for (let index = 0; index < 80; index += 1) {
+        const headSha = index.toString(16).padStart(12, '0') + '4'.repeat(28);
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, headSha })).toEqual({ outcome: 'recorded' });
+      }
+      expect(recordAttentionItem).toHaveBeenCalledTimes(380);
+    });
+  });
+
+  describe('clearPremergeWaitAttention', () => {
+    const CLEAR = { projectId: 'proj-1', runId: 'run-42' } as const;
+
+    it('refuses as not-configured when the clear delegate is unbound', async () => {
+      expect(await new LaneRunParkNoticeAdapter().clearPremergeWaitAttention(CLEAR)).toEqual({
+        outcome: 'refused',
+        reason: 'not-configured',
+      });
+      expect(await new LaneRunParkNoticeAdapter({ recordAttentionItem: attentionDelegate() }).clearPremergeWaitAttention(CLEAR)).toEqual({
+        outcome: 'refused',
+        reason: 'not-configured',
+      });
+    });
+
+    it('refuses null, non-plain and malformed requests without clearing', async () => {
+      const clearAttentionItem = vi.fn(async (_request: unknown, _via: string, _actor: string) => ({ outcome: 'cleared' }));
+      const adapter = new LaneRunParkNoticeAdapter({ clearAttentionItem });
+      const refused = { outcome: 'refused', reason: 'invalid-request' };
+      expect(await adapter.clearPremergeWaitAttention(null as never)).toEqual(refused);
+      expect(await adapter.clearPremergeWaitAttention({ ...CLEAR, runId: '' })).toEqual(refused);
+      expect(await adapter.clearPremergeWaitAttention(Object.create(CLEAR) as never)).toEqual(refused);
+      const hostile = { ...CLEAR };
+      Object.defineProperty(hostile, 'projectId', {
+        enumerable: true,
+        get: () => {
+          throw new Error('getter ran');
+        },
+      });
+      expect(await adapter.clearPremergeWaitAttention(hostile)).toEqual(refused);
+      expect(clearAttentionItem).not.toHaveBeenCalled();
+    });
+
+    it('resolves the run item as the conductor via machine and maps the answer', async () => {
+      const clearAttentionItem = vi.fn(async (_request: unknown, _via: string, _actor: string) => ({ outcome: 'cleared' }));
+      const adapter = new LaneRunParkNoticeAdapter({ clearAttentionItem });
+      expect(await adapter.clearPremergeWaitAttention(CLEAR)).toEqual({ outcome: 'recorded' });
+      expect(clearAttentionItem).toHaveBeenCalledWith(
+        {
+          action: 'resolve',
+          projectId: 'proj-1',
+          kind: 'conductor-premerge-wait',
+          subject: { kind: 'run', ref: 'run-42' },
+          reason: 'resolved',
+        },
+        'machine',
+        'conductor',
+      );
+      for (const outcome of ['unchanged', 'not-found']) {
+        const quiet = new LaneRunParkNoticeAdapter({ clearAttentionItem: vi.fn(async () => ({ outcome })) });
+        expect(await quiet.clearPremergeWaitAttention(CLEAR)).toEqual({ outcome: 'exists' });
+      }
+    });
+
+    it('maps a refused, null, unknown or thrown delegate answer to refused unreadable', async () => {
+      for (const answer of [{ outcome: 'refused', code: 'request', reason: 'bad' }, null, { outcome: 'mystery' }]) {
+        const adapter = new LaneRunParkNoticeAdapter({ clearAttentionItem: vi.fn(async () => answer) });
+        expect(await adapter.clearPremergeWaitAttention(CLEAR)).toEqual({ outcome: 'refused', reason: 'unreadable' });
+      }
+      const thrown = new LaneRunParkNoticeAdapter({
+        clearAttentionItem: vi.fn(async () => {
+          throw new Error('store down');
+        }),
+      });
+      expect(await thrown.clearPremergeWaitAttention(CLEAR)).toEqual({ outcome: 'refused', reason: 'unreadable' });
     });
   });
 });

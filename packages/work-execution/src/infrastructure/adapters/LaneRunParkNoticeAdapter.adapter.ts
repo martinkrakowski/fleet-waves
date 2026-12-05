@@ -28,11 +28,14 @@ import type {
   LaneRunParkNoticeResult,
   LaneRunParkQuestionState,
   LaneRunParkRequest,
+  LaneRunPremergeWaitClearRequest,
+  LaneRunPremergeWaitRequest,
 } from '../../application/ports/out/LaneRunParkNoticePort.out-port.js';
 
 /** Supplier-side delegates; the composition root binds the real use cases. */
 export interface LaneRunParkNoticeDelegate {
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
+  readonly clearAttentionItem?: (request: unknown, via: string, actor: string) => Promise<unknown>;
   readonly askOwnerQuestion?: (request: unknown) => Promise<unknown>;
   readonly findOwnerQuestionByKey?: (request: {
     idempotencyKey: string;
@@ -41,6 +44,9 @@ export interface LaneRunParkNoticeDelegate {
 
 /** The attention kind every conductor park notice carries. */
 export const PARK_ATTENTION_KIND = 'conductor-park';
+
+/** The attention kind of the notice a Tier 2 run raises while it waits at `premerge-pending`. */
+export const PREMERGE_WAIT_ATTENTION_KIND = 'conductor-premerge-wait';
 
 /** The actor the conductor raises park notices as. */
 export const PARK_ACTOR = 'conductor';
@@ -56,6 +62,16 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
 
 /** The reason code that opens a one-way door question; every other reason is two-way. */
 const ONE_WAY_REASON = 'one-way-door';
+
+/** The exact head a premerge-wait notice names: 40 lowercase hex characters, never a prefix. */
+const HEAD_SHA_40 = /^[0-9a-f]{40}$/;
+
+/** Upper bound on a request id string; the attention store enforces its own, tighter shapes. */
+const WAIT_ID_MAX_CHARS = 256;
+
+/** Bounds the per-instance ordinal memory: runs remembered, and heads remembered per run. */
+const WAIT_ORDINAL_MAX_RUNS = 256;
+const WAIT_ORDINAL_MAX_HEADS = 64;
 
 /** Lowercase code shape a qualifier must match when present. */
 const QUALIFIER_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -141,6 +157,82 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+/** A plain object: prototype `Object.prototype` or `null`, never an array or a class instance. */
+function isStrictPlainObject(value: unknown): value is object {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** The own data property `key` of `source`; undefined for a missing key (an inherited one included) or an accessor. */
+function ownDataValue(source: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined) {
+    return undefined;
+  }
+  return descriptor.value;
+}
+
+function waitIdOf(value: unknown): string | null {
+  return typeof value === 'string' && value.length >= 1 && value.length <= WAIT_ID_MAX_CHARS ? value : null;
+}
+
+/** The request as validated own data, or null for anything else; never throws and never runs a getter. */
+function readPremergeWaitRequest(raw: unknown): LaneRunPremergeWaitRequest | null {
+  try {
+    if (!isStrictPlainObject(raw)) {
+      return null;
+    }
+    const projectId = waitIdOf(ownDataValue(raw, 'projectId'));
+    const workOrderId = waitIdOf(ownDataValue(raw, 'workOrderId'));
+    const runId = waitIdOf(ownDataValue(raw, 'runId'));
+    const prNumber = ownDataValue(raw, 'prNumber');
+    const headSha = ownDataValue(raw, 'headSha');
+    if (
+      projectId === null ||
+      workOrderId === null ||
+      runId === null ||
+      typeof headSha !== 'string' ||
+      !HEAD_SHA_40.test(headSha) ||
+      !(prNumber === null || (typeof prNumber === 'number' && Number.isSafeInteger(prNumber) && prNumber >= 1))
+    ) {
+      return null;
+    }
+    return { projectId, workOrderId, runId, prNumber, headSha };
+  } catch {
+    return null;
+  }
+}
+
+function readPremergeWaitClearRequest(raw: unknown): LaneRunPremergeWaitClearRequest | null {
+  try {
+    if (!isStrictPlainObject(raw)) {
+      return null;
+    }
+    const projectId = waitIdOf(ownDataValue(raw, 'projectId'));
+    const runId = waitIdOf(ownDataValue(raw, 'runId'));
+    return projectId === null || runId === null ? null : { projectId, runId };
+  } catch {
+    return null;
+  }
+}
+
+/** The head and ordinal the stored premerge-wait summary names, or null when the answer carries none. */
+function storedWaitOf(answer: Record<string, unknown>): { readonly headSha: string; readonly ordinal: number } | null {
+  const item = answer.item;
+  if (!isPlainObject(item) || typeof item.summary !== 'string') {
+    return null;
+  }
+  const head = / at head ([0-9a-f]{40}):/.exec(item.summary);
+  const ordinal = / \(wait (\d+)\)\.$/.exec(item.summary);
+  if (head === null || ordinal === null) {
+    return null;
+  }
+  return { headSha: head[1], ordinal: Number.parseInt(ordinal[1], 10) };
+}
+
 function questionIdOf(answer: unknown): string | undefined {
   if (isPlainObject(answer) && isPlainObject(answer.question) && typeof answer.question.questionId === 'string') {
     return answer.question.questionId;
@@ -170,8 +262,137 @@ function findingsBodyBlock(findings: readonly LaneRunParkFindingView[] | undefin
   return '\n' + lines.join('\n');
 }
 
+/** The wait ordinals this instance assigned to one run, per full head sha in first-seen order. */
+interface RunWaitOrdinals {
+  highest: number;
+  readonly heads: Map<string, number>;
+}
+
 export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
+  /**
+   * Per run, the ordinal first assigned to each full head sha. The summary
+   * names it as ` (wait N).`, so the attention store can tell a head the run
+   * already left (`A -> B -> A`) from a new one: a lower ordinal never
+   * refreshes or reopens a newer item. Keyed on the full 40-hex head only. The
+   * memory lives as long as the instance; a head this instance has not seen
+   * takes the next ordinal after the stored item's (see below).
+   */
+  private readonly waitOrdinals = new Map<string, RunWaitOrdinals>();
+
   constructor(private readonly delegate?: LaneRunParkNoticeDelegate) {}
+
+  /** The ordinal held for the head, first assigning the next one; `above` forces it past a stored ordinal. */
+  private waitOrdinalOf(runKey: string, headSha: string, above?: number): number {
+    let run = this.waitOrdinals.get(runKey);
+    if (run === undefined) {
+      run = { highest: 0, heads: new Map() };
+      this.waitOrdinals.set(runKey, run);
+      if (this.waitOrdinals.size > WAIT_ORDINAL_MAX_RUNS) {
+        const oldest = this.waitOrdinals.keys().next().value;
+        if (oldest !== undefined) {
+          this.waitOrdinals.delete(oldest);
+        }
+      }
+    }
+    const known = run.heads.get(headSha);
+    if (known !== undefined && above === undefined) {
+      return known;
+    }
+    const ordinal = Math.max(run.highest + 1, above === undefined ? 0 : above + 1);
+    run.highest = ordinal;
+    run.heads.set(headSha, ordinal);
+    if (run.heads.size > WAIT_ORDINAL_MAX_HEADS) {
+      const oldest = run.heads.keys().next().value;
+      if (oldest !== undefined && oldest !== headSha) {
+        run.heads.delete(oldest);
+      }
+    }
+    return ordinal;
+  }
+
+  async recordPremergeWaitAttention(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult> {
+    const recordAttentionItem = this.delegate?.recordAttentionItem;
+    if (!recordAttentionItem) {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    const wait = readPremergeWaitRequest(request);
+    if (wait === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const runKey = `${wait.projectId}\u0000${wait.runId}`;
+    const pr = wait.prNumber === null ? 'unknown' : `#${wait.prNumber}`;
+    const summaryAt = (ordinal: number): string =>
+      `The conductor is waiting on ${wait.runId} (PR ${pr}) at pre-merge pending at head ${wait.headSha}: it needs an independent pre-merge review receipt at that head, then \`fleet-v2 conductor premerge attest --run ${wait.runId} --yes\` (wait ${ordinal}).`;
+    try {
+      const seenBefore = this.waitOrdinals.get(runKey)?.heads.has(wait.headSha) === true;
+      let ordinal = this.waitOrdinalOf(runKey, wait.headSha);
+      // At most one retry. An item another instance stored for a different head
+      // answers `refreshed` with its own head and ordinal when ours is not
+      // higher; a head this instance has never seen is taken as newer, so the
+      // retry names the next ordinal after the stored one. A head this
+      // instance did see keeps its first ordinal and writes nothing.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const answer = await recordAttentionItem(
+          {
+            projectId: wait.projectId,
+            kind: PREMERGE_WAIT_ATTENTION_KIND,
+            subject: { kind: 'run', ref: wait.runId },
+            workOrderId: wait.workOrderId,
+            summary: summaryAt(ordinal),
+          },
+          PARK_ACTOR,
+        );
+        if (isPlainObject(answer) && answer.outcome === 'refreshed') {
+          const stored = storedWaitOf(answer);
+          if (attempt === 0 && !seenBefore && stored !== null && stored.headSha !== wait.headSha && stored.ordinal >= ordinal) {
+            ordinal = this.waitOrdinalOf(runKey, wait.headSha, stored.ordinal);
+            continue;
+          }
+          return { outcome: 'exists' };
+        }
+        if (isPlainObject(answer) && (answer.outcome === 'raised' || answer.outcome === 'reopened')) {
+          return { outcome: 'recorded' };
+        }
+        return { outcome: 'refused', reason: 'unreadable' };
+      }
+      return { outcome: 'exists' };
+    } catch {
+      return { outcome: 'refused', reason: 'unreadable' };
+    }
+  }
+
+  async clearPremergeWaitAttention(request: LaneRunPremergeWaitClearRequest): Promise<LaneRunParkNoticeResult> {
+    const clearAttentionItem = this.delegate?.clearAttentionItem;
+    if (!clearAttentionItem) {
+      return { outcome: 'refused', reason: 'not-configured' };
+    }
+    const clear = readPremergeWaitClearRequest(request);
+    if (clear === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    try {
+      const answer = await clearAttentionItem(
+        {
+          action: 'resolve',
+          projectId: clear.projectId,
+          kind: PREMERGE_WAIT_ATTENTION_KIND,
+          subject: { kind: 'run', ref: clear.runId },
+          reason: 'resolved',
+        },
+        'machine',
+        PARK_ACTOR,
+      );
+      if (isPlainObject(answer) && answer.outcome === 'cleared') {
+        return { outcome: 'recorded' };
+      }
+      if (isPlainObject(answer) && (answer.outcome === 'unchanged' || answer.outcome === 'not-found')) {
+        return { outcome: 'exists' };
+      }
+      return { outcome: 'refused', reason: 'unreadable' };
+    } catch {
+      return { outcome: 'refused', reason: 'unreadable' };
+    }
+  }
 
   async recordParkAttention(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult> {
     const recordAttentionItem = this.delegate?.recordAttentionItem;
