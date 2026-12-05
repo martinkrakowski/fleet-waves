@@ -238,9 +238,11 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
     { timeout: 30000 },
     async () => {
       // On TERM this forwarder execs `sleep 30` in place: the pid survives
-      // with a different argv, which is exactly what a reused pid looks like
-      // between a match and a later signal. The script matches the argv and
-      // signals in one pkill call, so the KILL fallback leaves this pid alone.
+      // with a different argv, as a reused pid would. This pins the re-match
+      // before the KILL fallback (the script re-scans the argv, restricted to
+      // this user, and signals in the same pkill call, never from a pid list
+      // saved earlier). It cannot reach the microsecond window inside pkill
+      // itself between its scan and its signal; that one is not testable.
       const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\nwhile :; do sleep 1; done");
       const b = await forwarder('dirB', 'sleep 30');
       const result = await runStop(['stop', a.dir]);

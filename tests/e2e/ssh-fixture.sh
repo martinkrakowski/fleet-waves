@@ -51,18 +51,25 @@ if [ "$cmd" = stop ]; then
   # kill would leave one). A pid whose argv no longer matches (for example one
   # that exec'd something else) is never signaled. The pattern's `[s]sh` keeps
   # it from matching a command line that merely carries the pattern.
+  # The signal is also restricted to this user (-U): the forwarders are always
+  # this user's own processes, so an unrelated process of another user that
+  # inherited a recycled pid is never a candidate. What is left is the
+  # scan-then-signal step inside pkill itself, a window of microseconds in
+  # which a candidate would also have to carry this fixture's unique config
+  # path in its argv; no shell-level check can narrow that further.
   # TERM first, then a bounded wait, then KILL for anything that survives.
   if command -v pkill >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
     config_re=$(printf '%s' "$d/home/.ssh/config" | sed 's/[][\.*^$+?(){}|]/\\&/g')
     forwarder_re="[s]sh.*( -F ${config_re}( .*)? -N .*fleet-e2e| -N( .*)? -F ${config_re} .*fleet-e2e)"
-    pkill -TERM -f -- "$forwarder_re" 2>/dev/null || true
+    uid=$(id -u)
+    pkill -TERM -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
     i=0
     while [ "$i" -lt 20 ]; do
-      pgrep -f -- "$forwarder_re" >/dev/null 2>&1 || break
+      pgrep -U "$uid" -f -- "$forwarder_re" >/dev/null 2>&1 || break
       sleep 0.1
       i=$((i + 1))
     done
-    pkill -KILL -f -- "$forwarder_re" 2>/dev/null || true
+    pkill -KILL -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
   fi
   pidfile="$d/sshd.pid"
   if [ -f "$pidfile" ]; then
