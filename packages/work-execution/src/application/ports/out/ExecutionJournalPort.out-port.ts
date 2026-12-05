@@ -99,16 +99,17 @@ export interface ReleaseCapacityReservationIfUnchangedRequest {
   readonly attemptId: string;
   /** The reservation the caller read; another held reservation is `changed`. */
   readonly reservationId: string;
-  /** The attempt revision the caller read (`record.revision ?? 0`). */
-  readonly attemptRevision: number;
+  /** The attempt revision the caller read (`record.revision ?? 0`), or `null` when the caller read the attempt as absent. */
+  readonly attemptRevision: number | null;
   /** The moment the release is recorded. */
   readonly releasedAtIso: string;
   /**
    * Re-reads the attempt's current revision while the reservations lock is
    * held — the same in-lock callback shape as `checkBusyWorktree` in
    * `reserveCapacityAtomically`. It returns the attempt's current revision, or
-   * null when the attempt cannot be read. It is required: without it the
-   * attempt side of the fence cannot be checked.
+   * null when the attempt is known to be absent, and throws when the attempt
+   * cannot be read (the release is then `attempt-unknown`). It is required:
+   * without it the attempt side of the fence cannot be checked.
    */
   readonly readAttemptRevision: () => Promise<number | null>;
 }

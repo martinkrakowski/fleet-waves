@@ -49,6 +49,7 @@ function classify(
     attemptsById?: Map<string, { state: string } | null | 'unreadable'>;
     nowIso?: string;
     graceMs?: number;
+    releaseUnstartedNoAttempt?: boolean;
   } = {},
 ): OrphanReservationClassificationResult {
   return classifyOrphanReservations({
@@ -58,7 +59,21 @@ function classify(
     attemptsById: options.attemptsById ?? new Map(),
     nowIso: options.nowIso ?? NOW,
     graceMs: options.graceMs ?? GRACE_MS,
+    ...(options.releaseUnstartedNoAttempt === undefined ? {} : { releaseUnstartedNoAttempt: options.releaseUnstartedNoAttempt }),
   });
+}
+
+/** An input record that is valid except for the fields the caller overrides. */
+function inputWith(overrides: Record<string, unknown>): never {
+  return {
+    reservations: [reservation({ id: 'res-ok', reservedAtIso: '2026-11-16T10:00:00.000Z' })],
+    runs: [],
+    runStates: new Map(),
+    attemptsById: new Map(),
+    nowIso: NOW,
+    graceMs: GRACE_MS,
+    ...overrides,
+  } as never;
 }
 
 function ids(list: readonly ClassifiedOrphanReservation[]): string[] {
@@ -306,8 +321,9 @@ describe('classifyOrphanReservations', () => {
   it('handles hostile inputs and malformed reservations without throwing: a revoked Proxy where an array is declared', () => {
     const { proxy, revoke } = Proxy.revocable([reservation({ id: 'res-revoked' })], {});
     revoke();
-    // `Array.isArray` on a revoked Proxy throws; the classifier must read it
-    // as a non-array (no classifications, no throw) instead of escaping.
+    // `Array.isArray` on a revoked Proxy throws; the classifier must not
+    // escape and must not read it as "no reservations": the read failed, so
+    // it is one malformed-reservation unknown entry and nothing is released.
     const result = classifyOrphanReservations({
       reservations: proxy as unknown as readonly unknown[],
       runs: [],
@@ -319,7 +335,9 @@ describe('classifyOrphanReservations', () => {
     expect(result.orphans).toHaveLength(0);
     expect(result.reportOnly).toHaveLength(0);
     expect(result.skipped).toHaveLength(0);
-    expect(result.unknown).toHaveLength(0);
+    expect(result.unknown.map((entry) => [entry.reservationId, entry.reason])).toEqual([
+      ['malformed-reservations', 'malformed-reservation'],
+    ]);
     // The same revoked Proxy where the runs are declared is read the same way.
     const runsResult = classifyOrphanReservations({
       reservations: [reservation({ id: 'res-ok' })],
@@ -781,5 +799,311 @@ describe('classifyOrphanReservations', () => {
       expect(result.unknown.map((entry) => entry.reason)).toEqual(['attempt-unreadable']);
       expect(result.reportOnly).toHaveLength(0);
     });
+  });
+});
+
+describe('classifyOrphanReservations releaseUnstartedNoAttempt', () => {
+  const STALE = '2026-11-16T10:00:00.000Z';
+
+  it('releases an unlisted reservation whose attempt is absent past the grace as an orphan no-run-no-attempt when releaseUnstartedNoAttempt is true', () => {
+    // Both an explicit `null` and a gap in the attempts map read as an absent attempt.
+    for (const attemptsById of [new Map([['att-1', null]]), new Map()]) {
+      const result = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], {
+        attemptsById,
+        releaseUnstartedNoAttempt: true,
+      });
+      expect(result.orphans).toEqual([
+        {
+          reservationId: 'res-a',
+          attemptId: 'att-1',
+          classification: 'orphan',
+          reason: 'no-run-no-attempt',
+          workOrderId: 'wo-1',
+          hostName: null,
+          slotIndex: 0,
+          reservedAtIso: STALE,
+        },
+      ]);
+      expect(result.reportOnly).toEqual([]);
+      expect(result.skipped).toEqual([]);
+      expect(result.unknown).toEqual([]);
+    }
+  });
+
+  it('keeps unlisted no-attempt reservations in reportOnly when releaseUnstartedNoAttempt is false or omitted', () => {
+    for (const releaseUnstartedNoAttempt of [false, undefined]) {
+      const result = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], { releaseUnstartedNoAttempt });
+      expect(result.orphans).toEqual([]);
+      expect(result.reportOnly.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-a', 'no-run-unstarted']]);
+    }
+    // Only the boolean `true` opts in: a truthy non-boolean does not.
+    for (const truthy of ['true', 1, {}, []]) {
+      const result = classifyOrphanReservations(inputWith({ releaseUnstartedNoAttempt: truthy }));
+      expect(result.orphans, String(truthy)).toEqual([]);
+      expect(result.reportOnly.map((entry) => entry.reason), String(truthy)).toEqual(['no-run-unstarted']);
+    }
+  });
+
+  it('keeps no-attempt reservations younger than the grace window in skipped with within-grace', () => {
+    for (const reservedAtIso of ['2026-11-16T11:58:00.000Z', 'not-a-time']) {
+      const result = classify([reservation({ id: 'res-a', reservedAtIso })], [], { releaseUnstartedNoAttempt: true });
+      expect(result.orphans, reservedAtIso).toEqual([]);
+      expect(result.reportOnly, reservedAtIso).toEqual([]);
+      expect(result.skipped.map((entry) => [entry.reservationId, entry.reason]), reservedAtIso).toEqual([['res-a', 'within-grace']]);
+    }
+    // A non-finite or negative graceMs puts everything within grace, flag or not.
+    const noGrace = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], { graceMs: -1, releaseUnstartedNoAttempt: true });
+    expect(noGrace.orphans).toEqual([]);
+    expect(noGrace.skipped.map((entry) => entry.reason)).toEqual(['within-grace']);
+  });
+
+  it('keeps intent-recorded reservations in reportOnly even when releaseUnstartedNoAttempt is true', () => {
+    const result = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], {
+      attemptsById: new Map([['att-1', { state: 'intent-recorded' }]]),
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(result.orphans).toEqual([]);
+    expect(result.reportOnly.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-a', 'no-run-unstarted']]);
+  });
+
+  it('keeps a live attempt in skipped with attempt-live and an unreadable attempt unknown even when releaseUnstartedNoAttempt is true', () => {
+    const live = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], {
+      attemptsById: new Map([['att-1', { state: 'running' }]]),
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(live.orphans).toEqual([]);
+    expect(live.skipped.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-a', 'attempt-live']]);
+
+    const unreadable = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [], {
+      attemptsById: new Map([['att-1', 'unreadable']]),
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(unreadable.orphans).toEqual([]);
+    expect(unreadable.unknown.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-a', 'attempt-unreadable']]);
+  });
+
+  it('never releases unlisted no-attempt reservations when run listings are incomplete', () => {
+    const holey: unknown[] = new Array(2);
+    holey[0] = 'other';
+    const tooManyIds = Array.from({ length: MAX_ORPHAN_RESERVATION_SCAN + 1 }, (_, index) => `other-${index}`);
+    const tooManyRuns: unknown[] = Array.from({ length: MAX_RUN_SCAN + 1 }, (_, index) => run(`run-${index}`, [`other-${index}`]));
+    const revoked = Proxy.revocable(['att-1'], {});
+    revoked.revoke();
+    const incomplete: readonly (readonly [string, unknown])[] = [
+      ['runs is not an array', 'nope'],
+      ['runs is null', null],
+      ['runs is a revoked Proxy', revoked.proxy],
+      ['runs exceeds the scan cap', tooManyRuns],
+      ['a run is a hole', new Array(1)],
+      ['a run is not a record', ['not-a-run']],
+      ['a run has a throwing getter', [{ runId: 'run-x', get attemptIds(): string[] { throw new Error('boom'); } }]],
+      ['a run has no attemptIds', [{ runId: 'run-x' }]],
+      ['attemptIds is not an array', [{ runId: 'run-x', attemptIds: 'att-1' }]],
+      ['attemptIds has a hole', [{ runId: 'run-x', attemptIds: holey }]],
+      ['attemptIds exceeds the scan cap', [{ runId: 'run-x', attemptIds: tooManyIds }]],
+    ];
+    for (const [name, runs] of incomplete) {
+      const result = classifyOrphanReservations(
+        inputWith({
+          reservations: [reservation({ id: 'res-a', reservedAtIso: STALE })],
+          runs,
+          releaseUnstartedNoAttempt: true,
+        }),
+      );
+      expect(result.orphans, name).toEqual([]);
+      expect(result.reportOnly, name).toEqual([]);
+      expect(result.unknown.map((entry) => [entry.reservationId, entry.reason]), name).toEqual([['res-a', 'run-state-unknown']]);
+    }
+    // Control: with every listing readable and complete the same reservation is an orphan.
+    const control = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [run('run-x', ['other'])], { releaseUnstartedNoAttempt: true });
+    expect(ids(control.orphans)).toEqual(['res-a']);
+  });
+
+  it('never releases a reservation whose attempt a run lists, however the flag is set', () => {
+    const result = classify([reservation({ id: 'res-a', reservedAtIso: STALE })], [run('run-1', ['att-1'])], {
+      runStates: new Map([['run-1', 'running']]),
+      attemptsById: new Map([['att-1', null]]),
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(result.orphans).toEqual([]);
+    expect(result.skipped.map((entry) => entry.reason)).toEqual(['live-run']);
+
+    // A terminal run listing an absent attempt stays unknown, as before.
+    const terminal = classify([reservation({ id: 'res-b', reservedAtIso: STALE })], [run('run-1', ['att-1'])], {
+      runStates: new Map([['run-1', LANE_RUN_TERMINAL_STATES[0]]]),
+      attemptsById: new Map([['att-1', null]]),
+      releaseUnstartedNoAttempt: true,
+    });
+    expect(terminal.orphans).toEqual([]);
+    expect(terminal.unknown.map((entry) => entry.reason)).toEqual(['attempt-unreadable']);
+  });
+});
+
+describe('classifyOrphanReservations hostile input', () => {
+  it('returns empty buckets for null and undefined input without throwing', () => {
+    for (const input of [null, undefined]) {
+      expect(classifyOrphanReservations(input as never)).toEqual({ orphans: [], reportOnly: [], skipped: [], unknown: [] });
+    }
+    // Control: the same call with a real record classifies.
+    expect(classifyOrphanReservations(inputWith({})).reportOnly.map((entry) => entry.reservationId)).toEqual(['res-ok']);
+  });
+
+  it('reports a Proxy with throwing traps on reservations as one malformed-reservation unknown entry, never empty buckets', () => {
+    const lengthThrows = new Proxy([reservation({ id: 'res-a' })], {
+      get(target, prop, receiver) {
+        if (prop === 'length') {
+          throw new Error('trap');
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const everyTrapThrows = new Proxy([reservation({ id: 'res-a' })], {
+      get() {
+        throw new Error('trap');
+      },
+      getOwnPropertyDescriptor() {
+        throw new Error('trap');
+      },
+      ownKeys() {
+        throw new Error('trap');
+      },
+    });
+    const lengthNotANumber = new Proxy([reservation({ id: 'res-a' })], {
+      get(target, prop, receiver) {
+        return prop === 'length' ? '1' : Reflect.get(target, prop, receiver);
+      },
+    });
+    const revoked = Proxy.revocable([reservation({ id: 'res-a' })], {});
+    revoked.revoke();
+    const hostile: readonly (readonly [string, unknown])[] = [
+      ['a throwing length trap', lengthThrows],
+      ['every trap throwing', everyTrapThrows],
+      ['a non-number length', lengthNotANumber],
+      ['a revoked Proxy', revoked.proxy],
+    ];
+    for (const [name, reservations] of hostile) {
+      const result = classifyOrphanReservations(inputWith({ reservations }));
+      expect(result.orphans, name).toEqual([]);
+      expect(result.reportOnly, name).toEqual([]);
+      expect(result.skipped, name).toEqual([]);
+      expect(result.unknown.map((entry) => [entry.reservationId, entry.attemptId, entry.reason]), name).toEqual([
+        ['malformed-reservations', '', 'malformed-reservation'],
+      ]);
+    }
+    // A missing or plain non-array reservations value is NOT a failed read: it classifies nothing.
+    for (const reservations of [undefined, null, 'nope', 42, {}, { length: 1, 0: reservation() }]) {
+      expect(classifyOrphanReservations(inputWith({ reservations })), String(reservations)).toEqual({
+        orphans: [],
+        reportOnly: [],
+        skipped: [],
+        unknown: [],
+      });
+    }
+  });
+
+  it('never invokes a getter on the input and classifies it as one malformed-reservation unknown entry', () => {
+    const invocations: string[] = [];
+    const base = inputWith({});
+    for (const key of ['reservations', 'runs', 'runStates', 'attemptsById', 'nowIso', 'graceMs', 'releaseUnstartedNoAttempt'] as const) {
+      const input: Record<string, unknown> = { ...(base as Record<string, unknown>), releaseUnstartedNoAttempt: true };
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          invocations.push(key);
+          return (base as Record<string, unknown>)[key];
+        },
+      });
+      const result = classifyOrphanReservations(input as never);
+      expect(result.orphans, key).toEqual([]);
+      expect(result.reportOnly, key).toEqual([]);
+      expect(result.skipped, key).toEqual([]);
+      expect(result.unknown.map((entry) => entry.reason), key).toEqual(['malformed-reservation']);
+    }
+    expect(invocations).toEqual([]);
+  });
+
+  it('never runs a property read on the input: a Proxy get trap is not called and the input classifies unknown', () => {
+    let getTrapCalls = 0;
+    const input = new Proxy(inputWith({}) as Record<string, unknown>, {
+      get() {
+        getTrapCalls += 1;
+        throw new Error('trap');
+      },
+      ownKeys() {
+        throw new Error('trap');
+      },
+    });
+    const result = classifyOrphanReservations(input as never);
+    expect(getTrapCalls).toBe(0);
+    expect(result.orphans).toEqual([]);
+    expect(result.unknown.map((entry) => entry.reason)).toEqual(['malformed-reservation']);
+
+    const revoked = Proxy.revocable(inputWith({}) as Record<string, unknown>, {});
+    revoked.revoke();
+    const revokedResult = classifyOrphanReservations(revoked.proxy as never);
+    expect(revokedResult.orphans).toEqual([]);
+    expect(revokedResult.unknown.map((entry) => entry.reason)).toEqual(['malformed-reservation']);
+  });
+
+  it('classifies an input that is not a plain record, or that carries a forbidden own key, as unknown and never releases', () => {
+    const forbidden = (key: string): unknown => {
+      const input = inputWith({ releaseUnstartedNoAttempt: true }) as Record<string, unknown>;
+      Object.defineProperty(input, key, { value: {}, enumerable: true, configurable: true });
+      return input;
+    };
+    const bad: readonly (readonly [string, unknown])[] = [
+      ['a string', 'input'],
+      ['a number', 42],
+      ['an array', [inputWith({})]],
+      ['a non-plain object', new (class Input { reservations = []; })()],
+      ['__proto__', forbidden('__proto__')],
+      ['constructor', forbidden('constructor')],
+      ['prototype', forbidden('prototype')],
+    ];
+    for (const [name, input] of bad) {
+      const result = classifyOrphanReservations(input as never);
+      expect(result.orphans, name).toEqual([]);
+      expect(result.reportOnly, name).toEqual([]);
+      expect(result.unknown.map((entry) => entry.reason), name).toEqual(['malformed-reservation']);
+    }
+  });
+
+  it('classifies a reservation with a wrong-typed attemptId or reservedAtIso as unknown malformed-reservation, never an orphan', () => {
+    const result = classifyOrphanReservations(
+      inputWith({
+        reservations: [
+          { ...reservation({ id: 'res-a' }), attemptId: 7 },
+          { ...reservation({ id: 'res-b' }), reservedAtIso: 1_700_000_000_000 },
+          { ...reservation({ id: 'res-c' }), id: 99 },
+          reservation({ id: 'res-d', reservedAtIso: '2026-11-16T10:00:00.000Z' }),
+        ],
+        releaseUnstartedNoAttempt: true,
+      }),
+    );
+    expect(result.unknown.map((entry) => [entry.reservationId, entry.reason])).toEqual([
+      ['malformed-2', 'malformed-reservation'],
+      ['res-a', 'malformed-reservation'],
+      ['res-b', 'malformed-reservation'],
+    ]);
+    // Only the well-formed one is released.
+    expect(ids(result.orphans)).toEqual(['res-d']);
+  });
+
+  it('reads the reservations length once: a length that changes on a later read cannot extend the scan', () => {
+    let lengthReads = 0;
+    const list = [reservation({ id: 'res-a', reservedAtIso: '2026-11-16T10:00:00.000Z' })];
+    const twoFaced = new Proxy(list, {
+      get(target, prop, receiver) {
+        if (prop === 'length') {
+          lengthReads += 1;
+          return lengthReads === 1 ? 1 : 1_000_000;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const result = classifyOrphanReservations(inputWith({ reservations: twoFaced }));
+    expect(lengthReads).toBe(1);
+    expect(ids(result.reportOnly)).toEqual(['res-a']);
   });
 });

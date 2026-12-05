@@ -176,7 +176,7 @@ function validateFencedReleaseRequest(request: ReleaseCapacityReservationIfUncha
       }
     }
     const revision = value['attemptRevision'];
-    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+    if (revision !== null && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)) {
       return 'invalid-revision';
     }
     if (!isCanonicalIso(value['releasedAtIso'])) {
@@ -291,13 +291,15 @@ async function checkFencedReleaseHeld(
   } catch {
     return { outcome: 'unknown', reason: 'attempt-unknown' };
   }
+  if (currentRevision === request.attemptRevision) {
+    // Both absent (`null`) or both at the observed revision.
+    return { outcome: 'held', held };
+  }
   if (currentRevision === null) {
+    // The caller observed an attempt that now reads absent: not provably unchanged.
     return { outcome: 'unknown', reason: 'attempt-unknown' };
   }
-  if (currentRevision !== request.attemptRevision) {
-    return { outcome: 'changed' };
-  }
-  return { outcome: 'held', held };
+  return { outcome: 'changed' };
 }
 
 /**
@@ -819,7 +821,9 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
           try {
             verifiedRevision = await request.readAttemptRevision();
           } catch {
-            verifiedRevision = null;
+            // A failed re-read is not an absent attempt: restore and report unknown.
+            await writeJsonAtomically(target, priorList);
+            return { outcome: 'unknown', reason: 'attempt-unknown' };
           }
           if (verifiedRevision !== request.attemptRevision) {
             await writeJsonAtomically(target, priorList);
