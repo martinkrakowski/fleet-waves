@@ -110,6 +110,18 @@ describe('decodeRequest', () => {
     refused(decodeHello({ length: 1, 0: 'a' }), 'not-an-object');
   });
 
+  it('refuses an object whose prototype is a custom null-prototype object', () => {
+    const inherited = Object.create(null) as Record<string, unknown>;
+    inherited.escaped = 1;
+    const forged = Object.assign(Object.create(inherited), request());
+    expect((forged as { escaped?: unknown }).escaped).toBe(1);
+    refused(decodeRequest(forged), 'not-an-object');
+    refused(decodeResponse(Object.assign(Object.create(inherited), okResponse())), 'not-an-object');
+    refused(decodeHello(Object.assign(Object.create(inherited), hello())), 'not-an-object');
+    refused(decodeRequest({ ...request(), args: Object.assign(Object.create(inherited), { a: 1 }) }), 'invalid-field');
+    expect(decodeRequest(Object.assign(Object.create(null), request())).ok).toBe(true);
+  });
+
   it('refuses Proxy objects and throwing getters without invoking them', () => {
     const trap = () => {
       throw new Error('trap invoked');

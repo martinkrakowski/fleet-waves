@@ -46,10 +46,10 @@ function succeed<T>(value: T): DecodeResult<T> {
   return { ok: true, value };
 }
 
-/** A prototype that is null or itself has no prototype (any realm's Object.prototype). */
+/** A prototype that is null or exactly this realm's `Object.prototype`. */
 function hasPlainPrototype(value: object): boolean {
   const proto: unknown = Object.getPrototypeOf(value);
-  return proto === null || Object.getPrototypeOf(proto) === null;
+  return proto === null || proto === Object.prototype;
 }
 
 function isPlainObject(value: unknown): value is object {

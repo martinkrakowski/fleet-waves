@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { types } from 'node:util';
 import { MAX_FRAME_BYTES, type DecodeErrorCode } from './errors.js';
 
 const NEWLINE = 0x0a;
@@ -42,22 +43,30 @@ export class FrameDecoder {
 
   push(chunk: Uint8Array): FrameDecoderResult {
     if (this.failed) return { frames: [], error: 'stream-failed' };
-    if (!(chunk instanceof Uint8Array)) return this.fail([], 'not-an-object');
     const frames: Record<string, unknown>[] = [];
-    let start = 0;
-    while (start < chunk.length) {
-      const newline = chunk.indexOf(NEWLINE, start);
-      const end = newline === -1 ? chunk.length : newline;
-      if (this.pendingBytes + (end - start) > MAX_FRAME_BYTES) return this.fail(frames, 'frame-too-long');
-      this.pending.push(new Uint8Array(chunk.subarray(start, end)));
-      this.pendingBytes += end - start;
-      if (newline === -1) break;
-      const decoded = this.finishLine();
-      if (typeof decoded === 'string') return this.fail(frames, decoded);
-      frames.push(decoded);
-      start = newline + 1;
+    try {
+      // A Proxy around a Uint8Array passes `instanceof`, yet its `length` or
+      // typed-array methods may throw or report nonsense; untrusted chunks are
+      // refused as a typed result, never an exception.
+      if (!(chunk instanceof Uint8Array) || types.isProxy(chunk)) return this.fail(frames, 'not-an-object');
+      if (!Number.isSafeInteger(chunk.length) || chunk.length < 0) return this.fail(frames, 'not-an-object');
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf(NEWLINE, start);
+        const end = newline === -1 ? chunk.length : newline;
+        if (this.pendingBytes + (end - start) > MAX_FRAME_BYTES) return this.fail(frames, 'frame-too-long');
+        this.pending.push(new Uint8Array(chunk.subarray(start, end)));
+        this.pendingBytes += end - start;
+        if (newline === -1) break;
+        const decoded = this.finishLine();
+        if (typeof decoded === 'string') return this.fail(frames, decoded);
+        frames.push(decoded);
+        start = newline + 1;
+      }
+      return { frames };
+    } catch {
+      return this.fail(frames, 'not-an-object');
     }
-    return { frames };
   }
 
   private fail(frames: readonly Record<string, unknown>[], error: DecodeErrorCode): FrameDecoderResult {

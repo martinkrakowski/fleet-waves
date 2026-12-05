@@ -175,6 +175,18 @@ describe('FrameDecoder', () => {
     }
   });
 
+  it('refuses a Proxy-wrapped chunk without throwing, even with a throwing length getter', () => {
+    const hostile = new Proxy(new Uint8Array(4), {
+      get(target, key, receiver) {
+        if (key === 'length') throw new Error('length trap invoked');
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const decoder = new FrameDecoder();
+    expect(decoder.push(hostile)).toEqual({ frames: [], error: 'not-an-object' });
+    expect(decoder.push(bytes('{"n":1}\n'))).toEqual({ frames: [], error: 'stream-failed' });
+  });
+
   it('FrameDecoder poisons the stream after failure and returns stream-failed', () => {
     const decoder = new FrameDecoder();
     expect(decoder.push(bytes('\n')).error).toBe('not-an-object');
