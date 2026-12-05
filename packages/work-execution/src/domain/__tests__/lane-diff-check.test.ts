@@ -16,11 +16,13 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
 import {
   checkLaneDiff,
+  diffCheckRefusalOf,
   isFixedProtectedPath,
   pathUnderPrefix,
   validateAllowedPathPrefix,
@@ -901,5 +903,153 @@ describe("checkLaneDiff (KF-27: base-line allowance, symlinks, helper config key
       { path: ".git/config", rule: "git-config-helper:credential.<sub>.helper" },
       { path: ".git/config", rule: "git-config-helper:core.fsmonitor" },
     ]);
+  });
+});
+
+describe("diffCheckRefusalOf", () => {
+  const record = (kind: string, verdict: string, detail: string) => ({
+    name: kind,
+    kind,
+    verdict,
+    detail,
+  });
+  const failing = (detail: string) => [
+    record("commit", "pass", "HEAD is the candidate commit"),
+    record("diff-check", "fail", detail),
+    record("command 1: yarn build", "skipped", "skipped (diff-check)"),
+  ];
+  const VALID = "2 finding(s): a/b.ts outside-allowed-paths; c.ts:4 secret-pattern:token";
+  const EXPECTED_VALID = {
+    findings: [
+      { path: "a/b.ts", rule: "outside-allowed-paths" },
+      { path: "c.ts", rule: "secret-pattern:token" },
+    ],
+    code: "diff-check-outside-allowed-paths",
+  };
+
+  it("parses a failing diff-check detail into path and rule findings and a journal reason code", () => {
+    expect(diffCheckRefusalOf(failing(VALID))).toEqual(EXPECTED_VALID);
+    expect(diffCheckRefusalOf(failing("1 finding(s): dir with space/x.ts:12 key"))).toEqual({
+      findings: [{ path: "dir with space/x.ts", rule: "key" }],
+      code: "diff-check-key",
+    });
+    expect(diffCheckRefusalOf(failing("1 finding(s): x.ts Secret_Pattern:AWS"))?.code).toBe(
+      "diff-check-secret-pattern-aws",
+    );
+    const long = diffCheckRefusalOf(failing("1 finding(s): x.ts " + "r".repeat(200)));
+    expect(long?.code).toHaveLength(64);
+    expect(long?.code).toMatch(/^[a-z][a-z0-9-]{0,63}$/);
+  });
+
+  it("drops unparseable entries but keeps the valid ones", () => {
+    expect(diffCheckRefusalOf(failing("3 finding(s): norule; :9 x; ok.ts rule-a"))).toEqual({
+      findings: [{ path: "ok.ts", rule: "rule-a" }],
+      code: "diff-check-rule-a",
+    });
+  });
+
+  it("stops after 10 findings and keeps the first ten in order", () => {
+    const entries = Array.from({ length: 15 }, (_, i) => `f${i}.ts rule-${i}`);
+    const parsed = diffCheckRefusalOf(failing(`15 finding(s): ${entries.join("; ")}`));
+    expect(parsed?.findings).toEqual(
+      Array.from({ length: 10 }, (_, i) => ({ path: `f${i}.ts`, rule: `rule-${i}` })),
+    );
+    expect(parsed?.code).toBe("diff-check-rule-0");
+  });
+
+  it("returns null when diff-check verdict is pass, skipped, or unknown, or when no diff-check result is present", () => {
+    expect(diffCheckRefusalOf(failing(VALID))).toEqual(EXPECTED_VALID);
+    for (const verdict of ["pass", "skipped", "unknown"]) {
+      expect(diffCheckRefusalOf([record("diff-check", verdict, VALID)])).toBeNull();
+    }
+    expect(diffCheckRefusalOf([record("commit", "fail", VALID)])).toBeNull();
+    expect(diffCheckRefusalOf([record("command", "fail", VALID)])).toBeNull();
+    expect(diffCheckRefusalOf([])).toBeNull();
+  });
+
+  it("returns null when detail lacks the finding(s) prefix or has no parseable entries", () => {
+    expect(diffCheckRefusalOf(failing(VALID))).toEqual(EXPECTED_VALID);
+    expect(diffCheckRefusalOf(failing("a/b.ts outside-allowed-paths"))).toBeNull();
+    expect(diffCheckRefusalOf(failing("finding(s): a/b.ts outside-allowed-paths"))).toBeNull();
+    expect(diffCheckRefusalOf(failing("x finding(s): a/b.ts outside-allowed-paths"))).toBeNull();
+    expect(diffCheckRefusalOf(failing("1 finding(s): "))).toBeNull();
+    expect(diffCheckRefusalOf(failing("1 finding(s): norule"))).toBeNull();
+    expect(diffCheckRefusalOf(failing("2 finding(s): :4 rule; path.ts "))).toBeNull();
+  });
+
+  it("refuses null, undefined, non-arrays, holes, wrong primitives, throwing getters, proxies, array-likes, and prototype-polluting keys by returning null", () => {
+    const isProxy = (value: unknown): boolean => types.isProxy(value);
+    // The paired positive control: the same shapes are accepted when valid, so a constant null cannot pass.
+    expect(diffCheckRefusalOf(failing(VALID), isProxy)).toEqual(EXPECTED_VALID);
+
+    // null and undefined: typed null, never a throw.
+    expect(diffCheckRefusalOf(null as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf(undefined as never, isProxy)).toBeNull();
+
+    // A non-array where an array is declared: typed null.
+    expect(diffCheckRefusalOf({} as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf("diff-check" as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf(7 as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf({ ...record("diff-check", "fail", VALID) } as never, isProxy)).toBeNull();
+
+    // An element that is not an object: typed null.
+    expect(diffCheckRefusalOf([...failing(VALID), 5] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf([null, ...failing(VALID)] as never, isProxy)).toBeNull();
+
+    // A sparse array hole inside the array: typed null.
+    const holed: unknown[] = [];
+    holed[1] = record("diff-check", "fail", VALID);
+    expect(holed).toHaveLength(2);
+    expect(0 in holed).toBe(false);
+    expect(diffCheckRefusalOf(holed as never, isProxy)).toBeNull();
+
+    // A wrong primitive: a number where a string is declared, and the reverse.
+    expect(diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), detail: 5 }] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), kind: 5 }] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), verdict: 5 }] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), verdict: true }] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), detail: ["x"] }] as never, isProxy)).toBeNull();
+
+    // A throwing getter is refused by descriptor and never runs.
+    let getterRan = false;
+    const hostile = record("diff-check", "fail", VALID);
+    Object.defineProperty(hostile, "detail", {
+      enumerable: true,
+      get(): string {
+        getterRan = true;
+        throw new Error("hostile getter");
+      },
+    });
+    expect(diffCheckRefusalOf([hostile] as never, isProxy)).toBeNull();
+    expect(getterRan).toBe(false);
+
+    // A Proxy wrapping a valid-looking record, and one wrapping the array.
+    expect(diffCheckRefusalOf([new Proxy(record("diff-check", "fail", VALID), {})] as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf(new Proxy(failing(VALID), {}) as never, isProxy)).toBeNull();
+
+    // An array-like with a lying or enormous length, and a real array over the bound.
+    expect(
+      diffCheckRefusalOf({ length: 2 ** 32, 0: record("diff-check", "fail", VALID) } as never, isProxy),
+    ).toBeNull();
+    expect(diffCheckRefusalOf({ length: 1, 0: record("diff-check", "fail", VALID) } as never, isProxy)).toBeNull();
+    expect(diffCheckRefusalOf(new Array(2 ** 31) as never, isProxy)).toBeNull();
+    const oversized = [record("diff-check", "fail", VALID)];
+    for (let i = 0; i < 1100; i += 1) oversized.push(record("command", "pass", "ok"));
+    expect(diffCheckRefusalOf(oversized, isProxy)).toBeNull();
+
+    // Prototype-polluting keys on an element: typed null, and Object.prototype stays clean.
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const polluted = JSON.parse(
+        `{"${key}": {"polluted": true}, "name": "diff-check", "kind": "diff-check", "verdict": "fail", "detail": ${JSON.stringify(VALID)}}`,
+      ) as unknown;
+      expect(diffCheckRefusalOf([polluted] as never, isProxy)).toBeNull();
+    }
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("never echoes anything but path and rule from the detail", () => {
+    const parsed = diffCheckRefusalOf(failing("1 finding(s): src/x.ts:3 secret-pattern:aws"));
+    expect(Object.keys(parsed!.findings[0]!).sort()).toEqual(["path", "rule"]);
+    expect(Object.keys(parsed!).sort()).toEqual(["code", "findings"]);
   });
 });

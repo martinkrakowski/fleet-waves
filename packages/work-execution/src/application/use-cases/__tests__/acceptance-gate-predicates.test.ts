@@ -334,8 +334,8 @@ describe('RequestAttemptAcceptanceUseCase with the gate wired', () => {
       outcome: 'evaluated',
       results: [
         { name: 'commit', kind: 'commit', verdict: 'fail', exitCode: null, durationMs: 1, detail: 'no commit since the base' },
-        { name: 'diff-check', kind: 'diff-check', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'not run: an earlier predicate did not pass' },
-        { name: 'command 1: corepack yarn build', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'not run: an earlier predicate did not pass' },
+        { name: 'diff-check', kind: 'diff-check', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (commit)' },
+        { name: 'command 1: corepack yarn build', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (commit)' },
       ],
     });
     const { deps, journal } = makeDeps({ gate });

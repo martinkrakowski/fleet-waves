@@ -406,14 +406,18 @@ function lastStderrLine(stderr: string): string {
   return (lines[lines.length - 1] ?? '').trim();
 }
 
-function skipped(name: string, kind: GatePredicateKind): GatePredicateResult {
+function skipped(
+  name: string,
+  kind: GatePredicateKind,
+  reason: 'commit' | 'diff-check' | 'earlier-command',
+): GatePredicateResult {
   return {
     name,
     kind,
     verdict: 'skipped',
     exitCode: null,
     durationMs: 0,
-    detail: 'not run: an earlier predicate did not pass',
+    detail: `skipped (${reason})`,
   };
 }
 
@@ -1180,7 +1184,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           ? diffRun.value
           : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
       } else {
-        diff = skipped('diff-check', 'diff-check');
+        diff = skipped('diff-check', 'diff-check', 'commit');
       }
       if (commit.verdict === 'pass' && diff.verdict === 'pass') {
         if (this.predicateCache.size >= 64) {
@@ -1192,7 +1196,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
     }
 
-    const gated = diff.verdict !== 'pass';
+    const gateReason: 'commit' | 'diff-check' | null =
+      commit.verdict !== 'pass' ? 'commit' : diff.verdict !== 'pass' ? 'diff-check' : null;
     let receiptContext: Promise<ReceiptContext | null> | null = null;
     const contextOnce = (): Promise<ReceiptContext | null> => {
       receiptContext ??= this.readReceiptContext(executor, request, budget);
@@ -1214,7 +1219,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const commandResults = await this.runCommands(
       executor,
       request,
-      gated,
+      gateReason,
       gateSlot,
       budget,
       contextOnce,
@@ -1243,7 +1248,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           ? freshDiff.value
           : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
       } else {
-        finalDiff = skipped('diff-check', 'diff-check');
+        finalDiff = skipped('diff-check', 'diff-check', 'commit');
       }
       this.predicateCache.delete(cacheKey);
     }
@@ -1469,7 +1474,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private async runCommands(
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
-    gated: boolean,
+    gateReason: 'commit' | 'diff-check' | null,
     gateSlot: GateSlotConfiguration | undefined,
     budget: GateSlotBudget,
     contextOnce: () => Promise<ReceiptContext | null>,
@@ -1512,8 +1517,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // command's failure or timeout cannot cancel or relabel another's result.
       return Promise.all(
         commands.map((command, index) =>
-          gated
-            ? Promise.resolve(skipped(commandName(command, index), 'command'))
+          gateReason !== null
+            ? Promise.resolve(skipped(commandName(command, index), 'command', gateReason))
             : runOne(command, index),
         ),
       );
@@ -1523,10 +1528,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // and never executed.
     const results: GatePredicateResult[] = [];
     for (const [index, command] of commands.entries()) {
-      const blocked = gated || results.some((result) => result.verdict !== 'pass');
+      const blocked = gateReason !== null || results.some((result) => result.verdict !== 'pass');
       results.push(
         blocked
-          ? skipped(commandName(command, index), 'command')
+          ? skipped(commandName(command, index), 'command', gateReason ?? 'earlier-command')
           : await runOne(command, index),
       );
     }

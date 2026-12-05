@@ -211,9 +211,14 @@ describe('GatePredicateAdapter', () => {
       verdict: 'skipped',
       exitCode: null,
       durationMs: 0,
-      detail: 'not run: an earlier predicate did not pass',
+      detail: 'skipped (commit)',
     });
-    expect(results[2]).toMatchObject({ name: 'command 1: corepack yarn build', kind: 'command', verdict: 'skipped' });
+    expect(results[2]).toMatchObject({
+      name: 'command 1: corepack yarn build',
+      kind: 'command',
+      verdict: 'skipped',
+      detail: 'skipped (commit)',
+    });
     expect(fakeDiff.calls).toBe(0);
     expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
   });
@@ -386,6 +391,34 @@ describe('GatePredicateAdapter', () => {
     expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
   });
 
+  it('marks every command skipped (diff-check) when diff-check fails', async () => {
+    const request: EvaluateGatePredicatesRequest = {
+      ...REQUEST,
+      spec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [{ argv: ['a'] }, { argv: ['b'] }],
+      },
+    };
+    const { adapter, executor } = makeAdapter(
+      happyGit,
+      {},
+      { outcome: 'findings', findings: [{ path: 'outside/file.ts', rule: 'outside-allowed-paths' }] },
+    );
+
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(request));
+    expect(results[1]).toMatchObject({
+      kind: 'diff-check',
+      verdict: 'fail',
+      detail: '1 finding(s): outside/file.ts outside-allowed-paths',
+    });
+    expect(results.slice(2)).toEqual([
+      { name: 'command 1: a', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (diff-check)' },
+      { name: 'command 2: b', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (diff-check)' },
+    ]);
+    expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
+  });
+
   it('reports unknown on a diff check error and skips commands', async () => {
     const { adapter } = makeAdapter(
       happyGit,
@@ -426,7 +459,7 @@ describe('GatePredicateAdapter', () => {
       verdict: 'skipped',
       exitCode: null,
       durationMs: 0,
-      detail: 'not run: an earlier predicate did not pass',
+      detail: 'skipped (earlier-command)',
     });
     expect(executor.argvRecords.filter((argv) => argv[0] === 'sh')).toHaveLength(1);
   });

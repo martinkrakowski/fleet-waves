@@ -4,6 +4,8 @@
 // never reports a matched secret value — findings carry path, line and rule
 // name only.
 
+import { snapshotPlainData, type IsProxy } from "@fleet/shared";
+
 /**
  * Status of one changed path. Non-deleted paths carry their whole scanned
  * content (worktree and index) as `addedLines`; `deleted` files carry none
@@ -601,4 +603,82 @@ export function parseLaneDiffCliArgs(argv: unknown): LaneDiffCliArgsParseResult 
     // same typed refusal.
     return usage();
   }
+}
+
+const DIFF_CHECK_REFUSAL_MAX_FINDINGS = 10;
+const DIFF_CHECK_REFUSAL_PREFIX = /^\d+ finding\(s\): /;
+const DIFF_CHECK_POLLUTING_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+
+export interface DiffCheckRefusalFinding {
+  readonly path: string;
+  readonly rule: string;
+}
+
+export interface DiffCheckRefusal {
+  readonly findings: readonly DiffCheckRefusalFinding[];
+  /** A journal reason code matching LANE_RUN_JOURNAL_REASON_CODE_PATTERN. */
+  readonly code: string;
+}
+
+/**
+ * The refusal a failed `diff-check` gate predicate carries: up to 10 parsed
+ * `{ path, rule }` findings and a typed reason code derived from the first
+ * rule. Findings carry path and rule name only, never file content or a
+ * matched value.
+ *
+ * Every failure is a typed `null`, never a throw: a non-failing or absent
+ * `diff-check` result, a detail without the `N finding(s): ` prefix or with no
+ * parseable entry, and any hostile or wrong-typed input. The untrusted
+ * `results` is read ONCE through `snapshotPlainData` (bounded by its default
+ * limits: 1024 array items, 4096 nodes, 16384 string characters), so a
+ * null/undefined input, a non-array, a sparse array hole, a throwing getter, a
+ * Proxy (when `isProxy` is a real detector), an array-like with a lying length
+ * and an over-large input are all `ok: false` and answer `null`. A result
+ * element that is not an object, or that owns a `__proto__`, `constructor` or
+ * `prototype` key, answers `null`. A non-string `detail` on the diff-check
+ * result answers `null`. Cost is O(n) in the snapshot, and detail parsing stops
+ * as soon as 10 valid findings are collected.
+ */
+export function diffCheckRefusalOf(
+  results: readonly {
+    readonly name: string;
+    readonly kind: string;
+    readonly verdict: string;
+    readonly detail: string;
+  }[],
+  isProxy: IsProxy = () => false,
+): DiffCheckRefusal | null {
+  const snap = snapshotPlainData(results, isProxy);
+  if (!snap.ok || !Array.isArray(snap.value)) return null;
+
+  let diff: Record<string, unknown> | null = null;
+  for (const element of snap.value as readonly unknown[]) {
+    if (typeof element !== "object" || element === null || Array.isArray(element)) return null;
+    const record = element as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.some((key) => DIFF_CHECK_POLLUTING_KEYS.includes(key))) return null;
+    if (diff === null && record["kind"] === "diff-check") diff = record;
+  }
+  if (diff === null || diff["verdict"] !== "fail") return null;
+  const detail = diff["detail"];
+  if (typeof detail !== "string") return null;
+
+  const prefix = DIFF_CHECK_REFUSAL_PREFIX.exec(detail);
+  if (prefix === null) return null;
+
+  const findings: DiffCheckRefusalFinding[] = [];
+  for (const entry of detail.slice(prefix[0].length).split("; ")) {
+    const split = entry.lastIndexOf(" ");
+    if (split < 1) continue;
+    const left = entry.slice(0, split);
+    const rule = entry.slice(split + 1);
+    const path = left.replace(/:\d+$/, "");
+    if (path.length === 0 || rule.length === 0) continue;
+    findings.push({ path, rule });
+    if (findings.length >= DIFF_CHECK_REFUSAL_MAX_FINDINGS) break;
+  }
+  if (findings.length === 0) return null;
+
+  const code = ("diff-check-" + findings[0]!.rule.toLowerCase().replace(/[^a-z0-9]/g, "-")).slice(0, 64);
+  return { findings, code };
 }
