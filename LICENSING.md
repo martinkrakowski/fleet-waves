@@ -25,15 +25,13 @@ made available (the FSL future-licence grant in [LICENSE](LICENSE)).
 | root, `packages/shared`, `packages/brief-knowledge`, `packages/evidence-and-acceptance`, `packages/installation`, `packages/merge-coordination`, `packages/onboarding`, `packages/operator-coordination`, `packages/tooling`, `packages/ui`, `packages/work-execution` | Product |
 | `apps/cli`, `apps/api`, `apps/web`, `apps/mcp` | Product |
 | `bin/ocm-run`, `bin/agy-run` (run on customers' own hosts; hash-pinned, so no per-file header) | Integration surface (Apache-2.0) |
+| `packages/hostd-protocol`, `apps/hostd` (the `fleet-hostd` protocol definitions and the agent run on customers' own hosts; scaffold only, no behaviour yet) | Integration surface (Apache-2.0) |
 | `bin/agy-round`, `bin/fleet-host-bootstrap`, `bin/gate-slot`, `bin/kill-worktree-tree` | Product |
 | `packages/tenancy`, `packages/billing`, `packages/cloud-runtime` | Hosted operations |
 
-## Reserved tier
+## Integration surface packages
 
-The `fleet-hostd` / runner protocol is not built yet. When it is, its protocol
-definitions and SDK are reserved for the Integration surface tier
-(Apache-2.0). Until then no package is in that tier except the two scripts
-above.
+The `fleet-hostd` protocol package (`packages/hostd-protocol`) and agent (`apps/hostd`) are in the Integration surface tier (Apache-2.0). Each carries its own LICENSE. They are a scaffold only; behaviour lands in later changes.
 
 ## Hosted operations
 
