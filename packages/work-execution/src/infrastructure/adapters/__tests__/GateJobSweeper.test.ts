@@ -62,6 +62,8 @@ describe('GateJobSweeper', () => {
     journalThrows?: boolean;
     executors?: readonly CommandExecutorPort[];
     journalDelayMs?: number;
+    /** Delays each `runJournal` read (the initial live-run pass). */
+    liveJournalDelayMs?: number;
   }): GateJobSweeper {
     return new GateJobSweeper({
       runRepo: {
@@ -71,7 +73,10 @@ describe('GateJobSweeper', () => {
         },
       },
       runJournal: {
-        listForRun: async (runId: string) => [conduct(options.runs[runId]?.state ?? 'ready')] as never,
+        listForRun: async (runId: string) => {
+          if (options.liveJournalDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.liveJournalDelayMs));
+          return [conduct(options.runs[runId]?.state ?? 'ready')] as never;
+        },
       } as never,
       executionJournal: {
         listJournalEntriesForAttempt: async (attemptId: string) => {
@@ -137,6 +142,18 @@ describe('GateJobSweeper', () => {
       runs: { r: { attempts: ['att-1'], state: 'gating' } },
       journals: { 'att-1': [acceptEntry('att-1', 0)] },
       journalDelayMs: 300,
+    }).sweep({ ...request, timeoutMs: 50 });
+    expect(out).toEqual({ outcome: 'unknown', reason: 'timeout' });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(existsSync(dir)).toBe(true); // the late read changed nothing
+  });
+
+  it('a live-run read that outlasts the budget is a timeout, not an unreadable set, even after it settles', async () => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const out = await sweeper({
+      runs: { r: { attempts: ['att-1'], state: 'gating' } },
+      journals: {},
+      liveJournalDelayMs: 300,
     }).sweep({ ...request, timeoutMs: 50 });
     expect(out).toEqual({ outcome: 'unknown', reason: 'timeout' });
     await new Promise((resolve) => setTimeout(resolve, 400));

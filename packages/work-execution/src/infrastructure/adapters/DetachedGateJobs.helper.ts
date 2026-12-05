@@ -214,7 +214,8 @@ echo "END $n"
  * one of:
  *  - a job with a real `exit` file older than the retention; or
  *  - a job with no `exit` file whose `pid` is not alive and whose `meta` deadline is past the retention (the
- *    directory's own mtime at twice the retention when `meta` has no readable deadline). A job whose `pid`
+ *    directory's own mtime at twice the retention when `meta` has no readable deadline — an unknown-owner
+ *    directory is held for three times the retention in either case). A job whose `pid`
  *    is alive is never removed, whatever its age; a `pid` file that exists but is damaged is refused.
  * A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
  * (refused); a directory with no run id recorded (`-`, empty, or no readable `meta` on a finished job) is kept
@@ -286,7 +287,10 @@ for d in "$root"/*; do
   fi
   case $mrun in
     ''|-)
-      if [ "$fallback" -eq 0 ] && [ "$age" -lt $((keep * 3)) ]; then young=$((young + 1)); continue; fi
+      if [ "$age" -lt $((keep * 3)) ]; then
+        if [ "$fallback" -eq 0 ]; then young=$((young + 1)); else noexit=$((noexit + 1)); fi
+        continue
+      fi
       ;;
     *)
       if [ "$enforce" -eq 1 ] && ! printf "%s\n" "$runs" | grep -qxF -- "$mrun"; then refused=$((refused + 1)); continue; fi

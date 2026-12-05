@@ -210,12 +210,17 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(existsSync(dir)).toBe(true);
   });
 
-  it('keeps a lost-meta no-exit directory under 2x retention and removes it past 2x retention', async () => {
+  it('keeps a lost-meta no-exit directory past 2x but under 3x retention, and removes it past 3x', async () => {
     const dir = job(root, `${HASH_A}-c1`, { noExit: true, pid: `${DEAD_PID}\n`, meta: null, dirAgeSec: 5 * DAY });
-    expect(await sweep()).toMatchObject({ ok: true, removed: 0, keptNoExit: 1 });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, keptNoExit: 1 });
     expect(existsSync(dir)).toBe(true);
+    // Past twice the retention is not enough: an unknown-owner directory (no run id) is held for three times it,
+    // including on the directory-mtime fallback.
     utimesSync(dir, NOW - 7 * DAY, NOW - 7 * DAY);
-    expect(await sweep()).toMatchObject({ ok: true, removed: 1, removedNoExit: 1 });
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 0, removedNoExit: 0, keptNoExit: 1 });
+    expect(existsSync(dir)).toBe(true);
+    utimesSync(dir, NOW - 10 * DAY, NOW - 10 * DAY);
+    expect(await sweep({ knownRunIds: [RUN_OWN] })).toMatchObject({ ok: true, removed: 1, removedNoExit: 1 });
     expect(existsSync(dir)).toBe(false);
   });
 

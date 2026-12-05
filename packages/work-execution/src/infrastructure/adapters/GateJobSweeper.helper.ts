@@ -190,7 +190,14 @@ export class GateJobSweeper {
     timeoutMs: number,
     deadlineMs: number,
   ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout'> {
-    const live = await readLiveRunAttemptIds(this.deps, timeoutMs);
+    // The initial live read is raced on THIS pass's own budget, so a read that outlasts it is a timeout,
+    // not an unreadable set: `readLiveRunAttemptIds` cannot distinguish the two, so it runs against the
+    // whole sweep deadline and the earlier `withinMs` boundary decides the reason.
+    const live = await withinMs(
+      readLiveRunAttemptIds(this.deps, Math.max(1, deadlineMs - Date.now())),
+      Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
+    );
+    if (live === TIMED_OUT) return 'timeout';
     if ('unavailable' in live) return null;
     if (Date.now() >= deadlineMs) return 'timeout';
     let listed: readonly unknown[] | null;
