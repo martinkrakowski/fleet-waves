@@ -147,7 +147,7 @@ async function runStop(args: readonly string[]): Promise<{ code: number; stderr:
   });
 }
 
-const hasPgrep = spawnSync('sh', ['-c', 'command -v pgrep && command -v ps'], {
+const hasPgrep = spawnSync('sh', ['-c', 'command -v pgrep && command -v pkill && command -v ps'], {
   stdio: 'ignore',
 }).status === 0;
 
@@ -239,8 +239,8 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
     async () => {
       // On TERM this forwarder execs `sleep 30` in place: the pid survives
       // with a different argv, which is exactly what a reused pid looks like
-      // between the snapshot and the signal. The script must re-check the
-      // argv immediately before every signal and leave this pid alone.
+      // between a match and a later signal. The script matches the argv and
+      // signals in one pkill call, so the KILL fallback leaves this pid alone.
       const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\nwhile :; do sleep 1; done");
       const b = await forwarder('dirB', 'sleep 30');
       const result = await runStop(['stop', a.dir]);
@@ -256,6 +256,20 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
         encoding: 'utf8',
       }).stdout;
       expect(args).toContain('sleep 30');
+    },
+  );
+
+  it(
+    'treats regex metacharacters in the fixture directory literally',
+    { timeout: 30000 },
+    async () => {
+      const a = await forwarder('fx.A', 'sleep 30');
+      const b = await forwarder('fxxA', 'sleep 30');
+      const result = await runStop(['stop', a.dir]);
+      expect(result.code).toBe(0);
+      await a.exited;
+      expect(isAlive(a.pid)).toBe(false);
+      expect(isAlive(b.pid)).toBe(true);
     },
   );
 

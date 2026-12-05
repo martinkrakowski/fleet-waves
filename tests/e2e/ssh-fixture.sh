@@ -43,58 +43,26 @@ if [ "$cmd" = stop ]; then
   d=$2
   # End any `ssh -N` or `ssh -f -N` port forwards opened through this fixture
   # (RunnerTunnelAdapter passes no -f, ocm-run does): their argv names the
-  # alias `fleet-e2e` and this fixture's own ssh config (`-F`). pgrep matches
-  # against the full argv, so the bracketed pattern never matches pgrep's own
-  # command line. Every signal follows a fresh pgrep and an argv check against
-  # this fixture's config, so a pid that exited and was reused is never hit.
-  # TERM first, then KILL for anything that survives.
-  if command -v pgrep >/dev/null 2>&1; then
-    config_token="$d/home/.ssh/config"
-    matches_fixture() {
-      case "$1" in
-        *ssh*" -F $config_token "*) ;;
-        *) return 1 ;;
-      esac
-      case "$1" in
-        *" -N "*fleet-e2e*) return 0 ;;
-      esac
-      return 1
-    }
-    # Pids of this fixture's forwarders right now: one pgrep and one ps for the
-    # whole candidate set (a ps per pid is far too slow on a host with many
-    # unrelated forwarders), each argv re-checked with matches_fixture.
-    fixture_pids() {
-      candidates=$(pgrep -f "[s]sh .*-N .*fleet-e2e" 2>/dev/null | tr '\n' ',' | sed 's/,$//')
-      [ -n "$candidates" ] || return 0
-      ps -ww -p "$candidates" -o pid=,args= 2>/dev/null | while read -r cpid cargv; do
-        if matches_fixture "$cargv"; then echo "$cpid"; fi
-      done
-    }
-    # Signal one pid only after its argv is re-checked right now: a pid that
-    # exited and was reused between the snapshot and the signal names a
-    # different argv, matches_fixture refuses it, and nothing is signaled.
-    # A ps that fails or comes back empty is treated as "no longer this
-    # fixture's forwarder" and left alone; cleanup continues regardless.
-    signal_fixture() {
-      spid=$1
-      ssignal=$2
-      sargv=$(ps -ww -p "$spid" -o args= 2>/dev/null) || return 0
-      [ -n "$sargv" ] || return 0
-      matches_fixture "$sargv" || return 0
-      kill -"$ssignal" "$spid" 2>/dev/null || true
-    }
-    for fpid in $(fixture_pids); do
-      signal_fixture "$fpid" TERM
-    done
+  # alias `fleet-e2e` and this fixture's own ssh config (`-F`). The argv test
+  # and the signal are ONE operation: pkill matches the full argv against a
+  # pattern naming this fixture's config and signals what matched in the same
+  # call, so there is no shell-level window between a check and a kill in which
+  # a pid could exit and be reused by an unrelated process (a separate ps then
+  # kill would leave one). A pid whose argv no longer matches (for example one
+  # that exec'd something else) is never signaled. The pattern's `[s]sh` keeps
+  # it from matching a command line that merely carries the pattern.
+  # TERM first, then a bounded wait, then KILL for anything that survives.
+  if command -v pkill >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    config_re=$(printf '%s' "$d/home/.ssh/config" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+    forwarder_re="[s]sh.*( -F ${config_re}( .*)? -N .*fleet-e2e| -N( .*)? -F ${config_re} .*fleet-e2e)"
+    pkill -TERM -f -- "$forwarder_re" 2>/dev/null || true
     i=0
     while [ "$i" -lt 20 ]; do
-      [ -n "$(fixture_pids)" ] || break
+      pgrep -f -- "$forwarder_re" >/dev/null 2>&1 || break
       sleep 0.1
       i=$((i + 1))
     done
-    for fpid in $(fixture_pids); do
-      signal_fixture "$fpid" KILL
-    done
+    pkill -KILL -f -- "$forwarder_re" 2>/dev/null || true
   fi
   pidfile="$d/sshd.pid"
   if [ -f "$pidfile" ]; then
