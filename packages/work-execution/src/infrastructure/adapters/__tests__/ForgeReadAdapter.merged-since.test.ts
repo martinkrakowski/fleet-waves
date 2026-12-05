@@ -44,12 +44,14 @@ function makeAdapter(options: Partial<ForgeReadAdapterOptions> = {}): ForgeReadA
 }
 
 function prNode(number: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const mergedAt = overrides.mergedAt ?? isoAt(HOUR_MS);
   return {
     number,
     headRefName: `PV${number}`,
     headRefOid: oid(number),
     baseRefName: 'main',
-    mergedAt: isoAt(HOUR_MS),
+    mergedAt,
+    updatedAt: mergedAt,
     ...overrides,
   };
 }
@@ -152,17 +154,29 @@ describe('listMergedPullRequestsSince: listed answers', () => {
     expect(result.pullRequests.map((entry) => entry.number)).toEqual([20, 4, 5, 9]);
   });
 
-  it('continues past a page containing an older PR updated after sinceIso and stops after a full page older than sinceIso minus margin', async () => {
+  it('continues past a page containing an older PR updated after sinceIso and stops after a full page last updated older than sinceIso minus margin', async () => {
     const pages = [
-      pageJson([prNode(1, { mergedAt: isoAt(HOUR_MS) }), prNode(2, { mergedAt: isoAt(-2 * HOUR_MS) })], {
-        hasNextPage: true,
-        endCursor: 'c1',
-      }),
+      pageJson(
+        [
+          prNode(1, { mergedAt: isoAt(HOUR_MS) }),
+          prNode(2, { mergedAt: isoAt(-2 * HOUR_MS), updatedAt: isoAt(HOUR_MS) }),
+        ],
+        {
+          hasNextPage: true,
+          endCursor: 'c1',
+        },
+      ),
       pageJson([prNode(3, { mergedAt: isoAt(2 * HOUR_MS) })], { hasNextPage: true, endCursor: 'c2' }),
-      pageJson([prNode(4, { mergedAt: isoAt(-DAY_MS - HOUR_MS) }), prNode(5, { mergedAt: isoAt(-3 * DAY_MS) })], {
-        hasNextPage: true,
-        endCursor: 'c3',
-      }),
+      pageJson(
+        [
+          prNode(4, { mergedAt: isoAt(-DAY_MS - HOUR_MS), updatedAt: isoAt(-DAY_MS - HOUR_MS) }),
+          prNode(5, { mergedAt: isoAt(-3 * DAY_MS), updatedAt: isoAt(-3 * DAY_MS) }),
+        ],
+        {
+          hasNextPage: true,
+          endCursor: 'c3',
+        },
+      ),
       pageJson([prNode(6, { mergedAt: isoAt(HOUR_MS) })]),
     ];
     let calls = 0;
@@ -176,12 +190,18 @@ describe('listMergedPullRequestsSince: listed answers', () => {
     expect(result.pullRequests.map((entry) => entry.number)).toEqual([1, 3]);
   });
 
-  it('does not stop on a page whose oldest PR is within the margin below sinceIso', async () => {
+  it('does not stop on a page whose oldest update is within the margin below sinceIso', async () => {
     const pages = [
-      pageJson([prNode(1, { mergedAt: isoAt(-DAY_MS) }), prNode(2, { mergedAt: isoAt(-3 * DAY_MS) })], {
-        hasNextPage: true,
-        endCursor: 'c1',
-      }),
+      pageJson(
+        [
+          prNode(1, { mergedAt: isoAt(-DAY_MS), updatedAt: isoAt(-HOUR_MS) }),
+          prNode(2, { mergedAt: isoAt(-3 * DAY_MS), updatedAt: isoAt(-2 * HOUR_MS) }),
+        ],
+        {
+          hasNextPage: true,
+          endCursor: 'c1',
+        },
+      ),
       pageJson([prNode(3, { mergedAt: isoAt(HOUR_MS) })]),
     ];
     let calls = 0;
@@ -189,6 +209,26 @@ describe('listMergedPullRequestsSince: listed answers', () => {
     const result = await read(adapter, { sinceIso: SINCE_ISO });
     expect(calls).toBe(2);
     expect(result.outcome === 'listed' && result.pullRequests.map((entry) => entry.number)).toEqual([3]);
+  });
+
+  it('does not stop on a page of old merged PRs edited recently and still lists a newer merge on a later page', async () => {
+    const pages = [
+      pageJson(
+        [
+          prNode(1, { mergedAt: isoAt(-3 * DAY_MS), updatedAt: isoAt(HOUR_MS) }),
+          prNode(2, { mergedAt: isoAt(-4 * DAY_MS), updatedAt: isoAt(-HOUR_MS) }),
+        ],
+        { hasNextPage: true, endCursor: 'c1' },
+      ),
+      pageJson([prNode(3, { mergedAt: isoAt(2 * HOUR_MS) })]),
+    ];
+    let calls = 0;
+    const adapter = makeAdapter({ runGh: async () => ok(pages[calls++] ?? pageJson([])) });
+    const result = await read(adapter, { sinceIso: SINCE_ISO });
+    expect(calls).toBe(2);
+    expect(result.outcome).toBe('listed');
+    if (result.outcome !== 'listed') return;
+    expect(result.pullRequests.map((entry) => entry.number)).toEqual([3]);
   });
 
   it('lists an empty answer when no PR merged since the cutoff', async () => {
@@ -452,6 +492,8 @@ describe('listMergedPullRequestsSince: refusal paths', () => {
       prNode(1, { headRefName: 7 }),
       prNode(1, { mergedAt: null }),
       prNode(1, { mergedAt: 'not a time' }),
+      prNode(1, { updatedAt: null }),
+      prNode(1, { updatedAt: 'not a time' }),
       prNode(1, { number: 'seven' }),
       'not a record',
     ];

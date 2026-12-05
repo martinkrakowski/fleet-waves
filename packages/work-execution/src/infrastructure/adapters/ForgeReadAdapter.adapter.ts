@@ -1550,15 +1550,17 @@ function mergedPullRequestsConnection(stdout: unknown): Record<string, unknown> 
 /**
  * One page of merged pull requests with head commit and base branch. GitHub
  * orders by `CREATED_AT` or `UPDATED_AT` only, never by merge time; a PR merged
- * after the cutoff has `updatedAt >= mergedAt`, so `UPDATED_AT DESC` lets the
- * read stop once a whole page is older than the cutoff by a margin, while the
- * per-PR `mergedAt` filter decides membership.
+ * after the cutoff has `updatedAt >= mergedAt`, so under `UPDATED_AT DESC` the
+ * read may stop only once a whole page's `updatedAt` is older than the cutoff
+ * by a margin — merge time is not the sort key, so an old merged PR edited
+ * recently must never end the read — while the per-PR `mergedAt` filter decides
+ * membership.
  */
 export const MERGED_PULL_REQUESTS_SINCE_QUERY = `query($owner: String!, $repo: String!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(states: MERGED, first: 100, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number headRefName headRefOid baseRefName mergedAt }
+      nodes { number headRefName headRefOid baseRefName mergedAt updatedAt }
     }
   }
 }`;
@@ -1566,7 +1568,7 @@ export const MERGED_PULL_REQUESTS_SINCE_QUERY = `query($owner: String!, $repo: S
 /** Pages above this are never read: a since-listing still paginated after them is partial. */
 export const MAX_MERGED_PULL_REQUESTS_SINCE_PAGES = 10;
 
-/** A page whose every PR merged before `since` minus this margin ends the read. */
+/** A page whose every PR was last updated before `since` minus this margin ends the read. */
 const MERGED_SINCE_STOP_MARGIN_MS = 86_400_000;
 
 /** A `sinceIso` further in the future than this is invalid. */
@@ -1596,17 +1598,21 @@ export type MergedPullRequestsSincePageParse =
   | {
       readonly kind: 'page';
       readonly pullRequests: readonly MergedPullRequestSinceSummary[];
+      /** The oldest `updatedAt` on the page, as parsed; null when the page is empty. */
+      readonly minUpdatedAtMs: number | null;
       readonly hasMore: boolean;
       readonly endCursor: string | null;
     }
   | { readonly kind: 'fail'; readonly reason: MergedPullRequestUnavailableReason };
 
-function parseMergedPullRequestSinceNode(node: unknown): MergedPullRequestSinceSummary | null {
+function parseMergedPullRequestSinceNode(
+  node: unknown,
+): { readonly summary: MergedPullRequestSinceSummary; readonly updatedAtMs: number } | null {
   const record = plainRecordWithoutReservedKeys(node);
   if (record === null) {
     return null;
   }
-  for (const required of ['number', 'headRefName', 'headRefOid', 'baseRefName', 'mergedAt']) {
+  for (const required of ['number', 'headRefName', 'headRefOid', 'baseRefName', 'mergedAt', 'updatedAt']) {
     if (!Object.hasOwn(record, required)) {
       return null;
     }
@@ -1619,22 +1625,31 @@ function parseMergedPullRequestSinceNode(node: unknown): MergedPullRequestSinceS
   const baseRefName = record['baseRefName'];
   const headRefOid = parseHex40(record['headRefOid']);
   const mergedAtIso = parseTimestamp(record['mergedAt']);
+  const updatedAtIso = parseTimestamp(record['updatedAt']);
   if (
     !isScreenedRefName(headRefName) ||
     !isScreenedRefName(baseRefName) ||
     headRefOid === null ||
-    typeof mergedAtIso !== 'string'
+    typeof mergedAtIso !== 'string' ||
+    typeof updatedAtIso !== 'string'
   ) {
     return null;
   }
-  return { number, headRef: headRefName, headRefOid, baseRefName, mergedAtIso };
+  const updatedAtMs = Date.parse(updatedAtIso);
+  if (!Number.isFinite(updatedAtMs)) {
+    return null;
+  }
+  return {
+    summary: { number, headRef: headRefName, headRefOid, baseRefName, mergedAtIso },
+    updatedAtMs,
+  };
 }
 
 /**
  * The pure parse of one GraphQL page of the since-listing: every node is a
  * plain record with a positive integer `number`, bounded non-secret ref names,
- * a 40-hex `headRefOid` and a parseable `mergedAt`; one bad node makes the
- * whole page unreadable, never a shorter list.
+ * a 40-hex `headRefOid`, a parseable `mergedAt` and a parseable `updatedAt`;
+ * one bad node makes the whole page unreadable, never a shorter list.
  */
 export function parseMergedPullRequestsSincePage(stdout: unknown): MergedPullRequestsSincePageParse {
   const unreadable: MergedPullRequestsSincePageParse = { kind: 'fail', reason: 'unreadable-pull-requests' };
@@ -1643,18 +1658,22 @@ export function parseMergedPullRequestsSincePage(stdout: unknown): MergedPullReq
     return unreadable;
   }
   const pullRequests: MergedPullRequestSinceSummary[] = [];
+  let minUpdatedAtMs: number | null = null;
   for (const node of connection.nodes as readonly unknown[]) {
-    const summary = parseMergedPullRequestSinceNode(node);
-    if (summary === null) {
+    const parsed = parseMergedPullRequestSinceNode(node);
+    if (parsed === null) {
       return unreadable;
     }
-    pullRequests.push(summary);
+    pullRequests.push(parsed.summary);
+    if (minUpdatedAtMs === null || parsed.updatedAtMs < minUpdatedAtMs) {
+      minUpdatedAtMs = parsed.updatedAtMs;
+    }
   }
   const cursor = pageCursor(connection.pageInfo);
   if (cursor === null) {
     return unreadable;
   }
-  return { kind: 'page', pullRequests, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+  return { kind: 'page', pullRequests, minUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
 }
 
 export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
@@ -1957,7 +1976,12 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         if (page.kind === 'fail') {
           return { outcome: 'unavailable', reason: page.reason };
         }
-        let everyNodeBeforeMargin = page.pullRequests.length > 0;
+        // The page order is `updatedAt` desc, not merge time: an old merged PR
+        // edited recently sorts ahead of newer merges, so only the page's
+        // oldest `updatedAt` may end the read — a PR merged at or after the
+        // cutoff always has `updatedAt >= mergedAt >= since`.
+        const everyNodeUpdatedBeforeMargin =
+          page.pullRequests.length > 0 && page.minUpdatedAtMs !== null && page.minUpdatedAtMs < stopBeforeMs;
         for (const summary of page.pullRequests) {
           if (seen.has(summary.number)) {
             return { outcome: 'unavailable', reason: 'unreadable-pull-requests' };
@@ -1967,14 +1991,11 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
           if (mergedAtMs >= sinceMs) {
             matches.push(summary);
           }
-          if (mergedAtMs >= stopBeforeMs) {
-            everyNodeBeforeMargin = false;
-          }
         }
         if (matches.length > limit) {
           return { outcome: 'unavailable', reason: 'partial-pull-requests' };
         }
-        if (!page.hasMore || everyNodeBeforeMargin) {
+        if (!page.hasMore || everyNodeUpdatedBeforeMargin) {
           return {
             outcome: 'listed',
             pullRequests: matches.sort(
