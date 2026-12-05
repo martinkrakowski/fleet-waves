@@ -27,6 +27,7 @@ import {
   parseRecordListOrQuarantine,
   readStoreBytes,
   sameStoreBytes,
+  assertStoreWritable,
 } from "./file-store.js";
 
 export const LANE_DECLARATIONS_FILE = "lane-declarations.json";
@@ -45,6 +46,11 @@ function refusal(reason: string): AppendDeclarationResult {
 export interface DeclarationRepositoryAdapterOptions {
   readonly stateDir?: string;
   /**
+   * Read-only (telemetry plan §3.3): an unreadable file is a read error with no quarantine copy
+   * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
+   */
+  readonly readOnly?: boolean;
+  /**
    * Test seam only: runs inside the lock after the current list is read and
    * before the compare-and-swap re-read, so a test can interleave a writer
    * that bypasses the lock. Undefined in production.
@@ -59,6 +65,7 @@ export class DeclarationRepositoryAdapter implements DeclarationRepositoryPort {
   constructor(private readonly options?: DeclarationRepositoryAdapterOptions) {}
 
   async list(): Promise<readonly LaneDeclarationRecord[]> {
+    const readOnly = this.options?.readOnly === true;
     if (this.quarantined) {
       return [];
     }
@@ -71,8 +78,12 @@ export class DeclarationRepositoryAdapter implements DeclarationRepositoryPort {
         path.join(stateDir, LANE_DECLARATIONS_FILE),
         await readStoreBytes(path.join(stateDir, LANE_DECLARATIONS_FILE)),
         parseLaneDeclarationStateRecord,
+        readOnly,
       );
     } catch (error: unknown) {
+      if (readOnly) {
+        throw error;
+      }
       if (error instanceof StateFileUnreadableError) {
         this.quarantined = true;
       }
@@ -83,6 +94,10 @@ export class DeclarationRepositoryAdapter implements DeclarationRepositoryPort {
   async append(
     record: LaneDeclarationRecord,
   ): Promise<AppendDeclarationResult> {
+    assertStoreWritable(
+      this.options?.readOnly === true,
+      "DeclarationRepositoryAdapter",
+    );
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
       this.inMemoryRecords.push(record);

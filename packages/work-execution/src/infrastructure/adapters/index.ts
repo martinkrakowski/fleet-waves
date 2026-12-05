@@ -74,6 +74,7 @@ export * from "./InvariantRunParkProbe.helper.js";
 export * from "./InvariantSeatCreditProbe.helper.js";
 export * from "./InvariantSnapshotAdapter.adapter.js";
 export * from "./JevMergeVetoAdapter.adapter.js";
+export * from "./journal-segments/index.js";
 export * from "./KillallDrillRecordAdapter.adapter.js";
 export * from "./KillallHaltMarkerAdapter.adapter.js";
 export * from "./KillallStopAgentUnavailableAdapter.adapter.js";
