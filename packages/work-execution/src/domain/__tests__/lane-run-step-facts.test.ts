@@ -10,6 +10,7 @@ import {
   laneRunAttemptDispatchResult,
   laneRunAttemptPlacement,
   laneRunCiFailureRecorded,
+  laneRunCollectRefusalNormalized,
   laneRunConductEntry,
   laneRunDispatchedAtIso,
   laneRunGateCongestion,
@@ -22,6 +23,7 @@ import {
   laneRunMergeEnqueueFact,
   laneRunParkedConductCount,
   laneRunPremergePost,
+  laneRunPrepareRefusedAtRound,
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunResultEntry,
@@ -657,6 +659,146 @@ describe('laneRunRefusedStep', () => {
       result(gateKey, 'completed', 'gate-passed'),
     ];
     expect(laneRunRefusedStep(entries, RUN_ID, 0)).toBeNull();
+  });
+});
+
+describe('laneRunCollectRefusalNormalized', () => {
+  const collectKey = (round: number) => keyOf({ round, step: 'collect', seatIndex: 0, attemptOrdinal: 1 });
+  const refusal = (round: number, reason: LaneRunResultReasonCode, outcome: LaneRunJournalOutcome = 'refused') => [
+    intent(collectKey(round)),
+    result(collectKey(round), outcome, reason),
+  ];
+
+  it.each(['edit-only-diff-findings', 'edits-outside-owned-paths', 'staged-content-findings'] as const)(
+    'is true for the normalized reason %s at the round',
+    (reason) => {
+      expect(laneRunCollectRefusalNormalized(refusal(1, reason), RUN_ID, 1)).toBe(true);
+    },
+  );
+
+  it.each(['collect-refused', 'edit-only-refused', 'no-completion-receipt', 'edit-only-unknown'] as const)(
+    'is false for the non-normalized reason %s',
+    (reason) => {
+      expect(laneRunCollectRefusalNormalized(refusal(1, reason), RUN_ID, 1)).toBe(false);
+    },
+  );
+
+  it('is false for a normalized reason on a non-collect step', () => {
+    const gateKey = keyOf({ round: 1, step: 'gate', seatIndex: 0, head12: HEAD });
+    const entries = [intent(gateKey), result(gateKey, 'refused', 'edit-only-diff-findings')];
+    expect(laneRunCollectRefusalNormalized(entries, RUN_ID, 1)).toBe(false);
+  });
+
+  it('is false for another round', () => {
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings'), RUN_ID, 0)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings'), RUN_ID, 2)).toBe(false);
+  });
+
+  it('is false for a non-refused or non-final outcome', () => {
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings', 'completed'), RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings', 'ambiguous'), RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings', 'uncertain'), RUN_ID, 1)).toBe(false);
+  });
+
+  it('is false when a later final result supersedes the refusal', () => {
+    const gateKey = keyOf({ round: 1, step: 'gate', seatIndex: 0, head12: HEAD });
+    const entries = [
+      ...refusal(1, 'edit-only-diff-findings'),
+      intent(gateKey),
+      result(gateKey, 'completed', 'gate-passed'),
+    ];
+    expect(laneRunCollectRefusalNormalized(entries, RUN_ID, 1)).toBe(false);
+  });
+
+  it('ignores another run\'s entries', () => {
+    expect(laneRunCollectRefusalNormalized(refusal(1, 'edit-only-diff-findings'), OTHER_RUN_ID, 1)).toBe(false);
+  });
+
+  it('is false for a malformed run id or a negative or unsafe round', () => {
+    const entries = refusal(1, 'edit-only-diff-findings');
+    expect(laneRunCollectRefusalNormalized(entries, BAD_RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(entries, RUN_ID, -1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(entries, RUN_ID, 1.5)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(entries, RUN_ID, Number.NaN)).toBe(false);
+  });
+
+  it('is false rather than throwing for hostile inputs', () => {
+    const throwing = new Proxy([], {
+      get() {
+        throw new Error('boom');
+      },
+    }) as unknown as readonly LaneRunJournalEntryRecord[];
+    expect(() => laneRunCollectRefusalNormalized(throwing, RUN_ID, 1)).not.toThrow();
+    expect(laneRunCollectRefusalNormalized(throwing, RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized(null as unknown as readonly LaneRunJournalEntryRecord[], RUN_ID, 1)).toBe(false);
+    expect(laneRunCollectRefusalNormalized([], 42 as unknown as string, 1)).toBe(false);
+  });
+});
+
+describe('laneRunPrepareRefusedAtRound', () => {
+  const prepareKey = (round: number, ordinal: number) =>
+    keyOf({ round, step: 'prepare', seatIndex: 0, attemptOrdinal: ordinal });
+  const prepared = (round: number, outcome: LaneRunJournalOutcome, reason: LaneRunResultReasonCode, ordinal = 2) => [
+    intent(prepareKey(round, ordinal)),
+    result(prepareKey(round, ordinal), outcome, reason),
+  ];
+
+  it('is true for a final refused prepare at the round', () => {
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'refused', 'prepare-refused'), RUN_ID, 2)).toBe(true);
+  });
+
+  it('is false for another round', () => {
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'refused', 'prepare-refused'), RUN_ID, 1)).toBe(false);
+  });
+
+  it('is false for a refusal on another step', () => {
+    const collectKey = keyOf({ round: 2, step: 'collect', seatIndex: 0, attemptOrdinal: 1 });
+    const entries = [intent(collectKey), result(collectKey, 'refused', 'collect-refused')];
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, 2)).toBe(false);
+  });
+
+  it('is false for a completed or non-final prepare', () => {
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'completed', 'prepared'), RUN_ID, 2)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'ambiguous', 'prepare-refused'), RUN_ID, 2)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'uncertain', 'prepare-refused'), RUN_ID, 2)).toBe(false);
+  });
+
+  it('is false when a later final prepare at the round succeeded', () => {
+    const entries = [...prepared(2, 'refused', 'prepare-refused', 3), ...prepared(2, 'completed', 'prepared', 4)];
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, 2)).toBe(false);
+  });
+
+  it('is not hidden by a later final result of another step or round', () => {
+    const collectKey = keyOf({ round: 1, step: 'collect', seatIndex: 0, attemptOrdinal: 1 });
+    const entries = [
+      ...prepared(2, 'refused', 'prepare-refused'),
+      intent(collectKey),
+      result(collectKey, 'refused', 'collect-refused'),
+    ];
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, 2)).toBe(true);
+  });
+
+  it('ignores another run\'s entries', () => {
+    expect(laneRunPrepareRefusedAtRound(prepared(2, 'refused', 'prepare-refused'), OTHER_RUN_ID, 2)).toBe(false);
+  });
+
+  it('is false for a malformed run id or a negative or unsafe round', () => {
+    const entries = prepared(2, 'refused', 'prepare-refused');
+    expect(laneRunPrepareRefusedAtRound(entries, BAD_RUN_ID, 2)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, -1)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, 0.5)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(entries, RUN_ID, Number.POSITIVE_INFINITY)).toBe(false);
+  });
+
+  it('is false rather than throwing for hostile inputs', () => {
+    const throwing = new Proxy([], {
+      get() {
+        throw new Error('boom');
+      },
+    }) as unknown as readonly LaneRunJournalEntryRecord[];
+    expect(() => laneRunPrepareRefusedAtRound(throwing, RUN_ID, 2)).not.toThrow();
+    expect(laneRunPrepareRefusedAtRound(throwing, RUN_ID, 2)).toBe(false);
+    expect(laneRunPrepareRefusedAtRound(null as unknown as readonly LaneRunJournalEntryRecord[], RUN_ID, 2)).toBe(false);
   });
 });
 

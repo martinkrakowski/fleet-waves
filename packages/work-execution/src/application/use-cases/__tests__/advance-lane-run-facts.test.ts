@@ -333,7 +333,7 @@ async function lastJournalState(harness: Harness): Promise<string | null> {
 
 function stepKey(parts: {
   readonly round: number;
-  readonly step: 'dispatch' | 'stop' | 'gate' | 'prepare';
+  readonly step: 'dispatch' | 'stop' | 'gate' | 'prepare' | 'collect';
   readonly seatIndex: number;
   readonly attemptOrdinal: number | null;
   readonly head12: string | null;
@@ -368,7 +368,7 @@ async function appendIntent(
 async function appendResult(
   harness: Harness,
   key: string,
-  outcome: 'completed',
+  outcome: 'completed' | 'refused',
   reasonCode: LaneRunResultReasonCode,
   recordedAtIso: string,
 ): Promise<void> {
@@ -1066,5 +1066,165 @@ describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
     expect(result.outcome === 'selected' && result.seat.id).toBe('fp-2');
     // Same instant, same seat: the preview's seat index is the fact's.
     expect(result.outcome === 'selected' && result.seatIndex).toBe(seatFact.ok ? seatFact.seatIndex : -1);
+  });
+});
+
+describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)', () => {
+  const FIX_ATTEMPT = attemptFixture({
+    id: 'attempt-example-2',
+    kind: 'fix',
+    fixNumber: 1,
+    priorAttemptId: 'attempt-example-1',
+    state: 'ended',
+    sessionId: 'session-example-1',
+  });
+  const CLEAN = { uncommittedPaths: [], untrackedPaths: [] };
+  type Inspect = (request: unknown) => Promise<unknown>;
+
+  async function refusedCollectHarness(
+    state: 'collecting' | 'fixing',
+    reasonCode: LaneRunResultReasonCode,
+    round = 1,
+  ): Promise<Harness> {
+    // The latest attempt is the one of `round`: attempt `round + 1`, each fix attempt chained to its prior.
+    const ordinal = round + 1;
+    const attempts = [attemptFixture({ state: 'ended' })];
+    for (let next = 2; next <= ordinal; next += 1) {
+      attempts.push({ ...FIX_ATTEMPT, id: 'attempt-example-' + next, fixNumber: next - 1, priorAttemptId: 'attempt-example-' + (next - 1) });
+    }
+    const attemptIds = attempts.map((attempt) => attempt.id);
+    const harness = await makeHarness(runRecord({ round, attemptIds }), attempts);
+    await conduct(harness, state, NOW);
+    await dispatchIntentAndResult(harness, round, 0, ordinal, NOW);
+    const key = stepKey({ round, step: 'collect', seatIndex: 0, attemptOrdinal: ordinal, head12: null });
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'refused', reasonCode, NOW);
+    return harness;
+  }
+
+  function advanceWithInspect(harness: Harness, inspect: Inspect | null) {
+    const deps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      ...(inspect === null ? {} : { worktreeInspect: { inspectWorktree: inspect as never } }),
+    };
+    return new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+  }
+
+  const PARKED_COLLECT = { outcome: 'parked', reason: 'step-refused', qualifier: 'collect' } as const;
+
+  it.each(['edit-only-diff-findings', 'edits-outside-owned-paths', 'staged-content-findings'] as const)(
+    'a normalized %s refusal with a clean worktree enters fixing',
+    async (reasonCode) => {
+      const harness = await refusedCollectHarness('collecting', reasonCode);
+      const requests: unknown[] = [];
+      const result = await advanceWithInspect(harness, async (request) => {
+        requests.push(request);
+        return CLEAN;
+      });
+      expect(result).toEqual({ outcome: 'entered', state: 'fixing' });
+      expect(requests).toEqual([
+        {
+          worktreePath: '/tmp/opencode/wo-example-1/wt-example-1',
+          baseCommit: COMMIT,
+          expectedArtifactPaths: [],
+          recordedHost: CONDUCTED_RUNNER,
+        },
+      ]);
+    },
+  );
+
+  it('a normalized refusal with an uncommitted or untracked path parks step-refused collect', async () => {
+    for (const dirty of [
+      { uncommittedPaths: ['a.ts'], untrackedPaths: [] },
+      { uncommittedPaths: [], untrackedPaths: ['b.ts'] },
+    ]) {
+      const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');
+      expect(await advanceWithInspect(harness, async () => dirty)).toEqual(PARKED_COLLECT);
+    }
+  });
+
+  it('a normalized refusal never reads clean from a missing, throwing or malformed worktreeInspect', async () => {
+    const answers: Array<Inspect | null> = [
+      null,
+      async () => {
+        throw new Error('boom');
+      },
+      async () => null,
+      async () => 'clean',
+      async () => ({ uncommittedPaths: 'none', untrackedPaths: [] }),
+      async () => ({ uncommittedPaths: [] }),
+    ];
+    for (const inspect of answers) {
+      const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');
+      expect(await advanceWithInspect(harness, inspect)).toEqual(PARKED_COLLECT);
+    }
+  });
+
+  it('a normalized refusal whose attempt records no host never reads clean', async () => {
+    const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');
+    await harness.attemptRepo.saveAttempt({ ...FIX_ATTEMPT, runner: null, revision: 1 });
+    let reads = 0;
+    const result = await advanceWithInspect(harness, async () => {
+      reads += 1;
+      return CLEAN;
+    });
+    expect(result).toEqual(PARKED_COLLECT);
+    expect(reads).toBe(0);
+  });
+
+  it('a non-normalized collect refusal parks without reading the worktree', async () => {
+    for (const reasonCode of ['collect-refused', 'edit-only-refused', 'no-completion-receipt'] as const) {
+      const harness = await refusedCollectHarness('collecting', reasonCode);
+      let reads = 0;
+      const result = await advanceWithInspect(harness, async () => {
+        reads += 1;
+        return CLEAN;
+      });
+      expect(result).toEqual(PARKED_COLLECT);
+      expect(reads).toBe(0);
+    }
+  });
+
+  it('a normalized refusal at round 2 parks blocker-after-round-2 and at round 0 parks step-refused collect', async () => {
+    const round2 = await refusedCollectHarness('collecting', 'edit-only-diff-findings', 2);
+    expect(await advanceWithInspect(round2, async () => CLEAN)).toEqual({
+      outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null,
+    });
+    const round0 = await refusedCollectHarness('collecting', 'edit-only-diff-findings', 0);
+    let reads = 0;
+    expect(await advanceWithInspect(round0, async () => {
+      reads += 1;
+      return CLEAN;
+    })).toEqual(PARKED_COLLECT);
+    expect(reads).toBe(0);
+  });
+
+  it('after the normalized refusal entered fixing, the ended round-1 attempt no longer waits prior-not-ended', async () => {
+    const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings');
+    const result = await advanceWithInspect(harness, async () => CLEAN);
+    expect(result).not.toEqual({ outcome: 'waiting', reason: 'prior-not-ended' });
+    expect(result.outcome).not.toBe('parked');
+  });
+
+  it('an ended round-1 attempt without a normalized refusal still waits prior-not-ended in fixing', async () => {
+    const harness = await refusedCollectHarness('fixing', 'collect-refused');
+    expect(await advanceWithInspect(harness, async () => CLEAN)).toEqual({
+      outcome: 'waiting', reason: 'prior-not-ended',
+    });
+  });
+
+  it('a refused round-2 prepare parks step-refused prepare instead of waiting prior-not-ended', async () => {
+    const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings');
+    const key = stepKey({ round: 2, step: 'prepare', seatIndex: 0, attemptOrdinal: 3, head12: null });
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'refused', 'prepare-refused', NOW);
+    expect(await advanceWithInspect(harness, async () => CLEAN)).toEqual({
+      outcome: 'parked', reason: 'step-refused', qualifier: 'prepare',
+    });
   });
 });
