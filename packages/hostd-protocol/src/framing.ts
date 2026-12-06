@@ -47,7 +47,7 @@ export function encodeFrame(frame: unknown): Uint8Array {
     throw new TypeError('a frame must be a JSON object');
   }
   const text = JSON.stringify(frame);
-  if (typeof text !== 'string') throw new TypeError('a frame must be a JSON object');
+  if (typeof text !== 'string' || !text.startsWith('{')) throw new TypeError('a frame must be a JSON object');
   const body = new TextEncoder().encode(text);
   if (body.byteLength > MAX_FRAME_BYTES) throw new RangeError('frame exceeds the frame limit');
   const line = new Uint8Array(body.byteLength + 1);

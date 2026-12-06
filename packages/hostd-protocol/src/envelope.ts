@@ -182,10 +182,43 @@ function checkOpaque(root: object): DecodeErrorCode | undefined {
   return undefined;
 }
 
+/**
+ * An independent copy of a validated value, so later mutation of the caller's
+ * input cannot change what was accepted. Iterative, preserves shared
+ * references, and reads only data properties already proven by `checkOpaque`.
+ */
+function snapshotOpaque(root: object): JsonObject {
+  const fresh = (source: object): Record<string, unknown> =>
+    (Array.isArray(source) ? new Array<unknown>(source.length) : {}) as Record<string, unknown>;
+  const copies = new Map<object, Record<string, unknown>>();
+  const rootCopy = fresh(root);
+  copies.set(root, rootCopy);
+  const pending: object[] = [root];
+  while (pending.length > 0) {
+    const source = pending.pop() as Record<string, unknown>;
+    const target = copies.get(source) as Record<string, unknown>;
+    for (const name of Object.keys(source)) {
+      const item = source[name];
+      if (typeof item === 'object' && item !== null) {
+        let copy = copies.get(item);
+        if (copy === undefined) {
+          copy = fresh(item);
+          copies.set(item, copy);
+          pending.push(item);
+        }
+        target[name] = copy;
+      } else {
+        target[name] = item;
+      }
+    }
+  }
+  return rootCopy as JsonObject;
+}
+
 function decodeOpaque(value: unknown): DecodeResult<JsonObject> {
   if (!isPlainObject(value)) return fail('invalid-field');
   const code = checkOpaque(value);
-  return code === undefined ? succeed(value as JsonObject) : fail(code);
+  return code === undefined ? succeed(snapshotOpaque(value)) : fail(code);
 }
 
 function decodeStringList(value: unknown): DecodeResult<readonly string[]> {

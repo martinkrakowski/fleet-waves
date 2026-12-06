@@ -47,6 +47,20 @@ describe('decodeRequest', () => {
     });
   });
 
+  it('returns a snapshot that later mutation of the input cannot change', () => {
+    const shared = { n: 1 };
+    const args = { list: [1, shared], again: shared, nested: { k: 'v' } };
+    const result = decodeRequest({ ...request(), args });
+    expect(result.ok).toBe(true);
+    args.list.push(2);
+    (args.nested as Record<string, unknown>).k = () => 1;
+    (args as Record<string, unknown>).extra = () => 1;
+    shared.n = 9;
+    if (!result.ok) return;
+    expect(result.value.args).toEqual({ list: [1, { n: 1 }], again: { n: 1 }, nested: { k: 'v' } });
+    expect(result.value.args).not.toBe(args);
+  });
+
   it('decodeRequest refuses a protocol version other than 1 with unsupported-version', () => {
     refused(decodeRequest({ ...request(), v: 2 }), 'unsupported-version');
     refused(decodeRequest({ ...request(), v: 0 }), 'unsupported-version');

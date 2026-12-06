@@ -28,6 +28,11 @@ describe('encodeFrame', () => {
     expect(new TextDecoder().decode(encodeFrame({ s: 'é✓' }))).toBe('{"s":"é✓"}\n');
   });
 
+  it('throws for an object whose JSON form is not an object', () => {
+    expect(() => encodeFrame(new Date(0))).toThrow(TypeError);
+    expect(() => encodeFrame({ toJSON: () => 'x' })).toThrow(TypeError);
+  });
+
   it('throws for non-objects and for a frame over the limit', () => {
     for (const frame of [null, undefined, [], 'x', 1, true]) {
       expect(() => encodeFrame(frame)).toThrow(TypeError);
