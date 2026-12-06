@@ -330,7 +330,8 @@ async function recordGateReceiptsGuarded(
   if (opened.outcome !== 'open') {
     return false;
   }
-  const diffRefusal = diffCheckRefusalOf(results, ctx.deps.isProxy);
+  const diffRefusal =
+    ctx.deps.isProxy === undefined ? null : diffCheckRefusalOf(results, ctx.deps.isProxy);
   const hasDiffCheckSkip =
     diffRefusal !== null && commandResults.some((result) => result.detail === 'skipped (diff-check)');
   const outcome = await gateReceipts.recordGateReceipts({
@@ -548,7 +549,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
       return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
     }
-    const diffRefusal = diffCheckRefusalOf(verdict.results ?? [], isProxy);
+    const diffRefusal = isProxy === undefined ? null : diffCheckRefusalOf(verdict.results ?? [], isProxy);
     const resultRefusal = await appendRunResult(
       ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? undefined : diffRefusal.code,
     );

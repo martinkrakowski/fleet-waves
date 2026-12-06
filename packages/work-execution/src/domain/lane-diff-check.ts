@@ -611,6 +611,20 @@ const DIFF_CHECK_POLLUTING_KEYS: readonly string[] = ["__proto__", "constructor"
 /** The fields every result record must carry, each a string. */
 const DIFF_CHECK_REQUIRED_FIELDS: readonly string[] = ["name", "kind", "verdict", "detail"];
 
+/**
+ * Encodes a finding path for the `diff-check` gate detail, whose entries are
+ * joined with `; `: `%` becomes `%25` and `;` becomes `%3B`, so a legal path
+ * containing `; ` can never be mistaken for an entry boundary.
+ */
+export function encodeDiffCheckPath(path: string): string {
+  return path.replace(/%/g, "%25").replace(/;/g, "%3B");
+}
+
+/** The inverse of `encodeDiffCheckPath`; other `%` sequences are kept as written. */
+export function decodeDiffCheckPath(encoded: string): string {
+  return encoded.replace(/%3B|%25/g, (match) => (match === "%3B" ? ";" : "%"));
+}
+
 export interface DiffCheckRefusalFinding {
   readonly path: string;
   readonly rule: string;
@@ -650,7 +664,7 @@ export function diffCheckRefusalOf(
     readonly verdict: string;
     readonly detail: string;
   }[],
-  isProxy: IsProxy = () => false,
+  isProxy: IsProxy,
 ): DiffCheckRefusal | null {
   const snap = snapshotPlainData(results, isProxy);
   if (!snap.ok || !Array.isArray(snap.value)) return null;
@@ -683,7 +697,7 @@ export function diffCheckRefusalOf(
     if (split < 1) continue;
     const left = entry.slice(0, split);
     const rule = entry.slice(split + 1);
-    const path = left.replace(/:\d+$/, "");
+    const path = decodeDiffCheckPath(left.replace(/:\d+$/, ""));
     if (path.length === 0 || rule.length === 0) continue;
     findings.push({ path, rule });
     if (findings.length >= DIFF_CHECK_REFUSAL_MAX_FINDINGS) break;

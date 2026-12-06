@@ -22,7 +22,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   checkLaneDiff,
-  diffCheckRefusalOf,
+  diffCheckRefusalOf as diffCheckRefusalOfWith,
+  encodeDiffCheckPath,
+  decodeDiffCheckPath,
   isFixedProtectedPath,
   pathUnderPrefix,
   validateAllowedPathPrefix,
@@ -907,6 +909,12 @@ describe("checkLaneDiff (KF-27: base-line allowance, symlinks, helper config key
 });
 
 describe("diffCheckRefusalOf", () => {
+  // The detector is a required argument; tests that are not about hostile
+  // input pass an accurate real one rather than a neutral stub.
+  const diffCheckRefusalOf = (
+    results: Parameters<typeof diffCheckRefusalOfWith>[0],
+    detector: (value: unknown) => boolean = (value) => types.isProxy(value),
+  ) => diffCheckRefusalOfWith(results, detector);
   const record = (kind: string, verdict: string, detail: string) => ({
     name: kind,
     kind,
@@ -939,6 +947,23 @@ describe("diffCheckRefusalOf", () => {
     const long = diffCheckRefusalOf(failing("1 finding(s): x.ts " + "r".repeat(200)));
     expect(long?.code).toHaveLength(64);
     expect(long?.code).toMatch(/^[a-z][a-z0-9-]{0,63}$/);
+  });
+
+  it("keeps a path containing the entry separator whole through the encode, join and parse round trip", () => {
+    const hostilePath = "outside; packages/owned/file.ts";
+    const detail = `2 finding(s): ${encodeDiffCheckPath(hostilePath)}:7 outside-allowed-paths; ${encodeDiffCheckPath("100%; x.ts")} rule-b`;
+    expect(detail).not.toContain("outside; ");
+    expect(diffCheckRefusalOf(failing(detail))).toEqual({
+      findings: [
+        { path: hostilePath, rule: "outside-allowed-paths" },
+        { path: "100%; x.ts", rule: "rule-b" },
+      ],
+      code: "diff-check-outside-allowed-paths",
+    });
+    for (const path of ["a; b", "%3B", "%25%3B;", "plain/x.ts", "a%b"]) {
+      expect(decodeDiffCheckPath(encodeDiffCheckPath(path))).toBe(path);
+    }
+    expect(encodeDiffCheckPath("a; b%")).toBe("a%3B b%25");
   });
 
   it("drops unparseable entries but keeps the valid ones", () => {

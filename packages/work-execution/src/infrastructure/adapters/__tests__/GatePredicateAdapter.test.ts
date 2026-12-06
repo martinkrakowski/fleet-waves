@@ -391,6 +391,25 @@ describe('GatePredicateAdapter', () => {
     expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
   });
 
+  it('encodes the entry separator inside a finding path so the detail stays unambiguous', async () => {
+    const { adapter } = makeAdapter(
+      happyGit,
+      {},
+      {
+        outcome: 'findings',
+        findings: [
+          { path: 'outside; packages/owned/file.ts', line: 2, rule: 'outside-allowed-paths' },
+        ],
+      },
+    );
+
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[1]).toMatchObject({
+      verdict: 'fail',
+      detail: '1 finding(s): outside%3B packages/owned/file.ts:2 outside-allowed-paths',
+    });
+  });
+
   it('marks every command skipped (diff-check) when diff-check fails', async () => {
     const request: EvaluateGatePredicatesRequest = {
       ...REQUEST,

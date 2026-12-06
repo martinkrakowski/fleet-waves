@@ -72,6 +72,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
 import type { PlainRecordSchema } from '@fleet/shared';
+import { encodeDiffCheckPath } from '../../domain/lane-diff-check.js';
 import { GATE_RECEIPT_TOOLCHAIN_NAMES, buildGateReceiptKey } from '../../domain/gate-receipt-key.js';
 import type { GateReceiptKey, GateReceiptToolchainVersions } from '../../domain/gate-receipt-key.js';
 import type { GateReceiptReusePort } from '../../application/ports/out/GateReceiptReusePort.out-port.js';
@@ -2075,7 +2076,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         .slice(0, 10)
         .map(
           (finding) =>
-            finding.path + (finding.line === undefined ? '' : ':' + finding.line) + ' ' + finding.rule,
+            encodeDiffCheckPath(finding.path) + (finding.line === undefined ? '' : ':' + finding.line) + ' ' + finding.rule,
         )
         .join('; ');
       return {
