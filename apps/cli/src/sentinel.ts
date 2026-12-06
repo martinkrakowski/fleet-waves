@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV13.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV14.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -11,7 +11,8 @@
  * Probe configuration lives in the operator environment, never in the command line: FLEET_SENTINEL_DRIVER_UNIT,
  * FLEET_SENTINEL_WORKTREE_CLONE, FLEET_SENTINEL_WORKTREE_LIMIT, FLEET_SENTINEL_WORKTREE_FS (optional),
  * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
- * provider credit read. A probe without its configuration is `unknown`, never `ok`.
+ * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
+ * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
  */
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -30,6 +31,10 @@ import {
   FindingsLogJsonlAdapter,
   InvariantJournalAdapter,
   InvariantSnapshotAdapter,
+  HeldWorkOrderRepositoryAdapter,
+  isZonedIsoDateTime,
+  LANE_RUN_TERMINAL_STATES,
+  WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LocalExecutor,
@@ -173,6 +178,129 @@ export function driverUnitEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     if (value !== undefined && value !== '') out[key] = value;
   }
   return out;
+}
+
+const BACKLOG_MAX_RECORDS = 4096;
+const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
+
+function ownData(record: unknown, key: string): unknown {
+  if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function denseList(value: unknown, max: number): readonly unknown[] | null {
+  if (!Array.isArray(value) || types.isProxy(value) || value.length > max) return null;
+  const out: unknown[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, i);
+    if (descriptor === undefined || !('value' in descriptor)) return null;
+    out.push(descriptor.value);
+  }
+  return out;
+}
+
+interface ActiveRunsBacklogDeps {
+  readonly runRepo: Pick<LaneRunRepositoryAdapter, 'list'>;
+  readonly runJournal: Pick<LaneRunJournalAdapter, 'listForRun' | 'listForRuns'>;
+  readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
+  readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
+}
+
+/**
+ * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp, and the
+ * backlog (parked runs, held work orders, queued units: a `ready` run, or a live work order with no run).
+ * Own data properties only; `null` when any store or record cannot be read.
+ */
+async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<{
+  activeRuns: number;
+  lastActiveRunAtIso: string | null;
+  parked: number;
+  held: number;
+  queued: number;
+} | null> {
+  const runs = denseList(await deps.runRepo.list(), BACKLOG_MAX_RECORDS);
+  if (runs === null) return null;
+  const runIds: string[] = [];
+  const runInfo: { runId: string; parked: boolean }[] = [];
+  const orderIdsWithRun = new Set<string>();
+  for (const run of runs) {
+    const runId = ownData(run, 'runId');
+    const workOrderId = ownData(run, 'workOrderId');
+    if (typeof runId !== 'string' || runId === '' || typeof workOrderId !== 'string') return null;
+    const parked = ownData(run, 'parked');
+    runIds.push(runId);
+    runInfo.push({ runId, parked: parked !== null && parked !== undefined });
+    orderIdsWithRun.add(workOrderId);
+  }
+
+  let journals: ReadonlyMap<string, readonly unknown[]>;
+  if (typeof deps.runJournal.listForRuns === 'function') {
+    const read: unknown = await deps.runJournal.listForRuns(runIds);
+    if (!(read instanceof Map) || !runIds.every((id) => read.has(id))) return null;
+    journals = read as ReadonlyMap<string, readonly unknown[]>;
+  } else {
+    const map = new Map<string, readonly unknown[]>();
+    for (const runId of runIds) {
+      const entries = denseList(await deps.runJournal.listForRun(runId), BACKLOG_MAX_JOURNAL_ENTRIES);
+      if (entries === null) return null;
+      map.set(runId, entries);
+    }
+    journals = map;
+  }
+
+  const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
+  let activeRuns = 0;
+  let parked = 0;
+  let queued = 0;
+  let lastMs = Number.NEGATIVE_INFINITY;
+  let lastIso: string | null = null;
+  for (const run of runInfo) {
+    const entries = denseList(journals.get(run.runId), BACKLOG_MAX_JOURNAL_ENTRIES);
+    if (entries === null) return null;
+    let state = 'ready';
+    for (const entry of entries) {
+      const kind = ownData(entry, 'kind');
+      const at = ownData(entry, 'recordedAtIso');
+      if (typeof kind !== 'string' || kind === '' || !isZonedIsoDateTime(at)) return null;
+      const atMs = Date.parse(at);
+      if (atMs > lastMs) {
+        lastMs = atMs;
+        lastIso = at;
+      }
+      if (kind === 'conduct') {
+        const entryState = ownData(entry, 'state');
+        if (typeof entryState !== 'string') return null;
+        state = entryState;
+      }
+    }
+    if (terminal.includes(state)) continue;
+    if (run.parked || state === 'parked') parked += 1;
+    else if (state === 'ready') queued += 1;
+    else activeRuns += 1;
+  }
+
+  const heldListed = await deps.heldOrderRepo.listHeldWorkOrders();
+  if (ownData(heldListed, 'outcome') !== 'ok') return null;
+  const heldRecords = denseList(ownData(heldListed, 'records'), BACKLOG_MAX_RECORDS);
+  if (heldRecords === null) return null;
+  const heldIds = new Set<string>();
+  for (const record of heldRecords) {
+    const id = ownData(record, 'workOrderId');
+    if (typeof id !== 'string') return null;
+    heldIds.add(id);
+  }
+
+  const orders = denseList(await deps.workOrderRepo.listWorkOrdersByProject(), BACKLOG_MAX_RECORDS);
+  if (orders === null) return null;
+  for (const order of orders) {
+    const id = ownData(order, 'id');
+    const state = ownData(order, 'state');
+    if (typeof id !== 'string' || typeof state !== 'string') return null;
+    if (state === 'merged' || state === 'stopped' || orderIdsWithRun.has(id) || heldIds.has(id)) continue;
+    queued += 1;
+  }
+  return { activeRuns, lastActiveRunAtIso: lastIso, parked, held: heldIds.size, queued };
 }
 
 /** Composes the real pass over read-only stores. Never takes the driver lease. */
@@ -321,6 +449,20 @@ export function composeSentinelRun(
     const health = configHealth();
     return health === undefined ? unavailable : { state: health.reaper };
   };
+  // INV14: counts only, from the read-only run, journal, work order and held-order stores. Any store that cannot
+  // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
+  const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
+  const heldOrderRepo = stateDir === undefined ? undefined : new HeldWorkOrderRepositoryAdapter({ stateDir });
+  readers.activeRunsBacklog = async () => {
+    if (runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined) {
+      return unavailable;
+    }
+    try {
+      return (await readActiveRunsBacklog({ runRepo, runJournal, workOrderRepo, heldOrderRepo })) ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
   const fsPath = envValue(env, 'FLEET_SENTINEL_WORKTREE_FS') ?? clone;
@@ -399,7 +541,13 @@ export function sentinelDoctorUnchangedDebounceMinutes(options: SentinelCliOptio
 /** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
 export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
   const p = resolvedInvariantsPolicy(options);
+  const stall = envValue(options.env ?? process.env, 'FLEET_SENTINEL_STALL_MINUTES');
+  // A set-but-invalid value becomes 0, which `readThresholds` refuses (every check `unknown`), never silently the
+  // default. NaN would not do: the request and snapshot copies reject a non-finite number before the thresholds are read.
+  const stallMinutes =
+    stall === undefined ? undefined : /^[0-9]{1,5}$/.test(stall) && Number(stall) >= 1 && Number(stall) <= 10_080 ? Number(stall) : 0;
   return {
+    ...(stallMinutes === undefined ? {} : { activeRunsStallMinutes: stallMinutes }),
     gatingStallMinutes: p.gatingStallMinutes,
     gatingStallMinCount: p.gatingStallMinCount,
     worktreeMargin: p.worktreeMargin,

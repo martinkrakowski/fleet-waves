@@ -1,14 +1,25 @@
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { InvariantResult, RunInvariantChecksRequest, RunInvariantChecksResult } from '@fleet/work-execution';
+import {
+  HeldWorkOrderRepositoryAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  WorkOrderRepositoryAdapter,
+  computeRegisterWorkOrderRequestDigest,
+  overlapPathCode,
+  type InvariantResult,
+  type RunInvariantChecksRequest,
+  type RunInvariantChecksResult,
+} from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
 import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13'] as const;
+const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -87,7 +98,7 @@ describe('fleet-v2 sentinel invariants', () => {
   });
 
   it('passes the policy defaults as thresholds when the installation is invalid or absent', async () => {
-    const t = sentinelThresholds({ loadInstallation: () => ({ status: 'invalid' }) as never });
+    const t = sentinelThresholds({ loadInstallation: () => ({ status: 'invalid' }) as never, env: {} });
     expect(t).toEqual({
       gatingStallMinutes: 30,
       gatingStallMinCount: 5,
@@ -104,7 +115,7 @@ describe('fleet-v2 sentinel invariants', () => {
       slowPassMaxSeconds: 900,
       slowPassWindow: 10,
     });
-    expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); } })).toEqual(t);
+    expect(sentinelThresholds({ loadInstallation: () => { throw new Error('boom'); }, env: {} })).toEqual(t);
   });
 
   it('INV10 uses the conductor policy grace window, so the sentinel and the conductor agree', () => {
@@ -220,5 +231,267 @@ describe('sentinel driver-unit probe environment', () => {
     expect(env.XDG_RUNTIME_DIR).toBe('/run/user/1000');
     expect(Object.keys(env)).not.toContain('GH_TOKEN');
     expect(Object.keys(env)).not.toContain('SSH_AUTH_SOCK');
+  });
+});
+
+describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only stores', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const newDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv14-'));
+    dirs.push(dir);
+    return dir;
+  };
+  const minutesAgo = (m: number): string => new Date(Date.parse(NOW) - m * 60_000).toISOString();
+
+  const workOrder = (id: string, state: 'approved' | 'merged' = 'approved') => ({
+    id,
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    laneId: 'lane-1',
+    repository: 'acme/fleet',
+    baseCommit: '1111111111111111111111111111111111111111',
+    ownedPaths: ['packages/a/src'],
+    policyRevision: 'rev-1',
+    prerequisiteWorkOrderIds: [],
+    state,
+    revision: 1,
+    createdAtIso: '2026-12-01T00:00:00.000Z',
+    updatedAtIso: '2026-12-01T00:00:00.000Z',
+  });
+
+  let entrySeq = 0;
+  let runSeq = 0;
+  async function seedRun(dir: string, workOrderId: string, conducts: readonly { state: string; at: string }[]): Promise<void> {
+    runSeq += 1;
+    const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
+    const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
+      version: 1,
+      runId,
+      workOrderId,
+      tier: 1,
+      seatPlanRef: 'a'.repeat(64),
+      cursors: { 'first-pass': 0, fix: null, review: null },
+      round: 0,
+      attemptIds: [],
+      prNumber: null,
+      parked: null,
+      parkCount: 0,
+      lease: null,
+      revision: 1,
+      runPolicyRevision: 'rev-1',
+    } as never);
+    expect(created.outcome).toBe('saved');
+    const journal = new LaneRunJournalAdapter({ stateDir: dir });
+    for (const conduct of conducts) {
+      entrySeq += 1;
+      const appended = await journal.append({
+        version: 1,
+        entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+        kind: 'conduct',
+        key: null,
+        runId,
+        recordedAtIso: conduct.at,
+        mode: null,
+        expectedRevision: null,
+        mintedId: null,
+        outcome: null,
+        reasonCode: null,
+        detail: null,
+        grantId: null,
+        state: conduct.state,
+      } as never);
+      expect(appended.outcome).toBe('appended');
+    }
+  }
+
+  async function seedHeld(dir: string, workOrderId: string): Promise<void> {
+    const repo = new HeldWorkOrderRepositoryAdapter({ stateDir: dir });
+    const request = {
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      laneId: 'lane-1',
+      repository: 'acme/fleet',
+      baseCommit: '1111111111111111111111111111111111111111',
+      ownedPaths: ['packages/a/src'],
+      policyRevision: 'rev-1',
+      risk: 'high' as const,
+      baseBranch: 'main',
+      prerequisiteWorkOrderIds: [],
+    };
+    const requestDigest = computeRegisterWorkOrderRequestDigest(workOrderId, request, null);
+    const intentId = `hold-${requestDigest.slice(0, 24)}`;
+    const recorded = await repo.recordHoldIntent({
+      version: 1,
+      stage: 'intent',
+      intentId,
+      workOrderId,
+      requestDigest,
+      briefRequestRef: null,
+      blockerKind: 'open-pr',
+      blockerId: '42',
+      pathCode: overlapPathCode('packages/a/src'),
+      heldAtIso: '2026-12-02T08:00:00.000Z',
+    });
+    expect(recorded.outcome).toBe('recorded');
+    expect((await repo.completeHoldIntent({ intentId, workOrderId, requestDigest })).outcome).toBe('held');
+  }
+
+  async function inv14(dir: string, env: Record<string, string> = {}): Promise<{ code: number; verdict: string; evidence: string[]; all: { id: string; verdict: string; evidence: string[] }[] }> {
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--json'], c.io, { stateDir: dir, now: () => NOW, env: { ...PROBE_ENV, ...env } });
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    const row = parsed.results.find((r) => r.id === 'INV14');
+    expect(row).toBeDefined();
+    return { code, verdict: row!.verdict, evidence: row!.evidence, all: parsed.results };
+  }
+
+  it('fails with category=held and idleMin=90 when the only run finished 90 minutes ago and one work order is held', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-1', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await seedHeld(dir, 'wo-held-1');
+    const r = await inv14(dir);
+    expect(r.code).toBe(1);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toEqual([
+      'check=active-runs-nonzero-while-backlog',
+      'category=held',
+      'idleMin=90',
+      'threshold=60',
+      'parked=0',
+      'held=1',
+      'queued=0',
+    ]);
+  });
+
+  it('fails with category=parked-awaiting-rescue when the only live run is journaled as parked 90 minutes ago', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-parked-1', [
+      { state: 'running', at: minutesAgo(120) },
+      { state: 'parked', at: minutesAgo(90) },
+    ]);
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toContain('category=parked-awaiting-rescue');
+    expect(r.evidence).toContain('parked=1');
+    expect(r.evidence).toContain('idleMin=90');
+  });
+
+  it('fails with category=queued-not-dispatched when a live work order has no run and the last run finished 90 minutes ago', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-2', [{ state: 'merged', at: minutesAgo(90) }]);
+    await new WorkOrderRepositoryAdapter({ stateDir: dir }).saveWorkOrder(workOrder('wo-waiting-1'));
+    await new WorkOrderRepositoryAdapter({ stateDir: dir }).saveWorkOrder(workOrder('wo-done-2', 'merged'));
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toContain('category=queued-not-dispatched');
+    expect(r.evidence).toContain('queued=1');
+  });
+
+  it('counts a run with no conduct entry (ready, not yet dispatched) as queued, not active', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-6', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await seedRun(dir, 'wo-ready-6', []);
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toContain('category=queued-not-dispatched');
+    expect(r.evidence).toContain('queued=1');
+  });
+
+  it('does not count a live work order that already has a run as queued', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-owned-7', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await new WorkOrderRepositoryAdapter({ stateDir: dir }).saveWorkOrder(workOrder('wo-owned-7'));
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('ok');
+    expect(r.evidence).toEqual(['activeRuns=0', 'backlog=0']);
+  });
+
+  it('is ok while a run is active, even with a held work order and an old journal', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-live-1', [{ state: 'running', at: minutesAgo(300) }]);
+    await seedHeld(dir, 'wo-held-2');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('ok');
+    expect(r.evidence).toEqual(['activeRuns=1', 'parked=0', 'held=1', 'queued=0']);
+  });
+
+  it('is ok with backlog=0 on an empty state directory', async () => {
+    const r = await inv14(newDir());
+    expect(r.verdict).toBe('ok');
+    expect(r.evidence).toEqual(['activeRuns=0', 'backlog=0']);
+  });
+
+  it('is unknown with no-run-journal-timestamp when work is held but no run was ever journaled', async () => {
+    const dir = newDir();
+    await seedHeld(dir, 'wo-held-3');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('unknown');
+    expect(r.evidence[0]).toBe('refusal:no-run-journal-timestamp');
+  });
+
+  it('is unknown with refusal:probe-unavailable when held-work-orders.json is unreadable, and leaves it untouched', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-3', [{ state: 'stopped', at: minutesAgo(90) }]);
+    writeFileSync(join(dir, 'held-work-orders.json'), '{ not json');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('unknown');
+    expect(r.evidence).toEqual(['refusal:probe-unavailable']);
+    expect(readFileSync(join(dir, 'held-work-orders.json'), 'utf8')).toBe('{ not json');
+  });
+
+  it('is unknown with refusal:probe-unavailable when no state directory is configured', async () => {
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env: { ...PROBE_ENV } });
+    const row = (JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] }).results.find((x) => x.id === 'INV14');
+    expect(code).toBe(1);
+    expect(row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  it('reads FLEET_SENTINEL_STALL_MINUTES: 120 keeps a 90-minute idle ok, 30 fails it, and the threshold is echoed', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-4', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await seedHeld(dir, 'wo-held-4');
+    const relaxed = await inv14(dir, { FLEET_SENTINEL_STALL_MINUTES: '120' });
+    expect(relaxed.verdict).toBe('ok');
+    expect(relaxed.evidence).toEqual(['activeRuns=0', 'idleMin=90', 'threshold=120']);
+    const strict = await inv14(dir, { FLEET_SENTINEL_STALL_MINUTES: '30' });
+    expect(strict.verdict).toBe('fail');
+    expect(strict.evidence).toContain('threshold=30');
+  });
+
+  it('refuses every check as unknown with refusal:invalid-thresholds and exits 1 for a set-but-invalid FLEET_SENTINEL_STALL_MINUTES', async () => {
+    const dir = newDir();
+    for (const bad of ['0', '-5', '-1', 'abc', '1.5', '10081', '60min', ' 60']) {
+      const r = await inv14(dir, { FLEET_SENTINEL_STALL_MINUTES: bad });
+      expect(r.code, bad).toBe(1);
+      expect(r.all, bad).toHaveLength(IDS.length);
+      expect(r.all.every((x) => x.verdict === 'unknown' && x.evidence[0] === 'refusal:invalid-thresholds'), bad).toBe(true);
+    }
+  });
+
+  it('sentinelThresholds omits the stall minutes when unset or empty, passes a valid integer, and passes 0 for an invalid one', () => {
+    const base = { loadInstallation: () => ({ status: 'invalid' }) as never };
+    expect(sentinelThresholds({ ...base, env: {} })).not.toHaveProperty('activeRunsStallMinutes');
+    expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '' } })).not.toHaveProperty('activeRunsStallMinutes');
+    expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '1' } }).activeRunsStallMinutes).toBe(1);
+    expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '120' } }).activeRunsStallMinutes).toBe(120);
+    expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '10080' } }).activeRunsStallMinutes).toBe(10_080);
+    for (const bad of ['0', '-5', 'abc', '10081', '1e2', '0x10']) {
+      expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: bad } }).activeRunsStallMinutes, bad).toBe(0);
+    }
+  });
+
+  it('never writes the stores it reads: the run, journal, work order and held files are byte-identical after a pass', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-5', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await seedHeld(dir, 'wo-held-5');
+    const watched = ['lane-runs.json', 'run-journal.json', 'held-work-orders.json'];
+    const before = watched.map((f) => readFileSync(join(dir, f), 'utf8'));
+    await inv14(dir);
+    expect(watched.map((f) => readFileSync(join(dir, f), 'utf8'))).toEqual(before);
+    expect(readdirSync(dir).filter((f) => /lease|\.lock$/i.test(f))).toEqual([]);
   });
 });
