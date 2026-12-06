@@ -118,6 +118,14 @@ export interface EvaluateGatePredicatesRequest {
   readonly jobKey?: string;
   /** Jobs a previous call already reported (journalled). A reported job whose record is gone is lost, never re-run. */
   readonly knownJobs?: readonly GateJobRecord[];
+  /**
+   * Journals a job's record (with its key) BEFORE the job is started on the host. When it rejects, the
+   * adapter does not start the job and answers pending, so a failed append leaves no orphan job whose
+   * key was lost; the next call simply starts it. If the record is journalled but the host never creates
+   * the job (the process dies or ssh fails between the two), the next call reads it as lost and the gate
+   * decides unknown; a journalled job is never silently restarted. Absent: the record is journalled only after the call.
+   */
+  readonly recordJob?: (job: GateJobRecord) => Promise<void>;
 }
 
 /** One detached gate job the host is (or was) running; durable on the host and in the journal. */

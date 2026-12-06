@@ -26,6 +26,7 @@ import {
   parseRecordListOrQuarantine,
   readStoreBytes,
   sameStoreBytes,
+  assertStoreWritable,
 } from "./file-store.js";
 
 export const BRIEF_READS_FILE = "brief-reads.json";
@@ -81,6 +82,11 @@ function latestOf(
 export interface BriefReadRepositoryAdapterOptions {
   readonly stateDir?: string;
   /**
+   * Read-only (telemetry plan §3.3): an unreadable file is a read error with no quarantine copy
+   * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
+   */
+  readonly readOnly?: boolean;
+  /**
    * Test seam only: runs inside the lock after the current list is read and
    * before the compare-and-swap re-read, so a test can interleave a writer
    * that bypasses the lock. Undefined in production.
@@ -95,6 +101,7 @@ export class BriefReadRepositoryAdapter implements BriefReadRepositoryPort {
   constructor(private readonly options?: BriefReadRepositoryAdapterOptions) {}
 
   async latest(lane: LaneRef): Promise<BriefReadRecord | null> {
+    const readOnly = this.options?.readOnly === true;
     if (this.quarantined) {
       return null;
     }
@@ -108,10 +115,14 @@ export class BriefReadRepositoryAdapter implements BriefReadRepositoryPort {
           path.join(stateDir, BRIEF_READS_FILE),
           await readStoreBytes(path.join(stateDir, BRIEF_READS_FILE)),
           parseBriefReadStateRecord,
+          readOnly,
         ),
         lane,
       );
     } catch (error: unknown) {
+      if (readOnly) {
+        throw error;
+      }
       if (error instanceof StateFileUnreadableError) {
         this.quarantined = true;
       }
@@ -120,6 +131,10 @@ export class BriefReadRepositoryAdapter implements BriefReadRepositoryPort {
   }
 
   async put(record: BriefReadRecord): Promise<PutBriefReadResult> {
+    assertStoreWritable(
+      this.options?.readOnly === true,
+      "BriefReadRepositoryAdapter",
+    );
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
       const updated = replaceLaneRead(this.inMemoryRecords, record);
@@ -144,6 +159,7 @@ export class BriefReadRepositoryAdapter implements BriefReadRepositoryPort {
         target,
         await readStoreBytes(target),
         parseBriefReadStateRecord,
+        this.options?.readOnly === true,
       );
     } catch (error: unknown) {
       if (error instanceof StateFileUnreadableError) {

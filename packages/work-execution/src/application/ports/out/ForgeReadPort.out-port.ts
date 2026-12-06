@@ -307,6 +307,40 @@ export type ListMergedPullRequestsResult =
 /** The port's declared bound on one merged-PR listing, shared with the adapter. */
 export const MAX_MERGED_PULL_REQUESTS = 500;
 
+// --- PRL1a: read-only merged-PR listing since a cutoff ------------------------
+
+/** The result bound of one since-listing when the request names no `limit`. */
+export const DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT = 200;
+
+/** The largest `limit` a since-listing accepts. */
+export const MAX_MERGED_PULL_REQUESTS_SINCE = 500;
+
+/** One merged pull request: number, head branch and commit, base branch and merge time. */
+export interface MergedPullRequestSinceSummary {
+  readonly number: number;
+  readonly headRef: string;
+  /** The head commit: 40 lowercase hex characters. */
+  readonly headRefOid: string;
+  readonly baseRefName: string;
+  readonly mergedAtIso: string;
+}
+
+export interface ListMergedPullRequestsSinceRequest {
+  /** A strict ISO-8601 UTC instant (`YYYY-MM-DDTHH:MM:SS[.mmm]Z`); a PR merged at or after it is listed. */
+  readonly sinceIso: string;
+  /** Overrides the adapter's configured repository for one read. */
+  readonly repository?: ForgeRepositoryRef;
+  /** A safe integer in `1..MAX_MERGED_PULL_REQUESTS_SINCE`; absent reads up to `DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT`. */
+  readonly limit?: number;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** A partial or unreadable answer is `unavailable`, never an empty or truncated list. */
+export type ListMergedPullRequestsSinceResult =
+  | { readonly outcome: 'listed'; readonly pullRequests: readonly MergedPullRequestSinceSummary[] }
+  | { readonly outcome: 'unavailable'; readonly reason: MergedPullRequestUnavailableReason };
+
 export interface ForgeReadPort {
   /**
    * Read one pull request's changed file paths (at most
@@ -345,6 +379,14 @@ export interface ForgeReadPort {
    * breaking the port's other consumers.
    */
   listMergedPullRequests?(request: ListMergedPullRequestsRequest): Promise<ListMergedPullRequestsResult>;
+  /**
+   * List the repository's pull requests merged at or after `sinceIso` (number,
+   * head branch and commit, base branch, merge time), ordered by merge time
+   * then number; mutates nothing and is never cached. A partial, oversized or
+   * unreadable answer is unavailable, never a truncated list. Optional so a
+   * caller without it refuses instead of assuming success.
+   */
+  listMergedPullRequestsSince?(request: ListMergedPullRequestsSinceRequest): Promise<ListMergedPullRequestsSinceResult>;
   /**
    * List every open pull request against one base branch (fully paginated);
    * mutates nothing.
