@@ -123,6 +123,7 @@ describe('jsonl-segment', () => {
       entries: [],
       scannedBytes: statSync(segment).size,
       tornTailBytes: 0,
+      lineByteLengths: [],
     });
   });
 
@@ -232,16 +233,16 @@ describe('jsonl-segment', () => {
   it('ignores torn final fragment in readSegment and removes it with truncateTornTail', async () => {
     writeFileSync(segment, '{"a":1}\n{"b":');
     const read = await readSegment(segment);
-    expect(read).toEqual({ entries: [{ a: 1 }], scannedBytes: 8, tornTailBytes: 5 });
+    expect(read).toEqual({ entries: [{ a: 1 }], scannedBytes: 8, tornTailBytes: 5, lineByteLengths: [8] });
     const spy = spyFs();
     await truncateTornTail(segment, read.scannedBytes, { fs: spy.fs });
     expect(readFileSync(segment, 'utf8')).toBe('{"a":1}\n');
     expect(spy.calls.sync).toBe(1);
     expect(spy.calls.close).toBe(1);
-    expect(await readSegment(segment)).toEqual({ entries: [{ a: 1 }], scannedBytes: 8, tornTailBytes: 0 });
+    expect(await readSegment(segment)).toEqual({ entries: [{ a: 1 }], scannedBytes: 8, tornTailBytes: 0, lineByteLengths: [8] });
 
     writeFileSync(segment, '{"a":1}\n{"b":2}\n{"c"');
-    expect(await readSegment(segment, 8)).toEqual({ entries: [{ b: 2 }], scannedBytes: 16, tornTailBytes: 4 });
+    expect(await readSegment(segment, 8)).toEqual({ entries: [{ b: 2 }], scannedBytes: 16, tornTailBytes: 4, lineByteLengths: [8] });
     await truncateTornTail(segment, 0);
     expect(statSync(segment).size).toBe(0);
   });
