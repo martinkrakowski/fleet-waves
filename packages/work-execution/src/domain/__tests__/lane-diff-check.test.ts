@@ -960,10 +960,14 @@ describe("diffCheckRefusalOf", () => {
       ],
       code: "diff-check-outside-allowed-paths",
     });
-    for (const path of ["a; b", "%3B", "%25%3B;", "plain/x.ts", "a%b"]) {
+    expect(diffCheckRefusalOf(failing(`1 finding(s): ${encodeDiffCheckPath("report:2026")} rule`))?.findings).toEqual([
+      { path: "report:2026", rule: "rule" },
+    ]);
+    for (const path of ["a; b", "%3B", "%25%3B;", "plain/x.ts", "a%b", "r:12", "%3A:"]) {
       expect(decodeDiffCheckPath(encodeDiffCheckPath(path))).toBe(path);
     }
     expect(encodeDiffCheckPath("a; b%")).toBe("a%3B b%25");
+    expect(encodeDiffCheckPath("r:12")).toBe("r%3A12");
   });
 
   it("drops unparseable entries but keeps the valid ones", () => {

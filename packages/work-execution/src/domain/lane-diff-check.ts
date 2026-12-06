@@ -613,16 +613,17 @@ const DIFF_CHECK_REQUIRED_FIELDS: readonly string[] = ["name", "kind", "verdict"
 
 /**
  * Encodes a finding path for the `diff-check` gate detail, whose entries are
- * joined with `; `: `%` becomes `%25` and `;` becomes `%3B`, so a legal path
- * containing `; ` can never be mistaken for an entry boundary.
+ * joined with `; `: `%` becomes `%25`, `;` becomes `%3B` and `:` becomes `%3A`, so a legal path
+ * containing `; ` can never be mistaken for an entry boundary and a path ending
+ * in `:<digits>` can never be mistaken for a path with a line number.
  */
 export function encodeDiffCheckPath(path: string): string {
-  return path.replace(/%/g, "%25").replace(/;/g, "%3B");
+  return path.replace(/%/g, "%25").replace(/;/g, "%3B").replace(/:/g, "%3A");
 }
 
 /** The inverse of `encodeDiffCheckPath`; other `%` sequences are kept as written. */
 export function decodeDiffCheckPath(encoded: string): string {
-  return encoded.replace(/%3B|%25/g, (match) => (match === "%3B" ? ";" : "%"));
+  return encoded.replace(/%3B|%3A|%25/g, (match) => (match === "%3B" ? ";" : match === "%3A" ? ":" : "%"));
 }
 
 export interface DiffCheckRefusalFinding {
