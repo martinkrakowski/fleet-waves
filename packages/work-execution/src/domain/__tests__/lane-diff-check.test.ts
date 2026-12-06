@@ -1047,6 +1047,34 @@ describe("diffCheckRefusalOf", () => {
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
   });
 
+  it("refuses a result record with a missing or wrong-typed required field by returning null", () => {
+    // Positive control: the same array without the damage parses.
+    expect(diffCheckRefusalOf(failing(VALID))).toEqual(EXPECTED_VALID);
+    for (const field of ["name", "kind", "verdict", "detail"] as const) {
+      const missing = failing(VALID).map((entry) => {
+        const copy = { ...entry } as Record<string, unknown>;
+        delete copy[field];
+        return copy;
+      });
+      expect(diffCheckRefusalOf(missing as never)).toBeNull();
+    }
+    // A non-string `name` on the diff-check result, even with kind, verdict
+    // and detail parseable, is refused.
+    expect(
+      diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), name: 7 }] as never),
+    ).toBeNull();
+    expect(
+      diffCheckRefusalOf([{ ...record("diff-check", "fail", VALID), name: undefined }] as never),
+    ).toBeNull();
+    // The shape applies to every element, not only the diff-check one.
+    expect(
+      diffCheckRefusalOf([
+        { kind: "commit", verdict: "pass", detail: "HEAD is the candidate commit" },
+        record("diff-check", "fail", VALID),
+      ] as never),
+    ).toBeNull();
+  });
+
   it("never echoes anything but path and rule from the detail", () => {
     const parsed = diffCheckRefusalOf(failing("1 finding(s): src/x.ts:3 secret-pattern:aws"));
     expect(Object.keys(parsed!.findings[0]!).sort()).toEqual(["path", "rule"]);

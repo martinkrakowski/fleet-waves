@@ -608,6 +608,8 @@ export function parseLaneDiffCliArgs(argv: unknown): LaneDiffCliArgsParseResult 
 const DIFF_CHECK_REFUSAL_MAX_FINDINGS = 10;
 const DIFF_CHECK_REFUSAL_PREFIX = /^\d+ finding\(s\): /;
 const DIFF_CHECK_POLLUTING_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+/** The fields every result record must carry, each a string. */
+const DIFF_CHECK_REQUIRED_FIELDS: readonly string[] = ["name", "kind", "verdict", "detail"];
 
 export interface DiffCheckRefusalFinding {
   readonly path: string;
@@ -634,8 +636,10 @@ export interface DiffCheckRefusal {
  * null/undefined input, a non-array, a sparse array hole, a throwing getter, a
  * Proxy (when `isProxy` is a real detector), an array-like with a lying length
  * and an over-large input are all `ok: false` and answer `null`. A result
- * element that is not an object, or that owns a `__proto__`, `constructor` or
- * `prototype` key, answers `null`. A non-string `detail` on the diff-check
+ * element that is not an object, that owns a `__proto__`, `constructor` or
+ * `prototype` key, or that does not match the declared record shape (missing
+ * `name`, `kind`, `verdict` or `detail`, or any of them not a string), answers
+ * `null`. A non-string `detail` on the diff-check
  * result answers `null`. Cost is O(n) in the snapshot, and detail parsing stops
  * as soon as 10 valid findings are collected.
  */
@@ -657,6 +661,13 @@ export function diffCheckRefusalOf(
     const record = element as Record<string, unknown>;
     const keys = Object.keys(record);
     if (keys.some((key) => DIFF_CHECK_POLLUTING_KEYS.includes(key))) return null;
+    // Every result must match the declared record shape: all four required
+    // fields present and strings. A record missing `name` (or any required
+    // field) or carrying a non-string one is not a valid result, and the
+    // whole input is refused rather than partially trusted.
+    if (DIFF_CHECK_REQUIRED_FIELDS.some((field) => typeof record[field] !== "string")) {
+      return null;
+    }
     if (diff === null && record["kind"] === "diff-check") diff = record;
   }
   if (diff === null || diff["verdict"] !== "fail") return null;
