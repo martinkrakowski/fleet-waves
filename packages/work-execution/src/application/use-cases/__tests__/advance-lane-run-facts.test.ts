@@ -1186,10 +1186,23 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
         throw new Error('hostile get trap');
       },
     });
+    // A proxy over a non-empty list whose `get` trap reports `length` 0: the
+    // dirty path must still be seen.
+    const lyingGet = { get: (_target: unknown, key: PropertyKey): unknown => (key === 'length' ? 0 : undefined) };
+    const lyingUncommitted = {
+      uncommittedPaths: new Proxy(['leftover.ts'], lyingGet),
+      untrackedPaths: [],
+    };
+    const lyingUntracked = {
+      uncommittedPaths: [],
+      untrackedPaths: new Proxy(['leftover.ts'], lyingGet),
+    };
     const answers = [
       async () => throwingGetter,
       async () => throwingLength,
       async () => hostileProxy,
+      async () => lyingUncommitted,
+      async () => lyingUntracked,
     ];
     for (const inspect of answers) {
       const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');

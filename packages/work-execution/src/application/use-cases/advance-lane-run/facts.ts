@@ -29,7 +29,7 @@ import {
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
-import { readDataProperty } from '../../../domain/plain-record-reads.js';
+import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
@@ -420,13 +420,17 @@ async function worktreeCleanOf(
   if (typeof inspection !== 'object' || inspection === null) {
     return false;
   }
-  // The property reads themselves are untrusted: a throwing getter or exotic
-  // proxy must read dirty, not escape this function as a rejection.
+  // The property reads themselves are untrusted: they go through own data
+  // descriptors only (no getter or `get` trap runs, so a proxy cannot report
+  // a shorter list than its target holds), and a throwing or exotic read must
+  // read dirty, not escape this function as a rejection.
   try {
-    const paths = inspection as { uncommittedPaths?: unknown; untrackedPaths?: unknown };
+    const isProxy = ctx.deps.isProxy ?? (() => false);
+    const uncommitted = readDataProperty(inspection, 'uncommittedPaths', isProxy);
+    const untracked = readDataProperty(inspection, 'untrackedPaths', isProxy);
     return (
-      Array.isArray(paths.uncommittedPaths) && paths.uncommittedPaths.length === 0 &&
-      Array.isArray(paths.untrackedPaths) && paths.untrackedPaths.length === 0
+      uncommitted.ok && uncommitted.found && readBoundedDenseArray(uncommitted.value, 0) !== null &&
+      untracked.ok && untracked.found && readBoundedDenseArray(untracked.value, 0) !== null
     );
   } catch {
     return false;
