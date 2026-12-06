@@ -1,12 +1,14 @@
 // @generated use-case scaffold — refined for OG22a.
 /**
- * ReapOrphanReservationsUseCase: on the operator's explicit request, classify
- * every held capacity reservation through the pure domain classifier and
- * release only `terminal-run` orphans — a reservation every listing run holds
- * in a terminal state and whose attempt is in a capacity-release state. A
- * reservation no run lists is never released: past the grace, with the
- * attempt absent or `intent-recorded`, it is reported (`no-run-unstarted`)
- * only; inside the grace it is neither reported nor released. Every release
+ * ReapOrphanReservationsUseCase: classify every held capacity reservation
+ * through the pure domain classifier and release `terminal-run` orphans — a
+ * reservation every listing run holds in a terminal state and whose attempt
+ * is in a capacity-release state — and, only when the request sets
+ * `releaseUnstartedNoAttempt`, `no-run-no-attempt` orphans (no run lists the
+ * attempt, it is absent and the reservation is past the grace). Otherwise a
+ * reservation no run lists is not released: past the grace, with the attempt
+ * absent or `intent-recorded`, it is reported (`no-run-unstarted`) only;
+ * inside the grace it is neither reported nor released. Every release
  * is fenced (`releaseCapacityReservationIfUnchanged`, never the unfenced
  * `releaseCapacityReservation`) and keyed with intent before action; a dry
  * run writes nothing and calls no release.
@@ -151,12 +153,15 @@ function safeElementAt(
 
 /**
  * The request read through its own property descriptors: a plain object with
- * a boolean `dryRun` and a canonical `nowIso`, no forbidden own key and no
- * getter. Anything else — null, an array, a non-plain object, a Proxy with
- * throwing traps, a forbidden key, a throwing getter, a non-boolean
- * `dryRun`, a non-canonical `nowIso` — is invalid.
+ * a boolean `dryRun`, a canonical `nowIso` and an optional boolean
+ * `releaseUnstartedNoAttempt`, no forbidden own key and no getter. Anything
+ * else — null, an array, a non-plain object, a Proxy with throwing traps, a
+ * forbidden key, a throwing getter, a non-boolean `dryRun` or
+ * `releaseUnstartedNoAttempt`, a non-canonical `nowIso` — is invalid.
  */
-function validateRequest(request: unknown): { readonly dryRun: boolean; readonly nowIso: string } | null {
+function validateRequest(
+  request: unknown,
+): { readonly dryRun: boolean; readonly nowIso: string; readonly releaseUnstartedNoAttempt: boolean } | null {
   let isRequestArray = false;
   try {
     isRequestArray = Array.isArray(request);
@@ -184,7 +189,11 @@ function validateRequest(request: unknown): { readonly dryRun: boolean; readonly
   if (typeof snap['dryRun'] !== 'boolean' || !isCanonicalIso(snap['nowIso'])) {
     return null;
   }
-  return { dryRun: snap['dryRun'], nowIso: snap['nowIso'] };
+  // Present but not a boolean is invalid; absent reads as `false`.
+  if (Object.prototype.hasOwnProperty.call(snap, 'releaseUnstartedNoAttempt') && typeof snap['releaseUnstartedNoAttempt'] !== 'boolean') {
+    return null;
+  }
+  return { dryRun: snap['dryRun'], nowIso: snap['nowIso'], releaseUnstartedNoAttempt: snap['releaseUnstartedNoAttempt'] === true };
 }
 
 /** The journal entry the pass records before one release. */
@@ -246,11 +255,19 @@ function releaseOutcomeMapping(outcome: 'not-held' | 'changed' | 'refused' | 'un
 }
 
 const asEntry = (
-  classified: { readonly reservationId: string; readonly attemptId: string; readonly workOrderId: string | null; readonly hostName: string | null; readonly slotIndex: number | null; readonly reservedAtIso: string | null },
+  classified: {
+    readonly reservationId: string;
+    readonly attemptId: string;
+    readonly reason: string;
+    readonly workOrderId: string | null;
+    readonly hostName: string | null;
+    readonly slotIndex: number | null;
+    readonly reservedAtIso: string | null;
+  },
 ): ReapOrphanReservationEntry => ({
   reservationId: classified.reservationId,
   attemptId: classified.attemptId,
-  reason: 'terminal-run',
+  reason: classified.reason === 'no-run-no-attempt' ? 'no-run-no-attempt' : 'terminal-run',
   workOrderId: classified.workOrderId,
   hostName: classified.hostName,
   slotIndex: classified.slotIndex,
@@ -358,22 +375,27 @@ function releaseVerdict(release: StoreCallResult<{ readonly outcome: 'released' 
 }
 
 /**
- * The revision a re-read attempt reads as: an absent attempt and an absent
- * revision on a present attempt read as 0; a wrong-typed or negative
- * revision is unreadable (null).
+ * The revision a re-read attempt reads as: `null` only for a known-absent
+ * attempt (`null`); an absent revision on a present attempt reads as 0. An
+ * `undefined` or non-object attempt and a wrong-typed, non-safe-integer or
+ * negative revision are unreadable and throw, which the fenced release
+ * answers as `attempt-unknown`.
  */
 function revisionOf(attempt: { readonly revision?: unknown } | null | undefined): number | null {
   if (attempt === null) {
-    return 0;
-  }
-  if (attempt === undefined) {
     return null;
+  }
+  if (attempt === undefined || typeof attempt !== 'object') {
+    throw new Error('attempt unreadable');
   }
   const revision = attempt.revision;
   if (revision === undefined) {
     return 0;
   }
-  return typeof revision === 'number' && Number.isInteger(revision) && revision >= 0 ? revision : null;
+  if (typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0) {
+    return revision;
+  }
+  throw new Error('attempt revision invalid');
 }
 
 /**
@@ -418,7 +440,7 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
     if (validated === null) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
-    const { dryRun, nowIso } = validated;
+    const { dryRun, nowIso, releaseUnstartedNoAttempt } = validated;
     const maxReleasesPerPass = resolveMaxReleasesPerPass(this.deps.maxReleasesPerPass);
     if (maxReleasesPerPass === null) {
       return { outcome: 'refused', reason: 'invalid-max-releases-per-pass' };
@@ -449,6 +471,7 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
       attemptsById,
       nowIso,
       graceMs: CRASHED_START_GRACE_MINUTES * 60_000,
+      releaseUnstartedNoAttempt,
     });
     const { orphans, reportOnly, skipped, unknown } = entriesOf(classified);
 
@@ -559,24 +582,28 @@ export class ReapOrphanReservationsUseCase implements ReapOrphanReservationsPort
       return;
     }
 
+    // `null` is the attempt read as absent (a start that crashed before it wrote the attempt).
     const attemptRead = attemptsById.get(orphan.attemptId);
-    const attempt = typeof attemptRead === 'object' && attemptRead !== null ? (attemptRead as { readonly revision?: number }) : null;
     const release = await callStore(
-      () =>
-        this.deps.executionJournal.releaseCapacityReservationIfUnchanged!({
+      async () => {
+        // A present attempt whose revision is invalid never reaches the adapter, whose request
+        // validation would answer `refused`: the throw here records it as ambiguous instead.
+        const attemptRevision = revisionOf(attemptRead as { readonly revision?: unknown } | null | undefined);
+        return this.deps.executionJournal.releaseCapacityReservationIfUnchanged!({
           attemptId: orphan.attemptId,
           reservationId: orphan.reservationId,
-          attemptRevision: attempt?.revision ?? 0,
+          attemptRevision,
           releasedAtIso: nowIso,
+          // Fence on the timestamp this pass classified: a retry that refreshed it is not an orphan.
+          ...(orphan.reservedAtIso === '' ? {} : { reservedAtIso: orphan.reservedAtIso }),
+          // A failed or timed-out re-read, an `undefined` attempt and an invalid revision
+          // throw out of here: the fenced release answers them as `attempt-unknown`.
           readAttemptRevision: async () => {
-            try {
-              const fresh = await withBudget(this.deps.attemptRepo.findAttemptById(orphan.attemptId), timeoutMs);
-              return revisionOf(fresh);
-            } catch {
-              return null;
-            }
+            const fresh = await withBudget(this.deps.attemptRepo.findAttemptById(orphan.attemptId), timeoutMs);
+            return revisionOf(fresh);
           },
-        }),
+        });
+      },
       timeoutMs,
     );
 
