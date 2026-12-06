@@ -12,6 +12,7 @@ import {
   laneRunAttemptDispatchResult,
   laneRunAttemptPlacement,
   laneRunCiFailureRecorded,
+  laneRunCollectRefusalNormalized,
   laneRunDispatchedAtIso,
   laneRunGateCongestion,
   laneRunGateFailed,
@@ -21,13 +22,14 @@ import {
   laneRunFixRoundGateDriven,
   laneRunMergeEnqueueFact,
   laneRunPremergePost,
+  laneRunPrepareRefusedAtRound,
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
-import { readDataProperty } from '../../../domain/plain-record-reads.js';
+import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
@@ -299,8 +301,16 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     latest !== null &&
     latest.artifacts !== null;
   const worktreeCleanForReGate = reGateCandidate && latest !== null
-    ? await worktreeCleanForReGateOf(ctx, latest)
+    ? await worktreeCleanOf(ctx, latest)
     : false;
+
+  // The refusal reason alone never proves the worktree was normalized (the cleanup after the journal write
+  // is best effort), so the retry fact is a live read made only for a normalized fix-round collect refusal.
+  const collectRefusalNormalized = laneRunCollectRefusalNormalized(entries, record.runId, record.round);
+  const worktreeCleanForCollectRetry =
+    state === 'collecting' && record.round >= 1 && collectRefusalNormalized && latest !== null
+      ? await worktreeCleanOf(ctx, latest)
+      : false;
 
   const facts: LaneRunFacts = {
     state,
@@ -346,9 +356,27 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     pr: acceptance.pr,
     refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
+    collectRefusalNormalized,
+    worktreeCleanForCollectRetry,
+    prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     merge: acceptance.merge,
   };
   return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords };
+}
+
+/**
+ * A fix-round prepare is keyed at the round it builds, and the record's round is raised only at dispatch:
+ * the prepare of round `n + 1` runs while `record.round` is still `n`. The refusal is read at both rounds,
+ * so a refused prepare is seen whether or not the round was already raised.
+ */
+function prepareRefusedAtFixRoundOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+): boolean {
+  return (
+    laneRunPrepareRefusedAtRound(entries, record.runId, record.round + 1) ||
+    laneRunPrepareRefusedAtRound(entries, record.runId, record.round)
+  );
 }
 
 /** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */
@@ -358,13 +386,13 @@ function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunReque
 }
 
 /**
- * GD1: whether the attempt's worktree is clean — no uncommitted and no
+ * GD1 (re-gate) and the collect retry: whether the attempt's worktree is clean — no uncommitted and no
  * untracked paths — read through the `worktreeInspect` port. Fail closed:
  * an unwired port, a legacy attempt with no recorded host, a throwing read,
  * a non-object answer, or a non-array or non-empty path list all read dirty,
- * so a re-gate never fires on a guess.
+ * so neither a re-gate nor a retry ever fires on a guess.
  */
-async function worktreeCleanForReGateOf(
+async function worktreeCleanOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
 ): Promise<boolean> {
@@ -392,11 +420,21 @@ async function worktreeCleanForReGateOf(
   if (typeof inspection !== 'object' || inspection === null) {
     return false;
   }
-  const paths = inspection as { uncommittedPaths?: unknown; untrackedPaths?: unknown };
-  return (
-    Array.isArray(paths.uncommittedPaths) && paths.uncommittedPaths.length === 0 &&
-    Array.isArray(paths.untrackedPaths) && paths.untrackedPaths.length === 0
-  );
+  // The property reads themselves are untrusted: they go through own data
+  // descriptors only (no getter or `get` trap runs, so a proxy cannot report
+  // a shorter list than its target holds), and a throwing or exotic read must
+  // read dirty, not escape this function as a rejection.
+  try {
+    const isProxy = ctx.deps.isProxy ?? (() => false);
+    const uncommitted = readDataProperty(inspection, 'uncommittedPaths', isProxy);
+    const untracked = readDataProperty(inspection, 'untrackedPaths', isProxy);
+    return (
+      uncommitted.ok && uncommitted.found && readBoundedDenseArray(uncommitted.value, 0) !== null &&
+      untracked.ok && untracked.found && readBoundedDenseArray(untracked.value, 0) !== null
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -452,6 +490,8 @@ export function refreshGatheredJournalFacts(
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       refusedStep: laneRunRefusedStep(entries, record.runId, record.round),
+      collectRefusalNormalized: laneRunCollectRefusalNormalized(entries, record.runId, record.round),
+      prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     },
   };
 }
