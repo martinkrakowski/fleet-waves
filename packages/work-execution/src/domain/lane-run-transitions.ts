@@ -37,7 +37,7 @@ export const LANE_RUN_EXITS = {
   dispatching: ['running', 'seat-failed'],
   running: ['collecting', 'seat-failed'],
   'seat-failed': ['dispatching'],
-  collecting: ['gating', 'seat-failed'],
+  collecting: ['gating', 'seat-failed', 'fixing'],
   gating: ['brief-check', 'fixing'],
   'brief-check': ['code-review', 'fixing'],
   'code-review': ['accepting', 'fixing'],
