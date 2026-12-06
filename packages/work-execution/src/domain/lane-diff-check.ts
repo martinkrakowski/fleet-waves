@@ -4,6 +4,8 @@
 // never reports a matched secret value — findings carry path, line and rule
 // name only.
 
+import { snapshotPlainData, type IsProxy } from "@fleet/shared";
+
 /**
  * Status of one changed path. Non-deleted paths carry their whole scanned
  * content (worktree and index) as `addedLines`; `deleted` files carry none
@@ -601,4 +603,125 @@ export function parseLaneDiffCliArgs(argv: unknown): LaneDiffCliArgsParseResult 
     // same typed refusal.
     return usage();
   }
+}
+
+const DIFF_CHECK_REFUSAL_MAX_FINDINGS = 10;
+const DIFF_CHECK_REFUSAL_PREFIX = /^\d+ finding\(s\): /;
+const DIFF_CHECK_POLLUTING_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+/** The fields every result record must carry, each a string. */
+const DIFF_CHECK_REQUIRED_FIELDS: readonly string[] = ["name", "kind", "verdict", "detail"];
+
+/**
+ * Encodes a finding path for the `diff-check` gate detail, whose entries are
+ * joined with `; `: `%` becomes `%25`, `;` becomes `%3B` and `:` becomes `%3A`, so a legal path
+ * containing `; ` can never be mistaken for an entry boundary and a path ending
+ * in `:<digits>` can never be mistaken for a path with a line number.
+ */
+export function encodeDiffCheckPath(path: string): string {
+  return path.replace(/%/g, "%25").replace(/;/g, "%3B").replace(/:/g, "%3A");
+}
+
+/** The inverse of `encodeDiffCheckPath`; other `%` sequences are kept as written. */
+export function decodeDiffCheckPath(encoded: string): string {
+  return encoded.replace(/%3B|%3A|%25/g, (match) => (match === "%3B" ? ";" : match === "%3A" ? ":" : "%"));
+}
+
+export interface DiffCheckRefusalFinding {
+  readonly path: string;
+  readonly rule: string;
+}
+
+export interface DiffCheckRefusal {
+  readonly findings: readonly DiffCheckRefusalFinding[];
+  /** A journal reason code matching LANE_RUN_JOURNAL_REASON_CODE_PATTERN. */
+  readonly code: string;
+}
+
+/**
+ * Validates every element of the snapshotted results against the declared
+ * record shape and answers the first `diff-check` record. `null` when any
+ * element is malformed (the whole input is refused rather than partially
+ * trusted) or when no `diff-check` record exists.
+ */
+function findDiffCheckRecord(elements: readonly unknown[]): Record<string, unknown> | null {
+  let diff: Record<string, unknown> | null = null;
+  for (const element of elements) {
+    if (typeof element !== "object" || element === null || Array.isArray(element)) return null;
+    const record = element as Record<string, unknown>;
+    if (Object.keys(record).some((key) => DIFF_CHECK_POLLUTING_KEYS.includes(key))) return null;
+    // All four required fields present and strings.
+    if (DIFF_CHECK_REQUIRED_FIELDS.some((field) => typeof record[field] !== "string")) return null;
+    if (diff === null && record["kind"] === "diff-check") diff = record;
+  }
+  return diff;
+}
+
+/**
+ * Walks the `; `-joined entries lazily with `indexOf` so parsing stops,
+ * without materialising the rest of the detail, once ten findings are
+ * collected. Entries without a path or a rule are dropped.
+ */
+function parseDiffCheckFindings(detail: string, from: number): DiffCheckRefusalFinding[] {
+  const findings: DiffCheckRefusalFinding[] = [];
+  let start = from;
+  while (start <= detail.length && findings.length < DIFF_CHECK_REFUSAL_MAX_FINDINGS) {
+    const boundary = detail.indexOf("; ", start);
+    const end = boundary === -1 ? detail.length : boundary;
+    const entry = detail.slice(start, end);
+    start = end + 2;
+    const split = entry.lastIndexOf(" ");
+    if (split < 1) continue;
+    const rule = entry.slice(split + 1);
+    const path = decodeDiffCheckPath(entry.slice(0, split).replace(/:\d+$/, ""));
+    if (path.length > 0 && rule.length > 0) findings.push({ path, rule });
+  }
+  return findings;
+}
+
+/**
+ * The refusal a failed `diff-check` gate predicate carries: up to 10 parsed
+ * `{ path, rule }` findings and a typed reason code derived from the first
+ * rule. Findings carry path and rule name only, never file content or a
+ * matched value.
+ *
+ * Every failure is a typed `null`, never a throw: a non-failing or absent
+ * `diff-check` result, a detail without the `N finding(s): ` prefix or with no
+ * parseable entry, and any hostile or wrong-typed input. The untrusted
+ * `results` is read ONCE through `snapshotPlainData` (bounded by its default
+ * limits: 1024 array items, 4096 nodes, 16384 string characters), so a
+ * null/undefined input, a non-array, a sparse array hole, a throwing getter, a
+ * Proxy (when `isProxy` is a real detector), an array-like with a lying length
+ * and an over-large input are all `ok: false` and answer `null`. A result
+ * element that is not an object, that owns a `__proto__`, `constructor` or
+ * `prototype` key, or that does not match the declared record shape (missing
+ * `name`, `kind`, `verdict` or `detail`, or any of them not a string), answers
+ * `null`. A non-string `detail` on the diff-check
+ * result answers `null`. Cost is O(n) in the snapshot, and detail parsing stops
+ * as soon as 10 valid findings are collected.
+ */
+export function diffCheckRefusalOf(
+  results: readonly {
+    readonly name: string;
+    readonly kind: string;
+    readonly verdict: string;
+    readonly detail: string;
+  }[],
+  isProxy: IsProxy,
+): DiffCheckRefusal | null {
+  const snap = snapshotPlainData(results, isProxy);
+  if (!snap.ok || !Array.isArray(snap.value)) return null;
+
+  const diff = findDiffCheckRecord(snap.value as readonly unknown[]);
+  if (diff === null || diff["verdict"] !== "fail") return null;
+  const detail = diff["detail"];
+  if (typeof detail !== "string") return null;
+
+  const prefix = DIFF_CHECK_REFUSAL_PREFIX.exec(detail);
+  if (prefix === null) return null;
+
+  const findings = parseDiffCheckFindings(detail, prefix[0].length);
+  if (findings.length === 0) return null;
+
+  const code = ("diff-check-" + findings[0]!.rule.toLowerCase().replace(/[^a-z0-9]/g, "-")).slice(0, 64);
+  return { findings, code };
 }
