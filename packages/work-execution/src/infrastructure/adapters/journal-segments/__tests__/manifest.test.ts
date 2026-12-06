@@ -151,6 +151,16 @@ describe('manifest', () => {
     expect(reason(clone({ generation: -1 }))).toBe('invalid');
     expect(reason(clone({ generation: 1.5 }))).toBe('invalid');
     expect(reason(clone({ active: 'MANIFEST.json' }))).toBe('invalid');
+    expect(
+      reason(
+        clone({
+          sealed: [
+            { file: 'sealed-2.jsonl', idxFile: 'sealed-2.idx.json', entryCount: 1, byteLength: 1 },
+            { file: 'sealed-1.jsonl', idxFile: 'sealed-1.idx.json', entryCount: 1, byteLength: 1 },
+          ],
+        }),
+      ),
+    ).toBe('invalid');
     expect(reason(clone({ active: 'active-9.jsonl' }))).toBe('invalid');
     expect(reason(clone({ sealed: [{ file: 'MANIFEST.json', idxFile: 'sealed-1.idx.json', entryCount: 1, byteLength: 1 }] }))).toBe('invalid');
     expect(reason(clone({ generation: '3' }))).toBe('invalid');

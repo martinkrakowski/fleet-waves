@@ -234,11 +234,17 @@ export function validateManifest(raw: unknown): ManifestValidation {
     if (active !== `active-${generation}.jsonl`) {
       return shapeFail('manifest.active is not active-<generation>.jsonl');
     }
+    let previous = -1;
     for (const ref of sealed) {
       const match = /^sealed-(\d+)\.jsonl$/.exec(ref.file);
       if (match === null || ref.idxFile !== `sealed-${match[1]}.idx.json`) {
         return shapeFail('a sealed reference does not follow sealed-<n>.jsonl and sealed-<n>.idx.json');
       }
+      const number = Number(match[1]);
+      if (!Number.isSafeInteger(number) || number <= previous) {
+        return shapeFail('sealed references are not in strictly increasing segment order');
+      }
+      previous = number;
     }
     const seen = new Set<string>([active]);
     for (const ref of sealed) {
