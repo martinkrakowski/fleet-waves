@@ -7,11 +7,14 @@
  * revision 0 both times, so the fenced release cannot tell a live start from
  * a crashed one. The rule this classifier encodes:
  *
- * - No run lists the attempt: never release. Past the grace with the attempt
- *   absent or `intent-recorded`, the reservation is `reportOnly`
- *   (`no-run-unstarted`); inside the grace (or with an unparseable time) it
- *   is `skipped` (`within-grace`) and neither reported nor released; a live
- *   attempt is `skipped` (`attempt-live`).
+ * - No run lists the attempt: past the grace with complete run listings, an
+ *   absent attempt (a start that crashed between the reserve and the attempt
+ *   write) is an `orphan` (`no-run-no-attempt`) only when the caller opted in
+ *   with `releaseUnstartedNoAttempt === true`, else `reportOnly`
+ *   (`no-run-unstarted`). An `intent-recorded` attempt is always `reportOnly`
+ *   (`no-run-unstarted`). Inside the grace (or with an unparseable time) the
+ *   reservation is `skipped` (`within-grace`) and neither reported nor
+ *   released; a live attempt is `skipped` (`attempt-live`).
  * - One or more runs list the attempt: released only when every listing run
  *   is terminal and the attempt is in a capacity-release state (`terminal-run`).
  *
@@ -35,6 +38,7 @@ export const MAX_RUN_SCAN = 10_000;
 /** Why a reservation landed in its bucket; one token per refusal path. */
 export type OrphanReservationReason =
   | 'terminal-run'
+  | 'no-run-no-attempt'
   | 'no-run-unstarted'
   | 'live-run'
   | 'within-grace'
@@ -92,6 +96,8 @@ export interface ClassifyOrphanReservationsInput {
   readonly nowIso: string;
   /** The grace in milliseconds; a finite non-negative number, else no-run reservations are `within-grace`. */
   readonly graceMs: number;
+  /** Only `true` releases an unlisted reservation whose attempt is absent; anything else keeps it `reportOnly`. */
+  readonly releaseUnstartedNoAttempt?: boolean;
 }
 
 const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -131,12 +137,6 @@ function readArrayLength(value: unknown, max: number): ArrayRead {
   } catch {
     return { kind: 'unreadable' };
   }
-}
-
-/** `.length` read once and clamped; a lying, hostile or unreadable length is bounded to 0 or `max`. */
-function boundedLength(value: unknown, max: number): number {
-  const read = readArrayLength(value, max);
-  return read.kind === 'array' ? read.length : 0;
 }
 
 /** One element read behind a guard; a throwing Proxy get trap reads as a hole. */
@@ -239,13 +239,28 @@ function malformedEntry(reservationId: string, attemptId: string): ClassifiedOrp
   };
 }
 
-/** One input field read behind a guard; a hostile input object reads as absent. */
-function readInputField(input: ClassifyOrphanReservationsInput | undefined, key: string): unknown {
+/**
+ * The input record read once through its own data descriptors, so no getter
+ * and no property read on the caller's object ever runs. Null when the input
+ * is not a plain data record, carries a forbidden own key or a reflection
+ * trap threw.
+ */
+function snapshotInput(input: unknown): Record<string, unknown> | null {
+  let snap: Record<string, unknown> | null;
   try {
-    return (input as Record<string, unknown> | undefined)?.[key];
+    snap = snapshotPlainDataRecord(input);
   } catch {
-    return undefined;
+    return null;
   }
+  if (snap === null) {
+    return null;
+  }
+  for (const forbidden of FORBIDDEN_OWN_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(snap, forbidden)) {
+      return null;
+    }
+  }
+  return snap;
 }
 
 /** The attempt ids one run lists; `complete` is false when any read of the list threw. */
@@ -445,6 +460,7 @@ interface ClassifyContext {
   readonly attemptsById: OrphanReservationAttemptsById;
   readonly nowMs: number;
   readonly graceMs: number;
+  readonly releaseUnstartedNoAttempt: boolean;
 }
 
 /** One entry for a snapshotted reservation in the given bucket. */
@@ -474,7 +490,7 @@ function withinGrace(snapshot: ReservationSnapshot, context: ClassifyContext): b
   );
 }
 
-/** A reservation no run lists: never released. */
+/** A reservation no run lists: released only when its attempt is absent and the caller opted in. */
 function classifyUnlisted(snapshot: ReservationSnapshot, context: ClassifyContext): ClassifiedOrphanReservation {
   if (withinGrace(snapshot, context)) {
     return entryOf(snapshot, 'skipped', 'within-grace');
@@ -487,7 +503,12 @@ function classifyUnlisted(snapshot: ReservationSnapshot, context: ClassifyContex
   if (state === 'unreadable') {
     return entryOf(snapshot, 'unknown', 'attempt-unreadable');
   }
-  if (state === null || state === 'intent-recorded') {
+  if (state === null) {
+    return context.releaseUnstartedNoAttempt
+      ? entryOf(snapshot, 'orphan', 'no-run-no-attempt')
+      : entryOf(snapshot, 'reportOnly', 'no-run-unstarted');
+  }
+  if (state === 'intent-recorded') {
     return entryOf(snapshot, 'reportOnly', 'no-run-unstarted');
   }
   return entryOf(snapshot, 'skipped', 'attempt-live');
@@ -575,33 +596,67 @@ function classifyReservationElement(
 const byReservation = (a: ClassifiedOrphanReservation, b: ClassifiedOrphanReservation): number =>
   byCodeUnit(a.reservationId, b.reservationId) || byCodeUnit(a.attemptId, b.attemptId);
 
-/** The grace from the input; anything but a finite non-negative number is infinite (everything within grace). */
-function graceOf(input: ClassifyOrphanReservationsInput): number {
-  const graceRaw = readInputField(input, 'graceMs');
+/** The grace from the snapshot; anything but a finite non-negative number is infinite (everything within grace). */
+function graceOf(snap: Record<string, unknown>): number {
+  const graceRaw = snap['graceMs'];
   return typeof graceRaw === 'number' && Number.isFinite(graceRaw) && graceRaw >= 0 ? graceRaw : Number.POSITIVE_INFINITY;
+}
+
+/** A result carrying one `malformed-reservation` entry for an input that could not be read at all. */
+function unreadableResult(reservationId: string): OrphanReservationClassificationResult {
+  return { orphans: [], reportOnly: [], skipped: [], unknown: [malformedEntry(reservationId, '')] };
 }
 
 /**
  * Classify the held reservations against the runs, the run states the caller
- * read and the attempts the caller read. Never throws; malformed input is
- * classified `unknown` (`malformed-reservation`) and never released, and
- * hostile arrays are bounded by the `MAX_*` scan limits with `.length` read
- * once. A run whose attempt list cannot be read makes every reservation that
- * would otherwise be released or reported `unknown`.
+ * read and the attempts the caller read. Never throws.
+ *
+ * The input is read ONCE through `snapshotPlainDataRecord` and every later
+ * read uses that snapshot, so a getter on the input never runs. `null` and
+ * `undefined` input classify nothing (empty buckets). An input that is not a
+ * plain data record, or whose `reservations` array cannot be read (a revoked
+ * Proxy, a throwing `length`), is reported as one `malformed-reservation`
+ * unknown entry and never released. A `reservations` value that is missing or
+ * not an array classifies nothing. A malformed reservation is `unknown`
+ * (`malformed-reservation`), and hostile arrays are bounded by the `MAX_*`
+ * scan limits with `.length` read once. A run whose attempt list cannot be
+ * read makes every reservation that would otherwise be released or reported
+ * `unknown`. Cost: O(min(reservations, MAX_ORPHAN_RESERVATION_SCAN) +
+ * min(runs, MAX_RUN_SCAN)) with one key enumeration per snapshotted record.
  */
 export function classifyOrphanReservations(
   input: ClassifyOrphanReservationsInput,
 ): OrphanReservationClassificationResult {
-  const reservations = readInputField(input, 'reservations');
-  const nowRaw = readInputField(input, 'nowIso');
+  if ((input as unknown) === null || (input as unknown) === undefined) {
+    return { orphans: [], reportOnly: [], skipped: [], unknown: [] };
+  }
+  const snap = snapshotInput(input);
+  if (snap === null) {
+    return unreadableResult('malformed-input');
+  }
+  const reservations = snap['reservations'];
+  const reservationsRead = readArrayLength(reservations, MAX_ORPHAN_RESERVATION_SCAN);
+  if (reservationsRead.kind === 'unreadable') {
+    return unreadableResult('malformed-reservations');
+  }
+
+  // Reservations past MAX_ORPHAN_RESERVATION_SCAN are never read, so the
+  // sweep is incomplete: entries beyond the cap could hold anything and the
+  // runs listing them were never consulted. Fail closed — the scanned head
+  // is classified no further than `unknown` exactly like an unreadable run
+  // listing, and nothing is released from a truncated sweep.
+  const runListings = collectRunListings(snap['runs'], snap['runStates'] as OrphanReservationRunStates | undefined);
+  const listings: RunListings = reservationsRead.kind === 'array' && reservationsRead.truncated
+    ? { byAttemptId: runListings.byAttemptId, incomplete: true }
+    : runListings;
+
+  const nowRaw = snap['nowIso'];
   const context: ClassifyContext = {
-    listings: collectRunListings(
-      readInputField(input, 'runs'),
-      readInputField(input, 'runStates') as OrphanReservationRunStates | undefined,
-    ),
-    attemptsById: (readInputField(input, 'attemptsById') as OrphanReservationAttemptsById | undefined) ?? new Map(),
+    listings,
+    attemptsById: (snap['attemptsById'] as OrphanReservationAttemptsById | undefined) ?? new Map(),
     nowMs: Date.parse(typeof nowRaw === 'string' ? nowRaw : ''),
-    graceMs: graceOf(input),
+    graceMs: graceOf(snap),
+    releaseUnstartedNoAttempt: snap['releaseUnstartedNoAttempt'] === true,
   };
 
   const buckets: Record<OrphanReservationClassification, ClassifiedOrphanReservation[]> = {
@@ -610,7 +665,7 @@ export function classifyOrphanReservations(
     skipped: [],
     unknown: [],
   };
-  const reservationCount = boundedLength(reservations, MAX_ORPHAN_RESERVATION_SCAN);
+  const reservationCount = reservationsRead.kind === 'array' ? reservationsRead.length : 0;
   for (let index = 0; index < reservationCount; index += 1) {
     const entry = classifyReservationElement(reservations, index, context);
     if (entry !== null) {
