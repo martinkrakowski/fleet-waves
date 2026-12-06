@@ -2,27 +2,28 @@
  * A hand-run benchmark of one dry conductor pass over a synthetic state
  * directory: it seeds runs in a temporary state directory, times one dry
  * pass and the store reads for 10, 100 and 1000 runs, and reports the result
- * as a single JSON document with no path. It is in no gate.
+ * as a single JSON document with no path. It also times the dry-run's setup
+ * journal scan over a production-size state (800 runs, ~16 MB journal) and
+ * asserts it reads the journal once. It is in no gate.
  */
 
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
   AttemptRepositoryAdapter,
-  ConductorDriverLeaseAdapter,
-  ConductorHaltAdapter,
-  ExecutionJournalAdapter,
-  LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
+  laneRunConductEntry,
   type LaneRunLeaseRecord,
   type LaneRunRecord,
+  type LaneRunStateValue,
 } from '@fleet/work-execution';
 
+import { scratchJournalEntries, storesForScratch } from '../conductor.js';
 import { DRY_RUN_BRIEF_PROSE, DRY_RUN_MANIFEST_JSON } from '../conductor-dry-run.js';
 import { buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from '../conductor-wiring.js';
 import { newUlid } from '../ulid.js';
@@ -81,6 +82,7 @@ export interface SizeReport {
 /** The full benchmark document: one size report per BENCH_SIZES entry and a fixed note. */
 export interface Report {
   readonly sizes: readonly SizeReport[];
+  readonly productionSetup: ProductionSetupReport;
   readonly notes: string;
 }
 
@@ -172,17 +174,126 @@ export async function seedRuns(stateDir: string, n: number): Promise<void> {
   }
 }
 
-/** The scratch stores of a dry-run on `stateDir`, exactly as `storesForScratch`. */
-function storesForScratch(stateDir: string): DryRunStores {
-  return {
-    runRepo: new LaneRunRepositoryAdapter({ stateDir }),
-    runJournal: new LaneRunJournalAdapter({ stateDir }),
-    attemptRepo: new AttemptRepositoryAdapter({ stateDir }),
-    executionJournal: new ExecutionJournalAdapter({ stateDir }),
-    workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir }),
-    driverLease: new ConductorDriverLeaseAdapter({ stateDir }),
-    halt: new ConductorHaltAdapter({ stateDir }),
-  };
+/** The run count of the production-size dry-run setup case. */
+export const PRODUCTION_RUNS = 800;
+
+/** The run-journal size, in bytes, of the production-size dry-run setup case (~16 MB). */
+export const PRODUCTION_JOURNAL_BYTES = 16 * 1024 * 1024;
+
+/** The bound, in milliseconds, the production-size dry-run setup must finish within. */
+export const PRODUCTION_SETUP_BOUND_MS = 5000;
+
+/** The states a seeded run's conduct entries cycle through before its terminal `merged`. */
+const SEED_CONDUCT_STATES = ['dispatching', 'running', 'collecting', 'gating'] as const;
+
+/**
+ * Seed `run-journal.json` in `stateDir` with about `targetBytes` of conduct
+ * entries spread over `runIds`, each run ending in the terminal `merged` state.
+ * The versioned JSON array is written once, atomically (temporary file then
+ * rename), never through one rewrite per entry. Returns the entry count.
+ */
+export async function seedProductionJournal(
+  stateDir: string,
+  runIds: readonly string[],
+  targetBytes: number,
+): Promise<number> {
+  if (runIds.length === 0) {
+    throw new Error('seedProductionJournal: at least one run id is required');
+  }
+  const baseMs = Date.parse(NOW);
+  const entryFor = (index: number, runId: string, state: LaneRunStateValue) => ({
+    ...laneRunConductEntry(newUlid(baseMs + index), runId, state, new Date(baseMs + index).toISOString()),
+    schemaVersion: 1,
+  });
+  const sampleBytes = JSON.stringify(entryFor(0, runIds[0], 'dispatching')).length + 2;
+  const count = Math.max(runIds.length, Math.ceil(targetBytes / sampleBytes));
+  const entries: unknown[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const runId = runIds[index % runIds.length];
+    const lastRound = index >= count - runIds.length;
+    const state = lastRound
+      ? 'merged'
+      : SEED_CONDUCT_STATES[Math.floor(index / runIds.length) % SEED_CONDUCT_STATES.length];
+    entries.push(entryFor(index, runId, state));
+  }
+  const target = join(stateDir, 'run-journal.json');
+  const temporary = `${target}.seed.tmp`;
+  await writeFile(temporary, JSON.stringify(entries), 'utf8');
+  await rename(temporary, target);
+  return count;
+}
+
+/** The measured dry-run setup over a production-size state. */
+export interface ProductionSetupReport {
+  readonly runs: number;
+  readonly journalBytes: number;
+  readonly entries: number;
+  readonly listForRunsCalls: number;
+  readonly listForRunCalls: number;
+  readonly setupMs: number;
+  readonly boundMs: number;
+}
+
+/** What `benchProductionDryRunSetup` seeds and the bound it enforces; defaults are the production size. */
+export interface ProductionSetupOptions {
+  readonly runs?: number;
+  readonly targetBytes?: number;
+  readonly boundMs?: number;
+}
+
+/**
+ * Seed `runs` runs and a `targetBytes` run journal, then time the dry-run's
+ * setup journal scan (`scratchJournalEntries`) over them, counting the
+ * journal's `listForRuns` and `listForRun` calls. Throws unless the scan made
+ * exactly one grouped read and no per-run read, and finished within `boundMs`.
+ */
+export async function benchProductionDryRunSetup(
+  options: ProductionSetupOptions = {},
+): Promise<ProductionSetupReport> {
+  const runs = options.runs ?? PRODUCTION_RUNS;
+  const targetBytes = options.targetBytes ?? PRODUCTION_JOURNAL_BYTES;
+  const boundMs = options.boundMs ?? PRODUCTION_SETUP_BOUND_MS;
+  const stateDir = await mkdtemp(join(tmpdir(), 'fleet-v2-conductor-pass-bench-'));
+  try {
+    await seedRuns(stateDir, runs);
+    const runIds = (await new LaneRunRepositoryAdapter({ stateDir }).list()).map((run) => run.runId);
+    const entryCount = await seedProductionJournal(stateDir, runIds, targetBytes);
+    const journalBytes = (await stat(join(stateDir, 'run-journal.json'))).size;
+
+    const stores = storesForScratch(stateDir);
+    const journal = stores.runJournal;
+    const listForRuns = journal.listForRuns.bind(journal);
+    const listForRun = journal.listForRun.bind(journal);
+    let listForRunsCalls = 0;
+    let listForRunCalls = 0;
+    journal.listForRuns = (runIdList) => {
+      listForRunsCalls += 1;
+      return listForRuns(runIdList);
+    };
+    journal.listForRun = (runId) => {
+      listForRunCalls += 1;
+      return listForRun(runId);
+    };
+
+    const start = performance.now();
+    const entries = await scratchJournalEntries(stores);
+    const setupMs = performance.now() - start;
+
+    if (entries.length !== entryCount) {
+      throw new Error('benchProductionDryRunSetup: the setup scan did not read every journal entry');
+    }
+    if (listForRunsCalls !== 1 || listForRunCalls > 0) {
+      throw new Error(
+        `benchProductionDryRunSetup: expected one listForRuns call and no listForRun call, saw ${listForRunsCalls} and ${listForRunCalls}`,
+      );
+    }
+    if (setupMs >= boundMs) {
+      throw new Error(`benchProductionDryRunSetup: setup took ${Math.round(setupMs)} ms, the bound is ${boundMs} ms`);
+    }
+    return { runs, journalBytes, entries: entries.length, listForRunsCalls, listForRunCalls, setupMs, boundMs };
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -269,7 +380,7 @@ export async function buildReport(): Promise<Report> {
   for (const n of BENCH_SIZES) {
     sizes.push(await benchSize(n));
   }
-  return { sizes, notes: NOTES };
+  return { sizes, productionSetup: await benchProductionDryRunSetup(), notes: NOTES };
 }
 
 /** The argv decision of the script: run, or refuse with a fixed usage line. */

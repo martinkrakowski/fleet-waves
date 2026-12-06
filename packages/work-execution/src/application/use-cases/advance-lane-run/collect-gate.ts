@@ -5,6 +5,8 @@ import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckR
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
+import { screenFailingFile } from '@fleet/evidence-and-acceptance';
+import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -328,6 +330,10 @@ async function recordGateReceiptsGuarded(
   if (opened.outcome !== 'open') {
     return false;
   }
+  const diffRefusal =
+    ctx.deps.isProxy === undefined ? null : diffCheckRefusalOf(results, ctx.deps.isProxy);
+  const hasDiffCheckSkip =
+    diffRefusal !== null && commandResults.some((result) => result.detail === 'skipped (diff-check)');
   const outcome = await gateReceipts.recordGateReceipts({
       attemptId: latest.id,
       projectId: workOrder.projectId,
@@ -335,7 +341,9 @@ async function recordGateReceiptsGuarded(
       hostId: latest.runner?.hostName ?? 'unknown',
       policyRevision: record.runPolicyRevision,
       completedAtIso: request.nowIso,
-      evidenceRef: 'run-journal:' + key,
+      evidenceRef: hasDiffCheckSkip
+        ? 'run-journal:' + key + '#skipped-diff-check:' + diffRefusal.code
+        : 'run-journal:' + key,
       receipts: checks.map((check, index) => ({
         procedureName: check,
         result: commandResults[index]!.verdict,
@@ -343,9 +351,11 @@ async function recordGateReceiptsGuarded(
         ...(commandResults[index]!.coverage !== undefined
           ? { coverage: commandResults[index]!.coverage }
           : {}),
-        ...(commandResults[index]!.failingFile !== undefined
-          ? { failingFile: commandResults[index]!.failingFile }
-          : {}),
+        ...(diffRefusal !== null && commandResults[index]!.detail === 'skipped (diff-check)'
+          ? { failingFile: screenFailingFile(diffRefusal.findings[0]!.path) }
+          : commandResults[index]!.failingFile !== undefined
+            ? { failingFile: commandResults[index]!.failingFile }
+            : {}),
       })),
     });
   // A recorded answer counts only when every check got its receipt.
@@ -539,7 +549,10 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
       return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
     }
-    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+    const diffRefusal = isProxy === undefined ? null : diffCheckRefusalOf(verdict.results ?? [], isProxy);
+    const resultRefusal = await appendRunResult(
+      ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? undefined : diffRefusal.code,
+    );
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
