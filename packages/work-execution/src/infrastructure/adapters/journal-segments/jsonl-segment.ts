@@ -60,6 +60,8 @@ export interface SegmentRead {
   readonly scannedBytes: number;
   /** The unterminated bytes after `scannedBytes`. */
   readonly tornTailBytes: number;
+  /** The byte length of each complete line, including its trailing line feed, in entry order. */
+  readonly lineByteLengths: readonly number[];
 }
 
 const DEFAULT_FS: JournalSegmentFs = {
@@ -225,6 +227,7 @@ export async function readSegment(path: string, fromByte = 0, options?: JournalS
     const bytes = Buffer.concat(chunks);
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const entries: unknown[] = [];
+    const lineByteLengths: number[] = [];
     let lineStart = 0;
     for (let index = bytes.indexOf(LINE_FEED); index !== -1; index = bytes.indexOf(LINE_FEED, lineStart)) {
       const line = bytes.subarray(lineStart, index);
@@ -233,9 +236,10 @@ export async function readSegment(path: string, fromByte = 0, options?: JournalS
       } catch (error: unknown) {
         throw new JournalSegmentError('malformed-json', { path, cause: error });
       }
+      lineByteLengths.push(index + 1 - lineStart);
       lineStart = index + 1;
     }
-    return { entries, scannedBytes: fromByte + lineStart, tornTailBytes: bytes.length - lineStart };
+    return { entries, scannedBytes: fromByte + lineStart, tornTailBytes: bytes.length - lineStart, lineByteLengths };
   });
 }
 

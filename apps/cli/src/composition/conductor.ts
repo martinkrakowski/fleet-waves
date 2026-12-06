@@ -607,6 +607,12 @@ export function composeConductor(input: ComposeConductorInput) {
     // question read stays unbound.
     parkNotice: new LaneRunParkNoticeAdapter({
       recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+      clearAttentionItem: (request, via, actor) =>
+        coordination.clearAttentionItem.clearAttentionItem(
+          request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
+          via as 'cli' | 'web' | 'machine',
+          actor,
+        ),
       askOwnerQuestion: (request) =>
         coordination.askOwnerQuestion.askOwnerQuestion(request as AskOwnerQuestionRequest),
     }),

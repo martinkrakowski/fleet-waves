@@ -208,20 +208,33 @@ echo "END $n"
 
 /**
  * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
- * (`1` removes nothing and counts what it would), then the live key-hash prefixes to keep. It removes only a
- * real (never symlinked) directory named `<24 hex>-c<N>` or `<24 hex>-install` (the two job roles) that holds a real `exit` file older than the retention
- * and matches no live prefix; a directory without an `exit` file (a running or dying job) is never touched.
- * Prints one line: `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped>`.
+ * (`1` removes nothing and counts what it would), enforce-runs (`1`: this installation's run ids arrive on
+ * stdin, one per line), then the live key-hash prefixes to keep. It removes only a real (never symlinked)
+ * directory named `<24 hex>-c<N>` or `<24 hex>-install` (the two job roles) that matches no live prefix and is
+ * one of:
+ *  - a job with a real `exit` file older than the retention; or
+ *  - a job with no `exit` file whose `pid` is not alive and whose `meta` deadline is past the retention (the
+ *    directory's own mtime at twice the retention when `meta` has no readable deadline — an unknown-owner
+ *    directory is held for three times the retention in either case). A job whose `pid`
+ *    is alive is never removed, whatever its age; a `pid` file that exists but is damaged is refused.
+ * A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
+ * (refused); a directory with no run id recorded (`-`, empty, or no readable `meta` on a finished job) is kept
+ * for three times the retention. Counts only, never a path or a run id:
+ * `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped> <removedNoExit>`.
+ *
+ * The script text is a template literal: it must never contain a dollar-brace sequence.
  */
-const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; shift 4
+const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
+runs=
+if [ "$enforce" -eq 1 ]; then runs=$(cat); fi
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
-if [ -L "$root" ]; then echo "SWEEP 0 0 0 0 0 1 0"; exit 0; fi
-[ -d "$root" ] || { echo "SWEEP 0 0 0 0 0 0 0"; exit 0; }
+if [ -L "$root" ]; then echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; fi
+[ -d "$root" ] || { echo "SWEEP 0 0 0 0 0 0 0 0"; exit 0; }
 now=$(date +%s)
-ex=0; rmd=0; live=0; young=0; noexit=0; refused=0; capped=0
+ex=0; rmd=0; live=0; young=0; noexit=0; refused=0; capped=0; rmnoexit=0
 for d in "$root"/*; do
   id=$(basename -- "$d")
   printf "%s" "$id" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,9}|install)$' || continue
@@ -233,15 +246,70 @@ for d in "$root"/*; do
     case $id in "$p"-*) keepit=1; break;; esac
   done
   if [ "$keepit" -eq 1 ]; then live=$((live + 1)); continue; fi
-  if [ -L "$d/exit" ] || [ ! -f "$d/exit" ]; then noexit=$((noexit + 1)); continue; fi
-  m=$(stat -c %Y -- "$d/exit" 2>/dev/null)
-  case $m in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
-  if [ $((now - m)) -lt "$keep" ]; then young=$((young + 1)); continue; fi
+  if [ -L "$d/exit" ]; then noexit=$((noexit + 1)); continue; fi
+  hasexit=0; fallback=0; age=0
+  if [ -f "$d/exit" ]; then
+    hasexit=1
+    m=$(stat -c %Y -- "$d/exit" 2>/dev/null)
+    case $m in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
+    age=$((now - m))
+    if [ "$age" -lt "$keep" ]; then young=$((young + 1)); continue; fi
+  else
+    if [ -L "$d/pid" ]; then refused=$((refused + 1)); continue; fi
+    if [ -e "$d/pid" ]; then
+      if ! [ -f "$d/pid" ]; then refused=$((refused + 1)); continue; fi
+      pid=$(head -c 32 -- "$d/pid" 2>/dev/null) || { refused=$((refused + 1)); continue; }
+      case $pid in ''|0*|*[!0-9]*|???????????*) refused=$((refused + 1)); continue;; esac
+      if kill -0 "$pid" 2>/dev/null; then noexit=$((noexit + 1)); continue; fi
+    fi
+  fi
+  if [ -L "$d/meta" ]; then refused=$((refused + 1)); continue; fi
+  mstart=; mdead=; mrun=
+  if [ -f "$d/meta" ]; then { read mstart mdead mrun _ < "$d/meta"; } 2>/dev/null || :; fi
+  case $mrun in *[!A-Za-z0-9._:-]*|?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????*) refused=$((refused + 1)); continue;; esac
+  case $mdead in ''|*[!0-9]*) mdead=;; esac
+  if [ -n "$mdead" ]; then
+    mdead=$(printf "%s" "$mdead" | sed 's/^0*//')
+    [ -n "$mdead" ] || mdead=0
+  fi
+  if [ "$hasexit" -eq 0 ]; then
+    if [ -n "$mdead" ]; then
+      case $mdead in ???????????????????*) young=$((young + 1)); continue;; esac
+      age=$((now - mdead))
+      if [ "$age" -lt "$keep" ]; then young=$((young + 1)); continue; fi
+    else
+      fallback=1
+      dm=$(stat -c %Y -- "$d" 2>/dev/null)
+      case $dm in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
+      age=$((now - dm))
+      if [ "$age" -lt $((keep * 2)) ]; then noexit=$((noexit + 1)); continue; fi
+    fi
+  fi
+  case $mrun in
+    ''|-)
+      if [ "$age" -lt $((keep * 3)) ]; then
+        if [ "$fallback" -eq 0 ]; then young=$((young + 1)); else noexit=$((noexit + 1)); fi
+        continue
+      fi
+      ;;
+    *)
+      if [ "$enforce" -eq 1 ] && ! printf "%s\n" "$runs" | grep -qxF -- "$mrun"; then refused=$((refused + 1)); continue; fi
+      ;;
+  esac
   if [ "$rmd" -ge "$max" ]; then capped=1; break; fi
-  if [ "$dry" -eq 1 ]; then rmd=$((rmd + 1)); continue; fi
-  if rm -rf -- "$d"; then rmd=$((rmd + 1)); else refused=$((refused + 1)); fi
+  if [ "$dry" -eq 1 ]; then
+    rmd=$((rmd + 1))
+    if [ "$hasexit" -eq 0 ]; then rmnoexit=$((rmnoexit + 1)); fi
+    continue
+  fi
+  if rm -rf -- "$d"; then
+    rmd=$((rmd + 1))
+    if [ "$hasexit" -eq 0 ]; then rmnoexit=$((rmnoexit + 1)); fi
+  else
+    refused=$((refused + 1))
+  fi
 done
-echo "SWEEP $ex $rmd $live $young $noexit $refused $capped"`;
+echo "SWEEP $ex $rmd $live $young $noexit $refused $capped $rmnoexit"`;
 
 /** The 24-hex prefix every job reference of one gate key carries (`<prefix>-c<N>` or `<prefix>-install`). */
 export function gateJobKeyHash(key: string): string {
@@ -269,6 +337,8 @@ export type GateJobSweepResult =
       readonly examined: number;
       /** Removed, or (dry run) would be removed. */
       readonly removed: number;
+      /** Of `removed`: directories that had no `exit` file (a dead, orphaned job). */
+      readonly removedNoExit: number;
       readonly keptLive: number;
       readonly keptYoung: number;
       readonly keptNoExit: number;
@@ -277,8 +347,12 @@ export type GateJobSweepResult =
     }
   | { readonly ok: false };
 
-const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])$/;
+/** The eighth field (`removedNoExit`) is optional so a legacy 7-field line still parses, with 0. */
+const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9}))?$/;
 const SWEEP_MAX_LIVE_HASHES = 4000;
+/** The most known run ids a sweep takes; over it the sweep is refused, never cut short. */
+export const SWEEP_MAX_KNOWN_RUN_IDS = 2000;
+const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
 const LIST_MAX_JOBS = 512;
@@ -612,14 +686,21 @@ export class DetachedGateJobs {
 
   /**
    * Remove finished job directories older than `retentionSeconds` that match no live key hash, at most
-   * `maxRemovals`; `dryRun` removes nothing and counts what it would. Counts only, never a path. A transport
-   * failure, a signal or a malformed answer is `{ ok: false }`. Never throws.
+   * `maxRemovals`, and dead no-exit directories (no live `pid`, `meta` deadline past the retention);
+   * `dryRun` removes nothing and counts what it would. Counts only, never a path.
+   *
+   * `knownRunIds`, when given, are the run ids of THIS installation: a directory whose `meta` run id is not
+   * among them belongs to another installation sharing the host and is never removed. A list over
+   * `SWEEP_MAX_KNOWN_RUN_IDS`, a hole, a getter or a malformed id refuses without running anything. The ids
+   * travel on stdin. Omitted: no foreign-installation guard. A transport failure, a signal or a malformed
+   * answer is `{ ok: false }`. Never throws.
    */
   async sweepFinished(options: {
     readonly retentionSeconds: number;
     readonly maxRemovals: number;
     readonly dryRun: boolean;
     readonly liveKeyHashes: readonly string[];
+    readonly knownRunIds?: readonly string[];
     readonly timeoutMs?: number;
   }): Promise<GateJobSweepResult> {
     try {
@@ -632,12 +713,24 @@ export class DetachedGateJobs {
       ) {
         return { ok: false };
       }
+      const knownRunIds = options.knownRunIds;
+      if (
+        knownRunIds !== undefined &&
+        (!isDenseStringArray(knownRunIds, SWEEP_MAX_KNOWN_RUN_IDS) || !knownRunIds.every((id) => RUN_ID_PATTERN.test(id)))
+      ) {
+        return { ok: false };
+      }
       const result = await this.executor.run(
         [
           'sh', '-c', SWEEP_SCRIPT, 'fleet-gate-sweep', this.options.root ?? '',
-          String(retentionSeconds), String(maxRemovals), options.dryRun ? '1' : '0', ...liveKeyHashes,
+          String(retentionSeconds), String(maxRemovals), options.dryRun ? '1' : '0',
+          knownRunIds === undefined ? '0' : '1', ...liveKeyHashes,
         ],
-        { timeoutMs: options.timeoutMs ?? 60_000, maxBufferBytes: 4096 },
+        {
+          timeoutMs: options.timeoutMs ?? 60_000,
+          maxBufferBytes: 4096,
+          ...(knownRunIds === undefined ? {} : { input: knownRunIds.join('\n') + (knownRunIds.length > 0 ? '\n' : '') }),
+        },
       );
       if (
         result === null || typeof result !== 'object' || result.exitCode !== 0 || result.signal !== null ||
@@ -653,6 +746,7 @@ export class DetachedGateJobs {
       return {
         ok: true,
         examined: n(1), removed: n(2), keptLive: n(3), keptYoung: n(4), keptNoExit: n(5), refused: n(6), capped: n(7) === 1,
+        removedNoExit: match[8] === undefined ? 0 : n(8),
       };
     } catch {
       return { ok: false };
