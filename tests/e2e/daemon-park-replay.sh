@@ -285,8 +285,8 @@ would_merge_pairs() {
 # list file (`<pr> <headOid>` per line). Prints `match` and returns 0, or
 # `divergence` with the pairs only one side holds and returns 1.
 shadow_divergence() {
-  would_merge_pairs | sed '/^$/d' | sort >"$REPLAY_WORK/shadow.pairs"
-  sed '/^$/d' "$1" | sort >"$REPLAY_WORK/bridge.pairs"
+  would_merge_pairs | sed '/^$/d' | sort -u >"$REPLAY_WORK/shadow.pairs"
+  sed '/^$/d' "$1" | sort -u >"$REPLAY_WORK/bridge.pairs"
   if cmp -s "$REPLAY_WORK/shadow.pairs" "$REPLAY_WORK/bridge.pairs"; then
     echo match
     return 0

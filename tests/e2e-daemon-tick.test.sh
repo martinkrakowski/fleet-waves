@@ -204,10 +204,10 @@ new_scenario policy-invalid
 write_invalid_installation
 export FLEET_E2E_NOW=$NOW
 run_tick
-expect 'refusal_policy_unreadable: invalid installation exits 1' "$TICK_RC" 1
-expect 'refusal_policy_unreadable: outcome refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
-expect 'refusal_policy_unreadable: reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-invalid
-expect 'refusal_policy_unreadable: no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
+expect 'refusal_policy_invalid: invalid installation exits 1' "$TICK_RC" 1
+expect 'refusal_policy_invalid: outcome refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
+expect 'refusal_policy_invalid: reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-invalid
+expect 'refusal_policy_invalid: no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
 
 new_scenario status-corrupt
 write_installation true true false
