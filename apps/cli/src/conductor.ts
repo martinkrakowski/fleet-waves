@@ -2412,17 +2412,21 @@ async function dryRunCommand(
   // Bound before the scratch directory exists, so a signal at any point after
   // creation (copy, journal scan, a pass, between passes) removes it and exits
   // non-zero instead of leaving it behind.
+  // Node passes no argument to a signal-event listener, so the signal name is
+  // bound per registration rather than read from the handler's argument.
   const onSignal = (signal: NodeJS.Signals): void => {
     cleanupScratchSync();
     detachSignals();
     process.exit(signal === 'SIGINT' ? 130 : 143);
   };
+  const onSigint = (): void => onSignal('SIGINT');
+  const onSigterm = (): void => onSignal('SIGTERM');
   const detachSignals = (): void => {
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
   };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   try {
     if (options.stateDir !== undefined) {
       // Synchronous, so no signal can land between the directory's creation and its being tracked.

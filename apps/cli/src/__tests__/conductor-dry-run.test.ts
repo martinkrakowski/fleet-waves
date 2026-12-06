@@ -793,7 +793,7 @@ describe('conductor run --dry-run (K7-8)', () => {
           copied += 1;
           if (copied === 2) {
             expect(dryRunScratchDirs()).toHaveLength(beforeScratch.length + 1);
-            process.emit('SIGTERM', 'SIGTERM');
+            process.emit('SIGTERM');
           }
         },
       });
@@ -815,7 +815,7 @@ describe('conductor run --dry-run (K7-8)', () => {
       await runIgnoringExit(runtime, ['run', '--dry-run', '--once'], {
         stateDir: dir,
         copyFile: async () => {
-          process.emit('SIGINT', 'SIGINT');
+          process.emit('SIGINT');
         },
       });
 
@@ -836,7 +836,7 @@ describe('conductor run --dry-run (K7-8)', () => {
       vi.spyOn(LaneRunJournalAdapter.prototype, 'listForRuns').mockImplementation(function (this: LaneRunJournalAdapter, ids) {
         reads += 1;
         if (reads === 2) {
-          process.emit('SIGTERM', 'SIGTERM');
+          process.emit('SIGTERM');
         }
         return original.call(this, ids);
       });
@@ -860,7 +860,7 @@ describe('conductor run --dry-run (K7-8)', () => {
       await runIgnoringExit(runtime, ['run', '--dry-run'], {
         stateDir: dir,
         sleep: async () => {
-          process.emit('SIGTERM', 'SIGTERM');
+          process.emit('SIGTERM');
         },
       });
 
