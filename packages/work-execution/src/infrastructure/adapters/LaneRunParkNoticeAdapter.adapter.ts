@@ -73,8 +73,14 @@ const WAIT_ID_MAX_CHARS = 256;
 const WAIT_ORDINAL_MAX_RUNS = 256;
 const WAIT_ORDINAL_MAX_HEADS = 64;
 
-/** How many earlier heads a stored summary names, so a fresh instance can tell an old head from a new one. */
-const WAIT_EARLIER_HEADS_MAX = 6;
+/**
+ * How many earlier heads a stored summary names, so a fresh instance can tell an old head from a new
+ * one. Full 40-hex heads only (a prefix could not tell two heads apart), so the count is bounded by
+ * the attention summary's character limit: 12 heads is 492 characters beside a fixed text of about
+ * 400. A run that has left more than 12 heads names only the latest 12; a head older than those is
+ * indistinguishable from a new one to a fresh instance, a bounded and accepted limit.
+ */
+const WAIT_EARLIER_HEADS_MAX = 12;
 
 /** Lowercase code shape a qualifier must match when present. */
 const QUALIFIER_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;

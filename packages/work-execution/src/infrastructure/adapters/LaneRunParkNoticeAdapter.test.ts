@@ -585,6 +585,19 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect((await store.items())[0]?.item.state).toBe('cleared');
     });
 
+    it('names at most 12 earlier heads and keeps the summary inside the attention summary limit', async () => {
+      const store = sharedStore();
+      const adapter = store.adapter();
+      const heads = Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(2, '0').repeat(20));
+      for (const headSha of heads) {
+        await adapter.recordPremergeWaitAttention({ ...WAIT, headSha });
+      }
+      const summary = (await store.items())[0]?.item.summary ?? '';
+      expect(summary.length).toBeLessThanOrEqual(1024);
+      expect(summary).toContain(` (earlier heads: ${heads.slice(3, 15).join(' ')}) (wait 16).`);
+      expect(summary).toContain(`at head ${heads[15]}:`);
+    });
+
     it('raises a new head as the next occurrence, reopening a cleared item, from the same or a second instance', async () => {
       const store = sharedStore();
       const first = store.adapter();
