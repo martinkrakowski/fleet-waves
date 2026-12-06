@@ -283,6 +283,16 @@ describe('decodeResponse', () => {
 });
 
 describe('decodeHello', () => {
+  it('refuses a revoked Proxy as verbs without throwing', () => {
+    const revocable = Proxy.revocable([], {});
+    revocable.revoke();
+    let result: ReturnType<typeof decodeHello> | undefined;
+    expect(() => {
+      result = decodeHello({ ...hello(), verbs: revocable.proxy });
+    }).not.toThrow();
+    expect(result?.ok).toBe(false);
+  });
+
   it('accepts a hello and returns a fresh verbs array', () => {
     const input = hello();
     const result = decodeHello(input);
@@ -391,8 +401,9 @@ describe('encode and decode', () => {
     const carrier = { v: 1, id: 'r-9', ok: true, result: { data: encodeBytes(data) } };
     const received = decodeResponse(roundTrip(carrier));
     expect(received.ok).toBe(true);
-    if (received.ok && received.value.ok) {
-      expect(decodeBytes(received.value.result.data)).toEqual({ ok: true, value: data });
-    }
+    if (!received.ok) throw new Error('response did not decode');
+    expect(received.value.ok).toBe(true);
+    if (!received.value.ok) throw new Error('response was not ok');
+    expect(decodeBytes(received.value.result.data)).toEqual({ ok: true, value: data });
   });
 });

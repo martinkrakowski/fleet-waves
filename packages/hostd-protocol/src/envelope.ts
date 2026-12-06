@@ -222,7 +222,7 @@ function decodeOpaque(value: unknown): DecodeResult<JsonObject> {
 }
 
 function decodeStringList(value: unknown): DecodeResult<readonly string[]> {
-  if (!Array.isArray(value) || types.isProxy(value)) return fail('invalid-field');
+  if (types.isProxy(value) || !Array.isArray(value)) return fail('invalid-field');
   const opened = openContainer(value);
   if (!opened.ok) return opened;
   const verbs: string[] = [];
