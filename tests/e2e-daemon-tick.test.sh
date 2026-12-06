@@ -34,7 +34,9 @@ for built in apps/cli/dist/bin.js apps/cli/dist/index.js apps/cli/dist/compositi
   [ -f "$ROOT/$built" ] || missing="$missing $built"
 done
 if [ -n "$missing" ]; then
-  if [ "${FLEET_E2E_DAEMON_ALLOW_SKIP:-0}" = 1 ]; then
+  # The shell CI job runs without a build, so an unbuilt tree skips unless the
+  # caller demands the run with FLEET_E2E_DAEMON_REQUIRE_BUILD=1.
+  if [ "${FLEET_E2E_DAEMON_REQUIRE_BUILD:-0}" != 1 ]; then
     echo "SKIP e2e-daemon-tick: not built in this job (run yarn build):$missing"
     exit 0
   fi
