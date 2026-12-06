@@ -112,6 +112,107 @@ function isValidId(value: unknown): boolean {
   );
 }
 
+type ResultOutcome = (typeof RESULT_OUTCOMES)[number];
+
+type RequestLoad =
+  | { ok: true; record: OrchestratorRequestRecord }
+  | { ok: false; result: ReconcileOrchestratorRequestResult };
+
+type ResultHolder = { orchestratorId: string; expectedRevision: number; fence: number };
+
+type ResultFields = {
+  outcome: ResultOutcome;
+  reasonCode: string | null;
+  reasonKind: string | null;
+  linkedId: string | null;
+};
+
+function isNonNegativeSafeInteger(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isPositiveSafeInteger(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= 1;
+}
+
+function isValidBaseBody(input: Record<string, unknown>): boolean {
+  return (
+    typeof input.requestId === 'string' &&
+    ORCHESTRATOR_REQUEST_ID_PATTERN.test(input.requestId) &&
+    isValidId(input.orchestratorId) &&
+    isNonNegativeSafeInteger(input.expectedRevision)
+  );
+}
+
+function isNullOrReasonCode(value: unknown): boolean {
+  return value === null || (typeof value === 'string' && REASON_CODE_PATTERN.test(value));
+}
+
+function isNullOrReasonKind(value: unknown): boolean {
+  return value === null || ORCHESTRATOR_REQUEST_REASON_KINDS.includes(value as never);
+}
+
+function isValidLinkedId(outcome: ResultOutcome, linkedId: unknown): boolean {
+  return outcome === 'completed' ? isValidId(linkedId) : linkedId === null;
+}
+
+function isValidResultBody(input: Record<string, unknown>): boolean {
+  if (!RESULT_OUTCOMES.includes(input.outcome as ResultOutcome)) {
+    return false;
+  }
+  const outcome = input.outcome as ResultOutcome;
+  if (!isNullOrReasonCode(input.reasonCode) || !isNullOrReasonKind(input.reasonKind)) {
+    return false;
+  }
+  // A refused transition needs its typed reason kind: `refuse` rejects a
+  // null reason kind, so accepting one here would append a final result the
+  // request can never be moved by (fix round 1, item 1).
+  if (outcome === 'refused' && input.reasonKind === null) {
+    return false;
+  }
+  return isValidLinkedId(outcome, input.linkedId);
+}
+
+function isIntentEntry(entry: OrchestratorRequestJournalEntry): boolean {
+  return entry.kind === 'intent';
+}
+
+function hasMatchingIntentDigest(intent: OrchestratorRequestJournalEntry | undefined, digest: string): boolean {
+  return (
+    intent !== undefined &&
+    intent.digest !== null &&
+    DIGEST_HEX_PATTERN.test(intent.digest) &&
+    intent.digest === digest
+  );
+}
+
+type LiveClaimRecord = OrchestratorRequestRecord & {
+  claim: NonNullable<OrchestratorRequestRecord['claim']>;
+};
+
+function hasLiveClaimFor(
+  record: OrchestratorRequestRecord,
+  orchestratorId: string,
+  nowIso: string,
+): record is LiveClaimRecord {
+  const claim = record.claim;
+  return (
+    record.state === 'claimed' &&
+    claim !== null &&
+    claim.orchestratorId === orchestratorId &&
+    Date.parse(nowIso) < Date.parse(claim.leaseUntilIso)
+  );
+}
+
+function needsFinalRecovery(outcome: ResultOutcome, state: OrchestratorRequestRecord['state']): boolean {
+  return (
+    (outcome === 'completed' || outcome === 'refused') &&
+    state !== 'dispatched' &&
+    state !== 'refused' &&
+    state !== 'stalled'
+  );
+}
+
 function refused(code: string, requestId: string | null): ReconcileOrchestratorRequestResult {
   return { outcome: 'refused', code, requestId };
 }
@@ -182,55 +283,19 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
   }
 
   private validateBody(action: ReconcileAction, input: Record<string, unknown>): boolean {
-    if (typeof input.requestId !== 'string') {
-      return false;
-    }
-    if (!ORCHESTRATOR_REQUEST_ID_PATTERN.test(input.requestId)) {
-      return false;
-    }
-    if (!isValidId(input.orchestratorId)) {
-      return false;
-    }
-    if (!Number.isSafeInteger(input.expectedRevision) || (input.expectedRevision as number) < 0) {
+    if (!isValidBaseBody(input)) {
       return false;
     }
     if (action === 'claim') {
       return true;
     }
-    if (!Number.isSafeInteger(input.fence) || (input.fence as number) < 1) {
+    if (!isPositiveSafeInteger(input.fence)) {
       return false;
     }
     if (action === 'record-intent') {
       return true;
     }
-    if (!RESULT_OUTCOMES.includes(input.outcome as (typeof RESULT_OUTCOMES)[number])) {
-      return false;
-    }
-    const outcome = input.outcome as (typeof RESULT_OUTCOMES)[number];
-    if (input.reasonCode !== null) {
-      if (typeof input.reasonCode !== 'string' || !REASON_CODE_PATTERN.test(input.reasonCode)) {
-        return false;
-      }
-    }
-    if (input.reasonKind !== null) {
-      if (!ORCHESTRATOR_REQUEST_REASON_KINDS.includes(input.reasonKind as never)) {
-        return false;
-      }
-    }
-    // A refused transition needs its typed reason kind: `refuse` rejects a
-    // null reason kind, so accepting one here would append a final result the
-    // request can never be moved by (fix round 1, item 1).
-    if (outcome === 'refused' && input.reasonKind === null) {
-      return false;
-    }
-    if (outcome === 'completed') {
-      if (!isValidId(input.linkedId)) {
-        return false;
-      }
-    } else if (input.linkedId !== null) {
-      return false;
-    }
-    return true;
+    return isValidResultBody(input);
   }
 
   private nowIso(): string {
@@ -264,24 +329,31 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
     return digest;
   }
 
+  private async loadEnabledRequest(requestId: string): Promise<RequestLoad> {
+    const load = await this.depsRequired().requestRepo.get(requestId);
+    if (load.outcome === 'missing') {
+      return { ok: false, result: refused('not-found', requestId) };
+    }
+    if (load.outcome !== 'found') {
+      return { ok: false, result: unknown('unreadable-request', requestId) };
+    }
+    if (!ENABLED_KINDS.includes(load.request.kind)) {
+      return { ok: false, result: refused('policy', requestId) };
+    }
+    return { ok: true, record: load.request };
+  }
+
   private async executeClaim(input: Record<string, unknown>): Promise<ReconcileOrchestratorRequestResult> {
     const deps = this.depsRequired();
     const requestId = input.requestId as string;
     const orchestratorId = input.orchestratorId as string;
     const expectedRevision = input.expectedRevision as number;
 
-    const load = await deps.requestRepo.get(requestId);
-    if (load.outcome === 'missing') {
-      return refused('not-found', requestId);
+    const loaded = await this.loadEnabledRequest(requestId);
+    if (!loaded.ok) {
+      return loaded.result;
     }
-    if (load.outcome !== 'found') {
-      return unknown('unreadable-request', requestId);
-    }
-    const record = load.request;
-
-    if (!ENABLED_KINDS.includes(record.kind)) {
-      return refused('policy', requestId);
-    }
+    const record = loaded.record;
 
     const gate = await this.sessionGate(record.kind, orchestratorId, record.projectId, requestId);
     if (!gate.ok) {
@@ -301,54 +373,69 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
 
     const finalResult = entries.find(isFinalResultEntry);
     if (finalResult !== undefined) {
-      const intent = entries.find((entry) => entry.kind === 'intent');
-      if (
-        intent === undefined ||
-        intent.digest === null ||
-        !DIGEST_HEX_PATTERN.test(intent.digest) ||
-        intent.digest !== digest
-      ) {
-        return unknown('digest-failed', requestId);
-      }
-      if (record.state === 'dispatched') {
-        return { outcome: 'already-dispatched', requestId };
-      }
-      if (record.state === 'refused') {
-        return { outcome: 'already-refused', requestId };
-      }
-      if (record.state === 'stalled') {
-        // Terminal stays terminal (O2c fix 2): a recorded result after a stall is reported, never applied.
-        return { outcome: 'unchanged', requestId, code: 'recorded-result-after-stall' };
-      }
-      const reconciled = await this.reconcileFinalTransition(record, finalResult, requestId, intent.digest);
-      if (!reconciled.ok) {
-        return reconciled.result;
-      }
-      return reconciled.outcome === 'already-refused'
-        ? { outcome: 'already-refused', requestId }
-        : { outcome: 'already-dispatched', requestId };
+      return this.reconcileClaimWithFinalResult(record, entries, finalResult, digest, requestId);
     }
+    if (entries.some(isIntentEntry)) {
+      return this.reconcileClaimWithIntent(record, orchestratorId, expectedRevision, requestId);
+    }
+    return this.claimWithoutIntent(record, orchestratorId, expectedRevision, requestId);
+  }
 
-    const intentEntry = entries.find((entry) => entry.kind === 'intent');
-    if (intentEntry !== undefined) {
-      const claim = record.claim;
-      if (
-        record.state === 'claimed' &&
-        claim !== null &&
-        claim.orchestratorId === orchestratorId &&
-        Date.parse(this.nowIso()) < Date.parse(claim.leaseUntilIso)
-      ) {
-        return { outcome: 'reconcile', requestId, revision: record.revision, fence: claim.fence };
-      }
-      if (claim !== null && claim.orchestratorId !== orchestratorId) {
-        return refused('holder', requestId);
-      }
-      if (isOrchestratorRequestClaimable(record, this.nowIso())) {
-        return this.claimForOrchestrator(record, orchestratorId, expectedRevision, requestId, 'reconcile');
-      }
+  private async reconcileClaimWithFinalResult(
+    record: OrchestratorRequestRecord,
+    entries: readonly OrchestratorRequestJournalEntry[],
+    finalResult: OrchestratorRequestJournalEntry,
+    digest: string,
+    requestId: string,
+  ): Promise<ReconcileOrchestratorRequestResult> {
+    const intent = entries.find(isIntentEntry);
+    if (!hasMatchingIntentDigest(intent, digest)) {
+      return unknown('digest-failed', requestId);
+    }
+    if (record.state === 'dispatched') {
+      return { outcome: 'already-dispatched', requestId };
+    }
+    if (record.state === 'refused') {
+      return { outcome: 'already-refused', requestId };
+    }
+    if (record.state === 'stalled') {
+      // Terminal stays terminal (O2c fix 2): a recorded result after a stall is reported, never applied.
+      return { outcome: 'unchanged', requestId, code: 'recorded-result-after-stall' };
+    }
+    const reconciled = await this.reconcileFinalTransition(record, finalResult, requestId, digest);
+    if (!reconciled.ok) {
+      return reconciled.result;
+    }
+    return reconciled.outcome === 'already-refused'
+      ? { outcome: 'already-refused', requestId }
+      : { outcome: 'already-dispatched', requestId };
+  }
+
+  private async reconcileClaimWithIntent(
+    record: OrchestratorRequestRecord,
+    orchestratorId: string,
+    expectedRevision: number,
+    requestId: string,
+  ): Promise<ReconcileOrchestratorRequestResult> {
+    if (hasLiveClaimFor(record, orchestratorId, this.nowIso())) {
+      return { outcome: 'reconcile', requestId, revision: record.revision, fence: record.claim.fence };
+    }
+    const claim = record.claim;
+    if (claim !== null && claim.orchestratorId !== orchestratorId) {
       return refused('holder', requestId);
     }
+    if (isOrchestratorRequestClaimable(record, this.nowIso())) {
+      return this.claimForOrchestrator(record, orchestratorId, expectedRevision, requestId, 'reconcile');
+    }
+    return refused('holder', requestId);
+  }
 
+  private async claimWithoutIntent(
+    record: OrchestratorRequestRecord,
+    orchestratorId: string,
+    expectedRevision: number,
+    requestId: string,
+  ): Promise<ReconcileOrchestratorRequestResult> {
     if (record.state === 'dispatched') {
       return { outcome: 'already-dispatched', requestId };
     }
@@ -356,13 +443,8 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
       return { outcome: 'already-refused', requestId };
     }
     if (record.state === 'claimed') {
-      const claim = record.claim;
-      if (
-        claim !== null &&
-        claim.orchestratorId === orchestratorId &&
-        Date.parse(this.nowIso()) < Date.parse(claim.leaseUntilIso)
-      ) {
-        return { outcome: 'claimed', requestId, revision: record.revision, fence: claim.fence };
+      if (hasLiveClaimFor(record, orchestratorId, this.nowIso())) {
+        return { outcome: 'claimed', requestId, revision: record.revision, fence: record.claim.fence };
       }
       return refused('holder', requestId);
     }
@@ -458,18 +540,11 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
     const expectedRevision = input.expectedRevision as number;
     const fence = input.fence as number;
 
-    const load = await deps.requestRepo.get(requestId);
-    if (load.outcome === 'missing') {
-      return refused('not-found', requestId);
+    const loaded = await this.loadEnabledRequest(requestId);
+    if (!loaded.ok) {
+      return loaded.result;
     }
-    if (load.outcome !== 'found') {
-      return unknown('unreadable-request', requestId);
-    }
-    const record = load.request;
-
-    if (!ENABLED_KINDS.includes(record.kind)) {
-      return refused('policy', requestId);
-    }
+    const record = loaded.record;
 
     const holder = this.holderCheck(record, orchestratorId, expectedRevision, fence, requestId);
     if (!holder.ok) {
@@ -515,23 +590,18 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
     const orchestratorId = input.orchestratorId as string;
     const expectedRevision = input.expectedRevision as number;
     const fence = input.fence as number;
-    const outcome = input.outcome as (typeof RESULT_OUTCOMES)[number];
-    const reasonCode = input.reasonCode as string | null;
-    const reasonKind = input.reasonKind as string | null;
-    const linkedId = input.linkedId as string | null;
+    const result: ResultFields = {
+      outcome: input.outcome as ResultOutcome,
+      reasonCode: input.reasonCode as string | null,
+      reasonKind: input.reasonKind as string | null,
+      linkedId: input.linkedId as string | null,
+    };
 
-    const load = await deps.requestRepo.get(requestId);
-    if (load.outcome === 'missing') {
-      return refused('not-found', requestId);
+    const loaded = await this.loadEnabledRequest(requestId);
+    if (!loaded.ok) {
+      return loaded.result;
     }
-    if (load.outcome !== 'found') {
-      return unknown('unreadable-request', requestId);
-    }
-    const record = load.request;
-
-    if (!ENABLED_KINDS.includes(record.kind)) {
-      return refused('policy', requestId);
-    }
+    const record = loaded.record;
 
     const journalRead = await deps.journal.read(JOURNAL_KEY_PREFIX + requestId);
     if (journalRead.outcome === 'unknown') {
@@ -544,46 +614,65 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
       return unknown('digest-failed', requestId);
     }
 
-    const intent = entries.find((entry) => entry.kind === 'intent');
+    const intent = entries.find(isIntentEntry);
     if (intent === undefined || intent.digest === null || intent.digest !== digest) {
       return unknown('digest-failed', requestId);
     }
 
     const finalResult = entries.find(isFinalResultEntry);
     if (finalResult !== undefined) {
-      if (finalResult.outcome === outcome && finalResult.reasonCode === reasonCode) {
-        if (
-          (outcome === 'completed' || outcome === 'refused') &&
-          record.state !== 'dispatched' &&
-          record.state !== 'refused' &&
-          record.state !== 'stalled'
-        ) {
-          // A retry may carry a different link id or reason kind than the
-          // result that was recorded; the journal fields are the only ones
-          // recovery may apply (fix round 2, item 1).
-          const applied = await this.reconcileFinalTransition(
-            record,
-            finalResult,
-            requestId,
-            intent.digest,
-          );
-          if (!applied.ok) {
-            return applied.result;
-          }
-        }
-        if (record.state === 'stalled') {
-          return { outcome: 'unchanged', requestId, code: 'recorded-result-after-stall' };
-        }
-        return { outcome: 'unchanged', requestId };
-      }
+      return this.handleExistingFinalResult(
+        record,
+        finalResult,
+        intent.digest,
+        result.outcome,
+        result.reasonCode,
+        requestId,
+      );
+    }
+
+    const holderCheck = this.holderCheck(record, orchestratorId, expectedRevision, fence, requestId);
+    if (!holderCheck.ok) {
+      return holderCheck.result;
+    }
+
+    return this.appendAndApplyResult(record, { orchestratorId, expectedRevision, fence }, result, requestId);
+  }
+
+  private async handleExistingFinalResult(
+    record: OrchestratorRequestRecord,
+    finalResult: OrchestratorRequestJournalEntry,
+    intentDigest: string,
+    outcome: ResultOutcome,
+    reasonCode: string | null,
+    requestId: string,
+  ): Promise<ReconcileOrchestratorRequestResult> {
+    if (finalResult.outcome !== outcome || finalResult.reasonCode !== reasonCode) {
       return refused('result-after-final', requestId);
     }
-
-    const holder = this.holderCheck(record, orchestratorId, expectedRevision, fence, requestId);
-    if (!holder.ok) {
-      return holder.result;
+    if (needsFinalRecovery(outcome, record.state)) {
+      // A retry may carry a different link id or reason kind than the
+      // result that was recorded; the journal fields are the only ones
+      // recovery may apply (fix round 2, item 1).
+      const applied = await this.reconcileFinalTransition(record, finalResult, requestId, intentDigest);
+      if (!applied.ok) {
+        return applied.result;
+      }
     }
+    if (record.state === 'stalled') {
+      return { outcome: 'unchanged', requestId, code: 'recorded-result-after-stall' };
+    }
+    return { outcome: 'unchanged', requestId };
+  }
 
+  private async appendAndApplyResult(
+    record: OrchestratorRequestRecord,
+    holder: ResultHolder,
+    result: ResultFields,
+    requestId: string,
+  ): Promise<ReconcileOrchestratorRequestResult> {
+    const { outcome, reasonCode, reasonKind, linkedId } = result;
+    const deps = this.depsRequired();
     const appended = await deps.journal.appendResult(JOURNAL_KEY_PREFIX + requestId, {
       entryId: deps.mintEntryId(),
       recordedAtIso: this.nowIso(),
@@ -595,27 +684,24 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
       reasonKind,
       linkedId: outcome === 'completed' ? linkedId : null,
     });
-    if (appended.outcome === 'appended') {
-      if (outcome === 'completed' || outcome === 'refused') {
-        const applied = await this.applyResultTransition(
-          record,
-          { orchestratorId, expectedRevision, fence },
-          { outcome, reasonCode, reasonKind, linkedId },
-          requestId,
-        );
-        if (!applied.ok) {
-          return applied.result;
-        }
-      }
-      return { outcome: 'result-recorded', requestId };
-    }
     if (appended.outcome === 'unknown') {
       return unknown('lock-timeout', requestId);
     }
-    if (appended.reason === 'result-after-final') {
-      return refused('result-after-final', requestId);
+    if (appended.outcome !== 'appended') {
+      return refused(appended.reason, requestId);
     }
-    return refused(appended.reason, requestId);
+    if (outcome === 'completed' || outcome === 'refused') {
+      const applied = await this.applyResultTransition(
+        record,
+        holder,
+        { outcome, reasonCode, reasonKind, linkedId },
+        requestId,
+      );
+      if (!applied.ok) {
+        return applied.result;
+      }
+    }
+    return { outcome: 'result-recorded', requestId };
   }
 
   /** Only from a live claim by this orchestrator at the matching fence and revision. */

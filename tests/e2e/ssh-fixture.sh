@@ -41,42 +41,35 @@ cmd=$1
 if [ "$cmd" = stop ]; then
   [ "$#" -ge 2 ] || usage
   d=$2
-  # End any `ssh -f -N` port forwards opened through this fixture: their argv
-  # names the alias `fleet-e2e` and this fixture's own ssh config (forced on
-  # by the fixture's ssh wrapper). pgrep matches against the full argv, so the
-  # bracketed pattern never matches pgrep's own command line. TERM first,
-  # then KILL for anything that survives.
-  if command -v pgrep >/dev/null 2>&1; then
-    config_token="$d/home/.ssh/config"
-    matches_fixture() {
-      case "$1" in
-        *"$config_token"*) return 0 ;;
-      esac
-      return 1
-    }
-    for fpid in $(pgrep -f "[s]sh .*-f -N .*fleet-e2e"); do
-      argv=$(ps -ww -p "$fpid" -o args= 2>/dev/null || true)
-      if matches_fixture "$argv"; then
-        kill -TERM "$fpid" 2>/dev/null || true
-      fi
-    done
+  # End any `ssh -N` or `ssh -f -N` port forwards opened through this fixture
+  # (RunnerTunnelAdapter passes no -f, ocm-run does): their argv names the
+  # alias `fleet-e2e` and this fixture's own ssh config (`-F`). The argv test
+  # and the signal are ONE operation: pkill matches the full argv against a
+  # pattern naming this fixture's config and signals what matched in the same
+  # call, so there is no shell-level window between a check and a kill in which
+  # a pid could exit and be reused by an unrelated process (a separate ps then
+  # kill would leave one). A pid whose argv no longer matches (for example one
+  # that exec'd something else) is never signaled. The pattern's `[s]sh` keeps
+  # it from matching a command line that merely carries the pattern.
+  # The signal is also restricted to this user (-U): the forwarders are always
+  # this user's own processes, so an unrelated process of another user that
+  # inherited a recycled pid is never a candidate. What is left is the
+  # scan-then-signal step inside pkill itself, a window of microseconds in
+  # which a candidate would also have to carry this fixture's unique config
+  # path in its argv; no shell-level check can narrow that further.
+  # TERM first, then a bounded wait, then KILL for anything that survives.
+  if command -v pkill >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    config_re=$(printf '%s' "$d/home/.ssh/config" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+    forwarder_re="[s]sh.*( -F ${config_re}( .*)? -N .*fleet-e2e| -N( .*)? -F ${config_re} .*fleet-e2e)"
+    uid=$(id -u)
+    pkill -TERM -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
     i=0
     while [ "$i" -lt 20 ]; do
-      alive=false
-      for fpid in $(pgrep -f "[s]sh .*-f -N .*fleet-e2e"); do
-        argv=$(ps -ww -p "$fpid" -o args= 2>/dev/null || true)
-        if matches_fixture "$argv"; then alive=true; fi
-      done
-      [ "$alive" = true ] || break
+      pgrep -U "$uid" -f -- "$forwarder_re" >/dev/null 2>&1 || break
       sleep 0.1
       i=$((i + 1))
     done
-    for fpid in $(pgrep -f "[s]sh .*-f -N .*fleet-e2e"); do
-      argv=$(ps -ww -p "$fpid" -o args= 2>/dev/null || true)
-      if matches_fixture "$argv"; then
-        kill -KILL "$fpid" 2>/dev/null || true
-      fi
-    done
+    pkill -KILL -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
   fi
   pidfile="$d/sshd.pid"
   if [ -f "$pidfile" ]; then

@@ -26,12 +26,15 @@ import {
 import type {
   CapacityReservationClaim,
   ExecutionJournalPort,
+  RefreshCapacityReservationIfHeldRequest,
+  RefreshCapacityReservationIfHeldResult,
   ReleaseCapacityReservationIfUnchangedRequest,
   ReleaseCapacityReservationIfUnchangedResult,
   ReserveCapacityAtomicallyRequest,
   ReserveCapacityAtomicallyResult,
   SelectRecordUnderLockVerdict,
 } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
+import { DuplicateJournalEntryError } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
@@ -160,8 +163,16 @@ function validateFencedReleaseRequest(request: ReleaseCapacityReservationIfUncha
     }
     const value = request as unknown as Record<string, unknown>;
     const keys = Reflect.ownKeys(value);
-    if (keys.length !== FENCED_RELEASE_REQUEST_KEYS.size || keys.some((key) => typeof key !== 'string' || !FENCED_RELEASE_REQUEST_KEYS.has(key))) {
+    const hasObserved = keys.includes('reservedAtIso');
+    const expectedKeys = FENCED_RELEASE_REQUEST_KEYS.size + (hasObserved ? 1 : 0);
+    if (
+      keys.length !== expectedKeys ||
+      keys.some((key) => typeof key !== 'string' || !(FENCED_RELEASE_REQUEST_KEYS.has(key) || key === 'reservedAtIso'))
+    ) {
       return 'unknown-or-missing-key';
+    }
+    if (hasObserved && typeof value['reservedAtIso'] !== 'string') {
+      return 'invalid-timestamp';
     }
     for (const field of ['attemptId', 'reservationId'] as const) {
       const candidate = value[field];
@@ -175,7 +186,7 @@ function validateFencedReleaseRequest(request: ReleaseCapacityReservationIfUncha
       }
     }
     const revision = value['attemptRevision'];
-    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+    if (revision !== null && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)) {
       return 'invalid-revision';
     }
     if (!isCanonicalIso(value['releasedAtIso'])) {
@@ -284,19 +295,25 @@ async function checkFencedReleaseHeld(
   );
   if (held === undefined) return { outcome: 'not-held' };
   if (held.id !== request.reservationId) return { outcome: 'changed' };
+  // A retry refreshed the reservation after the caller classified it: stale.
+  if (request.reservedAtIso !== undefined && held.reservedAtIso !== request.reservedAtIso) {
+    return { outcome: 'changed' };
+  }
   let currentRevision: number | null;
   try {
     currentRevision = await request.readAttemptRevision();
   } catch {
     return { outcome: 'unknown', reason: 'attempt-unknown' };
   }
+  if (currentRevision === request.attemptRevision) {
+    // Both absent (`null`) or both at the observed revision.
+    return { outcome: 'held', held };
+  }
   if (currentRevision === null) {
+    // The caller observed an attempt that now reads absent: not provably unchanged.
     return { outcome: 'unknown', reason: 'attempt-unknown' };
   }
-  if (currentRevision !== request.attemptRevision) {
-    return { outcome: 'changed' };
-  }
-  return { outcome: 'held', held };
+  return { outcome: 'changed' };
 }
 
 /**
@@ -335,6 +352,13 @@ function arbitrateReservation(
   return { outcome: 'reserved', reservation: normalizeReservationRecord({ ...claim, slotIndex }) };
 }
 
+/**
+ * The journal is one large file rewritten on every append, so contention under
+ * load can outlast the 10 s default lock wait. Append waits longer; other
+ * stores keep the default.
+ */
+export const JOURNAL_APPEND_LOCK_TIMEOUT_MS = 120_000;
+
 export class ExecutionJournalAdapter implements ExecutionJournalPort {
   private readonly inMemoryJournalEntries: ActionJournalEntryRecord[] = [];
   private readonly inMemoryStartIncomplete: StartIncompleteFact[] = [];
@@ -359,13 +383,16 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     }
   }
 
-  async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
+  async appendJournalEntry(
+    entry: ActionJournalEntryRecord,
+    options?: { readonly lockTimeoutMs?: number },
+  ): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'ExecutionJournalAdapter');
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
       const duplicate = this.inMemoryJournalEntries.some((existing) => existing.id === entry.id);
       if (duplicate) {
-        throw new Error(`Duplicate journal entry id: ${entry.id}`);
+        throw new DuplicateJournalEntryError(entry.id);
       }
       this.inMemoryJournalEntries.push(normalizeJournalEntry(entry));
       return;
@@ -378,10 +405,12 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       const entries = await this.readJournalFromDisk(target);
       const duplicate = entries.some((existing) => existing.id === entry.id);
       if (duplicate) {
-        throw new Error(`Duplicate journal entry id: ${entry.id}`);
+        throw new DuplicateJournalEntryError(entry.id);
       }
       entries.push(normalizeJournalEntry(entry));
       await writeJsonAtomically(target, entries);
+    }, {
+      timeoutMs: Math.max(1, Math.min(options?.lockTimeoutMs ?? JOURNAL_APPEND_LOCK_TIMEOUT_MS, JOURNAL_APPEND_LOCK_TIMEOUT_MS)),
     });
   }
 
@@ -753,6 +782,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
         reservationId: rawRequest.reservationId,
         attemptRevision: rawRequest.attemptRevision,
         releasedAtIso: rawRequest.releasedAtIso,
+        ...(rawRequest.reservedAtIso === undefined ? {} : { reservedAtIso: rawRequest.reservedAtIso }),
         readAttemptRevision: rawRequest.readAttemptRevision,
       };
 
@@ -806,7 +836,9 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
           try {
             verifiedRevision = await request.readAttemptRevision();
           } catch {
-            verifiedRevision = null;
+            // A failed re-read is not an absent attempt: restore and report unknown.
+            await writeJsonAtomically(target, priorList);
+            return { outcome: 'unknown', reason: 'attempt-unknown' };
           }
           if (verifiedRevision !== request.attemptRevision) {
             await writeJsonAtomically(target, priorList);
@@ -848,6 +880,80 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     }
   }
 
+  async refreshCapacityReservationIfHeld(
+    request: RefreshCapacityReservationIfHeldRequest,
+  ): Promise<RefreshCapacityReservationIfHeldResult> {
+    assertStoreWritable(this.options?.readOnly === true, 'ExecutionJournalAdapter');
+    const decide = (
+      reservations: Iterable<CapacityReservationRecord>,
+    ): { readonly outcome: 'go'; readonly held: CapacityReservationRecord } | { readonly outcome: 'changed' | 'not-held' } => {
+      const held = [...reservations].find(
+        (reservation) => reservation.attemptId === request.attemptId && reservation.held === true,
+      );
+      if (held === undefined) return { outcome: 'not-held' };
+      if (held.id !== request.reservationId || held.reservedAtIso !== request.observedReservedAtIso) {
+        return { outcome: 'changed' };
+      }
+      return { outcome: 'go', held };
+    };
+
+    const stateDir = this.options?.stateDir;
+    if (stateDir === undefined) {
+      // No await between the read and the write: atomic in this process.
+      const decision = decide(this.inMemoryReservationsById.values());
+      if (decision.outcome !== 'go') return decision;
+      const refreshed = normalizeReservationRecord({ ...decision.held, reservedAtIso: request.refreshedAtIso });
+      this.inMemoryReservationsById.set(refreshed.id, refreshed);
+      this.signal({ kind: 'capacity', id: refreshed.id, stateFile: null, before: null, written: null });
+      return { outcome: 'refreshed', reservation: refreshed };
+    }
+
+    const target = path.join(stateDir, 'reservations.json');
+    const lockPath = path.join(stateDir, 'reservations.json.lock');
+    let before: ChangeSignal['before'] = null;
+    let written: ChangeSignal['written'] = null;
+    try {
+      const result = await withFileLock(lockPath, async (): Promise<RefreshCapacityReservationIfHeldResult> => {
+        try {
+          const stat = await fs.stat(target);
+          before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+        } catch {
+          before = null;
+        }
+        let reservations: Map<string, CapacityReservationRecord>;
+        try {
+          reservations = await this.readReservationsFromDisk(target);
+        } catch (error) {
+          if (error instanceof StateFileUnreadableError || error instanceof StateFileUnknownVersionError) {
+            return { outcome: 'unknown', reason: 'unreadable' };
+          }
+          throw error;
+        }
+        const decision = decide(reservations.values());
+        if (decision.outcome !== 'go') return decision;
+        const refreshed = normalizeReservationRecord({ ...decision.held, reservedAtIso: request.refreshedAtIso });
+        reservations.set(refreshed.id, refreshed);
+        await writeJsonAtomically(target, [...reservations.values()]);
+        try {
+          const stat = await fs.stat(target);
+          written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+        } catch {
+          written = null;
+        }
+        return { outcome: 'refreshed', reservation: refreshed };
+      });
+      if (result.outcome === 'refreshed') {
+        this.signal({ kind: 'capacity', id: result.reservation.id, stateFile: path.resolve(target), before, written });
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'unknown', reason: 'lock-timeout' };
+      }
+      return { outcome: 'unknown', reason: 'unreadable' };
+    }
+  }
+
   private releaseInMemoryIfUnchanged(
     request: ReleaseCapacityReservationIfUnchangedRequest,
   ): Promise<ReleaseCapacityReservationIfUnchangedResult> {
@@ -883,10 +989,31 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       return check;
     }
     const held = check.held;
+    // The check awaited the attempt read; a refresh may have landed meanwhile.
+    const current = this.inMemoryReservationsById.get(held.id);
+    if (current === undefined || current.held !== true || current.reservedAtIso !== held.reservedAtIso) {
+      return { outcome: 'changed' };
+    }
     this.inMemoryReservationsById.set(
       held.id,
       normalizeReservationRecord({ ...held, held: false, releasedAtIso: request.releasedAtIso }),
     );
+    // The attempt store is read outside any reservation lock, so a writer can
+    // save a newer revision between the in-lock check above and this release.
+    // Re-read the revision after the write: if it moved, restore the prior
+    // record and report `changed` (or `attempt-unknown` when the attempt now
+    // reads absent); a failed re-read is not an absent attempt either.
+    let verifiedRevision: number | null;
+    try {
+      verifiedRevision = await request.readAttemptRevision();
+    } catch {
+      this.inMemoryReservationsById.set(held.id, held);
+      return { outcome: 'unknown', reason: 'attempt-unknown' };
+    }
+    if (verifiedRevision !== request.attemptRevision) {
+      this.inMemoryReservationsById.set(held.id, held);
+      return verifiedRevision === null ? { outcome: 'unknown', reason: 'attempt-unknown' } : { outcome: 'changed' };
+    }
     this.signal({ kind: 'capacity', id: held.id, stateFile: null, before: null, written: null });
     return { outcome: 'released', reservationId: held.id };
   }

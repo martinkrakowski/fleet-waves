@@ -11,6 +11,7 @@ if [ ! -r /proc/self/cwd ]; then
   exit 0
 fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/kill-worktree-tree-test.XXXXXX") || exit 1
+T_PHYS=$(cd "$T" && pwd -P) || exit 1
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
@@ -27,19 +28,42 @@ wait_gone() {
   done
   ! alive "$1"
 }
-# Every pid whose cmdline contains the given text.
+# Every pid whose cwd is inside this test's temp root and whose whole cmdline
+# is exactly the given text. A pid with an unreadable or foreign cwd is skipped.
 scan_pids() {
-  for entry in /proc/[0-9]*; do
+  # One find narrows /proc to the cwd links under the temp root (a readlink per
+  # pid is far too slow on a busy host); each candidate is then checked exactly.
+  for link in $(find /proc -maxdepth 2 -path '/proc/[0-9]*/cwd' -lname "$T_PHYS*" 2>/dev/null); do
+    entry=${link%/cwd}
+    cwd=$(readlink "$entry/cwd" 2>/dev/null) || continue
+    case "$cwd" in
+      "$T_PHYS" | "$T_PHYS"/*) ;;
+      *) continue ;;
+    esac
     [ -r "$entry/cmdline" ] || continue
-    if tr '\0' ' ' < "$entry/cmdline" 2>/dev/null | grep -qF -- "$1"; then
+    if tr '\0' ' ' < "$entry/cmdline" 2>/dev/null | sed 's/ $//' | grep -qxF -- "$1"; then
       printf '%s ' "${entry#/proc/}"
     fi
   done
 }
+# Wait until no pid matches the given cmdline any more, bounded to 5 s.
+wait_scan_gone() {
+  i=0
+  while [ -n "$(scan_pids "$1")" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  [ -z "$(scan_pids "$1")" ]
+}
 finish() {
   # Tracked pids first, then any sleeper this test may have left (the probe's
   # grandchildren are not tracked), so a failing case never leaves orphans.
-  for pid in $tracked $(scan_pids 'sleep 120') $(scan_pids 'sleep 121'); do
+  # Only this test's own sleepers inside its own temp root are matched.
+  leftovers=''
+  for n in 1207 1208 1209 1210 1211 1212 1213 1214; do
+    leftovers="$leftovers $(scan_pids "sleep $n")"
+  done
+  for pid in $tracked $leftovers; do
     [ "$pid" = "$$" ] && continue
     kill -KILL "$pid" 2>/dev/null
   done
@@ -70,7 +94,7 @@ while [ ! -d "/proc/$probe" ] && [ "$i" -lt 50 ]; do
 done
 # Both sleeps must exist before the kill run, or the count is not 3.
 i=0
-while [ -z "$(scan_pids 'sleep 1207')" ] && [ "$i" -lt 50 ]; do
+while { [ -z "$(scan_pids 'sleep 1207')" ] || [ -z "$(scan_pids 'sleep 1208')" ]; } && [ "$i" -lt 50 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
@@ -82,8 +106,8 @@ else
   bad "the probe run prints killed=3 and exits 0 (rc $rc, out $out)"
 fi
 wait_gone "$probe" && ok 'the sh is gone' || bad 'the sh is gone'
-[ -z "$(scan_pids 'sleep 1207')" ] && ok 'sleep 1207 is gone' || bad 'sleep 1207 is gone'
-[ -z "$(scan_pids 'sleep 1208')" ] && ok 'sleep 1208 is gone' || bad 'sleep 1208 is gone'
+wait_scan_gone 'sleep 1207' && ok 'sleep 1207 is gone' || bad 'sleep 1207 is gone'
+wait_scan_gone 'sleep 1208' && ok 'sleep 1208 is gone' || bad 'sleep 1208 is gone'
 alive "$sibling" && ok 'the sibling sleep survives' || bad 'the sibling sleep survives'
 kill "$sibling" 2>/dev/null
 wait_gone "$sibling" || true
@@ -101,7 +125,7 @@ while [ ! -d "/proc/$stubborn" ] && [ "$i" -lt 50 ]; do
   i=$((i + 1))
 done
 out=$(sh "$SCRIPT" "$T/wt" 1)
-if [ "$?" -eq 0 ] && wait_gone "$stubborn" && [ -z "$(scan_pids 'sleep 1210')" ]; then
+if [ "$?" -eq 0 ] && wait_gone "$stubborn" && wait_scan_gone 'sleep 1210'; then
   ok 'a TERM-ignoring process is gone after the grace'
 else
   bad 'a TERM-ignoring process is gone after the grace'

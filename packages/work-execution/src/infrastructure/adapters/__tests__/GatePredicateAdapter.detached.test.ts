@@ -3,12 +3,14 @@
 // started once, reported `pending` while it runs, and decided from its exit
 // code afterwards. The poll and tail calls reach a real local shell.
 
-import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { GateReceiptReuseAdapter } from '../GateReceiptReuseAdapter.adapter.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -28,17 +30,32 @@ const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Git and probe calls are answered by a fake; the job poll and tail calls reach a real shell. */
+/** The detached shell writes its counter asynchronously: wait for the file to hold `lines` lines, then assert. */
+const expectCounterLines = async (counter: string, lines: number): Promise<void> => {
+  const read = (): string[] => (existsSync(counter) ? readFileSync(counter, 'utf8').trim().split('\n').filter((l) => l !== '') : []);
+  const deadline = Date.now() + 5000;
+  while (read().length < lines && Date.now() < deadline) await sleep(25);
+  expect(read()).toHaveLength(lines);
+};
+
+/** Git and probe calls are answered by a fake; the job poll, status and tail calls reach a real shell. */
 class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
   syncCommandRuns = 0;
   gitCalls = 0;
+  statusCalls = 0;
+  pollCalls = 0;
   head = HEAD;
   headQueue: string[] = [];
   statusOutput = '';
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+    if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+      this.statusCalls += 1;
+      return this.local.run(argv, options);
+    }
     if ((argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') || argv[0] === 'tail') {
+      this.pollCalls += 1;
       return this.local.run(argv, options);
     }
     if (argv[0] === 'test') return ok('');
@@ -136,7 +153,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       expect(done.results[2]?.exitCode).toBe(0);
       expect(done.results[2]?.durationMs).toBeGreaterThanOrEqual(1500);
     }
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   const jobRefFor = (jobKey: string): string => createHash('sha256').update(jobKey).digest('hex').slice(0, 24) + '-c0';
@@ -170,7 +187,46 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     if (done.outcome === 'evaluated') {
       expect(done.results[2]).toMatchObject({ verdict: 'unknown' });
     }
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
+  }, 20_000);
+
+  it('a job whose record cannot be journalled is not started; the next call from a NEW adapter journals it first and its result authenticates', async () => {
+    const counter = join(worktree, 'starts');
+    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const failing = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async () => {
+          throw new Error('File lock timeout on journal.json.lock');
+        },
+      }),
+    );
+    expect(failing.outcome).toBe('pending');
+    expect(failing.outcome === 'pending' ? failing.jobs : []).toHaveLength(0);
+    await sleep(500);
+    expect(() => readFileSync(counter)).toThrow();
+
+    // A fresh adapter (a new process): the record is journalled before the job starts.
+    const journalled: GateJobRecord[] = [];
+    const second = await adapter().evaluateGatePredicates(
+      request([command], {
+        jobKey: 'run-prejournal',
+        recordJob: async (job) => {
+          journalled.push(job);
+        },
+      }),
+    );
+    expect(jobsOf(second)).toEqual(journalled);
+    expect(journalled).toHaveLength(1);
+    await sleep(1800);
+    const done = await adapter().evaluateGatePredicates(
+      request([command], { jobKey: 'run-prejournal', knownJobs: journalled }),
+    );
+    expect(done.outcome).toBe('evaluated');
+    if (done.outcome === 'evaluated') {
+      expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
+    }
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   it('a host name with a lone surrogate is refused before any job starts (H30)', async () => {
@@ -261,7 +317,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     await sleep(1500);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
-    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
+    await expectCounterLines(counter, 1);
   }, 20_000);
 
   it('a failed first poll where nothing started reads as lost (unknown), never as a pass', async () => {
@@ -513,5 +569,225 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         expect(done.outcome === 'evaluated' && done.results.every((result) => result.verdict === 'pass')).toBe(false);
       });
     });
+  });
+
+  describe('batched detached-job status reads (one readStatuses per pass)', () => {
+    const spawned: Array<ReturnType<typeof spawn>> = [];
+    afterEach(() => {
+      for (const child of spawned) child.kill('SIGKILL');
+      spawned.length = 0;
+    });
+
+    const jobsDir = (): string => join(stateRoot, 'jobs');
+
+    /** A finished job directory whose exit record authenticates against `key`, or forges it. */
+    const finishedRecord = (
+      keyHash: string,
+      role: string,
+      key: string,
+      forge = false,
+    ): GateJobRecord => {
+      const ref = `${keyHash}-${role}`;
+      const dir = join(jobsDir(), ref);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta'), '100 2000 run\n');
+      const mac = forge ? 'b'.repeat(64) : createHmac('sha256', key).update(`${ref}|0|200`).digest('hex');
+      writeFileSync(join(dir, 'exit'), `0 200 ${mac}\n`);
+      return {
+        jobRef: ref,
+        host: 'local',
+        startedAtIso: new Date(Date.now() - 1000).toISOString(),
+        deadlineIso: new Date(Date.now() + 60_000).toISOString(),
+        key,
+      };
+    };
+
+    /** A running job directory held by a real process whose cmdline carries the job directory. */
+    const runningRecord = (keyHash: string, role: string): { record: GateJobRecord; child: ReturnType<typeof spawn> } => {
+      const ref = `${keyHash}-${role}`;
+      const dir = join(jobsDir(), ref);
+      mkdirSync(dir, { recursive: true });
+      const start = Math.floor(Date.now() / 1000) - 5;
+      const deadline = Math.floor(Date.now() / 1000) + 300;
+      writeFileSync(join(dir, 'meta'), `${start} ${deadline} run\n`);
+      const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore' });
+      spawned.push(child);
+      writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
+      return {
+        record: {
+          jobRef: ref,
+          host: 'local',
+          startedAtIso: new Date(start * 1000).toISOString(),
+          deadlineIso: new Date(deadline * 1000).toISOString(),
+          key: randomBytes(32).toString('hex'),
+        },
+        child,
+      };
+    };
+
+    const statusAnswer = (stdout: string) => async (argv: readonly string[], options?: CommandRunOptions) => {
+      if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+        return { exitCode: 0, signal: null, stdout, stderr: '' };
+      }
+      return HybridExecutor.prototype.run.call(executor, argv, options);
+    };
+
+    it('ten decided jobs and one running job read their statuses in ONE batched call and answer pending', async () => {
+      const hash = gateJobKeyHash('run-batch11');
+      const known: GateJobRecord[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        known.push(finishedRecord(hash, 'c' + String(i), randomBytes(32).toString('hex')));
+      }
+      const running = runningRecord(hash, 'c10');
+      known.push(running.record);
+      const done = await adapter().evaluateGatePredicates(
+        request(Array.from({ length: 11 }, () => ['sh', '-c', 'exit 0']), { jobKey: 'run-batch11', knownJobs: known }),
+      );
+      expect(done.outcome).toBe('pending');
+      // Exactly one batched read for the whole pass; every per-job poll belongs to a finished job
+      // (10 × one poll + two tails), never to the batch-detected running job.
+      expect(executor.statusCalls).toBe(1);
+      expect(executor.pollCalls).toBe(30);
+    }, 20_000);
+
+    it('a malformed, truncated, overflow-sentinel or failed batch never yields a pass and starts no job', async () => {
+      const counter = join(worktree, 'starts-badbatch');
+      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 4; exit 0`];
+      const real = new HybridExecutor();
+      executor = real;
+      const jobs = jobsOf(await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-badbatch' })));
+      expect(jobs).toHaveLength(1);
+      const ref = jobs[0]!.jobRef;
+      const variants: CommandRunResult[] = [
+        { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' },
+        { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\n`, stderr: '' },
+        { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\nEND 5\n`, stderr: '' },
+        { exitCode: 0, signal: null, stdout: `J ${ref} BOGUS 1 2\nEND 1\n`, stderr: '' },
+        { exitCode: 0, signal: null, stdout: 'J 0 0 0 0\n', stderr: '' },
+      ];
+      for (const bad of variants) {
+        executor = Object.assign(new HybridExecutor(), { run: statusAnswerRef(real, bad) });
+        const during = await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-badbatch', knownJobs: jobs }));
+        expect(during.outcome).not.toBe('evaluated');
+        expect(during.outcome).toBe('pending');
+        await expectCounterLines(counter, 1);
+      }
+    }, 20_000);
+
+    const statusAnswerRef = (real: HybridExecutor, bad: CommandRunResult) =>
+      async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+        if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') return bad;
+        return HybridExecutor.prototype.run.call(real, argv, options);
+      };
+
+    it('a job missing from an otherwise valid batch falls through to the per-job poll', async () => {
+      const counter = join(worktree, 'starts-missing');
+      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 4; exit 0`];
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing' })));
+      executor = Object.assign(real, { run: statusAnswer('END 0\n') });
+      const pollsBefore = real.pollCalls;
+      const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing', knownJobs: jobs }));
+      expect(during.outcome).toBe('pending');
+      expect(real.pollCalls).toBeGreaterThan(pollsBefore);
+      await expectCounterLines(counter, 1);
+    }, 20_000);
+
+    it('a batch claiming FINISHED exit 0 with a forged MAC decides unknown via the per-job poll while a sibling decides normally', async () => {
+      const hash = gateJobKeyHash('run-forged');
+      const forged = finishedRecord(hash, 'c1', randomBytes(32).toString('hex'), true);
+      const honest = finishedRecord(hash, 'c0', randomBytes(32).toString('hex'));
+      const done = await adapter().evaluateGatePredicates(
+        request([['sh', '-c', 'exit 0'], ['sh', '-c', 'exit 0']], { jobKey: 'run-forged', knownJobs: [forged, honest] }),
+      );
+      expect(done.outcome).toBe('evaluated');
+      if (done.outcome === 'evaluated') {
+        expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
+        expect(done.results[3]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      }
+      expect(executor.statusCalls).toBe(1);
+    }, 20_000);
+
+    it('a batch claiming FINISHED while the per-job poll finds the job still running stays pending', async () => {
+      const counter = join(worktree, 'starts-claim');
+      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 2; exit 0`];
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim' })));
+      const ref = jobs[0]!.jobRef;
+      executor = Object.assign(real, {
+        run: statusAnswer(`J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\nEND 1\n`),
+      });
+      const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
+      expect(during.outcome).toBe('pending');
+      await expectCounterLines(counter, 1);
+      await sleep(2500);
+      const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
+      expect(done.outcome).toBe('evaluated');
+      if (done.outcome === 'evaluated') {
+        expect(done.results[2]).toMatchObject({ verdict: 'pass', exitCode: 0 });
+      }
+      await expectCounterLines(counter, 1);
+    }, 20_000);
+
+    it('a batch-detected RUNNING job past its deadline falls through to the per-job poll, which marks the timeout', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter({ commandTimeoutMs: 1000 });
+      const command = ['sh', '-c', 'sleep 60'];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-pastdeadline' })));
+      const ref = jobs[0]!.jobRef;
+      await sleep(2300);
+      executor = Object.assign(real, { run: statusAnswer(`J ${ref} RUNNING 100 100\nEND 1\n`) });
+      const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-pastdeadline', knownJobs: jobs }));
+      expect(done.outcome).toBe('evaluated');
+      if (done.outcome === 'evaluated') {
+        expect(done.results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      }
+      expect(existsSync(join(stateRoot, 'jobs', ref, 'timed-out'))).toBe(true);
+    }, 20_000);
+
+    it('batch-detected running jobs reserve capacity so concurrent unstarted commands queue', async () => {
+      const hash = gateJobKeyHash('run-capacity');
+      const one = runningRecord(hash, 'c0');
+      const two = runningRecord(hash, 'c1');
+      const subject = new GatePredicateAdapter({
+        executorForRecordedHost: () => ({
+          ok: true,
+          executor,
+          hostSpec: {
+            transport: 'local',
+            runner: { kind: 'opencode', port: 4096, gateSlot: { path: '/nonexistent/gate-slot', slots: 2 } },
+          },
+        }),
+        laneDiffCheckFor: () => new CleanDiff(),
+        detachedGateJobs: true,
+        detachedGateJobOptions: { root: jobsDir(), ptraceScopeFile: ptraceFile },
+      });
+      const result = await subject.evaluateGatePredicates(
+        request(Array.from({ length: 4 }, () => ['sh', '-c', 'exit 0']), { jobKey: 'run-capacity', knownJobs: [one.record, two.record] }),
+      );
+      expect(result.outcome).toBe('pending');
+      // The two batch-detected RUNNING jobs hold the two slots; the other two commands never start.
+      expect(existsSync(join(jobsDir(), `${hash}-c2`))).toBe(false);
+      expect(existsSync(join(jobsDir(), `${hash}-c3`))).toBe(false);
+      expect(executor.statusCalls).toBe(1);
+      expect(executor.pollCalls).toBe(0);
+    }, 20_000);
+
+    it('batches status reads when optional recordJob and receiptReuse are omitted', async () => {
+      const counter = join(worktree, 'starts-opt');
+      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 2; exit 0`];
+      const subject = adapter();
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-opt' })));
+      expect(executor.statusCalls).toBe(0);
+      const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-opt', knownJobs: jobs }));
+      expect(during.outcome).toBe('pending');
+      expect(executor.statusCalls).toBe(1);
+      await expectCounterLines(counter, 1);
+    }, 20_000);
   });
 });

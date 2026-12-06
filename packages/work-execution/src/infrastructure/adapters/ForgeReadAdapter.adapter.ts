@@ -12,11 +12,14 @@ import type {
   ForgeReadPort,
   ListMergedPullRequestsRequest,
   ListMergedPullRequestsResult,
+  ListMergedPullRequestsSinceRequest,
+  ListMergedPullRequestsSinceResult,
   ListOpenPullRequestHeadsRequest,
   ListOpenPullRequestHeadsResult,
   OpenPullRequestHeadSummary,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
+  MergedPullRequestSinceSummary,
   MergedPullRequestSummary,
   MergedPullRequestUnavailableReason,
   OpenPullRequestSummary,
@@ -44,7 +47,11 @@ import {
   MAX_PULL_REQUEST_NUMBER,
   screenRepoRelativePath,
 } from '../../domain/held-work-order.js';
-import { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
+import {
+  DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT,
+  MAX_MERGED_PULL_REQUESTS,
+  MAX_MERGED_PULL_REQUESTS_SINCE,
+} from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type { ContainsCommitRequest, ContainsCommitResult } from '../../application/ports/out/ForgeAncestryPort.out-port.js';
@@ -1408,6 +1415,17 @@ function isSecretShapedText(value: string): boolean {
   );
 }
 
+/** A branch ref name: non-empty, bounded, plain text and not secret-shaped. */
+function isScreenedRefName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    utf8ByteLength(value) <= MERGED_PULL_REQUEST_HEAD_REF_BYTES &&
+    isPlainUtf8Text(value) &&
+    !isSecretShapedText(value)
+  );
+}
+
 /** One merged pull request node's screened summary; null when the node is malformed. */
 function parseMergedPullRequestNode(node: unknown): MergedPullRequestSummary | null {
   const record = plainRecordWithoutReservedKeys(node);
@@ -1424,13 +1442,7 @@ function parseMergedPullRequestNode(node: unknown): MergedPullRequestSummary | n
     return null;
   }
   const headRefName = record['headRefName'];
-  if (
-    typeof headRefName !== 'string' ||
-    headRefName.length === 0 ||
-    utf8ByteLength(headRefName) > MERGED_PULL_REQUEST_HEAD_REF_BYTES ||
-    !isPlainUtf8Text(headRefName) ||
-    isSecretShapedText(headRefName)
-  ) {
+  if (!isScreenedRefName(headRefName)) {
     return null;
   }
   const rawTitle = record['title'];
@@ -1490,26 +1502,8 @@ function isPlainUtf8Text(value: string): boolean {
  * `pageInfo` read decides `hasMore`/`endCursor`.
  */
 export function parseMergedPullRequestsPage(stdout: unknown): MergedPullRequestsPageParse {
-  const root = jsonRecord(stdout);
-  if (root === null) {
-    return UNREADABLE_PULL_REQUESTS_PAGE;
-  }
-  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
-    return UNREADABLE_PULL_REQUESTS_PAGE;
-  }
-  const data = plainRecordWithoutReservedKeys(root.data);
-  if (data === null) {
-    return UNREADABLE_PULL_REQUESTS_PAGE;
-  }
-  const repository = plainRecordWithoutReservedKeys(data.repository);
-  if (repository === null) {
-    return UNREADABLE_PULL_REQUESTS_PAGE;
-  }
-  const connection = plainRecordWithoutReservedKeys(repository.pullRequests);
+  const connection = mergedPullRequestsConnection(stdout);
   if (connection === null) {
-    return UNREADABLE_PULL_REQUESTS_PAGE;
-  }
-  if (!isPlainArray(connection.nodes)) {
     return UNREADABLE_PULL_REQUESTS_PAGE;
   }
   const pullRequests: MergedPullRequestSummary[] = [];
@@ -1525,6 +1519,161 @@ export function parseMergedPullRequestsPage(stdout: unknown): MergedPullRequests
     return UNREADABLE_PULL_REQUESTS_PAGE;
   }
   return { kind: 'page', pullRequests, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
+/** The `pullRequests` connection (with a plain-array `nodes`) of one graphql page, or null when unreadable. */
+function mergedPullRequestsConnection(stdout: unknown): Record<string, unknown> | null {
+  const root = jsonRecord(stdout);
+  if (root === null) {
+    return null;
+  }
+  if ('errors' in root && (!Array.isArray(root.errors) || root.errors.length > 0)) {
+    return null;
+  }
+  const data = plainRecordWithoutReservedKeys(root.data);
+  if (data === null) {
+    return null;
+  }
+  const repository = plainRecordWithoutReservedKeys(data.repository);
+  if (repository === null) {
+    return null;
+  }
+  const connection = plainRecordWithoutReservedKeys(repository.pullRequests);
+  if (connection === null || !isPlainArray(connection.nodes)) {
+    return null;
+  }
+  return connection;
+}
+
+// --- PRL1a: merged pull requests since a cutoff -------------------------------
+
+/**
+ * One page of merged pull requests with head commit and base branch. GitHub
+ * orders by `CREATED_AT` or `UPDATED_AT` only, never by merge time; a PR merged
+ * after the cutoff has `updatedAt >= mergedAt`, so under `UPDATED_AT DESC` the
+ * read may stop only once a whole page's `updatedAt` is older than the cutoff
+ * by a margin — merge time is not the sort key, so an old merged PR edited
+ * recently must never end the read — while the per-PR `mergedAt` filter decides
+ * membership.
+ */
+export const MERGED_PULL_REQUESTS_SINCE_QUERY = `query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: MERGED, first: 100, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number headRefName headRefOid baseRefName mergedAt updatedAt }
+    }
+  }
+}`;
+
+/** Pages above this are never read: a since-listing still paginated after them is partial. */
+export const MAX_MERGED_PULL_REQUESTS_SINCE_PAGES = 10;
+
+/** A page whose every PR was last updated before `since` minus this margin ends the read. */
+const MERGED_SINCE_STOP_MARGIN_MS = 86_400_000;
+
+/** A `sinceIso` further in the future than this is invalid. */
+const MERGED_SINCE_FUTURE_SKEW_MS = 60_000;
+
+const STRICT_UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,3}))?Z$/;
+
+/** The instant of a strict UTC ISO-8601 string naming a real calendar instant; null otherwise. */
+function parseStrictUtcInstantMs(value: unknown): number | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = STRICT_UTC_ISO.exec(value);
+  if (match === null) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    return null;
+  }
+  const normalized = value.replace(/(?:\.\d{1,3})?Z$/, `.${(match[1] ?? '').padEnd(3, '0')}Z`);
+  return new Date(ms).toISOString() === normalized ? ms : null;
+}
+
+/** The pure parse of one page of the since-listing: every node, unfiltered. */
+export type MergedPullRequestsSincePageParse =
+  | {
+      readonly kind: 'page';
+      readonly pullRequests: readonly MergedPullRequestSinceSummary[];
+      /** The oldest `updatedAt` on the page, as parsed; null when the page is empty. */
+      readonly minUpdatedAtMs: number | null;
+      readonly hasMore: boolean;
+      readonly endCursor: string | null;
+    }
+  | { readonly kind: 'fail'; readonly reason: MergedPullRequestUnavailableReason };
+
+function parseMergedPullRequestSinceNode(
+  node: unknown,
+): { readonly summary: MergedPullRequestSinceSummary; readonly updatedAtMs: number } | null {
+  const record = plainRecordWithoutReservedKeys(node);
+  if (record === null) {
+    return null;
+  }
+  for (const required of ['number', 'headRefName', 'headRefOid', 'baseRefName', 'mergedAt', 'updatedAt']) {
+    if (!Object.hasOwn(record, required)) {
+      return null;
+    }
+  }
+  const number = parseSafeInteger(record['number']);
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER) {
+    return null;
+  }
+  const headRefName = record['headRefName'];
+  const baseRefName = record['baseRefName'];
+  const headRefOid = parseHex40(record['headRefOid']);
+  const mergedAtIso = parseTimestamp(record['mergedAt']);
+  const updatedAtIso = parseTimestamp(record['updatedAt']);
+  if (
+    !isScreenedRefName(headRefName) ||
+    !isScreenedRefName(baseRefName) ||
+    headRefOid === null ||
+    typeof mergedAtIso !== 'string' ||
+    typeof updatedAtIso !== 'string'
+  ) {
+    return null;
+  }
+  const updatedAtMs = Date.parse(updatedAtIso);
+  if (!Number.isFinite(updatedAtMs)) {
+    return null;
+  }
+  return {
+    summary: { number, headRef: headRefName, headRefOid, baseRefName, mergedAtIso },
+    updatedAtMs,
+  };
+}
+
+/**
+ * The pure parse of one GraphQL page of the since-listing: every node is a
+ * plain record with a positive integer `number`, bounded non-secret ref names,
+ * a 40-hex `headRefOid`, a parseable `mergedAt` and a parseable `updatedAt`;
+ * one bad node makes the whole page unreadable, never a shorter list.
+ */
+export function parseMergedPullRequestsSincePage(stdout: unknown): MergedPullRequestsSincePageParse {
+  const unreadable: MergedPullRequestsSincePageParse = { kind: 'fail', reason: 'unreadable-pull-requests' };
+  const connection = mergedPullRequestsConnection(stdout);
+  if (connection === null) {
+    return unreadable;
+  }
+  const pullRequests: MergedPullRequestSinceSummary[] = [];
+  let minUpdatedAtMs: number | null = null;
+  for (const node of connection.nodes as readonly unknown[]) {
+    const parsed = parseMergedPullRequestSinceNode(node);
+    if (parsed === null) {
+      return unreadable;
+    }
+    pullRequests.push(parsed.summary);
+    if (minUpdatedAtMs === null || parsed.updatedAtMs < minUpdatedAtMs) {
+      minUpdatedAtMs = parsed.updatedAtMs;
+    }
+  }
+  const cursor = pageCursor(connection.pageInfo);
+  if (cursor === null) {
+    return unreadable;
+  }
+  return { kind: 'page', pullRequests, minUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
 }
 
 export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
@@ -1749,6 +1898,113 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         }
         if (pageIndex + 1 >= MAX_MERGED_PULL_REQUESTS_PAGES || page.endCursor === null) {
           return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        cursor = page.endCursor;
+      }
+      return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+  }
+
+  async listMergedPullRequestsSince(
+    request: ListMergedPullRequestsSinceRequest,
+  ): Promise<ListMergedPullRequestsSinceResult> {
+    try {
+      const snapped = snapshotPlainData(request, types.isProxy);
+      if (!snapped.ok) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const requestRecord = readPlainRecordWithOptionalKeys(
+        snapped.value,
+        ['sinceIso'],
+        ['repository', 'limit', 'timeoutMs'],
+      );
+      if (requestRecord === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const sinceMs = parseStrictUtcInstantMs(requestRecord.sinceIso);
+      if (sinceMs === null || sinceMs > Date.now() + MERGED_SINCE_FUTURE_SKEW_MS) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const limit = requestRecord.limit === undefined ? DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT : requestRecord.limit;
+      if (
+        typeof limit !== 'number' ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_MERGED_PULL_REQUESTS_SINCE
+      ) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const timeoutMs = requestRecord.timeoutMs;
+      if (timeoutMs !== undefined) {
+        if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+          return { outcome: 'unavailable', reason: 'invalid-request' };
+        }
+        if (timeoutMs <= 0) {
+          return { outcome: 'unavailable', reason: 'timed-out' };
+        }
+      }
+      let repository: { readonly owner?: unknown; readonly repo?: unknown };
+      if (requestRecord.repository !== undefined) {
+        const repositoryRecord = readExactPlainRecord(requestRecord.repository, ['owner', 'repo']);
+        if (repositoryRecord === null) {
+          return { outcome: 'unavailable', reason: 'invalid-request' };
+        }
+        repository = repositoryRecord;
+      } else {
+        repository = { owner: this.owner, repo: this.repo };
+      }
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      if (!isValidRepository(repository)) {
+        return { outcome: 'unavailable', reason: 'invalid-repository' };
+      }
+      const deadlineMs = this.readDeadlineMs(timeoutMs);
+      const stopBeforeMs = sinceMs - MERGED_SINCE_STOP_MARGIN_MS;
+      const matches: MergedPullRequestSinceSummary[] = [];
+      const seen = new Set<number>();
+      let cursor: string | null = null;
+      for (let pageIndex = 0; pageIndex < MAX_MERGED_PULL_REQUESTS_SINCE_PAGES; pageIndex += 1) {
+        const args = graphqlPageArgs(MERGED_PULL_REQUESTS_SINCE_QUERY, repository.owner, repository.repo, [], cursor);
+        const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+        if (fetched.kind !== 'stdout') {
+          return { outcome: 'unavailable', reason: MERGED_TRANSPORT[fetched.kind] };
+        }
+        const page = parseMergedPullRequestsSincePage(fetched.stdout);
+        if (page.kind === 'fail') {
+          return { outcome: 'unavailable', reason: page.reason };
+        }
+        // The page order is `updatedAt` desc, not merge time: an old merged PR
+        // edited recently sorts ahead of newer merges, so only the page's
+        // oldest `updatedAt` may end the read — a PR merged at or after the
+        // cutoff always has `updatedAt >= mergedAt >= since`.
+        const everyNodeUpdatedBeforeMargin =
+          page.pullRequests.length > 0 && page.minUpdatedAtMs !== null && page.minUpdatedAtMs < stopBeforeMs;
+        for (const summary of page.pullRequests) {
+          if (seen.has(summary.number)) {
+            return { outcome: 'unavailable', reason: 'unreadable-pull-requests' };
+          }
+          seen.add(summary.number);
+          const mergedAtMs = Date.parse(summary.mergedAtIso);
+          if (mergedAtMs >= sinceMs) {
+            matches.push(summary);
+          }
+        }
+        if (matches.length > limit) {
+          return { outcome: 'unavailable', reason: 'partial-pull-requests' };
+        }
+        if (!page.hasMore || everyNodeUpdatedBeforeMargin) {
+          return {
+            outcome: 'listed',
+            pullRequests: matches.sort(
+              (left, right) => compareCodeUnits(left.mergedAtIso, right.mergedAtIso) || left.number - right.number,
+            ),
+          };
+        }
+        if (page.endCursor === null) {
+          return { outcome: 'unavailable', reason: 'unreadable-pull-requests' };
         }
         cursor = page.endCursor;
       }

@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CapacityReservationRecord } from '../../../domain/execution-records.js';
+import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type {
@@ -87,7 +91,7 @@ function attemptRecord(id: string, overrides: Partial<AttemptRecord> = {}): Atte
 interface FencedReleaseRequest {
   readonly attemptId: string;
   readonly reservationId: string;
-  readonly attemptRevision: number;
+  readonly attemptRevision: number | null;
   readonly readAttemptRevision: () => Promise<number | null>;
 }
 
@@ -652,6 +656,22 @@ describe('ReapOrphanReservationsUseCase', () => {
     }
   });
 
+  it('records a present attempt with an invalid revision as ambiguous without calling the fenced release', async () => {
+    for (const revision of ['3', -1, 1.5, null, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+      const harness = orphanHarness({
+        attempts: new Map([['att-1', attemptRecord('att-1', { revision: revision as never })]]),
+        releaseImpl: async () => ({ outcome: 'refused' }),
+      });
+      const result = await run(harness, { dryRun: false, nowIso: NOW });
+      expect(result.outcome, String(revision)).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(harness.releaseCalls, String(revision)).toHaveLength(0);
+      expect(result.released, String(revision)).toEqual([]);
+      expect(result.failed, String(revision)).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'ambiguous' }]);
+      expect(harness.journalEntries[1]?.outcome, String(revision)).toBe('ambiguous');
+    }
+  });
+
   it('does not starve a 65th orphan: 64 attempts without a revision release, the next sweep takes the rest', async () => {
     const total = 65;
     const held = new Map<string, CapacityReservationRecord>();
@@ -727,7 +747,7 @@ describe('ReapOrphanReservationsUseCase', () => {
     };
     const expectFencedCall = (harness: Harness): void => {
       expect(harness.releaseCalls).toEqual([
-        { attemptId: 'att-1', reservationId: 'res-1', attemptRevision: 3, releasedAtIso: NOW, readAttemptRevision: expect.any(Function) },
+        { attemptId: 'att-1', reservationId: 'res-1', attemptRevision: 3, releasedAtIso: NOW, reservedAtIso: '2026-11-16T10:00:00.000Z', readAttemptRevision: expect.any(Function) },
       ]);
     };
 
@@ -858,5 +878,361 @@ describe('ReapOrphanReservationsUseCase', () => {
       { reservationId: 'res-1', attemptId: 'att-1', reason: 'run-state-unknown' },
       { reservationId: 'res-2', attemptId: 'att-2', reason: 'run-state-unknown' },
     ]);
+  });
+});
+
+describe('releaseUnstartedNoAttempt through the real ExecutionJournalAdapter', () => {
+  let tempDir: string;
+  let storeDir: string;
+  let storeCount = 0;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-reap-no-attempt-test-'));
+    storeCount = 0;
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const REQUEST_NO_ATTEMPT = { dryRun: false, nowIso: NOW, releaseUnstartedNoAttempt: true } as const;
+
+  /** A stale held reservation with no run and no attempt: a start that crashed after its reserve. */
+  async function crashedStart(kind: 'file' | 'memory', options: { readonly reservedAtIso?: string } = {}): Promise<ExecutionJournalAdapter> {
+    // Every call gets its own state directory, so a test may seed several stores.
+    storeCount += 1;
+    storeDir = path.join(tempDir, `store-${storeCount}`);
+    await fs.mkdir(storeDir);
+    const adapter = kind === 'file' ? new ExecutionJournalAdapter({ stateDir: storeDir }) : new ExecutionJournalAdapter();
+    await adapter.saveCapacityReservation(
+      reservation('res-1', 'att-1', options.reservedAtIso === undefined ? {} : { reservedAtIso: options.reservedAtIso }),
+    );
+    return adapter;
+  }
+
+  /** The use case over the real adapter; it records each fenced release request before delegating. */
+  function overAdapter(
+    adapter: ExecutionJournalAdapter,
+    options: HarnessOptions = {},
+  ): { readonly harness: Harness; readonly requests: FencedReleaseRequest[]; readonly reap: (request: unknown) => Promise<ReapOrphanReservationsResult> } {
+    const harness = makeHarness(options);
+    const requests: FencedReleaseRequest[] = [];
+    const useCase = new ReapOrphanReservationsUseCase({
+      ...harness.deps,
+      executionJournal: {
+        listActiveReservations: () => adapter.listActiveReservations(),
+        releaseCapacityReservationIfUnchanged: (request) => {
+          requests.push(request as unknown as FencedReleaseRequest);
+          return adapter.releaseCapacityReservationIfUnchanged(request);
+        },
+      },
+    });
+    return { harness, requests, reap: (request) => useCase.reapOrphanReservations(request as ReapOrphanReservationsRequest) };
+  }
+
+  async function heldIds(adapter: ExecutionJournalAdapter): Promise<string[]> {
+    return (await adapter.listActiveReservations()).map((entry) => entry.id);
+  }
+
+  it.each(['file', 'memory'] as const)(
+    'releases a no-run reservation whose attempt was never written when releaseUnstartedNoAttempt is true (%s store)',
+    async (kind) => {
+      const adapter = await crashedStart(kind);
+      const { harness, requests, reap } = overAdapter(adapter);
+
+      const result = await reap(REQUEST_NO_ATTEMPT);
+
+      expect(result.outcome).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(result.orphans).toEqual([
+        { reservationId: 'res-1', attemptId: 'att-1', reason: 'no-run-no-attempt', workOrderId: 'wo-1', hostName: 'host-a', slotIndex: 0, reservedAtIso: '2026-11-16T10:00:00.000Z' },
+      ]);
+      expect(result.released.map((entry) => entry.reservationId)).toEqual(['res-1']);
+      expect(result.failed).toEqual([]);
+      expect(result.reportOnly).toEqual([]);
+      // The fence was keyed on "attempt absent", not on revision 0.
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({ attemptId: 'att-1', reservationId: 'res-1', attemptRevision: null, releasedAtIso: NOW });
+      // The real store no longer holds the slot.
+      expect(await heldIds(adapter)).toEqual([]);
+      expect(harness.journalEntries.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+      expect(harness.journalEntries[1]?.outcome).toBe('completed');
+    },
+  );
+
+  it('keeps unlisted no-attempt reservations in reportOnly when releaseUnstartedNoAttempt is false or omitted', async () => {
+    for (const request of [{ dryRun: false, nowIso: NOW }, { dryRun: false, nowIso: NOW, releaseUnstartedNoAttempt: false }]) {
+      const adapter = await crashedStart('file');
+      const { harness, requests, reap } = overAdapter(adapter);
+
+      const result = await reap(request);
+
+      expect(result.outcome).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(result.reportOnly).toEqual([
+        { reservationId: 'res-1', attemptId: 'att-1', reason: 'no-run-unstarted', reservedAtIso: '2026-11-16T10:00:00.000Z' },
+      ]);
+      expect(result.orphans).toEqual([]);
+      expect(result.released).toEqual([]);
+      expect(requests).toEqual([]);
+      expect(harness.journalEntries).toEqual([]);
+      expect(await heldIds(adapter)).toEqual(['res-1']);
+    }
+  });
+
+  it('keeps intent-recorded reservations in reportOnly even when releaseUnstartedNoAttempt is true', async () => {
+    const adapter = await crashedStart('file');
+    const { requests, reap } = overAdapter(adapter, {
+      attempts: new Map([['att-1', attemptRecord('att-1', { state: 'intent-recorded' })]]),
+    });
+
+    const result = await reap(REQUEST_NO_ATTEMPT);
+
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') return;
+    expect(result.reportOnly.map((entry) => [entry.reservationId, entry.reason])).toEqual([['res-1', 'no-run-unstarted']]);
+    expect(result.orphans).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(await heldIds(adapter)).toEqual(['res-1']);
+  });
+
+  it('keeps no-attempt reservations younger than the grace window in skipped with within-grace', async () => {
+    const adapter = await crashedStart('file', { reservedAtIso: '2026-11-16T11:58:00.000Z' });
+    const { requests, reap } = overAdapter(adapter);
+
+    const result = await reap(REQUEST_NO_ATTEMPT);
+
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') return;
+    expect(result.skipped).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'within-grace' }]);
+    expect(result.orphans).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(await heldIds(adapter)).toEqual(['res-1']);
+  });
+
+  it('never releases a no-attempt reservation while a run listing is unreadable, even with releaseUnstartedNoAttempt', async () => {
+    const adapter = await crashedStart('file');
+    const revoked = Proxy.revocable(['att-1'], {});
+    revoked.revoke();
+    const { requests, reap } = overAdapter(adapter, {
+      runs: [{ ...runRecord('run-01JB0000000000000000000001', []), attemptIds: revoked.proxy }],
+    });
+
+    const result = await reap(REQUEST_NO_ATTEMPT);
+
+    expect(result.outcome).toBe('reaped');
+    if (result.outcome !== 'reaped') return;
+    expect(result.unknown).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'run-state-unknown' }]);
+    expect(result.orphans).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(await heldIds(adapter)).toEqual(['res-1']);
+  });
+
+  it('refuses a present non-boolean releaseUnstartedNoAttempt as invalid-request without reading stores', async () => {
+    for (const value of ['true', 'yes', 1, 0, null, {}, []]) {
+      const adapter = await crashedStart('memory');
+      const { harness, requests, reap } = overAdapter(adapter);
+
+      await expect(reap({ dryRun: false, nowIso: NOW, releaseUnstartedNoAttempt: value })).resolves.toEqual({ outcome: 'refused', reason: 'invalid-request' });
+      expect(harness.listRunsCalls).toBe(0);
+      expect(requests).toEqual([]);
+      expect(await heldIds(adapter)).toEqual(['res-1']);
+    }
+  });
+
+  it('treats an unreadable or invalid-revision attempt as attempt-unknown rather than matching null', async () => {
+    const rereads: readonly (readonly [string, () => Promise<unknown>])[] = [
+      ['an undefined attempt', () => Promise.resolve(undefined)],
+      ['a negative revision', () => Promise.resolve(attemptRecord('att-1', { revision: -1 }))],
+      ['a fractional revision', () => Promise.resolve(attemptRecord('att-1', { revision: 1.5 }))],
+      ['a string revision', () => Promise.resolve(attemptRecord('att-1', { revision: '3' as never }))],
+      ['a null revision', () => Promise.resolve(attemptRecord('att-1', { revision: null as never }))],
+      ['a failed read', () => Promise.reject(new Error('attempt store down'))],
+    ];
+    for (const [name, reread] of rereads) {
+      const adapter = await crashedStart('file');
+      let reads = 0;
+      const { harness, requests, reap } = overAdapter(adapter, {
+        // The classification read sees no attempt; the fence re-read sees the hostile answer.
+        findAttemptImpl: () => {
+          reads += 1;
+          return reads === 1 ? Promise.resolve(null) : reread();
+        },
+      });
+
+      const result = await reap(REQUEST_NO_ATTEMPT);
+
+      expect(result.outcome, name).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(requests, name).toHaveLength(1);
+      expect(requests[0]?.attemptRevision, name).toBeNull();
+      expect(result.released, name).toEqual([]);
+      expect(result.failed, name).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'ambiguous' }]);
+      expect(harness.journalEntries[1]?.outcome, name).toBe('ambiguous');
+      expect(await heldIds(adapter), name).toEqual(['res-1']);
+    }
+  });
+
+  it('returns changed when an attempt appears concurrently during a null-revision fenced release', async () => {
+    // Call 1 is the classification read; call 2 the in-lock read before the write; call 3 the verification after it.
+    for (const appearsAtRead of [2, 3]) {
+      const adapter = await crashedStart('file');
+      let reads = 0;
+      const { harness, reap } = overAdapter(adapter, {
+        findAttemptImpl: () => {
+          reads += 1;
+          return Promise.resolve(reads >= appearsAtRead ? attemptRecord('att-1', { state: 'intent-recorded', revision: 2 }) : null);
+        },
+      });
+
+      const result = await reap(REQUEST_NO_ATTEMPT);
+
+      expect(result.outcome, `read ${appearsAtRead}`).toBe('reaped');
+      if (result.outcome !== 'reaped') return;
+      expect(reads, `read ${appearsAtRead}`).toBe(appearsAtRead);
+      expect(result.released, `read ${appearsAtRead}`).toEqual([]);
+      expect(result.failed, `read ${appearsAtRead}`).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'changed' }]);
+      expect(harness.journalEntries[1]?.outcome, `read ${appearsAtRead}`).toBe('refused');
+      // Held and unreleased, also after a write that was rolled back.
+      const active = await adapter.listActiveReservations();
+      expect(active.map((entry) => [entry.id, entry.held, entry.releasedAtIso]), `read ${appearsAtRead}`).toEqual([['res-1', true, null]]);
+    }
+  });
+
+  it('returns attempt-unknown and restores prior reservations when post-write attempt read throws', async () => {
+    const adapter = await crashedStart('file');
+    const other = reservation('res-other', 'att-other', { slotIndex: 1 });
+    await adapter.saveCapacityReservation(other);
+    let reads = 0;
+    // Direct request: the post-write read throws, where a caught `null` would equal the observed `null`.
+    const result = await adapter.releaseCapacityReservationIfUnchanged({
+      attemptId: 'att-1',
+      reservationId: 'res-1',
+      attemptRevision: null,
+      releasedAtIso: NOW,
+      readAttemptRevision: () => {
+        reads += 1;
+        return reads === 1 ? Promise.resolve(null) : Promise.reject(new Error('attempt store down'));
+      },
+    });
+
+    expect(result).toEqual({ outcome: 'unknown', reason: 'attempt-unknown' });
+    expect(reads).toBe(2);
+    const active = await adapter.listActiveReservations();
+    expect(active.map((entry) => [entry.id, entry.held, entry.releasedAtIso])).toEqual([
+      ['res-1', true, null],
+      ['res-other', true, null],
+    ]);
+    const stored = JSON.parse(await fs.readFile(path.join(storeDir, 'reservations.json'), 'utf8')) as { id: string; held: boolean }[];
+    expect(stored.map((entry) => [entry.id, entry.held])).toEqual([
+      ['res-1', true],
+      ['res-other', true],
+    ]);
+
+    // Through the use case the same failure is recorded as `ambiguous`: for att-1 the third read
+    // (classification, in-lock read, post-write verification) fails; att-other reads absent throughout.
+    const readsByAttempt = new Map<string, number>();
+    const { harness, reap } = overAdapter(adapter, {
+      findAttemptImpl: (attemptId) => {
+        const count = (readsByAttempt.get(attemptId) ?? 0) + 1;
+        readsByAttempt.set(attemptId, count);
+        return attemptId === 'att-1' && count === 3 ? Promise.reject(new Error('attempt store down')) : Promise.resolve(null);
+      },
+    });
+    const reaped = await reap(REQUEST_NO_ATTEMPT);
+    expect(reaped.outcome).toBe('reaped');
+    if (reaped.outcome !== 'reaped') return;
+    expect(readsByAttempt.get('att-1')).toBe(3);
+    expect(reaped.failed).toEqual([{ reservationId: 'res-1', attemptId: 'att-1', reason: 'ambiguous' }]);
+    expect(reaped.released.map((entry) => entry.reservationId)).toEqual(['res-other']);
+    expect(harness.journalEntries.filter((entry) => entry.kind === 'result').map((entry) => entry.outcome)).toEqual(['ambiguous', 'completed']);
+    // The failed release was rolled back; only the other one was released.
+    expect(await heldIds(adapter)).toEqual(['res-1']);
+  });
+
+  it('releases when the observed and the re-read attempt are both absent and not when only one is', async () => {
+    const adapter = await crashedStart('memory');
+    // Observed an attempt at revision 2, now reads absent: not provably unchanged.
+    await expect(
+      adapter.releaseCapacityReservationIfUnchanged({
+        attemptId: 'att-1',
+        reservationId: 'res-1',
+        attemptRevision: 2,
+        releasedAtIso: NOW,
+        readAttemptRevision: () => Promise.resolve(null),
+      }),
+    ).resolves.toEqual({ outcome: 'unknown', reason: 'attempt-unknown' });
+    // Observed absent, now reads at revision 2: changed.
+    await expect(
+      adapter.releaseCapacityReservationIfUnchanged({
+        attemptId: 'att-1',
+        reservationId: 'res-1',
+        attemptRevision: null,
+        releasedAtIso: NOW,
+        readAttemptRevision: () => Promise.resolve(2),
+      }),
+    ).resolves.toEqual({ outcome: 'changed' });
+    expect(await heldIds(adapter)).toEqual(['res-1']);
+    // Observed absent, still absent: released.
+    await expect(
+      adapter.releaseCapacityReservationIfUnchanged({
+        attemptId: 'att-1',
+        reservationId: 'res-1',
+        attemptRevision: null,
+        releasedAtIso: NOW,
+        readAttemptRevision: () => Promise.resolve(null),
+      }),
+    ).resolves.toEqual({ outcome: 'released', reservationId: 'res-1' });
+    expect(await heldIds(adapter)).toEqual([]);
+  });
+
+  it('refuses an attemptRevision that is neither null nor a safe non-negative integer as invalid-request', async () => {
+    const invalid: readonly unknown[] = [-1, 1.5, '3', undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, {}, [], true];
+    for (const attemptRevision of invalid) {
+      const adapter = await crashedStart('memory');
+      let reads = 0;
+      const result = await adapter.releaseCapacityReservationIfUnchanged({
+        attemptId: 'att-1',
+        reservationId: 'res-1',
+        attemptRevision,
+        releasedAtIso: NOW,
+        readAttemptRevision: () => {
+          reads += 1;
+          return Promise.resolve(null);
+        },
+      } as never);
+      expect(result, String(attemptRevision)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+      expect(reads).toBe(0);
+      expect(await heldIds(adapter)).toEqual(['res-1']);
+    }
+  });
+
+  it('refuses hostile fenced release requests as invalid-request without touching the store', async () => {
+    const valid = (): Record<string, unknown> => ({
+      attemptId: 'att-1',
+      reservationId: 'res-1',
+      attemptRevision: null,
+      releasedAtIso: NOW,
+      readAttemptRevision: () => Promise.resolve(null),
+    });
+    const revoked = Proxy.revocable(valid(), {});
+    revoked.revoke();
+    const forbidden = valid();
+    Object.defineProperty(forbidden, 'constructor', { value: {}, enumerable: true, configurable: true });
+    const cases: readonly (readonly [string, unknown])[] = [
+      ['null', null],
+      ['undefined', undefined],
+      ['an array', [valid()]],
+      ['a throwing getter', Object.defineProperty(valid(), 'attemptRevision', { get() { throw new Error('boom'); }, enumerable: true })],
+      ['a Proxy with throwing traps', new Proxy(valid(), { get() { throw new Error('trap'); }, ownKeys() { throw new Error('trap'); } })],
+      ['a revoked Proxy', revoked.proxy],
+      ['a forbidden own key', forbidden],
+      ['a non-canonical releasedAtIso', { ...valid(), releasedAtIso: '2026-11-16 12:00:00' }],
+    ];
+    for (const [name, request] of cases) {
+      const adapter = await crashedStart('memory');
+      await expect(adapter.releaseCapacityReservationIfUnchanged(request as never), name).resolves.toEqual({ outcome: 'refused', reason: 'invalid-request' });
+      expect(await heldIds(adapter), name).toEqual(['res-1']);
+    }
   });
 });
