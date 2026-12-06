@@ -70,7 +70,7 @@ export type MergePolicyAnswer =
     }
   | {
       readonly outcome: 'unknown';
-      readonly reason: 'installation-unreadable' | 'policy-invalid' | 'installation-invalid' | 'policy-unreadable';
+      readonly reason: 'installation-unreadable' | 'policy-invalid' | 'installation-invalid';
     };
 
 export interface MergePolicyPort {

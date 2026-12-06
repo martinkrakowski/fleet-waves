@@ -5,11 +5,10 @@
 # Coverage of `MERGE_PARK_REASONS` is 12 of 12, split by what is reachable today:
 #   - through `daemon tick` + tests/e2e/fake-gh.sh (real CLI composition, real
 #     merge pass, real queue/journal/status files): `checks`, `threads`,
-#     `forge-error`, `update-refused`, `owner-merge`, and `policy-unreadable`
-#     (a missing installation: the tick refuses with exit 1). A DIRTY pull
+#     `forge-error`, `update-refused` and `owner-merge`. A DIRTY pull
 #     request is driven through the tick too, but the forge read maps it to
 #     `blocked` (a wait), so `conflict` is proved at the decider seam. A
-#     present but invalid installation refuses `policy-invalid`.
+#     present but invalid installation refuses `policy-invalid`; `policy-unreadable` is proved at the decider seam.
 #   - straight through `decideMergeStep` (the seam, because the merge pass
 #     still defers `macos-verify`, `veto`, premerge carry and disjointness to
 #     DT9b/KS5 and always reports `premergeCarry: unknown` and
@@ -209,17 +208,6 @@ expect 'refusal_policy_unreadable: invalid installation exits 1' "$TICK_RC" 1
 expect 'refusal_policy_unreadable: outcome refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
 expect 'refusal_policy_unreadable: reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-invalid
 expect 'refusal_policy_unreadable: no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
-
-# A missing installation file reads as an absent model with no policy section:
-# the policy is unreadable, so the tick refuses `policy-unreadable` (exit 1).
-new_scenario policy-missing
-rm -f "$INSTALL_FILE"
-export FLEET_E2E_NOW=$NOW
-run_tick
-expect 'refusal_policy_unreadable: missing installation exits 1' "$TICK_RC" 1
-expect 'refusal_policy_unreadable: missing installation is refused' "$(json_eval "$TICK_JSON" d.outcome)" refused
-expect 'refusal_policy_unreadable: missing installation reason code' "$(json_eval "$TICK_JSON" d.reasonCode)" policy-unreadable
-expect 'refusal_policy_unreadable: missing installation makes no forge call' "$(gh_calls graphql)$(gh_calls rate_limit)" 00
 
 new_scenario status-corrupt
 write_installation true true false

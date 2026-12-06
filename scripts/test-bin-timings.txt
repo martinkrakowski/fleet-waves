@@ -26,4 +26,3 @@ tests/s1-replay.test.sh 1 1
 tests/seams.test.sh 1 1
 tests/shell-interpreter.test.sh 2 2
 tests/test-bin-shard.test.sh 5 5
-tests/e2e-daemon-tick.test.sh 98 98

@@ -169,14 +169,6 @@ describe('MergePolicyAdapter', () => {
     expect(answer).toEqual({ outcome: 'unknown', reason: 'policy-invalid' });
   });
 
-  it('readMergePolicy forwards policy-unreadable: an absent installation has no policy to read', async () => {
-    const answer = await adapterFor(() => ({
-      outcome: 'invalid',
-      reason: 'policy-unreadable',
-    })).readMergePolicy();
-    expect(answer).toEqual({ outcome: 'unknown', reason: 'policy-unreadable' });
-  });
-
   it('readMergePolicy answers unknown for a null or non-object source', async () => {
     for (const source of [null, undefined, 'resolved', 7, true, [], [resolved()], { outcome: 'other' }, {}]) {
       expect([source, await adapterFor(() => source).readMergePolicy()]).toEqual([
