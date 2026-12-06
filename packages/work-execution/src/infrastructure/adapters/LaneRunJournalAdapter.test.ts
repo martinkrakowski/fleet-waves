@@ -509,6 +509,20 @@ describe('LaneRunJournalAdapter', () => {
         readSpy.mockRestore();
       }
     });
+
+    it('reads the backing file even with no requested id, rejecting a corrupt journal', async () => {
+      // The empty id list must still touch the store, so a corrupt journal is
+      // reported instead of silently answered with an empty map.
+      await fs.writeFile(path.join(tempDir, 'run-journal.json'), '{ not json', 'utf8');
+      const adapter = new LaneRunJournalAdapter({ stateDir: tempDir });
+      await expect(adapter.listForRuns([])).rejects.toBeInstanceOf(StateFileUnreadableError);
+    });
+
+    it('answers an empty map for an absent backing file with no requested id', async () => {
+      const adapter = new LaneRunJournalAdapter({ stateDir: tempDir });
+      await expect(adapter.listForRuns([])).resolves.toBeInstanceOf(Map);
+      expect([...(await adapter.listForRuns([])).keys()]).toEqual([]);
+    });
   });
 });
 

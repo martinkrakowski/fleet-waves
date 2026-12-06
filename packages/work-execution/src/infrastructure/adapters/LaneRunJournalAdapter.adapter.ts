@@ -317,13 +317,13 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     for (const runId of wanted) {
       grouped.set(runId, []);
     }
-    if (wanted.size > 0) {
-      const entries = await this.entriesForScan();
-      for (const entry of entries) {
-        const list = typeof entry.runId === 'string' ? grouped.get(entry.runId) : undefined;
-        if (list !== undefined) {
-          list.push(copyEntry(entry));
-        }
+    // Always scan, even with no requested id: an empty request must still read the store, so a
+    // corrupt journal is reported (rejected) instead of silently answered with an empty map.
+    const entries = await this.entriesForScan();
+    for (const entry of entries) {
+      const list = typeof entry.runId === 'string' ? grouped.get(entry.runId) : undefined;
+      if (list !== undefined) {
+        list.push(copyEntry(entry));
       }
     }
     return grouped;

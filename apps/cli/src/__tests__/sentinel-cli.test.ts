@@ -442,6 +442,16 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
     expect(readFileSync(join(dir, 'held-work-orders.json'), 'utf8')).toBe('{ not json');
   });
 
+  it('is unknown with refusal:probe-unavailable when run-journal.json is corrupt but no run exists, and leaves it untouched', async () => {
+    const dir = newDir();
+    await seedHeld(dir, 'wo-held-6');
+    writeFileSync(join(dir, 'run-journal.json'), '{ not json');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('unknown');
+    expect(r.evidence).toEqual(['refusal:probe-unavailable']);
+    expect(readFileSync(join(dir, 'run-journal.json'), 'utf8')).toBe('{ not json');
+  });
+
   it('is unknown with refusal:probe-unavailable when no state directory is configured', async () => {
     const c = capture();
     const code = await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env: { ...PROBE_ENV } });
