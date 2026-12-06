@@ -69,6 +69,9 @@ const HEAD_SHA_40 = /^[0-9a-f]{40}$/;
 /** Upper bound on a request id string; the attention store enforces its own, tighter shapes. */
 const WAIT_ID_MAX_CHARS = 256;
 
+/** A run id is quoted into the notice's command text, so it is a plain token: no space, quote or shell character. */
+const WAIT_RUN_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 /** Bounds the per-instance ordinal memory: runs remembered, and heads remembered per run. */
 const WAIT_ORDINAL_MAX_RUNS = 256;
 const WAIT_ORDINAL_MAX_HEADS = 64;
@@ -203,6 +206,7 @@ function readPremergeWaitRequest(raw: unknown): LaneRunPremergeWaitRequest | nul
       projectId === null ||
       workOrderId === null ||
       runId === null ||
+      !WAIT_RUN_ID_SHAPE.test(runId) ||
       typeof headSha !== 'string' ||
       !HEAD_SHA_40.test(headSha) ||
       !(prNumber === null || (typeof prNumber === 'number' && Number.isSafeInteger(prNumber) && prNumber >= 1))

@@ -585,6 +585,18 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect((await store.items())[0]?.item.state).toBe('cleared');
     });
 
+    it('refuses a run id that is not a plain token', async () => {
+      const recordAttentionItem = vi.fn();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem, clearAttentionItem: vi.fn() });
+      for (const runId of ['run 42', 'run-42`x`', 'run-42;ls', '$(x)']) {
+        expect(await adapter.recordPremergeWaitAttention({ ...WAIT, runId })).toEqual({
+          outcome: 'refused',
+          reason: 'invalid-request',
+        });
+      }
+      expect(recordAttentionItem).not.toHaveBeenCalled();
+    });
+
     it('names at most 12 earlier heads and keeps the summary inside the attention summary limit', async () => {
       const store = sharedStore();
       const adapter = store.adapter();
