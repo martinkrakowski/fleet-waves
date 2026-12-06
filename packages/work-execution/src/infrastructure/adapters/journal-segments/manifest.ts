@@ -359,7 +359,16 @@ async function linkBackup(fs: DurableFileFs, targetPath: string, backupPath: str
 export async function writeFileDurably(targetPath: string, text: string, fsDeps?: Partial<DurableFileFs>): Promise<void> {
   const fs = { ...DEFAULT_FS, ...fsDeps };
   const directory = dirname(targetPath);
-  await fs.mkdir(directory, { recursive: true, mode: DIRECTORY_MODE });
+  const created = await fs.mkdir(directory, { recursive: true, mode: DIRECTORY_MODE });
+  if (typeof created === 'string') {
+    // A newly created directory is only durable once its own parent is synced, level by level.
+    for (let level = directory; level.length >= created.length; level = dirname(level)) {
+      await fsyncDirectory(dirname(level), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
+      if (level === created) {
+        break;
+      }
+    }
+  }
   const unique = `${process.pid}.${randomUUID()}`;
   const tempPath = join(directory, `.${basename(targetPath)}.${unique}.tmp`);
   const backupPath = join(directory, `.${basename(targetPath)}.${unique}.prior`);
