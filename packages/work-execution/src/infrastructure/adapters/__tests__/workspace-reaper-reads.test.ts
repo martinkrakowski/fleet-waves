@@ -298,9 +298,10 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
         'rev-parse --git-path index',
       ]),
     );
-    // The activity and size reads are bounded as well.
+    // The activity and size reads are bounded as well; the file walk has its own 32 MiB cap.
     for (const call of calls.filter((entry) => entry.argv[0] === 'du' || entry.argv[0] === 'find')) {
-      expect(call.options?.maxBufferBytes).toBe(1_048_576);
+      const isWalk = call.argv[0] === 'find' && call.argv.includes('-exec');
+      expect(call.options?.maxBufferBytes).toBe(isWalk ? 32 * 1024 * 1024 : 1_048_576);
     }
   });
 

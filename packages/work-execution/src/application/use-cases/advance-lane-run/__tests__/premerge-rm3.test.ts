@@ -32,6 +32,7 @@ import type {
   ExecuteAuthorizedForgeActionResult,
 } from '../../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult, ReviewRequestFinding } from '../../../ports/out/ReviewRequestPort.out-port.js';
+import type { LaneRunParkNoticePort, LaneRunPremergeWaitRequest } from '../../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { PremergeMode } from '../../../../domain/lane-run-transitions.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -484,6 +485,21 @@ async function journalPassedPreMergeReview(harness: Harness): Promise<void> {
   await appendResult(harness, key, 'completed', 'review-passed', NOW);
 }
 
+/** Wire a recording park notice into the harness; the returned list collects every wait notice request. */
+function recordWaitNotices(harness: Harness): LaneRunPremergeWaitRequest[] {
+  const requests: LaneRunPremergeWaitRequest[] = [];
+  (harness.deps as { parkNotice?: LaneRunParkNoticePort }).parkNotice = {
+    recordParkAttention: async () => ({ outcome: 'recorded' }),
+    askParkQuestion: async () => ({ outcome: 'recorded' }),
+    findParkQuestion: async () => ({ outcome: 'not-found' }),
+    recordPremergeWaitAttention: async (request) => {
+      requests.push(request);
+      return { outcome: 'recorded' };
+    },
+  };
+  return requests;
+}
+
 const successStatuses = (harness: Harness): (string | undefined)[] =>
   harness.forgeRequests.map((request) => request.status?.state).filter((state) => state === 'success');
 
@@ -527,6 +543,7 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
     const harness = await mergingHarness({ premergeMode: 'auto-attest' });
     await journalPassedPreMergeReview(harness);
     harness.setReceiptAnswer(automatedReceipt());
+    const waitNotices = recordWaitNotices(harness);
     const posted = await advance(harness);
     expect(posted).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     expect(successStatuses(harness)).toHaveLength(0);
@@ -535,9 +552,30 @@ describe('premerge RM3: Tier 2 never publishes success without the exact-head ow
       state: 'pending',
       description: 'waiting for the pre-merge review',
     });
+    // PMW1: one durable wait notice for the run at the exact head, raised once by the act.
+    expect(waitNotices).toHaveLength(1);
+    expect(waitNotices[0]).toEqual({
+      projectId: PROJECT_ID,
+      workOrderId: WORK_ORDER_ID,
+      runId: RUN_ID,
+      prNumber: null,
+      headSha: COMMIT,
+    });
     // The reconcile under the same pending intent never posts success either.
     const reconciled = await advance(harness);
     expect(reconciled).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(successStatuses(harness)).toHaveLength(0);
+    expect(waitNotices).toHaveLength(2);
+    expect(waitNotices[1]).toEqual(waitNotices[0]);
+  });
+
+  it('PMW1: a Tier 2 wait without an owner receipt raises its notice exactly once on the act and never posts success', async () => {
+    const harness = await mergingHarness({ premergeMode: 'auto-attest' });
+    harness.setReceiptAnswer(automatedReceipt());
+    const waitNotices = recordWaitNotices(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(waitNotices).toHaveLength(1);
+    expect(waitNotices[0]).toMatchObject({ runId: RUN_ID, headSha: COMMIT });
     expect(successStatuses(harness)).toHaveLength(0);
   });
 
