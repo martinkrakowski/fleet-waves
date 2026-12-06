@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { JournalSegmentError } from '../jsonl-segment.js';
 import {
+  DurableWriteNotRestoredError,
   InvalidManifestError,
   MANIFEST_SCHEMA_VERSION,
   readManifest,
@@ -255,8 +256,8 @@ describe('manifest', () => {
     );
     expect(dirFailure).toBeInstanceOf(JournalSegmentError);
     expect(((dirFailure as JournalSegmentError).cause as Error).message).toBe('injected dir fsync failure');
-    expect(dirSync.events).toEqual(['fsync:temp', 'rename', 'fsync:dir']);
-    // The rename already replaced the manifest, so the prior content is restored before rejecting.
+    // The rename already replaced the manifest, so the pinned prior file is renamed back before rejecting.
+    expect(dirSync.events).toEqual(['fsync:temp', 'rename', 'fsync:dir', 'rename', 'fsync:dir']);
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
 
@@ -267,6 +268,66 @@ describe('manifest', () => {
     await expect(writeManifest(freshPath, next, freshSync.fs)).rejects.toBeInstanceOf(JournalSegmentError);
     expect(await readManifest(freshPath)).toEqual({ ok: false, reason: 'missing' });
     expect(readdirSync(freshDir)).toEqual([]);
+  });
+
+  it('restores an unreadable prior manifest after a directory fsync failure', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const before = readFileSync(manifestPath, 'utf8');
+    const next: JournalManifest = { ...GOOD, generation: 4, active: 'active-4.jsonl' };
+    const recorder = recordingFs({ failSync: 'dir' });
+    const unreadable: Partial<DurableFileFs> = {
+      ...recorder.fs,
+      open: async (path, flags, mode) => {
+        if (path === manifestPath && (flags & (fsConstants.O_WRONLY | fsConstants.O_RDWR)) === 0) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+        return recorder.fs.open!(path, flags, mode);
+      },
+    };
+    await expect(writeManifest(manifestPath, next, unreadable)).rejects.toBeInstanceOf(JournalSegmentError);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+    expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+  });
+
+  it('refuses before the rename when the prior manifest cannot be pinned', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const before = readFileSync(manifestPath, 'utf8');
+    const recorder = recordingFs();
+    const failing: Partial<DurableFileFs> = {
+      ...recorder.fs,
+      link: async () => {
+        throw Object.assign(new Error('links not supported'), { code: 'EPERM' });
+      },
+    };
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, failing)).rejects.toThrow('links not supported');
+    expect(recorder.events).toEqual(['fsync:temp']);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+    expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+  });
+
+  it('reports a distinct error and keeps the prior file when restoration fails', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const before = readFileSync(manifestPath, 'utf8');
+    const recorder = recordingFs({ failSync: 'dir' });
+    let renames = 0;
+    const failing: Partial<DurableFileFs> = {
+      ...recorder.fs,
+      rename: async (from, to) => {
+        renames += 1;
+        if (renames === 2) {
+          throw new Error('injected restore failure');
+        }
+        return recorder.fs.rename!(from, to);
+      },
+    };
+    const failure = await writeManifest(manifestPath, { ...GOOD, generation: 4 }, failing).then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+    expect(failure).toBeInstanceOf(DurableWriteNotRestoredError);
+    const notRestored = failure as DurableWriteNotRestoredError;
+    expect(notRestored.backupPath).toBeDefined();
+    expect(readFileSync(notRestored.backupPath!, 'utf8')).toBe(before);
   });
 
   it('never replaces the manifest when the temp file cannot be opened', async () => {

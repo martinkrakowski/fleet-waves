@@ -62,6 +62,7 @@ export interface DurableFileFs {
   readonly mkdir: (path: string, options: { recursive: true; mode: number }) => Promise<unknown>;
   readonly rename: (from: string, to: string) => Promise<void>;
   readonly unlink: (path: string) => Promise<void>;
+  readonly link: (existing: string, created: string) => Promise<void>;
   readonly lstat: (path: string) => Promise<{ isSymbolicLink(): boolean }>;
   readonly constants: JournalSegmentFs['constants'] & Pick<typeof fsConstants, 'O_EXCL'>;
 }
@@ -71,6 +72,7 @@ const DEFAULT_FS: DurableFileFs = {
   mkdir: (path, options) => fsPromises.mkdir(path, options),
   rename: (from, to) => fsPromises.rename(from, to),
   unlink: (path) => fsPromises.unlink(path),
+  link: (existing, created) => fsPromises.link(existing, created),
   lstat: (path) => fsPromises.lstat(path),
   constants: fsConstants,
 };
@@ -292,75 +294,78 @@ export async function readManifest(manifestPath: string, fsDeps?: Partial<Durabl
 }
 
 /**
- * The prior content of the write target, snapshotted before the rename so a failure after the
- * rename (the directory `fsync`) can restore it: once `rename` succeeded the target is already
- * replaced, and rejecting then would leave the caller with a new file it was told was not written.
+ * Raised when a write failed after the rename and the prior target could not be put back. It is
+ * the one outcome where the target may hold the new content although the write was rejected, so
+ * it is a distinct error rather than the original failure. `backupPath` still names the prior file
+ * when one existed.
  */
-type PriorContent = { readonly kind: 'absent' } | { readonly kind: 'text'; readonly text: string } | { readonly kind: 'unknown' };
+export class DurableWriteNotRestoredError extends Error {
+  readonly targetPath: string;
+  readonly backupPath: string | undefined;
 
-async function readPriorContent(fs: DurableFileFs, targetPath: string): Promise<PriorContent> {
-  let handle: FileHandle;
-  try {
-    handle = await fs.open(targetPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  } catch (error: unknown) {
-    return errorCode(error) === 'ENOENT' ? { kind: 'absent' } : { kind: 'unknown' };
-  }
-  try {
-    return { kind: 'text', text: (await handle.readFile()).toString('utf8') };
-  } catch {
-    return { kind: 'unknown' };
-  } finally {
-    await handle.close().catch(() => undefined);
+  constructor(targetPath: string, backupPath: string | undefined, cause: unknown, restoreCause: unknown) {
+    super(
+      `durable write to ${targetPath} failed after the rename and the prior content could not be restored ` +
+        `(${describeError(cause)}; restore: ${describeError(restoreCause)})`,
+      { cause },
+    );
+    this.name = 'DurableWriteNotRestoredError';
+    this.targetPath = targetPath;
+    this.backupPath = backupPath;
   }
 }
 
-/** Best-effort restoration of the prior target content after a post-rename failure. */
-async function restorePriorContent(targetPath: string, prior: PriorContent): Promise<void> {
-  const fs = DEFAULT_FS;
-  if (prior.kind === 'absent') {
-    await fs.unlink(targetPath).catch(() => undefined);
-    return;
+/**
+ * Put the prior target back after a post-rename failure. The prior file is kept alive by a hard
+ * link made before the rename, so restoring needs no read of its content (an unreadable file
+ * restores like any other): the backup link is renamed over the target, or an absent target is
+ * unlinked again.
+ */
+async function restorePrior(fs: DurableFileFs, targetPath: string, backupPath: string | undefined): Promise<void> {
+  if (backupPath === undefined) {
+    await fs.unlink(targetPath);
+  } else {
+    await fs.rename(backupPath, targetPath);
   }
-  if (prior.kind !== 'text') {
-    return;
-  }
-  const restorePath = join(dirname(targetPath), `.${basename(targetPath)}.${process.pid}.${randomUUID()}.restore.tmp`);
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
-  let handle: FileHandle | undefined;
+  await fsyncDirectory(dirname(targetPath), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } }).catch(() => undefined);
+}
+
+/**
+ * Hard-link the current target to `backupPath`. Returns `false` when the target does not exist and
+ * throws on any other failure, so no write proceeds without a guaranteed way back.
+ */
+async function linkBackup(fs: DurableFileFs, targetPath: string, backupPath: string): Promise<boolean> {
   try {
-    handle = await fs.open(restorePath, flags, FILE_MODE);
-    await handle.writeFile(prior.text, 'utf8');
-    await handle.sync();
-    const closing = handle;
-    handle = undefined;
-    await closing.close();
-    await fs.rename(restorePath, targetPath);
-  } catch {
-    // Best effort only: the original write failure is what the caller must see.
-  } finally {
-    if (handle !== undefined) {
-      await handle.close().catch(() => undefined);
+    await fs.link(targetPath, backupPath);
+    return true;
+  } catch (error: unknown) {
+    if (errorCode(error) === 'ENOENT') {
+      return false;
     }
-    await fs.unlink(restorePath).catch(() => undefined);
+    throw error;
   }
 }
 
 /**
  * Durably replace `targetPath` with `text`: a unique same-directory temp file is written and
- * `fsync`ed, renamed over the target, then the directory is `fsync`ed. The temp file is removed
- * best-effort on failure and the original error is rethrown. The target is untouched by any
- * failure before the rename; after the rename the target already holds the new text, so the prior
- * content is snapshotted before the rename and restored best-effort before the error is rethrown.
+ * `fsync`ed, the existing target is pinned by a hard link, the temp file is renamed over the
+ * target, then the directory is `fsync`ed. A failure before the rename leaves the target untouched
+ * (the write is refused when the target cannot be pinned) and removes the temp file. A failure
+ * after the rename restores the pinned prior target by renaming the link back, then rethrows the
+ * original error; if that restoration itself fails, `DurableWriteNotRestoredError` is thrown
+ * instead and the backup link is left in place.
  */
 export async function writeFileDurably(targetPath: string, text: string, fsDeps?: Partial<DurableFileFs>): Promise<void> {
   const fs = { ...DEFAULT_FS, ...fsDeps };
   const directory = dirname(targetPath);
   await fs.mkdir(directory, { recursive: true, mode: DIRECTORY_MODE });
-  const tempPath = join(directory, `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`);
+  const unique = `${process.pid}.${randomUUID()}`;
+  const tempPath = join(directory, `.${basename(targetPath)}.${unique}.tmp`);
+  const backupPath = join(directory, `.${basename(targetPath)}.${unique}.prior`);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
   let handle: FileHandle | undefined;
+  let backedUp = false;
   let renamed = false;
-  let prior: PriorContent = { kind: 'unknown' };
   try {
     handle = await fs.open(tempPath, flags, FILE_MODE);
     await handle.writeFile(text, 'utf8');
@@ -368,7 +373,7 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
     const closing = handle;
     handle = undefined;
     await closing.close();
-    prior = await readPriorContent(fs, targetPath);
+    backedUp = await linkBackup(fs, targetPath, backupPath);
     await fs.rename(tempPath, targetPath);
     renamed = true;
     await fsyncDirectory(directory, { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
@@ -377,11 +382,21 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
       await handle.close().catch(() => undefined);
     }
     if (renamed) {
-      await restorePriorContent(targetPath, prior);
+      try {
+        await restorePrior(fs, targetPath, backedUp ? backupPath : undefined);
+      } catch (restoreError: unknown) {
+        throw new DurableWriteNotRestoredError(targetPath, backedUp ? backupPath : undefined, error, restoreError);
+      }
     } else {
       await fs.unlink(tempPath).catch(() => undefined);
+      if (backedUp) {
+        await fs.unlink(backupPath).catch(() => undefined);
+      }
     }
     throw error;
+  }
+  if (backedUp) {
+    await fs.unlink(backupPath).catch(() => undefined);
   }
 }
 
