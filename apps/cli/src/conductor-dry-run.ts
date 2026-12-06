@@ -562,6 +562,10 @@ export function createDryRunFakes(
       return { outcome: 'recorded', questionId: 'question-dry-run-' + String(questionSequence) };
     },
     findParkQuestion: async () => ({ outcome: 'not-found' }),
+    recordPremergeWaitAttention: async (request) => {
+      recordCall('parkNotice', request);
+      return { outcome: 'recorded' };
+    },
   };
 
   // KF-6: the dry-run's `prepareBrief` fake answers a fixed digest and the

@@ -53,6 +53,7 @@ import type {
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { ReapOrphanReservationsPort } from '../ports/in/ReapOrphanReservationsPort.in-port.js';
 import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
 import type { StallAttentionPort } from '../ports/out/StallAttentionPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -112,6 +113,15 @@ export interface RunConductorPassDependencies {
   readonly orphanPullRequests?: ReconcileOrphanPullRequestsPort;
   /** H21: how long a pass waits for the orphan reconciliation; default 30000. */
   readonly orphanReconcileDeadlineMs?: number;
+  /**
+   * ORR1: the orphan capacity reservation reaper, run once on every completed pass with
+   * `releaseUnstartedNoAttempt` so a start that crashed after its reserve and before its
+   * attempt write stops holding a slot. Awaited only up to `orphanReservationsDeadlineMs`;
+   * a refusal, a throw or a timeout never fails the pass. Absent: the pass reaps nothing.
+   */
+  readonly orphanReservations?: Pick<ReapOrphanReservationsPort, 'reapOrphanReservations'>;
+  /** ORR1: how long a pass waits for the orphan reservation reaper; default 30000. */
+  readonly orphanReservationsDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
@@ -534,6 +544,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     await this.reconcileStallAttention();
     await this.resolveTerminalRunAttention();
     await this.reconcileOrphanPullRequests();
+    await this.reapOrphanReservations(this.nowIso());
     return {
       outcome: 'completed',
       halted: control.sawHalted(),
@@ -701,6 +712,35 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       await Promise.race([port.reconcileOrphanPullRequests().then(() => undefined), deadline]);
     } catch {
       // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * ORR1: release the held capacity reservations no attempt backs (and the terminal-run
+   * ones). The reaper's own fence, grace window and per-pass release budget decide what is
+   * released; here the pass waits for it only up to the deadline. A refusal, an unknown
+   * outcome, a throw or a timeout is swallowed and the next pass repeats it.
+   */
+  private async reapOrphanReservations(nowIso: string): Promise<void> {
+    const port = this.deps.orphanReservations;
+    if (port === undefined) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.deps.orphanReservationsDeadlineMs ?? 30_000);
+      });
+      await Promise.race([
+        port.reapOrphanReservations({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true }).then(() => undefined),
+        deadline,
+      ]);
+    } catch {
+      // Swallowed on purpose: the reap is advisory and the next pass repeats it.
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
