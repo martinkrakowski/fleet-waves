@@ -1165,6 +1165,38 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
     }
   });
 
+  it('a normalized refusal never reads clean when the response property reads throw', async () => {
+    // A throwing getter on the response properties, and a hostile proxy whose
+    // own `length` access throws: both must fail closed, not reject.
+    const throwingGetter: Record<string, unknown> = {};
+    Object.defineProperty(throwingGetter, 'uncommittedPaths', {
+      get() {
+        throw new Error('uncommittedPaths getter');
+      },
+      enumerable: true,
+    });
+    const throwingLength = {
+      get uncommittedPaths(): unknown {
+        return new Proxy([], { get: (_target, key) => { if (key === 'length') throw new Error('length getter'); return 0; } });
+      },
+      untrackedPaths: [],
+    };
+    const hostileProxy = new Proxy({}, {
+      get: () => {
+        throw new Error('hostile get trap');
+      },
+    });
+    const answers = [
+      async () => throwingGetter,
+      async () => throwingLength,
+      async () => hostileProxy,
+    ];
+    for (const inspect of answers) {
+      const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');
+      expect(await advanceWithInspect(harness, inspect)).toEqual(PARKED_COLLECT);
+    }
+  });
+
   it('a normalized refusal whose attempt records no host never reads clean', async () => {
     const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings');
     await harness.attemptRepo.saveAttempt({ ...FIX_ATTEMPT, runner: null, revision: 1 });

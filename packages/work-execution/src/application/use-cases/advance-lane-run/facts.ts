@@ -420,11 +420,17 @@ async function worktreeCleanOf(
   if (typeof inspection !== 'object' || inspection === null) {
     return false;
   }
-  const paths = inspection as { uncommittedPaths?: unknown; untrackedPaths?: unknown };
-  return (
-    Array.isArray(paths.uncommittedPaths) && paths.uncommittedPaths.length === 0 &&
-    Array.isArray(paths.untrackedPaths) && paths.untrackedPaths.length === 0
-  );
+  // The property reads themselves are untrusted: a throwing getter or exotic
+  // proxy must read dirty, not escape this function as a rejection.
+  try {
+    const paths = inspection as { uncommittedPaths?: unknown; untrackedPaths?: unknown };
+    return (
+      Array.isArray(paths.uncommittedPaths) && paths.uncommittedPaths.length === 0 &&
+      Array.isArray(paths.untrackedPaths) && paths.untrackedPaths.length === 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
