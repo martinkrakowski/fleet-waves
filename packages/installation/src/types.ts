@@ -396,6 +396,11 @@ export interface ConductorPolicy {
   /** PF2: minutes an active run may record no worktree before it parks `no-worktree`; default 15. */
   readonly phantomRunGraceMinutes?: number;
   readonly premergeMode?: ConductorPremergeMode;
+  /**
+   * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
+   * feature is off. Its seat's model must differ from every reviewer seat's model.
+   */
+  readonly escalationSeat?: string;
   readonly reaper?: ConductorReaperPolicy;
 }
 

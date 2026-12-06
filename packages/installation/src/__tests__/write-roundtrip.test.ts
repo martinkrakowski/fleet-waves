@@ -176,6 +176,13 @@ const fullV2File = {
       costClass: 'plan-quota',
       health: 'healthy',
     },
+    {
+      id: 'escalation',
+      tool: 'opencode',
+      model: 'example-provider/escalation-model',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
   ],
   chains: {
     implementer: [{ seatId: 'implementer', triggers: ['quota'] }],
@@ -196,6 +203,7 @@ const fullV2File = {
       stopGraceMinutes: 5,
       phantomRunGraceMinutes: 20,
       premergeMode: 'auto-attest',
+      escalationSeat: 'escalation',
       reaper: {
         enabled: true,
         intervalMinutes: 10,
