@@ -576,6 +576,15 @@ export interface LaneRunFacts {
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
+  /** The latest final step result is a `collect` refusal at `round` whose reason says the worktree was normalized; absent reads as false. */
+  readonly collectRefusalNormalized?: boolean;
+  /**
+   * A live read of the attempt's worktree: no uncommitted and no untracked paths. The refusal reason alone
+   * never proves it (the cleanup after the journal write is best effort); absent reads as not clean.
+   */
+  readonly worktreeCleanForCollectRetry?: boolean;
+  /** The latest final `prepare` result at `round` is a refusal, which `refusedStep` cannot show while the prior attempt is `ended`; absent reads as false. */
+  readonly prepareRefusedAtFixRound?: boolean;
   /** An unreadable door reads true; `policyGrant` per AM4a (K6). KS7b: the branch and the train belong to the merge queue. */
   readonly merge: { readonly oneWayDoor: boolean; readonly policyGrant: boolean };
 }
@@ -1379,7 +1388,13 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (attempt === null) {
         return WAIT_FACTS_INCONSISTENT;
       }
-      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled') {
+      // A normalized collect refusal leaves its attempt `ended`, with the worktree already cleaned and read clean.
+      const normalizedRefusalEnded =
+        record.round >= 1 &&
+        attempt.round === record.round &&
+        attempt.phase === 'ended' &&
+        facts.collectRefusalNormalized === true;
+      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
         return wait('prior-not-ended');
       }
       return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
@@ -1919,12 +1934,25 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
 
     // G8 / G8b: a refused step parks; a refused prepare is never re-sent under its spent key.
     const stepOfState = (LANE_RUN_STEP_OF_STATE as Partial<Record<LaneRunStateValue, LaneRunKeyStep>>)[facts.state];
+    if (facts.state === 'collecting' && facts.refusedStep === 'collect') {
+      // The journalled refusal alone proves nothing about the worktree (its cleanup is best effort), so a
+      // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
+      if (
+        record.round >= 1 &&
+        facts.collectRefusalNormalized === true &&
+        facts.worktreeCleanForCollectRetry === true
+      ) {
+        return afterFailure(record.round, 'gate');
+      }
+      return park('step-refused', 'collect');
+    }
     if (facts.refusedStep !== null && stepOfState !== undefined && facts.refusedStep === stepOfState) {
       return park('step-refused', facts.refusedStep);
     }
     if (
-      facts.refusedStep === 'prepare' &&
-      (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')
+      (facts.refusedStep === 'prepare' &&
+        (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')) ||
+      (facts.state === 'fixing' && facts.prepareRefusedAtFixRound === true)
     ) {
       return park('step-refused', 'prepare');
     }
