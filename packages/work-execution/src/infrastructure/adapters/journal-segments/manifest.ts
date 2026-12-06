@@ -327,7 +327,7 @@ async function restorePrior(fs: DurableFileFs, targetPath: string, backupPath: s
   } else {
     await fs.rename(backupPath, targetPath);
   }
-  await fsyncDirectory(dirname(targetPath), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } }).catch(() => undefined);
+  await fsyncDirectory(dirname(targetPath), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
 }
 
 /**
@@ -374,6 +374,9 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
     handle = undefined;
     await closing.close();
     backedUp = await linkBackup(fs, targetPath, backupPath);
+    if (backedUp) {
+      await fsyncDirectory(directory, { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
+    }
     await fs.rename(tempPath, targetPath);
     renamed = true;
     await fsyncDirectory(directory, { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });

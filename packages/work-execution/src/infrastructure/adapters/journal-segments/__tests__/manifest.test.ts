@@ -60,9 +60,10 @@ interface Recorder {
 }
 
 function recordingFs(
-  options: { failSync?: 'temp' | 'dir'; failRename?: boolean; dirPath?: string } = {},
+  options: { failSync?: 'temp' | 'dir'; failDirNth?: number; failRename?: boolean; dirPath?: string } = {},
 ): Recorder {
   const events: string[] = [];
+  let dirSyncs = 0;
   const label = (path: string): string => (path === (options.dirPath ?? dir) ? 'dir' : 'temp');
   const fs: Partial<DurableFileFs> = {
     open: async (path, flags, mode) => {
@@ -73,7 +74,10 @@ function recordingFs(
           if (property === 'sync') {
             return async () => {
               events.push(`fsync:${kind}`);
-              if (options.failSync === kind) {
+              if (kind === 'dir') {
+                dirSyncs += 1;
+              }
+              if (options.failSync === kind && (kind !== 'dir' || options.failDirNth === undefined || options.failDirNth === dirSyncs)) {
                 throw new Error(`injected ${kind} fsync failure`);
               }
               return target.sync();
@@ -244,12 +248,12 @@ describe('manifest', () => {
 
     const renaming = recordingFs({ failRename: true });
     await expect(writeManifest(manifestPath, next, renaming.fs)).rejects.toThrow('injected rename failure');
-    expect(renaming.events).toEqual(['fsync:temp', 'rename']);
+    expect(renaming.events).toEqual(['fsync:temp', 'fsync:dir', 'rename']);
 
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
 
-    const dirSync = recordingFs({ failSync: 'dir' });
+    const dirSync = recordingFs({ failSync: 'dir', failDirNth: 2 });
     const dirFailure = await writeManifest(manifestPath, next, dirSync.fs).then(
       () => null,
       (reason: unknown) => reason,
@@ -257,14 +261,14 @@ describe('manifest', () => {
     expect(dirFailure).toBeInstanceOf(JournalSegmentError);
     expect(((dirFailure as JournalSegmentError).cause as Error).message).toBe('injected dir fsync failure');
     // The rename already replaced the manifest, so the pinned prior file is renamed back before rejecting.
-    expect(dirSync.events).toEqual(['fsync:temp', 'rename', 'fsync:dir', 'rename', 'fsync:dir']);
+    expect(dirSync.events).toEqual(['fsync:temp', 'fsync:dir', 'rename', 'fsync:dir', 'rename', 'fsync:dir']);
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
 
     // The same restoration applies when the manifest did not exist before the failed write.
     const freshDir = join(dir, 'fresh');
     const freshPath = join(freshDir, 'MANIFEST.json');
-    const freshSync = recordingFs({ failSync: 'dir', dirPath: freshDir });
+    const freshSync = recordingFs({ failSync: 'dir', failDirNth: 1, dirPath: freshDir });
     await expect(writeManifest(freshPath, next, freshSync.fs)).rejects.toBeInstanceOf(JournalSegmentError);
     expect(await readManifest(freshPath)).toEqual({ ok: false, reason: 'missing' });
     expect(readdirSync(freshDir)).toEqual([]);
@@ -274,7 +278,7 @@ describe('manifest', () => {
     await writeManifest(manifestPath, GOOD);
     const before = readFileSync(manifestPath, 'utf8');
     const next: JournalManifest = { ...GOOD, generation: 4, active: 'active-4.jsonl' };
-    const recorder = recordingFs({ failSync: 'dir' });
+    const recorder = recordingFs({ failSync: 'dir', failDirNth: 2 });
     const unreadable: Partial<DurableFileFs> = {
       ...recorder.fs,
       open: async (path, flags, mode) => {
@@ -308,7 +312,7 @@ describe('manifest', () => {
   it('reports a distinct error and keeps the prior file when restoration fails', async () => {
     await writeManifest(manifestPath, GOOD);
     const before = readFileSync(manifestPath, 'utf8');
-    const recorder = recordingFs({ failSync: 'dir' });
+    const recorder = recordingFs({ failSync: 'dir', failDirNth: 2 });
     let renames = 0;
     const failing: Partial<DurableFileFs> = {
       ...recorder.fs,
@@ -328,6 +332,57 @@ describe('manifest', () => {
     const notRestored = failure as DurableWriteNotRestoredError;
     expect(notRestored.backupPath).toBeDefined();
     expect(readFileSync(notRestored.backupPath!, 'utf8')).toBe(before);
+  });
+
+  it('refuses before the rename when the backup link cannot be made durable', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const before = readFileSync(manifestPath, 'utf8');
+    const recorder = recordingFs({ failSync: 'dir', failDirNth: 1 });
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, recorder.fs)).rejects.toBeDefined();
+    expect(recorder.events).toEqual(['fsync:temp', 'fsync:dir']);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+    expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+  });
+
+  it('reports a distinct error when the directory fsync after restoring fails', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const recorder = recordingFs({ failSync: 'dir', failDirNth: 2 });
+    const failing: Partial<DurableFileFs> = {
+      ...recorder.fs,
+      open: async (path, flags, mode) => {
+        const handle = await recorder.fs.open!(path, flags, mode);
+        return handle;
+      },
+    };
+    // Fail the 3rd directory fsync (the one after restoring) as well as the 2nd.
+    let dirSyncs = 0;
+    const both: Partial<DurableFileFs> = {
+      ...failing,
+      open: async (path, flags, mode) => {
+        const handle = await failing.open!(path, flags, mode);
+        if (path !== dir) {
+          return handle;
+        }
+        return new Proxy(handle, {
+          get(target, property) {
+            if (property === 'sync') {
+              return async () => {
+                dirSyncs += 1;
+                if (dirSyncs >= 2) {
+                  throw new Error(`injected dir fsync failure ${dirSyncs}`);
+                }
+                return target.sync();
+              };
+            }
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        }) as FileHandle;
+      },
+    };
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, both)).rejects.toBeInstanceOf(
+      DurableWriteNotRestoredError,
+    );
   });
 
   it('never replaces the manifest when the temp file cannot be opened', async () => {
