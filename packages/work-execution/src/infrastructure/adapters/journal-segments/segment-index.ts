@@ -112,6 +112,32 @@ function parseSealedIndex(raw: unknown): SealedSegmentIndex {
     rangeCount += ranges.length;
     byAttempt[attemptId] = ranges;
   }
+  // Different attempts share the same physical segments, so overlap is checked across attempts,
+  // not only within each attempt's own ordered list: the same range under two attempt ids must
+  // refuse even when the total range count matches the id count.
+  const rangesPerSegment = new Map<string, { offset: number; length: number; attemptId: string }[]>();
+  for (const [attemptId, ranges] of Object.entries(byAttempt)) {
+    for (const range of ranges) {
+      const list = rangesPerSegment.get(range.segment);
+      if (list === undefined) {
+        rangesPerSegment.set(range.segment, [{ offset: range.offset, length: range.length, attemptId }]);
+      } else {
+        list.push({ offset: range.offset, length: range.length, attemptId });
+      }
+    }
+  }
+  for (const [segment, list] of rangesPerSegment) {
+    list.sort((left, right) => left.offset - right.offset || left.length - right.length);
+    for (let position = 1; position < list.length; position += 1) {
+      const previous = list[position - 1] as { offset: number; length: number; attemptId: string };
+      const current = list[position] as { offset: number; length: number; attemptId: string };
+      if (current.offset < previous.offset + previous.length) {
+        throw new Error(
+          `index ranges overlap in ${segment} (attempts ${previous.attemptId} and ${current.attemptId})`,
+        );
+      }
+    }
+  }
   if (rangeCount !== ids.length) {
     throw new Error('index.byAttempt does not cover index.ids');
   }
@@ -198,7 +224,10 @@ export class SegmentIndex {
       if ((!rotated && this.ids.has(id)) || newIds.has(id)) {
         throw new SegmentIndexError('duplicate-id', `entry ${position} repeats an id`);
       }
-      const length = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
+      const length = read.lineByteLengths[position];
+      if (length === undefined) {
+        throw new SegmentIndexError('length-mismatch', `entry ${position} has no recorded byte length`);
+      }
       newIds.add(id);
       newRanges.push({ attemptId, range: { segment: activeSegmentName, offset, length } });
       offset += length;

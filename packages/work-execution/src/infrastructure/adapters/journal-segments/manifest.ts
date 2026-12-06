@@ -292,10 +292,65 @@ export async function readManifest(manifestPath: string, fsDeps?: Partial<Durabl
 }
 
 /**
+ * The prior content of the write target, snapshotted before the rename so a failure after the
+ * rename (the directory `fsync`) can restore it: once `rename` succeeded the target is already
+ * replaced, and rejecting then would leave the caller with a new file it was told was not written.
+ */
+type PriorContent = { readonly kind: 'absent' } | { readonly kind: 'text'; readonly text: string } | { readonly kind: 'unknown' };
+
+async function readPriorContent(fs: DurableFileFs, targetPath: string): Promise<PriorContent> {
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(targetPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error: unknown) {
+    return errorCode(error) === 'ENOENT' ? { kind: 'absent' } : { kind: 'unknown' };
+  }
+  try {
+    return { kind: 'text', text: (await handle.readFile()).toString('utf8') };
+  } catch {
+    return { kind: 'unknown' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Best-effort restoration of the prior target content after a post-rename failure. */
+async function restorePriorContent(targetPath: string, prior: PriorContent): Promise<void> {
+  const fs = DEFAULT_FS;
+  if (prior.kind === 'absent') {
+    await fs.unlink(targetPath).catch(() => undefined);
+    return;
+  }
+  if (prior.kind !== 'text') {
+    return;
+  }
+  const restorePath = join(dirname(targetPath), `.${basename(targetPath)}.${process.pid}.${randomUUID()}.restore.tmp`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
+  let handle: FileHandle | undefined;
+  try {
+    handle = await fs.open(restorePath, flags, FILE_MODE);
+    await handle.writeFile(prior.text, 'utf8');
+    await handle.sync();
+    const closing = handle;
+    handle = undefined;
+    await closing.close();
+    await fs.rename(restorePath, targetPath);
+  } catch {
+    // Best effort only: the original write failure is what the caller must see.
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+    await fs.unlink(restorePath).catch(() => undefined);
+  }
+}
+
+/**
  * Durably replace `targetPath` with `text`: a unique same-directory temp file is written and
  * `fsync`ed, renamed over the target, then the directory is `fsync`ed. The temp file is removed
- * best-effort on failure and the original error is rethrown; the target is untouched unless the
- * rename itself succeeded.
+ * best-effort on failure and the original error is rethrown. The target is untouched by any
+ * failure before the rename; after the rename the target already holds the new text, so the prior
+ * content is snapshotted before the rename and restored best-effort before the error is rethrown.
  */
 export async function writeFileDurably(targetPath: string, text: string, fsDeps?: Partial<DurableFileFs>): Promise<void> {
   const fs = { ...DEFAULT_FS, ...fsDeps };
@@ -304,6 +359,8 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
   const tempPath = join(directory, `.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
   let handle: FileHandle | undefined;
+  let renamed = false;
+  let prior: PriorContent = { kind: 'unknown' };
   try {
     handle = await fs.open(tempPath, flags, FILE_MODE);
     await handle.writeFile(text, 'utf8');
@@ -311,13 +368,19 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
     const closing = handle;
     handle = undefined;
     await closing.close();
+    prior = await readPriorContent(fs, targetPath);
     await fs.rename(tempPath, targetPath);
+    renamed = true;
     await fsyncDirectory(directory, { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
   } catch (error: unknown) {
     if (handle !== undefined) {
       await handle.close().catch(() => undefined);
     }
-    await fs.unlink(tempPath).catch(() => undefined);
+    if (renamed) {
+      await restorePriorContent(targetPath, prior);
+    } else {
+      await fs.unlink(tempPath).catch(() => undefined);
+    }
     throw error;
   }
 }

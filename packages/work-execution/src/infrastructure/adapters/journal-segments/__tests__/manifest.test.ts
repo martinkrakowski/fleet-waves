@@ -59,10 +59,10 @@ interface Recorder {
 }
 
 function recordingFs(
-  options: { failSync?: 'temp' | 'dir'; failRename?: boolean } = {},
+  options: { failSync?: 'temp' | 'dir'; failRename?: boolean; dirPath?: string } = {},
 ): Recorder {
   const events: string[] = [];
-  const label = (path: string): string => (path === dir ? 'dir' : 'temp');
+  const label = (path: string): string => (path === (options.dirPath ?? dir) ? 'dir' : 'temp');
   const fs: Partial<DurableFileFs> = {
     open: async (path, flags, mode) => {
       const real = await fsPromises.open(path, flags, mode);
@@ -256,7 +256,17 @@ describe('manifest', () => {
     expect(dirFailure).toBeInstanceOf(JournalSegmentError);
     expect(((dirFailure as JournalSegmentError).cause as Error).message).toBe('injected dir fsync failure');
     expect(dirSync.events).toEqual(['fsync:temp', 'rename', 'fsync:dir']);
+    // The rename already replaced the manifest, so the prior content is restored before rejecting.
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+
+    // The same restoration applies when the manifest did not exist before the failed write.
+    const freshDir = join(dir, 'fresh');
+    const freshPath = join(freshDir, 'MANIFEST.json');
+    const freshSync = recordingFs({ failSync: 'dir', dirPath: freshDir });
+    await expect(writeManifest(freshPath, next, freshSync.fs)).rejects.toBeInstanceOf(JournalSegmentError);
+    expect(await readManifest(freshPath)).toEqual({ ok: false, reason: 'missing' });
+    expect(readdirSync(freshDir)).toEqual([]);
   });
 
   it('never replaces the manifest when the temp file cannot be opened', async () => {

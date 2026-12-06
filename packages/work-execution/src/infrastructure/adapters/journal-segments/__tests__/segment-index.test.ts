@@ -118,6 +118,21 @@ describe('segment-index', () => {
     expect(ids.slice(-6)).toEqual(['id-49907', 'new-0', 'new-1', 'new-2', 'new-3', 'new-4']);
   });
 
+  it('indexes ranges from the original bytes, tolerating insignificant JSON whitespace', async () => {
+    const active = join(dir, 'active-1.jsonl');
+    writeFileSync(active, '{"id":"a","attemptId":"x" }\n{ "id":"b", "attemptId":"x"}\n');
+    const index = new SegmentIndex();
+    expect(await index.catchUp(active, 'active-1.jsonl')).toBe(2);
+    const bytes = await fsPromises.readFile(active);
+    const ranges = index.byAttempt.get('x') as SegmentRange[];
+    expect(ranges.map((range) => (JSON.parse(bytes.subarray(range.offset, range.offset + range.length).toString('utf8')) as { id: string }).id)).toEqual(['a', 'b']);
+    expect(ranges[0]?.offset).toBe(0);
+    expect(ranges[0]?.length).toBe(bytes.indexOf(0x0a) + 1);
+    expect((ranges[0]?.offset ?? 0) + (ranges[0]?.length ?? 0)).toBe(ranges[1]?.offset);
+    expect(ranges[1] && ranges[1].offset + ranges[1].length).toBe(bytes.length);
+    expect(index.scannedBytes).toBe(bytes.length);
+  });
+
   it('indexes ranges that address exactly one line each', async () => {
     const active = join(dir, 'active-1.jsonl');
     writeFileSync(active, line(entry('a', 'x', { detail: 'é\u2028€' })) + line(entry('b', 'x')));
@@ -321,6 +336,27 @@ describe('segment-index', () => {
     await expect(failing.listForAttempt('x', sealed, dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
   });
 
+  it('refuses a sealed index that lists the same range under two attempts', async () => {
+    const file = 'sealed-1.jsonl';
+    writeFileSync(join(dir, file), line(entry('a', 'x')));
+    const length = Buffer.byteLength(line(entry('a', 'x')));
+    writeFileSync(
+      join(dir, 'sealed-1.idx.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        ids: ['a', 'b'],
+        byAttempt: {
+          x: [{ segment: file, offset: 0, length }],
+          y: [{ segment: file, offset: 0, length }],
+        },
+      }),
+    );
+    const index = new SegmentIndex();
+    const ref: SealedSegmentRef = { file, idxFile: 'sealed-1.idx.json', entryCount: 2, byteLength: length };
+    await expect(index.isDuplicate('a', [ref], dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
+    await expect(index.listForAttempt('x', [ref], dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
+  });
+
   it('refuses a sealed index that disagrees with its manifest reference', async () => {
     const ref = await sealSegment(1, [entry('a', 'x'), entry('b', 'x')]);
     const index = new SegmentIndex();
@@ -360,8 +396,9 @@ describe('segment-index', () => {
       await refuses({ ...good(), ids: ['a', ''] });
       await refuses({ ...good(), ids: ['a', 3] });
       await refuses({ ...good(), byAttempt: { x: [range(0)] } });
+      await refuses({ ...good(), byAttempt: { x: [range(0)], y: [range(0), range(10)] } });
+      await refuses({ ...good(), byAttempt: { x: [range(0)], y: [range(5)] } });
       await refuses({ ...good(), byAttempt: { x: [range(10), range(0)] } });
-      await refuses({ ...good(), byAttempt: { x: [], y: [range(0), range(10)] } });
       await refuses({ ...good(), byAttempt: { x: [{ ...range(0), length: 0 }, range(10)] } });
       await refuses({ ...good(), byAttempt: { x: [{ ...range(0), offset: -1 }, range(10)] } });
       await refuses({ ...good(), byAttempt: { x: [{ ...range(0), extra: 1 }, range(10)] } });
