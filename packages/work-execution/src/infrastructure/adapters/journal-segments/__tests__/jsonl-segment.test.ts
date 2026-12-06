@@ -29,6 +29,8 @@ import {
   fsyncDirectory,
   JournalSegmentError,
   readSegment,
+  readSegmentRange,
+  readSegmentRanges,
   truncateTornTail,
   type JournalSegmentErrorCode,
   type JournalSegmentFs,
@@ -318,5 +320,198 @@ describe('jsonl-segment', () => {
     await fsyncDirectory(dir, { fs: spy.fs });
     expect(spy.calls.sync).toBe(1);
     expect(spy.calls.close).toBe(1);
+  });
+});
+
+describe('readSegmentRange', () => {
+  const first = '{"a":1}\n';
+  const second = '{"b":"é\u2028x"}\n';
+
+  it('reads exactly one line by byte range', async () => {
+    writeFileSync(segment, first + second);
+    expect(await readSegmentRange(segment, 0, Buffer.byteLength(first))).toEqual({ a: 1 });
+    expect(await readSegmentRange(segment, Buffer.byteLength(first), Buffer.byteLength(second))).toEqual({ b: 'é\u2028x' });
+  });
+
+  it('reads only the requested bytes', async () => {
+    writeFileSync(segment, first + second + first);
+    const reads: { position: number; bytesRead: number }[] = [];
+    const fs: JournalSegmentFs = {
+      constants: fsConstants,
+      lstat: (path) => fsPromises.lstat(path),
+      open: async (path, flags, mode) => {
+        const real = await fsPromises.open(path, flags, mode);
+        return new Proxy(real, {
+          get(target, property) {
+            if (property === 'read') {
+              return async (buffer: Buffer, offset: number, length: number, position: number) => {
+                const result = await target.read(buffer, offset, length, position);
+                reads.push({ position, bytesRead: result.bytesRead });
+                return result;
+              };
+            }
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      },
+    };
+    const offset = Buffer.byteLength(first);
+    await readSegmentRange(segment, offset, Buffer.byteLength(second), { fs });
+    expect(reads.reduce((total, read) => total + read.bytesRead, 0)).toBe(1 + Buffer.byteLength(second));
+    expect(Math.min(...reads.map((read) => read.position))).toBeGreaterThanOrEqual(offset - 1);
+  });
+
+  it('refuses invalid offsets and lengths', async () => {
+    writeFileSync(segment, first + second);
+    const size = statSync(segment).size;
+    const cases: [number, number][] = [
+      [-1, 8],
+      [1.5, 8],
+      [Number.NaN, 8],
+      [Number.MAX_SAFE_INTEGER + 1, 8],
+      [0, 0],
+      [0, -8],
+      [0, 1.5],
+      [0, Number.POSITIVE_INFINITY],
+      [0, size + 1],
+      [size, 1],
+      [1, 7],
+      [3, 5],
+    ];
+    for (const [offset, length] of cases) {
+      const error = await expectCode(readSegmentRange(segment, offset, length), 'invalid-offset');
+      expect(error.path).toBe(segment);
+    }
+  });
+
+  it('refuses a range that is not exactly one line', async () => {
+    writeFileSync(segment, first + second);
+    await expectCode(readSegmentRange(segment, 0, Buffer.byteLength(first) - 1), 'invalid-offset');
+    await expectCode(readSegmentRange(segment, 0, Buffer.byteLength(first) + 3), 'invalid-offset');
+    await expectCode(readSegmentRange(segment, 0, Buffer.byteLength(first + second)), 'invalid-offset');
+    await expectCode(readSegmentRange(segment, 2, Buffer.byteLength(first) - 2), 'invalid-offset');
+    writeFileSync(segment, '{"a":1}\n{"b":');
+    await expectCode(readSegmentRange(segment, 8, 5), 'invalid-offset');
+  });
+
+  it('refuses malformed JSON and invalid UTF-8 in the range', async () => {
+    writeFileSync(segment, 'not json\n');
+    await expectCode(readSegmentRange(segment, 0, 9), 'malformed-json');
+    writeFileSync(segment, Buffer.from([0x22, 0xff, 0x22, 0x0a]));
+    await expectCode(readSegmentRange(segment, 0, 4), 'malformed-json');
+    writeFileSync(segment, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"a":1}\n')]));
+    await expectCode(readSegmentRange(segment, 0, 11), 'malformed-json');
+    writeFileSync(segment, '\n');
+    await expectCode(readSegmentRange(segment, 0, 1), 'malformed-json');
+  });
+
+  it('refuses a short read as io-error', async () => {
+    writeFileSync(segment, first);
+    const fs: JournalSegmentFs = {
+      constants: fsConstants,
+      lstat: (path) => fsPromises.lstat(path),
+      open: async (path, flags, mode) => {
+        const real = await fsPromises.open(path, flags, mode);
+        return new Proxy(real, {
+          get(target, property) {
+            if (property === 'read') {
+              return async (buffer: Buffer, offset: number, length: number, position: number) =>
+                length > 1 ? { bytesRead: 0, buffer } : target.read(buffer, offset, length, position);
+            }
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      },
+    };
+    await expectCode(readSegmentRange(segment, 0, Buffer.byteLength(first), { fs }), 'io-error');
+  });
+
+  it('refuses symlinks, FIFOs, directories and missing files', async () => {
+    const target = join(dir, 'target.jsonl');
+    writeFileSync(target, first);
+    symlinkSync(target, segment);
+    await expectCode(readSegmentRange(segment, 0, Buffer.byteLength(first)), 'symlink');
+
+    const realDir = join(dir, 'real');
+    mkdirSync(realDir);
+    writeFileSync(join(realDir, 'seg.jsonl'), first);
+    symlinkSync(realDir, join(dir, 'parent-link'));
+    await expectCode(readSegmentRange(join(dir, 'parent-link', 'seg.jsonl'), 0, Buffer.byteLength(first)), 'symlink');
+
+    const fifo = join(dir, 'fifo');
+    execFileSync('mkfifo', [fifo]);
+    await expectCode(readSegmentRange(fifo, 0, 1), 'non-regular-file');
+    await expectCode(readSegmentRange(dir, 0, 1), 'non-regular-file');
+    await expectCode(readSegmentRange(join(dir, 'missing.jsonl'), 0, 1), 'io-error');
+  });
+});
+
+describe('readSegmentRanges', () => {
+  it('returns entries in input order across segments, reusing one handle per segment', async () => {
+    writeFileSync(join(dir, 'a.jsonl'), '{"n":1}\n{"n":2}\n{"n":3}\n');
+    writeFileSync(join(dir, 'b.jsonl'), '{"n":4}\n{"n":5}\n');
+    const spy = spyFs();
+    const entries = await readSegmentRanges(
+      dir,
+      [
+        { segment: 'b.jsonl', offset: 8, length: 8 },
+        { segment: 'a.jsonl', offset: 16, length: 8 },
+        { segment: 'a.jsonl', offset: 0, length: 8 },
+        { segment: 'b.jsonl', offset: 0, length: 8 },
+        { segment: 'a.jsonl', offset: 16, length: 8 },
+      ],
+      { fs: spy.fs },
+    );
+    expect(entries).toEqual([{ n: 5 }, { n: 3 }, { n: 1 }, { n: 4 }, { n: 3 }]);
+    expect(spy.calls.open).toBe(2);
+    expect(spy.calls.close).toBe(2);
+    expect(await readSegmentRanges(dir, [])).toEqual([]);
+  });
+
+  it('refuses a segment that is not a plain file name before opening anything', async () => {
+    writeFileSync(join(dir, 'a.jsonl'), '{"n":1}\n');
+    for (const name of ['', '.', '..', 'sub/a.jsonl', '../a.jsonl', 'sub\\a.jsonl', 'a.jsonl\0']) {
+      const spy = spyFs();
+      await expectCode(
+        readSegmentRanges(
+          dir,
+          [
+            { segment: 'a.jsonl', offset: 0, length: 8 },
+            { segment: name, offset: 0, length: 8 },
+          ],
+          { fs: spy.fs },
+        ),
+        'io-error',
+      );
+      expect(spy.calls.open).toBe(0);
+    }
+  });
+
+  it('refuses an invalid range, and a bad range in any segment fails the whole read', async () => {
+    writeFileSync(join(dir, 'a.jsonl'), '{"n":1}\n{"n":2}\n');
+    await expectCode(readSegmentRanges(dir, [{ segment: 'a.jsonl', offset: 0, length: 0 }]), 'invalid-offset');
+    await expectCode(readSegmentRanges(dir, [{ segment: 'a.jsonl', offset: -1, length: 8 }]), 'invalid-offset');
+    await expectCode(
+      readSegmentRanges(dir, [
+        { segment: 'a.jsonl', offset: 0, length: 8 },
+        { segment: 'a.jsonl', offset: 4, length: 8 },
+      ]),
+      'invalid-offset',
+    );
+    await expectCode(
+      readSegmentRanges(dir, [
+        { segment: 'a.jsonl', offset: 0, length: 8 },
+        { segment: 'missing.jsonl', offset: 0, length: 8 },
+      ]),
+      'io-error',
+    );
+  });
+
+  it('refuses a symlinked segment', async () => {
+    writeFileSync(join(dir, 'real.jsonl'), '{"n":1}\n');
+    symlinkSync(join(dir, 'real.jsonl'), join(dir, 'link.jsonl'));
+    await expectCode(readSegmentRanges(dir, [{ segment: 'link.jsonl', offset: 0, length: 8 }]), 'symlink');
   });
 });

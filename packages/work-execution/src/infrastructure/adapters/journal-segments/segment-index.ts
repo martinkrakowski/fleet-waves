@@ -190,15 +190,97 @@ function entryField(entry: unknown, key: 'id' | 'attemptId', position: number): 
   return value;
 }
 
+function sameRanges(left: readonly SegmentRange[], right: readonly SegmentRange[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((range, position) => {
+      const other = right[position] as SegmentRange;
+      return range.segment === other.segment && range.offset === other.offset && range.length === other.length;
+    })
+  );
+}
+
+/**
+ * The sealing check: prove that a sealed segment, its `SealedSegmentIndex` and its manifest
+ * reference describe the same history. The segment is re-read in full and must have no torn tail,
+ * exactly `ref.entryCount` entries and exactly `ref.byteLength` bytes. The sorted unique ids and
+ * the per-attempt byte ranges are then recomputed from its entries and must equal the index. Any
+ * difference throws `SealedIndexUnreadableError`; nothing is repaired and nothing is written.
+ */
+export async function verifySealedSegmentIndex(
+  segmentPath: string,
+  index: SealedSegmentIndex,
+  ref: SealedSegmentRef,
+  options?: JournalSegmentOptions,
+): Promise<void> {
+  const refuse = (detail: string): never => {
+    throw new SealedIndexUnreadableError(segmentPath, detail);
+  };
+  const read = await readSegment(segmentPath, 0, options);
+  if (read.tornTailBytes > 0) {
+    refuse('the sealed segment ends in an unterminated fragment');
+  }
+  if (read.scannedBytes !== ref.byteLength) {
+    refuse('byte length differs from the manifest');
+  }
+  if (read.entries.length !== ref.entryCount) {
+    refuse('entry count differs from the manifest');
+  }
+
+  const seen = new Set<string>();
+  const recomputed = new Map<string, SegmentRange[]>();
+  let offset = 0;
+  read.entries.forEach((entry, position) => {
+    const id = entryField(entry, 'id', position);
+    const attemptId = entryField(entry, 'attemptId', position);
+    if (seen.has(id)) {
+      throw new SegmentIndexError('duplicate-id', `entry ${position} repeats an id`);
+    }
+    const length = read.lineByteLengths[position];
+    if (length === undefined) {
+      throw new SegmentIndexError('length-mismatch', `entry ${position} has no recorded byte length`);
+    }
+    seen.add(id);
+    const range: SegmentRange = { segment: ref.file, offset, length };
+    const ranges = recomputed.get(attemptId);
+    if (ranges === undefined) {
+      recomputed.set(attemptId, [range]);
+    } else {
+      ranges.push(range);
+    }
+    offset += length;
+  });
+  if (offset !== ref.byteLength) {
+    refuse('entry lengths do not add up to the manifest byte length');
+  }
+
+  const ids = [...seen].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  if (ids.length !== index.ids.length || ids.some((id, position) => id !== index.ids[position])) {
+    refuse('index ids differ from the sealed segment');
+  }
+  const indexed = Object.keys(index.byAttempt);
+  if (indexed.length !== recomputed.size) {
+    refuse('index attempts differ from the sealed segment');
+  }
+  for (const [attemptId, ranges] of recomputed) {
+    if (!Object.hasOwn(index.byAttempt, attemptId) || !sameRanges(ranges, index.byAttempt[attemptId] as readonly SegmentRange[])) {
+      refuse(`index ranges for attempt ${attemptId} differ from the sealed segment`);
+    }
+  }
+}
+
 /**
  * In-memory index of the active segment plus a lazy cache of the sealed segments' indexes. A sealed
  * index is trusted to describe its segment once its shape matches the manifest reference; matching
- * its content against the segment is the sealing step's job, not this reader's.
+ * its content against the segment is the sealing step's job (`verifySealedSegmentIndex`), not this
+ * reader's.
  */
 export class SegmentIndex {
   readonly ids = new Set<string>();
   readonly byAttempt = new Map<string, SegmentRange[]>();
   scannedBytes = 0;
+  /** The unterminated bytes after `scannedBytes` seen by the last successful `catchUp`. */
+  tornTailBytes = 0;
 
   private activeSegmentName: string | null = null;
   private readonly sealedCache = new Map<string, LoadedSealedIndex>();
@@ -265,7 +347,29 @@ export class SegmentIndex {
     }
     this.activeSegmentName = activeSegmentName;
     this.scannedBytes = read.scannedBytes;
+    this.tornTailBytes = read.tornTailBytes;
     return newRanges.length;
+  }
+
+  /**
+   * `catchUp` followed by `listForAttempt` as one queued task. A concurrent `catchUp` that rotates
+   * the active segment clears `byAttempt`; running both steps inside the same turn of the queue
+   * means the list always reflects the segment that was just indexed, never a half-reset index.
+   */
+  catchUpAndListForAttempt(
+    activeSegmentPath: string,
+    activeSegmentName: string,
+    attemptId: string,
+    sealedRefs: readonly SealedSegmentRef[],
+    journalDir: string,
+    options?: JournalSegmentOptions,
+  ): Promise<SegmentRange[]> {
+    const run = this.catchUpTail.then(async () => {
+      await this.catchUpOnce(activeSegmentPath, activeSegmentName, options);
+      return this.listForAttempt(attemptId, sealedRefs, journalDir);
+    });
+    this.catchUpTail = run.catch(() => undefined);
+    return run;
   }
 
   /**

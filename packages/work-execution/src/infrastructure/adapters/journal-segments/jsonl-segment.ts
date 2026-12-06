@@ -16,7 +16,7 @@
 
 import { constants as fsConstants, promises as fsPromises } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 export type JournalSegmentErrorCode =
   | 'invalid-entry'
@@ -241,6 +241,104 @@ export async function readSegment(path: string, fromByte = 0, options?: JournalS
     }
     return { entries, scannedBytes: fromByte + lineStart, tornTailBytes: bytes.length - lineStart, lineByteLengths };
   });
+}
+
+function assertRangeBounds(path: string, offset: number, length: number): void {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0) {
+    throw new JournalSegmentError('invalid-offset', { path });
+  }
+}
+
+async function readRangeFromHandle(handle: FileHandle, path: string, offset: number, length: number): Promise<unknown> {
+  const stat = await handle.stat();
+  if (!stat.isFile()) {
+    throw new JournalSegmentError('non-regular-file', { path });
+  }
+  if (offset + length > stat.size) {
+    throw new JournalSegmentError('invalid-offset', { path });
+  }
+  if (offset > 0 && (await byteAt(handle, offset - 1)) !== LINE_FEED) {
+    throw new JournalSegmentError('invalid-offset', { path });
+  }
+  const bytes = Buffer.alloc(length);
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
+    if (bytesRead === 0) {
+      throw new JournalSegmentError('io-error', { path, message: 'journal segment range read came up short' });
+    }
+    filled += bytesRead;
+  }
+  if (bytes[length - 1] !== LINE_FEED || bytes.subarray(0, length - 1).includes(LINE_FEED)) {
+    throw new JournalSegmentError('invalid-offset', { path });
+  }
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length - 1)));
+  } catch (error: unknown) {
+    throw new JournalSegmentError('malformed-json', { path, cause: error });
+  }
+}
+
+/**
+ * Read exactly one complete line, `[offset, offset + length)` including its trailing line feed, as
+ * recorded by a `SegmentIndex` range. The range must start on a line boundary, end in a line feed
+ * and hold no other line feed; anything else is `invalid-offset`, never a partial or merged read.
+ */
+export async function readSegmentRange(
+  path: string,
+  offset: number,
+  length: number,
+  options?: JournalSegmentOptions,
+): Promise<unknown> {
+  assertRangeBounds(path, offset, length);
+  const fs = options?.fs ?? DEFAULT_FS;
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+  return withHandle(fs, path, flags, undefined, false, (handle) => readRangeFromHandle(handle, path, offset, length));
+}
+
+function isPlainSegmentName(name: string): boolean {
+  return name.length > 0 && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\') && !name.includes('\0');
+}
+
+/**
+ * Materialize ranges from the segments of one journal directory, returning the entries in the input
+ * order. Each segment is opened once however many of its ranges are requested. A `segment` that is
+ * not a plain file name is refused before any file is opened.
+ */
+export async function readSegmentRanges(
+  journalDir: string,
+  ranges: readonly { readonly segment: string; readonly offset: number; readonly length: number }[],
+  options?: JournalSegmentOptions,
+): Promise<unknown[]> {
+  const bySegment = new Map<string, { index: number; offset: number; length: number }[]>();
+  ranges.forEach((range, index) => {
+    if (typeof range.segment !== 'string' || !isPlainSegmentName(range.segment)) {
+      throw new JournalSegmentError('io-error', {
+        path: String(range.segment),
+        message: 'journal segment range does not name a plain file',
+      });
+    }
+    assertRangeBounds(join(journalDir, range.segment), range.offset, range.length);
+    const list = bySegment.get(range.segment);
+    const item = { index, offset: range.offset, length: range.length };
+    if (list === undefined) {
+      bySegment.set(range.segment, [item]);
+    } else {
+      list.push(item);
+    }
+  });
+  const fs = options?.fs ?? DEFAULT_FS;
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+  const entries: unknown[] = new Array<unknown>(ranges.length);
+  for (const [segment, items] of bySegment) {
+    const path = join(journalDir, segment);
+    await withHandle(fs, path, flags, undefined, false, async (handle) => {
+      for (const item of items) {
+        entries[item.index] = await readRangeFromHandle(handle, path, item.offset, item.length);
+      }
+    });
+  }
+  return entries;
 }
 
 /**

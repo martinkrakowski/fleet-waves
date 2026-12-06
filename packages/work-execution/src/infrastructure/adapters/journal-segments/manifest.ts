@@ -64,6 +64,8 @@ export interface DurableFileFs {
   readonly unlink: (path: string) => Promise<void>;
   readonly link: (existing: string, created: string) => Promise<void>;
   readonly lstat: (path: string) => Promise<{ isSymbolicLink(): boolean }>;
+  /** Lists a directory to sweep leftover `.prior` links; defaults to `fsPromises.readdir`. */
+  readonly readdir?: (path: string) => Promise<string[]>;
   readonly constants: JournalSegmentFs['constants'] & Pick<typeof fsConstants, 'O_EXCL'>;
 }
 
@@ -312,7 +314,9 @@ export async function readManifest(manifestPath: string, fsDeps?: Partial<Durabl
  * Raised when a write failed after the rename and the prior target could not be put back. It is
  * the one outcome where the target may hold the new content although the write was rejected, so
  * it is a distinct error rather than the original failure. `backupPath` still names the prior file
- * when one existed.
+ * when one existed and the restore did not already move it back; it is `undefined` when there was
+ * no prior file or when the restore renamed the backup over the target and only the directory
+ * `fsync` after it failed, because the `.prior` file no longer exists on disk then.
  */
 export class DurableWriteNotRestoredError extends Error {
   readonly targetPath: string;
@@ -334,13 +338,20 @@ export class DurableWriteNotRestoredError extends Error {
  * Put the prior target back after a post-rename failure. The prior file is kept alive by a hard
  * link made before the rename, so restoring needs no read of its content (an unreadable file
  * restores like any other): the backup link is renamed over the target, or an absent target is
- * unlinked again.
+ * unlinked again. `progress.backupMoved` is set once the backup link has been renamed over the
+ * target, so a later failure can tell that the backup link no longer exists.
  */
-async function restorePrior(fs: DurableFileFs, targetPath: string, backupPath: string | undefined): Promise<void> {
+async function restorePrior(
+  fs: DurableFileFs,
+  targetPath: string,
+  backupPath: string | undefined,
+  progress: { backupMoved: boolean },
+): Promise<void> {
   if (backupPath === undefined) {
     await fs.unlink(targetPath);
   } else {
     await fs.rename(backupPath, targetPath);
+    progress.backupMoved = true;
   }
   await fsyncDirectory(dirname(targetPath), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
 }
@@ -410,10 +421,16 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
       await handle.close().catch(() => undefined);
     }
     if (renamed) {
+      const progress = { backupMoved: false };
       try {
-        await restorePrior(fs, targetPath, backedUp ? backupPath : undefined);
+        await restorePrior(fs, targetPath, backedUp ? backupPath : undefined, progress);
       } catch (restoreError: unknown) {
-        throw new DurableWriteNotRestoredError(targetPath, backedUp ? backupPath : undefined, error, restoreError);
+        throw new DurableWriteNotRestoredError(
+          targetPath,
+          backedUp && !progress.backupMoved ? backupPath : undefined,
+          error,
+          restoreError,
+        );
       }
     } else {
       await fs.unlink(tempPath).catch(() => undefined);
@@ -425,6 +442,29 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
   }
   if (backedUp) {
     await fs.unlink(backupPath).catch(() => undefined);
+  }
+  await sweepPriorLinks(fs, directory, targetPath);
+}
+
+/**
+ * Remove `.prior` links an earlier crashed write left beside the target. Only reached once the new
+ * target is durable, so no link in the directory is still needed to restore anything. A link that
+ * is already gone is fine; any other failure is reported.
+ */
+async function sweepPriorLinks(fs: DurableFileFs, directory: string, targetPath: string): Promise<void> {
+  const prefix = `.${basename(targetPath)}.`;
+  const names = await (fs.readdir ?? ((path: string) => fsPromises.readdir(path)))(directory);
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.prior') || name.length <= prefix.length + '.prior'.length) {
+      continue;
+    }
+    try {
+      await fs.unlink(join(directory, name));
+    } catch (error: unknown) {
+      if (errorCode(error) !== 'ENOENT') {
+        throw error;
+      }
+    }
   }
 }
 

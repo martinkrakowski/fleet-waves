@@ -17,6 +17,7 @@ import {
   SealedIndexUnreadableError,
   SegmentIndex,
   SegmentIndexError,
+  verifySealedSegmentIndex,
   writeSealedIndex,
   type SealedSegmentIndex,
   type SegmentRange,
@@ -382,6 +383,231 @@ describe('segment-index', () => {
     await expect(index.isDuplicate('q', [{ ...ref, file: 'sealed-9.jsonl' }], dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
     await expect(index.isDuplicate('q', [{ ...ref, idxFile: '../sealed-1.idx.json' }], dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
     expect(await index.isDuplicate('q', [ref], dir)).toBe(false);
+  });
+
+  it('exposes the torn tail length seen by the last catch-up', async () => {
+    const active = join(dir, 'active-1.jsonl');
+    writeFileSync(active, line(entry('a', 'x')));
+    const index = new SegmentIndex();
+    expect(index.tornTailBytes).toBe(0);
+    await index.catchUp(active, 'active-1.jsonl');
+    expect(index.tornTailBytes).toBe(0);
+    appendFileSync(active, '{"id":"b"');
+    await index.catchUp(active, 'active-1.jsonl');
+    expect(index.tornTailBytes).toBe(9);
+    appendFileSync(active, ',"attemptId":"x"}\n');
+    await index.catchUp(active, 'active-1.jsonl');
+    expect(index.tornTailBytes).toBe(0);
+
+    appendFileSync(active, '{"id"');
+    await index.catchUp(active, 'active-1.jsonl');
+    expect(index.tornTailBytes).toBe(5);
+    appendFileSync(active, 'not json\n');
+    await expect(index.catchUp(active, 'active-1.jsonl')).rejects.toBeInstanceOf(JournalSegmentError);
+    expect(index.tornTailBytes).toBe(5);
+  });
+
+  describe('catchUpAndListForAttempt', () => {
+    it('catches up the active segment and lists sealed ranges first', async () => {
+      const sealed = [await sealSegment(1, [entry('s1', 'x'), entry('s2', 'y')])];
+      const active = join(dir, 'active-2.jsonl');
+      writeFileSync(active, line(entry('a1', 'x')) + line(entry('a2', 'y')));
+      const index = new SegmentIndex();
+      const ranges = await index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'x', sealed, dir);
+      expect(ranges.map((range) => range.segment)).toEqual(['sealed-1.jsonl', 'active-2.jsonl']);
+      expect(index.scannedBytes).toBe(statSync(active).size);
+
+      appendFileSync(active, line(entry('a3', 'x')));
+      const again = await index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'x', sealed, dir);
+      expect(again).toEqual(await index.listForAttempt('x', sealed, dir));
+      expect(again).toHaveLength(3);
+      expect(await index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'absent', sealed, dir)).toEqual([]);
+    });
+
+    it('lists the state its own catch-up produced even when a rotating catch-up is queued right behind it', async () => {
+      const sealed = [await sealSegment(1, [entry('s1', 'x')])];
+      const first = join(dir, 'active-2.jsonl');
+      const second = join(dir, 'active-3.jsonl');
+      writeFileSync(first, line(entry('a1', 'x')));
+      writeFileSync(second, line(entry('b1', 'x')) + line(entry('b2', 'y')));
+      const index = new SegmentIndex({
+        // Loading the sealed index is slow, so an unserialised rotation would land in the middle of the listing.
+        open: async (path, flags, mode) => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return fsPromises.open(path, flags, mode);
+        },
+      });
+      const listed = index.catchUpAndListForAttempt(first, 'active-2.jsonl', 'x', sealed, dir);
+      const rotation = index.catchUp(second, 'active-3.jsonl');
+      const [ranges, indexed] = await Promise.all([listed, rotation]);
+      expect(ranges.map((range) => range.segment)).toEqual(['sealed-1.jsonl', 'active-2.jsonl']);
+      expect(indexed).toBe(2);
+      expect([...index.ids].sort()).toEqual(['b1', 'b2']);
+      expect((await index.listForAttempt('x', sealed, dir)).map((range) => range.segment)).toEqual(['sealed-1.jsonl', 'active-3.jsonl']);
+    });
+
+    it('lists the rotated segment when the rotating catch-up is queued first', async () => {
+      const sealed = [await sealSegment(1, [entry('s1', 'x')])];
+      const first = join(dir, 'active-2.jsonl');
+      const second = join(dir, 'active-3.jsonl');
+      writeFileSync(first, line(entry('a1', 'x')));
+      writeFileSync(second, line(entry('b1', 'x')));
+      const index = new SegmentIndex();
+      await index.catchUp(first, 'active-2.jsonl');
+      const rotation = index.catchUp(second, 'active-3.jsonl');
+      const listed = index.catchUpAndListForAttempt(second, 'active-3.jsonl', 'x', sealed, dir);
+      const [indexed, ranges] = await Promise.all([rotation, listed]);
+      expect(indexed).toBe(1);
+      expect(ranges.map((range) => range.segment)).toEqual(['sealed-1.jsonl', 'active-3.jsonl']);
+    });
+
+    it('rejects without listing when the catch-up refuses, and leaves the queue usable', async () => {
+      const sealed = [await sealSegment(1, [entry('s1', 'x')])];
+      const active = join(dir, 'active-2.jsonl');
+      writeFileSync(active, line(entry('a1', 'x')) + line(entry('a1', 'x')));
+      const index = new SegmentIndex();
+      await expect(index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'x', sealed, dir)).rejects.toMatchObject({ code: 'duplicate-id' });
+      expect(index.ids.size).toBe(0);
+      writeFileSync(active, line(entry('a1', 'x')));
+      expect(await index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'x', sealed, dir)).toHaveLength(2);
+    });
+
+    it('rejects when a sealed index is unreadable', async () => {
+      const sealed = [await sealSegment(1, [entry('s1', 'x')])];
+      rmSync(join(dir, 'sealed-1.idx.json'));
+      const active = join(dir, 'active-2.jsonl');
+      writeFileSync(active, line(entry('a1', 'x')));
+      const index = new SegmentIndex();
+      await expect(index.catchUpAndListForAttempt(active, 'active-2.jsonl', 'x', sealed, dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
+      expect(await index.catchUp(active, 'active-2.jsonl')).toBe(0);
+    });
+
+    it('rejects an active segment name that is not a plain file name', async () => {
+      const active = join(dir, 'active-2.jsonl');
+      writeFileSync(active, line(entry('a1', 'x')));
+      await expect(new SegmentIndex().catchUpAndListForAttempt(active, '../active-2.jsonl', 'x', [], dir)).rejects.toBeInstanceOf(SegmentIndexError);
+    });
+  });
+
+  describe('verifySealedSegmentIndex', () => {
+    const entries = (): Record<string, unknown>[] => [entry('b', 'x'), entry('a', 'y'), entry('c', 'x', { detail: 'é\u2028€' })];
+
+    async function sealed(): Promise<{ path: string; ref: SealedSegmentRef; index: SealedSegmentIndex }> {
+      const ref = await sealSegment(1, entries());
+      return { path: join(dir, ref.file), ref, index: await readSealedIndex(join(dir, ref.idxFile)) };
+    }
+
+    async function refuses(path: string, index: SealedSegmentIndex, ref: SealedSegmentRef, detail?: string): Promise<void> {
+      const error = await verifySealedSegmentIndex(path, index, ref).then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(SealedIndexUnreadableError);
+      if (detail !== undefined) {
+        expect((error as SealedIndexUnreadableError).message).toContain(detail);
+      }
+    }
+
+    it('passes a segment, index and reference that agree', async () => {
+      const { path, ref, index } = await sealed();
+      await expect(verifySealedSegmentIndex(path, index, ref)).resolves.toBeUndefined();
+      expect(index.ids).toEqual(['a', 'b', 'c']);
+    });
+
+    it('passes an empty sealed segment', async () => {
+      const ref = await sealSegment(1, []);
+      await expect(
+        verifySealedSegmentIndex(join(dir, ref.file), { schemaVersion: 1, ids: [], byAttempt: {} }, ref),
+      ).resolves.toBeUndefined();
+    });
+
+    it('refuses ids that differ in content, count or order', async () => {
+      const { path, ref, index } = await sealed();
+      await refuses(path, { ...index, ids: ['a', 'b', 'd'] }, ref, 'ids');
+      await refuses(path, { ...index, ids: ['a', 'b'] }, ref, 'ids');
+      await refuses(path, { ...index, ids: ['a', 'b', 'c', 'd'] }, ref, 'ids');
+      await refuses(path, { ...index, ids: ['c', 'b', 'a'] }, ref, 'ids');
+    });
+
+    it('refuses a byAttempt that differs in attempts or in any range', async () => {
+      const { path, ref, index } = await sealed();
+      const x = index.byAttempt.x as readonly SegmentRange[];
+      const y = index.byAttempt.y as readonly SegmentRange[];
+      const first = x[0] as SegmentRange;
+      const second = x[1] as SegmentRange;
+      await refuses(path, { ...index, byAttempt: { x: [{ ...first, offset: first.offset + 1 }, second], y } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x: [{ ...first, length: first.length - 1 }, second], y } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x: [{ ...first, segment: 'sealed-2.jsonl' }, second], y } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x: [second, first], y } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x: [first], y } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x, y: [first] } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x: y, y: x } }, ref, 'ranges');
+      await refuses(path, { ...index, byAttempt: { x } }, ref, 'attempts');
+      await refuses(path, { ...index, byAttempt: { x, y, z: [first] } }, ref, 'attempts');
+      await refuses(path, { ...index, byAttempt: { x, z: y } }, ref, 'ranges');
+    });
+
+    it('refuses an entryCount or byteLength that differs from the segment', async () => {
+      const { path, ref, index } = await sealed();
+      await refuses(path, index, { ...ref, entryCount: ref.entryCount + 1 }, 'entry count');
+      await refuses(path, index, { ...ref, entryCount: ref.entryCount - 1 }, 'entry count');
+      await refuses(path, index, { ...ref, byteLength: ref.byteLength + 1 }, 'byte length');
+      await refuses(path, index, { ...ref, byteLength: ref.byteLength - 1 }, 'byte length');
+    });
+
+    it('refuses a sealed segment with a torn tail', async () => {
+      const { path, ref, index } = await sealed();
+      appendFileSync(path, '{"id":"d"');
+      await refuses(path, index, ref, 'unterminated');
+      await refuses(path, index, { ...ref, byteLength: ref.byteLength + 9 }, 'unterminated');
+    });
+
+    it('refuses a segment that grew or shrank after sealing', async () => {
+      const { path, ref, index } = await sealed();
+      appendFileSync(path, line(entry('d', 'x')));
+      await refuses(path, index, ref, 'byte length');
+      writeFileSync(path, entries().slice(0, 2).map(line).join(''));
+      await refuses(path, index, ref, 'byte length');
+    });
+
+    it('refuses a segment rewritten with the same sizes but different ids or attempts', async () => {
+      const { path, ref, index } = await sealed();
+      writeFileSync(path, [entry('b', 'x'), entry('a', 'y'), entry('d', 'x', { detail: 'é\u2028€' })].map(line).join(''));
+      await refuses(path, index, ref, 'ids');
+      writeFileSync(path, [entry('b', 'y'), entry('a', 'y'), entry('c', 'x', { detail: 'é\u2028€' })].map(line).join(''));
+      await refuses(path, index, ref, 'ranges');
+    });
+
+    it('fails closed on an unreadable, repeated-id or id-less segment', async () => {
+      const { path, ref, index } = await sealed();
+      writeFileSync(path, 'not json\n');
+      await expect(verifySealedSegmentIndex(path, index, ref)).rejects.toBeInstanceOf(JournalSegmentError);
+      rmSync(path);
+      await expect(verifySealedSegmentIndex(path, index, ref)).rejects.toBeInstanceOf(JournalSegmentError);
+
+      const repeated = [entry('a', 'x'), entry('a', 'y')];
+      writeFileSync(path, repeated.map(line).join(''));
+      const repeatedRef: SealedSegmentRef = { ...ref, entryCount: 2, byteLength: statSync(path).size };
+      await expect(verifySealedSegmentIndex(path, { schemaVersion: 1, ids: ['a', 'b'], byAttempt: {} }, repeatedRef)).rejects.toMatchObject({
+        code: 'duplicate-id',
+      });
+
+      const idless = [{ attemptId: 'x' }];
+      writeFileSync(path, idless.map(line).join(''));
+      await expect(
+        verifySealedSegmentIndex(path, { schemaVersion: 1, ids: [], byAttempt: {} }, { ...ref, entryCount: 1, byteLength: statSync(path).size }),
+      ).rejects.toMatchObject({ code: 'invalid-entry' });
+    });
+
+    it('does not write or modify anything on refusal', async () => {
+      const { path, ref, index } = await sealed();
+      appendFileSync(path, '{"id":"d"');
+      const before = readdirSync(dir).sort();
+      const size = statSync(path).size;
+      await refuses(path, index, ref);
+      expect(readdirSync(dir).sort()).toEqual(before);
+      expect(statSync(path).size).toBe(size);
+    });
   });
 
   describe('sealed index files', () => {
