@@ -638,6 +638,47 @@ export interface DiffCheckRefusal {
 }
 
 /**
+ * Validates every element of the snapshotted results against the declared
+ * record shape and answers the first `diff-check` record. `null` when any
+ * element is malformed (the whole input is refused rather than partially
+ * trusted) or when no `diff-check` record exists.
+ */
+function findDiffCheckRecord(elements: readonly unknown[]): Record<string, unknown> | null {
+  let diff: Record<string, unknown> | null = null;
+  for (const element of elements) {
+    if (typeof element !== "object" || element === null || Array.isArray(element)) return null;
+    const record = element as Record<string, unknown>;
+    if (Object.keys(record).some((key) => DIFF_CHECK_POLLUTING_KEYS.includes(key))) return null;
+    // All four required fields present and strings.
+    if (DIFF_CHECK_REQUIRED_FIELDS.some((field) => typeof record[field] !== "string")) return null;
+    if (diff === null && record["kind"] === "diff-check") diff = record;
+  }
+  return diff;
+}
+
+/**
+ * Walks the `; `-joined entries lazily with `indexOf` so parsing stops,
+ * without materialising the rest of the detail, once ten findings are
+ * collected. Entries without a path or a rule are dropped.
+ */
+function parseDiffCheckFindings(detail: string, from: number): DiffCheckRefusalFinding[] {
+  const findings: DiffCheckRefusalFinding[] = [];
+  let start = from;
+  while (start <= detail.length && findings.length < DIFF_CHECK_REFUSAL_MAX_FINDINGS) {
+    const boundary = detail.indexOf("; ", start);
+    const end = boundary === -1 ? detail.length : boundary;
+    const entry = detail.slice(start, end);
+    start = end + 2;
+    const split = entry.lastIndexOf(" ");
+    if (split < 1) continue;
+    const rule = entry.slice(split + 1);
+    const path = decodeDiffCheckPath(entry.slice(0, split).replace(/:\d+$/, ""));
+    if (path.length > 0 && rule.length > 0) findings.push({ path, rule });
+  }
+  return findings;
+}
+
+/**
  * The refusal a failed `diff-check` gate predicate carries: up to 10 parsed
  * `{ path, rule }` findings and a typed reason code derived from the first
  * rule. Findings carry path and rule name only, never file content or a
@@ -670,21 +711,7 @@ export function diffCheckRefusalOf(
   const snap = snapshotPlainData(results, isProxy);
   if (!snap.ok || !Array.isArray(snap.value)) return null;
 
-  let diff: Record<string, unknown> | null = null;
-  for (const element of snap.value as readonly unknown[]) {
-    if (typeof element !== "object" || element === null || Array.isArray(element)) return null;
-    const record = element as Record<string, unknown>;
-    const keys = Object.keys(record);
-    if (keys.some((key) => DIFF_CHECK_POLLUTING_KEYS.includes(key))) return null;
-    // Every result must match the declared record shape: all four required
-    // fields present and strings. A record missing `name` (or any required
-    // field) or carrying a non-string one is not a valid result, and the
-    // whole input is refused rather than partially trusted.
-    if (DIFF_CHECK_REQUIRED_FIELDS.some((field) => typeof record[field] !== "string")) {
-      return null;
-    }
-    if (diff === null && record["kind"] === "diff-check") diff = record;
-  }
+  const diff = findDiffCheckRecord(snap.value as readonly unknown[]);
   if (diff === null || diff["verdict"] !== "fail") return null;
   const detail = diff["detail"];
   if (typeof detail !== "string") return null;
@@ -692,23 +719,7 @@ export function diffCheckRefusalOf(
   const prefix = DIFF_CHECK_REFUSAL_PREFIX.exec(detail);
   if (prefix === null) return null;
 
-  const findings: DiffCheckRefusalFinding[] = [];
-  // Walk the entries lazily with `indexOf` so parsing stops, without
-  // materialising the rest of the detail, once ten findings are collected.
-  let start = prefix[0].length;
-  while (start <= detail.length && findings.length < DIFF_CHECK_REFUSAL_MAX_FINDINGS) {
-    const boundary = detail.indexOf("; ", start);
-    const end = boundary === -1 ? detail.length : boundary;
-    const entry = detail.slice(start, end);
-    start = end + 2;
-    const split = entry.lastIndexOf(" ");
-    if (split < 1) continue;
-    const left = entry.slice(0, split);
-    const rule = entry.slice(split + 1);
-    const path = decodeDiffCheckPath(left.replace(/:\d+$/, ""));
-    if (path.length === 0 || rule.length === 0) continue;
-    findings.push({ path, rule });
-  }
+  const findings = parseDiffCheckFindings(detail, prefix[0].length);
   if (findings.length === 0) return null;
 
   const code = ("diff-check-" + findings[0]!.rule.toLowerCase().replace(/[^a-z0-9]/g, "-")).slice(0, 64);
