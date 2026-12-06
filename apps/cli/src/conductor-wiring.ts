@@ -179,6 +179,10 @@ function buildConductorDriver(parts: {
   >;
   /** PF2: the phantom-run guard wiring; absent in the dry-run driver, which probes no host. */
   readonly phantomGuard?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['phantomGuard'];
+  /** ORR1: the orphan capacity reservation reaper run on each completed pass; absent in the dry-run driver, which releases nothing. */
+  readonly orphanReservations?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['orphanReservations'];
+  /** ORR1: how long a pass waits for the reaper; absent uses the use case default. */
+  readonly orphanReservationsDeadlineMs?: number;
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -193,6 +197,10 @@ function buildConductorDriver(parts: {
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
     ...(parts.phantomGuard === undefined ? {} : { phantomGuard: parts.phantomGuard }),
+    ...(parts.orphanReservations === undefined ? {} : { orphanReservations: parts.orphanReservations }),
+    ...(parts.orphanReservationsDeadlineMs === undefined
+      ? {}
+      : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -418,6 +426,8 @@ export function buildLiveConductorDriver(
         worktreeExistence: execution.worktreeExistence,
         graceMinutes: policy.phantomRunGraceMinutes,
       },
+      // ORR1: the live reaper (never the dry-run one) releases reservations no attempt backs.
+      orphanReservations: conductor.reapOrphanReservations,
     }),
     passTrace,
     passRecorder,
