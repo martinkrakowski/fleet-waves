@@ -986,6 +986,13 @@ describe("diffCheckRefusalOf", () => {
     expect(parsed?.code).toBe("diff-check-rule-0");
   });
 
+  it("returns the first ten findings and never reads past the tenth entry", () => {
+    const ten = Array.from({ length: 10 }, (_, i) => `g${i}.ts r${i}`).join("; ");
+    const parsed = diffCheckRefusalOf(failing(`99 finding(s): ${ten}; ${"x; ".repeat(4000)}`));
+    expect(parsed?.findings).toHaveLength(10);
+    expect(parsed?.findings[9]).toEqual({ path: "g9.ts", rule: "r9" });
+  });
+
   it("returns null when diff-check verdict is pass, skipped, or unknown, or when no diff-check result is present", () => {
     expect(diffCheckRefusalOf(failing(VALID))).toEqual(EXPECTED_VALID);
     for (const verdict of ["pass", "skipped", "unknown"]) {

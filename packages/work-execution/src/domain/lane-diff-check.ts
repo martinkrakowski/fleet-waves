@@ -693,7 +693,14 @@ export function diffCheckRefusalOf(
   if (prefix === null) return null;
 
   const findings: DiffCheckRefusalFinding[] = [];
-  for (const entry of detail.slice(prefix[0].length).split("; ")) {
+  // Walk the entries lazily with `indexOf` so parsing stops, without
+  // materialising the rest of the detail, once ten findings are collected.
+  let start = prefix[0].length;
+  while (start <= detail.length && findings.length < DIFF_CHECK_REFUSAL_MAX_FINDINGS) {
+    const boundary = detail.indexOf("; ", start);
+    const end = boundary === -1 ? detail.length : boundary;
+    const entry = detail.slice(start, end);
+    start = end + 2;
     const split = entry.lastIndexOf(" ");
     if (split < 1) continue;
     const left = entry.slice(0, split);
@@ -701,7 +708,6 @@ export function diffCheckRefusalOf(
     const path = decodeDiffCheckPath(left.replace(/:\d+$/, ""));
     if (path.length === 0 || rule.length === 0) continue;
     findings.push({ path, rule });
-    if (findings.length >= DIFF_CHECK_REFUSAL_MAX_FINDINGS) break;
   }
   if (findings.length === 0) return null;
 
