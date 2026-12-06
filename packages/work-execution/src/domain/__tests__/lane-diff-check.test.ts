@@ -986,7 +986,7 @@ describe("diffCheckRefusalOf", () => {
     expect(parsed?.code).toBe("diff-check-rule-0");
   });
 
-  it("returns the first ten findings and never reads past the tenth entry", () => {
+  it("caps the result at the first ten findings when a long tail of entries follows", () => {
     const ten = Array.from({ length: 10 }, (_, i) => `g${i}.ts r${i}`).join("; ");
     const parsed = diffCheckRefusalOf(failing(`99 finding(s): ${ten}; ${"x; ".repeat(4000)}`));
     expect(parsed?.findings).toHaveLength(10);
