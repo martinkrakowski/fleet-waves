@@ -353,7 +353,8 @@ async function linkBackup(fs: DurableFileFs, targetPath: string, backupPath: str
  * (the write is refused when the target cannot be pinned) and removes the temp file. A failure
  * after the rename restores the pinned prior target by renaming the link back, then rethrows the
  * original error; if that restoration itself fails, `DurableWriteNotRestoredError` is thrown
- * instead and the backup link is left in place.
+ * instead and the backup link is left in place. One writer per directory is assumed: the caller
+ * serialises writes, since a restore would otherwise overwrite a concurrent writer's newer target.
  */
 export async function writeFileDurably(targetPath: string, text: string, fsDeps?: Partial<DurableFileFs>): Promise<void> {
   const fs = { ...DEFAULT_FS, ...fsDeps };

@@ -311,6 +311,23 @@ describe('segment-index', () => {
     expect(await index.listForAttempt('x', sealed, dir)).toHaveLength(1);
   });
 
+  it('revalidates a cached sealed index against a changed manifest reference', async () => {
+    const [ref] = [await sealSegment(1, [entry('old', 'x')])];
+    const index = new SegmentIndex();
+    expect(await index.isDuplicate('old', [ref as SealedSegmentRef], dir)).toBe(true);
+    const changed = { ...(ref as SealedSegmentRef), entryCount: 2 };
+    await expect(index.isDuplicate('old', [changed], dir)).rejects.toBeInstanceOf(SealedIndexUnreadableError);
+  });
+
+  it('serialises overlapping catch-ups so an entry is indexed once', async () => {
+    const active = join(dir, 'active-1.jsonl');
+    writeFileSync(active, line(entry('a', 'x')) + line(entry('b', 'x')));
+    const index = new SegmentIndex();
+    const counts = await Promise.all([index.catchUp(active, 'active-1.jsonl'), index.catchUp(active, 'active-1.jsonl')]);
+    expect(counts).toEqual([2, 0]);
+    expect(index.byAttempt.get('x')).toHaveLength(2);
+  });
+
   it('fails closed when a sealed index file is missing or unreadable', async () => {
     const sealed = [await sealSegment(1, [entry('old', 'x')]), await sealSegment(2, [entry('older', 'x')])];
     const index = new SegmentIndex();

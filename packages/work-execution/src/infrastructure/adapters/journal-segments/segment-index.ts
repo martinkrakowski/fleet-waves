@@ -190,7 +190,11 @@ function entryField(entry: unknown, key: 'id' | 'attemptId', position: number): 
   return value;
 }
 
-/** In-memory index of the active segment plus a lazy cache of the sealed segments' indexes. */
+/**
+ * In-memory index of the active segment plus a lazy cache of the sealed segments' indexes. A sealed
+ * index is trusted to describe its segment once its shape matches the manifest reference; matching
+ * its content against the segment is the sealing step's job, not this reader's.
+ */
 export class SegmentIndex {
   readonly ids = new Set<string>();
   readonly byAttempt = new Map<string, SegmentRange[]>();
@@ -198,6 +202,7 @@ export class SegmentIndex {
 
   private activeSegmentName: string | null = null;
   private readonly sealedCache = new Map<string, LoadedSealedIndex>();
+  private catchUpTail: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly fsDeps?: Partial<DurableFileFs>) {}
 
@@ -207,7 +212,14 @@ export class SegmentIndex {
    * different `activeSegmentName` (a rotation) starts the index over. On any refusal nothing is
    * indexed. Returns the number of entries newly indexed.
    */
-  async catchUp(activeSegmentPath: string, activeSegmentName: string, options?: JournalSegmentOptions): Promise<number> {
+  catchUp(activeSegmentPath: string, activeSegmentName: string, options?: JournalSegmentOptions): Promise<number> {
+    // Calls are serialised so two overlapping catch-ups never read from the same offset.
+    const run = this.catchUpTail.then(() => this.catchUpOnce(activeSegmentPath, activeSegmentName, options));
+    this.catchUpTail = run.catch(() => undefined);
+    return run;
+  }
+
+  private async catchUpOnce(activeSegmentPath: string, activeSegmentName: string, options?: JournalSegmentOptions): Promise<number> {
     if (!isSafeFileName(activeSegmentName)) {
       throw new SegmentIndexError('invalid-entry', 'active segment name is not a plain file name');
     }
@@ -294,7 +306,9 @@ export class SegmentIndex {
     if (!isSafeFileName(ref.idxFile) || !isSafeFileName(ref.file)) {
       throw new SealedIndexUnreadableError(idxPath, 'sealed segment reference is not a plain file name');
     }
-    const cached = this.sealedCache.get(idxPath);
+    // The cache entry is bound to the whole reference, so a changed manifest reference reloads and revalidates.
+    const cacheKey = JSON.stringify([idxPath, ref.file, ref.entryCount, ref.byteLength]);
+    const cached = this.sealedCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
     }
@@ -310,7 +324,7 @@ export class SegmentIndex {
       }
     }
     const loaded: LoadedSealedIndex = { index, ids: new Set(index.ids) };
-    this.sealedCache.set(idxPath, loaded);
+    this.sealedCache.set(cacheKey, loaded);
     return loaded;
   }
 }
