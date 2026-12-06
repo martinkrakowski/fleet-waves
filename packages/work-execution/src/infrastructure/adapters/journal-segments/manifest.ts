@@ -231,6 +231,15 @@ export function validateManifest(raw: unknown): ManifestValidation {
     const sealed = readPlainArray(record.sealed, 'manifest.sealed').map((ref, index) =>
       validateSealedRef(ref, `manifest.sealed[${index}]`),
     );
+    if (active !== `active-${generation}.jsonl`) {
+      return shapeFail('manifest.active is not active-<generation>.jsonl');
+    }
+    for (const ref of sealed) {
+      const match = /^sealed-(\d+)\.jsonl$/.exec(ref.file);
+      if (match === null || ref.idxFile !== `sealed-${match[1]}.idx.json`) {
+        return shapeFail('a sealed reference does not follow sealed-<n>.jsonl and sealed-<n>.idx.json');
+      }
+    }
     const seen = new Set<string>([active]);
     for (const ref of sealed) {
       for (const name of [ref.file, ref.idxFile]) {

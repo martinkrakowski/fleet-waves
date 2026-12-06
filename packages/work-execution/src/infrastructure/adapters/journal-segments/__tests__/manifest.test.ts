@@ -150,6 +150,9 @@ describe('manifest', () => {
     expect(reason(clone({ schemaVersion: 2 }))).toBe('unknown-version');
     expect(reason(clone({ generation: -1 }))).toBe('invalid');
     expect(reason(clone({ generation: 1.5 }))).toBe('invalid');
+    expect(reason(clone({ active: 'MANIFEST.json' }))).toBe('invalid');
+    expect(reason(clone({ active: 'active-9.jsonl' }))).toBe('invalid');
+    expect(reason(clone({ sealed: [{ file: 'MANIFEST.json', idxFile: 'sealed-1.idx.json', entryCount: 1, byteLength: 1 }] }))).toBe('invalid');
     expect(reason(clone({ generation: '3' }))).toBe('invalid');
     expect(reason(clone({ active: '' }))).toBe('invalid');
     expect(reason(clone({ active: '../active-3.jsonl' }))).toBe('invalid');
@@ -303,7 +306,7 @@ describe('manifest', () => {
         throw Object.assign(new Error('links not supported'), { code: 'EPERM' });
       },
     };
-    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, failing)).rejects.toThrow('links not supported');
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, failing)).rejects.toThrow('links not supported');
     expect(recorder.events).toEqual(['fsync:temp']);
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
@@ -324,7 +327,7 @@ describe('manifest', () => {
         return recorder.fs.rename!(from, to);
       },
     };
-    const failure = await writeManifest(manifestPath, { ...GOOD, generation: 4 }, failing).then(
+    const failure = await writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, failing).then(
       () => null,
       (reason: unknown) => reason,
     );
@@ -338,7 +341,7 @@ describe('manifest', () => {
     await writeManifest(manifestPath, GOOD);
     const before = readFileSync(manifestPath, 'utf8');
     const recorder = recordingFs({ failSync: 'dir', failDirNth: 1 });
-    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, recorder.fs)).rejects.toBeDefined();
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, recorder.fs)).rejects.toBeDefined();
     expect(recorder.events).toEqual(['fsync:temp', 'fsync:dir']);
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
@@ -380,7 +383,7 @@ describe('manifest', () => {
         }) as FileHandle;
       },
     };
-    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4 }, both)).rejects.toBeInstanceOf(
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, both)).rejects.toBeInstanceOf(
       DurableWriteNotRestoredError,
     );
   });
@@ -394,7 +397,7 @@ describe('manifest', () => {
         throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
       },
     };
-    await expect(writeManifest(manifestPath, { ...GOOD, generation: 9 }, failing)).rejects.toThrow('no space');
+    await expect(writeManifest(manifestPath, { ...GOOD, generation: 9, active: 'active-9.jsonl' }, failing)).rejects.toThrow('no space');
     expect(readFileSync(manifestPath, 'utf8')).toBe(before);
     expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
   });
