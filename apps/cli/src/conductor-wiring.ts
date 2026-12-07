@@ -370,9 +370,6 @@ export function buildLiveConductorDriver(
     autoMergeEnabled: conductor.autoMergeEnabled,
     // CO21: policy.conductor.premergeMode; absent or malformed resolves to 'human-gate'.
     premergeMode: policy.premergeMode,
-    // R7b: policy.conductor.escalationSeat; absent keeps a park final (the installation parse
-    // already refuses a seat whose model is a reviewer's, so no reviewer model is passed here).
-    escalationSeat: runtime.installation?.policy?.conductor?.escalationSeat ?? null,
     // GD2: the runtime's evidence archive — the fix handover reads failed
     // gate output tails from it.
     evidenceArchive: runtime.evidence.evidenceArchive,
