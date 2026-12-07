@@ -105,6 +105,7 @@ export interface InvariantSnapshotAdapterOptions {
     readonly passTimings?: InvariantProbeReader;
     readonly seatChains?: InvariantProbeReader;
     readonly worktreeGc?: InvariantProbeReader;
+    readonly activeRunsBacklog?: InvariantProbeReader;
   };
 }
 
@@ -254,7 +255,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -333,6 +334,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         passTimings,
         seatChains,
         worktreeGc,
+        activeRunsBacklog,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -347,6 +349,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('passTimings'),
         injected('seatChains'),
         injected('worktreeGc'),
+        injected('activeRunsBacklog'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -362,6 +365,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         passTimings,
         seatChains,
         worktreeGc,
+        activeRunsBacklog,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -515,6 +519,7 @@ function allUnavailable(): InvariantSnapshot {
     passTimings: UNAVAILABLE,
     seatChains: UNAVAILABLE,
     worktreeGc: UNAVAILABLE,
+    activeRunsBacklog: UNAVAILABLE,
   };
 }
 

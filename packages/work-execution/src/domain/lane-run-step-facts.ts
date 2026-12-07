@@ -13,7 +13,9 @@ import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
 import type { LaneRunKeyStep } from './lane-run-records.js';
+import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { SeatFailureOutcome } from './seat-selection.js';
@@ -64,7 +66,7 @@ export function laneRunConductEntry(
   runId: string,
   state: LaneRunStateValue,
   nowIso: string,
-  mode: ParkEscalationMode | null = null,
+  mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null = null,
 ): LaneRunJournalEntryRecord {
   return Object.freeze({
     version: LANE_RUN_JOURNAL_ENTRY_VERSION,
@@ -771,6 +773,37 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
       return false;
     }
     return states[latestFixing - 1] === 'gating';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * R7b: whether this run's journal holds the seat-escalation marker, a conduct
+ * into `fixing` whose `mode` is `escalation-seat`. The marker is written on
+ * that conduct before the unpark save, so it is the one record of an
+ * escalation a crash cannot lose. Another run's entries never count; a
+ * non-array, a sparse or accessor-backed list (`readBoundedDenseArray`), an
+ * entry that is not a plain data record (`snapshotPlainDataRecord`, which
+ * never runs a getter) or a throw reads `false`, never an escalation.
+ * O(N) in the entry count (at most `GATE_RETRY_MAX_ENTRIES`).
+ */
+export function laneRunSeatEscalated(entries: unknown, runId: unknown): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+      return false;
+    }
+    const list = readBoundedDenseArray(entries, GATE_RETRY_MAX_ENTRIES);
+    if (list === null) {
+      return false;
+    }
+    return list.array.some((slot) => {
+      const entry = snapshotPlainDataRecord(slot);
+      return (
+        entry !== null && entry.kind === 'conduct' && entry.runId === runId && entry.state === 'fixing' &&
+        entry.mode === SEAT_ESCALATION_MODE
+      );
+    });
   } catch {
     return false;
   }

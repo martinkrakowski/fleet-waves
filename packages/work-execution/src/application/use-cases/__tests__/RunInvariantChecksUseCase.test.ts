@@ -31,6 +31,7 @@ function healthySnapshot(): Record<string, unknown> {
     passTimings: [{ durationMs: 20000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 21000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }, { durationMs: 22000, slowestPhase: 'gate-poll', slowestPhaseCalls: 2 }],
     seatChains: [{ role: 'fix', steps: 1, usable: 1, unavailable: [] }],
     worktreeGc: { state: 'enabled' },
+    activeRunsBacklog: { activeRuns: 1, lastActiveRunAtIso: '2026-12-02T11:59:00.000Z', parked: 0, held: 0, queued: 0 },
   };
 }
 
@@ -84,7 +85,7 @@ describe('RunInvariantChecksUseCase', () => {
     expect(r.outcome).toBe('ok');
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(0);
-    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13']);
+    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14']);
     expect(r.results.every((x) => x.verdict === 'ok')).toBe(true);
     expect(snapshotPort.calls).toEqual([5000]);
     expect(journal.journal).toHaveLength(1);
