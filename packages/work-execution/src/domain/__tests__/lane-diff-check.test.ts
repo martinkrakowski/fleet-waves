@@ -507,6 +507,34 @@ describe("checkLaneDiff (hostile input at the boundary)", () => {
     }
   });
 
+  it("emits outside-allowed-paths for own __proto__, constructor or prototype keys under an allowed prefix", () => {
+    const exactPath = "packages/x/src/domain/foo.ts";
+    const prefixes = [exactPath];
+    expect(
+      barrelVerdict({ path: exactPath, status: "modified", addedLines: [{ line: 1, text: "ok" }] }, prefixes),
+    ).toEqual({ ok: true, findings: [] });
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const onRecord = JSON.parse(
+        `{"${key}": {"polluted": true}, "path": "${exactPath}", "status": "modified"}`,
+      ) as unknown;
+      const onItem = JSON.parse(
+        `{"path": "${exactPath}", "status": "modified", "addedLines": [{"${key}": 1, "line": 1, "text": "ok"}]}`,
+      ) as unknown;
+      const onLaterItem = {
+        path: exactPath,
+        status: "modified",
+        addedLines: [{ line: 1, text: "ok" }, { [key]: 1, line: 2, text: "ok" }],
+      };
+      for (const changed of [onRecord, onItem, onLaterItem]) {
+        expect(barrelVerdict(changed, prefixes), key).toEqual({
+          ok: false,
+          findings: [{ path: exactPath, rule: "outside-allowed-paths" }],
+        });
+      }
+    }
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
   it("still scans a valid record under a prefix (positive control)", () => {
     const exactPath = "packages/x/src/domain/foo.ts";
     expect(barrelVerdict({ path: exactPath, status: "modified" }, [exactPath])).toEqual({

@@ -523,7 +523,7 @@ interface ValidatedChangedPath {
  */
 function validateChangedPath(value: unknown): ValidatedChangedPath | null {
   const record = plainRecordOf(value);
-  if (record === null) return null;
+  if (record === null || hasForbiddenKey(record)) return null;
   const path = record["path"];
   if (typeof path !== "string") return null;
   const status = record["status"];
@@ -534,7 +534,7 @@ function validateChangedPath(value: unknown): ValidatedChangedPath | null {
     if (!Array.isArray(rawLines)) return null;
     for (const item of rawLines) {
       const entry = plainRecordOf(item);
-      if (entry === null) return null;
+      if (entry === null || hasForbiddenKey(entry)) return null;
       if (typeof entry["line"] !== "number" || typeof entry["text"] !== "string") return null;
     }
     addedLines = rawLines;
