@@ -222,6 +222,12 @@ export function readLifecycleOperationRecord(input: unknown, isProxy: IsProxy): 
     if (steps === null) {
       return INVALID_RECORD;
     }
+    // A record that claims to be completed is terminal for recovery: it may
+    // not carry a step without a result, because that would mark an
+    // unresolved external action as done.
+    if (status === 'completed' && steps.some((step) => step.result === undefined)) {
+      return INVALID_RECORD;
+    }
     if (!Object.hasOwn(fields, 'deadlineAtIso')) {
       return {
         ok: true,
@@ -266,7 +272,8 @@ export type LifecycleOperationTransitionRefusal =
   | 'step-budget-exceeded'
   | 'step-not-found'
   | 'operation-already-abandoned'
-  | 'operation-already-completed';
+  | 'operation-already-completed'
+  | 'step-pending';
 
 export type LifecycleOperationTransitionResult =
   | { readonly ok: true; readonly operation: LifecycleOperationRecord; readonly changed: boolean }
@@ -352,6 +359,11 @@ export function complete(operation: LifecycleOperationRecord): LifecycleOperatio
   }
   if (operation.status === 'abandoned') {
     return refuse('operation-already-abandoned');
+  }
+  // A completed operation is terminal for recovery: every step must carry a
+  // result, otherwise an interrupted external action would be treated as done.
+  if (operation.steps.some((step) => step.result === undefined)) {
+    return refuse('step-pending');
   }
   return { ok: true, operation: Object.freeze({ ...operation, status: 'completed' }), changed: true };
 }

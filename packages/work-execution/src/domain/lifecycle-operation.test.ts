@@ -193,6 +193,25 @@ describe('readLifecycleOperationRecord', () => {
     expect(readLifecycleOperationRecord(padded, isProxy)).toEqual({ ok: false, error: 'invalid-record' });
   });
 
+  it('refuses a completed record that carries a step without a result, and accepts the same record once resolved', () => {
+    const pending = validRecord();
+    pending.status = 'completed';
+    expect(readLifecycleOperationRecord(pending, isProxy)).toEqual({ ok: false, error: 'invalid-record' });
+
+    const resolved = validRecord();
+    resolved.status = 'completed';
+    (resolved.steps as Array<Record<string, unknown>>)[1] = {
+      name: 'wait-idle',
+      intentAtIso: LATER,
+      result: { outcome: 'skipped', recordedAtIso: LATER },
+    };
+    expect(readOk(resolved).status).toBe('completed');
+
+    const abandoned = validRecord();
+    abandoned.status = 'abandoned';
+    expect(readOk(abandoned).status).toBe('abandoned');
+  });
+
   it('stores a snapshot, so mutating the input afterwards does not change the read record', () => {
     const input = validRecord();
     const record = readOk(input);
@@ -633,10 +652,25 @@ describe('recordResult', () => {
 });
 
 describe('complete and abandon', () => {
-  it('complete moves a started operation to completed and keeps the steps', () => {
-    const started = operation({ steps: [{ name: 'a', intentAtIso: AT }] });
+  it('complete moves a started operation with only resolved steps to completed and keeps the steps', () => {
+    const started = operation({
+      steps: [{ name: 'a', intentAtIso: AT, result: { outcome: 'ok', recordedAtIso: LATER } }],
+    });
     expect(complete(started)).toEqual({ ok: true, operation: { ...started, status: 'completed' }, changed: true });
     expect(started.status).toBe('started');
+  });
+
+  it('complete refuses a started operation while a step has no result (step-pending)', () => {
+    const pending = operation({ steps: [{ name: 'a', intentAtIso: AT }] });
+    expect(complete(pending)).toEqual({ ok: false, reason: 'step-pending' });
+    expect(pending.status).toBe('started');
+    const mixed = operation({
+      steps: [
+        { name: 'a', intentAtIso: AT, result: { outcome: 'failed', recordedAtIso: LATER } },
+        { name: 'b', intentAtIso: AT },
+      ],
+    });
+    expect(complete(mixed)).toEqual({ ok: false, reason: 'step-pending' });
   });
 
   it('complete on a completed operation is a no-op and on an abandoned one is refused', () => {
