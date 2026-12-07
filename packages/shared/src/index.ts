@@ -7,13 +7,6 @@ export {
   LANE_DIFF_SECRET_PATTERNS,
 } from './secret-patterns.js';
 
-export {
-  isArrayWithArrayPrototype,
-  isPlainObjectValue,
-  ownDataProperty,
-} from './plain-data-read.js';
-export type { OwnDataProperty } from './plain-data-read.js';
-
 export type { NamedSecretPattern } from './secret-patterns.js';
 
 export type {

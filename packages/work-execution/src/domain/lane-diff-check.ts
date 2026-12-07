@@ -5,12 +5,10 @@
 // name only.
 
 import {
-  isArrayWithArrayPrototype,
-  isPlainObjectValue,
-  ownDataProperty,
+  readPlainRecord,
   snapshotPlainData,
   type IsProxy,
-  type OwnDataProperty,
+  type PlainRecordSchema,
 } from "@fleet/shared";
 
 /**
@@ -307,44 +305,57 @@ function isBarrelBodyLine(text: string): boolean {
   return !specifier.includes("//") && !specifier.split("/").includes("..");
 }
 
-const BARREL_ABSENT: unique symbol = Symbol("absent");
-const BARREL_ACCESSOR: unique symbol = Symbol("accessor");
-
-/** The one own-data read the barrel shape needs, through the boundary helper. */
-function readOwnData(target: object, key: string | number): unknown {
-  const read: OwnDataProperty = ownDataProperty(target, key);
-  if (read.kind === "absent") return BARREL_ABSENT;
-  if (read.kind === "accessor") return BARREL_ACCESSOR;
-  return read.value;
-}
-
 function hasForbiddenKey(record: object): boolean {
   return BARREL_FORBIDDEN_KEYS.some((key) => Object.prototype.hasOwnProperty.call(record, key));
 }
 
-/** Structural barrel check by direct own-data-property reads; may throw on a hostile Proxy. */
+/** Upper bounds of a decoded barrel record; a real barrel is a few dozen short lines. */
+const BARREL_MAX_LINES = 100_000;
+const BARREL_MAX_TEXT = 1_048_576;
+const BARREL_RECORD_SCHEMA: PlainRecordSchema = {
+  path: { kind: "string", maxLength: BARREL_MAX_TEXT },
+  status: { kind: "literal", values: BARREL_STATUSES },
+  isSymlink: { kind: "boolean", optional: true },
+  addedLines: {
+    kind: "array",
+    maxLength: BARREL_MAX_LINES,
+    items: {
+      kind: "record",
+      schema: {
+        line: { kind: "integer", min: 0 },
+        text: { kind: "string", maxLength: BARREL_MAX_TEXT },
+      },
+    },
+  },
+};
+
+/**
+ * Structural barrel check. The record is read once through the shared
+ * own-data reader (own data properties only, no getter run, dense arrays
+ * only, bounded); the pollution-key check and the content check use that
+ * decoded copy. May throw only when the key check meets a hostile Proxy,
+ * which the caller turns into `false`.
+ */
 function isGeneratedBarrelRecord(changed: unknown): boolean {
-  if (!isPlainObjectValue(changed) || hasForbiddenKey(changed)) return false;
-  const path = readOwnData(changed, "path");
-  if (typeof path !== "string" || path.split("/").pop() !== "index.ts") return false;
-  const status = readOwnData(changed, "status");
-  if (typeof status !== "string" || !BARREL_STATUSES.includes(status)) return false;
-  const symlink = readOwnData(changed, "isSymlink");
-  if (symlink !== BARREL_ABSENT && symlink !== false) return false;
-  // Absent `addedLines` is refused for every status, `untracked` included.
-  const lines = readOwnData(changed, "addedLines");
-  // Only a real array is indexed: an array-like object or a non-iterable is
-  // refused in O(1), before any index is read.
-  if (!isArrayWithArrayPrototype(lines)) return false;
-  const length = readOwnData(lines, "length");
-  if (typeof length !== "number" || !Number.isInteger(length) || length < 1) return false;
-  for (let index = 0; index < length; index += 1) {
-    // A hole is refused at its index, so a lying or enormous length costs nothing.
-    const item = readOwnData(lines, index);
-    if (!isPlainObjectValue(item) || hasForbiddenKey(item)) return false;
-    const text = readOwnData(item, "text");
-    if (typeof text !== "string") return false;
-    if (typeof readOwnData(item, "line") !== "number") return false;
+  if (typeof changed !== "object" || changed === null || hasForbiddenKey(changed)) return false;
+  const read = readPlainRecord(changed, BARREL_RECORD_SCHEMA);
+  if (!read.ok) return false;
+  const record = read.value as {
+    readonly path: string;
+    readonly status: string;
+    readonly isSymlink?: boolean;
+    readonly addedLines: readonly { readonly text: string }[];
+  };
+  if (record.path.split("/").pop() !== "index.ts") return false;
+  if (record.isSymlink === true) return false;
+  const lines = record.addedLines;
+  if (lines.length < 1) return false;
+  // The original items are checked for pollution keys only after the decode
+  // proved the array dense, bounded and made of plain records.
+  const original = (changed as { readonly addedLines: readonly object[] }).addedLines;
+  for (let index = 0; index < lines.length; index += 1) {
+    const text = (lines[index] as { readonly text: string }).text;
+    if (hasForbiddenKey(original[index] as object)) return false;
     if (index === 0 ? text !== BARREL_MARKER : !isBarrelBodyLine(text)) return false;
   }
   return true;
