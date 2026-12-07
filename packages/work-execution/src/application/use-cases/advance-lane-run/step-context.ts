@@ -2,6 +2,7 @@
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -465,6 +466,8 @@ export async function performPark(ctx: AdvanceStepContext,
     revision: record.revision + 1,
     // AB-TP4A: a park clears any outstanding review-transport retry.
     ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
+    // R7b2a: a re-park never carries an escalation forward; the once-per-run marker in the journal keeps it final.
+    ...(record.seatEscalation != null ? { seatEscalation: null } : {}),
   };
   const saved = await saveOrRefuse(ctx, parkedRecord, request);
   if (!saved.ok) {
@@ -765,6 +768,21 @@ export async function tryEscalatePark(
   if (!canEnterLaneRunState('parked', check.to, null, false, undefined, true)) {
     return { outcome: 'refused', reason: 'illegal-transition' };
   }
+  // R7b2a: the decision payload rides on the saved record across driver ticks. A record that
+  // would not save is refused here, before the once-per-run marker is journalled.
+  const escalated: LaneRunRecord = {
+    ...record,
+    parked: null,
+    revision: record.revision + 1,
+    // AB-TP4A: a park-exit escalation clears any outstanding review-transport retry.
+    ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
+    ...(seatEscalation
+      ? { seatEscalation: { seat: check.seat ?? '', freshSession: true as const, findings: check.findings ?? [] } }
+      : {}),
+  };
+  if (seatEscalation && (check.seat === undefined || check.freshSession !== true || !LaneRun.create(escalated, ctx.deps.isProxy).success)) {
+    return STAY_PARKED;
+  }
   const intentRefusal = await appendRunIntent(ctx, request, built.key, null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
@@ -773,13 +791,7 @@ export async function tryEscalatePark(
   if (!conducted.ok) {
     return refusedResult(conducted);
   }
-  const saved = await saveOrRefuse(ctx, {
-    ...record,
-    parked: null,
-    revision: record.revision + 1,
-    // AB-TP4A: a park-exit escalation clears any outstanding review-transport retry.
-    ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
-  }, request);
+  const saved = await saveOrRefuse(ctx, escalated, request);
   if (!saved.ok) {
     return { outcome: 'refused', reason: saved.reason };
   }

@@ -32,7 +32,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
-import { copyParkRecord, LANE_RUN_SCHEMA_VERSION } from '../../domain/lane-run-records.js';
+import { copyParkRecord, copySeatEscalation, LANE_RUN_SCHEMA_VERSION } from '../../domain/lane-run-records.js';
 import { LaneRun } from '../../domain/entities/LaneRun.js';
 import type {
   LeaseAcquireRequest,
@@ -120,6 +120,7 @@ function copy(record: LaneRunRecord): LaneRunRecord {
         reviewTransportRetry:
           record.reviewTransportRetry === null ? null : { ...record.reviewTransportRetry },
       }),
+    ...(record.seatEscalation === undefined ? {} : { seatEscalation: copySeatEscalation(record.seatEscalation) }),
     schemaVersion: LANE_RUN_STORE_VERSION_POLICY.writerVersion,
   };
 }
