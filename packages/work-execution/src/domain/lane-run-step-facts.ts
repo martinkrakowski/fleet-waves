@@ -1074,6 +1074,58 @@ export function laneRunCollectRefusalNormalized(
 }
 
 /**
+ * True when the latest final `collect` result of one attempt (its round, seat and, when both carry one,
+ * attempt ordinal) is a refusal whose reason code says the commit refusal normalized the worktree. Unlike
+ * `laneRunCollectRefusalNormalized` it stays true after later steps (such as the next round's prepare)
+ * were journalled. Pure; never throws.
+ */
+export function laneRunAttemptCollectRefusalNormalized(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  attemptId: string,
+): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+      return false;
+    }
+    if (typeof attemptId !== 'string' || attemptId.length === 0 || !Array.isArray(entries)) {
+      return false;
+    }
+    let placement: { readonly round: number; readonly seatIndex: number; readonly attemptOrdinal: number | null } | null = null;
+    for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+      if (entry.mintedId === attemptId && (parsed.step === 'prepare' || parsed.step === 'dispatch')) {
+        placement = { round: parsed.round, seatIndex: parsed.seatIndex, attemptOrdinal: parsed.attemptOrdinal };
+        break;
+      }
+    }
+    if (placement === null) {
+      return false;
+    }
+    let latest: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+        continue;
+      }
+      const parsed = parseLaneRunKey(entry.key);
+      if (
+        parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.step !== 'collect' ||
+        parsed.round !== placement.round || parsed.seatIndex !== placement.seatIndex
+      ) {
+        continue;
+      }
+      if (placement.attemptOrdinal !== null && parsed.attemptOrdinal !== null && parsed.attemptOrdinal !== placement.attemptOrdinal) {
+        continue;
+      }
+      latest = entry;
+    }
+    return latest !== null && latest.outcome === 'refused' && typeof latest.reasonCode === 'string' &&
+      NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(latest.reasonCode);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when the run's latest final `prepare` step-key result at `round` is a refusal. A refused fix-round
  * prepare leaves no attempt at that round, so the round-keyed `laneRunRefusedStep` read cannot see it
  * while the prior attempt is still `ended`. Pure; never throws.
