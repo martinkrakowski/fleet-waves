@@ -14,7 +14,7 @@
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
  * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
  */
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
@@ -182,6 +182,7 @@ export function driverUnitEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 
 const BACKLOG_MAX_RECORDS = 4096;
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
+const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
 
 function ownData(record: unknown, key: string): unknown {
   if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
@@ -203,100 +204,135 @@ function denseList(value: unknown, max: number): readonly unknown[] | null {
 interface ActiveRunsBacklogDeps {
   readonly runRepo: Pick<LaneRunRepositoryAdapter, 'list'>;
   readonly runJournal: Pick<LaneRunJournalAdapter, 'listForRun' | 'listForRuns'>;
+  readonly readJournalEntries: () => Promise<unknown>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
 }
 
-/**
- * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp, and the
- * backlog (parked runs, held work orders, queued units: a `ready` run, or a live work order with no run).
- * Own data properties only; `null` when any store or record cannot be read.
- */
-async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<{
+interface ActiveRunsBacklog {
   activeRuns: number;
   lastActiveRunAtIso: string | null;
   parked: number;
   held: number;
   queued: number;
-} | null> {
-  const runs = denseList(await deps.runRepo.list(), BACKLOG_MAX_RECORDS);
+}
+
+interface RunListing {
+  readonly runIds: string[];
+  readonly runInfo: { runId: string; parked: boolean }[];
+  readonly orderIdsWithRun: Set<string>;
+}
+
+function listRuns(value: unknown): RunListing | null {
+  const runs = denseList(value, BACKLOG_MAX_RECORDS);
   if (runs === null) return null;
-  const runIds: string[] = [];
-  const runInfo: { runId: string; parked: boolean }[] = [];
-  const orderIdsWithRun = new Set<string>();
+  const listing: RunListing = { runIds: [], runInfo: [], orderIdsWithRun: new Set<string>() };
   for (const run of runs) {
     const runId = ownData(run, 'runId');
     const workOrderId = ownData(run, 'workOrderId');
     if (typeof runId !== 'string' || runId === '' || typeof workOrderId !== 'string') return null;
     const parked = ownData(run, 'parked');
-    runIds.push(runId);
-    runInfo.push({ runId, parked: parked !== null && parked !== undefined });
-    orderIdsWithRun.add(workOrderId);
+    listing.runIds.push(runId);
+    listing.runInfo.push({ runId, parked: parked !== null && parked !== undefined });
+    listing.orderIdsWithRun.add(workOrderId);
   }
+  return listing;
+}
 
+async function readRunJournals(
+  runJournal: ActiveRunsBacklogDeps['runJournal'],
+  runIds: readonly string[],
+): Promise<ReadonlyMap<string, readonly unknown[]> | null> {
   if (runIds.length === 0) {
     // listForRuns([]) answers without touching the store; this read makes a corrupt journal reject.
-    await deps.runJournal.listForRun('');
+    await runJournal.listForRun('');
   }
-  let journals: ReadonlyMap<string, readonly unknown[]>;
-  if (typeof deps.runJournal.listForRuns === 'function') {
-    const read: unknown = await deps.runJournal.listForRuns(runIds);
+  if (typeof runJournal.listForRuns === 'function') {
+    const read: unknown = await runJournal.listForRuns(runIds);
     if (!(read instanceof Map) || !runIds.every((id) => read.has(id))) return null;
-    journals = read as ReadonlyMap<string, readonly unknown[]>;
-  } else {
-    const map = new Map<string, readonly unknown[]>();
-    for (const runId of runIds) {
-      const entries = denseList(await deps.runJournal.listForRun(runId), BACKLOG_MAX_JOURNAL_ENTRIES);
-      if (entries === null) return null;
-      map.set(runId, entries);
-    }
-    journals = map;
+    return read as ReadonlyMap<string, readonly unknown[]>;
   }
+  const map = new Map<string, readonly unknown[]>();
+  for (const runId of runIds) {
+    const entries = denseList(await runJournal.listForRun(runId), BACKLOG_MAX_JOURNAL_ENTRIES);
+    if (entries === null) return null;
+    map.set(runId, entries);
+  }
+  return map;
+}
 
+/** A run's state is its last `conduct` entry; a run with none is `ready`. `null` when an entry is malformed. */
+function journaledRunState(entries: readonly unknown[]): string | null {
+  let state = 'ready';
+  for (const entry of entries) {
+    const kind = ownData(entry, 'kind');
+    if (typeof kind !== 'string' || kind === '' || !isZonedIsoDateTime(ownData(entry, 'recordedAtIso'))) return null;
+    if (kind !== 'conduct') continue;
+    const entryState = ownData(entry, 'state');
+    if (typeof entryState !== 'string') return null;
+    state = entryState;
+  }
+  return state;
+}
+
+function countRuns(
+  runInfo: RunListing['runInfo'],
+  journals: ReadonlyMap<string, readonly unknown[]>,
+): { activeRuns: number; parked: number; queued: number } | null {
   const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
-  let activeRuns = 0;
-  let parked = 0;
-  let queued = 0;
-  let lastMs = Number.NEGATIVE_INFINITY;
-  let lastIso: string | null = null;
+  const counts = { activeRuns: 0, parked: 0, queued: 0 };
   for (const run of runInfo) {
     const entries = denseList(journals.get(run.runId), BACKLOG_MAX_JOURNAL_ENTRIES);
     if (entries === null) return null;
-    let state = 'ready';
-    for (const entry of entries) {
-      const kind = ownData(entry, 'kind');
-      const at = ownData(entry, 'recordedAtIso');
-      if (typeof kind !== 'string' || kind === '' || !isZonedIsoDateTime(at)) return null;
-      const atMs = Date.parse(at);
-      if (atMs > lastMs) {
-        lastMs = atMs;
-        lastIso = at;
-      }
-      if (kind === 'conduct') {
-        const entryState = ownData(entry, 'state');
-        if (typeof entryState !== 'string') return null;
-        state = entryState;
-      }
-    }
+    const state = journaledRunState(entries);
+    if (state === null) return null;
     if (terminal.includes(state)) continue;
-    if (run.parked || state === 'parked') parked += 1;
-    else if (state === 'ready') queued += 1;
-    else activeRuns += 1;
+    if (run.parked || state === 'parked') counts.parked += 1;
+    else if (state === 'ready') counts.queued += 1;
+    else counts.activeRuns += 1;
   }
+  return counts;
+}
 
-  const heldListed = await deps.heldOrderRepo.listHeldWorkOrders();
-  if (ownData(heldListed, 'outcome') !== 'ok') return null;
-  const heldRecords = denseList(ownData(heldListed, 'records'), BACKLOG_MAX_RECORDS);
-  if (heldRecords === null) return null;
+/** The newest `recordedAtIso` over every entry the journal holds, whether or not its run is listed. */
+function latestJournalIso(value: unknown): { iso: string | null } | null {
+  const entries = denseList(value, BACKLOG_MAX_JOURNAL_ENTRIES);
+  if (entries === null) return null;
+  let lastMs = Number.NEGATIVE_INFINITY;
+  let lastIso: string | null = null;
+  for (const entry of entries) {
+    const at = ownData(entry, 'recordedAtIso');
+    if (!isZonedIsoDateTime(at)) return null;
+    const atMs = Date.parse(at);
+    if (atMs > lastMs) {
+      lastMs = atMs;
+      lastIso = at;
+    }
+  }
+  return { iso: lastIso };
+}
+
+async function countHeld(heldOrderRepo: ActiveRunsBacklogDeps['heldOrderRepo']): Promise<number | null> {
+  const listed = await heldOrderRepo.listHeldWorkOrders();
+  if (ownData(listed, 'outcome') !== 'ok') return null;
+  const records = denseList(ownData(listed, 'records'), BACKLOG_MAX_RECORDS);
+  if (records === null) return null;
   const heldIds = new Set<string>();
-  for (const record of heldRecords) {
+  for (const record of records) {
     const id = ownData(record, 'workOrderId');
     if (typeof id !== 'string') return null;
     heldIds.add(id);
   }
+  return heldIds.size;
+}
 
-  const orders = denseList(await deps.workOrderRepo.listWorkOrdersByProject(), BACKLOG_MAX_RECORDS);
+async function countQueuedOrders(
+  workOrderRepo: ActiveRunsBacklogDeps['workOrderRepo'],
+  orderIdsWithRun: ReadonlySet<string>,
+): Promise<number | null> {
+  const orders = denseList(await workOrderRepo.listWorkOrdersByProject(), BACKLOG_MAX_RECORDS);
   if (orders === null) return null;
+  let queued = 0;
   for (const order of orders) {
     const id = ownData(order, 'id');
     const state = ownData(order, 'state');
@@ -304,7 +340,47 @@ async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<{
     if (state === 'merged' || state === 'stopped' || orderIdsWithRun.has(id)) continue;
     queued += 1;
   }
-  return { activeRuns, lastActiveRunAtIso: lastIso, parked, held: heldIds.size, queued };
+  return queued;
+}
+
+/** The whole run journal as parsed records; a missing file is an empty journal, anything unreadable throws. */
+async function readJournalFileEntries(stateDir: string): Promise<unknown> {
+  const target = join(stateDir, 'run-journal.json');
+  try {
+    if ((await stat(target)).size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
+    return JSON.parse(await readFile(target, 'utf8'));
+  } catch (error: unknown) {
+    if (typeof error === 'object' && error !== null && (error as { code?: string }).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+/**
+ * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp over
+ * every journal entry (not only the listed runs'), and the backlog (parked runs, held work orders, queued
+ * units: a `ready` run, or a live work order with no run).
+ * Own data properties only; `null` when any store or record cannot be read.
+ */
+async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
+  const listing = listRuns(await deps.runRepo.list());
+  if (listing === null) return null;
+  const journals = await readRunJournals(deps.runJournal, listing.runIds);
+  if (journals === null) return null;
+  const runCounts = countRuns(listing.runInfo, journals);
+  if (runCounts === null) return null;
+  const latest = latestJournalIso(await deps.readJournalEntries());
+  if (latest === null) return null;
+  const held = await countHeld(deps.heldOrderRepo);
+  if (held === null) return null;
+  const orders = await countQueuedOrders(deps.workOrderRepo, listing.orderIdsWithRun);
+  if (orders === null) return null;
+  return {
+    activeRuns: runCounts.activeRuns,
+    lastActiveRunAtIso: latest.iso,
+    parked: runCounts.parked,
+    held,
+    queued: runCounts.queued + orders,
+  };
 }
 
 /** Composes the real pass over read-only stores. Never takes the driver lease. */
@@ -458,11 +534,12 @@ export function composeSentinelRun(
   const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
   const heldOrderRepo = stateDir === undefined ? undefined : new HeldWorkOrderRepositoryAdapter({ stateDir });
   readers.activeRunsBacklog = async () => {
-    if (runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined) {
+    if (stateDir === undefined || runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined) {
       return unavailable;
     }
     try {
-      return (await readActiveRunsBacklog({ runRepo, runJournal, workOrderRepo, heldOrderRepo })) ?? unavailable;
+      const readJournalEntries = (): Promise<unknown> => readJournalFileEntries(stateDir);
+      return (await readActiveRunsBacklog({ runRepo, runJournal, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
     } catch {
       return unavailable;
     }

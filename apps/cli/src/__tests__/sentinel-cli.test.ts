@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -448,6 +448,63 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
     const r = await inv14(dir);
     expect(r.verdict).toBe('unknown');
     expect(r.evidence[0]).toBe('refusal:no-run-journal-timestamp');
+  });
+
+  async function seedOrphanJournalEntry(dir: string, at: string): Promise<void> {
+    entrySeq += 1;
+    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+      version: 1,
+      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+      kind: 'conduct',
+      key: null,
+      runId: 'run-01ARZ3NDEKTSV4RRFFQ69GR999',
+      recordedAtIso: at,
+      mode: null,
+      expectedRevision: null,
+      mintedId: null,
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: 'stopped',
+    } as never);
+    expect(appended.outcome).toBe('appended');
+  }
+
+  it('fails with category=held and idleMin=90 with zero runs, a held backlog and a journal whose only entry is 90 minutes old', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(90));
+    await seedHeld(dir, 'wo-held-9');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toEqual([
+      'check=active-runs-nonzero-while-backlog',
+      'category=held',
+      'idleMin=90',
+      'threshold=60',
+      'parked=0',
+      'held=1',
+      'queued=0',
+    ]);
+  });
+
+  it('is ok with idleMin=10 with zero runs, a held backlog and a journal whose latest entry is 10 minutes old', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(300));
+    await seedOrphanJournalEntry(dir, minutesAgo(10));
+    await seedHeld(dir, 'wo-held-10');
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('ok');
+    expect(r.evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
+  });
+
+  it('is unknown with refusal:probe-unavailable when run-journal.json cannot be read as a file, with zero runs and a held backlog', async () => {
+    const dir = newDir();
+    await seedHeld(dir, 'wo-held-11');
+    mkdirSync(join(dir, 'run-journal.json'));
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('unknown');
+    expect(r.evidence).toEqual(['refusal:probe-unavailable']);
   });
 
   it('is unknown with refusal:probe-unavailable when held-work-orders.json is unreadable, and leaves it untouched', async () => {
