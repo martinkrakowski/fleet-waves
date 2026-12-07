@@ -1986,6 +1986,15 @@ interface FixDispatchInput {
   readonly numberedFixes: readonly string[];
 }
 
+/** R7b: the configured escalation seat id when this fix round is the escalation round, else undefined. */
+function escalationSeatIdOf(shared: FixPrepareWired): string | undefined {
+  if (shared.gathered.facts.seatEscalated !== true) {
+    return undefined;
+  }
+  const seat = shared.ctx.deps.escalationSeat;
+  return typeof seat === 'string' && seat.trim().length > 0 ? seat.trim() : undefined;
+}
+
 /**
  * Steps 18–23: mint the fix attempt id and journal its intent, place the
  * brief package, prepare the fix attempt, save the record and append the
@@ -2028,6 +2037,13 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (briefRequest === null) {
     return refusePrepared('prepare-brief-request-incomplete');
   }
+  // R7b: the escalation round binds its fix attempt to the configured
+  // escalation seat. An escalated run whose seat is no longer configured never
+  // falls back to the round-robin seat.
+  const escalationSeatId = escalationSeatIdOf(shared);
+  if (shared.gathered.facts.seatEscalated === true && escalationSeatId === undefined) {
+    return refusePrepared('prepare-fix-refused');
+  }
   let briefResult: PrepareBriefPackageResult;
   try {
     briefResult = await shared.ports.prepareBrief.prepareBriefPackage(briefRequest);
@@ -2043,6 +2059,7 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     ...briefFixRequest,
     briefDigest: briefResult.prepared.briefDigest,
     briefPackagePath: briefResult.prepared.prosePath,
+    ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
   };
   let prepared: PrepareFixAttemptResult;
   try {

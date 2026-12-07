@@ -27,6 +27,7 @@ import {
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunResultEntry,
+  laneRunSeatEscalated,
   laneRunStopsIssued,
   laneRunTimedOut,
   planGateFailedRetry,
@@ -486,6 +487,45 @@ describe('laneRunGateFailed', () => {
     expect(
       laneRunGateFailed([entry, JSON.parse('{"__proto__": {}, "kind": "intent"}') as object], RUN_ID, HEAD),
     ).toBe(null);
+  });
+});
+
+describe('laneRunSeatEscalated', () => {
+  const conduct = (state: 'fixing' | 'parked' | 'collecting', mode: 'escalation-seat' | 'commit-pending' | null, runId = RUN_ID) =>
+    laneRunConductEntry(nextEntryId(), runId, state, NOW, mode);
+
+  it('is true only for a conduct into fixing carrying mode escalation-seat in this run', () => {
+    expect(laneRunSeatEscalated([conduct('parked', null), conduct('fixing', 'escalation-seat')], RUN_ID)).toBe(true);
+    expect(laneRunSeatEscalated([conduct('fixing', 'commit-pending')], RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([conduct('fixing', null)], RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([conduct('collecting', 'escalation-seat')], RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([conduct('fixing', 'escalation-seat', OTHER_RUN_ID)], RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([intent(keyOf({ round: 0, step: 'gate', seatIndex: 0, head12: HEAD }))], RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([], RUN_ID)).toBe(false);
+  });
+
+  it('reads a hostile input as not escalated and never throws', () => {
+    const marker = conduct('fixing', 'escalation-seat');
+    expect(laneRunSeatEscalated([marker], BAD_RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated([marker], 42)).toBe(false);
+    expect(laneRunSeatEscalated(null, RUN_ID)).toBe(false);
+    expect(laneRunSeatEscalated({ length: 1, 0: marker }, RUN_ID)).toBe(false);
+    // A null or primitive slot is no entry; the marker after them still counts. A hole refuses the whole list.
+    expect(laneRunSeatEscalated([null, 7, marker], RUN_ID)).toBe(true);
+    const holey = new Array<unknown>(2);
+    holey[1] = marker;
+    expect(laneRunSeatEscalated(holey, RUN_ID)).toBe(false);
+    // An accessor slot and an accessor field are never run.
+    let ran = 0;
+    const accessorSlot: unknown[] = [];
+    Object.defineProperty(accessorSlot, 0, { get: () => { ran += 1; return marker; }, enumerable: true });
+    expect(laneRunSeatEscalated(accessorSlot, RUN_ID)).toBe(false);
+    const accessorField = { ...marker };
+    Object.defineProperty(accessorField, 'mode', { get: () => { ran += 1; return 'escalation-seat'; }, enumerable: true });
+    expect(laneRunSeatEscalated([accessorField], RUN_ID)).toBe(false);
+    expect(ran).toBe(0);
+    const throwing = new Proxy({}, { getOwnPropertyDescriptor: () => { throw new Error('trap'); } });
+    expect(laneRunSeatEscalated([throwing], RUN_ID)).toBe(false);
   });
 });
 

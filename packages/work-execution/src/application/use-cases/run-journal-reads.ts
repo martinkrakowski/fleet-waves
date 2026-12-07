@@ -39,7 +39,7 @@ import type {
 } from '../../domain/lane-run-records.js';
 import { LANE_RUN_STOP_KEY_MODES, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunStopKeyMode, ParsedLaneRunKey } from '../../domain/lane-run-keys.js';
-import { PARK_ESCALATION_MODES } from '../../domain/park-escalation.js';
+import { PARK_ESCALATION_MODES, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import type { ParkEscalationMode } from '../../domain/park-escalation.js';
 import { LANE_RUN_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -227,7 +227,7 @@ export interface LaneRunJournalWireEntry {
   readonly runId: string | null;
   readonly recordedAtIso: string;
   readonly isWouldAct: boolean;
-  readonly mode: LaneRunStopKeyMode | ParkEscalationMode | null;
+  readonly mode: LaneRunStopKeyMode | ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null;
   readonly expectedRevision: number | null;
   readonly mintedId: string | null;
   readonly outcome: LaneRunJournalOutcome | null;
@@ -438,8 +438,9 @@ function validateJournalEntryIdentity(entry: LaneRunJournalEntryRecord): void {
 
 /**
  * A stop mode is accepted on any entry the journal already stored. The
- * escalation marker is only `commit-pending` on a conduct into `fixing`;
- * any other mode is `bad-mode` so a projection never treats it as success.
+ * escalation marker is only `commit-pending` or `escalation-seat` on a conduct
+ * into `fixing`; any other mode is `bad-mode` so a projection never treats it
+ * as success.
  */
 function journalModeAccepted(entry: LaneRunJournalEntryRecord): boolean {
   if (entry.mode === null) {
@@ -451,7 +452,7 @@ function journalModeAccepted(entry: LaneRunJournalEntryRecord): boolean {
   return (
     entry.kind === 'conduct' &&
     entry.state === 'fixing' &&
-    (PARK_ESCALATION_MODES as readonly string[]).includes(entry.mode)
+    ((PARK_ESCALATION_MODES as readonly string[]).includes(entry.mode) || entry.mode === SEAT_ESCALATION_MODE)
   );
 }
 

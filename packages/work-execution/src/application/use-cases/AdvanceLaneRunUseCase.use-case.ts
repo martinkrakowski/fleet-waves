@@ -245,6 +245,14 @@ export interface AdvanceLaneRunDependencies {
   readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
   /** U6: the 12-hex digest naming the bare mirror of the forge repository; absent → no carry. */
   readonly repositoryDigest?: string;
+  /**
+   * R7b: the seat a parked run escalates to once, in a fresh session
+   * (`policy.conductor.escalationSeat`); absent or `null` → a park never
+   * escalates to a seat and behaviour is unchanged.
+   */
+  readonly escalationSeat?: string | null;
+  /** R7b: the review model the escalation seat must differ from; absent → no comparison. */
+  readonly reviewerModel?: string | null;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */

@@ -22,6 +22,7 @@ import { readPremergeCarry } from './receipt-carry.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import { parseLaneRunKey, REQUEST_ID_PATTERN } from './lane-run-keys.js';
 import type { LaneRunStopKeyMode, ParsedLaneRunKey } from './lane-run-keys.js';
+import { PARK_ESCALATION_MODES, SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
 import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
 import type { LaneRunKeyStep } from './lane-run-records.js';
@@ -70,10 +71,10 @@ export interface LaneRunJournalEntryRecord {
   readonly recordedAtIso: string;
   /**
    * A stop intent: the mode its key names (§3.9.1).
-   * An escalation conduct into `fixing`: `commit-pending`, the once-per-run marker.
+   * An escalation conduct into `fixing`: `commit-pending` or `escalation-seat`, the once-per-run marker.
    * Every other entry: null. A mode on an intent is only a stop.
    */
-  readonly mode: LaneRunStopKeyMode | ParkEscalationMode | null;
+  readonly mode: LaneRunStopKeyMode | ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null;
   /** A stop or resume intent: the run revision the requester read (§3.8). Every other entry: null. */
   readonly expectedRevision: number | null;
   /** An intent: the id minted for its action before it runs (attempt id, review request id, question key; §3.2), or null. Other kinds: null. */
@@ -228,7 +229,7 @@ function buildJournalEntry(
     key: snapshot.key as string | null,
     runId: snapshot.runId as string | null,
     recordedAtIso: new Date(snapshot.recordedAtIso as string).toISOString(),
-    mode: snapshot.mode as LaneRunStopKeyMode | ParkEscalationMode | null,
+    mode: snapshot.mode as LaneRunStopKeyMode | ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null,
     expectedRevision: snapshot.expectedRevision as number | null,
     mintedId: snapshot.mintedId as string | null,
     outcome: snapshot.outcome as LaneRunJournalOutcome | null,
@@ -411,7 +412,11 @@ function entryModeError(
   }
   // The once-per-run escalation marker is only this conduct shape. A mode on
   // any intent is a stop, so the marker never rides an intent.
-  if (kind === 'conduct' && mode === 'commit-pending' && state === 'fixing') {
+  if (
+    kind === 'conduct' &&
+    state === 'fixing' &&
+    ((PARK_ESCALATION_MODES as readonly unknown[]).includes(mode) || mode === SEAT_ESCALATION_MODE)
+  ) {
     return null;
   }
   if (mode !== null) {
