@@ -2590,6 +2590,64 @@ function readConductorPremergeMode(
   return value;
 }
 
+const ESCALATION_SEAT_ID_MAX_LENGTH = 128;
+
+/** The optional escalation seat id: a bounded, whitespace-free, secret-free string; a value is never echoed. */
+function readConductorEscalationSeat(
+  record: JsonObject,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(record, 'escalationSeat')) {
+    return undefined;
+  }
+  const value = record.escalationSeat;
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > ESCALATION_SEAT_ID_MAX_LENGTH ||
+    /\s/u.test(value)
+  ) {
+    errors.push('policy.conductor.escalationSeat: must be a non-empty seat identifier');
+    return undefined;
+  }
+  if (containsSecretShape(value)) {
+    errors.push('policy.conductor.escalationSeat: refused');
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Refuses an escalation seat that names no declared seat, or whose model is a reviewer's model:
+ * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
+ * never echoed.
+ */
+function checkEscalationSeat(
+  escalationSeat: string,
+  seats: readonly SeatSection[] | undefined,
+  chains: ChainsSection | undefined,
+  errors: string[],
+): void {
+  const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
+  if (seat === undefined) {
+    errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
+    return;
+  }
+  const chainSeatIds = new Set<string>(
+    [...(chains?.reviewer ?? []), ...(chains?.['high-risk-reviewer'] ?? [])].map((step) => step.seatId),
+  );
+  const equalsReviewer = (seats ?? []).some(
+    (candidate) =>
+      candidate.model === seat.model &&
+      (candidate.roles.includes('reviewer') ||
+        candidate.roles.includes('high-risk-reviewer') ||
+        chainSeatIds.has(candidate.id)),
+  );
+  if (equalsReviewer) {
+    errors.push('policy.conductor.escalationSeat: escalation-seat-equals-reviewer');
+  }
+}
+
 function parseConductorRepairs(
   reaper: JsonObject,
   errors: string[],
@@ -2875,6 +2933,7 @@ function parseConductorPolicy(
     errors,
   );
   const premergeMode = readConductorPremergeMode(value, errors);
+  const escalationSeat = readConductorEscalationSeat(value, errors);
   const reaper = parseConductorReaper(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -2884,6 +2943,7 @@ function parseConductorPolicy(
     ...(stopGraceMinutes !== undefined ? { stopGraceMinutes } : {}),
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
+    ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
   };
 }
@@ -4170,6 +4230,10 @@ function parseInstallationV2(value: JsonObject): ParseResult {
   const knownSeatIds = new Set<string>((seats ?? []).map((seat) => seat.id));
   const chains = parseV2Chains(value, knownSeatIds, errors);
   const policy = parseV2Policy(value, errors, warnings);
+  const escalationSeat = policy?.conductor?.escalationSeat;
+  if (escalationSeat !== undefined) {
+    checkEscalationSeat(escalationSeat, seats, chains, errors);
+  }
   const shelf = parseV2Shelf(value, errors);
   const forge = parseV2Forge(value, errors);
   const verification = parseV2Verification(value, errors);
