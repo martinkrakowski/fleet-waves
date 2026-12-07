@@ -234,6 +234,10 @@ async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<{
     orderIdsWithRun.add(workOrderId);
   }
 
+  if (runIds.length === 0) {
+    // listForRuns([]) answers without touching the store; this read makes a corrupt journal reject.
+    await deps.runJournal.listForRun('');
+  }
   let journals: ReadonlyMap<string, readonly unknown[]>;
   if (typeof deps.runJournal.listForRuns === 'function') {
     const read: unknown = await deps.runJournal.listForRuns(runIds);
