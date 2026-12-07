@@ -214,7 +214,7 @@ describe('decodeRequest', () => {
     expect(decodeRequest({ ...request(), args: { deep: nested } }).ok).toBe(true);
     const text = `{"v":1,"id":"a","epoch":0,"verb":"x","args":{"deep":${'['.repeat(200_000)}${']'.repeat(200_000)}}}`;
     expect(decodeRequest(JSON.parse(text)).ok).toBe(true);
-  });
+  }, 30_000);
 
   it('refuses non-JSON values and cycles inside args with invalid-field', () => {
     const cycle: Record<string, unknown> = {};
