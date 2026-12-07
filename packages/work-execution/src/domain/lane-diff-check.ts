@@ -4,7 +4,14 @@
 // never reports a matched secret value — findings carry path, line and rule
 // name only.
 
-import { snapshotPlainData, type IsProxy } from "@fleet/shared";
+import {
+  isArrayWithArrayPrototype,
+  isPlainObjectValue,
+  ownDataProperty,
+  snapshotPlainData,
+  type IsProxy,
+  type OwnDataProperty,
+} from "@fleet/shared";
 
 /**
  * Status of one changed path. Non-deleted paths carry their whole scanned
@@ -303,27 +310,12 @@ function isBarrelBodyLine(text: string): boolean {
 const BARREL_ABSENT: unique symbol = Symbol("absent");
 const BARREL_ACCESSOR: unique symbol = Symbol("accessor");
 
-/**
- * Reads one own property through its descriptor. An own accessor is reported,
- * never invoked; an inherited property is absent. It throws when the target
- * is a Proxy whose trap throws, so every caller runs inside the one try/catch
- * of `isGeneratedBarrel`.
- */
-function readOwnData(
-  target: object,
-  key: string | number,
-): unknown {
-  const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  if (descriptor === undefined) return BARREL_ABSENT;
-  if (!("value" in descriptor)) return BARREL_ACCESSOR;
-  return descriptor.value;
-}
-
-/** A non-array object whose prototype is `Object.prototype` or `null`. */
-function isPlainRecord(value: unknown): value is object {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value) as unknown;
-  return prototype === Object.prototype || prototype === null;
+/** The one own-data read the barrel shape needs, through the boundary helper. */
+function readOwnData(target: object, key: string | number): unknown {
+  const read: OwnDataProperty = ownDataProperty(target, key);
+  if (read.kind === "absent") return BARREL_ABSENT;
+  if (read.kind === "accessor") return BARREL_ACCESSOR;
+  return read.value;
 }
 
 function hasForbiddenKey(record: object): boolean {
@@ -332,7 +324,7 @@ function hasForbiddenKey(record: object): boolean {
 
 /** Structural barrel check by direct own-data-property reads; may throw on a hostile Proxy. */
 function isGeneratedBarrelRecord(changed: unknown): boolean {
-  if (!isPlainRecord(changed) || hasForbiddenKey(changed)) return false;
+  if (!isPlainObjectValue(changed) || hasForbiddenKey(changed)) return false;
   const path = readOwnData(changed, "path");
   if (typeof path !== "string" || path.split("/").pop() !== "index.ts") return false;
   const status = readOwnData(changed, "status");
@@ -343,13 +335,13 @@ function isGeneratedBarrelRecord(changed: unknown): boolean {
   const lines = readOwnData(changed, "addedLines");
   // Only a real array is indexed: an array-like object or a non-iterable is
   // refused in O(1), before any index is read.
-  if (!Array.isArray(lines) || Object.getPrototypeOf(lines) !== Array.prototype) return false;
+  if (!isArrayWithArrayPrototype(lines)) return false;
   const length = readOwnData(lines, "length");
   if (typeof length !== "number" || !Number.isInteger(length) || length < 1) return false;
   for (let index = 0; index < length; index += 1) {
     // A hole is refused at its index, so a lying or enormous length costs nothing.
     const item = readOwnData(lines, index);
-    if (!isPlainRecord(item) || hasForbiddenKey(item)) return false;
+    if (!isPlainObjectValue(item) || hasForbiddenKey(item)) return false;
     const text = readOwnData(item, "text");
     if (typeof text !== "string") return false;
     if (typeof readOwnData(item, "line") !== "number") return false;
