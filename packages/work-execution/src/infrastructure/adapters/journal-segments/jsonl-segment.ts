@@ -16,7 +16,7 @@
 
 import { constants as fsConstants, promises as fsPromises } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 export type JournalSegmentErrorCode =
   | 'invalid-entry'
@@ -24,6 +24,7 @@ export type JournalSegmentErrorCode =
   | 'non-regular-file'
   | 'short-write'
   | 'invalid-offset'
+  | 'record-too-large'
   | 'malformed-json'
   | 'io-error';
 
@@ -73,6 +74,9 @@ const DEFAULT_FS: JournalSegmentFs = {
 const LINE_FEED = 0x0a;
 const SEGMENT_MODE = 0o600;
 const READ_CHUNK_BYTES = 65_536;
+
+/** The most bytes one journal record, including its line feed, may occupy when read back by range. */
+export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 
 function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
@@ -241,6 +245,92 @@ export async function readSegment(path: string, fromByte = 0, options?: JournalS
     }
     return { entries, scannedBytes: fromByte + lineStart, tornTailBytes: bytes.length - lineStart, lineByteLengths };
   });
+}
+
+/**
+ * Read exactly one complete line, `[offset, offset + length)`, as listed by a segment index. The
+ * range must start on a line boundary, end with a line feed and hold no other line feed; only
+ * those `length` bytes are read, never the whole segment. `length` above `MAX_RECORD_BYTES` is
+ * refused (`record-too-large`) before any buffer is allocated, whatever the file size claims.
+ */
+export async function readSegmentRange(
+  path: string,
+  offset: number,
+  length: number,
+  options?: JournalSegmentOptions,
+): Promise<unknown> {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0) {
+    throw new JournalSegmentError('invalid-offset', { path });
+  }
+  if (length > MAX_RECORD_BYTES) {
+    throw new JournalSegmentError('record-too-large', {
+      path,
+      message: `journal segment range of ${length} bytes exceeds the ${MAX_RECORD_BYTES} byte record limit`,
+    });
+  }
+  const fs = options?.fs ?? DEFAULT_FS;
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+  return withHandle(fs, path, flags, undefined, false, async (handle) => {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new JournalSegmentError('non-regular-file', { path });
+    }
+    if (offset + length > stat.size) {
+      throw new JournalSegmentError('invalid-offset', { path });
+    }
+    if (offset > 0 && (await byteAt(handle, offset - 1)) !== LINE_FEED) {
+      throw new JournalSegmentError('invalid-offset', { path });
+    }
+    const bytes = Buffer.alloc(length);
+    let filled = 0;
+    while (filled < length) {
+      const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
+      if (bytesRead === 0) {
+        throw new JournalSegmentError('io-error', { path, message: 'journal segment range was cut short' });
+      }
+      filled += bytesRead;
+    }
+    if (bytes[length - 1] !== LINE_FEED || bytes.subarray(0, length - 1).includes(LINE_FEED)) {
+      throw new JournalSegmentError('invalid-offset', { path });
+    }
+    try {
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length - 1)));
+    } catch (error: unknown) {
+      throw new JournalSegmentError('malformed-json', { path, cause: error });
+    }
+  });
+}
+
+function isPlainFileName(name: string): boolean {
+  return name.length > 0 && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\') && !name.includes('\0');
+}
+
+/**
+ * Materialize index ranges, in input order, from the segments in `journalDir`. Every range is
+ * validated before the first read, so a bad segment name refuses the whole call. Each range is
+ * read with `readSegmentRange`, so every refusal there applies per range.
+ */
+export async function readSegmentRanges(
+  journalDir: string,
+  ranges: readonly { readonly segment: string; readonly offset: number; readonly length: number }[],
+  options?: JournalSegmentOptions,
+): Promise<unknown[]> {
+  const planned = ranges.map((range) => {
+    // Snapshot once: the validated name is the name that is read, never a re-read of the range.
+    const { segment, offset, length } = range;
+    if (typeof segment !== 'string' || !isPlainFileName(segment)) {
+      throw new JournalSegmentError('io-error', {
+        path: journalDir,
+        message: 'journal segment range does not name a plain file',
+      });
+    }
+    return { path: join(journalDir, segment), offset, length };
+  });
+  const records: unknown[] = [];
+  for (const { path, offset, length } of planned) {
+    records.push(await readSegmentRange(path, offset, length, options));
+  }
+  return records;
 }
 
 /**

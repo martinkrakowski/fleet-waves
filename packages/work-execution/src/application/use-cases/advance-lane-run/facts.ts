@@ -533,10 +533,20 @@ export function implementerSeatOf(
   // R7b: the escalation fix round runs on the configured escalation seat and
   // on no other. A seat that is not in the plan's fix seats (or a key that is
   // no longer configured) is no seat, which parks `seat-plan-exhausted`.
-  if (state === 'fixing' && laneRunSeatEscalated(entries, record.runId)) {
-    const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-    const seatIndex = wanted === '' ? -1 : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-    return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
+  if (laneRunSeatEscalated(entries, record.runId)) {
+    // R7b2a: a failed escalation attempt never pivots to another fix seat: the
+    // park that follows is final (`seat-plan-exhausted`).
+    if (state === 'seat-failed') {
+      return { ok: false };
+    }
+    if (state === 'fixing') {
+      const configured = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
+      // The seat the decision recorded wins, but only while it is still the configured one.
+      const recorded = record.seatEscalation?.seat;
+      const wanted = recorded === undefined || recorded === configured ? configured : '';
+      const seatIndex = wanted === '' ? -1 : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
+      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
+    }
   }
   // G11a: a recorded advance for this round IS the next seat — the decider
   // never re-derives a second choice over the history. An exhausted advance
