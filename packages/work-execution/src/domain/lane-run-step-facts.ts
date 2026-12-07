@@ -13,7 +13,7 @@ import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
 import type { LaneRunKeyStep } from './lane-run-records.js';
-import type { ParkEscalationMode } from './park-escalation.js';
+import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { SeatFailureOutcome } from './seat-selection.js';
@@ -64,7 +64,7 @@ export function laneRunConductEntry(
   runId: string,
   state: LaneRunStateValue,
   nowIso: string,
-  mode: ParkEscalationMode | null = null,
+  mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null = null,
 ): LaneRunJournalEntryRecord {
   return Object.freeze({
     version: LANE_RUN_JOURNAL_ENTRY_VERSION,

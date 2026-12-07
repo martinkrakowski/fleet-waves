@@ -22,8 +22,10 @@ import { LANE_RUN_MAX_ROUND, RUN_STOP_REFUSAL_KINDS } from './lane-run-records.j
 import { LANE_RUN_STATES, LANE_RUN_TERMINAL_STATES } from './value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { ImplementerSeatRole } from './value-objects/SeatPlan.vo.js';
-import type { ParkEscalationMode, ParkEscalationStayReason } from './park-escalation.js';
-import { decideParkEscalation } from './park-escalation.js';
+import type { IsProxy } from '@fleet/shared';
+import type { ParkEscalationMode, ParkEscalationStayReason, SeatEscalationStayReason } from './park-escalation.js';
+import { SEAT_ESCALATION_MODE, decideParkEscalation, decideSeatEscalation } from './park-escalation.js';
+import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import { isPlainRecordObject } from './record-schema-version.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
@@ -550,17 +552,36 @@ export type ParkEscalationTransitionRefusal =
   | 'stop-pending'
   | 'one-way-door'
   | 'round-limit-reached'
-  | ParkEscalationStayReason;
+  | ParkEscalationStayReason
+  | SeatEscalationStayReason;
 
 export type ParkEscalationTransitionCheck =
   | {
       readonly ok: true;
       readonly to: 'fixing';
-      readonly mode: ParkEscalationMode;
+      readonly mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE;
       readonly journalReasonCode: 'park-escalated';
-      readonly journalDetail: ParkEscalationMode;
+      readonly journalDetail: ParkEscalationMode | typeof SEAT_ESCALATION_MODE;
+      /** A seat escalation only: the configured escalation seat the fix round runs on. */
+      readonly seat?: string;
+      /** A seat escalation only: the fix round starts a fresh session. */
+      readonly freshSession?: true;
+      /** A seat escalation only: the park's bounded findings handed to the seat. */
+      readonly findings?: readonly LaneRunParkFindingView[];
     }
   | { readonly ok: false; readonly reason: ParkEscalationTransitionRefusal };
+
+/** Whether `value` is a Proxy (or the detector threw, which reads the same: never touched). */
+function isProxyOrUnknown(isProxy: IsProxy, value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  try {
+    return isProxy(value) !== false;
+  } catch {
+    return true;
+  }
+}
 
 /**
  * The rule the conductor applies before it journals a `park-escalated` result
@@ -574,6 +595,21 @@ export type ParkEscalationTransitionCheck =
  * `round` is at `LANE_RUN_MAX_ROUND` is `round-limit-reached` before that
  * decision: conducting to `fixing` would re-park `blocker-after-round-2` and
  * spend the once-per-run marker. The round is read through its own descriptor.
+ *
+ * R7b: when `escalationSeat` is a string (the feature is on), a park whose
+ * round is at `LANE_RUN_MAX_ROUND` or above, or whose reason is not
+ * `fix-no-progress`, is decided by `decideSeatEscalation` (mode
+ * `escalation-seat`) after the same resume-order guards; a `fix-no-progress`
+ * park below the round cap keeps the CE1 dirty-worktree decision. An absent
+ * or `null` `escalationSeat` leaves every path above unchanged. A present
+ * `escalationSeat`, `reviewerModel` or `isProxy` key that is not the declared
+ * type (an own key set to `undefined` included) is `malformed-input`. When
+ * `isProxy` is given, a Proxy `record` or `parked` is refused
+ * (`malformed-input`, `malformed-parked-record`) before the guards read it, and
+ * a Proxy `history` is refused by `decideSeatEscalation`'s single snapshot
+ * (`malformed-history`), so no trap runs. The seat path defaults a missing
+ * detector to one that never reports a Proxy, as `decideSeatEscalation` documents.
+ *
  * Total: any throw reads as `malformed-input`; every refusal is a typed value,
  * nothing throws.
  */
@@ -584,12 +620,15 @@ export function checkParkEscalation(input: {
   readonly expectedRevision: number;
   readonly history: readonly unknown[];
   readonly dirtyWorktree?: unknown;
+  readonly escalationSeat?: string | null;
+  readonly reviewerModel?: string | null;
+  readonly isProxy?: IsProxy;
 }): ParkEscalationTransitionCheck {
   try {
     const snapshot = readPlainRecordWithOptionalKeys(
       input,
       ['record', 'state', 'stopMode', 'expectedRevision', 'history'],
-      ['dirtyWorktree'],
+      ['dirtyWorktree', 'escalationSeat', 'reviewerModel', 'isProxy'],
     );
     if (snapshot === null) {
       return { ok: false, reason: 'malformed-input' };
@@ -602,6 +641,18 @@ export function checkParkEscalation(input: {
       history: unknown;
       dirtyWorktree?: unknown;
     };
+    const { escalationSeat, reviewerModel, isProxy } = snapshot;
+    if (
+      (Object.hasOwn(snapshot, 'escalationSeat') && escalationSeat !== null && typeof escalationSeat !== 'string') ||
+      (Object.hasOwn(snapshot, 'reviewerModel') && reviewerModel !== null && typeof reviewerModel !== 'string') ||
+      (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function')
+    ) {
+      return { ok: false, reason: 'malformed-input' };
+    }
+    const proxyDetector = isProxy as IsProxy | undefined;
+    if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, record)) {
+      return { ok: false, reason: 'malformed-input' };
+    }
     if (!isPlainRecordObject(record)) {
       return { ok: false, reason: 'malformed-input' };
     }
@@ -625,6 +676,9 @@ export function checkParkEscalation(input: {
     if (state !== 'parked' || parked === null) {
       return { ok: false, reason: 'not-parked' };
     }
+    if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, parked)) {
+      return { ok: false, reason: 'malformed-parked-record' };
+    }
     const parkedReason = Object.getOwnPropertyDescriptor(parked, 'reason')?.value;
     if (parkedReason === 'stop-unconfirmed' || parkedReason === 'stop-refused') {
       return { ok: false, reason: 'stop-pending' };
@@ -632,16 +686,40 @@ export function checkParkEscalation(input: {
     if (parkedReason === 'one-way-door') {
       return { ok: false, reason: 'one-way-door' };
     }
-    // Only `fix-no-progress` escalates, so the round cap is checked only then,
-    // after the resume-order refusals and before the park decision.
-    if (parkedReason === 'fix-no-progress') {
-      const round = Object.getOwnPropertyDescriptor(record, 'round')?.value;
+    const seatConfigured = typeof escalationSeat === 'string';
+    // Only `fix-no-progress` escalates to `commit-pending`, so the round cap is
+    // checked only then, after the resume-order refusals and before the park
+    // decision. With a seat configured the round is read for every reason,
+    // because the seat decision needs it.
+    let round: unknown;
+    if (parkedReason === 'fix-no-progress' || seatConfigured) {
+      round = Object.getOwnPropertyDescriptor(record, 'round')?.value;
       if (typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
         return { ok: false, reason: 'malformed-input' };
       }
-      if (round >= LANE_RUN_MAX_ROUND) {
-        return { ok: false, reason: 'round-limit-reached' };
+    }
+    const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < LANE_RUN_MAX_ROUND;
+    if (seatConfigured && !dirtyWorktreeEscalates) {
+      const seatDecision = decideSeatEscalation(
+        { parked, history, round, escalationSeat, reviewerModel },
+        proxyDetector ?? (() => false),
+      );
+      if (seatDecision.kind === 'stay-parked') {
+        return { ok: false, reason: seatDecision.reason };
       }
+      return {
+        ok: true,
+        to: 'fixing',
+        mode: seatDecision.mode,
+        journalReasonCode: 'park-escalated',
+        journalDetail: seatDecision.mode,
+        seat: seatDecision.seat,
+        freshSession: seatDecision.freshSession,
+        findings: seatDecision.findings,
+      };
+    }
+    if (parkedReason === 'fix-no-progress' && (round as number) >= LANE_RUN_MAX_ROUND) {
+      return { ok: false, reason: 'round-limit-reached' };
     }
     const decision = decideParkEscalation(parked, history, dirtyWorktree);
     if (decision.kind === 'stay-parked') {
