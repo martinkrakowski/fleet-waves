@@ -554,6 +554,49 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     expect(reviewFailedPass).not.toBeNull();
     expect(parkPass - (reviewFailedPass as number)).toBeLessThanOrEqual(2);
   }, TEST_TIMEOUT_MS);
+
+  it('scenario 8 (GUX1b): two concurrent fixtures keep private gate job roots and both reach the owner-merge park', async () => {
+    const [first, second] = await Promise.all([
+      startFixture({ committingLane: true }),
+      startFixture({ committingLane: true }),
+    ]);
+
+    expect(first.gateJobsRoot).not.toBe(second.gateJobsRoot);
+    for (const fixture of [first, second]) {
+      const relative = path.relative(fixture.dir, fixture.gateJobsRoot);
+      expect(relative.length).toBeGreaterThan(0);
+      expect(relative.startsWith('..') || path.isAbsolute(relative)).toBe(false);
+    }
+
+    const starts = await Promise.all([first.start(1), second.start(1)]);
+    expect(starts.map((result) => result.code)).toEqual([0, 0]);
+
+    await Promise.all([
+      driveUntilParked(first, HAPPY_PATH_PASS_BUDGET),
+      driveUntilParked(second, HAPPY_PATH_PASS_BUDGET),
+    ]);
+
+    for (const fixture of [first, second]) {
+      expectCodesInOrder(await resultReasonCodesOf(fixture), [
+        'dispatch-started',
+        'collected',
+        'gate-passed',
+        'review-passed',
+        'review-passed',
+        'accepted',
+        'pr-opened',
+        'premerge-success',
+      ]);
+      const run = await runRecordOf(fixture);
+      expect(run).not.toBeNull();
+      expect(run!.parked).toMatchObject({ reason: 'owner-merge' });
+    }
+
+    await first.stop();
+    await expect(fs.access(first.dir)).rejects.toThrow();
+    await expect(fs.access(first.gateJobsRoot)).rejects.toThrow();
+    await expect(fs.access(second.gateJobsRoot)).resolves.toBeUndefined();
+  }, TEST_TIMEOUT_MS);
 });
 
 /** Every result reason code of one journal, in record order. */

@@ -142,6 +142,8 @@ export interface ConductedFixture extends E2eFixture {
   readonly bareRepo: string;
   /** Where lane worktrees are prepared (also the lane host's worktreeRoot). */
   readonly worktreeRoot: string;
+  /** This fixture's private detached gate jobs root, inside its own disposable dir. */
+  readonly gateJobsRoot: string;
   /** The accepted brief-request JSON file path. */
   readonly briefRequestPath: string;
   /** The brief request object that was written to `briefRequestPath`. */
@@ -720,6 +722,7 @@ export async function startConductedFixture(
   const e2e = await startE2eFixture();
   const dir = e2e.dir;
   const pathbin = path.join(dir, 'pathbin');
+  const gateJobsRoot = path.join(dir, 'gate-jobs');
 
   const ocmRunArgvLog = path.join(dir, 'ocm-run.argv.log');
   const ocmRunStderrLog = path.join(dir, 'ocm-run.stderr.log');
@@ -937,6 +940,7 @@ export async function startConductedFixture(
           verifyCurrentHeadSha: async () => readWorktreeHead(worktreeRoot, baseCommit),
         },
         reviewSpawn: review.reviewSpawn,
+        detachedGateJobOptions: { root: gateJobsRoot },
       });
     };
     const runtime = buildRuntime(installation);
@@ -1305,6 +1309,7 @@ export async function startConductedFixture(
       clonePath,
       bareRepo,
       worktreeRoot,
+      gateJobsRoot,
       briefRequestPath,
       briefRequest,
       runId,

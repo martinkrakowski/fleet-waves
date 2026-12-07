@@ -590,6 +590,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       // ASYNC-GATE: the conductor's gate step runs its commands as detached host jobs (it asks with
       // `allowPending`); `attempt accept` and auto-merge never do, so they stay synchronous.
       detachedGateJobs: true,
+      ...(options?.detachedGateJobOptions !== undefined
+        ? { detachedGateJobOptions: options.detachedGateJobOptions }
+        : {}),
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
