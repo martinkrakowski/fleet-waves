@@ -393,9 +393,93 @@ describe('manifest', () => {
         }) as FileHandle;
       },
     };
-    await expect(writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, both)).rejects.toBeInstanceOf(
-      DurableWriteNotRestoredError,
+    const failure = await writeManifest(manifestPath, { ...GOOD, generation: 4, active: 'active-4.jsonl' }, both).then(
+      () => null,
+      (reason: unknown) => reason,
     );
+    expect(failure).toBeInstanceOf(DurableWriteNotRestoredError);
+    // The prior manifest was already renamed back, so no backup link remains to be named.
+    expect((failure as DurableWriteNotRestoredError).backupPath).toBeUndefined();
+    expect(readFileSync(manifestPath, 'utf8')).toBe(`${JSON.stringify(GOOD)}\n`);
+    expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+  });
+
+  it('syncs the parent of every newly created directory before the temp file, rename and directory', async () => {
+    const nested = join(dir, 'a', 'b', 'MANIFEST.json');
+    const events: string[] = [];
+    const label = (path: string): string => (path.startsWith(dir) ? `dir:${path.slice(dir.length) || '/'}` : path);
+    const recording: Partial<DurableFileFs> = {
+      open: async (path, flags, mode) => {
+        const real = await fsPromises.open(path, flags, mode);
+        const kind = path.startsWith(dir) && !path.endsWith('.tmp') ? label(path) : 'temp';
+        return new Proxy(real, {
+          get(target, property) {
+            if (property === 'sync') {
+              return async () => {
+                events.push(`fsync:${kind}`);
+                return target.sync();
+              };
+            }
+            const value = Reflect.get(target, property) as unknown;
+            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        }) as FileHandle;
+      },
+      rename: async (from, to) => {
+        events.push('rename');
+        return fsPromises.rename(from, to);
+      },
+    };
+    await writeManifest(nested, GOOD, recording);
+    expect(events).toEqual(['fsync:dir:/a', 'fsync:dir:/', 'fsync:temp', 'rename', 'fsync:dir:/a/b']);
+    expect(await readManifest(nested)).toEqual({ ok: true, manifest: GOOD });
+  });
+
+  it('sweeps a stale .prior link of an earlier crash and keeps the manifest and unrelated files', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const stale = join(dir, '.MANIFEST.json.4242.0b9f6f1c-1d3e-4c7a-9a55-2f0a1f1c7e11.prior');
+    const unrelated = [join(dir, '.OTHER.json.4242.0b9f6f1c.prior'), join(dir, '.MANIFEST.json.notes.prior'), join(dir, 'MANIFEST.json.prior'), join(dir, 'MANIFEST.json.bak')];
+    writeFileSync(stale, 'stale prior');
+    for (const path of unrelated) {
+      writeFileSync(path, 'keep');
+    }
+    const next: JournalManifest = { ...GOOD, generation: 4, active: 'active-4.jsonl' };
+    await writeManifest(manifestPath, next);
+    expect(readdirSync(dir).sort()).toEqual(['.MANIFEST.json.notes.prior', '.OTHER.json.4242.0b9f6f1c.prior', 'MANIFEST.json', 'MANIFEST.json.bak', 'MANIFEST.json.prior']);
+    expect(await readManifest(manifestPath)).toEqual({ ok: true, manifest: next });
+  });
+
+  it('never rejects a durable write for a sweep failure, and leaves the new manifest on disk', async () => {
+    await writeManifest(manifestPath, GOOD);
+    const next: JournalManifest = { ...GOOD, generation: 4, active: 'active-4.jsonl' };
+    const vanished = '.MANIFEST.json.1.aaaa.prior';
+    const denied = '.MANIFEST.json.2.bbbb.prior';
+    const unlinked: string[] = [];
+    const sweeping: Partial<DurableFileFs> = {
+      readdir: async () => [vanished, denied, 'MANIFEST.json', '.OTHER.json.3.cccc.prior'],
+      unlink: async (path) => {
+        if (path.endsWith(vanished) || path.endsWith(denied)) {
+          unlinked.push(path);
+          const code = path.endsWith(vanished) ? 'ENOENT' : 'EACCES';
+          throw Object.assign(new Error(`injected ${code}`), { code });
+        }
+        return fsPromises.unlink(path);
+      },
+    };
+    await writeManifest(manifestPath, next, sweeping);
+    expect(unlinked).toEqual([join(dir, vanished), join(dir, denied)]);
+    expect(await readManifest(manifestPath)).toEqual({ ok: true, manifest: next });
+    expect(readFileSync(manifestPath, 'utf8')).toBe(`${JSON.stringify(next)}\n`);
+    expect(readdirSync(dir)).toEqual(['MANIFEST.json']);
+
+    const listing: Partial<DurableFileFs> = {
+      readdir: async () => {
+        throw Object.assign(new Error('injected EIO'), { code: 'EIO' });
+      },
+    };
+    const last: JournalManifest = { ...GOOD, generation: 5, active: 'active-5.jsonl' };
+    await writeManifest(manifestPath, last, listing);
+    expect(await readManifest(manifestPath)).toEqual({ ok: true, manifest: last });
   });
 
   it('never replaces the manifest when the temp file cannot be opened', async () => {
