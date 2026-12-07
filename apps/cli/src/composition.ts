@@ -199,6 +199,7 @@ import {
   type RunTelemetryMarkPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
+  type DetachedGateJobsOptions,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -376,6 +377,11 @@ export interface FleetCliRuntimeOptions {
    * composes the gate predicates.
    */
   readonly attemptGate?: EvaluateAttemptGatePort;
+  /**
+   * Host state root and ptrace-scope file of the conductor's detached gate jobs
+   * (tests only). Production omits it, so `DetachedGateJobs` uses its host default.
+   */
+  readonly detachedGateJobOptions?: DetachedGateJobsOptions;
   /**
    * Test-only delegate for the forge action's reviewed gh subprocess and the
    * live head read; production binds the reviewed gh subprocess and the live
