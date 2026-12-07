@@ -323,6 +323,39 @@ export function fixSeatForDispatch(
   return { kind: 'seat', seat: selection, ...(overrideVariant !== undefined ? { overrideVariant } : {}) };
 }
 
+/**
+ * R7b2a: the escalation round (the run's journal holds the escalation conduct) dispatches ONLY on
+ * the configured escalation seat, and only as a fresh session. A seat that is not the configured one
+ * (or not the one the escalation decision recorded), an attempt that carries no fix seat, or a
+ * non-null `sessionId` is refused with the fixed details `seat-not-in-plan` / `seat-not-expressible`;
+ * `dispatchAttempt` is never called. Any other round passes through unchanged. O(1).
+ */
+function escalationGuardedSeat(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  facts: LaneRunFacts,
+  latest: AttemptRecord,
+  fixSeat: FixSeatForDispatch,
+): FixSeatForDispatch {
+  if (facts.seatEscalated !== true || fixSeat.kind === 'refused') {
+    return fixSeat;
+  }
+  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
+  const recorded = record.seatEscalation?.seat;
+  if (
+    fixSeat.kind !== 'seat' ||
+    configured === '' ||
+    fixSeat.seat.seatId !== configured ||
+    (recorded !== undefined && recorded !== configured)
+  ) {
+    return { kind: 'refused', detail: 'seat-not-in-plan' };
+  }
+  if (latest.sessionId !== null) {
+    return { kind: 'refused', detail: 'seat-not-expressible' };
+  }
+  return fixSeat;
+}
+
 function isWorktreePathValid(worktreePath: unknown): worktreePath is string {
   if (typeof worktreePath !== 'string' || !worktreePath.startsWith('/') || worktreePath === '/' || worktreePath.includes('\0')) {
     return false;
@@ -718,7 +751,7 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // than the frozen assignment's, or an agent left unset where the assignment
   // sets one) never dispatches: it refuses and parks with a fixed detail,
   // never a guessed or inherited seat field.
-  const fixSeat = fixSeatForDispatch(latest, manifest);
+  const fixSeat = escalationGuardedSeat(ctx, record, facts, latest, fixSeatForDispatch(latest, manifest));
   // CO13: the endpoint stagger is asked only when this dispatch can start a
   // session (mirroring the global gate), so a refused fix seat or unreadable
   // inputs report their own refusal at once instead of waiting first.
@@ -1293,7 +1326,10 @@ async function raiseRoundAndCursor(
 ): Promise<{ record: LaneRunRecord; refusal: AdvanceLaneRunResult | null }> {
   const role = implementerRoleFor(decision.round, facts.state);
   const roundRaised = decision.round > record.round;
-  if (roundRaised || record.cursors[role] !== decision.seatIndex) {
+  // R7b2a: the escalation payload is spent once its attempt dispatches, so it is cleared here (even
+  // when the round and cursor already match) and a later re-park can never carry it forward.
+  const escalationSpent = record.seatEscalation != null;
+  if (roundRaised || record.cursors[role] !== decision.seatIndex || escalationSpent) {
     const cursors: LaneRunCursorsRecord =
       role === 'first-pass'
         ? { ...record.cursors, 'first-pass': decision.seatIndex }
@@ -1304,6 +1340,7 @@ async function raiseRoundAndCursor(
         round: roundRaised ? decision.round : record.round,
         cursors,
         revision: record.revision + 1,
+        ...(escalationSpent ? { seatEscalation: null } : {}),
       },
       request,
     );
