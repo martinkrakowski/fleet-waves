@@ -701,7 +701,7 @@ export function checkParkEscalation(input: {
     const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < LANE_RUN_MAX_ROUND;
     if (seatConfigured && !dirtyWorktreeEscalates) {
       const seatDecision = decideSeatEscalation(
-        { parked, history, round, escalationSeat, reviewerModel },
+        { parked, history, round, escalationSeat, reviewerModel: reviewerModel ?? null },
         proxyDetector ?? (() => false),
       );
       if (seatDecision.kind === 'stay-parked') {
