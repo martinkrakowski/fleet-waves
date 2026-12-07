@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
+import { LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
@@ -499,6 +499,12 @@ export interface LaneRunFacts {
   readonly gateFailed?: { readonly retry: number; readonly failedCount: number } | null;
   /** GD1: whether the latest `fixing` conduct was driven by a `gating` failure; absent reads as false. */
   readonly fixRoundGateDriven?: boolean;
+  /**
+   * R7b: the run's journal holds the seat-escalation conduct into `fixing`. The
+   * one escalation fix attempt is placed in the last round (`LANE_RUN_MAX_ROUND`)
+   * instead of parking `blocker-after-round-2`; absent reads as false.
+   */
+  readonly seatEscalated?: boolean;
   /**
    * GD1: whether the fix attempt's worktree has no uncommitted and no
    * untracked paths (a read-only `inspectWorktree`); absent reads as
@@ -1371,7 +1377,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         (attempt.phase === 'prepared' ||
           (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
           lostDispatchConduct(attempt, record.round));
-      const fixRound = raisedUnrun ? record.round : record.round + 1;
+      const fixRound = raisedUnrun ? record.round : facts.seatEscalated === true ? LANE_RUN_MAX_ROUND : record.round + 1;
       if (fixRound > 2) {
         return park('blocker-after-round-2', null);
       }

@@ -679,8 +679,12 @@ export async function dirtyWorktreeFactOf(
  * that seat instead (`checkParkEscalation` decides, with no worktree read).
  * The conduct entry into `fixing` itself carries `mode: 'escalation-seat'`, so
  * the once-per-run marker is in the journal before the save and before any
- * dispatch: a crash between them can never permit a second escalation. When
- * the key is absent every path above is unchanged.
+ * dispatch: a crash between them can never permit a second escalation. The
+ * marker is also what the next advance reads (`laneRunSeatEscalated`): it
+ * places the one escalation fix attempt in the last round and binds it to the
+ * escalation seat (`implementerSeatOf`, `PrepareFixAttemptRequest.escalationSeatId`),
+ * in a fresh attempt that never resumes the parked session. When the key is
+ * absent every path above is unchanged.
  */
 export async function tryEscalatePark(
   ctx: AdvanceStepContext,

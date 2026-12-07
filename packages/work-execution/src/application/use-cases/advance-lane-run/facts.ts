@@ -25,6 +25,7 @@ import {
   laneRunPrepareRefusedAtRound,
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
+  laneRunSeatEscalated,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
@@ -321,7 +322,8 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+    ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     roundSeatIndexes,
     attempt,
@@ -468,7 +470,8 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat),
+      ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       attempt,
       gate: laneRunGateFact(entries, record.runId, head12),
@@ -517,6 +520,7 @@ export function implementerSeatOf(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
   sameFamily?: SameModelFamily,
+  escalationSeat?: string | null,
 ): LaneRunSeatFact {
   const first = attemptRecords[0] ?? null;
   if (first === null || first.seatPlan === null || first.seatPlan === undefined) {
@@ -525,6 +529,14 @@ export function implementerSeatOf(
   const planResult = SeatPlan.create(first.seatPlan);
   if (!planResult.success || planResult.value === undefined) {
     return { ok: false };
+  }
+  // R7b: the escalation fix round runs on the configured escalation seat and
+  // on no other. A seat that is not in the plan's fix seats (or a key that is
+  // no longer configured) is no seat, which parks `seat-plan-exhausted`.
+  if (state === 'fixing' && laneRunSeatEscalated(entries, record.runId)) {
+    const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
+    const seatIndex = wanted === '' ? -1 : planResult.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
+    return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false };
   }
   // G11a: a recorded advance for this round IS the next seat — the decider
   // never re-derives a second choice over the history. An exhausted advance
