@@ -301,7 +301,7 @@ async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<{
     const id = ownData(order, 'id');
     const state = ownData(order, 'state');
     if (typeof id !== 'string' || typeof state !== 'string') return null;
-    if (state === 'merged' || state === 'stopped' || orderIdsWithRun.has(id) || heldIds.has(id)) continue;
+    if (state === 'merged' || state === 'stopped' || orderIdsWithRun.has(id)) continue;
     queued += 1;
   }
   return { activeRuns, lastActiveRunAtIso: lastIso, parked, held: heldIds.size, queued };
@@ -545,9 +545,9 @@ export function sentinelDoctorUnchangedDebounceMinutes(options: SentinelCliOptio
 /** The configured thresholds: the installation's `policy.sentinel.invariants`, or its documented defaults. */
 export function sentinelThresholds(options: SentinelCliOptions): Partial<InvariantThresholds> {
   const p = resolvedInvariantsPolicy(options);
-  const stall = envValue(options.env ?? process.env, 'FLEET_SENTINEL_STALL_MINUTES');
-  // A set-but-invalid value becomes 0, which `readThresholds` refuses (every check `unknown`), never silently the
-  // default. NaN would not do: the request and snapshot copies reject a non-finite number before the thresholds are read.
+  const stall = (options.env ?? process.env).FLEET_SENTINEL_STALL_MINUTES;
+  // A set-but-empty or invalid value becomes 0, which `readThresholds` refuses (every check `unknown`), never silently
+  // the default. NaN would not do: the request and snapshot copies reject a non-finite number before the thresholds are read.
   const stallMinutes =
     stall === undefined ? undefined : /^[0-9]{1,5}$/.test(stall) && Number(stall) >= 1 && Number(stall) <= 10_080 ? Number(stall) : 0;
   return {

@@ -400,6 +400,24 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
     expect(r.evidence).toContain('queued=1');
   });
 
+  it('counts a held work order that is also a live work order with no run in both held and queued, and it still fails the stall check', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-done-8', [{ state: 'stopped', at: minutesAgo(90) }]);
+    await seedHeld(dir, 'wo-held-8');
+    await new WorkOrderRepositoryAdapter({ stateDir: dir }).saveWorkOrder(workOrder('wo-held-8'));
+    const r = await inv14(dir);
+    expect(r.verdict).toBe('fail');
+    expect(r.evidence).toEqual([
+      'check=active-runs-nonzero-while-backlog',
+      'category=held',
+      'idleMin=90',
+      'threshold=60',
+      'parked=0',
+      'held=1',
+      'queued=1',
+    ]);
+  });
+
   it('does not count a live work order that already has a run as queued', async () => {
     const dir = newDir();
     await seedRun(dir, 'wo-owned-7', [{ state: 'stopped', at: minutesAgo(90) }]);
@@ -474,7 +492,7 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
 
   it('refuses every check as unknown with refusal:invalid-thresholds and exits 1 for a set-but-invalid FLEET_SENTINEL_STALL_MINUTES', async () => {
     const dir = newDir();
-    for (const bad of ['0', '-5', '-1', 'abc', '1.5', '10081', '60min', ' 60']) {
+    for (const bad of ['', '0', '-5', '-1', 'abc', '1.5', '10081', '60min', ' 60']) {
       const r = await inv14(dir, { FLEET_SENTINEL_STALL_MINUTES: bad });
       expect(r.code, bad).toBe(1);
       expect(r.all, bad).toHaveLength(IDS.length);
@@ -482,14 +500,13 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
     }
   });
 
-  it('sentinelThresholds omits the stall minutes when unset or empty, passes a valid integer, and passes 0 for an invalid one', () => {
+  it('sentinelThresholds omits the stall minutes only when unset, passes a valid integer, and passes 0 for an empty or invalid one', () => {
     const base = { loadInstallation: () => ({ status: 'invalid' }) as never };
     expect(sentinelThresholds({ ...base, env: {} })).not.toHaveProperty('activeRunsStallMinutes');
-    expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '' } })).not.toHaveProperty('activeRunsStallMinutes');
     expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '1' } }).activeRunsStallMinutes).toBe(1);
     expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '120' } }).activeRunsStallMinutes).toBe(120);
     expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: '10080' } }).activeRunsStallMinutes).toBe(10_080);
-    for (const bad of ['0', '-5', 'abc', '10081', '1e2', '0x10']) {
+    for (const bad of ['', '0', '-5', 'abc', '10081', '1e2', '0x10']) {
       expect(sentinelThresholds({ ...base, env: { FLEET_SENTINEL_STALL_MINUTES: bad } }).activeRunsStallMinutes, bad).toBe(0);
     }
   });
