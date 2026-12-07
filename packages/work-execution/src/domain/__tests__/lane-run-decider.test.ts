@@ -1138,6 +1138,44 @@ describe('gating state', () => {
     });
   });
 
+  it('R7b: a seat-escalated fixing run prepares its fix in round 2 on the escalation seat; unescalated it parks blocker-after-round-2', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const collected = attemptFact({ round: 2, seatIndex: 0, phase: 'collected', dispatchResult: 'started' });
+    const escalated = baseFacts({
+      state: 'fixing',
+      attempt: collected,
+      implementerSeat: { ok: true, seatIndex: 1 },
+      seatEscalated: true,
+    });
+    assertDecision(escalated, rec, decide(rec, escalated), {
+      kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/1/a4`, round: 2, seatIndex: 1, head12: null, retry: null,
+    });
+    for (const seatEscalated of [false, undefined]) {
+      const plain = baseFacts({
+        state: 'fixing',
+        attempt: collected,
+        implementerSeat: { ok: true, seatIndex: 1 },
+        ...(seatEscalated === undefined ? {} : { seatEscalated }),
+      });
+      assertDecision(plain, rec, decide(rec, plain), {
+        kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'fixing',
+      });
+    }
+  });
+
+  it('R7b: a seat-escalated fixing run with no escalation seat parks seat-plan-exhausted, never blocker-after-round-2', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ round: 2, phase: 'collected' }),
+      implementerSeat: { ok: false },
+      seatEscalated: true,
+    });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+    });
+  });
+
   // GD1: the round's single gate-failed run retries once under /retry<n+1>.
   it('GD1: a single gate-failed run retries once under /retry<n+1>', () => {
     const facts = baseFacts({
