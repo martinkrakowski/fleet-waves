@@ -624,12 +624,40 @@ function worktreeCommandArgv(
   ];
 }
 
+/**
+ * The fixed cause code of a detached gate job that never reported an exit code,
+ * read only from the typed `errorCode` and the helper's own fixed `error` strings.
+ * Any other run answers `null`; no free text is ever copied.
+ */
+function fixedNoExitCause(run: CommandRunResult): string | null {
+  if (run.error === 'gate job result is not authenticated') {
+    return 'job-unauthenticated';
+  }
+  if (run.errorCode === 'max-buffer' || run.error === 'gate job output exceeded its cap') {
+    return 'job-output-overrun';
+  }
+  if (run.error === 'gate job record is gone from the host') {
+    return 'job-lost';
+  }
+  if (run.errorCode === 'timeout' || run.error === 'gate job exceeded its deadline') {
+    return 'job-timeout';
+  }
+  if (run.error === 'gate job ended without an exit code') {
+    return 'job-died-no-exit';
+  }
+  return null;
+}
+
 function detailForCommand(
   run: CommandRunResult,
   command: GateCommand,
   coverage: CheckCoverage | undefined,
 ): string {
-  const exit = run.exitCode === null ? 'no exit code' : 'exit ' + String(run.exitCode);
+  let exit = 'exit ' + String(run.exitCode);
+  if (run.exitCode === null) {
+    const cause = fixedNoExitCause(run);
+    exit = cause === null ? 'no exit code' : 'no exit code (' + cause + ')';
+  }
   if (command.coverage === undefined) {
     return exit;
   }
