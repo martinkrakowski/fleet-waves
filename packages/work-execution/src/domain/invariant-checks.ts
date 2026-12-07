@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV13). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV14). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -29,6 +29,7 @@ export const INVARIANT_IDS = [
   "INV11",
   "INV12",
   "INV13",
+  "INV14",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -78,6 +79,8 @@ export interface InvariantThresholds {
   readonly slowPassMaxSeconds: number;
   /** INV11: how many of the most recent passes the check reads. */
   readonly slowPassWindow: number;
+  /** INV14: zero active runs for at least this many minutes while a unit is held, queued or parked fails. */
+  readonly activeRunsStallMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -95,6 +98,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   slowPassP50Seconds: 120,
   slowPassMaxSeconds: 900,
   slowPassWindow: 10,
+  activeRunsStallMinutes: 60,
 });
 
 export interface InvariantSnapshot {
@@ -171,6 +175,17 @@ export interface InvariantSnapshot {
   readonly worktreeGc: InvariantProbe<{
     readonly state: "enabled" | "disabled" | "absent" | "unreadable";
   }>;
+  /**
+   * INV14: how many runs are active, the newest journaled run timestamp, and the backlog counts
+   * (parked runs, held work orders, queued units). Counts and one ISO time only.
+   */
+  readonly activeRunsBacklog: InvariantProbe<{
+    readonly activeRuns: number;
+    readonly lastActiveRunAtIso: string | null;
+    readonly parked: number;
+    readonly held: number;
+    readonly queued: number;
+  }>;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -198,6 +213,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV11: "passTimings",
   INV12: "seatChains",
   INV13: "worktreeGc",
+  INV14: "activeRunsBacklog",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -589,6 +605,68 @@ function inv13(p: unknown): Outcome {
   return { verdict: state === "enabled" ? "ok" : "fail", evidence: [`reaper=${state}`] };
 }
 
+function inv14(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const activeRuns = own(p, "activeRuns");
+  const parked = own(p, "parked");
+  const held = own(p, "held");
+  const queued = own(p, "queued");
+  const last = own(p, "lastActiveRunAtIso");
+  if (!isNonNegInt(activeRuns) || !isNonNegInt(parked) || !isNonNegInt(held) || !isNonNegInt(queued)) {
+    return MALFORMED;
+  }
+  if (last !== null && (typeof last !== "string" || !isZonedIsoDateTime(last))) return MALFORMED;
+  if (activeRuns > 0) {
+    return {
+      verdict: "ok",
+      evidence: [`activeRuns=${activeRuns}`, `parked=${parked}`, `held=${held}`, `queued=${queued}`],
+    };
+  }
+  if (parked === 0 && held === 0 && queued === 0) {
+    return { verdict: "ok", evidence: ["activeRuns=0", "backlog=0"] };
+  }
+  if (last === null) {
+    return {
+      verdict: "unknown",
+      evidence: [
+        "refusal:no-run-journal-timestamp",
+        "activeRuns=0",
+        `parked=${parked}`,
+        `held=${held}`,
+        `queued=${queued}`,
+      ],
+    };
+  }
+  const idleMinutes = (nowMs - Date.parse(last)) / 60_000;
+  if (idleMinutes < 0) return { verdict: "unknown", evidence: ["refusal:future-run-timestamp"] };
+  const category =
+    parked > 0
+      ? "parked-awaiting-rescue"
+      : held > 0
+        ? "held"
+        : queued > 0
+          ? "queued-not-dispatched"
+          : "unknown";
+  if (idleMinutes >= t.activeRunsStallMinutes) {
+    return {
+      verdict: "fail",
+      evidence: [
+        "check=active-runs-nonzero-while-backlog",
+        `category=${category}`,
+        `idleMin=${Math.floor(idleMinutes)}`,
+        `threshold=${t.activeRunsStallMinutes}`,
+        `parked=${parked}`,
+        `held=${held}`,
+        `queued=${queued}`,
+      ],
+    };
+  }
+  return {
+    verdict: "ok",
+    evidence: ["activeRuns=0", `idleMin=${Math.floor(idleMinutes)}`, `threshold=${t.activeRunsStallMinutes}`],
+  };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -648,6 +726,7 @@ function readThresholds(raw: unknown): Thresholds | null {
   const slowPassP50Seconds = int(pick("slowPassP50Seconds"), 120, 1, 86_400);
   const slowPassMaxSeconds = int(pick("slowPassMaxSeconds"), 900, 1, 86_400);
   const slowPassWindow = int(pick("slowPassWindow"), 10, 1, 32);
+  const activeRunsStallMinutes = int(pick("activeRunsStallMinutes"), 60, 1, 10_080);
   if (
     leaseLapse === null ||
     seatMinSample === null ||
@@ -655,7 +734,8 @@ function readThresholds(raw: unknown): Thresholds | null {
     phantomGrace === null ||
     slowPassP50Seconds === null ||
     slowPassMaxSeconds === null ||
-    slowPassWindow === null
+    slowPassWindow === null ||
+    activeRunsStallMinutes === null
   ) {
     return null;
   }
@@ -692,6 +772,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     slowPassP50Seconds,
     slowPassMaxSeconds,
     slowPassWindow,
+    activeRunsStallMinutes,
   };
 }
 
@@ -772,8 +853,11 @@ export function evaluateInvariants(
           case "INV12":
             outcome = inv12(probe);
             break;
-          default:
+          case "INV13":
             outcome = inv13(probe);
+            break;
+          default:
+            outcome = inv14(probe, t, nowMs);
             break;
         }
       }
