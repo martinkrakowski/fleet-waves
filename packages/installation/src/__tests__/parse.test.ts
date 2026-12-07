@@ -259,3 +259,125 @@ describe('parseInstallation', () => {
     }
   });
 });
+
+describe('parseInstallation policy.conductor.escalationSeat (R7a)', () => {
+  const v2Base = {
+    schemaVersion: 2,
+    hosts: {
+      'lane-host': {
+        transport: 'local',
+        worktreeRoot: '/srv/fleet/worktrees',
+        roles: ['orchestrator', 'lane-runner'],
+        runner: {
+          kind: 'opencode',
+          port: 46000,
+          capabilities: {
+            networkEgressRestricted: true,
+            cpuAndMemoryLimited: true,
+            processTreeTermination: true,
+            filesystemScope: 'scoped-worktree',
+          },
+          maxLanes: 2,
+        },
+      },
+    },
+    tools: ['opencode'],
+    seats: [
+      { id: 'implementer', tool: 'opencode', model: 'example-provider/implementer-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'reviewer', tool: 'opencode', model: 'example-provider/reviewer-model', roles: ['reviewer'], costClass: 'plan-quota' },
+      { id: 'chain-reviewer', tool: 'opencode', model: 'example-provider/chain-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'high-risk', tool: 'opencode', model: 'example-provider/high-risk-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'escalation', tool: 'opencode', model: 'example-provider/escalation-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'escalation-twin', tool: 'opencode', model: 'example-provider/reviewer-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'role-reviewer', tool: 'opencode', model: 'example-provider/role-model', roles: ['reviewer'], costClass: 'plan-quota' },
+      { id: 'role-high-risk', tool: 'opencode', model: 'example-provider/role-high-risk-model', roles: ['high-risk-reviewer'], costClass: 'plan-quota' },
+      { id: 'role-twin', tool: 'opencode', model: 'example-provider/role-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'role-high-risk-twin', tool: 'opencode', model: 'example-provider/role-high-risk-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'chain-twin', tool: 'opencode', model: 'example-provider/chain-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'high-risk-twin', tool: 'opencode', model: 'example-provider/high-risk-model', roles: ['implementer'], costClass: 'plan-quota' },
+    ],
+    chains: {
+      implementer: [{ seatId: 'implementer' }],
+      reviewer: [{ seatId: 'reviewer' }, { seatId: 'chain-reviewer' }],
+      'high-risk-reviewer': [{ seatId: 'high-risk' }],
+    },
+    shelf: { provider: 'local' },
+    forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+    verification: { procedures: { gate: { command: 'yarn', args: ['test'] } } },
+  };
+
+  function withConductor(conductor: Record<string, unknown>): unknown {
+    return { ...v2Base, policy: { conductor: { enabled: true, ...conductor } } };
+  }
+
+  function errorsOf(value: unknown): readonly string[] {
+    const result = parseInstallation(value);
+    if (result.ok) {
+      throw new Error('the value must be refused');
+    }
+    return result.errors;
+  }
+
+  function conductorOf(value: unknown): Record<string, unknown> | undefined {
+    const result = parseInstallation(value);
+    if (!result.ok) {
+      throw new Error(`the fixture must parse: ${result.errors.join('; ')}`);
+    }
+    return (result.installation as { policy?: { conductor?: Record<string, unknown> } }).policy?.conductor;
+  }
+
+  it('accepts a conductor policy without an escalationSeat key and leaves the key unset', () => {
+    const conductor = conductorOf(withConductor({}));
+    expect(conductor).toEqual({ enabled: true });
+    expect(Object.hasOwn(conductor ?? {}, 'escalationSeat')).toBe(false);
+  });
+
+  it('accepts a valid escalationSeat naming a seat whose model differs from every reviewer seat and keeps it', () => {
+    expect(conductorOf(withConductor({ escalationSeat: 'escalation' }))).toEqual({
+      enabled: true,
+      escalationSeat: 'escalation',
+    });
+    // The implementer seat is not a reviewer either, so it is a legitimate escalation seat.
+    expect(conductorOf(withConductor({ escalationSeat: 'implementer' }))?.escalationSeat).toBe('implementer');
+  });
+
+  it('refuses policy.conductor.escalationSeat when invalid, unknown seat id, or equal to a reviewer model', () => {
+    const notIdentifier = ['policy.conductor.escalationSeat: must be a non-empty seat identifier'];
+    for (const escalationSeat of [7, true, null, '', ' ', 'two words', ' escalation', 'x'.repeat(129), ['escalation'], {}]) {
+      expect(errorsOf(withConductor({ escalationSeat }))).toEqual(notIdentifier);
+    }
+    // A secret-shaped value is refused without echoing it.
+    const secretShaped = ['ghp', 'a'.repeat(24)].join('_');
+    const secretErrors = errorsOf(withConductor({ escalationSeat: secretShaped }));
+    expect(secretErrors).toEqual(['policy.conductor.escalationSeat: refused']);
+    expect(secretErrors.join('\n').includes(secretShaped)).toBe(false);
+
+    // A well-formed id that names no seat, and the same id on an installation without seats.
+    expect(errorsOf(withConductor({ escalationSeat: 'no-such-seat' }))).toEqual([
+      'policy.conductor.escalationSeat: unknown-escalation-seat',
+    ]);
+    const withoutSeats = Object.fromEntries(Object.entries(v2Base).filter(([key]) => key !== 'seats' && key !== 'chains'));
+    expect(errorsOf({ ...withoutSeats, policy: { conductor: { enabled: true, escalationSeat: 'escalation' } } })).toEqual([
+      'policy.conductor.escalationSeat: unknown-escalation-seat',
+    ]);
+
+    // The seat's model equals a reviewer model: a reviewer seat itself, a seat sharing the model of
+    // a reviewer-role seat (in no chain), and seats sharing the model of a seat listed only in a reviewer chain.
+    const equalsReviewer = ['policy.conductor.escalationSeat: escalation-seat-equals-reviewer'];
+    for (const escalationSeat of [
+      'reviewer', 'escalation-twin', 'chain-reviewer', 'chain-twin', 'high-risk', 'high-risk-twin',
+      'role-reviewer', 'role-twin', 'role-high-risk', 'role-high-risk-twin',
+    ]) {
+      expect(errorsOf(withConductor({ escalationSeat }))).toEqual(equalsReviewer);
+    }
+  });
+
+  it('never echoes an unknown or invalid escalationSeat value in an error', () => {
+    const sentinel = 'SENTINEL-never-echo-me';
+    for (const escalationSeat of [sentinel, `${sentinel} two words`]) {
+      const errors = errorsOf(withConductor({ escalationSeat }));
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.includes(sentinel)).toBe(false);
+    }
+  });
+});
