@@ -136,6 +136,9 @@ interface AuthorizationCoordinates {
 
 export interface ComposeExecutionInput {
   readonly stateDir?: string;
+  /** CDR1c: the conductor's in-memory lane-run stores, passed only when `stateDir` is omitted or blank. */
+  readonly laneRunRepository?: Pick<LaneRunRepositoryAdapter, 'list'>;
+  readonly laneRunJournal?: Pick<LaneRunJournalAdapter, 'listForRun'>;
   readonly options?: FleetCliRuntimeOptions;
   readonly installationModel?: FleetInstallationModel;
   readonly runnerHost?: ExecutionRunnerHost;
@@ -703,8 +706,13 @@ export function composeExecution(input: ComposeExecutionInput) {
   const mergeRecordRepository = new MergeRecordRepositoryAdapter({ stateDir });
   // Fix prepare and dispatch only read the lane runs and their journal (a normalized collect refusal
   // excuses an ended sibling), so both stores are opened read-only.
-  const laneRunRepo = new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
-  const laneRunJournal = new LaneRunJournalAdapter({ stateDir, readOnly: true });
+  // Without a durable stateDir the conductor's in-memory stores are the only place a refusal is recorded,
+  // so they are shared; a durable stateDir always gets its own read-only adapters.
+  const inMemory = stateDir === undefined || stateDir.trim().length === 0;
+  const laneRunRepo: Pick<LaneRunRepositoryAdapter, 'list'> =
+    (inMemory ? input.laneRunRepository : undefined) ?? new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
+  const laneRunJournal: Pick<LaneRunJournalAdapter, 'listForRun'> =
+    (inMemory ? input.laneRunJournal : undefined) ?? new LaneRunJournalAdapter({ stateDir, readOnly: true });
   // PT1ca: an overlap-refused registration is kept in held-work-orders.json
   // (in memory without a stateDir) and listed by `work-order held`.
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });

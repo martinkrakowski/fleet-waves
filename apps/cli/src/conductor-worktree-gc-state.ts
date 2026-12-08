@@ -196,7 +196,16 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
             if (Object.keys(memo).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
               break;
             }
-            if (key.length > 0 && key.length <= MAX_STATE_KEY_CHARS && finite(expiry)) {
+            if (
+              key.length > 0 &&
+              key.length <= MAX_STATE_KEY_CHARS &&
+              key !== '__proto__' &&
+              key !== 'constructor' &&
+              key !== 'prototype' &&
+              typeof expiry === 'number' &&
+              Number.isSafeInteger(expiry) &&
+              expiry >= 0
+            ) {
               memo[key] = expiry;
             }
           }

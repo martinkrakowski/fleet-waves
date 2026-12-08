@@ -14,6 +14,7 @@ export type HaltState = "clear" | "halted" | "unreadable";
 export type TraceState = "none" | "recorded" | "unreadable";
 export type SessionStep = "dispatch" | "brief-check" | "code-review";
 export type AdmissionWait = "cap" | "package-overlap";
+export type StopMode = "graceful" | "force";
 
 export interface ScheduleRowView {
   readonly runId: string;
@@ -36,6 +37,9 @@ export interface ScheduleRowView {
   readonly overlapsWith: readonly string[];
   readonly slot: { readonly hostName: string; readonly slotIndex: number } | null;
   readonly admissionWait: AdmissionWait | null;
+  readonly revision: number;
+  readonly stopMode: StopMode | null;
+  readonly stopRequestedAtIso: string | null;
 }
 
 export interface ScheduleHostView {
@@ -85,9 +89,14 @@ const HALT_STATES = new Set(["clear", "halted", "unreadable"]);
 const TRACE_STATES = new Set(["none", "recorded", "unreadable"]);
 const SESSION_STEPS = new Set(["dispatch", "brief-check", "code-review"]);
 const ADMISSION_WAITS = new Set(["cap", "package-overlap"]);
+const STOP_MODES = new Set(["graceful", "force"]);
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }
 
 function isNullableBoolean(value: unknown): value is boolean | null {
@@ -229,12 +238,43 @@ function parseAdmissionWait(
   return admissionWait as AdmissionWait | null;
 }
 
+function parseStopMode(value: unknown): StopMode | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "string" && STOP_MODES.has(value)) {
+    return value as StopMode;
+  }
+  return undefined;
+}
+
+function parseStopFields(value: Record<string, unknown>): {
+  revision: number;
+  stopMode: StopMode | null;
+  stopRequestedAtIso: string | null;
+} | null {
+  const stopMode = parseStopMode(value.stopMode);
+  const stopRequestedAtIso = parseNullableString(value.stopRequestedAtIso);
+  if (
+    !isPositiveInteger(value.revision) ||
+    stopMode === undefined ||
+    stopRequestedAtIso === undefined
+  ) {
+    return null;
+  }
+  return { revision: value.revision, stopMode, stopRequestedAtIso };
+}
+
 function parseRow(value: unknown): ScheduleRowView | null {
   if (!isRecord(value)) {
     return null;
   }
   const base = parseRowBase(value);
   if (base === null) {
+    return null;
+  }
+  const stop = parseStopFields(value);
+  if (stop === null) {
     return null;
   }
   const pendingStep = parsePendingStep(value.pendingStep);
@@ -282,6 +322,9 @@ function parseRow(value: unknown): ScheduleRowView | null {
     overlapsWith,
     slot,
     admissionWait,
+    revision: stop.revision,
+    stopMode: stop.stopMode,
+    stopRequestedAtIso: stop.stopRequestedAtIso,
   };
 }
 
