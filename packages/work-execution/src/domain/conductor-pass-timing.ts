@@ -51,19 +51,26 @@ function isPhase(value: unknown): value is ConductorPassPhase {
   return typeof value === 'string' && (CONDUCTOR_PASS_PHASES as readonly string[]).includes(value);
 }
 
-/** Reads a remote-call duration summary; anything unreadable is undefined. */
+/**
+ * Reads a remote-call duration summary. Every field must already be a count
+ * (a number, never coerced from another type); anything else is undefined.
+ */
 function readRemoteCallMs(value: unknown): RemoteCallDurationSummary | undefined {
   if (!isPlainRecordObject(value)) {
     return undefined;
   }
   const record: Record<string, unknown> = value;
-  const sumMs = Math.round(record.sumMs as number);
-  const p50Ms = Math.round(record.p50Ms as number);
-  const maxMs = Math.round(record.maxMs as number);
+  const { sumMs, p50Ms, maxMs } = record;
   if (!isCount(sumMs) || !isCount(p50Ms) || !isCount(maxMs)) {
     return undefined;
   }
   return { sumMs, p50Ms, maxMs };
+}
+
+/** Rounds each field of a live summary (numbers only), then validates it as a stored one. */
+function roundedRemoteCallMs(value: RemoteCallDurationSummary): RemoteCallDurationSummary | undefined {
+  const round = (n: unknown): unknown => (typeof n === 'number' ? Math.round(n) : n);
+  return readRemoteCallMs({ sumMs: round(value.sumMs), p50Ms: round(value.p50Ms), maxMs: round(value.maxMs) });
 }
 
 /**
@@ -94,7 +101,7 @@ export function conductorPassTimingOf(
       if (!isCount(ms) || !isCount(calls)) {
         return null;
       }
-      const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : readRemoteCallMs(reading.remoteCallMs);
+      const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
       accounted += ms;
       phases.push({ phase, ms, remoteCalls: calls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }

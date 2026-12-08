@@ -111,6 +111,8 @@ describe('readConductorPassTiming', () => {
     ['a missing field (no p50Ms)', { sumMs: 1, maxMs: 2 }],
     ['a negative sumMs', { sumMs: -1, p50Ms: 1, maxMs: 2 }],
     ['an over-cap sumMs', { sumMs: 1_000_000_001, p50Ms: 1, maxMs: 2 }],
+    ['a fractional p50Ms', { sumMs: 1, p50Ms: 1.5, maxMs: 2 }],
+    ['a numeric string maxMs', { sumMs: 1, p50Ms: 1, maxMs: '2' }],
   ])('drops only remoteCallMs when it is %s, keeping the phase and record', (_name, badRemoteCallMs) => {
     const stored = JSON.parse(JSON.stringify(good)) as { phases: Array<Record<string, unknown>> };
     const probe = stored.phases.find((p) => p.phase === 'remote-probe')!;
