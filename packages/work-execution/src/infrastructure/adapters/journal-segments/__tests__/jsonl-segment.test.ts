@@ -148,6 +148,43 @@ describe('jsonl-segment', () => {
     expect(() => statSync(segment)).toThrow();
   });
 
+  it('refuses a serialized record exceeding MAX_RECORD_BYTES before opening or writing anything', async () => {
+    const spy = spyFs();
+    const overhead = Buffer.byteLength(`${JSON.stringify({ t: '' })}\n`, 'utf8');
+    const entry = { t: 'x'.repeat(MAX_RECORD_BYTES + 1 - overhead) };
+    expect(Buffer.byteLength(`${JSON.stringify(entry)}\n`, 'utf8')).toBe(MAX_RECORD_BYTES + 1);
+    const error = await expectCode(appendLine(segment, entry, { fs: spy.fs }), 'record-too-large');
+    expect(error.path).toBe(segment);
+    expect(spy.calls.open).toBe(0);
+    expect(() => statSync(segment)).toThrow();
+
+    await appendLine(segment, { n: 1 });
+    await expectCode(appendLine(segment, entry, { fs: spy.fs }), 'record-too-large');
+    expect(spy.calls.open).toBe(0);
+    expect(readFileSync(segment, 'utf8')).toBe('{"n":1}\n');
+  });
+
+  it('counts multi-byte UTF-8 in bytes rather than characters when enforcing MAX_RECORD_BYTES', async () => {
+    const spy = spyFs();
+    const entry = { t: 'é'.repeat(MAX_RECORD_BYTES / 2) };
+    const serialized = JSON.stringify(entry);
+    expect(serialized.length).toBeLessThanOrEqual(MAX_RECORD_BYTES);
+    expect(Buffer.byteLength(`${serialized}\n`, 'utf8')).toBeGreaterThan(MAX_RECORD_BYTES);
+    const error = await expectCode(appendLine(segment, entry, { fs: spy.fs }), 'record-too-large');
+    expect(error.path).toBe(segment);
+    expect(spy.calls.open).toBe(0);
+    expect(() => statSync(segment)).toThrow();
+  });
+
+  it('accepts a record of exactly MAX_RECORD_BYTES and reads it back via readSegmentRange', async () => {
+    const overhead = Buffer.byteLength(`${JSON.stringify({ t: '' })}\n`, 'utf8');
+    const entry = { t: 'x'.repeat(MAX_RECORD_BYTES - overhead) };
+    expect(Buffer.byteLength(`${JSON.stringify(entry)}\n`, 'utf8')).toBe(MAX_RECORD_BYTES);
+    await appendLine(segment, entry);
+    expect(statSync(segment).size).toBe(MAX_RECORD_BYTES);
+    expect(await readSegmentRange(segment, 0, MAX_RECORD_BYTES)).toEqual(entry);
+  });
+
   it('refuses symlinked segment and directory paths', async () => {
     const target = join(dir, 'target.jsonl');
     writeFileSync(target, '{"a":1}\n');
