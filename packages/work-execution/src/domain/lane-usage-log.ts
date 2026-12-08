@@ -7,7 +7,13 @@
  * control characters; every reader refuses instead of throwing.
  */
 
-import { billingOf, containsSecretShape, type SeatBilling } from '@fleet/shared';
+import {
+  billingOf,
+  containsSecretShape,
+  snapshotPlainData,
+  type IsProxy,
+  type SeatBilling,
+} from '@fleet/shared';
 
 import type {
   AttemptKind,
@@ -420,6 +426,44 @@ export function parseLaneUsageLogRow(value: unknown): LaneUsageLogRow | null {
   } catch {
     return null;
   }
+}
+
+export type AcceptUsageRowRefusalReason = 'sandbox-posted' | 'invalid-input' | 'invalid-row';
+
+export type AcceptUsageRowResult =
+  | { readonly ok: true; readonly row: LaneUsageLogRow }
+  | { readonly ok: false; readonly reason: AcceptUsageRowRefusalReason };
+
+/**
+ * Accept one usage-row submission only when the host minted it. The untrusted
+ * input is snapshotted once through `snapshotPlainData` (every later read uses
+ * the snapshot), must be exactly `{ row, source }` in any key order, and its
+ * `source` is decided before `row` is looked at: `'attempt'` is sandbox-posted
+ * usage and is refused as such, anything but `'host'` is invalid input. The
+ * row is then re-minted through `parseLaneUsageLogRow`, so the result is a
+ * fresh object, never the caller's. Refuses with a typed result and never
+ * throws.
+ */
+export function acceptUsageRow(input: unknown, isProxy: IsProxy): AcceptUsageRowResult {
+  const snap = snapshotPlainData(input, isProxy);
+  if (!snap.ok) {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  const wrapper = readExactPlainRecord(snap.value, ['row', 'source']);
+  if (wrapper === null) {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  if (wrapper.source === 'attempt') {
+    return { ok: false, reason: 'sandbox-posted' };
+  }
+  if (wrapper.source !== 'host') {
+    return { ok: false, reason: 'invalid-input' };
+  }
+  const parsed = parseLaneUsageLogRow(wrapper.row);
+  if (parsed === null) {
+    return { ok: false, reason: 'invalid-row' };
+  }
+  return { ok: true, row: parsed };
 }
 
 /** The store's header line: the schema version alone. */
