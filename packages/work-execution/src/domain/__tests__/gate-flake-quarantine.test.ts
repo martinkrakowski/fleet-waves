@@ -1,0 +1,242 @@
+import { types } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  GATE_FLAKE_QUARANTINE_FILES,
+  GATE_FLAKE_QUARANTINE_MANIFEST,
+  GATE_FLAKE_QUARANTINE_SCHEMA_VERSION,
+  isQuarantinedGateFailure,
+} from '../gate-flake-quarantine.js';
+
+const isProxy = types.isProxy;
+
+const SETUP_ROUTES = 'apps/api/test/setup-routes.test.ts';
+
+const NINE_FILES = [
+  'apps/api/test/setup-routes.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/gate-receipt-reuse-adapter.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/WorktreeProbeBatch.test.ts',
+  'apps/cli/src/__tests__/conductor-driver-crash-resume.test.ts',
+  'packages/work-execution/test/LaneDiffCommitRange.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts',
+  'apps/cli/src/__tests__/conductor-reap.test.ts',
+] as const;
+
+describe('gate flake quarantine list', () => {
+  it('is schema version 1 and lists exactly the nine known files, each once', () => {
+    expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
+    expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
+    expect([...GATE_FLAKE_QUARANTINE_FILES].sort()).toEqual([...NINE_FILES].sort());
+    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(9);
+    expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
+  });
+
+  it('records the finding ids that name a file', () => {
+    const findings = Object.fromEntries(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => [e.path, e.finding]));
+    expect(findings[SETUP_ROUTES]).toBe('F230');
+    expect(findings[NINE_FILES[1]]).toBe('F231');
+    expect(findings[NINE_FILES[2]]).toBe('F235');
+    expect(findings[NINE_FILES[3]]).toBeNull();
+  });
+
+  it('is frozen at every level so a caller cannot extend it', () => {
+    expect(Object.isFrozen(GATE_FLAKE_QUARANTINE_MANIFEST)).toBe(true);
+    expect(Object.isFrozen(GATE_FLAKE_QUARANTINE_MANIFEST.entries)).toBe(true);
+    expect(Object.isFrozen(GATE_FLAKE_QUARANTINE_FILES)).toBe(true);
+    for (const e of GATE_FLAKE_QUARANTINE_MANIFEST.entries) {
+      expect(Object.isFrozen(e)).toBe(true);
+    }
+    expect(() => (GATE_FLAKE_QUARANTINE_FILES as string[]).push('apps/x.test.ts')).toThrow(TypeError);
+    expect(isQuarantinedGateFailure('apps/x.test.ts', isProxy)).toBe(false);
+  });
+});
+
+describe('isQuarantinedGateFailure', () => {
+  it.each(NINE_FILES)('matches the quarantined file %s', (file) => {
+    expect(isQuarantinedGateFailure(file, isProxy)).toBe(true);
+  });
+
+  it('matches without an injected detector for a plain string', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES)).toBe(true);
+  });
+
+  it('matches normalized ./ and duplicate-slash forms of every quarantined file', () => {
+    for (const file of NINE_FILES) {
+      expect(isQuarantinedGateFailure(`./${file}`, isProxy)).toBe(true);
+      expect(isQuarantinedGateFailure(`././${file}`, isProxy)).toBe(true);
+      expect(isQuarantinedGateFailure(file.replace(/\//g, '//'), isProxy)).toBe(true);
+    }
+    expect(isQuarantinedGateFailure('./apps/api//test/setup-routes.test.ts', isProxy)).toBe(true);
+  });
+
+  it('does not match unrelated test files', () => {
+    for (const file of [
+      'apps/api/test/other.test.ts',
+      'packages/work-execution/src/domain/__tests__/gate-flake-quarantine.test.ts',
+      'packages/work-execution/src/domain/__tests__/gate-receipt-key.test.ts',
+      'apps/cli/src/__tests__/conductor-halt.test.ts',
+      'packages/work-execution/test/LaneDiffCommit.test.ts',
+    ]) {
+      expect(isQuarantinedGateFailure(file, isProxy)).toBe(false);
+    }
+  });
+
+  it('refuses null, undefined, and non-string inputs as false', () => {
+    for (const input of [null, undefined, 0, 1, 42, true, false, Symbol('x'), 10n, () => SETUP_ROUTES]) {
+      expect(isQuarantinedGateFailure(input, isProxy)).toBe(false);
+    }
+    expect(isQuarantinedGateFailure(undefined)).toBe(false);
+    expect(isQuarantinedGateFailure(null)).toBe(false);
+  });
+
+  it('refuses a quarantined path wrapped in an array, record, or String object', () => {
+    expect(isQuarantinedGateFailure([SETUP_ROUTES], isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(new Set([SETUP_ROUTES]), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure({ path: SETUP_ROUTES }, isProxy)).toBe(false);
+    // eslint-disable-next-line no-new-wrappers -- the wrapper object is the hostile input under test
+    expect(isQuarantinedGateFailure(new String(SETUP_ROUTES), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure({ toString: () => SETUP_ROUTES }, isProxy)).toBe(false);
+  });
+
+  it('refuses Proxy, throwing getter, sparse array, enormous array-like, and prototype-polluting keys without invoking traps', () => {
+    const trapCalls: string[] = [];
+    const record = (name: string) => () => {
+      trapCalls.push(name);
+      return undefined;
+    };
+    const trapped = new Proxy([SETUP_ROUTES], {
+      get: record('get'),
+      has: record('has') as never,
+      ownKeys: record('ownKeys') as never,
+      getOwnPropertyDescriptor: record('getOwnPropertyDescriptor') as never,
+      getPrototypeOf: record('getPrototypeOf') as never,
+    });
+    expect(isQuarantinedGateFailure(trapped, isProxy)).toBe(false);
+    const stringProxy = new Proxy({ path: SETUP_ROUTES }, { get: record('get') });
+    expect(isQuarantinedGateFailure(stringProxy, isProxy)).toBe(false);
+    // With no detector injected an object is refused outright, still untouched.
+    expect(isQuarantinedGateFailure(trapped)).toBe(false);
+    expect(trapCalls).toEqual([]);
+
+    let getterRuns = 0;
+    const hostile = {
+      get path(): string {
+        getterRuns += 1;
+        throw new Error('getter ran');
+      },
+    };
+    expect(isQuarantinedGateFailure(hostile, isProxy)).toBe(false);
+    const arrayWithGetter: string[] = [];
+    Object.defineProperty(arrayWithGetter, 0, {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        return SETUP_ROUTES;
+      },
+    });
+    expect(isQuarantinedGateFailure(arrayWithGetter, isProxy)).toBe(false);
+    expect(getterRuns).toBe(0);
+
+    // eslint-disable-next-line no-sparse-arrays -- the hole is the hostile input under test
+    expect(isQuarantinedGateFailure([SETUP_ROUTES, , SETUP_ROUTES], isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(new Array<string>(3), isProxy)).toBe(false);
+
+    expect(isQuarantinedGateFailure(new Array<string>(2 ** 32 - 1), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure({ length: 2 ** 32, 0: SETUP_ROUTES }, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure({ length: 1, 0: SETUP_ROUTES }, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(Array.from({ length: 1025 }, () => SETUP_ROUTES), isProxy)).toBe(false);
+
+    expect(isQuarantinedGateFailure(JSON.parse(`{"__proto__":"${SETUP_ROUTES}"}`), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(JSON.parse(`{"constructor":"${SETUP_ROUTES}"}`), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(JSON.parse(`{"prototype":"${SETUP_ROUTES}"}`), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(JSON.parse(`{"__proto__":{"path":"${SETUP_ROUTES}"}}`), isProxy)).toBe(false);
+  });
+
+  it('refuses a deep or wide structure and a cyclic one', () => {
+    let deep: unknown = SETUP_ROUTES;
+    for (let i = 0; i < 40; i += 1) {
+      deep = [deep];
+    }
+    expect(isQuarantinedGateFailure(deep, isProxy)).toBe(false);
+    const wide = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`k${i}`, SETUP_ROUTES]));
+    expect(isQuarantinedGateFailure(wide, isProxy)).toBe(false);
+    const cyclic: unknown[] = [];
+    cyclic.push(cyclic);
+    expect(isQuarantinedGateFailure(cyclic, isProxy)).toBe(false);
+  });
+
+  it('refuses when the detector throws or is not a function', () => {
+    const throwing = (): boolean => {
+      throw new Error('detector');
+    };
+    expect(isQuarantinedGateFailure({ path: SETUP_ROUTES }, throwing)).toBe(false);
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, 'nope' as never)).toBe(false);
+  });
+
+  it('refuses empty, whitespace-only, over-long, and NUL-containing paths', () => {
+    expect(isQuarantinedGateFailure('', isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure('   ', isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure('\t\n', isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(`${SETUP_ROUTES}\0`, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(`apps/api/test/setup-routes\0.test.ts`, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(` ${SETUP_ROUTES}`, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(`${SETUP_ROUTES} `, isProxy)).toBe(false);
+
+    // The 4096 boundary: padding duplicate slashes normalise away, so only the
+    // length bound can tell these two apart.
+    const pad = (total: number): string => {
+      const head = 'apps/api/';
+      const tail = 'test/setup-routes.test.ts';
+      return `${head}${'/'.repeat(total - head.length - tail.length)}${tail}`;
+    };
+    expect(pad(4096).length).toBe(4096);
+    expect(isQuarantinedGateFailure(pad(4096), isProxy)).toBe(true);
+    expect(isQuarantinedGateFailure(pad(4097), isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure('a'.repeat(1_000_000), isProxy)).toBe(false);
+  });
+
+  it('refuses absolute paths, backslashes, drive prefixes, and parent-directory traversals', () => {
+    for (const path of [
+      '/apps/api/test/setup-routes.test.ts',
+      '//apps/api/test/setup-routes.test.ts',
+      'apps\\api\\test\\setup-routes.test.ts',
+      'apps/api\\test/setup-routes.test.ts',
+      'C:apps/api/test/setup-routes.test.ts',
+      'C:/apps/api/test/setup-routes.test.ts',
+      'c:\\apps\\api\\test\\setup-routes.test.ts',
+      'apps/api/test/../test/setup-routes.test.ts',
+      '../apps/api/test/setup-routes.test.ts',
+      'apps/../apps/api/test/setup-routes.test.ts',
+      './../apps/api/test/setup-routes.test.ts',
+    ]) {
+      expect(isQuarantinedGateFailure(path, isProxy)).toBe(false);
+    }
+  });
+
+  it('refuses bare basenames, prefixes, suffixes, extra segments, and wrong case', () => {
+    for (const path of [
+      'setup-routes.test.ts',
+      'test/setup-routes.test.ts',
+      'api/test/setup-routes.test.ts',
+      'apps/api/test/setup-routes.test.ts.bak',
+      'apps/api/test/setup-routes.test.t',
+      'extra/apps/api/test/setup-routes.test.ts',
+      'xapps/api/test/setup-routes.test.ts',
+      'apps/api/test/setup-routes.test.ts/extra',
+      'apps/api/test/setup-routes.test.ts/',
+      'apps/api/./test/setup-routes.test.ts',
+      'APPS/api/test/setup-routes.test.ts',
+      'apps/api/test/Setup-Routes.test.ts',
+      'apps/api/test/SETUP-ROUTES.TEST.TS',
+      '.',
+      './',
+      './.',
+      '',
+    ]) {
+      expect(isQuarantinedGateFailure(path, isProxy)).toBe(false);
+    }
+  });
+});
