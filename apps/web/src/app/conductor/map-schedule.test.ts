@@ -43,6 +43,9 @@ const VALID = {
           overlapsWith: [],
           slot: { hostName: "sol", slotIndex: 0 },
           admissionWait: null,
+          revision: 1,
+          stopMode: null,
+          stopRequestedAtIso: null,
         },
         {
           runId: "run-2",
@@ -59,6 +62,9 @@ const VALID = {
           overlapsWith: ["run-1"],
           slot: null,
           admissionWait: "cap",
+          revision: 1,
+          stopMode: null,
+          stopRequestedAtIso: null,
         },
       ],
       hosts: [
@@ -73,6 +79,10 @@ const VALID = {
     },
   },
 };
+
+interface ScheduleEnvelopeShape {
+  result: { schedule: { rows: Record<string, unknown>[] } };
+}
 
 describe("parseScheduleEnvelope", () => {
   it("maps a valid envelope into fresh objects keeping array order", () => {
@@ -110,6 +120,75 @@ describe("parseScheduleEnvelope", () => {
       result: { schedule: { rows: Record<string, unknown>[] } };
     };
     delete value.result.schedule.rows[0].slot;
+    expect(parseScheduleEnvelope(value)).toBeNull();
+  });
+
+  it.each(["graceful", "force"] as const)(
+    "maps a %s stop request onto the row",
+    (stopMode) => {
+      const value = structuredClone(VALID) as ScheduleEnvelopeShape;
+      value.result.schedule.rows[0].stopMode = stopMode;
+      value.result.schedule.rows[0].stopRequestedAtIso =
+        "2026-10-20T09:04:00.000Z";
+      value.result.schedule.rows[0].revision = 3;
+      const parsed = parseScheduleEnvelope(value);
+      expect(parsed?.rows[0].stopMode).toBe(stopMode);
+      expect(parsed?.rows[0].stopRequestedAtIso).toBe(
+        "2026-10-20T09:04:00.000Z",
+      );
+      expect(parsed?.rows[0].revision).toBe(3);
+      expect(parsed?.rows[1].stopMode).toBeNull();
+    },
+  );
+
+  it("maps the default revision and absent stop request", () => {
+    const parsed = parseScheduleEnvelope(VALID);
+    expect(parsed?.rows[0].revision).toBe(1);
+    expect(parsed?.rows[0].stopMode).toBeNull();
+    expect(parsed?.rows[0].stopRequestedAtIso).toBeNull();
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["null", null],
+    ["non-integer", 1.5],
+    ["zero", 0],
+    ["negative", -1],
+    ["a string", "1"],
+  ])("rejects a row whose revision is %s", (_label, revision) => {
+    const value = structuredClone(VALID) as ScheduleEnvelopeShape;
+    if (revision === undefined) {
+      delete value.result.schedule.rows[0].revision;
+    } else {
+      value.result.schedule.rows[0].revision = revision;
+    }
+    expect(parseScheduleEnvelope(value)).toBeNull();
+  });
+
+  it.each([
+    ["unknown", "immediate"],
+    ["numeric", 123],
+    ["missing", undefined],
+  ])("rejects a row whose stopMode is %s", (_label, stopMode) => {
+    const value = structuredClone(VALID) as ScheduleEnvelopeShape;
+    if (stopMode === undefined) {
+      delete value.result.schedule.rows[0].stopMode;
+    } else {
+      value.result.schedule.rows[0].stopMode = stopMode;
+    }
+    expect(parseScheduleEnvelope(value)).toBeNull();
+  });
+
+  it.each([
+    ["numeric", 123],
+    ["missing", undefined],
+  ])("rejects a row whose stopRequestedAtIso is %s", (_label, requestedAt) => {
+    const value = structuredClone(VALID) as ScheduleEnvelopeShape;
+    if (requestedAt === undefined) {
+      delete value.result.schedule.rows[0].stopRequestedAtIso;
+    } else {
+      value.result.schedule.rows[0].stopRequestedAtIso = requestedAt;
+    }
     expect(parseScheduleEnvelope(value)).toBeNull();
   });
 

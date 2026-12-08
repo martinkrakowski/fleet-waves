@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { ScheduleRowView, ScheduleView } from "./map-schedule";
 import {
+  canRequestForceStop,
+  canRequestGracefulStop,
   capNote,
   filterRows,
   gaugeFraction,
   gaugeText,
   gaugeValue,
   placementText,
+  stopStatusText,
 } from "./schedule-view";
 
 function row(overrides: Partial<ScheduleRowView> = {}): ScheduleRowView {
@@ -25,6 +28,9 @@ function row(overrides: Partial<ScheduleRowView> = {}): ScheduleRowView {
     overlapsWith: [],
     slot: null,
     admissionWait: null,
+    revision: 1,
+    stopMode: null,
+    stopRequestedAtIso: null,
     ...overrides,
   };
 }
@@ -70,6 +76,47 @@ describe("placementText", () => {
       "waiting (reason recorded per pass once traces exist)",
     );
   });
+});
+
+describe("stop control helpers", () => {
+  it("allows both stops on a non-terminal row with no stop requested", () => {
+    const r = row({ stopMode: null });
+    expect(canRequestGracefulStop(r)).toBe(true);
+    expect(canRequestForceStop(r)).toBe(true);
+    expect(stopStatusText(r)).toBeNull();
+  });
+
+  it("keeps force eligible while a graceful stop is pending", () => {
+    const r = row({
+      stopMode: "graceful",
+      stopRequestedAtIso: "2026-10-20T09:00:00.000Z",
+    });
+    expect(canRequestGracefulStop(r)).toBe(false);
+    expect(canRequestForceStop(r)).toBe(true);
+    expect(stopStatusText(r)).toBe("stopping");
+  });
+
+  it("allows no further stop once a force stop is requested", () => {
+    const r = row({
+      stopMode: "force",
+      stopRequestedAtIso: "2026-10-20T09:00:00.000Z",
+    });
+    expect(canRequestGracefulStop(r)).toBe(false);
+    expect(canRequestForceStop(r)).toBe(false);
+    expect(stopStatusText(r)).toBeNull();
+  });
+
+  it.each(["merged", "stopped"])(
+    "allows no stop and no status on a terminal %s row",
+    (state) => {
+      for (const stopMode of [null, "graceful", "force"] as const) {
+        const r = row({ state, stopMode });
+        expect(canRequestGracefulStop(r)).toBe(false);
+        expect(canRequestForceStop(r)).toBe(false);
+        expect(stopStatusText(r)).toBeNull();
+      }
+    },
+  );
 });
 
 describe("gauge helpers", () => {
