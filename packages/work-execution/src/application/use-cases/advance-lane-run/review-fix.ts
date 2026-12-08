@@ -1977,6 +1977,18 @@ async function fixRenderHandoverStep(
   return { status: 'ok', value: { briefText: brief.text, numberedFixes: brief.numberedFixes } };
 }
 
+/**
+ * The findings the handover renders: the receipts' when there are any, else (escalation round only)
+ * the park's bounded findings, so an escalated park prepares cleanly instead of refusing
+ * `prepare-nothing-to-fix`.
+ */
+function receiptOrParkFindingsOf(
+  shared: FixPrepareShared,
+  receiptFindings: readonly HandoverFinding[],
+): readonly HandoverFinding[] {
+  return receiptFindings.length > 0 ? receiptFindings : escalationParkFindingsOf(shared);
+}
+
 /** The inputs of the dispatch step. */
 interface FixDispatchInput {
   readonly prior: AttemptRecord;
@@ -1992,7 +2004,30 @@ function escalationSeatIdOf(shared: FixPrepareWired): string | undefined {
     return undefined;
   }
   const seat = shared.ctx.deps.escalationSeat;
-  return typeof seat === 'string' && seat.trim().length > 0 ? seat.trim() : undefined;
+  const configured = typeof seat === 'string' ? seat.trim() : '';
+  if (configured === '') {
+    return undefined;
+  }
+  // R7b2a: the seat the escalation decision recorded must still be the configured one.
+  const recorded = shared.record.seatEscalation?.seat;
+  return recorded === undefined || recorded === configured ? configured : undefined;
+}
+
+/**
+ * R7b2a: the park's bounded findings the escalation decision handed to the seat, as the renderer's
+ * findings. Empty unless this is the escalation round and the record carries them. Pure, O(findings).
+ */
+function escalationParkFindingsOf(shared: FixPrepareShared): readonly HandoverFinding[] {
+  if (shared.gathered.facts.seatEscalated !== true) {
+    return [];
+  }
+  return (shared.record.seatEscalation?.findings ?? []).map((finding) => ({
+    findingId: finding.findingId,
+    severity: finding.severity,
+    summary: finding.summary,
+    filePath: finding.filePath,
+    line: finding.line,
+  }));
 }
 
 /**
@@ -2157,7 +2192,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: [...review.value, ...gateFindings.value],
+    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value]),
     gatePredicates: gate.value,
     proofCommands: proof.value,
     originalBrief: original.value,
