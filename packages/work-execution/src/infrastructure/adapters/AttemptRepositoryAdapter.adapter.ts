@@ -31,6 +31,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { noteStateRead } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
 export const ATTEMPT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('attempts.json', {
@@ -266,29 +267,34 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
 
   private async readRecordsFromDisk(target: string): Promise<Map<string, AttemptRecord>> {
     const map = new Map<string, AttemptRecord>();
-    let buffer: Buffer;
+    const finishRead = noteStateRead('attempts');
     try {
-      buffer = await fs.readFile(target);
-    } catch (error: unknown) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { code?: string }).code === 'ENOENT'
-      ) {
-        return map;
+      let buffer: Buffer;
+      try {
+        buffer = await fs.readFile(target);
+      } catch (error: unknown) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          (error as { code?: string }).code === 'ENOENT'
+        ) {
+          return map;
+        }
+        throw error;
       }
-      throw error;
+      const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedAttemptStateRecord);
+      if (inspection.status === 'unknown-version') {
+        throw new StateFileUnknownVersionError(target, inspection.recordIndex);
+      }
+      if (inspection.status === 'unreadable') {
+        return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
+      }
+      for (const item of inspection.records) {
+        map.set(item.id, item);
+      }
+      return map;
+    } finally {
+      finishRead();
     }
-    const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedAttemptStateRecord);
-    if (inspection.status === 'unknown-version') {
-      throw new StateFileUnknownVersionError(target, inspection.recordIndex);
-    }
-    if (inspection.status === 'unreadable') {
-      return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
-    }
-    for (const item of inspection.records) {
-      map.set(item.id, item);
-    }
-    return map;
   }
 }
