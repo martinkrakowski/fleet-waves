@@ -4,7 +4,9 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  ReadOnlyStateStoreError,
   StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
 } from '../file-store.js';
 import {
@@ -266,5 +268,151 @@ describe('SeatTicketRepositoryAdapter (file mode)', () => {
     expect(await first.findSeatTicket('project-a', 'review')).toEqual(
       ticket('project-a', 'review', { ticket: 2, revision: 2 }),
     );
+  });
+});
+
+describe('SeatTicketRepositoryAdapter (readOnly mode)', () => {
+  let stateDir: string;
+
+  beforeEach(async () => {
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-seat-ticket-readonly-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  /** Every file under dir (recursive) with its sha256: the whole on-disk state. */
+  async function snapshot(dir: string): Promise<Record<string, string>> {
+    const { createHash } = await import('node:crypto');
+    const names = await fs.readdir(dir, { recursive: true });
+    const entries = await Promise.all(
+      names.map(async (name) => {
+        const full = path.join(dir, name);
+        const stat = await fs.lstat(full);
+        if (stat.isFile()) {
+          const digest = createHash('sha256').update(await fs.readFile(full)).digest('hex');
+          return [name, digest] as const;
+        }
+        return [`${name}/`, 'dir'] as const;
+      }),
+    );
+    return Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b)));
+  }
+
+  it('refuses malformed JSON on readOnly without quarantining or locking and keeps bytes unchanged', async () => {
+    const storePath = path.join(stateDir, 'seat-tickets.json');
+    await fs.writeFile(storePath, '{ not json');
+    const before = await snapshot(stateDir);
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    const error = await adapter.findSeatTicket('project-a', 'first-pass').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(error).not.toBeInstanceOf(StateFileUnreadableError);
+
+    expect(await snapshot(stateDir)).toEqual(before);
+    await expect(fs.readdir(path.join(stateDir, 'quarantine'))).rejects.toThrow();
+  });
+
+  it('refuses malformed record on readOnly without quarantining or locking', async () => {
+    const storePath = path.join(stateDir, 'seat-tickets.json');
+    await fs.writeFile(storePath, '[{"schemaVersion": 1, "version": 1, "projectId": "p", "role": "bogus"}]');
+    const before = await snapshot(stateDir);
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await snapshot(stateDir)).toEqual(before);
+    await expect(fs.readdir(path.join(stateDir, 'quarantine'))).rejects.toThrow();
+  });
+
+  it('refuses duplicate (projectId, role) records on readOnly without quarantining or locking', async () => {
+    const record = { ...ticket('project-a', 'first-pass'), schemaVersion: 1 };
+    await fs.writeFile(
+      path.join(stateDir, 'seat-tickets.json'),
+      JSON.stringify([record, record]),
+    );
+    const before = await snapshot(stateDir);
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await snapshot(stateDir)).toEqual(before);
+  });
+
+  it('refuses non-array JSON body on readOnly without quarantining or locking', async () => {
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+    for (const body of ['{}', '"str"', 'null']) {
+      await fs.writeFile(path.join(stateDir, 'seat-tickets.json'), body);
+      const before = await snapshot(stateDir);
+      await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+      expect(await snapshot(stateDir)).toEqual(before);
+    }
+    await expect(fs.readdir(path.join(stateDir, 'quarantine'))).rejects.toThrow();
+  });
+
+  it('refuses unreadable (symlinked or oversized) store file on readOnly without quarantining or locking', async () => {
+    const { STORE_FILE_MAX_BYTES } = await import('../file-store.js');
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    // Symlinked store file.
+    const realFile = path.join(stateDir, 'real.json');
+    await fs.writeFile(realFile, '[]');
+    await fs.symlink(realFile, path.join(stateDir, 'seat-tickets.json'));
+    const before = await snapshot(stateDir);
+    await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await snapshot(stateDir)).toEqual(before);
+    await fs.unlink(path.join(stateDir, 'seat-tickets.json'));
+
+    // Oversized store file.
+    await fs.writeFile(path.join(stateDir, 'seat-tickets.json'), 'x'.repeat(STORE_FILE_MAX_BYTES + 1));
+    await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(fs.readdir(path.join(stateDir, 'quarantine'))).rejects.toThrow();
+  });
+
+  it('reads a healthy and a missing seat-tickets.json cleanly without creating a lock or quarantine', async () => {
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    // Missing file.
+    await expect(adapter.listSeatTickets()).resolves.toEqual([]);
+    expect(await fs.readdir(stateDir)).toEqual([]);
+
+    // Healthy file.
+    await fs.writeFile(
+      path.join(stateDir, 'seat-tickets.json'),
+      JSON.stringify([{ ...ticket('project-a', 'first-pass'), schemaVersion: 1 }]),
+    );
+    await expect(adapter.listSeatTickets()).resolves.toEqual([ticket('project-a', 'first-pass')]);
+    expect((await fs.readdir(stateDir)).sort()).toEqual(['seat-tickets.json']);
+  });
+
+  it('refuses saveSeatTicket with ReadOnlyStateStoreError when stateDir is configured and leaves file byte-identical', async () => {
+    const storePath = path.join(stateDir, 'seat-tickets.json');
+    await fs.writeFile(storePath, '[]');
+    const before = await snapshot(stateDir);
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+
+    await expect(adapter.saveSeatTicket(ticket('project-a', 'first-pass'))).rejects.toBeInstanceOf(
+      ReadOnlyStateStoreError,
+    );
+    expect(await snapshot(stateDir)).toEqual(before);
+    await expect(fs.readdir(path.join(stateDir, 'quarantine'))).rejects.toThrow();
+  });
+
+  it('refuses saveSeatTicket with ReadOnlyStateStoreError in memory mode before validation', async () => {
+    const adapter = new SeatTicketRepositoryAdapter({ readOnly: true });
+    await expect(adapter.saveSeatTicket(null as unknown as SeatTicketRecord)).rejects.toBeInstanceOf(
+      ReadOnlyStateStoreError,
+    );
+    await expect(adapter.saveSeatTicket(ticket('project-a', 'first-pass'))).rejects.toBeInstanceOf(
+      ReadOnlyStateStoreError,
+    );
+    await expect(adapter.listSeatTickets()).resolves.toEqual([]);
+  });
+
+  it('without readOnly still quarantines malformed files as before', async () => {
+    await fs.writeFile(path.join(stateDir, 'seat-tickets.json'), '{ not json');
+    const adapter = new SeatTicketRepositoryAdapter({ stateDir });
+    await expect(adapter.listSeatTickets()).rejects.toBeInstanceOf(StateFileUnreadableError);
+    const quarantine = await fs.readdir(path.join(stateDir, 'quarantine'));
+    expect(quarantine.length).toBeGreaterThan(0);
   });
 });
