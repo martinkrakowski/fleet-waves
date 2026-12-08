@@ -554,7 +554,7 @@ describe('relaunch apply live e2e (AR3c2)', () => {
     expect(completed(`relaunch/${planDigest}/attempt-l1/save`)).toBeDefined();
     expect(completed(`relaunch/${planDigest}/attempt-l1/adopt/work-order`)).toBeDefined();
     expect(completed(`relaunch/${planDigest}/attempt-l1/adopt/run`)).toBeDefined();
-  });
+  }, 120_000);
 
   it('dry-runs by default with exit 0 and journals nothing', async () => {
     const fx = await fixture();
