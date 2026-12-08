@@ -472,14 +472,26 @@ describe('createCodec', () => {
     expectRefusal(codec.decode({ a: 'a\n' }), 'pattern-mismatch', 'a');
   });
 
-  it('matches ambiguous quantifier patterns in bounded time', () => {
-    const codec = make(objectOf({ a: { kind: 'string', pattern: '(a+)+$' } }));
-    const started = Date.now();
-    expect(codec.decode({ a: 'a'.repeat(16_384) }).ok).toBe(true);
-    expectRefusal(codec.decode({ a: 'a'.repeat(16_383) + '!' }), 'pattern-mismatch', 'a');
-    expect(codec.decode({ a: 'ab' }).ok).toBe(false);
-    expect(codec.decode({ a: 'aba' }).ok).toBe(false);
-    expect(Date.now() - started).toBeLessThan(5_000);
+  it('refuses pathological patterns on long non-matching inputs with linear character reads', { timeout: 5_000 }, () => {
+    // 5_000 ms above is only a hang guard; bounded time is proven by the
+    // character-read count, never by wall-clock time.
+    const input = 'a'.repeat(16_383) + '!'; // Non-matching for every pattern below.
+    for (const pattern of ['(a|a?)+$', '([a-z]+)*$', 'a*a*a*a*a*b']) {
+      const codec = make(objectOf({ a: { kind: 'string', pattern } }));
+      let charCodeAtCalls = 0;
+      const originalCharCodeAt = String.prototype.charCodeAt;
+      const spy = vi.spyOn(String.prototype, 'charCodeAt').mockImplementation(function (this: string, index: number) {
+        charCodeAtCalls += 1;
+        return originalCharCodeAt.call(this, index);
+      });
+      try {
+        charCodeAtCalls = 0;
+        expectRefusal(codec.decode({ a: input }), 'pattern-mismatch', 'a');
+        expect(charCodeAtCalls).toBeLessThanOrEqual(input.length);
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
   it('agrees with the native engine on supported patterns', () => {

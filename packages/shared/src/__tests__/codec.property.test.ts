@@ -65,6 +65,8 @@ it('round-trips any valid value as a null-prototype deep-frozen result', () => {
       expect(result.value).toEqual(value);
       expect(Object.getPrototypeOf(result.value)).toBeNull();
       expect(Object.isFrozen(result.value)).toBe(true);
+      // The result is deep-frozen: the nested items array is frozen as well.
+      expect(Object.isFrozen(result.value['items'])).toBe(true);
     }),
     PROPERTY_OPTIONS,
   );
