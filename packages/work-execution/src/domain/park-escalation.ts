@@ -324,83 +324,55 @@ const SEAT_HISTORY_MALFORMED: SeatHistoryRead = { kind: 'malformed' };
 const SEAT_HISTORY_TOO_LONG: SeatHistoryRead = { kind: 'too-long' };
 
 /**
- * One history entry, checked by its own descriptors and projected to
+ * One history entry, decoded at the boundary with `snapshotPlainDataRecord`
+ * (which reads only own descriptors, so no getter ever runs) and projected to
  * `{ reasonCode, mode }` (absent fields read as `null`). The entry must be a
  * plain, non-empty record of at most `maxKeys` own enumerable data keys, with
  * no symbol, hidden, accessor or prototype-polluting key. A Proxy is refused
  * before any other operation touches it. Null when the entry is malformed.
  */
 function projectSeatHistoryEntry(entry: unknown, isProxy: IsProxy): SeatHistoryProjection | null {
-  if (typeof entry !== 'object' || entry === null || isProxy(entry) || Array.isArray(entry)) {
+  if (typeof entry !== 'object' || entry === null || isProxy(entry)) {
     return null;
   }
-  const prototype = Object.getPrototypeOf(entry);
-  if (prototype !== Object.prototype && prototype !== null) {
+  const copy = snapshotPlainDataRecord(entry);
+  if (copy === null) {
     return null;
   }
-  const keys = Reflect.ownKeys(entry);
+  const keys = Object.keys(copy);
   if (keys.length === 0 || keys.length > SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys) {
     return null;
   }
-  let reasonCode: unknown = null;
-  let mode: unknown = null;
-  for (const key of keys) {
-    const descriptor = typeof key === 'string' ? Object.getOwnPropertyDescriptor(entry, key) : undefined;
-    if (
-      typeof key !== 'string' ||
-      PROTOTYPE_POLLUTING_KEYS.includes(key) ||
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined ||
-      !descriptor.enumerable
-    ) {
-      return null;
-    }
-    if (key === 'reasonCode') {
-      reasonCode = descriptor.value;
-    } else if (key === 'mode') {
-      mode = descriptor.value;
-    }
+  if (keys.some((key) => PROTOTYPE_POLLUTING_KEYS.includes(key))) {
+    return null;
   }
-  return { reasonCode, mode };
+  return {
+    reasonCode: Object.hasOwn(copy, 'reasonCode') ? copy.reasonCode : null,
+    mode: Object.hasOwn(copy, 'mode') ? copy.mode : null,
+  };
 }
 
 /**
- * The `history` array, checked by its own descriptors and projected entry by
- * entry. The length is gated first, so a history longer than the cap is
- * `too-long` before any element is read. The own keys must be exactly the
- * indices below `length` and `length`, so a hole, a hidden or padded index,
- * a symbol or an extra key is malformed.
+ * The `history` array, decoded at the boundary with `readBoundedDenseArray`
+ * and projected entry by entry. The length is gated first, so a history
+ * longer than the cap is `too-long` before any element is read; the bounded
+ * reader then refuses a subclass, a hole, a hidden or padded index, a symbol
+ * or an extra key before any element is handed to the projection.
  */
 function projectSeatHistory(history: unknown, isProxy: IsProxy): SeatHistoryRead {
-  if (isProxy(history) || !Array.isArray(history) || Object.getPrototypeOf(history) !== Array.prototype) {
+  if (isProxy(history)) {
     return SEAT_HISTORY_MALFORMED;
   }
-  const lengthDescriptor = Object.getOwnPropertyDescriptor(history, 'length');
-  if (
-    lengthDescriptor === undefined ||
-    lengthDescriptor.get !== undefined ||
-    lengthDescriptor.set !== undefined ||
-    typeof lengthDescriptor.value !== 'number' ||
-    !Number.isSafeInteger(lengthDescriptor.value) ||
-    lengthDescriptor.value < 0
-  ) {
-    return SEAT_HISTORY_MALFORMED;
-  }
-  const length = lengthDescriptor.value;
-  if (length > PARK_ESCALATION_HISTORY_MAX) {
+  if (Array.isArray(history) && history.length > PARK_ESCALATION_HISTORY_MAX) {
     return SEAT_HISTORY_TOO_LONG;
   }
-  if (Reflect.ownKeys(history).length !== length + 1) {
+  const bounded = readBoundedDenseArray(history, PARK_ESCALATION_HISTORY_MAX);
+  if (bounded === null) {
     return SEAT_HISTORY_MALFORMED;
   }
   const entries: SeatHistoryProjection[] = [];
-  for (let index = 0; index < length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(history, index);
-    if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined || !descriptor.enumerable) {
-      return SEAT_HISTORY_MALFORMED;
-    }
-    const projected = projectSeatHistoryEntry(descriptor.value, isProxy);
+  for (const entry of bounded.array) {
+    const projected = projectSeatHistoryEntry(entry, isProxy);
     if (projected === null) {
       return SEAT_HISTORY_MALFORMED;
     }
@@ -414,33 +386,33 @@ type SeatInputPreparation =
   | { readonly kind: 'refused'; readonly decision: SeatEscalationDecision };
 
 /**
- * The pre-snapshot pass over the caller's input. It reads only own property
- * descriptors and never runs a getter or a Proxy trap. It refuses a non-record
- * root, an accessor, hidden or symbol root key, and projects `history` so the
- * snapshot walks `O(256 * 2)` nodes rather than the caller's full entries. It
- * returns a fresh null-prototype root holding the projected history and the
- * caller's other values, which `snapshotPlainData` then copies.
+ * The pre-snapshot pass over the caller's input, decoded at the boundary with
+ * the shared plain-record readers (`isPlainRecordObject`,
+ * `snapshotPlainDataRecord`, `readBoundedDenseArray`): the root is copied
+ * once through its own descriptors (no getter or Proxy trap ever runs), and
+ * `history` is projected so the snapshot walks `O(256 * 2)` nodes rather than
+ * the caller's full entries. It refuses a non-record root, an accessor,
+ * hidden, symbol or prototype-polluting root key, and returns a fresh
+ * null-prototype root holding the projected history and the caller's other
+ * values, which `snapshotPlainData` then copies.
  */
 function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparation {
   if (typeof isProxy !== 'function') {
     return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
   }
-  if (typeof input !== 'object' || input === null || isProxy(input) || Array.isArray(input)) {
+  // The detector runs before any other operation, so a Proxy is refused
+  // before a single trap can fire.
+  if (typeof input !== 'object' || input === null || isProxy(input) || !isPlainRecordObject(input)) {
     return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
   }
-  const prototype = Object.getPrototypeOf(input);
-  if (prototype !== Object.prototype && prototype !== null) {
+  const decoded = snapshotPlainDataRecord(input);
+  if (decoded === null || hasPollutingKey(decoded)) {
     return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
   }
   const root = Object.create(null) as Record<string, unknown>;
-  for (const key of Reflect.ownKeys(input)) {
-    const descriptor = typeof key === 'string' ? Object.getOwnPropertyDescriptor(input, key) : undefined;
-    if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined || !descriptor.enumerable) {
-      const refusal = key === 'history' ? STAY_SEAT_MALFORMED_HISTORY : STAY_SEAT_MALFORMED_PARKED;
-      return { kind: 'refused', decision: refusal };
-    }
-    let value = descriptor.value;
-    if (key === 'history') {
+  for (const key of Object.keys(decoded)) {
+    let value: unknown = decoded[key];
+    if (key === 'history' && value !== undefined) {
       const history = projectSeatHistory(value, isProxy);
       if (history.kind === 'too-long') {
         return { kind: 'refused', decision: { kind: 'stay-parked', reason: 'history-too-long' } };
@@ -450,7 +422,7 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
       }
       value = history.entries;
     }
-    Object.defineProperty(root, key, { value, writable: true, enumerable: true, configurable: true });
+    root[key] = value;
   }
   return { kind: 'ready', input: root };
 }
@@ -463,8 +435,9 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
  * every seat escalation through `checkParkEscalation`.
  *
  * `input` is `{ parked, history, round, escalationSeat?, reviewerModel? }`.
- * Its own descriptors are checked first, without running a getter or a Proxy
- * trap, and `history` is projected to `{ reasonCode, mode }` per entry; the
+ * It is decoded at the boundary through the shared plain-record readers —
+ * no getter or Proxy trap ever runs — and `history` is projected to
+ * `{ reasonCode, mode }` per entry; the
  * projected root is then read ONCE through `snapshotPlainData`, so every later
  * read is of the frozen copy. Every refusal is a typed `stay-parked` value; the
  * function never throws:
