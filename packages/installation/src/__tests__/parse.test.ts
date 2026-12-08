@@ -295,6 +295,8 @@ describe('parseInstallation policy.conductor.escalationSeat (R7a)', () => {
       { id: 'role-high-risk-twin', tool: 'opencode', model: 'example-provider/role-high-risk-model', roles: ['implementer'], costClass: 'plan-quota' },
       { id: 'chain-twin', tool: 'opencode', model: 'example-provider/chain-model', roles: ['implementer'], costClass: 'plan-quota' },
       { id: 'high-risk-twin', tool: 'opencode', model: 'example-provider/high-risk-model', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'reviewer-case-twin', tool: 'opencode', model: 'EXAMPLE-PROVIDER/REVIEWER-MODEL', roles: ['implementer'], costClass: 'plan-quota' },
+      { id: 'reviewer-space-twin', tool: 'opencode', model: ' example-provider/reviewer-model ', roles: ['implementer'], costClass: 'plan-quota' },
     ],
     chains: {
       implementer: [{ seatId: 'implementer' }],
@@ -367,6 +369,7 @@ describe('parseInstallation policy.conductor.escalationSeat (R7a)', () => {
     for (const escalationSeat of [
       'reviewer', 'escalation-twin', 'chain-reviewer', 'chain-twin', 'high-risk', 'high-risk-twin',
       'role-reviewer', 'role-twin', 'role-high-risk', 'role-high-risk-twin',
+      'reviewer-case-twin', 'reviewer-space-twin',
     ]) {
       expect(errorsOf(withConductor({ escalationSeat }))).toEqual(equalsReviewer);
     }
