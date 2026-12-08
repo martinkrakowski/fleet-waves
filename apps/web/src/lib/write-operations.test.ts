@@ -23,6 +23,8 @@ describe("WRITE_OPERATIONS", () => {
       "collect",
       "recordFindingDisposition",
       "acceptance",
+      "conductorHalt",
+      "runStop",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
     for (const spec of Object.values(WRITE_OPERATIONS)) {
@@ -55,6 +57,16 @@ describe("WRITE_OPERATIONS", () => {
     );
     expect(WRITE_OPERATIONS["acceptance"].buildPath({})).toBe(null);
     expect(WRITE_OPERATIONS["acceptance"].buildPath({ attemptId: "../escape" })).toBe(null);
+  });
+
+  it("maps the W7b conductorHalt and runStop entries", () => {
+    expect(WRITE_OPERATIONS["conductorHalt"].buildPath({})).toBe("/v1/runs/halt");
+    expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "run-1" })).toBe("/v1/runs/run-1/stop");
+    expect(WRITE_OPERATIONS["runStop"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "" })).toBe(null);
+    expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: ".." })).toBe(null);
+    expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "../escape" })).toBe(null);
+    expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "a/b" })).toBe(null);
   });
 });
 
