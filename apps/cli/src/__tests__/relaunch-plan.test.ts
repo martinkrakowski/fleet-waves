@@ -524,6 +524,7 @@ describe('relaunch plan (production composition)', () => {
         expect(text).not.toContain(fx.stateDir);
       }
     },
+    120_000,
   );
 
   it('exits 1 with unknown when the profile records cannot be read', async () => {

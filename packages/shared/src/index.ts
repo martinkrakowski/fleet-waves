@@ -78,10 +78,34 @@ export type {
 } from './plain-data-snapshot.js';
 
 export { ADVERSARIAL_CORPUS, runAdversarialCorpus } from './adversarial-corpus.js';
+export type { AdversarialCorpusCategory, AdversarialCorpusEntry } from './adversarial-corpus.js';
+
+export {
+  createCodec,
+  InvalidCodecSchemaError,
+  MAX_SCHEMA_NODES,
+  MAX_PATTERN_LENGTH,
+  MAX_SCHEMA_ENUM_VALUES,
+  MAX_SCHEMA_ENUM_VALUES_TOTAL,
+  MAX_SCHEMA_STRING_LENGTH,
+} from './codec.js';
 export type {
-  AdversarialCorpusCategory,
-  AdversarialCorpusEntry,
   Codec,
   CodecEnv,
+  CodecFields,
+  CodecSchema,
+  CodecSchemaRefusalReason,
+  DecodeRefusalReason,
   DecodeResult,
-} from './adversarial-corpus.js';
+  InferSchema,
+  ObjectSchema,
+  ArraySchema,
+  OptionalField,
+  RootCodecSchema,
+  StringSchema,
+  NumberSchema,
+  BooleanSchema,
+  LiteralSchema,
+  EnumSchema,
+  Validated,
+} from './codec.js';

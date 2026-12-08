@@ -30,6 +30,7 @@ import {
   RunnerTunnelAdapter,
   RunnerTunnelSetAdapter,
   type RunnerTunnelPort,
+  type TunnelSpawner,
 } from './runner-tunnel.js';
 import { composeCoordination, DeferredAttemptFactsRead } from './composition/coordination.js';
 import { composeReadOnlyRelaunch } from './composition/relaunch.js';
@@ -330,6 +331,11 @@ export interface FleetCliRuntimeOptions {
   readonly runnerRemoteHost?: string;
   /** SSH host alias holding the worktree when it is not on this host. */
   readonly worktreeSshHost?: string;
+  /**
+   * Runner tunnel child spawner (tests only). Production omits it and keeps
+   * the detached `ssh -N` spawner of `RunnerTunnelAdapter`.
+   */
+  readonly runnerTunnelSpawner?: TunnelSpawner;
   /**
    * The runtime's own environment object (tests inject a record here).
    * Defaults to `process.env`. The runner tunnel reads `OCM_HOST` and
@@ -1859,12 +1865,18 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
                 remotePort: target.remotePort,
                 hostName: target.hostName,
                 ...(target.optional ? { optional: true } : {}),
+                ...(options?.runnerTunnelSpawner !== undefined
+                  ? { spawner: options.runnerTunnelSpawner }
+                  : {}),
               }),
           ),
         )
       : new RunnerTunnelAdapter({
           ...resolveRunnerTunnelTarget(runnerHost, { runnerRemoteHost, runnerRemotePort }),
           ...(tunnelTargets.length === 1 ? { hostName: tunnelTargets[0]!.hostName } : {}),
+          ...(options?.runnerTunnelSpawner !== undefined
+            ? { spawner: options.runnerTunnelSpawner }
+            : {}),
         });
 
   // CO25: the merge-readiness forge read (DT5) behind the same reviewed gh

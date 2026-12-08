@@ -351,6 +351,13 @@ async function runTick(
   if (policyAnswer === null || policyAnswer.outcome !== 'known') {
     return refuse(safeReason(policyAnswer?.reason, 'policy-unreadable'));
   }
+  // An empty repository list is valid configuration (the MergePolicyPort contract
+  // returns `known` with `repositories: []` for a valid installation with zero
+  // configured merge repositories), so the tick completes as a no-op. Only a
+  // non-array list is an unreadable policy.
+  if (!Array.isArray(policyAnswer.repositories)) {
+    return refuse('policy-unreadable');
+  }
 
   const budgetSeconds = parsed.budgetSeconds ?? policyAnswer.daemon.budgetSeconds;
   const deadlineIso = computeTickDeadlineIso(nowIso, budgetSeconds);
