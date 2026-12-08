@@ -1622,6 +1622,18 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     },
   });
 
+  // CDR1c: one pair of lane-run stores for the conductor and, only while no durable state directory is
+  // set, for the execution fix checks too (separate in-memory stores would never see the conductor's
+  // normalized collect refusal). With a durable directory execution keeps its own read-only adapters.
+  const laneRunRepository = new LaneRunRepositoryAdapter({ stateDir });
+  const laneRunJournal = new LaneRunJournalAdapter({
+    stateDir,
+    // Journal writes carry the run's own lease token, so they verify against the run's lease.
+    verifyFence: (token, nowIso, runId) =>
+      runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
+  });
+  const laneRunStoresShared = stateDir === undefined || stateDir.trim().length === 0;
+
   const { execution } = composeExecution({
     stateDir,
     options,
@@ -1658,6 +1670,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     forgeAction,
     editOnlyModeOf,
     readJsonRecord,
+    ...(laneRunStoresShared ? { laneRunRepository, laneRunJournal } : {}),
   });
 
   // CO17c: the brief author use case composes from the same execution stack it
@@ -1675,6 +1688,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   const { conductor } = composeConductor({
     stateDir,
+    laneRunRepository,
+    laneRunJournal,
     evidence,
     profileRead,
     coordination,
