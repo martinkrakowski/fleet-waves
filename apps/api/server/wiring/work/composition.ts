@@ -579,7 +579,7 @@ export function createConfiguredWorkComposition(
   const probeRecord = new ProjectProbeRecordAdapter(crossContext?.projectProfile);
 
   const guardedPrepareFixAttempt = withPendingFixLimit(
-    new PrepareFixAttemptUseCase({ attemptRepo }),
+    new PrepareFixAttemptUseCase({ attemptRepo, runRepo: laneRunRepo, runJournal: laneRunJournal }),
     attemptRepo,
   );
   const executeAuthorizedForgeAction = new ExecuteAuthorizedForgeActionUseCase({
@@ -693,6 +693,8 @@ export function createConfiguredWorkComposition(
       artifactPort,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
       // G1: a reservation held on a second lane-runner host dispatches
       // through that host's own runner when the installation names it;
       // an unknown host resolves to null and the dispatch refuses.

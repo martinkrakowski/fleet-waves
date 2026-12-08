@@ -52,6 +52,8 @@ import type {
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 
 export interface DispatchAttemptDependencies {
@@ -106,6 +108,9 @@ export interface DispatchAttemptDependencies {
   readonly laneDiffCheckFor?: (recorded: AttemptRunnerRecord | null) => LaneDiffCheckPort | null;
   /** SN2: policy additions to the fixed protected-path list, passed through. */
   readonly policyProtectedPaths?: readonly string[];
+  /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling of a fix attempt. */
+  readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
 }
 
 /**
@@ -332,11 +337,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     let expectedCheckout = request.baseCommit;
     let dispatchedOnPriorHead = false;
     if (recordedAttempt?.kind === 'fix') {
-      const priorCheck = await checkFixPriorSettled(this.deps.attemptRepo, {
-        fixAttemptId: recordedAttempt.id,
-        workOrderId: recordedAttempt.workOrderId,
-        priorAttemptId: recordedAttempt.priorAttemptId,
-      });
+      const priorCheck = await checkFixPriorSettled(
+        this.deps.attemptRepo,
+        {
+          fixAttemptId: recordedAttempt.id,
+          workOrderId: recordedAttempt.workOrderId,
+          priorAttemptId: recordedAttempt.priorAttemptId,
+        },
+        { runRepo: this.deps.runRepo, runJournal: this.deps.runJournal },
+      );
       if (priorCheck.refusal !== null) {
         return { outcome: 'refused', reason: priorCheck.refusal };
       }
