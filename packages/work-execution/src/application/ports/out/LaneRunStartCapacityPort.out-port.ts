@@ -29,7 +29,11 @@ export type LaneRunFirstReservationResult =
       readonly sshAlias: string | null;
       readonly port: number | null;
     }
-  | { readonly outcome: 'no-capacity'; readonly blockedBy?: LaneRunAdmissionBlockers }
+  | {
+      readonly outcome: 'no-capacity';
+      readonly reason?: 'dependency-pending';
+      readonly blockedBy?: LaneRunAdmissionBlockers;
+    }
   | {
       readonly outcome: 'refused';
       readonly reason:
