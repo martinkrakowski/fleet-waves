@@ -968,6 +968,16 @@ type FixingSource = {
   readonly reasonCode: string;
 };
 
+/**
+ * The commit refusals whose collect normalized the worktree (SN1, CB8); mirrors
+ * `NORMALIZED_COLLECT_REFUSAL_REASON_CODES` in the domain step facts.
+ */
+const NORMALIZED_COLLECT_REFUSAL_REASON_CODES: readonly string[] = [
+  'edit-only-diff-findings',
+  'edits-outside-owned-paths',
+  'staged-content-findings',
+];
+
 type FixingSourceOfEntryVerdict =
   | { readonly kind: 'skip' }
   | { readonly kind: 'stop' }
@@ -1002,6 +1012,15 @@ function fixingSourceOfEntry(
   if (parsed.step === 'ci' && entry.reasonCode === 'ci-failed') {
     // GB4: a CI failure is a gate-shaped source with its bare reason code;
     // the gate-predicate refusal (gate-failed only) never fires for it.
+    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
+  }
+  if (
+    parsed.step === 'collect' &&
+    entry.outcome === 'refused' &&
+    typeof entry.reasonCode === 'string' &&
+    NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(entry.reasonCode)
+  ) {
+    // A normalized collect refusal is a gate-shaped source with its bare reason code.
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
   if (parsed.step === 'pre-merge' && entry.reasonCode !== null) {

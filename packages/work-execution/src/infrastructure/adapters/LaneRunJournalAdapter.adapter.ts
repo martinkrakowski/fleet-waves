@@ -41,6 +41,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { noteStateRead } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `run-journal.json` (Q5a, D6). */
 export const LANE_RUN_JOURNAL_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('run-journal.json', {
@@ -373,27 +374,32 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   }
 
   private async readEntriesFromDisk(target: string): Promise<LaneRunJournalEntryRecord[]> {
-    let buffer: Buffer;
+    const finishRead = noteStateRead('run-journal');
     try {
-      buffer = await fs.readFile(target);
-    } catch (error: unknown) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { code?: string }).code === 'ENOENT'
-      ) {
-        return [];
+      let buffer: Buffer;
+      try {
+        buffer = await fs.readFile(target);
+      } catch (error: unknown) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          (error as { code?: string }).code === 'ENOENT'
+        ) {
+          return [];
+        }
+        throw error;
       }
-      throw error;
+      const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunJournalStateRecord);
+      if (inspection.status === 'unknown-version') {
+        throw new StateFileUnknownVersionError(target, inspection.recordIndex);
+      }
+      if (inspection.status === 'unreadable') {
+        return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
+      }
+      return [...inspection.records];
+    } finally {
+      finishRead();
     }
-    const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunJournalStateRecord);
-    if (inspection.status === 'unknown-version') {
-      throw new StateFileUnknownVersionError(target, inspection.recordIndex);
-    }
-    if (inspection.status === 'unreadable') {
-      return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options?.readOnly === true);
-    }
-    return [...inspection.records];
   }
 }
 
