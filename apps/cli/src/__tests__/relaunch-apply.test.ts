@@ -399,13 +399,7 @@ describe('relaunch request-grant (AR3c2)', () => {
 });
 
 describe('relaunch apply live e2e (AR3c2)', () => {
-  it(
-    'runs the real owner sequence and applies one wave through the production composition',
-    // The live e2e runs the full production composition through several CLI
-    // invocations; under a loaded full-suite run it exceeds the 5s default
-    // even though it takes ~3.5s standalone.
-    { timeout: 60_000 },
-    async () => {
+  it('runs the real owner sequence and applies one wave through the production composition', async () => {
     const fx = await fixture();
 
     // 1. `relaunch plan`: one attempt-recorded, runner-idle lane with the
@@ -1032,6 +1026,5 @@ describe('relaunch apply hostile payload gates (AR3c2)', () => {
       const { code } = await cli(fx.runtime, ['relaunch', 'apply', '--json', JSON.stringify(json)]);
       expect(code, JSON.stringify(json)).toBe(2);
     }
-    },
-  );
+  });
 });
