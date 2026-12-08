@@ -3,8 +3,6 @@
 import { useState } from "react";
 import Link from "next/link";
 import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
-import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button";
-import { canResolveOwnerItem } from "../../lib/api/board-actions";
 import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
 import type { TodoData } from "./live";
 import {
@@ -207,18 +205,6 @@ function TodoListed({
                             {command}
                           </code>
                         ))}
-                      </div>
-                    ) : null}
-                    {canResolveOwnerItem(entry) ? (
-                      <div className={classes.commands}>
-                        <ResolveOwnerItemButton
-                          item={{
-                            id: entry.id,
-                            origin: entry.origin,
-                            kind: entry.kind,
-                            subject: entry.subject,
-                          }}
-                        />
                       </div>
                     ) : null}
                   </li>

@@ -50,26 +50,10 @@ function findingOperationPath(suffix: string) {
 }
 
 /**
- * Build the path builder for the owner-item-scoped WB13b1 operation. The only
- * path parameter is the owner-item id; an absent or unsafe id yields null so
- * the proxy refuses the write.
- */
-function ownerItemOperationPath(suffix: string) {
-  return (params: Readonly<Record<string, string>>): string | null => {
-    const itemId = params["id"];
-    if (!isSafePathParam(itemId)) {
-      return null;
-    }
-    return `/v1/owner-items/${itemId}/${suffix}`;
-  };
-}
-
-/**
- * The production registry. `W5a` owns the three attempt actions, `W8b` owns
- * the finding-disposition action, `W5b` owns acceptance and `WB13b1` owns the
- * owner-item resolution action; the remaining consumer units (W7b, Q5-2, TD7,
- * KA5) add their own entries later. There is no path passthrough: only these
- * ids are forwardable.
+ * The production registry. `W5a` owns the three attempt actions and `W8b`
+ * owns the finding-disposition action; the remaining consumer units (W5b,
+ * W7b, Q5-2, TD7, WB13b, KA5) add their own entries later. There is no path
+ * passthrough: only these ids are forwardable.
  */
 export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
   reconcile: {
@@ -101,12 +85,6 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     method: "POST",
     scope: "operate",
     buildPath: attemptOperationPath("acceptance"),
-  },
-  resolveOwnerItem: {
-    id: "resolveOwnerItem",
-    method: "POST",
-    scope: "operate",
-    buildPath: ownerItemOperationPath("resolution"),
   },
 });
 

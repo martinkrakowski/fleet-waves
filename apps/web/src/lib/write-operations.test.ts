@@ -16,14 +16,13 @@ import {
 } from "./write-operations";
 
 describe("WRITE_OPERATIONS", () => {
-  it("is a frozen map whose entries are the W5a attempt actions, the W8b disposition action, W5b's acceptance action, and WB13b1's resolution action", () => {
+  it("is a frozen map whose entries are the W5a attempt actions, the W8b disposition action, and W5b's acceptance action", () => {
     expect(Object.keys(WRITE_OPERATIONS)).toEqual([
       "reconcile",
       "stop",
       "collect",
       "recordFindingDisposition",
       "acceptance",
-      "resolveOwnerItem",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
     for (const spec of Object.values(WRITE_OPERATIONS)) {
@@ -56,14 +55,6 @@ describe("WRITE_OPERATIONS", () => {
     );
     expect(WRITE_OPERATIONS["acceptance"].buildPath({})).toBe(null);
     expect(WRITE_OPERATIONS["acceptance"].buildPath({ attemptId: "../escape" })).toBe(null);
-  });
-
-  it("maps the WB13b1 entry to its fixed /v1/owner-items/:id/resolution path", () => {
-    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "item-1" })).toBe(
-      "/v1/owner-items/item-1/resolution",
-    );
-    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({})).toBe(null);
-    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "../escape" })).toBe(null);
   });
 });
 
