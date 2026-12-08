@@ -24,6 +24,8 @@ import { parseInstallation, resolveSeatsPolicy, type FleetInstallation } from "@
 import {
   AttemptRepositoryAdapter,
   ExecutionJournalAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
@@ -391,6 +393,25 @@ describe("seat observation and work-order seat routes", () => {
       expect(await new SeatObservationRepositoryAdapter({ stateDir: tempDir }).listSeatObservations()).toHaveLength(1);
     });
 
+    it("POST /v1/seats/observations returns duplicate for an active cooldown window with a different observation id", async () => {
+      configure({ stateDir: tempDir });
+      await seedState();
+      const first = await post(observationBody({ observationId: "obs-win-1", observedAtIso: NOW }));
+      expect(first.status).toBe(200);
+      expect(first.body.result?.outcome).toBe("recorded");
+      const second = await post(observationBody({ observationId: "obs-win-2", observedAtIso: NOW }));
+      expect(second.status).toBe(200);
+      expect(second.body.code).toBe("OK");
+      const result = second.body.result as {
+        outcome: string;
+        cooling: boolean;
+        observation: { observationId: string };
+      };
+      expect(result.outcome).toBe("duplicate");
+      expect(result.cooling).toBe(false);
+      expect(result.observation.observationId).toBe("obs-win-2");
+    });
+
     it("POST /v1/seats/observations dryRun validates without writing", async () => {
       configure({ stateDir: tempDir });
       await seedState();
@@ -458,6 +479,31 @@ describe("seat observation and work-order seat routes", () => {
       expect(res.body.result).toEqual({ outcome: "refused", code: "subject-not-found" });
     });
 
+    it("POST /v1/seats/observations returns 404 for a missing review request subject", async () => {
+      // The lane-run stores are wired but hold no run, so no review request
+      // intent carries the id: the real subject check answers subject-not-found.
+      configureStubs({
+        recordSeatObservation: {
+          execute: (input, via, options) =>
+            new RecordSeatObservationUseCase({
+              observations: new SeatObservationRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+              attempts: new AttemptRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+              runRepo: new LaneRunRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+              runJournal: new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true }),
+              isProxy: types.isProxy,
+              nowIso: () => NOW,
+              mintObservationId: () => MINTED_OBSERVATION_ID,
+              observationCooldownMinutes: OBSERVATION_COOLDOWN_MINUTES,
+            }).execute(input, via, options),
+        },
+      });
+      const res = await post(observationBody({ subject: { reviewRequestId: "req-missing" } }));
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe("NOT_FOUND");
+      expect(res.body.result).toEqual({ outcome: "refused", code: "subject-not-found" });
+      expect(res.text).not.toContain("req-missing");
+    });
+
     it("POST /v1/seats/observations returns 409 on seat-mismatch and subject-has-result", async () => {
       configure({ stateDir: tempDir });
       await seedState(
@@ -494,28 +540,52 @@ describe("seat observation and work-order seat routes", () => {
     it("POST /v1/seats/observations refuses Proxy and throwing-getter payloads without crashing", async () => {
       const base = configuredBase();
       await seedState();
-      configureStubs({
-        recordSeatObservation: {
-          execute: async (input) =>
-            base.recordSeatObservation.execute(
-              new Proxy(input as object, {
-                get(target, key) {
-                  if (key === "seatId") {
-                    throw new Error(`boom ${SECRET_PATH}`);
-                  }
-                  return Reflect.get(target, key);
-                },
-              }),
-              "mcp",
-            ),
-        },
-      });
-      const res = await post(observationBody());
-      expect(res.status).toBe(400);
-      expect(res.body.code).toBe("INVALID_REQUEST");
-      expect(res.body.result).toEqual({ outcome: "refused", code: "invalid-input" });
-      expect(res.text).not.toContain("boom");
-      expect(res.text).not.toContain("MARK-SECRET-PATH");
+      /** An own accessor whose getter throws when the snapshot reads it. */
+      const throwingGetterInput = (): Record<string, unknown> => {
+        const hostile = { ...observationBody() } as Record<string, unknown>;
+        Object.defineProperty(hostile, "seatId", {
+          get() {
+            throw new Error(`boom ${SECRET_PATH}`);
+          },
+          enumerable: true,
+          configurable: true,
+        });
+        return hostile;
+      };
+      const cases: ReadonlyArray<[string, WorkComposition["recordSeatObservation"]]> = [
+        [
+          "proxy",
+          {
+            execute: async (input) =>
+              base.recordSeatObservation.execute(
+                new Proxy(input as object, {
+                  get(target, key) {
+                    if (key === "seatId") {
+                      throw new Error(`boom ${SECRET_PATH}`);
+                    }
+                    return Reflect.get(target, key);
+                  },
+                }),
+                "mcp",
+              ),
+          },
+        ],
+        [
+          "accessor-getter",
+          {
+            execute: async () => base.recordSeatObservation.execute(throwingGetterInput(), "mcp"),
+          },
+        ],
+      ];
+      for (const [label, stub] of cases) {
+        configureStubs({ recordSeatObservation: stub });
+        const res = await post(observationBody());
+        expect(res.status, label).toBe(400);
+        expect(res.body.code, label).toBe("INVALID_REQUEST");
+        expect(res.body.result, label).toEqual({ outcome: "refused", code: "invalid-input" });
+        expect(res.text, label).not.toContain("boom");
+        expect(res.text, label).not.toContain("MARK-SECRET-PATH");
+      }
     });
 
     it("POST /v1/seats/observations returns bare 500 INTERNAL_ERROR on unexpected throw", async () => {
@@ -671,27 +741,51 @@ describe("seat observation and work-order seat routes", () => {
     it("GET /v1/work-orders/:id/seats refuses Proxy and throwing-getter inputs without crashing", async () => {
       const base = configuredBase();
       await seedState();
-      configureStubs({
-        readSeatAssignments: {
-          execute: async (input) =>
-            base.readSeatAssignments.execute(
-              new Proxy(input as object, {
-                get(target, key) {
-                  if (key === "workOrderId") {
-                    throw new Error(`boom ${SECRET_PATH}`);
-                  }
-                  return Reflect.get(target, key);
-                },
-              }),
-            ),
-        },
-      });
-      const res = await get(WORK_ORDER_ID);
-      expect(res.status).toBe(400);
-      expect(res.body.code).toBe("INVALID_REQUEST");
-      expect(res.body.result).toBeNull();
-      expect(res.text).not.toContain("boom");
-      expect(res.text).not.toContain("MARK-SECRET-PATH");
+      /** An own accessor whose getter throws when the snapshot reads it. */
+      const throwingGetterInput = (): Record<string, unknown> => {
+        const hostile = { workOrderId: WORK_ORDER_ID } as Record<string, unknown>;
+        Object.defineProperty(hostile, "workOrderId", {
+          get() {
+            throw new Error(`boom ${SECRET_PATH}`);
+          },
+          enumerable: true,
+          configurable: true,
+        });
+        return hostile;
+      };
+      const cases: ReadonlyArray<[string, WorkComposition["readSeatAssignments"]]> = [
+        [
+          "proxy",
+          {
+            execute: async (input) =>
+              base.readSeatAssignments.execute(
+                new Proxy(input as object, {
+                  get(target, key) {
+                    if (key === "workOrderId") {
+                      throw new Error(`boom ${SECRET_PATH}`);
+                    }
+                    return Reflect.get(target, key);
+                  },
+                }),
+              ),
+          },
+        ],
+        [
+          "accessor-getter",
+          {
+            execute: async () => base.readSeatAssignments.execute(throwingGetterInput()),
+          },
+        ],
+      ];
+      for (const [label, stub] of cases) {
+        configureStubs({ readSeatAssignments: stub });
+        const res = await get(WORK_ORDER_ID);
+        expect(res.status, label).toBe(400);
+        expect(res.body.code, label).toBe("INVALID_REQUEST");
+        expect(res.body.result, label).toBeNull();
+        expect(res.text, label).not.toContain("boom");
+        expect(res.text, label).not.toContain("MARK-SECRET-PATH");
+      }
     });
 
     it("GET /v1/work-orders/:id/seats returns bare 500 INTERNAL_ERROR on unexpected throw", async () => {
