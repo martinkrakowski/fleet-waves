@@ -244,11 +244,26 @@ describe('OrchestratorRequestsUseCase', () => {
       expect(repo.total()).toBe(0);
     });
 
-    it('list refuses non-array, empty, invalid-element, and revoked-proxy states', async () => {
+    it('list refuses non-array, empty, invalid-element, revoked-proxy, and throwing-proxy states', async () => {
       const revocable = Proxy.revocable([] as unknown[], {});
       revocable.revoke();
       const sparseWithHole = new Array<unknown>(2);
       sparseWithHole[1] = 'queued';
+      // A live Proxy whose `length` read throws, and one whose indexed-element
+      // read throws: both must be refused, not propagated.
+      const throwingLength = new Proxy(['queued'] as unknown[], {
+        get(_target, property) {
+          if (property === 'length') {
+            throw new Error('length trap exploded');
+          }
+          return Reflect.get(_target, property);
+        },
+      });
+      const throwingElement = new Proxy(['queued'] as unknown[], {
+        getOwnPropertyDescriptor() {
+          throw new Error('element trap exploded');
+        },
+      });
       const cases: unknown[] = [
         'queued',
         [],
@@ -256,6 +271,8 @@ describe('OrchestratorRequestsUseCase', () => {
         ['queued', 3],
         sparseWithHole,
         revocable.proxy,
+        throwingLength,
+        throwingElement,
       ];
 
       for (const states of cases) {
@@ -406,6 +423,26 @@ describe('OrchestratorRequestsUseCase', () => {
       for (const result of [otherWorkOrder, otherProject, otherSession]) {
         expect(result).toMatchObject({ outcome: 'refused', code: 'immutable-field-changed' });
       }
+      expect(repo.calls.save).toBe(0);
+    });
+
+    it('maps preflight get refusals, unknowns, and throws without calling save', async () => {
+      repo.override.get = { outcome: 'refused', code: 'invalid-store-config' };
+      expect(await useCase.create(bodyFor(ID), REQUESTED_BY)).toMatchObject({
+        outcome: 'refused',
+        code: 'invalid-store-config',
+      });
+
+      repo.override.get = { outcome: 'unknown', code: 'unreadable-store' };
+      expect(await useCase.create(bodyFor(ID), REQUESTED_BY)).toMatchObject({
+        outcome: 'unknown',
+        code: 'unreadable-store',
+      });
+
+      repo.override.get = undefined;
+      repo.throwOn = 'get';
+      expect(await useCase.create(bodyFor(ID), REQUESTED_BY)).toMatchObject({ outcome: 'unknown', code: 'io-error' });
+
       expect(repo.calls.save).toBe(0);
     });
 
