@@ -88,6 +88,9 @@ import type {
 
 export interface ComposeConductorInput {
   readonly stateDir?: string;
+  /** CDR1c: the lane-run stores the composition shares; built here from `stateDir` when omitted. */
+  readonly laneRunRepository?: LaneRunRepositoryAdapter;
+  readonly laneRunJournal?: LaneRunJournalAdapter;
   readonly evidence: FleetCliRuntime['evidence'];
   readonly profileRead: ProjectProfileReadPort;
   /** The attention and owner-question use cases the park notices delegate to (K6-3). */
@@ -157,17 +160,19 @@ export function composeConductor(input: ComposeConductorInput) {
 
   // K7: the conductor's stores and its record-only controls. Nothing here
   // dispatches.
-  const laneRunRepository = new LaneRunRepositoryAdapter({ stateDir });
+  const laneRunRepository = input.laneRunRepository ?? new LaneRunRepositoryAdapter({ stateDir });
   // FT2: the lease adapter is built first so the journal can verify the fence
   // token each fenced append presents against the current driver lease.
   const conductorDriverLease = new ConductorDriverLeaseAdapter({ stateDir });
-  const laneRunJournal = new LaneRunJournalAdapter({
-    stateDir,
-    // Journal writes carry the run's own lease token, so they verify against
-    // the run's lease, not the driver lease.
-    verifyFence: (token, nowIso, runId) =>
-      runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
-  });
+  const laneRunJournal =
+    input.laneRunJournal ??
+    new LaneRunJournalAdapter({
+      stateDir,
+      // Journal writes carry the run's own lease token, so they verify against
+      // the run's lease, not the driver lease.
+      verifyFence: (token, nowIso, runId) =>
+        runId === null ? Promise.resolve('no-lease') : laneRunRepository.verifyFence(runId, token, nowIso),
+    });
   const conductorHalt = new ConductorHaltAdapter({ stateDir });
   // LCY4: the killall halt marker the conductor pass reads at pass start and
   // every action admission; read-only whenever the state directory is durable,
