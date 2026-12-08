@@ -94,6 +94,9 @@ export function parseBriefAnswer(answer: unknown): ParseBriefAnswerResult {
     return { ok: false, reason: 'secret-shaped' };
   }
 
+  // A character-count floor would reject concise but structurally valid
+  // briefs; the structural check belongs to `lintBrief`, which requires the
+  // checklist items and the D7 sections regardless of length.
   return { ok: true, dispatch, notes };
 }
 
