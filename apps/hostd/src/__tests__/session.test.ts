@@ -1,0 +1,374 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { encodeFrame, MAX_FRAME_BYTES, type JsonObject } from '@fleet/hostd-protocol';
+import { describe, expect, it } from 'vitest';
+import { createAuditLog, type AuditSink } from '../audit-log.js';
+import { loadConfig, type ConfigLoadResult } from '../config.js';
+import { createHostProbeHandler } from '../handlers/host-probe.js';
+import { runSession, type VerbHandler } from '../session.js';
+
+const AGENT = '0.1.0';
+const CONFIG_OK: ConfigLoadResult = {
+  ok: true,
+  config: { worktreeRoots: ['/srv/wt'], auditLogPath: '/state/audit.jsonl' },
+};
+const TMP_ROOT = '/tmp/opencode';
+
+interface HarnessOptions {
+  readonly config?: ConfigLoadResult;
+  readonly handlers?: Map<string, VerbHandler>;
+  readonly audit?: AuditSink;
+  readonly maxInFlight?: number;
+}
+
+function harness(options: HarnessOptions = {}) {
+  const input = new PassThrough();
+  const written: string[] = [];
+  const auditLines: string[] = [];
+  const config = options.config ?? CONFIG_OK;
+  const handlers =
+    options.handlers ??
+    new Map<string, VerbHandler>([['host.probe', createHostProbeHandler({ agentVersion: AGENT, config })]]);
+  const audit = options.audit ?? {
+    append: async (line: string) => {
+      auditLines.push(line);
+    },
+  };
+  const done = runSession({
+    input,
+    output: {
+      write: (chunk: Uint8Array) => {
+        written.push(Buffer.from(chunk).toString('utf8'));
+        return true;
+      },
+    },
+    config,
+    handlers,
+    audit: createAuditLog(audit),
+    agentVersion: AGENT,
+    ...(options.maxInFlight === undefined ? {} : { maxInFlight: options.maxInFlight }),
+  });
+  const frames = (): Record<string, unknown>[] =>
+    written
+      .join('')
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const responsesFor = (id: string): Record<string, unknown>[] => frames().filter((frame) => frame['id'] === id);
+  const until = async (predicate: () => boolean): Promise<void> => {
+    for (let attempt = 0; attempt < 500 && !predicate(); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  };
+  return {
+    input,
+    done,
+    written,
+    auditLines,
+    frames,
+    responsesFor,
+    until,
+    send: (frame: unknown): void => {
+      input.write(encodeFrame(frame));
+    },
+    sendRaw: (bytes: Uint8Array): void => {
+      input.write(bytes);
+    },
+  };
+}
+
+function request(id: string, verb = 'host.probe', args: JsonObject = {}, overrides: Record<string, unknown> = {}) {
+  return { v: 1, id, epoch: 0, verb, args, ...overrides };
+}
+
+const probeResult = () => ({ agentVersion: AGENT, protocolVersion: 1, worktreeRoots: ['/srv/wt'] });
+
+function blockingHandler(): { handler: VerbHandler; calls: Array<(value: JsonObject) => void> } {
+  const calls: Array<(value: JsonObject) => void> = [];
+  const handler: VerbHandler = {
+    handle: () =>
+      new Promise<JsonObject>((resolve) => {
+        calls.push(resolve);
+      }),
+  };
+  return { handler, calls };
+}
+
+describe('hostd stdio session', () => {
+  it('the first frame is a hello carrying protocol 1 and only the handled verbs', async () => {
+    const h = harness();
+    await h.until(() => h.frames().length >= 1);
+    expect(h.frames()[0]).toEqual({ hello: 'fleet-hostd', protocol: 1, agent: AGENT, verbs: ['host.probe'] });
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('nothing but frames is written to stdout', async () => {
+    const h = harness();
+    h.send(request('p1'));
+    h.send(request('p2', 'nope'));
+    h.send(request('p3', 'host.probe', { extra: 1 }));
+    await h.until(() => h.responsesFor('p3').length === 1);
+    h.input.end();
+    expect(await h.done).toBe(0);
+    for (const chunk of h.written) {
+      expect(chunk.endsWith('\n')).toBe(true);
+      const frame = JSON.parse(chunk) as Record<string, unknown>;
+      expect(typeof frame).toBe('object');
+    }
+  });
+
+  it('host.probe returns the agent version, protocol version and configured worktree roots', async () => {
+    const h = harness();
+    h.send(request('p1'));
+    await h.until(() => h.responsesFor('p1').length === 1);
+    expect(h.responsesFor('p1')[0]).toEqual({
+      v: 1,
+      id: 'p1',
+      ok: true,
+      result: { agentVersion: AGENT, protocolVersion: 1, worktreeRoots: ['/srv/wt'] },
+    });
+    h.input.end();
+    await h.done;
+  });
+
+  it('two interleaved requests are each answered once, by id', async () => {
+    const { handler, calls } = blockingHandler();
+    const h = harness({ handlers: new Map([['host.probe', handler]]) });
+    h.send(request('a'));
+    h.send(request('b'));
+    await h.until(() => calls.length === 2);
+    calls[1](probeResult());
+    await h.until(() => h.responsesFor('b').length === 1);
+    expect(h.responsesFor('a')).toHaveLength(0);
+    calls[0](probeResult());
+    await h.until(() => h.responsesFor('a').length === 1);
+    h.input.end();
+    await h.done;
+    expect(h.responsesFor('a')).toHaveLength(1);
+    expect(h.responsesFor('b')).toHaveLength(1);
+    expect(h.responsesFor('a')[0]).toMatchObject({ ok: true });
+    expect(h.responsesFor('b')[0]).toMatchObject({ ok: true });
+  });
+
+  it('the audit log records request id, verb, epoch, an argument digest and the outcome, and no argument value', async () => {
+    const args = { worktree: '/srv/wt/a', existsPaths: ['package.json'] };
+    const handlers = new Map<string, VerbHandler>([
+      [
+        'worktree.inspect',
+        { handle: () => ({ head: 'abc123', status: { bytes: 0, b64: '' }, exists: [true] }) },
+      ],
+    ]);
+    const local = harness({ handlers });
+    local.send(request('w1', 'worktree.inspect', args, { epoch: 7 }));
+    await local.until(() => local.responsesFor('w1').length === 1);
+    local.input.end();
+    await local.done;
+    expect(local.auditLines).toHaveLength(1);
+    const line = local.auditLines[0];
+    const digest = createHash('sha256')
+      .update('{"existsPaths":["package.json"],"worktree":"/srv/wt/a"}', 'utf8')
+      .digest('hex');
+    expect(JSON.parse(line)).toEqual({ id: 'w1', verb: 'worktree.inspect', epoch: 7, argsDigest: digest, outcome: 'ok' });
+    expect(line).not.toContain('/srv/wt/a');
+    expect(line).not.toContain('package.json');
+  });
+
+  it('a malformed frame ends the session with a non-zero exit and no further output', async () => {
+    const cases: Array<[string, Uint8Array]> = [
+      ['empty line', Buffer.from('\n')],
+      ['invalid utf-8', Buffer.from([0xff, 0xfe, 0x0a])],
+      ['invalid json', Buffer.from('{not json\n')],
+      ['array', Buffer.from('[]\n')],
+      ['null', Buffer.from('null\n')],
+      ['oversized', Buffer.concat([Buffer.alloc(MAX_FRAME_BYTES + 1, 0x61), Buffer.from('\n')])],
+    ];
+    for (const [, bytes] of cases) {
+      const h = harness();
+      await h.until(() => h.frames().length >= 1);
+      h.sendRaw(bytes);
+      expect(await h.done).toBe(1);
+      expect(h.written).toHaveLength(1);
+    }
+  });
+
+  it('a request without a usable string id ends the session with a non-zero exit', async () => {
+    const h = harness();
+    await h.until(() => h.frames().length >= 1);
+    h.send({ v: 1, epoch: 0, verb: 'host.probe', args: {} });
+    expect(await h.done).toBe(1);
+    expect(h.written).toHaveLength(1);
+  });
+
+  it('a request with protocol version 2 is answered unsupported-version', async () => {
+    const h = harness();
+    h.send(request('v2', 'host.probe', {}, { v: 2 }));
+    await h.until(() => h.responsesFor('v2').length === 1);
+    expect(h.responsesFor('v2')[0]).toEqual({ v: 1, id: 'v2', ok: false, error: { code: 'unsupported-version' } });
+    h.send(request('after'));
+    await h.until(() => h.responsesFor('after').length === 1);
+    expect(h.responsesFor('after')[0]).toMatchObject({ ok: true });
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('a malformed request envelope with a valid id is answered invalid-args and the session continues', async () => {
+    const h = harness();
+    h.send(request('extra', 'host.probe', {}, { surplus: true }));
+    h.send(request('epoch', 'host.probe', {}, { epoch: -1 }));
+    await h.until(() => h.responsesFor('epoch').length === 1);
+    expect(h.responsesFor('extra')[0]).toEqual({ v: 1, id: 'extra', ok: false, error: { code: 'invalid-args' } });
+    expect(h.responsesFor('epoch')[0]).toEqual({ v: 1, id: 'epoch', ok: false, error: { code: 'invalid-args' } });
+    h.send(request('p'));
+    await h.until(() => h.responsesFor('p').length === 1);
+    expect(h.responsesFor('p')[0]).toMatchObject({ ok: true });
+    h.input.end();
+    await h.done;
+  });
+
+  it('a request naming an unregistered or unhandled verb is answered unknown-verb and the session continues', async () => {
+    const h = harness();
+    h.send(request('unregistered', 'no.such.verb'));
+    h.send(request('unhandled', 'gate.poll'));
+    await h.until(() => h.responsesFor('unhandled').length === 1);
+    expect(h.responsesFor('unregistered')[0]).toEqual({
+      v: 1,
+      id: 'unregistered',
+      ok: false,
+      error: { code: 'unknown-verb' },
+    });
+    expect(h.responsesFor('unhandled')[0]).toEqual({ v: 1, id: 'unhandled', ok: false, error: { code: 'unknown-verb' } });
+    h.send(request('p'));
+    await h.until(() => h.responsesFor('p').length === 1);
+    h.input.end();
+    await h.done;
+  });
+
+  it('invalid verb arguments are answered invalid-args and the session continues', async () => {
+    const h = harness();
+    h.send(request('args', 'host.probe', { unexpected: 1 }));
+    await h.until(() => h.responsesFor('args').length === 1);
+    expect(h.responsesFor('args')[0]).toEqual({ v: 1, id: 'args', ok: false, error: { code: 'invalid-args' } });
+    h.send(request('p'));
+    await h.until(() => h.responsesFor('p').length === 1);
+    expect(h.responsesFor('p')[0]).toMatchObject({ ok: true });
+    h.input.end();
+    await h.done;
+  });
+
+  it('a duplicate in-flight request id is refused without disturbing the active request', async () => {
+    const { handler, calls } = blockingHandler();
+    const h = harness({ handlers: new Map([['host.probe', handler]]) });
+    h.send(request('a'));
+    await h.until(() => calls.length === 1);
+    h.send(request('a'));
+    await h.until(() => h.responsesFor('a').length === 1);
+    expect(h.responsesFor('a')[0]).toEqual({ v: 1, id: 'a', ok: false, error: { code: 'invalid-args' } });
+    calls[0](probeResult());
+    await h.until(() => h.responsesFor('a').length === 2);
+    expect(h.responsesFor('a')[1]).toMatchObject({ ok: true });
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('a request arriving at the concurrency cap is answered busy', async () => {
+    const { handler, calls } = blockingHandler();
+    const h = harness({ handlers: new Map([['host.probe', handler]]), maxInFlight: 1 });
+    h.send(request('a'));
+    await h.until(() => calls.length === 1);
+    h.send(request('b'));
+    await h.until(() => h.responsesFor('b').length === 1);
+    expect(h.responsesFor('b')[0]).toEqual({ v: 1, id: 'b', ok: false, error: { code: 'busy' } });
+    calls[0](probeResult());
+    await h.until(() => h.responsesFor('a').length === 1);
+    expect(h.responsesFor('a')[0]).toMatchObject({ ok: true });
+    h.input.end();
+    await h.done;
+  });
+
+  it('a missing or malformed configuration file refuses every verb but host.probe with not-registered', async () => {
+    const reasons: Array<'missing' | 'unreadable' | 'malformed'> = ['missing', 'unreadable', 'malformed'];
+    for (const reason of reasons) {
+      const h = harness({ config: { ok: false, reason } });
+      h.send(request('w', 'worktree.inspect', { worktree: '/srv/wt/a', existsPaths: [] }));
+      await h.until(() => h.responsesFor('w').length === 1);
+      expect(h.responsesFor('w')[0]).toEqual({ v: 1, id: 'w', ok: false, error: { code: 'not-registered' } });
+      h.send(request('p'));
+      await h.until(() => h.responsesFor('p').length === 1);
+      expect(h.responsesFor('p')[0]).toEqual({
+        v: 1,
+        id: 'p',
+        ok: true,
+        result: { agentVersion: AGENT, protocolVersion: 1, worktreeRoots: [] },
+      });
+      h.input.end();
+      await h.done;
+    }
+  });
+
+  it('config refuses relative worktreeRoots, more than 64 worktreeRoots, or auditLogPath outside stateDir or inside a worktree', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-'));
+    const stateDir = path.join(dir, 'state');
+    const cases: Array<[string, unknown, boolean]> = [
+      ['relative root', { worktreeRoots: ['srv/wt'] }, false],
+      ['empty root', { worktreeRoots: [''] }, false],
+      ['non-array roots', { worktreeRoots: '/srv/wt' }, false],
+      ['null document', null, false],
+      ['array document', [], false],
+      ['sixty-five roots', { worktreeRoots: Array.from({ length: 65 }, (_, i) => `/srv/wt${i}`) }, false],
+      ['sixty-four roots', { worktreeRoots: Array.from({ length: 64 }, (_, i) => `/srv/wt${i}`) }, true],
+      ['audit log escaping stateDir', { worktreeRoots: ['/srv/wt'], auditLogPath: '../escape.jsonl' }, false],
+      ['empty audit log path', { worktreeRoots: ['/srv/wt'], auditLogPath: '' }, false],
+      [
+        'audit log inside a worktree',
+        { worktreeRoots: [path.join(stateDir, 'wt')], auditLogPath: 'wt/audit.jsonl' },
+        false,
+      ],
+      ['default audit log', { worktreeRoots: ['/srv/wt'] }, true],
+    ];
+    for (const [name, document, valid] of cases) {
+      const configPath = path.join(dir, `${name.replace(/\W+/g, '-')}.json`);
+      await writeFile(configPath, JSON.stringify(document));
+      const result = await loadConfig(configPath, stateDir);
+      expect(result.ok, name).toBe(valid);
+      if (valid && result.ok) {
+        expect(result.config.auditLogPath).toBe(path.join(stateDir, 'audit.jsonl'));
+      }
+    }
+    expect(await loadConfig(path.join(dir, 'absent.json'), stateDir)).toEqual({ ok: false, reason: 'missing' });
+  });
+
+  it('an audit log write failure fails closed and refuses the request with internal', async () => {
+    const h = harness({
+      audit: {
+        append: async () => {
+          throw new Error('disk full');
+        },
+      },
+    });
+    h.send(request('p'));
+    await h.until(() => h.responsesFor('p').length === 1);
+    expect(h.responsesFor('p')[0]).toEqual({ v: 1, id: 'p', ok: false, error: { code: 'internal' } });
+    h.input.end();
+    await h.done;
+  });
+
+  it('a handler failure returns internal error without corrupting stdout', async () => {
+    const handlers = new Map<string, VerbHandler>([
+      ['host.probe', { handle: () => ({ broken: 1n as unknown as number }) }],
+    ]);
+    const h = harness({ handlers });
+    h.send(request('bad'));
+    await h.until(() => h.responsesFor('bad').length === 1);
+    expect(h.responsesFor('bad')[0]).toEqual({ v: 1, id: 'bad', ok: false, error: { code: 'internal' } });
+    h.input.end();
+    expect(await h.done).toBe(0);
+    for (const chunk of h.written) {
+      expect(chunk.endsWith('\n')).toBe(true);
+      expect(() => JSON.parse(chunk)).not.toThrow();
+    }
+  });
+});
