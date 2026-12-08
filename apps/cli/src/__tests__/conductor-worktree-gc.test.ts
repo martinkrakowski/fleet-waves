@@ -16,7 +16,9 @@ import { lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
   WORKTREE_GC_INTERVAL_MS,
+  WORKTREE_GC_REFUSED_MEMO_MS,
   WorktreeGcGate,
+  clampRefusedMemo,
   decisionOfSummary,
   sweepErrorCode,
   sweepInBatches,
@@ -25,7 +27,7 @@ import {
   reaperPolicyForSweep,
   sweepWorktrees,
 } from '../conductor-worktree-gc.js';
-import { WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, reclaimDeadLock, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
+import { WORKTREE_GC_MAX_MEMO_ENTRIES, WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, reclaimDeadLock, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
 
 const NOW = '2026-12-01T00:00:00.000Z';
 
@@ -1017,6 +1019,81 @@ describe('GCU1: cursor, budget split and refusal counts', () => {
       expect(store.load()).toEqual({ ...base, cursor: null, refusedMemo: { ok: 9 } });
       writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify(base));
       expect(store.load()).toEqual(base); // the old shape is unchanged
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const HUNDRED_YEARS_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+  const MEMO_BASE = { nextDueMs: 0, lastRunMs: 0, runningUntilMs: 0, ownerToken: '' };
+
+  it('clamps persisted refusedMemo expiry to nowMs + WORKTREE_GC_REFUSED_MEMO_MS without lengthening shorter expiries', async () => {
+    const t = Date.parse(NOW);
+    const ceiling = t + WORKTREE_GC_REFUSED_MEMO_MS;
+    const dir = tmp();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify({ ...MEMO_BASE, refusedMemo: { far: t + HUNDRED_YEARS_MS, near: t + 1000 } }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await gate.claim(t, false, 135_000, true)).toBeNull();
+      expect(store.load()?.refusedMemo).toEqual({ far: ceiling, near: t + 1000 });
+      expect(gate.skipList(t + WORKTREE_GC_REFUSED_MEMO_MS + 1)).toEqual([]); // the far entry no longer outlives one window
+
+      // applyProgress clamps what it keeps, too, even when the in-memory memo was set without a claim.
+      (gate as unknown as { refusedMemo: Record<string, number> }).refusedMemo = { far: t + HUNDRED_YEARS_MS, near: t + 1000 };
+      await gate.recordProgress(t, null, []);
+      expect(store.load()?.refusedMemo).toEqual({ far: ceiling, near: t + 1000 });
+
+      // Without a store the claim clamps the in-memory memo.
+      const memoryGate = new WorktreeGcGate();
+      (memoryGate as unknown as { refusedMemo: Record<string, number> }).refusedMemo = { far: t + HUNDRED_YEARS_MS, near: t + 1000 };
+      expect(await memoryGate.claim(t, false, 135_000, true)).toBeNull();
+      expect((memoryGate as unknown as { refusedMemo: Record<string, number> }).refusedMemo).toEqual({ far: ceiling, near: t + 1000 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops expired refusedMemo entries at the next applyProgress while keeping normal expiries untouched', async () => {
+    const t = Date.parse(NOW);
+    const dir = tmp();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify({ ...MEMO_BASE, refusedMemo: { past: t - 1, edge: t, ok: t + 1000 } }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await gate.claim(t, false, 135_000, true)).toBeNull();
+      await gate.recordProgress(t, null, []);
+      expect(store.load()?.refusedMemo).toEqual({ ok: t + 1000 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops __proto__ and non-safe-integer or negative refusedMemo entries on load', () => {
+    const dir = tmp();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const memo =
+        '{"ok":9,"zero":0,"__proto__":5,"constructor":5,"prototype":5,"neg":-1,"nul":null,"inf":1e999,"frac":1.5,"huge":1e300,"text":"7","flag":true,"obj":{}}';
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), `{"nextDueMs":1,"lastRunMs":1,"runningUntilMs":0,"ownerToken":"","refusedMemo":${memo}}`);
+      const loaded = store.load();
+      expect(loaded?.refusedMemo).toEqual({ ok: 9, zero: 0 });
+      expect(Object.getPrototypeOf(loaded?.refusedMemo)).toBe(Object.prototype);
+      expect(Object.keys(loaded?.refusedMemo ?? {}).sort()).toEqual(['ok', 'zero']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('caps refusedMemo at WORKTREE_GC_MAX_MEMO_ENTRIES on load', () => {
+    const dir = tmp();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const refusedMemo = Object.fromEntries(Array.from({ length: WORKTREE_GC_MAX_MEMO_ENTRIES + 904 }, (_, i) => [`run-${i}`, 1000 + i]));
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify({ ...MEMO_BASE, refusedMemo }));
+      expect(WORKTREE_GC_MAX_MEMO_ENTRIES).toBe(4096);
+      expect(Object.keys(store.load()?.refusedMemo ?? {})).toHaveLength(4096);
+      expect(Object.keys(clampRefusedMemo(refusedMemo, 0))).toHaveLength(4096);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

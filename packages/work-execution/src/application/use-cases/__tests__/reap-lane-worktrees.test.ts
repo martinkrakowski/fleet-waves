@@ -2054,3 +2054,128 @@ describe('ReapLaneWorktreesUseCase', () => {
     expect(journal.removeCalls().map((call) => call.worktreePath)).toEqual([WT_1]);
   });
 });
+
+describe('the clone listing shortcut namespace guard', () => {
+  const CLONE = '/srv/fleet/clone';
+  const ROOT = '/srv/fleet/worktrees';
+  const RECORDED = `${ROOT}/wt-1`;
+  const GONE_TIP = 'unknown (worktree already gone)';
+
+  const listed = (...paths: string[]) => ({
+    outcome: 'listed' as const,
+    worktrees: paths.map((path) => ({ path, head: COMMIT, branch: null, locked: false, prunable: false })),
+  });
+
+  function listingHarness(listing: () => unknown, options: Parameters<typeof harness>[0] = {}) {
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a')],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: RECORDED, artifacts: sealedArtifacts() })],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] })],
+      journalStates: new Map([[RUN_1, 'merged']]),
+      inspect: () => ({ outcome: 'unknown', reason: 'probe unreadable' }) as InspectWorktreeForRemovalResult,
+      ...options,
+    });
+    (h.workspace as { listWorktrees?: unknown }).listWorktrees = async () => listing();
+    return h;
+  }
+
+  it('falls through to inspection when listing holds physical path and run records symlinked logical path', async () => {
+    const cases: Record<string, unknown> = {
+      'symlinked worktree root': listed(CLONE, `/phys/worktrees/other`, `/phys/worktrees/wt-9`),
+      'mixed listing with one physical entry outside the root': listed(CLONE, `${ROOT}/other`, '/phys/worktrees/wt-1'),
+      'symlinked clone path': listed('/phys/clone', `${ROOT}/other`),
+    };
+    for (const [label, listing] of Object.entries(cases)) {
+      const h = listingHarness(() => listing);
+      const result = await reap(h, { dryRun: false });
+      expect(result.alreadyRemoved, label).toEqual([]);
+      expect(result.refused, label).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+      expect(h.journal.entries, label).toEqual([]);
+      expect(h.inspectCalls(), label).toHaveLength(1);
+    }
+  });
+
+  it('falls through to inspection when the recorded path is outside the worktree root', async () => {
+    const h = listingHarness(() => listed(CLONE, `${ROOT}/other`), {
+      attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/elsewhere', artifacts: sealedArtifacts() })],
+    });
+    const result = await reap(h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([]);
+    expect(h.journal.entries).toEqual([]);
+    expect(h.inspectCalls()).toHaveLength(1);
+  });
+
+  it('still takes the shortcut on a plain-root listing miss', async () => {
+    const h = listingHarness(() => listed(CLONE, `${ROOT}/other`));
+    const result = await reap(h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(result.refused).toEqual([]);
+    expect(result.journalFailed).toEqual([]);
+    expect(h.inspectCalls()).toEqual([]);
+    expect(h.journal.entries).toHaveLength(1);
+    expect(h.journal.entries[0]).toMatchObject({ attemptId: 'attempt-1', status: 'completed', action: 'collect' });
+    expect(h.journal.entries[0]!.detail).toContain(GONE_TIP);
+    expect(h.journal.entries[0]!.detail).not.toContain(RECORDED);
+  });
+
+  it('does not declare a listed worktree gone', async () => {
+    const h = listingHarness(() => listed(CLONE, RECORDED));
+    const result = await reap(h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([]);
+    expect(h.inspectCalls()).toHaveLength(1);
+  });
+
+  it('falls through to inspection when listWorktrees throws', async () => {
+    const h = listingHarness(() => {
+      throw new Error('list failed');
+    });
+    const result = await reap(h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([]);
+    expect(h.inspectCalls()).toHaveLength(1);
+    expect(h.journal.entries).toEqual([]);
+  });
+
+  it('falls through to inspection when listWorktrees returns a malformed or unavailable listing', async () => {
+    const entry = (overrides: Record<string, unknown>) => ({
+      path: `${ROOT}/other`,
+      head: COMMIT,
+      branch: null,
+      locked: false,
+      prunable: false,
+      ...overrides,
+    });
+    const sparse: unknown[] = [entry({ path: CLONE }), entry({})];
+    sparse.length = 3;
+    sparse[2] = sparse[1];
+    delete sparse[1];
+    const cases: Record<string, unknown> = {
+      'not a record': 'listed',
+      unknown: { outcome: 'unknown', reason: 'x' },
+      'non-array worktrees': { outcome: 'listed', worktrees: 'nope' },
+      empty: { outcome: 'listed', worktrees: [] },
+      sparse: { outcome: 'listed', worktrees: sparse },
+      'non-boolean prunable': { outcome: 'listed', worktrees: [entry({ path: CLONE }), entry({ prunable: 'no' })] },
+      'relative path': { outcome: 'listed', worktrees: [entry({ path: CLONE }), entry({ path: 'wt/other' })] },
+    };
+    for (const [label, listing] of Object.entries(cases)) {
+      const h = listingHarness(() => listing);
+      const result = await reap(h, { dryRun: false });
+      expect(result.alreadyRemoved, label).toEqual([]);
+      expect(h.inspectCalls(), label).toHaveLength(1);
+      expect(h.journal.entries, label).toEqual([]);
+    }
+  });
+
+  it('records journalFailed when journal append fails on a plain-root listing miss', async () => {
+    const h = listingHarness(() => listed(CLONE, `${ROOT}/other`));
+    h.journal.appendJournalEntry = async () => {
+      throw new Error('journal write failed');
+    };
+    const result = await reap(h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(result.journalFailed).toEqual([
+      { runId: RUN_1, attemptId: 'attempt-1', branchTip: GONE_TIP, reason: 'journal write failed' },
+    ]);
+    expect(h.inspectCalls()).toEqual([]);
+  });
+});
