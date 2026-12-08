@@ -21,11 +21,7 @@ export type BriefAnswerViolation =
   | 'text-before-notes-marker'
   | 'notes-after-dispatch'
   | 'empty-dispatch'
-  | 'dispatch-too-short'
   | 'secret-shaped';
-
-// Every real brief has a title, a Tier line, ## Files and the closing line.
-export const MIN_DISPATCH_CHARS = 400;
 
 export type ParseBriefAnswerResult =
   | { readonly ok: true; readonly dispatch: string; readonly notes: string }
@@ -98,10 +94,9 @@ export function parseBriefAnswer(answer: unknown): ParseBriefAnswerResult {
     return { ok: false, reason: 'secret-shaped' };
   }
 
-  if (dispatch.trim().length < MIN_DISPATCH_CHARS) {
-    return { ok: false, reason: 'dispatch-too-short' };
-  }
-
+  // A character-count floor would reject concise but structurally valid
+  // briefs; the structural check belongs to `lintBrief`, which requires the
+  // checklist items and the D7 sections regardless of length.
   return { ok: true, dispatch, notes };
 }
 

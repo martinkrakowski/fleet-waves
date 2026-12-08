@@ -265,11 +265,29 @@ describe('AuthorBriefUseCase', () => {
     expect(h.prepareCalls).toHaveLength(0);
   });
 
-  it('refuses with parse-violation and no retry when the dispatch is too short', async () => {
-    const h = harness({ session: { outcome: 'answered', answer: answerOf('too short') } });
-    expect(await author(h, validRequest())).toEqual({ outcome: 'refused', reason: 'parse-violation', detail: 'dispatch-too-short' });
+  it('authors a concise but lint-clean dispatch without a character-count floor', async () => {
+    const concise = [
+      '# Fix the typo in README.md',
+      'Tier 1. Size: about 10 minutes, one commit.',
+      '## File list',
+      '- README.md',
+      '## Commands',
+      '- yarn lint',
+      '## Validity',
+      'Valid at the base commit.',
+      '## Hard to undo',
+      'None.',
+      '## Assumptions',
+      'Only README.md changes.',
+      '## Challenge this',
+      'The one-line fix.',
+    ].join('\n');
+    const h = harness({ session: { outcome: 'answered', answer: answerOf(concise) } });
+    const result = await author(h, validRequest());
+    expect(result.outcome).toBe('authored');
     expect(h.sessionCalls).toHaveLength(1);
-    expect(h.prepareCalls).toHaveLength(0);
+    expect(h.prepareCalls).toHaveLength(1);
+    expect(h.prepareCalls[0]?.proseMarkdown).toBe(concise);
   });
 
   it('refuses with lint-violation when the dispatch misses a required section', async () => {

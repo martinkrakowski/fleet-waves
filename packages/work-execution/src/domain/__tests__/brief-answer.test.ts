@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { MIN_DISPATCH_CHARS, parseBriefAnswer, lintBrief } from '../brief-answer.js';
+import { parseBriefAnswer, lintBrief } from '../brief-answer.js';
 
 const REALISTIC_DISPATCH = [
   '# CO15: Split the authoring answer',
@@ -36,7 +36,6 @@ describe('parseBriefAnswer', () => {
       REALISTIC_DISPATCH,
     ].join('\n');
 
-    expect(REALISTIC_DISPATCH.length).toBeGreaterThanOrEqual(MIN_DISPATCH_CHARS);
     expect(parseBriefAnswer(answer)).toEqual({
       ok: true,
       notes: 'Candidate notes paragraph one.\n\nCandidate notes paragraph two.',
@@ -61,32 +60,30 @@ describe('parseBriefAnswer', () => {
     expect(result.dispatch).toBe(REALISTIC_DISPATCH);
   });
 
-  it('refuses a nine character dispatch as too short', () => {
-    expect(parseBriefAnswer(answerWithDispatch('too short'))).toEqual({
-      ok: false,
-      reason: 'dispatch-too-short',
-    });
-  });
-
-  it('refuses a dispatch one character under the floor', () => {
-    expect(parseBriefAnswer(answerWithDispatch('x'.repeat(MIN_DISPATCH_CHARS - 1)))).toEqual({
-      ok: false,
-      reason: 'dispatch-too-short',
-    });
-  });
-
-  it('accepts a dispatch of exactly the floor, trimmed and with surrounding whitespace', () => {
-    const exact = 'x'.repeat(MIN_DISPATCH_CHARS);
-    expect(parseBriefAnswer(answerWithDispatch(exact))).toEqual({ ok: true, notes: 'notes', dispatch: exact });
-    expect(parseBriefAnswer(answerWithDispatch(`  ${exact}  `))).toMatchObject({ ok: true });
-  });
-
-  it('measures the floor on the trimmed dispatch', () => {
-    const padded = `   ${'x'.repeat(MIN_DISPATCH_CHARS - 1)}   `;
-    expect(padded.length).toBeGreaterThan(MIN_DISPATCH_CHARS);
-    expect(parseBriefAnswer(answerWithDispatch(padded))).toEqual({
-      ok: false,
-      reason: 'dispatch-too-short',
+  it('accepts a concise but structurally valid dispatch without a character-count floor', () => {
+    // A bounded task needs little explanation: every required section is
+    // present, so `lintBrief` stays clean even though the dispatch is short.
+    const concise = [
+      '# Fix the typo in README.md',
+      'Tier 1. Size: about 10 minutes, one commit.',
+      '## File list',
+      '- README.md',
+      '## Commands',
+      '- yarn lint',
+      '## Validity',
+      'Valid at the base commit.',
+      '## Hard to undo',
+      'None.',
+      '## Assumptions',
+      'Only README.md changes.',
+      '## Challenge this',
+      'The one-line fix.',
+    ].join('\n');
+    expect(lintBrief(concise).ok).toBe(true);
+    expect(parseBriefAnswer(answerWithDispatch(concise))).toEqual({
+      ok: true,
+      notes: 'notes',
+      dispatch: concise,
     });
   });
 
