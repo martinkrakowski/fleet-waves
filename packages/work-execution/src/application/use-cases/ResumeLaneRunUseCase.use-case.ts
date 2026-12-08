@@ -35,7 +35,7 @@ import {
 import type { LaneRunResultReasonCode } from '../../domain/lane-run-step-facts.js';
 import { canEnterLaneRunState, checkLaneRunResume, checkParkEscalation } from '../../domain/lane-run-transitions.js';
 import type { ParkEscalationTransitionRefusal, RunStopMode } from '../../domain/lane-run-transitions.js';
-import type { DirtyWorktreeFact } from '../../domain/park-escalation.js';
+import type { DirtyWorktreeFact, ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
@@ -782,7 +782,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     const { holderId, fence } = lease;
     const first = pending[0];
     let resumeTo: LaneRunStateValue;
-    let escalationDetail: 'commit-pending' | null = null;
+    let escalationDetail: ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null = null;
     // CE1 (this change): a `fix-no-progress` park escalates to `fixing`
     // (mode `commit-pending`) instead of the plain resume check refusing it.
     // `checkParkEscalation` walks the resume check order first, so a stop, a

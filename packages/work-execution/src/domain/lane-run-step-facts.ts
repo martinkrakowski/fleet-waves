@@ -13,7 +13,9 @@ import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN } from './lane-run-records.js';
 import type { LaneRunKeyStep } from './lane-run-records.js';
+import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { SeatFailureOutcome } from './seat-selection.js';
@@ -64,7 +66,7 @@ export function laneRunConductEntry(
   runId: string,
   state: LaneRunStateValue,
   nowIso: string,
-  mode: ParkEscalationMode | null = null,
+  mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null = null,
 ): LaneRunJournalEntryRecord {
   return Object.freeze({
     version: LANE_RUN_JOURNAL_ENTRY_VERSION,
@@ -776,6 +778,37 @@ export function laneRunFixRoundGateDriven(entries: unknown, runId: unknown): boo
   }
 }
 
+/**
+ * R7b: whether this run's journal holds the seat-escalation marker, a conduct
+ * into `fixing` whose `mode` is `escalation-seat`. The marker is written on
+ * that conduct before the unpark save, so it is the one record of an
+ * escalation a crash cannot lose. Another run's entries never count; a
+ * non-array, a sparse or accessor-backed list (`readBoundedDenseArray`), an
+ * entry that is not a plain data record (`snapshotPlainDataRecord`, which
+ * never runs a getter) or a throw reads `false`, never an escalation.
+ * O(N) in the entry count (at most `GATE_RETRY_MAX_ENTRIES`).
+ */
+export function laneRunSeatEscalated(entries: unknown, runId: unknown): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+      return false;
+    }
+    const list = readBoundedDenseArray(entries, GATE_RETRY_MAX_ENTRIES);
+    if (list === null) {
+      return false;
+    }
+    return list.array.some((slot) => {
+      const entry = snapshotPlainDataRecord(slot);
+      return (
+        entry !== null && entry.kind === 'conduct' && entry.runId === runId && entry.state === 'fixing' &&
+        entry.mode === SEAT_ESCALATION_MODE
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
 const PREMERGE_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
 
 /**
@@ -994,6 +1027,133 @@ export function laneRunRecordedSeatAdvance(
     return null;
   }
   return parsed.step;
+}
+
+const NORMALIZED_COLLECT_REFUSAL_REASON_CODES: readonly string[] = [
+  'edit-only-diff-findings',
+  'edits-outside-owned-paths',
+  'staged-content-findings',
+];
+
+/**
+ * True when the run's latest final step-key result is a `collect` refusal at `round` whose reason code
+ * says the commit refusal normalized the worktree (SN1, CB8). The reason alone proves nothing about the
+ * worktree; the decider also needs a live clean-worktree fact. Pure; never throws.
+ */
+export function laneRunCollectRefusalNormalized(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || !Number.isSafeInteger(round) || round < 0) {
+      return false;
+    }
+    let latest: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+        continue;
+      }
+      const parsed = parseLaneRunKey(entry.key);
+      if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+        continue;
+      }
+      latest = entry;
+    }
+    if (latest === null || latest.key === null || latest.outcome !== 'refused') {
+      return false;
+    }
+    const parsed = parseLaneRunKey(latest.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.round !== round || parsed.step !== 'collect') {
+      return false;
+    }
+    return typeof latest.reasonCode === 'string' && NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(latest.reasonCode);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when the latest final `collect` result of one attempt (its round, seat and, when both carry one,
+ * attempt ordinal) is a refusal whose reason code says the commit refusal normalized the worktree. Unlike
+ * `laneRunCollectRefusalNormalized` it stays true after later steps (such as the next round's prepare)
+ * were journalled. Pure; never throws.
+ */
+export function laneRunAttemptCollectRefusalNormalized(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  attemptId: string,
+): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+      return false;
+    }
+    if (typeof attemptId !== 'string' || attemptId.length === 0 || !Array.isArray(entries)) {
+      return false;
+    }
+    let placement: { readonly round: number; readonly seatIndex: number; readonly attemptOrdinal: number | null } | null = null;
+    for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+      if (entry.mintedId === attemptId && (parsed.step === 'prepare' || parsed.step === 'dispatch')) {
+        placement = { round: parsed.round, seatIndex: parsed.seatIndex, attemptOrdinal: parsed.attemptOrdinal };
+        break;
+      }
+    }
+    if (placement === null) {
+      return false;
+    }
+    let latest: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+        continue;
+      }
+      const parsed = parseLaneRunKey(entry.key);
+      if (
+        parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.step !== 'collect' ||
+        parsed.round !== placement.round || parsed.seatIndex !== placement.seatIndex
+      ) {
+        continue;
+      }
+      if (placement.attemptOrdinal !== null && parsed.attemptOrdinal !== null && parsed.attemptOrdinal !== placement.attemptOrdinal) {
+        continue;
+      }
+      latest = entry;
+    }
+    return latest !== null && latest.outcome === 'refused' && typeof latest.reasonCode === 'string' &&
+      NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(latest.reasonCode);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when the run's latest final `prepare` step-key result at `round` is a refusal. A refused fix-round
+ * prepare leaves no attempt at that round, so the round-keyed `laneRunRefusedStep` read cannot see it
+ * while the prior attempt is still `ended`. Pure; never throws.
+ */
+export function laneRunPrepareRefusedAtRound(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+): boolean {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || !Number.isSafeInteger(round) || round < 0) {
+      return false;
+    }
+    let latest: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+        continue;
+      }
+      const parsed = parseLaneRunKey(entry.key);
+      if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId || parsed.round !== round || parsed.step !== 'prepare') {
+        continue;
+      }
+      latest = entry;
+    }
+    return latest !== null && latest.outcome === 'refused';
+  } catch {
+    return false;
+  }
 }
 
 /**

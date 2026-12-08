@@ -33,6 +33,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { SessionStartGate } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type {
@@ -3801,5 +3802,79 @@ describe('AdvanceLaneRunUseCase CI-red fix round (GB4)', () => {
     expect(prose).toContain('[gate] command 1 — fail, exit 1');
     expect(prose).not.toContain('[blocker]');
     expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[gate] command 1 — fail, exit 1']);
+  });
+});
+
+describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)', () => {
+  const ESCALATED_ATTEMPTS = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
+
+  /** A run parked at round 2 and escalated into fixing: the review failure, then the escalation-seat conduct. */
+  async function escalatedHarness(markerMode: 'escalation-seat' | null): Promise<Harness> {
+    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    if (markerMode !== null) {
+      const appended = await harness.runJournal.append(
+        laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, markerMode),
+      );
+      expect(appended.outcome).toBe('appended');
+    }
+    // The real use case selects the seat, over its own copy of the prior (the harness saves the attempt it is answered).
+    const scratch = new AttemptRepositoryAdapter();
+    await scratch.saveAttempt(collectedAttempt());
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo: scratch });
+    harness.setFixAnswer((request) => useCase.prepareFixAttempt(request));
+    return harness;
+  }
+
+  it('prepares the escalation round on the configured seat, in the last round, as a fresh attempt', async () => {
+    const harness = await escalatedHarness('escalation-seat');
+    Object.assign(harness.deps, { escalationSeat: 'fx-2' });
+
+    const result = await advance(harness);
+    expect(result).toEqual({
+      outcome: 'acted',
+      step: 'prepare',
+      key: prepareKey(2, 1, 4),
+      result: 'completed',
+      reasonCode: 'prepared',
+    });
+    expect(harness.fixRequests).toHaveLength(1);
+    expect(harness.fixRequests[0]!.escalationSeatId).toBe('fx-2');
+    const saved = await harness.attemptRepo.findAttemptById(harness.fixRequests[0]!.fixAttemptId);
+    expect(saved?.seatSelection).toMatchObject({ role: 'fix', seatIndex: 1, seatId: 'fx-2', model: 'fix-model-2' });
+    expect(saved?.kind).toBe('fix');
+    expect(saved?.sessionId).toBeNull();
+  });
+
+  it('without the escalation marker the same round-2 fixing run still parks blocker-after-round-2 and sends no escalation seat', async () => {
+    const harness = await escalatedHarness(null);
+    Object.assign(harness.deps, { escalationSeat: 'fx-2' });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null });
+    expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('a commit-pending marker is not a seat escalation: the run still parks blocker-after-round-2', async () => {
+    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const appended = await harness.runJournal.append(
+      laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, 'commit-pending'),
+    );
+    expect(appended.outcome).toBe('appended');
+    Object.assign(harness.deps, { escalationSeat: 'fx-2' });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null });
+    expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('parks seat-plan-exhausted, preparing nothing, when the escalation seat is unset, unknown or not a fix seat', async () => {
+    for (const seat of [undefined, null, 'nope', 'rev-1', 'fp-1', '  ']) {
+      const harness = await escalatedHarness('escalation-seat');
+      Object.assign(harness.deps, seat === undefined ? {} : { escalationSeat: seat });
+
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'seat-plan-exhausted', qualifier: null });
+      expect(harness.fixRequests).toHaveLength(0);
+      expect(harness.briefRequests).toHaveLength(0);
+    }
   });
 });

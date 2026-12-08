@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { GatePredicateAdapter, boundedRedactedOutputTail } from '../GatePredicateAdapter.adapter.js';
+import { GatePredicateAdapter, boundedRedactedOutputTail, fixedNoExitCause } from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -211,9 +211,14 @@ describe('GatePredicateAdapter', () => {
       verdict: 'skipped',
       exitCode: null,
       durationMs: 0,
-      detail: 'not run: an earlier predicate did not pass',
+      detail: 'skipped (commit)',
     });
-    expect(results[2]).toMatchObject({ name: 'command 1: corepack yarn build', kind: 'command', verdict: 'skipped' });
+    expect(results[2]).toMatchObject({
+      name: 'command 1: corepack yarn build',
+      kind: 'command',
+      verdict: 'skipped',
+      detail: 'skipped (commit)',
+    });
     expect(fakeDiff.calls).toBe(0);
     expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
   });
@@ -386,6 +391,53 @@ describe('GatePredicateAdapter', () => {
     expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
   });
 
+  it('encodes the entry separator inside a finding path so the detail stays unambiguous', async () => {
+    const { adapter } = makeAdapter(
+      happyGit,
+      {},
+      {
+        outcome: 'findings',
+        findings: [
+          { path: 'outside; packages/owned/file.ts', line: 2, rule: 'outside-allowed-paths' },
+        ],
+      },
+    );
+
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[1]).toMatchObject({
+      verdict: 'fail',
+      detail: '1 finding(s): outside%3B packages/owned/file.ts:2 outside-allowed-paths',
+    });
+  });
+
+  it('marks every command skipped (diff-check) when diff-check fails', async () => {
+    const request: EvaluateGatePredicatesRequest = {
+      ...REQUEST,
+      spec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [{ argv: ['a'] }, { argv: ['b'] }],
+      },
+    };
+    const { adapter, executor } = makeAdapter(
+      happyGit,
+      {},
+      { outcome: 'findings', findings: [{ path: 'outside/file.ts', rule: 'outside-allowed-paths' }] },
+    );
+
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(request));
+    expect(results[1]).toMatchObject({
+      kind: 'diff-check',
+      verdict: 'fail',
+      detail: '1 finding(s): outside/file.ts outside-allowed-paths',
+    });
+    expect(results.slice(2)).toEqual([
+      { name: 'command 1: a', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (diff-check)' },
+      { name: 'command 2: b', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (diff-check)' },
+    ]);
+    expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
+  });
+
   it('reports unknown on a diff check error and skips commands', async () => {
     const { adapter } = makeAdapter(
       happyGit,
@@ -426,7 +478,7 @@ describe('GatePredicateAdapter', () => {
       verdict: 'skipped',
       exitCode: null,
       durationMs: 0,
-      detail: 'not run: an earlier predicate did not pass',
+      detail: 'skipped (earlier-command)',
     });
     expect(executor.argvRecords.filter((argv) => argv[0] === 'sh')).toHaveLength(1);
   });
@@ -1559,5 +1611,40 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(nullRunResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(nullRunResults[2]).not.toHaveProperty('cause');
+  });
+});
+
+describe('fixedNoExitCause', () => {
+  const run = (over: Partial<CommandRunResult>): CommandRunResult => ({
+    exitCode: null,
+    signal: null,
+    stdout: '',
+    stderr: '',
+    ...over,
+  });
+
+  it('fixedNoExitCause maps each fixed cause code and returns null for any other run', () => {
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job result is not authenticated' }))).toBe(
+      'job-unauthenticated',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'max-buffer' }))).toBe('job-output-overrun');
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job output exceeded its cap' }))).toBe(
+      'job-output-overrun',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job record is gone from the host' }))).toBe(
+      'job-lost',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'timeout' }))).toBe('job-timeout');
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job exceeded its deadline' }))).toBe(
+      'job-timeout',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job ended without an exit code' }))).toBe(
+      'job-died-no-exit',
+    );
+
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'ENOENT: some free text with /secret/path' }))).toBeNull();
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error' }))).toBeNull();
+    expect(fixedNoExitCause(run({ error: 'arbitrary free text' }))).toBeNull();
+    expect(fixedNoExitCause(run({}))).toBeNull();
   });
 });

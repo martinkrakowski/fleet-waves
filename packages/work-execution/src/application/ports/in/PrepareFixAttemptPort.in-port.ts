@@ -28,6 +28,14 @@ export interface PrepareFixAttemptRequest {
    * attempt carries a seat plan.
    */
   readonly unhealthySeatIds?: readonly string[];
+  /**
+   * R7b: the id of the plan's `fix` seat the escalation round must run on. When
+   * given, the fix attempt is bound to that seat and to no other (no
+   * round-robin); a prior without a seat plan, a seat not among the plan's fix
+   * seats or an unhealthy seat refuses. The attempt is still a fresh identity
+   * and never resumes the prior session.
+   */
+  readonly escalationSeatId?: string;
   readonly nowIso?: string;
 }
 

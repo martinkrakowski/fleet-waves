@@ -32,6 +32,7 @@ function healthy(): Record<string, unknown> {
     ],
     seatChains: [{ role: "fix", steps: 2, usable: 2, unavailable: [] }],
     worktreeGc: { state: "enabled" },
+    activeRunsBacklog: { activeRuns: 2, lastActiveRunAtIso: minutesAgo(1), parked: 0, held: 0, queued: 0 },
   };
 }
 
@@ -943,5 +944,213 @@ describe("INV13 worktree gc", () => {
     expect(inv13({ state: "on" }).verdict).toBe("unknown");
     expect(inv13(true).verdict).toBe("unknown");
     expect(inv13([]).verdict).toBe("unknown");
+  });
+});
+
+describe("INV14 active-runs-nonzero-while-backlog", () => {
+  const backlog = (over: Record<string, unknown> = {}) => ({
+    activeRuns: 0,
+    lastActiveRunAtIso: minutesAgo(90),
+    parked: 0,
+    held: 0,
+    queued: 1,
+    ...over,
+  });
+  const inv14 = (activeRunsBacklog: unknown, thresholds?: unknown) =>
+    run({ activeRunsBacklog }, thresholds).find((r) => r.id === "INV14")!;
+
+  it("is ok with the counts as evidence when runs are active, even with a long idle timestamp and a backlog", () => {
+    const r = inv14(backlog({ activeRuns: 2, parked: 1, held: 3, queued: 4 }));
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["activeRuns=2", "parked=1", "held=3", "queued=4"]);
+  });
+
+  it("is ok with backlog=0 when nothing is parked, held or queued, even with no timestamp", () => {
+    const r = inv14(backlog({ queued: 0, lastActiveRunAtIso: null }));
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["activeRuns=0", "backlog=0"]);
+  });
+
+  it("is ok below the threshold, reporting the floor of the idle minutes and the threshold", () => {
+    const r = inv14(backlog({ lastActiveRunAtIso: minutesAgo(59, 59_999) }));
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["activeRuns=0", "idleMin=59", "threshold=60"]);
+  });
+
+  it("fails exactly at the threshold with the queued-not-dispatched category and all the counts", () => {
+    const r = inv14(backlog({ lastActiveRunAtIso: minutesAgo(60), queued: 2 }));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "check=active-runs-nonzero-while-backlog",
+      "category=queued-not-dispatched",
+      "idleMin=60",
+      "threshold=60",
+      "parked=0",
+      "held=0",
+      "queued=2",
+    ]);
+  });
+
+  it("fails with category=parked-awaiting-rescue when anything is parked, ahead of held and queued", () => {
+    const r = inv14(backlog({ parked: 1, held: 1, queued: 1 }));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("category=parked-awaiting-rescue");
+  });
+
+  it("fails with category=held when something is held and nothing is parked, ahead of queued", () => {
+    const r = inv14(backlog({ held: 1, queued: 1 }));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("category=held");
+  });
+
+  it("fails with category=queued-not-dispatched when only units are queued", () => {
+    const r = inv14(backlog({ queued: 5 }));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("category=queued-not-dispatched");
+    expect(r.evidence).toContain("idleMin=90");
+  });
+
+  it("honours a configured threshold: ok at 90 idle minutes under 120, fail at 90 under 90 and under 30", () => {
+    expect(inv14(backlog(), { activeRunsStallMinutes: 120 }).verdict).toBe("ok");
+    expect(inv14(backlog(), { activeRunsStallMinutes: 90 }).verdict).toBe("fail");
+    const r = inv14(backlog(), { activeRunsStallMinutes: 30 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toContain("threshold=30");
+  });
+
+  it("is unknown with refusal:invalid-thresholds for every check when the threshold is 0, NaN, fractional or over 10080", () => {
+    for (const bad of [0, -5, 1.5, 10_081, "60"]) {
+      const r = run({}, { activeRunsStallMinutes: bad });
+      expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
+      expect(r.every((x) => x.evidence[0] === "refusal:invalid-thresholds")).toBe(true);
+    }
+    const nan = run({}, { activeRunsStallMinutes: Number.NaN });
+    expect(nan.every((x) => x.verdict === "unknown")).toBe(true);
+    expect(run({}, { activeRunsStallMinutes: 10_080 }).find((x) => x.id === "INV14")!.verdict).toBe("ok");
+    expect(run({}, { activeRunsStallMinutes: 1 }).find((x) => x.id === "INV14")!.verdict).toBe("ok");
+  });
+
+  it("is unknown with refusal:probe-unavailable when the probe is unavailable", () => {
+    expect(inv14(UNAVAILABLE)).toMatchObject({ verdict: "unknown", evidence: ["refusal:probe-unavailable"] });
+  });
+
+  it("is unknown with refusal:invalid-snapshot when the probe key is missing or null, and refuses every check as hostile input when it is undefined", () => {
+    const missing = healthy();
+    delete missing.activeRunsBacklog;
+    const results = evaluateInvariants(missing as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(results.find((r) => r.id === "INV14")).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+    expect(inv14(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+    const undef = run({ activeRunsBacklog: undefined });
+    expect(undef).toHaveLength(INVARIANT_IDS.length);
+    expect(undef.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
+  });
+
+  it("is unknown with the no-run-journal-timestamp refusal and the counts when no run was ever journaled but work waits", () => {
+    const r = inv14(backlog({ lastActiveRunAtIso: null, parked: 1, held: 2, queued: 3 }));
+    expect(r.verdict).toBe("unknown");
+    expect(r.evidence).toEqual([
+      "refusal:no-run-journal-timestamp",
+      "activeRuns=0",
+      "parked=1",
+      "held=2",
+      "queued=3",
+    ]);
+  });
+
+  it("is unknown with refusal:future-run-timestamp when the last run is after now, and ok at exactly now", () => {
+    const future = inv14(backlog({ lastActiveRunAtIso: new Date(NOW_MS + 1).toISOString() }));
+    expect(future).toMatchObject({ verdict: "unknown", evidence: ["refusal:future-run-timestamp"] });
+    expect(inv14(backlog({ lastActiveRunAtIso: NOW })).verdict).toBe("ok");
+  });
+
+  it("is unknown with exactly one refusal code (malformed-field, or hostile-input for an undefined member) for a non-record, an array, wrong primitive types and bad counts", () => {
+    const bad: unknown[] = [
+      "x",
+      7,
+      true,
+      [],
+      [backlog()],
+      backlog({ activeRuns: "2" }),
+      backlog({ lastActiveRunAtIso: 5 }),
+      backlog({ lastActiveRunAtIso: "yesterday" }),
+      backlog({ lastActiveRunAtIso: "2026-12-02T11:00:00" }),
+      backlog({ lastActiveRunAtIso: undefined }),
+      backlog({ activeRuns: -1 }),
+      backlog({ parked: 1.5 }),
+      backlog({ held: Number.POSITIVE_INFINITY }),
+      backlog({ queued: "1" }),
+      backlog({ queued: null }),
+      backlog({ held: -1 }),
+      backlog({ held: 0.5 }),
+      backlog({ parked: -1 }),
+      backlog({ queued: -1 }),
+      backlog({ queued: 0.5 }),
+      { activeRuns: 0, lastActiveRunAtIso: null, parked: 0, held: 0 },
+    ];
+    for (const probe of bad) {
+      const r = inv14(probe);
+      expect(r.verdict, JSON.stringify(probe)).toBe("unknown");
+      expect(r.evidence, JSON.stringify(probe)).toHaveLength(1);
+      expect(r.evidence[0]).toMatch(/^refusal:(malformed-field|hostile-input)$/);
+    }
+    expect(inv14(backlog({ activeRuns: "2" })).evidence).toEqual(["refusal:malformed-field"]);
+    expect(inv14(backlog({ lastActiveRunAtIso: 5 })).evidence).toEqual(["refusal:malformed-field"]);
+  });
+
+  it("reads only own fields: an inherited prototype-polluting key or a __proto__ payload is never a reading", () => {
+    const polluted = JSON.parse(
+      '{"__proto__":{"activeRuns":5,"parked":0,"held":0,"queued":0,"lastActiveRunAtIso":null}}',
+    );
+    expect(inv14(polluted)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+    const withCtor = JSON.parse(
+      '{"constructor":{"x":1},"prototype":{"y":2},"activeRuns":0,"lastActiveRunAtIso":null,"parked":0,"held":0,"queued":0}',
+    );
+    expect(inv14(withCtor)).toMatchObject({ verdict: "ok", evidence: ["activeRuns=0", "backlog=0"] });
+  });
+
+  it("refuses with refusal:hostile-input for every check when the snapshot holds a throwing getter, without running it", () => {
+    let ran = false;
+    const hostile = {
+      get activeRuns() {
+        ran = true;
+        throw new Error("boom");
+      },
+    };
+    const r = run({ activeRunsBacklog: hostile });
+    expect(ran).toBe(false);
+    expect(r.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
+    expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
+  });
+
+  it("refuses with refusal:hostile-input for every check when the INV14 probe is a Proxy over a valid record", () => {
+    const proxy = new Proxy(backlog({ activeRuns: 1 }), {});
+    const r = run({ activeRunsBacklog: proxy });
+    expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
+  });
+
+  it("is unknown with refusal:malformed-field for an array-like object with a lying length, and refuses a sparse array as hostile input", () => {
+    const lying = { length: 2 ** 31, 0: backlog() };
+    expect(inv14(lying)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+    const sparse = new Array(3);
+    sparse[2] = 1;
+    const r = run({ activeRunsBacklog: backlog(), gatingStalls: sparse });
+    expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
+  });
+
+  it("refuses with a typed all-unknown result when the snapshot is null (invalid-snapshot) or undefined (hostile-input)", () => {
+    const expected: [unknown, string][] = [
+      [null, "refusal:invalid-snapshot"],
+      [undefined, "refusal:hostile-input"],
+    ];
+    for (const [snap, code] of expected) {
+      const r = evaluateInvariants(snap as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+      expect(r).toHaveLength(INVARIANT_IDS.length);
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === code)).toBe(true);
+    }
+  });
+
+  it("is bounded: an oversized snapshot is refused as hostile input instead of being walked", () => {
+    const r = run({ activeRunsBacklog: backlog(), gatingStalls: Array.from({ length: 100_000 }, () => 1) });
+    expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
   });
 });

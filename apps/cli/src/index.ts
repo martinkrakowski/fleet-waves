@@ -9,6 +9,7 @@
  * `CliIo`, so package code never touches `console`.
  */
 
+import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import {
@@ -91,6 +92,7 @@ import { mergeCommands } from './merge.js';
 import { relaunchCommands } from './relaunch.js';
 import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
+import { scorecardCommands } from './commands/scorecard.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 
@@ -150,6 +152,48 @@ interface ParseFlagsOptions {
    * for the `ref` key; every other group stays last-wins.
    */
   readonly repeatableKeys?: ReadonlySet<string>;
+  /**
+   * Refuse an option given twice: `--json` more than once, a key repeated
+   * inside the `--json` object, a flag repeated on argv, or a key given both
+   * in `--json` and as a flag.
+   */
+  readonly rejectDuplicateFlags?: boolean;
+}
+
+/**
+ * The first top-level key that a syntactically valid JSON object text repeats,
+ * or undefined. `JSON.parse` keeps the last duplicate silently, so the text
+ * itself is scanned: strings are skipped with escapes honoured and only the
+ * keys at depth one are decoded.
+ */
+function firstDuplicateJsonKey(raw: string): string | undefined {
+  const seen = new Set<string>();
+  let depth = 0;
+  let expectKey = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const char = raw[index];
+    if (char === '"') {
+      let end = index + 1;
+      while (raw[end] !== '"') {
+        end += raw[end] === '\\' ? 2 : 1;
+      }
+      if (depth === 1 && expectKey) {
+        const key = JSON.parse(raw.slice(index, end + 1)) as string;
+        if (seen.has(key)) return key;
+        seen.add(key);
+        expectKey = false;
+      }
+      index = end;
+    } else if (char === '{' || char === '[') {
+      depth += 1;
+      expectKey = depth === 1 && char === '{';
+    } else if (char === '}' || char === ']') {
+      depth -= 1;
+    } else if (char === ',' && depth === 1) {
+      expectKey = true;
+    }
+  }
+  return undefined;
 }
 
 /** Assign one flag value; a repeatable key accumulates successive values as an array. */
@@ -182,12 +226,26 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   const payload: Payload = {};
   const positionals: string[] = [];
   let jsonPayload: Payload | undefined;
+  const rejectDuplicates = options?.rejectDuplicateFlags === true;
+  const flagKeys = new Set<string>();
+  const setFlag = (key: string, value: unknown): void => {
+    if (rejectDuplicates) {
+      if (flagKeys.has(key)) {
+        throw new CliUsageError(`Option ${key} must not be specified more than once.`);
+      }
+      flagKeys.add(key);
+    }
+    setFlagValue(payload, key, value, options?.repeatableKeys);
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === '--json') {
       const raw = tokens[index + 1];
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
+      }
+      if (rejectDuplicates && jsonPayload !== undefined) {
+        throw new CliUsageError('Option --json must not be specified more than once.');
       }
       index += 1;
       let parsed: unknown;
@@ -200,6 +258,12 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       }
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
         throw new CliUsageError('--json payload must be a JSON object');
+      }
+      if (rejectDuplicates) {
+        const duplicate = firstDuplicateJsonKey(raw);
+        if (duplicate !== undefined) {
+          throw new CliUsageError(`Option ${duplicate} must not be specified more than once.`);
+        }
       }
       jsonPayload = parsed as Payload;
       continue;
@@ -215,40 +279,79 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
     const separator = body.indexOf('=');
     const key = kebabToCamel(separator === -1 ? body : body.slice(0, separator));
     if (separator !== -1) {
-      setFlagValue(payload, key, body.slice(separator + 1), options?.repeatableKeys);
+      setFlag(key, body.slice(separator + 1));
       continue;
     }
     const next = tokens[index + 1];
     if (next === undefined || next.startsWith('--')) {
-      setFlagValue(payload, key, true, options?.repeatableKeys);
+      setFlag(key, true);
       continue;
     }
-    setFlagValue(payload, key, next, options?.repeatableKeys);
+    setFlag(key, next);
     index += 1;
   }
   if (jsonPayload !== undefined) {
-    Object.assign(payload, jsonPayload);
+    if (rejectDuplicates) {
+      for (const key of Object.keys(jsonPayload)) {
+        if (flagKeys.has(key)) {
+          throw new CliUsageError(`Option ${key} must not be specified more than once.`);
+        }
+      }
+    }
+    // Merge through own-property definition, never `Object.assign` (or plain
+    // assignment): a JSON `"__proto__"` key is an own enumerable key of the
+    // parsed object, and `Object.assign` invokes the inherited prototype
+    // setter for it, planting an inherited value that every own-key
+    // whitelist (`Object.keys`) cannot see. Defining it as an own property
+    // keeps it visible to `Object.keys`, so command groups reject it as the
+    // unknown option it is.
+    for (const key of Object.keys(jsonPayload)) {
+      Object.defineProperty(payload, key, {
+        value: jsonPayload[key],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
   if (positionals.length > 0) {
     payload['positional'] = positionals;
   }
   return payload;
 }
+/** The command group token: the first argument that is not the `--state-dir` option or its value. */
+function groupTokenOf(argv: readonly string[]): string | undefined {
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === '--state-dir') {
+      index += 1;
+    } else if (!argv[index].startsWith('--state-dir=')) {
+      return argv[index];
+    }
+  }
+  return undefined;
+}
+
 /**
  * Strip the global `--state-dir <path>` / `--state-dir=<path>` option from any
  * position so it never reaches group dispatch or `parseFlags`, falling back to
  * the `FLEET_STATE_DIR` environment value when the flag is omitted. Valid
  * paths are normalized with `path.resolve`; a missing, empty or malformed
- * value is a usage error.
+ * value is a usage error. The last occurrence wins, except when
+ * `rejectDuplicate` is set (the `scorecard` group), where a second one is a
+ * usage error.
  */
 export function extractStateDirOption(
   argv: readonly string[],
   envStateDir?: string,
+  rejectDuplicate = false,
 ): { readonly stateDir?: string; readonly restArgv: readonly string[] } {
   let stateDir: string | undefined;
   const restArgv: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
+    if (rejectDuplicate && (token === '--state-dir' || token.startsWith('--state-dir=')) && stateDir !== undefined) {
+      throw new CliUsageError('Option --state-dir must not be specified more than once.');
+    }
     if (token === '--state-dir') {
       const value = argv[index + 1];
       index += 1;
@@ -282,6 +385,28 @@ export function extractStateDirOption(
   return { stateDir, restArgv };
 }
 
+function unknownPullRequestCount(period: unknown): unknown {
+  const ciCost = (period as { ciCost?: { unknownPullRequestCount?: unknown } } | null | undefined)?.ciCost;
+  return ciCost?.unknownPullRequestCount;
+}
+
+/**
+ * `scorecard` exit codes: an appended or already-present row completes (0); a
+ * comparison completes only with no unknown row and no unknown pull-request CI
+ * cost in either period. A refusal, an unknown count that is not exactly zero
+ * and any outcome this table does not know are exit 1, never success.
+ */
+function scorecardExitCode(result: Record<string, unknown>, outcome: string, subcommand?: string): number {
+  if (subcommand === 'append') {
+    return outcome === 'appended' || outcome === 'already-present' ? 0 : 1;
+  }
+  if (subcommand === 'compare' && outcome === 'compared') {
+    const counts = [result.unknownRowCount, unknownPullRequestCount(result.before), unknownPullRequestCount(result.after)];
+    return counts.every((count) => count === 0) ? 0 : 1;
+  }
+  return 1;
+}
+
 /**
  * The process exit code for one command result: an outcome in
  * NON_ZERO_OUTCOMES is a refusal-family exit (1), anything else completes
@@ -291,6 +416,9 @@ export function exitCodeForResult(result: unknown, group?: string, subcommand?: 
   if (typeof result === 'object' && result !== null && 'outcome' in result) {
     const outcome = (result as { outcome: unknown }).outcome;
     if (typeof outcome === 'string') {
+      if (group === 'scorecard') {
+        return scorecardExitCode(result as Record<string, unknown>, outcome, subcommand);
+      }
       // `questions wait` reports the settled lifecycle state itself: answered
       // and acknowledged complete the wait, while rejected, expired and
       // timeout are refusal-family exits with the state named in the body.
@@ -330,6 +458,7 @@ const COMMANDS: Readonly<Record<string, Readonly<Record<string, CommandHandler>>
   relaunch: relaunchCommands,
   release: releaseCommands,
   cutover: cutoverCommands,
+  scorecard: scorecardCommands,
 };
 
 // ---------------------------------------------------------------------------
@@ -965,6 +1094,8 @@ Commands:
   cutover shadow attest --fact <id> --note <text> --expected-revision <n> --operation-id <id> --authority <label> [--evidence <text>] [--deadline-iso <iso>]
   cutover switch --expected-revision <n> --operation-id <id> --relaunch-plan-digest <64 hex> [--now-iso <iso>] [--deadline-iso <iso>]
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
+  scorecard append --run-id <id> [--now-iso <iso>]
+  scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1050,7 +1181,11 @@ export async function runCli(
   sentinelOptions?: SentinelCliOptions,
 ): Promise<number> {
   try {
-    const { stateDir, restArgv } = extractStateDirOption(argv, process.env.FLEET_STATE_DIR);
+    const { stateDir, restArgv } = extractStateDirOption(
+      argv,
+      process.env.FLEET_STATE_DIR,
+      groupTokenOf(argv) === 'scorecard',
+    );
     if (restArgv.length === 0) {
       io.stderr(`${HELP_TEXT}\n`);
       return 2;
@@ -1177,6 +1312,20 @@ export async function runCli(
         return planHelpExit;
       }
     }
+    // `scorecard --help` needs no runtime. A `--state-dir` that is not an
+    // existing directory is refused before anything is composed or run, so the
+    // scorecard adapter never creates the path and `compare` never reads a
+    // missing directory as an absent scorecard.
+    if (group === 'scorecard') {
+      if (restArgv.length === 2 && isHelpToken(restArgv[1])) {
+        io.stdout(`${groupHelp(group)}\n`);
+        return 0;
+      }
+      if (stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+        io.stderr('--state-dir must name an existing directory\n');
+        return 2;
+      }
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
     let activeRuntime: FleetCliRuntime;
@@ -1285,6 +1434,7 @@ export async function runCli(
       (group === 'owner-items' && (subcommand === 'resolve' || subcommand === 'withdraw'));
     const payload = parseFlags(rest, {
       allowPositional,
+      rejectDuplicateFlags: group === 'scorecard',
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
         : {}),

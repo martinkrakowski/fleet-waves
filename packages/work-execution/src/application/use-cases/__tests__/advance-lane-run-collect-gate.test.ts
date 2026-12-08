@@ -3262,3 +3262,168 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     ]);
   });
 });
+
+describe('GRN1: a gate diff-check refusal reaches the journal and the receipts', () => {
+  const CHECKS = JSON.stringify({
+    stepLimit: 100,
+    timeLimitSeconds: 2700,
+    expectedArtifacts: [],
+    acceptanceChecks: ['build'],
+    modelAssignment: { model: 'model-example-1' },
+  });
+  const COMMIT_PASS: GatePredicateResult = {
+    name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'HEAD is the candidate commit',
+  };
+
+  function resultsWith(diff: GatePredicateResult, command: GatePredicateResult): GatePredicateResult[] {
+    return [COMMIT_PASS, diff, command];
+  }
+
+  async function receiptHarness(results: GatePredicateResult[]) {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected], {
+      wireReviewAssessment: true,
+      wireGateReceipts: true,
+    });
+    await harness.setManifest(CHECKS);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    harness.setGateAnswer({ verdict: 'failed', reason: 'gate failed', results });
+    return harness;
+  }
+
+  it('journals gate-failed with the diff-check code and records the skipped receipt with the screened failing file', async () => {
+    const harness = await receiptHarness(resultsWith(
+      {
+        name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: null, durationMs: 1,
+        detail: '1 finding(s): outside/file.ts outside-allowed-paths',
+      },
+      {
+        name: 'command 1: yarn build', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0,
+        detail: 'skipped (diff-check)',
+      },
+    ));
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'completed', reasonCode: 'gate-failed',
+    });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed',
+      detail: 'diff-check-outside-allowed-paths',
+    }));
+    expect(harness.gateReceiptRequests).toHaveLength(1);
+    expect(harness.gateReceiptRequests[0]?.evidenceRef).toBe(
+      'run-journal:' + gateKey() + '#skipped-diff-check:diff-check-outside-allowed-paths',
+    );
+    expect(harness.gateReceiptRequests[0]?.receipts).toEqual([
+      { procedureName: 'build', result: 'skipped', exitCode: null, failingFile: 'outside/file.ts' },
+    ]);
+  });
+
+  it('keeps detail null for a command failure with passing diff-check and keeps gate-infrastructure park for exit 127', async () => {
+    const diffPass: GatePredicateResult = {
+      name: 'diff-check', kind: 'diff-check', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'no findings',
+    };
+    const failed = await receiptHarness(resultsWith(diffPass, {
+      name: 'command 1: yarn build', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'exit 1',
+    }));
+    expect(await advance(failed)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'completed', reasonCode: 'gate-failed',
+    });
+    expect(await failed.runJournal.listForRun(RUN_ID)).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: null,
+    }));
+    expect(failed.gateReceiptRequests[0]?.evidenceRef).toBe('run-journal:' + gateKey());
+    expect(failed.gateReceiptRequests[0]?.receipts).toEqual([
+      { procedureName: 'build', result: 'fail', exitCode: 1 },
+    ]);
+
+    const infra = await receiptHarness(resultsWith(diffPass, {
+      name: 'command 1: yarn build', kind: 'command', verdict: 'fail', exitCode: 127, durationMs: 1, detail: 'exit 127',
+    }));
+    expect(await advance(infra)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    expect(await infra.runJournal.listForRun(RUN_ID)).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: 'command-not-found',
+    }));
+    expect(infra.gateReceiptRequests[0]?.evidenceRef).toBe('run-journal:' + gateKey());
+  });
+});
+
+describe('GUX1a: fixed detached-gate cause codes reach the run journal', () => {
+  async function unknownHarness(answer: unknown) {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    harness.setGateAnswer(answer as Parameters<typeof harness.setGateAnswer>[0]);
+    return harness;
+  }
+
+  async function journalledDetail(harness: Awaited<ReturnType<typeof unknownHarness>>): Promise<unknown> {
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'ambiguous', reasonCode: 'gate-unknown',
+    });
+    const results = (await harness.runJournal.listForKey(gateKey())).filter((entry) => entry.kind === 'result');
+    expect(results).toHaveLength(1);
+    expect(results[0]).toEqual(expect.objectContaining({ outcome: 'ambiguous', reasonCode: 'gate-unknown' }));
+    return results[0]!.kind === 'result' ? results[0]!.detail : 'wrong-kind';
+  }
+
+  const CASES: readonly (readonly [string, string, string])[] = [
+    [
+      'job-unauthenticated',
+      'journals job-unauthenticated for an unauthenticated detached gate result',
+      'Unknown: command 1: yarn build: no exit code (job-unauthenticated)',
+    ],
+    [
+      'job-output-overrun',
+      'journals job-output-overrun for an overrun detached gate result',
+      'Unknown: command 1: yarn build: no exit code (job-output-overrun)',
+    ],
+    [
+      'job-lost',
+      'journals job-lost for a lost detached gate job',
+      'Unknown: command 1: yarn build: no exit code (job-lost)',
+    ],
+    [
+      'job-timeout',
+      'journals job-timeout for a timed-out detached gate job',
+      'Unknown: command 1: yarn build timed out: no exit code (job-timeout)',
+    ],
+    [
+      'job-died-no-exit',
+      'journals job-died-no-exit for a detached gate job killed without an exit file',
+      'Unknown: command 1: yarn build: no exit code (job-died-no-exit)',
+    ],
+  ];
+
+  for (const [code, title, reason] of CASES) {
+    it(title, async () => {
+      const harness = await unknownHarness({ verdict: 'unknown', reason });
+      expect(await journalledDetail(harness)).toBe(code);
+    });
+  }
+
+  it('keeps a generic exit code reason as command-exit', async () => {
+    const harness = await unknownHarness({ verdict: 'unknown', reason: 'Unknown: command 1: yarn build: no exit code' });
+    expect(await journalledDetail(harness)).toBe('command-exit');
+  });
+
+  it('journals gate-reason-unclassified for null, non-string, or unclassified unknown reason', async () => {
+    for (const reason of [null, undefined, 42, { text: 'job-lost' }, 'Unknown: alice secret phrase /home/x/path']) {
+      const harness = await unknownHarness({ verdict: 'unknown', reason });
+      expect(await journalledDetail(harness)).toBe('gate-reason-unclassified');
+    }
+  });
+
+  it('returns not-wired when evaluateAttemptGate port is absent', async () => {
+    const harness = await makeHarness(
+      runRecord(),
+      [attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS })],
+      { wireGate: false },
+    );
+    await conduct(harness, 'gating', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'not-wired', step: 'gate' });
+    expect(await harness.runJournal.listForRun(RUN_ID)).toHaveLength(1);
+  });
+});

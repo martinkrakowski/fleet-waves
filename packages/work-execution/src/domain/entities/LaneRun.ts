@@ -16,7 +16,8 @@ import {
   type ReadRecordSchemaOptions,
   type VersionedRecordRead,
 } from '../record-schema-version.js';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 import { BASE_BRANCH_INVALID_MESSAGE, parseBaseBranch } from '../base-branch.js';
 import type { BaseBranchValue } from '../base-branch.js';
 import { LANE_RUN_MAX_PARK_ORDINAL, LANE_RUN_MAX_SEAT_INDEX } from '../lane-run-keys.js';
@@ -43,14 +44,15 @@ import type {
   LaneRunRecord,
   LaneRunReviewRetryRecord,
   LaneRunReviewRetryStep,
+  LaneRunSeatEscalationRecord,
   LaneRunTier,
   RunStopRefusalKind,
 } from '../lane-run-records.js';
-import { copyParkRecord } from '../lane-run-records.js';
+import { copyParkRecord, copySeatEscalation } from '../lane-run-records.js';
 import type { LaneRunParkFindingView } from '../park-findings-view.js';
 import { parseParkClass } from '../park-class.js';
 import type { LaneRunParkClass } from '../park-class.js';
-import { copyParkFindings, parkFindingsSnapshotOf } from '../park-findings-view.js';
+import { PARK_FINDINGS_MAX_COUNT, copyParkFinding, copyParkFindings, parkFindingsSnapshotOf } from '../park-findings-view.js';
 import { LANE_RUN_RESUMABLE_STATES } from '../value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 import { SEAT_PLAN_ROLES } from '../value-objects/SeatPlan.vo.js';
@@ -86,10 +88,47 @@ const REQUIRED_RECORD_KEYS: readonly string[] = [
  * (CO28, D-R8) and `schemaVersion` (Q5a, D6). One optional-key read keeps every stored record
  * readable without a version bump; anything else is an unknown key.
  */
-const OPTIONAL_RECORD_KEYS: readonly string[] = ['branchName', 'baseBranch', 'provenance', 'schemaVersion', 'reviewTransportRetry'];
+const OPTIONAL_RECORD_KEYS: readonly string[] = [
+  'branchName',
+  'baseBranch',
+  'provenance',
+  'schemaVersion',
+  'reviewTransportRetry',
+  'seatEscalation',
+];
 
 const PARKED_REQUIRED_KEYS: readonly string[] = ['reason', 'qualifier', 'parkedFrom', 'questionId'];
 const PARKED_OPTIONAL_KEYS: readonly string[] = ['findings', 'class'];
+const SEAT_ESCALATION_KEYS: readonly string[] = ['seat', 'freshSession', 'findings'];
+const PARKED_FINDINGS_MESSAGE = 'LaneRun parked findings must be null or an array of bounded finding objects';
+const SEAT_ESCALATION_MESSAGE = 'LaneRun seatEscalation must be null or { seat, freshSession: true, findings }';
+const ATTEMPT_IDS_MESSAGE = 'LaneRun attemptIds must be at most 32 distinct ids';
+
+/**
+ * Bounds of the nested snapshot reads (R7b2a): `snapshotPlainData` refuses an over-long array
+ * (`PARK_FINDINGS_MAX_COUNT` findings, `LANE_RUN_MAX_ATTEMPTS` ids) from its `length` alone, before
+ * any key is enumerated, so a lying or enormous length costs O(1) and every other read is
+ * O(own keys) of the one value it copies.
+ */
+const FINDINGS_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 8,
+  maxArrayLength: PARK_FINDINGS_MAX_COUNT,
+  maxNodes: 128,
+  maxStringLength: 1024,
+});
+const ATTEMPT_IDS_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 8,
+  maxArrayLength: LANE_RUN_MAX_ATTEMPTS,
+  maxNodes: LANE_RUN_MAX_ATTEMPTS + 2,
+  maxStringLength: 1024,
+});
+
+/** The detector a caller injected, or one that never reports a Proxy (the domain cannot import `node:util`). */
+function proxyDetectorOf(isProxy: unknown): IsProxy {
+  return typeof isProxy === 'function' ? (isProxy as IsProxy) : () => false;
+}
 const LEASE_KEYS: readonly string[] = ['holderId', 'fence', 'leaseUntilIso'];
 const REVIEW_RETRY_KEYS: readonly string[] = ['step', 'head12', 'count', 'nextRetryAtIso'];
 const REVIEW_RETRY_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
@@ -99,10 +138,18 @@ export class LaneRun {
     // Invariants are validated in create; the record is frozen on the way in.
   }
 
-  /** The only way in; also used to read a stored record. Never throws. */
-  static create(input: unknown): LaneRunResult {
+  /**
+   * The only way in; also used to read a stored record. Never throws: every refusal, hostile
+   * input included, is `{ success: false, code: 'invalid' }`.
+   *
+   * `isProxy` (production: `types.isProxy` from `node:util`, injected because the domain may not
+   * import it) is the detector the nested snapshot reads (`attemptIds`, `parked.findings`,
+   * `seatEscalation`) and the top-level Proxy check use; a Proxy input is then refused before any
+   * trap runs. Without it a Proxy is never reported, exactly as `decideSeatEscalation` documents.
+   */
+  static create(input: unknown, isProxy?: IsProxy): LaneRunResult {
     try {
-      return LaneRun.createUnchecked(input);
+      return LaneRun.createUnchecked(input, LANE_RUN_SCHEMA_VERSION, isProxy);
     } catch {
       return unreadableInputResult();
     }
@@ -118,7 +165,15 @@ export class LaneRun {
    * the stored record is built only from those snapshots — the original
    * nested objects are never read again.
    */
-  private static createUnchecked(input: unknown, currentVersion: number = LANE_RUN_SCHEMA_VERSION): LaneRunResult {
+  private static createUnchecked(
+    input: unknown,
+    currentVersion: number = LANE_RUN_SCHEMA_VERSION,
+    isProxy?: IsProxy,
+  ): LaneRunResult {
+    const detector = proxyDetectorOf(isProxy);
+    if (typeof isProxy === 'function' && typeof input === 'object' && input !== null && detector(input) !== false) {
+      return invalid('LaneRun requires a record');
+    }
     if (!isPlainRecordObject(input)) {
       return invalid('LaneRun requires a record');
     }
@@ -138,15 +193,15 @@ export class LaneRun {
     if (countersError !== null) {
       return invalid(countersError);
     }
-    const attempts = readValidatedAttempts(recordInput);
+    const attempts = readValidatedAttempts(recordInput, detector);
     if (!attempts.ok) {
       return invalid(attempts.error);
     }
-    const parkAndLease = readValidatedParkAndLease(recordInput);
+    const parkAndLease = readValidatedParkAndLease(recordInput, detector);
     if (!parkAndLease.ok) {
       return invalid(parkAndLease.error);
     }
-    const branchFields = readOptionalBranchFields(recordInput);
+    const branchFields = readOptionalBranchFields(recordInput, detector);
     if (!branchFields.ok) {
       return invalid(branchFields.error);
     }
@@ -171,12 +226,7 @@ export class LaneRun {
       lease: parkAndLease.lease,
       revision: recordInput.revision as number,
       runPolicyRevision: recordInput.runPolicyRevision as string,
-      ...(branchFields.branchName === undefined ? {} : { branchName: branchFields.branchName }),
-      ...(branchFields.baseBranch === undefined ? {} : { baseBranch: branchFields.baseBranch }),
-      ...(branchFields.provenance === undefined ? {} : { provenance: branchFields.provenance }),
-      ...(branchFields.reviewTransportRetry === undefined
-        ? {}
-        : { reviewTransportRetry: branchFields.reviewTransportRetry }),
+      ...optionalRecordFieldsOf(branchFields),
       ...(versionRead.explicit ? { schemaVersion: versionRead.schemaVersion } : {}),
     };
     return { success: true, value: new LaneRun(Object.freeze(record)) };
@@ -236,6 +286,9 @@ export class LaneRun {
               ? null
               : { ...this.record.reviewTransportRetry },
         }),
+      ...(this.record.seatEscalation === undefined
+        ? {}
+        : { seatEscalation: copySeatEscalation(this.record.seatEscalation) }),
       ...(this.record.schemaVersion === undefined ? {} : { schemaVersion: this.record.schemaVersion }),
     };
   }
@@ -335,11 +388,17 @@ function validateCounterFields(recordInput: Record<string, unknown>): string | n
 }
 
 /** The run's attempt list, frozen; refused when it cannot carry the run's round. */
-function readValidatedAttempts(recordInput: Record<string, unknown>): {
+function readValidatedAttempts(recordInput: Record<string, unknown>, isProxy: IsProxy): {
   ok: true;
   attemptIds: readonly string[];
 } | { ok: false; error: string } {
-  const attemptIds = plainArrayCopy(recordInput.attemptIds);
+  // One snapshot read: a sparse, accessor, Proxy or over-long list is refused here, and an
+  // array whose `length` lies is refused from its length alone, never walked.
+  const snapshot = snapshotPlainData(recordInput.attemptIds, isProxy, ATTEMPT_IDS_SNAPSHOT_LIMITS);
+  if (!snapshot.ok) {
+    return { ok: false, error: ATTEMPT_IDS_MESSAGE };
+  }
+  const attemptIds = snapshot.value;
   const attemptListError = attemptIdsError(attemptIds);
   if (attemptListError !== null) {
     return { ok: false, error: attemptListError };
@@ -353,12 +412,12 @@ function readValidatedAttempts(recordInput: Record<string, unknown>): {
 }
 
 /** The run's park and lease snapshot records, frozen; refused with the fixed field messages. */
-function readValidatedParkAndLease(recordInput: Record<string, unknown>): {
+function readValidatedParkAndLease(recordInput: Record<string, unknown>, isProxy: IsProxy): {
   ok: true;
   parked: LaneRunParkRecord | null;
   lease: LaneRunLeaseRecord | null;
 } | { ok: false; error: string } {
-  const parkRead = readValidatedPark(recordInput);
+  const parkRead = readValidatedPark(recordInput, isProxy);
   if (!parkRead.ok) {
     return parkRead;
   }
@@ -369,7 +428,7 @@ function readValidatedParkAndLease(recordInput: Record<string, unknown>): {
   return { ok: true, parked: parkRead.parked, lease: leaseRead.lease };
 }
 
-function readValidatedPark(recordInput: Record<string, unknown>): {
+function readValidatedPark(recordInput: Record<string, unknown>, isProxy: IsProxy): {
   ok: true;
   parked: LaneRunParkRecord | null;
 } | { ok: false; error: string } {
@@ -380,6 +439,14 @@ function readValidatedPark(recordInput: Record<string, unknown>): {
       PARKED_REQUIRED_KEYS,
       PARKED_OPTIONAL_KEYS,
     );
+    // The findings list is copied once through `snapshotPlainData`; every later read is of the copy.
+    if (parkedSnapshot !== null && parkedSnapshot.findings !== undefined && parkedSnapshot.findings !== null) {
+      const findingsSnapshot = snapshotPlainData(parkedSnapshot.findings, isProxy, FINDINGS_SNAPSHOT_LIMITS);
+      if (!findingsSnapshot.ok) {
+        return { ok: false, error: PARKED_FINDINGS_MESSAGE };
+      }
+      parkedSnapshot.findings = findingsSnapshot.value;
+    }
     const parkedError = parkedSnapshotError(parkedSnapshot);
     if (parkedError !== null) {
       return { ok: false, error: parkedError };
@@ -486,17 +553,18 @@ function readOptionalProvenance(recordInput: Record<string, unknown>): {
 }
 
 /**
- * runPolicyRevision, branchName (KF-5a), baseBranch (CB1), provenance (CO28) and
- * reviewTransportRetry (AB-TP4A): the last field checks of the body, moved here
- * (fix round 1) so createUnchecked stays under the file's complexity cap of 12.
+ * runPolicyRevision, branchName (KF-5a), baseBranch (CB1), provenance (CO28),
+ * reviewTransportRetry (AB-TP4A) and seatEscalation (R7b2a): the last field checks of the body,
+ * moved here (fix round 1) so createUnchecked stays under the file's complexity cap of 12.
  * Returns the first refusal, with the same messages as the inline checks it replaced.
  */
-function readOptionalBranchFields(recordInput: Record<string, unknown>): {
+function readOptionalBranchFields(recordInput: Record<string, unknown>, isProxy: IsProxy): {
   ok: true;
   branchName: string | undefined;
   baseBranch: BaseBranchValue | undefined;
   provenance: LaneRunProvenance | undefined;
   reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
+  seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
 } | { ok: false; error: string } {
   const runPolicyRevisionError = idError('runPolicyRevision', recordInput.runPolicyRevision);
   if (runPolicyRevisionError !== null) {
@@ -518,12 +586,84 @@ function readOptionalBranchFields(recordInput: Record<string, unknown>): {
   if (!reviewTransportRetry.ok) {
     return { ok: false, error: reviewTransportRetry.error };
   }
+  const seatEscalation = readOptionalSeatEscalation(recordInput, isProxy);
+  if (!seatEscalation.ok) {
+    return { ok: false, error: seatEscalation.error };
+  }
   return {
     ok: true,
     branchName: branchName.branchName,
     baseBranch: baseBranch.baseBranch,
     provenance: provenance.provenance,
     reviewTransportRetry: reviewTransportRetry.reviewTransportRetry,
+    seatEscalation: seatEscalation.seatEscalation,
+  };
+}
+
+/** The optional record fields that are present, as one spread (keeps `createUnchecked` under the complexity cap). */
+function optionalRecordFieldsOf(fields: {
+  readonly branchName: string | undefined;
+  readonly baseBranch: BaseBranchValue | undefined;
+  readonly provenance: LaneRunProvenance | undefined;
+  readonly reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
+  readonly seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
+}): Partial<LaneRunRecord> {
+  return {
+    ...(fields.branchName === undefined ? {} : { branchName: fields.branchName }),
+    ...(fields.baseBranch === undefined ? {} : { baseBranch: fields.baseBranch }),
+    ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
+    ...(fields.reviewTransportRetry === undefined ? {} : { reviewTransportRetry: fields.reviewTransportRetry }),
+    ...(fields.seatEscalation === undefined ? {} : { seatEscalation: fields.seatEscalation }),
+  };
+}
+
+/**
+ * `seatEscalation` is optional (R7b2a): an absent key stays absent, an explicit `null` is valid
+ * (no escalation outstanding), and otherwise the value must be exactly `{ seat, freshSession: true,
+ * findings }` read ONCE through `snapshotPlainData` — a non-plain value, Proxy, accessor, symbol,
+ * sparse or over-long `findings`, prototype-polluting key, extra or missing key, wrong type or an
+ * invalid finding is refused with the one fixed message (never echoed). `findings` is `[]` or
+ * 1..`PARK_FINDINGS_MAX_COUNT` bounded finding views. Cost: O(own keys) of the one snapshot.
+ */
+function readOptionalSeatEscalation(recordInput: Record<string, unknown>, isProxy: IsProxy): {
+  ok: true;
+  seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
+} | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'seatEscalation')) {
+    return { ok: true, seatEscalation: undefined };
+  }
+  if (recordInput.seatEscalation === null) {
+    return { ok: true, seatEscalation: null };
+  }
+  const snapshot = snapshotPlainData(recordInput.seatEscalation, isProxy, FINDINGS_SNAPSHOT_LIMITS);
+  if (!snapshot.ok) {
+    return { ok: false, error: SEAT_ESCALATION_MESSAGE };
+  }
+  const value = snapshot.value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { ok: false, error: SEAT_ESCALATION_MESSAGE };
+  }
+  const fields = value as Record<string, unknown>;
+  const keys = Object.keys(fields);
+  if (keys.length !== SEAT_ESCALATION_KEYS.length || !SEAT_ESCALATION_KEYS.every((key) => keys.includes(key))) {
+    return { ok: false, error: SEAT_ESCALATION_MESSAGE };
+  }
+  if (idError('seatEscalation seat', fields.seat) !== null || fields.freshSession !== true) {
+    return { ok: false, error: SEAT_ESCALATION_MESSAGE };
+  }
+  const findings = fields.findings;
+  const bounded =
+    Array.isArray(findings) && findings.length === 0 ? [] : parkFindingsSnapshotOf(findings);
+  if (bounded === null) {
+    return { ok: false, error: SEAT_ESCALATION_MESSAGE };
+  }
+  return {
+    ok: true,
+    seatEscalation: Object.freeze({
+      seat: fields.seat as string,
+      freshSession: true as const,
+      findings: Object.freeze(bounded.map(copyParkFinding)),
+    }),
   };
 }
 
@@ -590,19 +730,6 @@ function unreadableInputResult(): LaneRunResult {
   return { success: false, error: new Error('LaneRun input could not be read'), code: 'invalid' };
 }
 
-/** A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged. */
-function plainArrayCopy(value: unknown): unknown {
-  if (!Array.isArray(value)) {
-    return value;
-  }
-  const copy: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, index);
-    copy.push(descriptor === undefined ? undefined : descriptor.value);
-  }
-  return copy;
-}
-
 function idError(field: string, value: unknown): string | null {
   if (
     typeof value !== 'string' ||
@@ -635,7 +762,7 @@ function cursorsSnapshotError(snapshot: Record<string, unknown> | null): string 
 
 function attemptIdsError(ids: unknown): string | null {
   if (!Array.isArray(ids) || ids.length > LANE_RUN_MAX_ATTEMPTS) {
-    return 'LaneRun attemptIds must be at most 32 distinct ids';
+    return ATTEMPT_IDS_MESSAGE;
   }
   const seen = new Set<string>();
   for (const id of ids) {
@@ -712,7 +839,7 @@ function findingsArrayError(findings: unknown): string | null {
     return null;
   }
   if (parkFindingsSnapshotOf(findings) === null) {
-    return 'LaneRun parked findings must be null or an array of bounded finding objects';
+    return PARKED_FINDINGS_MESSAGE;
   }
   return null;
 }

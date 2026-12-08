@@ -72,6 +72,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV11: 'Checks conductor pass duration; fails when the median of the recent passes, or any one of them, is over its limit; the evidence names the slowest phase and its remote call count, usually per-call ssh probes or a slow forge.',
   INV12: 'Checks that every configured seat chain still has usable seats; fails when a chain names a seat that does not exist, is marked unhealthy or has no declared tool, and is an error when no seat in the chain is usable, usually a retired seat left in the installation file.',
   INV13: 'Checks that the worktree reaper is enabled; fails when the installation has no reaper section or disables it, so finished worktrees are never collected and the volume fills.',
+  INV14: 'Checks that the conductor has active runs while work is waiting; fails when no run has been active for the configured minutes while a unit is parked, held or queued, and the evidence names the blocking category (parked-awaiting-rescue, held, queued-not-dispatched or unknown).',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -89,6 +90,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV11: Object.freeze(['none'] as const),
   INV12: Object.freeze(['none'] as const),
   INV13: Object.freeze(['none'] as const),
+  INV14: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */

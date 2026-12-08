@@ -112,6 +112,45 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = 'SIGKILL'
   }
 }
 
+function tryKillDirectChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal);
+  } catch {
+    // already exited
+  }
+}
+
+/** SIGTERM first so a well-behaved tree can flush; SIGKILL follows. */
+function sendSigterm(child: ChildProcess, killTree: boolean): void {
+  if (!killTree || child.pid === undefined) {
+    tryKillDirectChild(child, 'SIGTERM');
+    return;
+  }
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    tryKillDirectChild(child, 'SIGTERM');
+  }
+}
+
+function timeoutErrorMessage(timeoutMs: number, killTree: boolean): string {
+  return killTree
+    ? `command exceeded its ${String(timeoutMs)}ms timeout and its process tree was killed`
+    : `command exceeded its ${String(timeoutMs)}ms timeout and was killed`;
+}
+
+function isChildStillRunning(child: ChildProcess): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function scheduleGraceKill(child: ChildProcess, killTree: boolean): ReturnType<typeof setTimeout> {
+  return setTimeout(() => {
+    if (isChildStillRunning(child)) {
+      killProcessTree(child, 'SIGKILL', killTree);
+    }
+  }, KILL_GRACE_MS);
+}
+
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -171,33 +210,10 @@ export function runSpawnOutcome(
       if (killed === null) {
         killed = 'SIGTERM';
         errorCode = 'timeout';
-        error = killTree
-          ? `command exceeded its ${String(timeoutMs)}ms timeout and its process tree was killed`
-          : `command exceeded its ${String(timeoutMs)}ms timeout and was killed`;
-        // SIGTERM first so a well-behaved tree can flush; SIGKILL follows.
-        if (killTree && child.pid !== undefined) {
-          try {
-            process.kill(-child.pid, 'SIGTERM');
-          } catch {
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // already exited
-            }
-          }
-        } else {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // already exited
-          }
-        }
+        error = timeoutErrorMessage(timeoutMs, killTree);
+        sendSigterm(child, killTree);
       }
-      killGrace = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          killProcessTree(child, 'SIGKILL', killTree);
-        }
-      }, KILL_GRACE_MS);
+      killGrace = scheduleGraceKill(child, killTree);
     }, timeoutMs);
 
     const considerBuffer = (chunk: string): boolean => {

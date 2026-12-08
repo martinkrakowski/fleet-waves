@@ -66,6 +66,91 @@ function premergeStatusOf(
   return { state: 'success', description: tier === 1 ? 'not required for tier 1' : 'pre-merge receipt recorded' };
 }
 
+/**
+ * The Tier 2 pre-merge wait notice (`conductor-premerge-wait`): one durable
+ * attention item per (run, head) so a run waiting at `premerge-pending` is not
+ * silent. Failure-tolerant by construction: missing wiring, a missing work
+ * order, or a refusing, rejecting or throwing port is swallowed, and the
+ * caller's `waiting` result is never altered; nothing here posts a status.
+ * The PR number is the run record's own and the sole source, so the summary
+ * of one (run, head) never changes when gathered facts learn a number later.
+ */
+async function raisePremergeWaitAttentionForRun(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  headSha: string,
+  workOrder: WorkOrderRecord | null,
+): Promise<void> {
+  try {
+    if (record.tier !== 2) {
+      return;
+    }
+    const parkNotice = ctx.deps.parkNotice;
+    if (parkNotice === undefined || parkNotice.recordPremergeWaitAttention === undefined) {
+      return;
+    }
+    const loaded =
+      workOrder ?? (ctx.deps.workOrderRepo === undefined ? null : await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId));
+    if (loaded === null) {
+      return;
+    }
+    await parkNotice.recordPremergeWaitAttention({
+      projectId: loaded.projectId,
+      workOrderId: record.workOrderId,
+      runId: record.runId,
+      prNumber: record.prNumber ?? null,
+      headSha,
+    });
+  } catch {
+    // Advisory: the next pass repeats the raise, and a repeat writes nothing.
+  }
+}
+
+/** The terminal premerge results that end a Tier 2 run's wait at `premerge-pending`. */
+const PREMERGE_WAIT_ENDING_REASON_CODES: readonly LaneRunResultReasonCode[] = [
+  'premerge-success',
+  'premerge-failure',
+  'review-unknown',
+  'premerge-overtaken',
+];
+
+/**
+ * Resolve the run's premerge wait notice once a terminal premerge result was
+ * recorded (success, failure, review-unknown or overtaken by a moved head), so
+ * an operator never sees a notice for a wait that has ended or an obsolete
+ * head. Failure-tolerant like the raise; other results change nothing.
+ */
+async function clearPremergeWaitAttentionAfter(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  result: AdvanceLaneRunResult,
+): Promise<void> {
+  try {
+    if (
+      record.tier !== 2 ||
+      result.outcome !== 'acted' ||
+      !PREMERGE_WAIT_ENDING_REASON_CODES.includes(result.reasonCode as LaneRunResultReasonCode)
+    ) {
+      return;
+    }
+    const parkNotice = ctx.deps.parkNotice;
+    if (
+      parkNotice === undefined ||
+      parkNotice.clearPremergeWaitAttention === undefined ||
+      ctx.deps.workOrderRepo === undefined
+    ) {
+      return;
+    }
+    const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+    if (workOrder === null) {
+      return;
+    }
+    await parkNotice.clearPremergeWaitAttention({ projectId: workOrder.projectId, runId: record.runId });
+  } catch {
+    // Advisory: the terminal-run attention sweep also resolves run items.
+  }
+}
+
 /** The one final journal result of a released or fail hold. */
 function terminalResultOf(
   hold: LaneRunMergeHold,
@@ -461,6 +546,7 @@ async function postPremerge(
   if (hold.kind === 'wait') {
     // Pending posted once: no final result, so the intent stays unread and the
     // reconcile re-reads the hold; it never posts again under this key.
+    await raisePremergeWaitAttentionForRun(ctx, record, postHeadSha, workOrder);
     return { outcome: 'waiting', reason: 'premerge-pending' };
   }
   const terminal = terminalResultOf(hold);
@@ -473,8 +559,22 @@ async function postPremerge(
  * (one intent, one grant, no result); a `released` or `fail` hold posts the
  * terminal status and appends one final result. A park hold, a failure count
  * over 999, a missing branch, wiring or a missing work order posts nothing.
+ * A Tier 2 pending post raises the run's premerge wait notice; a terminal
+ * result resolves it.
  */
 export async function performPremerge(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ActDecision,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
+  const result = await actPremerge(ctx, record, gathered, decision, request);
+  await clearPremergeWaitAttentionAfter(ctx, record, result);
+  return result;
+}
+
+async function actPremerge(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   gathered: GatheredLaneRunFacts,
@@ -695,9 +795,22 @@ export async function performCiFailure(ctx: AdvanceStepContext,
  * receipt that disagrees with the hold, or a failure count over 999 appends
  * `ambiguous` / `review-unknown`; otherwise the terminal post runs under a NEW
  * grant and a NEW action id (the intent's minted id stays), then one final
- * result.
+ * result. Every `premerge-pending` wait of a Tier 2 run (re)raises its wait
+ * notice at the live head; a terminal result, a moved head included, resolves it.
  */
 export async function reconcilePremerge(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
+  const result = await settlePremerge(ctx, record, gathered, decision, request);
+  await clearPremergeWaitAttentionAfter(ctx, record, result);
+  return result;
+}
+
+async function settlePremerge(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   gathered: GatheredLaneRunFacts,
@@ -714,6 +827,18 @@ export async function reconcilePremerge(
   if (parsed === null || parsed.kind !== 'premerge' || parsed.head12 !== liveHead12) {
     return appendPremergeResult(ctx, request, decision, 'overtaken', 'premerge-overtaken');
   }
+  const liveHeadSha =
+    carry !== null
+      ? carry.toHeadSha
+      : typeof reviewedHeadSha === 'string' && HEX_40_PATTERN.test(reviewedHeadSha)
+        ? reviewedHeadSha
+        : null;
+  const waitingPending = async (): Promise<AdvanceLaneRunResult> => {
+    if (liveHeadSha !== null) {
+      await raisePremergeWaitAttentionForRun(ctx, record, liveHeadSha, null);
+    }
+    return { outcome: 'waiting', reason: 'premerge-pending' };
+  };
   const rawFactHold = laneRunMergeHold(record.tier, gathered.facts.preMerge, record.round);
   if (rawFactHold.kind === 'park') {
     return appendPremergeResult(ctx, request, decision, 'ambiguous', 'review-unknown');
@@ -721,13 +846,13 @@ export async function reconcilePremerge(
   // RM3: a Tier 2 run parked `owner-merge` never publishes success: it keeps
   // waiting on the exact-head owner receipt with no grant and no forge call.
   if (record.tier === 2 && record.parked !== null && record.parked.reason === 'owner-merge') {
-    return { outcome: 'waiting', reason: 'premerge-pending' };
+    return waitingPending();
   }
   // AP1: the mode gate applies on the gathered fact hold too, so a pending
   // intent under a released fact stays `premerge-pending` under `human-gate`.
   const factHold = effectivePremergeHold(rawFactHold, record.tier, ctx.deps.premergeMode);
   if (factHold.kind === 'wait') {
-    return { outcome: 'waiting', reason: 'premerge-pending' };
+    return waitingPending();
   }
   if (
     ctx.deps.conductorForgeGrant === undefined ||
@@ -770,7 +895,7 @@ export async function reconcilePremerge(
       ? ({ kind: 'wait', status: 'pending' } as LaneRunMergeHold)
       : modeHold;
   if (hold.kind === 'wait') {
-    return { outcome: 'waiting', reason: 'premerge-pending' };
+    return waitingPending();
   }
   let workOrder: WorkOrderRecord | null;
   try {

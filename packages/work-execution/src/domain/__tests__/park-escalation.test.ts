@@ -1,10 +1,17 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
+import { LANE_RUN_PARK_REASONS } from '../lane-run-records.js';
 import {
   PARK_ESCALATION_HISTORY_MAX,
   PARK_ESCALATION_MODES,
   PARK_ESCALATION_STAY_REASONS,
+  SEAT_ESCALATION_ELIGIBLE_REASONS,
+  SEAT_ESCALATION_MODE,
+  SEAT_ESCALATION_STAY_REASONS,
   decideParkEscalation,
+  decideSeatEscalation,
 } from '../park-escalation.js';
 import { PARK_FINDINGS_MAX_COUNT } from '../park-findings-view.js';
 
@@ -292,8 +299,13 @@ describe('decideParkEscalation', () => {
       reason: 'malformed-history',
     });
 
-    // A result naming another reason code and detail does not count as the escalation.
+    // Any park-escalated fact is final, whatever its detail (R7a: a seat escalation counts too).
     expect(decideParkEscalation(PARKED_FIX, [{ reasonCode: 'park-escalated', detail: 'other' }], DIRTY)).toEqual({
+      kind: 'stay-parked',
+      reason: 'already-escalated',
+    });
+    // A detail alone, under another reason code, is not an escalation marker.
+    expect(decideParkEscalation(PARKED_FIX, [{ reasonCode: 'gate-failed', detail: 'commit-pending' }], DIRTY)).toEqual({
       kind: 'escalate',
       mode: 'commit-pending',
     });
@@ -405,5 +417,335 @@ describe('decideParkEscalation', () => {
         getPrototypeOf() { throw new Error('boom'); },
       }), [], DIRTY),
     ).toEqual({ kind: 'stay-parked', reason: 'malformed-parked-record' });
+  });
+});
+
+const isProxy = (value: unknown): boolean => types.isProxy(value);
+
+const FINDING = { findingId: 'f1', severity: 'major', summary: 'The gate fails on the retry path', filePath: 'src/a.ts', line: 12 };
+
+function parkedWith(reason: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...PARKED_FIX, reason, ...extra };
+}
+
+function seatInput(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    parked: parkedWith('blocker-after-round-2'),
+    history: [],
+    round: 2,
+    escalationSeat: 'seat-b',
+    reviewerModel: 'model-a',
+    ...overrides,
+  };
+}
+
+const ESCALATE_SEAT_B = {
+  kind: 'escalate',
+  mode: 'escalation-seat',
+  seat: 'seat-b',
+  freshSession: true,
+  findings: [],
+} as const;
+
+function without(record: Record<string, unknown>, key: string): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
+}
+
+function stay(reason: string): { kind: 'stay-parked'; reason: string } {
+  return { kind: 'stay-parked', reason };
+}
+
+describe('decideSeatEscalation', () => {
+  it('exposes the closed seat modes and stay reasons and leaves the CE1 sets untouched', () => {
+    expect(SEAT_ESCALATION_MODE).toBe('escalation-seat');
+    expect(SEAT_ESCALATION_ELIGIBLE_REASONS).toEqual(['blocker-after-round-2', 'fix-no-progress', 'seat-plan-exhausted']);
+    expect(SEAT_ESCALATION_STAY_REASONS).toEqual([
+      'malformed-parked-record',
+      'malformed-history',
+      'history-too-long',
+      'park-reason-not-escalatable',
+      'already-escalated',
+      'escalation-seat-equals-reviewer',
+    ]);
+    expect(PARK_ESCALATION_MODES).toEqual(['commit-pending']);
+    expect(PARK_ESCALATION_STAY_REASONS).not.toContain('escalation-seat-equals-reviewer');
+  });
+
+  it('escalates each eligible reason at round 2 to a fresh session of the trimmed seat with bounded findings', () => {
+    for (const reason of SEAT_ESCALATION_ELIGIBLE_REASONS) {
+      expect(decideSeatEscalation(seatInput({ parked: parkedWith(reason) }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    }
+
+    // Five valid findings are all carried; the seat id is trimmed; a later round still escalates.
+    const five = Array.from({ length: PARK_FINDINGS_MAX_COUNT }, (_, i) => ({ ...FINDING, findingId: `f${i + 1}` }));
+    const full = decideSeatEscalation(
+      seatInput({ parked: parkedWith('blocker-after-round-2', { findings: five }), escalationSeat: '  seat-b  ', round: 3 }),
+      isProxy,
+    );
+    expect(full).toEqual({ ...ESCALATE_SEAT_B, findings: five });
+    expect(full.kind === 'escalate' && Object.isFrozen(full.findings)).toBe(true);
+
+    // The findings are the bounded view: a secret-shaped summary drops its finding, a messy summary is cleaned.
+    const secret = ['ghp', 'a'.repeat(24)].join('_');
+    const bounded = decideSeatEscalation(
+      seatInput({
+        parked: parkedWith('blocker-after-round-2', {
+          findings: [
+            { ...FINDING, findingId: 'keep', summary: '  spaced\n\tout  ' },
+            { ...FINDING, findingId: 'drop', summary: `token ${secret}` },
+          ],
+        }),
+      }),
+      isProxy,
+    );
+    expect(bounded).toEqual({
+      ...ESCALATE_SEAT_B,
+      findings: [{ findingId: 'keep', severity: 'major', summary: 'spaced out', filePath: 'src/a.ts', line: 12 }],
+    });
+
+    // reviewerModel absent or null does not block; null findings read as none.
+    expect(decideSeatEscalation(seatInput({ reviewerModel: null, parked: parkedWith('fix-no-progress', { findings: null }) }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    const withoutReviewer = without(seatInput(), 'reviewerModel');
+    expect(decideSeatEscalation(withoutReviewer, isProxy)).toEqual(ESCALATE_SEAT_B);
+  });
+
+  it('stays parked with feature-off parity when escalationSeat is absent or null', () => {
+    const absent = without(seatInput(), 'escalationSeat');
+    for (const reason of LANE_RUN_PARK_REASONS) {
+      const parked = parkedWith(reason);
+      expect(decideSeatEscalation({ ...absent, parked }, isProxy)).toEqual(stay('park-reason-not-escalatable'));
+      expect(decideSeatEscalation(seatInput({ parked, escalationSeat: null }), isProxy)).toEqual(stay('park-reason-not-escalatable'));
+    }
+    // The same inputs with a seat configured do escalate, so the stay above is the feature switch.
+    expect(decideSeatEscalation(seatInput(), isProxy)).toEqual(ESCALATE_SEAT_B);
+    // An own key set to undefined is not "absent": the snapshot refuses it as a typed malformed record.
+    expect(decideSeatEscalation(seatInput({ escalationSeat: undefined }), isProxy)).toEqual(stay('malformed-parked-record'));
+  });
+
+  it('keeps one-way-door and non-escalatable reasons parked even when escalationSeat is configured', () => {
+    const eligible: readonly string[] = SEAT_ESCALATION_ELIGIBLE_REASONS;
+    expect(LANE_RUN_PARK_REASONS).toContain('one-way-door');
+    for (const reason of LANE_RUN_PARK_REASONS) {
+      const decision = decideSeatEscalation(seatInput({ parked: parkedWith(reason) }), isProxy);
+      if (eligible.includes(reason)) {
+        expect(decision).toEqual(ESCALATE_SEAT_B);
+      } else {
+        expect(decision).toEqual(stay('park-reason-not-escalatable'));
+      }
+    }
+    expect(decideSeatEscalation(seatInput({ parked: parkedWith('one-way-door') }), isProxy)).toEqual(stay('park-reason-not-escalatable'));
+  });
+
+  it('stays parked when round is below 2', () => {
+    for (const round of [0, 1]) {
+      expect(decideSeatEscalation(seatInput({ round }), isProxy)).toEqual(stay('park-reason-not-escalatable'));
+    }
+    expect(decideSeatEscalation(seatInput({ round: 2 }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    // A round that is not a non-negative safe integer is malformed, never read as a number of rounds.
+    for (const round of [-1, 1.5, '2', null, true, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(decideSeatEscalation(seatInput({ round }), isProxy)).toEqual(stay('malformed-parked-record'));
+    }
+    const absentRound = without(seatInput(), 'round');
+    expect(decideSeatEscalation(absentRound, isProxy)).toEqual(stay('malformed-parked-record'));
+  });
+
+  it('returns already-escalated symmetrically for any park-escalated fact in history', () => {
+    const facts: Record<string, unknown>[] = [
+      { reasonCode: 'park-escalated' },
+      { reasonCode: 'park-escalated', detail: 'commit-pending' },
+      { reasonCode: 'park-escalated', detail: 'escalation-seat' },
+      { reasonCode: 'park-escalated', detail: 'other' },
+      { reasonCode: 'park-escalated', mode: 'escalation-seat' },
+      { reasonCode: 'park-escalated', mode: 'commit-pending' },
+      { reasonCode: 'park-escalated', mode: 'something-else', detail: 'x' },
+      { mode: 'escalation-seat' },
+      { mode: 'commit-pending' },
+    ];
+    for (const fact of facts) {
+      for (const history of [[fact], [historyEntry(), fact], [fact, historyEntry()]]) {
+        expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(stay('already-escalated'));
+        expect(decideParkEscalation(PARKED_FIX, history, DIRTY)).toEqual(stay('already-escalated'));
+      }
+    }
+    // Entries that are not an escalation do not stop either decision.
+    const clean = [historyEntry(), { mode: 'other' }, { reasonCode: 'gate-failed', detail: 'commit-pending' }];
+    expect(decideSeatEscalation(seatInput({ history: clean }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    expect(decideParkEscalation(PARKED_FIX, clean, DIRTY)).toEqual({ kind: 'escalate', mode: 'commit-pending' });
+    // A malformed entry behind a marker still wins: every entry is validated first.
+    expect(decideSeatEscalation(seatInput({ history: [{ mode: 'escalation-seat' }, {}] }), isProxy)).toEqual(stay('malformed-history'));
+  });
+
+  it('accepts a history of exactly PARK_ESCALATION_HISTORY_MAX entries and refuses one more as history-too-long', () => {
+    const at = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, historyEntry);
+    expect(decideSeatEscalation(seatInput({ history: at }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    expect(decideSeatEscalation(seatInput({ history: [...at, historyEntry()] }), isProxy)).toEqual(stay('history-too-long'));
+    // A marker in the last allowed slot is still found.
+    expect(decideSeatEscalation(seatInput({ history: [...at.slice(1), { mode: 'escalation-seat' }] }), isProxy)).toEqual(stay('already-escalated'));
+    // An enormous dense array is refused on its length alone.
+    expect(decideSeatEscalation(seatInput({ history: new Array(1_000_000).fill(1) }), isProxy)).toEqual(stay('history-too-long'));
+  });
+
+  it('refuses with escalation-seat-equals-reviewer when escalationSeat matches reviewerModel', () => {
+    for (const [escalationSeat, reviewerModel] of [
+      ['model-a', 'model-a'],
+      ['  model-a ', 'model-a'],
+      ['model-a', ' model-a\n'],
+      ['Model-A', 'model-a'],
+    ]) {
+      expect(decideSeatEscalation(seatInput({ escalationSeat, reviewerModel }), isProxy)).toEqual(stay('escalation-seat-equals-reviewer'));
+    }
+    expect(decideSeatEscalation(seatInput({ escalationSeat: 'model-b', reviewerModel: 'model-a' }), isProxy)).toEqual({
+      ...ESCALATE_SEAT_B,
+      seat: 'model-b',
+    });
+    // A configured seat that is not a non-empty string, or a reviewerModel that is not a string, is malformed.
+    for (const escalationSeat of [7, true, '', '   ', [], {}]) {
+      expect(decideSeatEscalation(seatInput({ escalationSeat }), isProxy)).toEqual(stay('malformed-parked-record'));
+    }
+    for (const reviewerModel of [7, true, [], {}]) {
+      expect(decideSeatEscalation(seatInput({ reviewerModel }), isProxy)).toEqual(stay('malformed-parked-record'));
+    }
+  });
+
+  it('refuses hostile, null, sparse, getter, proxy, and oversized inputs with typed stay-parked reasons', () => {
+    const malformedParked = stay('malformed-parked-record');
+    const malformedHistory = stay('malformed-history');
+    const hole = (list: unknown[]): unknown[] => {
+      delete list[list.length - 1];
+      return list;
+    };
+
+    // null, undefined, primitives, arrays: typed, never thrown.
+    for (const hostile of [null, undefined, 7, 'input', true, [], [seatInput()], () => seatInput(), Symbol('x'), 10n]) {
+      expect(decideSeatEscalation(hostile, isProxy)).toEqual(malformedParked);
+    }
+    // An invalid detector is refused as a typed value too.
+    const throwingDetector = (): boolean => {
+      throw new Error('boom');
+    };
+    for (const detector of [undefined, null, 'proxy', 7, throwingDetector]) {
+      expect(decideSeatEscalation(seatInput(), detector as unknown as (value: unknown) => boolean)).toEqual(malformedParked);
+    }
+
+    // history: a non-iterable where an array is declared, array-likes, holes, hostile entries.
+    for (const history of [null, 7, 'history', true, {}, { length: 1, 0: historyEntry() }, { length: 1_000_000 }, new Set([historyEntry()])]) {
+      expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(malformedHistory);
+    }
+    const absentHistory = without(seatInput(), 'history');
+    expect(decideSeatEscalation(absentHistory, isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: undefined }), isProxy)).toEqual(malformedHistory);
+    for (const history of [new Array(2), hole([historyEntry(), historyEntry()]), hole([historyEntry()])]) {
+      expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(malformedHistory);
+    }
+    for (const history of [[null], [7], ['entry'], [[]], [{}], [Object.create(null)], [historyEntry(), undefined], [() => 1]]) {
+      expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(malformedHistory);
+    }
+    // A hole is refused by the snapshot before the feature switch, so it also holds with the feature off.
+    expect(decideSeatEscalation(seatInput({ history: new Array(2), escalationSeat: null }), isProxy)).toEqual(malformedHistory);
+
+    // parked: wrong shapes, wrong primitives, unknown keys, bad findings, bad class.
+    const noReason = without(parkedWith('fix-no-progress'), 'reason');
+    for (const parked of [
+      null, 7, 'parked', [], [PARKED_FIX], noReason, { ...PARKED_FIX, extra: 1 },
+      parkedWith('XYZZY'), parkedWith(7 as unknown as string), { ...PARKED_FIX, qualifier: 7 },
+      { ...PARKED_FIX, parkedFrom: null }, { ...PARKED_FIX, questionId: 7 },
+      { ...PARKED_FIX, class: 'XYZZY' }, { ...PARKED_FIX, class: null },
+    ]) {
+      expect(decideSeatEscalation(seatInput({ parked }), isProxy)).toEqual(malformedParked);
+    }
+    const absentParked = without(seatInput(), 'parked');
+    expect(decideSeatEscalation(absentParked, isProxy)).toEqual(malformedParked);
+    expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { class: 'blocker' }) }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    for (const findings of [
+      7, 'findings', {}, { length: 1, 0: FINDING }, [null], [7], [[]],
+      new Array(2), hole([FINDING, FINDING]),
+      new Array(PARK_FINDINGS_MAX_COUNT + 1).fill(FINDING),
+    ]) {
+      expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings }) }), isProxy)).toEqual(malformedParked);
+    }
+    expect(decideSeatEscalation(seatInput({ extra: 1 }), isProxy)).toEqual(malformedParked);
+
+    // Throwing getters are refused by descriptor and never invoked, wherever they sit.
+    let getterRuns = 0;
+    const getter = { enumerable: true, get(): never { getterRuns += 1; throw new Error('boom'); } };
+    const throwingParked = parkedWith('blocker-after-round-2');
+    Object.defineProperty(throwingParked, 'reason', getter);
+    expect(decideSeatEscalation(seatInput({ parked: throwingParked }), isProxy)).toEqual(malformedParked);
+    const throwingRoot = seatInput();
+    Object.defineProperty(throwingRoot, 'escalationSeat', getter);
+    expect(decideSeatEscalation(throwingRoot, isProxy)).toEqual(malformedParked);
+    const throwingEntry = historyEntry();
+    Object.defineProperty(throwingEntry, 'reasonCode', getter);
+    expect(decideSeatEscalation(seatInput({ history: [throwingEntry] }), isProxy)).toEqual(malformedHistory);
+    const throwingList: unknown[] = [historyEntry()];
+    Object.defineProperty(throwingList, 0, getter);
+    expect(decideSeatEscalation(seatInput({ history: throwingList }), isProxy)).toEqual(malformedHistory);
+    const throwingFindings: unknown[] = [FINDING];
+    Object.defineProperty(throwingFindings, 0, getter);
+    expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings: throwingFindings }) }), isProxy)).toEqual(malformedParked);
+    expect(getterRuns).toBe(0);
+
+    // Proxies are refused by the detector before any trap runs, wherever they sit.
+    const traps: string[] = [];
+    const spy = <T extends object>(target: T): T => new Proxy(target, {
+      get(t, k) { traps.push('get'); return Reflect.get(t, k); },
+      has(t, k) { traps.push('has'); return Reflect.has(t, k); },
+      ownKeys(t) { traps.push('ownKeys'); return Reflect.ownKeys(t); },
+      getPrototypeOf(t) { traps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+      getOwnPropertyDescriptor(t, k) { traps.push('gopd'); return Reflect.getOwnPropertyDescriptor(t, k); },
+    });
+    expect(decideSeatEscalation(spy(seatInput()), isProxy)).toEqual(malformedParked);
+    expect(decideSeatEscalation(seatInput({ parked: spy(parkedWith('blocker-after-round-2')) }), isProxy)).toEqual(malformedParked);
+    expect(decideSeatEscalation(seatInput({ history: spy([historyEntry()]) }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: [spy(historyEntry())] }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings: [spy({ ...FINDING })] }) }), isProxy)).toEqual(malformedParked);
+    expect(traps).toEqual([]);
+    const revoked = Proxy.revocable(historyEntry(), {});
+    revoked.revoke();
+    expect(decideSeatEscalation(seatInput({ history: [revoked.proxy] }), isProxy)).toEqual(malformedHistory);
+
+    // Prototype-polluting keys are refused and nothing is polluted.
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const polluted = (target: Record<string, unknown>): Record<string, unknown> => {
+        Object.defineProperty(target, key, { enumerable: true, value: { polluted: true }, writable: true, configurable: true });
+        return target;
+      };
+      expect(decideSeatEscalation(polluted(seatInput()), isProxy)).toEqual(malformedParked);
+      expect(decideSeatEscalation(seatInput({ parked: polluted(parkedWith('blocker-after-round-2')) }), isProxy)).toEqual(malformedParked);
+      expect(decideSeatEscalation(seatInput({ history: [polluted(historyEntry())] }), isProxy)).toEqual(malformedHistory);
+      expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings: [polluted({ ...FINDING })] }) }), isProxy)).toEqual(malformedParked);
+    }
+    expect(decideSeatEscalation(JSON.parse('{"__proto__":{"polluted":true},"parked":{}}'), isProxy)).toEqual(malformedParked);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // Subclassed, symbol-keyed, hidden and extra-keyed arrays and records are refused.
+    class HostileHistory extends Array {}
+    const subclassed = new HostileHistory(1);
+    subclassed[0] = historyEntry();
+    const symbolKeyed = [historyEntry()];
+    Object.defineProperty(symbolKeyed, Symbol('extra'), { value: 1, enumerable: false });
+    const hiddenIndex = [historyEntry()];
+    Object.defineProperty(hiddenIndex, 0, { value: historyEntry(), enumerable: false, writable: true, configurable: true });
+    const paddedIndex = [historyEntry()];
+    Object.defineProperty(paddedIndex, '01', { value: historyEntry(), enumerable: true, writable: true, configurable: true });
+    const symbolEntry = historyEntry();
+    Object.defineProperty(symbolEntry, Symbol('extra'), { value: 1, enumerable: true });
+    for (const history of [subclassed, symbolKeyed, hiddenIndex, paddedIndex, [symbolEntry], [new Date()]]) {
+      expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(malformedHistory);
+    }
+
+    // Cost bounds: too many nodes, too deep and cyclic input are refused without a walk past the limit.
+    const wide = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`k${i}`, i]));
+    expect(decideSeatEscalation(seatInput({ history: Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, () => ({ ...wide })) }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: [{ ...wide, k32: 1 }] }), isProxy)).toEqual(malformedHistory);
+    let nested: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 10; i += 1) {
+      nested = { next: nested };
+    }
+    expect(decideSeatEscalation(seatInput({ history: [nested] }), isProxy)).toEqual(malformedHistory);
+    const cyclic: Record<string, unknown> = { entryId: 'e1' };
+    cyclic.self = cyclic;
+    expect(decideSeatEscalation(seatInput({ history: [cyclic] }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings: [{ ...FINDING, extra: nested }] }) }), isProxy)).toEqual(malformedParked);
   });
 });

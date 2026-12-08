@@ -323,7 +323,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const gate = new FakeGatePredicatePort({
       outcome: 'evaluated',
       results: [
-        { name: 'commit', kind: 'commit', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'not run: an earlier predicate did not pass' },
+        { name: 'commit', kind: 'commit', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (commit)' },
         ...PASS_RESULTS.slice(1),
       ],
     });
@@ -334,7 +334,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
 
     expect(result.verdict).toBe('unknown');
     expect(result.verdict === 'unknown' && result.reason).toBe(
-      'Gate predicate commit skipped: not run: an earlier predicate did not pass',
+      'Gate predicate commit skipped: skipped (commit)',
     );
   });
 
@@ -544,7 +544,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (commit)',
         },
         {
           name: 'command 1: corepack yarn build',
@@ -769,7 +769,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
         verdict: 'skipped',
         exitCode: null,
         durationMs: 0,
-        detail: 'not run: an earlier predicate did not pass',
+        detail: 'skipped (diff-check)',
       },
     ],
   };
@@ -806,7 +806,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (diff-check)',
         },
       ],
     };
@@ -834,7 +834,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (diff-check)',
         },
       ],
     };
@@ -891,7 +891,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (diff-check)',
         },
       ],
     });
@@ -1057,7 +1057,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (diff-check)',
         },
       ],
     });
@@ -1175,7 +1175,7 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
           verdict: 'skipped',
           exitCode: null,
           durationMs: 0,
-          detail: 'not run: an earlier predicate did not pass',
+          detail: 'skipped (commit)',
         },
         {
           name: 'command 1: corepack yarn build',

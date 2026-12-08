@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { LANE_RUN_KEY_HEAD_RULE } from './lane-run-records.js';
+import { LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import { LANE_RUN_REVIEW_UNREACHABLE_MAX_ATTEMPTS } from './lane-run-review-facts.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
@@ -420,6 +420,13 @@ export interface LaneRunReviewFact {
   readonly latestSeatIntents?: number;
   /** RM2: seats that gave two unparseable verdicts at this head; absent: none. */
   readonly exhaustedSeatIndexes?: readonly number[];
+  /**
+   * RSF1: true when the latest request's final result is `review-no-receipt`
+   * with detail `seat-none` (the seat no longer exists); absent otherwise. A
+   * retry on that seat can only fail the same way, so the decider moves to
+   * the next seat instead of retrying it.
+   */
+  readonly seatNone?: true;
 }
 
 export interface LaneRunFacts {
@@ -492,6 +499,12 @@ export interface LaneRunFacts {
   readonly gateFailed?: { readonly retry: number; readonly failedCount: number } | null;
   /** GD1: whether the latest `fixing` conduct was driven by a `gating` failure; absent reads as false. */
   readonly fixRoundGateDriven?: boolean;
+  /**
+   * R7b: the run's journal holds the seat-escalation conduct into `fixing`. The
+   * one escalation fix attempt is placed in the last round (`LANE_RUN_MAX_ROUND`)
+   * instead of parking `blocker-after-round-2`; absent reads as false.
+   */
+  readonly seatEscalated?: boolean;
   /**
    * GD1: whether the fix attempt's worktree has no uncommitted and no
    * untracked paths (a read-only `inspectWorktree`); absent reads as
@@ -569,6 +582,15 @@ export interface LaneRunFacts {
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
+  /** The latest final step result is a `collect` refusal at `round` whose reason says the worktree was normalized; absent reads as false. */
+  readonly collectRefusalNormalized?: boolean;
+  /**
+   * A live read of the attempt's worktree: no uncommitted and no untracked paths. The refusal reason alone
+   * never proves it (the cleanup after the journal write is best effort); absent reads as not clean.
+   */
+  readonly worktreeCleanForCollectRetry?: boolean;
+  /** The latest final `prepare` result at `round` is a refusal, which `refusedStep` cannot show while the prior attempt is `ended`; absent reads as false. */
+  readonly prepareRefusedAtFixRound?: boolean;
   /** An unreadable door reads true; `policyGrant` per AM4a (K6). KS7b: the branch and the train belong to the merge queue. */
   readonly merge: { readonly oneWayDoor: boolean; readonly policyGrant: boolean };
 }
@@ -1036,7 +1058,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return wait(pendingReason);
       }
       if (review.verdict === 'no-receipt') {
-        if (review.retries === 0 && review.seatIndex !== null) {
+        if (review.retries === 0 && review.seatIndex !== null && review.seatNone !== true) {
           return act({
             step: kind,
             round: record.round,
@@ -1355,7 +1377,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         (attempt.phase === 'prepared' ||
           (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
           lostDispatchConduct(attempt, record.round));
-      const fixRound = raisedUnrun ? record.round : record.round + 1;
+      const fixRound = raisedUnrun ? record.round : facts.seatEscalated === true ? LANE_RUN_MAX_ROUND : record.round + 1;
       if (fixRound > 2) {
         return park('blocker-after-round-2', null);
       }
@@ -1372,7 +1394,13 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       if (attempt === null) {
         return WAIT_FACTS_INCONSISTENT;
       }
-      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled') {
+      // A normalized collect refusal leaves its attempt `ended`, with the worktree already cleaned and read clean.
+      const normalizedRefusalEnded =
+        record.round >= 1 &&
+        attempt.round === record.round &&
+        attempt.phase === 'ended' &&
+        facts.collectRefusalNormalized === true;
+      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
         return wait('prior-not-ended');
       }
       return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
@@ -1912,12 +1940,25 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
 
     // G8 / G8b: a refused step parks; a refused prepare is never re-sent under its spent key.
     const stepOfState = (LANE_RUN_STEP_OF_STATE as Partial<Record<LaneRunStateValue, LaneRunKeyStep>>)[facts.state];
+    if (facts.state === 'collecting' && facts.refusedStep === 'collect') {
+      // The journalled refusal alone proves nothing about the worktree (its cleanup is best effort), so a
+      // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
+      if (
+        record.round >= 1 &&
+        facts.collectRefusalNormalized === true &&
+        facts.worktreeCleanForCollectRetry === true
+      ) {
+        return afterFailure(record.round, 'gate');
+      }
+      return park('step-refused', 'collect');
+    }
     if (facts.refusedStep !== null && stepOfState !== undefined && facts.refusedStep === stepOfState) {
       return park('step-refused', facts.refusedStep);
     }
     if (
-      facts.refusedStep === 'prepare' &&
-      (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')
+      (facts.refusedStep === 'prepare' &&
+        (facts.state === 'ready' || facts.state === 'seat-failed' || facts.state === 'fixing')) ||
+      (facts.state === 'fixing' && facts.prepareRefusedAtFixRound === true)
     ) {
       return park('step-refused', 'prepare');
     }
