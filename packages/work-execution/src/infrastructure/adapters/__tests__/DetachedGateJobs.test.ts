@@ -198,9 +198,15 @@ describe('DetachedGateJobs', () => {
   }, 15_000);
 
   it('refuses a FINISHED result with an empty or invalid MAC as unauthenticated', async () => {
-    const argv = ['sh', '-c', 'sleep 1'];
+    const argv = ['sh', '-c', 'exit 0'];
     await jobs.poll(request(argv));
-    await sleep(300);
+    // Wait until the wrapper has exited and written its own exit file, so it cannot overwrite the forgery.
+    let settled = await jobs.poll(request(argv, { mode: 'read' }));
+    for (let attempt = 0; attempt < 100 && settled.state !== 'done'; attempt += 1) {
+      await sleep(50);
+      settled = await jobs.poll(request(argv, { mode: 'read' }));
+    }
+    expect(settled.state).toBe('done');
     // A finished record with no MAC at all, then one with a MAC of the wrong value.
     for (const mac of ['', '0'.repeat(64)]) {
       writeFileSync(join(dirOf(), 'exit'), `0 9999999999 ${mac}\n`);

@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { GatePredicateAdapter, boundedRedactedOutputTail } from '../GatePredicateAdapter.adapter.js';
+import { GatePredicateAdapter, boundedRedactedOutputTail, fixedNoExitCause } from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -1611,5 +1611,40 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(nullRunResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(nullRunResults[2]).not.toHaveProperty('cause');
+  });
+});
+
+describe('fixedNoExitCause', () => {
+  const run = (over: Partial<CommandRunResult>): CommandRunResult => ({
+    exitCode: null,
+    signal: null,
+    stdout: '',
+    stderr: '',
+    ...over,
+  });
+
+  it('fixedNoExitCause maps each fixed cause code and returns null for any other run', () => {
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job result is not authenticated' }))).toBe(
+      'job-unauthenticated',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'max-buffer' }))).toBe('job-output-overrun');
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job output exceeded its cap' }))).toBe(
+      'job-output-overrun',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job record is gone from the host' }))).toBe(
+      'job-lost',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'timeout' }))).toBe('job-timeout');
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job exceeded its deadline' }))).toBe(
+      'job-timeout',
+    );
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'gate job ended without an exit code' }))).toBe(
+      'job-died-no-exit',
+    );
+
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error', error: 'ENOENT: some free text with /secret/path' }))).toBeNull();
+    expect(fixedNoExitCause(run({ errorCode: 'spawn-error' }))).toBeNull();
+    expect(fixedNoExitCause(run({ error: 'arbitrary free text' }))).toBeNull();
+    expect(fixedNoExitCause(run({}))).toBeNull();
   });
 });
