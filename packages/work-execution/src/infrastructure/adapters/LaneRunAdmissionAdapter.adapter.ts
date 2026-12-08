@@ -422,6 +422,12 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
     }
+    // A stored record may predate the field or be minimal (the repository
+    // parser does not require it): the declaration is unknown, so fail closed
+    // like a missing work order instead of iterating it.
+    if (!Array.isArray(thisOrder.prerequisiteWorkOrderIds)) {
+      return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
+    }
     const pendingDependencies = await this.pendingDependenciesOf(thisOrder.prerequisiteWorkOrderIds);
     if (pendingDependencies.length > 0) {
       return {

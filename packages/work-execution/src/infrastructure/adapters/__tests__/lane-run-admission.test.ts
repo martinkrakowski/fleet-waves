@@ -1291,6 +1291,19 @@ describe('LaneRunAdmissionAdapter prerequisiteWorkOrderIds (DEP1)', () => {
     expect(await harness.adapter.reserveFirst(firstReservationRequest())).toEqual(RESERVED);
     expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
   });
+
+  it('fails closed without throwing when a stored work order lacks prerequisiteWorkOrderIds', async () => {
+    const harness = await prerequisiteHarness([]);
+    const minimal = { ...workOrderFixture() } as Record<string, unknown>;
+    delete minimal['prerequisiteWorkOrderIds'];
+    harness.workOrders.set('wo-example-1', minimal as unknown as WorkOrderRecord);
+
+    const blocked = { outcome: 'no-capacity', blockedBy: { runIds: [], attemptIds: [] } };
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(blocked);
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(blocked);
+    expect(harness.reserveCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+  });
 });
 
 describe('laneRunPackageKeys (K7-D5)', () => {
