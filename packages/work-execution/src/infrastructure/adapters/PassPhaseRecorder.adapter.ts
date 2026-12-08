@@ -11,15 +11,33 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import {
+  CONDUCTOR_STATE_READ_FILES,
   conductorPassTimingOf,
   type ConductorPassPhase,
   type ConductorPassTiming,
+  type ConductorStateReadFile,
+  type ConductorStateReadTiming,
+  medianOf,
 } from '../../domain/conductor-pass-timing.js';
+
+/** Remote-call duration samples kept per phase; the summary needs only the median. */
+const MAX_REMOTE_CALL_SAMPLES_PER_PHASE = 256;
 
 interface PhaseAccumulator {
   ms: number;
   remoteCalls: number;
+  callDurationSumMs: number;
+  callDurationMaxMs: number;
+  callDurationSamples: number[];
 }
+
+const EMPTY_ACCUMULATOR: () => PhaseAccumulator = () => ({
+  ms: 0,
+  remoteCalls: 0,
+  callDurationSumMs: 0,
+  callDurationMaxMs: 0,
+  callDurationSamples: [],
+});
 
 interface PassStore {
   readonly recorder: PassPhaseRecorder;
@@ -30,20 +48,68 @@ interface PassStore {
 
 const context = new AsyncLocalStorage<PassStore>();
 
-/** Called by a remote executor for every command it carries; a no-op outside a pass. */
-export function noteRemoteCall(): void {
+/**
+ * Called by a remote executor when it starts carrying a command; a no-op
+ * outside a pass. The returned callback finishes the call's duration once
+ * (idempotent); callers that ignore it keep the old count-only behaviour.
+ */
+export function noteRemoteCall(): () => void {
   try {
     const store = context.getStore();
-    if (store !== undefined) {
-      store.recorder.addCall(store.phase);
+    if (store === undefined) {
+      return () => {};
     }
+    const startedAtMs = store.recorder.nowMs();
+    store.recorder.addCall(store.phase);
+    let finished = false;
+    return () => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      try {
+        store.recorder.addCallDuration(store.phase, Math.max(0, store.recorder.nowMs() - startedAtMs));
+      } catch {
+        // Telemetry never affects the command.
+      }
+    };
   } catch {
-    // Telemetry never affects the command.
+    return () => {};
+  }
+}
+
+/**
+ * Called by a state-file adapter when it starts a whole-file read; a no-op
+ * outside a pass. The returned callback finishes the read once (idempotent) and
+ * adds its wall time to that file's count and total. Never throws.
+ */
+export function noteStateRead(file: ConductorStateReadFile): () => void {
+  try {
+    const store = context.getStore();
+    if (store === undefined) {
+      return () => {};
+    }
+    const startedAtMs = store.recorder.nowMs();
+    let finished = false;
+    return () => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      try {
+        store.recorder.addStateRead(file, Math.max(0, store.recorder.nowMs() - startedAtMs));
+      } catch {
+        // Telemetry never affects the read.
+      }
+    };
+  } catch {
+    return () => {};
   }
 }
 
 export class PassPhaseRecorder {
   private readonly phases = new Map<ConductorPassPhase, PhaseAccumulator>();
+  private readonly stateReads = new Map<ConductorStateReadFile, { count: number; totalMs: number }>();
   private startedAtMs = 0;
 
   constructor(private readonly clockMs: () => number = () => performance.now()) {}
@@ -51,6 +117,7 @@ export class PassPhaseRecorder {
   /** Runs one pass inside this recorder's context and returns its result with the pass timing. */
   async measure<T>(pass: () => Promise<T>): Promise<{ readonly result: T; readonly timing: ConductorPassTiming | null }> {
     this.phases.clear();
+    this.stateReads.clear();
     this.startedAtMs = this.clockMs();
     const result = await context.run({ recorder: this, phase: 'decide', nested: { ms: 0 } }, pass);
     return { result, timing: this.timing() };
@@ -77,16 +144,69 @@ export class PassPhaseRecorder {
     this.add(phase, 0, 1);
   }
 
+  nowMs(): number {
+    return this.clockMs();
+  }
+
+  addCallDuration(phase: ConductorPassPhase, durationMs: number): void {
+    const current = this.phases.get(phase) ?? EMPTY_ACCUMULATOR();
+    current.callDurationSumMs += durationMs;
+    if (durationMs > current.callDurationMaxMs) {
+      current.callDurationMaxMs = durationMs;
+    }
+    if (current.callDurationSamples.length < MAX_REMOTE_CALL_SAMPLES_PER_PHASE) {
+      current.callDurationSamples.push(durationMs);
+    }
+    this.phases.set(phase, current);
+  }
+
+  addStateRead(file: ConductorStateReadFile, durationMs: number): void {
+    const current = this.stateReads.get(file) ?? { count: 0, totalMs: 0 };
+    current.count += 1;
+    current.totalMs += durationMs;
+    this.stateReads.set(file, current);
+  }
+
   timing(): ConductorPassTiming | null {
+    const stateReads: ConductorStateReadTiming[] = [];
+    for (const file of CONDUCTOR_STATE_READ_FILES) {
+      const read = this.stateReads.get(file);
+      if (read !== undefined && read.count > 0) {
+        stateReads.push({ file, count: read.count, totalMs: read.totalMs });
+      }
+    }
     const readings: Partial<Record<ConductorPassPhase, PhaseAccumulator>> = {};
     for (const [phase, value] of this.phases) {
       readings[phase] = value;
     }
-    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, readings);
+    const phaseReadings = {
+      ...readings,
+      ...Object.fromEntries(
+        Object.entries(readings).map(([phase, acc]) => [
+          phase,
+          acc === undefined
+            ? undefined
+            : {
+                ms: acc.ms,
+                remoteCalls: acc.remoteCalls,
+                ...(acc.callDurationSamples.length === 0
+                  ? {}
+                  : {
+                      remoteCallMs: {
+                        sumMs: Math.round(acc.callDurationSumMs),
+                        p50Ms: Math.round(medianOf(acc.callDurationSamples) ?? 0),
+                        maxMs: Math.round(acc.callDurationMaxMs),
+                      },
+                    }),
+              },
+        ]),
+      ),
+    };
+    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads);
   }
 
   private add(phase: ConductorPassPhase, ms: number, calls: number): void {
-    const current = this.phases.get(phase) ?? { ms: 0, remoteCalls: 0 };
+    const current = this.phases.get(phase) ?? EMPTY_ACCUMULATOR();
     current.ms += ms;
     current.remoteCalls += calls;
     this.phases.set(phase, current);

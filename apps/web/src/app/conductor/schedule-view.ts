@@ -25,6 +25,25 @@ export function placementText(row: ScheduleRowView): string {
   return "waiting (reason recorded per pass once traces exist)";
 }
 
+function isTerminalState(state: string): boolean {
+  return state === "merged" || state === "stopped";
+}
+
+export function canRequestGracefulStop(row: ScheduleRowView): boolean {
+  return !isTerminalState(row.state) && row.stopMode === null;
+}
+
+export function canRequestForceStop(row: ScheduleRowView): boolean {
+  return !isTerminalState(row.state) && row.stopMode !== "force";
+}
+
+export function stopStatusText(row: ScheduleRowView): string | null {
+  if (row.stopMode === "graceful" && !isTerminalState(row.state)) {
+    return "stopping";
+  }
+  return null;
+}
+
 export function slotText(row: ScheduleRowView): string {
   if (row.slot === null) {
     return "no slot";

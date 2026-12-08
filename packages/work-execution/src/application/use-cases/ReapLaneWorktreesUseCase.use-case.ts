@@ -170,7 +170,7 @@ function normalisePathForCompare(path: string): string {
  * proves nothing about the recorded path form (a symlinked root would make
  * every present worktree look absent), so it is `unavailable` too.
  */
-function readClonePathListing(raw: unknown, worktreeRoot: string): ClonePathListing {
+function readClonePathListing(raw: unknown, worktreeRoot: string, clonePath: string): ClonePathListing {
   try {
     const snap = snapshotPlainDataRecord(raw);
     if (snap === null || snap['outcome'] !== 'listed') {
@@ -191,11 +191,20 @@ function readClonePathListing(raw: unknown, worktreeRoot: string): ClonePathList
       }
     }
     const rootPrefix = normalisePathForCompare(worktreeRoot) + '/';
+    const normalisedClonePath = normalisePathForCompare(clonePath);
+    // Git always lists the main worktree at its physical path: its absence
+    // means the clone path is a symlink or alias and the namespaces differ.
+    if (!live.has(normalisedClonePath)) {
+      return 'unavailable';
+    }
     let underRoot = false;
     for (const path of live) {
       if (path.startsWith(rootPrefix)) {
         underRoot = true;
-        break;
+      } else if (path !== normalisedClonePath) {
+        // A live worktree at a physical path outside the root: a symlinked
+        // root or worktree is present, so the path forms cannot be compared.
+        return 'unavailable';
       }
     }
     return underRoot ? live : 'unavailable';
@@ -1107,13 +1116,19 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
             budget,
           ),
           clone.worktreeRoot,
+          clone.path,
         );
       } catch {
         listing = 'unavailable';
       }
       listedPathsByClone.set(cacheKey, listing);
     }
-    if (listing !== 'unavailable' && !listing.has(normalisePathForCompare(latestAttempt.worktreePath))) {
+    const recordedPath = normalisePathForCompare(latestAttempt.worktreePath);
+    if (
+      listing !== 'unavailable' &&
+      recordedPath.startsWith(normalisePathForCompare(clone.worktreeRoot) + '/') &&
+      !listing.has(recordedPath)
+    ) {
       // The worktree is gone. Record it under the same keyed marker a removal
       // writes (no path in the detail), so later sweeps skip it before any read.
       const failureReason = await recordRemovalJournalEntry(

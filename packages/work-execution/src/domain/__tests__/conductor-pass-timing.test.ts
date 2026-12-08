@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CONDUCTOR_PASS_PHASES,
+  CONDUCTOR_STATE_READ_FILES,
   conductorPassTimingOf,
   medianOf,
   readConductorPassTiming,
   slowestPhaseOf,
 } from '../conductor-pass-timing.js';
-import { conductorPassTraceOf, readConductorPassTrace } from '../conductor-pass-trace.js';
+import { CONDUCTOR_PASS_TRACE_SCHEMA_VERSION, conductorPassTraceOf, readConductorPassTrace } from '../conductor-pass-trace.js';
 
 const LIMITS = { maxActiveRuns: 2, passConcurrency: 1, dispatchStaggerMs: 20000 };
 const BASE = {
@@ -42,6 +43,16 @@ describe('conductorPassTimingOf', () => {
     expect(conductorPassTimingOf(-5, {})).toBeNull();
     expect(conductorPassTimingOf(-0.4, {})).toBeNull();
   });
+
+  it('carries a valid remoteCallMs reading and omits a malformed one without failing the timing', () => {
+    const timing = conductorPassTimingOf(2000, {
+      'gate-poll': { ms: 1000, remoteCalls: 2, remoteCallMs: { sumMs: 900.4, p50Ms: 400.6, maxMs: 500.2 } },
+      collect: { ms: 100, remoteCalls: 1, remoteCallMs: { sumMs: -1, p50Ms: 1, maxMs: 'x' } as never },
+    });
+    expect(timing?.phases.find((p) => p.phase === 'gate-poll')?.remoteCallMs).toEqual({ sumMs: 900, p50Ms: 401, maxMs: 500 });
+    expect('remoteCallMs' in (timing?.phases.find((p) => p.phase === 'collect') ?? {})).toBe(false);
+    expect(timing).not.toBeNull();
+  });
 });
 
 describe('readConductorPassTiming', () => {
@@ -69,6 +80,158 @@ describe('readConductorPassTiming', () => {
       phases = good?.phases;
     }
     expect(readConductorPassTiming(new Fake())).toBeNull();
+  });
+
+  it('reads an old record without remoteCallMs with remoteCallMs absent', () => {
+    const read = readConductorPassTiming(JSON.parse(JSON.stringify(good)));
+    expect(read).toEqual(good);
+    for (const phase of read?.phases ?? []) {
+      expect('remoteCallMs' in phase).toBe(false);
+    }
+  });
+
+  it('round-trips a timing whose phases carry remoteCallMs', () => {
+    const withRemote = conductorPassTimingOf(2000, {
+      'remote-probe': { ms: 500, remoteCalls: 7, remoteCallMs: { sumMs: 1234, p50Ms: 100, maxMs: 900 } },
+    });
+    expect(withRemote?.phases.find((p) => p.phase === 'remote-probe')?.remoteCallMs).toEqual({
+      sumMs: 1234,
+      p50Ms: 100,
+      maxMs: 900,
+    });
+    const roundTripped = readConductorPassTiming(JSON.parse(JSON.stringify(withRemote)), () => false);
+    expect(roundTripped).toEqual(withRemote);
+    // Phases without the summary keep it absent after the round-trip.
+    expect('remoteCallMs' in (roundTripped?.phases.find((p) => p.phase === 'decide') ?? {})).toBe(false);
+  });
+
+  it.each([
+    ['null remoteCallMs', null],
+    ['an array remoteCallMs', [1, 2, 3]],
+    ['a string remoteCallMs', 'fast'],
+    ['a missing field (no p50Ms)', { sumMs: 1, maxMs: 2 }],
+    ['a negative sumMs', { sumMs: -1, p50Ms: 1, maxMs: 2 }],
+    ['an over-cap sumMs', { sumMs: 1_000_000_001, p50Ms: 1, maxMs: 2 }],
+    ['a fractional p50Ms', { sumMs: 1, p50Ms: 1.5, maxMs: 2 }],
+    ['a numeric string maxMs', { sumMs: 1, p50Ms: 1, maxMs: '2' }],
+  ])('drops only remoteCallMs when it is %s, keeping the phase and record', (_name, badRemoteCallMs) => {
+    const stored = JSON.parse(JSON.stringify(good)) as { phases: Array<Record<string, unknown>> };
+    const probe = stored.phases.find((p) => p.phase === 'remote-probe')!;
+    probe.remoteCallMs = badRemoteCallMs;
+    const read = readConductorPassTiming(stored);
+    expect(read).not.toBeNull();
+    expect(read?.phases.find((p) => p.phase === 'remote-probe')).toEqual({ phase: 'remote-probe', ms: 500, remoteCalls: 7 });
+  });
+
+  it('drops only unreadable remoteCallMs and refuses wrong phase primitives', () => {
+    const stored = JSON.parse(JSON.stringify(good)) as { phases: Array<Record<string, unknown>> };
+    (stored.phases.find((p) => p.phase === 'remote-probe') as Record<string, unknown>).ms = '500';
+    expect(readConductorPassTiming(stored)).toBeNull();
+    const stored2 = JSON.parse(JSON.stringify(good)) as { phases: Array<Record<string, unknown>> };
+    (stored2.phases.find((p) => p.phase === 'remote-probe') as Record<string, unknown>).remoteCalls = '7';
+    expect(readConductorPassTiming(stored2)).toBeNull();
+  });
+
+  it('still refuses a wrong phase order and a wrong length even with remoteCallMs present', () => {
+    const withRemote = conductorPassTimingOf(2000, {
+      'remote-probe': { ms: 500, remoteCalls: 7, remoteCallMs: { sumMs: 1, p50Ms: 1, maxMs: 1 } },
+    })!;
+    expect(readConductorPassTiming({ durationMs: 2000, phases: [...withRemote.phases].reverse() })).toBeNull();
+    expect(readConductorPassTiming({ durationMs: 2000, phases: withRemote.phases.slice(1) })).toBeNull();
+  });
+
+  const sparsePhases: unknown[] = new Array(7);
+  it.each([
+    ['null input', null],
+    ['undefined input', undefined],
+    ['a non-iterable phases field', { durationMs: 1, phases: 'nope' }],
+    ['a sparse phases array', { durationMs: 1, phases: sparsePhases }],
+    ['a wrong primitive (number phase)', { durationMs: 1, phases: [{ phase: 1, ms: 0, remoteCalls: 0 }] }],
+    ['an array-like phases with a lying enormous length', { durationMs: 1, phases: Object.assign(Object.create(Array.prototype), { length: 2 ** 31 }) }],
+    ['prototype-polluting keys', Object.assign(JSON.parse('{"durationMs":1,"phases":[{"phase":"decide","ms":0,"remoteCalls":0}]}'), {})],
+  ])('refuses %s with null', (_name, value) => {
+    expect(readConductorPassTiming(value)).toBeNull();
+  });
+
+  it('refuses a throwing getter with null without invoking it', () => {
+    let calls = 0;
+    const hostile = {
+      get durationMs(): number {
+        calls += 1;
+        throw new Error('nope');
+      },
+      phases: [],
+    };
+    expect(readConductorPassTiming(hostile)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('carries remoteCallMs on the decide phase', () => {
+    const timing = conductorPassTimingOf(100, { decide: { ms: 0, remoteCalls: 1, remoteCallMs: { sumMs: 2, p50Ms: 2, maxMs: 2 } } });
+    const decide = timing?.phases.find((p) => p.phase === 'decide');
+    expect(decide?.remoteCalls).toBe(1);
+    expect(decide?.remoteCallMs).toEqual({ sumMs: 2, p50Ms: 2, maxMs: 2 });
+  });
+
+  it('refuses a getter readings object with null without invoking it', () => {
+    let calls = 0;
+    const readings = {
+      get collect(): { ms: number; remoteCalls: number } {
+        calls += 1;
+        return { ms: 1, remoteCalls: 1 };
+      },
+    };
+    expect(conductorPassTimingOf(10, readings)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a Proxy record with null, without invoking any getter', () => {
+    let getterRan = false;
+    const hostile = new Proxy(
+      { durationMs: 1, phases: [] },
+      {
+        get(target, key) {
+          if (key === 'durationMs') {
+            getterRan = true;
+          }
+          return Reflect.get(target, key);
+        },
+      },
+    );
+    expect(readConductorPassTiming(hostile, (v) => typeof v === 'object' && v !== null && v === hostile)).toBeNull();
+    expect(getterRan).toBe(false);
+  });
+
+  it('ignores prototype-polluting keys without mutating Object.prototype', () => {
+    const hostile: Record<string, unknown> = { durationMs: 1, phases: [] };
+    Object.defineProperty(hostile, '__proto__', { value: { durationMs: 99 }, enumerable: true, writable: true, configurable: true });
+    expect(readConductorPassTiming(hostile)).toBeNull();
+    expect((Object.prototype as unknown as Record<string, unknown>).durationMs).toBeUndefined();
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('refuses a sparse phases array via the snapshot, and holes are not read', () => {
+    const sparse: unknown[] = new Array(CONDUCTOR_PASS_PHASES.length);
+    sparse[0] = { phase: 'decide', ms: 0, remoteCalls: 0 };
+    expect(readConductorPassTiming({ durationMs: 1, phases: sparse })).toBeNull();
+  });
+
+  it('refuses a non-finite number anywhere in the record (the snapshot refuses before the read)', () => {
+    const stored = JSON.parse(JSON.stringify(good)) as { phases: Array<Record<string, unknown>> };
+    (stored.phases.find((p) => p.phase === 'remote-probe') as Record<string, unknown>).remoteCallMs = {
+      sumMs: 1,
+      p50Ms: Number.POSITIVE_INFINITY,
+      maxMs: 2,
+    };
+    expect(readConductorPassTiming(stored)).toBeNull();
+  });
+
+  it('drops an over-cap remoteCallMs when building via conductorPassTimingOf', () => {
+    const timing = conductorPassTimingOf(2000, {
+      'remote-probe': { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: 1.5e9, maxMs: 2 } },
+    });
+    expect(timing).not.toBeNull();
+    expect('remoteCallMs' in (timing?.phases.find((p) => p.phase === 'remote-probe') ?? {})).toBe(false);
   });
 });
 
@@ -107,5 +270,190 @@ describe('the pass trace carries the timing', () => {
     expect(built.ok && 'timing' in built.record).toBe(false);
     const stored = { ...BASE, ...LIMITS, schemaVersion: 1, timing: bad };
     expect(readConductorPassTrace(stored)).toEqual({ ok: false, reason: 'malformed' });
+  });
+});
+
+describe('stateReads in the pass timing', () => {
+  const READS = [
+    { file: 'attempts', count: 3, totalMs: 12 },
+    { file: 'lane-runs', count: 1, totalMs: 40 },
+  ] as const;
+  const base = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } })!;
+  const stored = (stateReads: unknown): Record<string, unknown> => ({ ...JSON.parse(JSON.stringify(base)), stateReads });
+  const isHostileProxy = (target: unknown) => (value: unknown): boolean => value === target;
+
+  it('lists the file tokens in their fixed order', () => {
+    expect([...CONDUCTOR_STATE_READ_FILES]).toEqual(['attempts', 'run-journal', 'lane-runs']);
+  });
+
+  it('carries stateReads, rounded to non-negative integers, and keeps the phases', () => {
+    const timing = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } }, [
+      { file: 'attempts', count: 2.4, totalMs: 11.6 },
+      { file: 'run-journal', count: 1, totalMs: -0.4 },
+    ]);
+    expect(timing?.stateReads).toEqual([
+      { file: 'attempts', count: 2, totalMs: 12 },
+      { file: 'run-journal', count: 1, totalMs: 0 },
+    ]);
+    expect(timing?.phases).toEqual(base.phases);
+    expect(timing?.durationMs).toBe(2000);
+  });
+
+  it('omits stateReads when undefined or empty', () => {
+    expect('stateReads' in conductorPassTimingOf(10, {}, undefined)!).toBe(false);
+    expect('stateReads' in conductorPassTimingOf(10, {}, [])!).toBe(false);
+    expect('stateReads' in conductorPassTimingOf(10, {})!).toBe(false);
+  });
+
+  it.each([
+    ['a non-array', 123],
+    ['null', null],
+    ['an unknown file token', [{ file: 'sessions', count: 1, totalMs: 1 }]],
+    ['a duplicate file token', [READS[0], { ...READS[0], count: 9 }]],
+    ['more entries than file tokens', [...READS, { file: 'run-journal', count: 1, totalMs: 1 }, { file: 'attempts', count: 1, totalMs: 1 }]],
+    ['an over-limit count', [{ file: 'attempts', count: 1_000_000_001, totalMs: 1 }]],
+    ['an over-limit totalMs', [{ file: 'attempts', count: 1, totalMs: 1_000_000_001 }]],
+    ['a string count', [{ file: 'attempts', count: '1', totalMs: 1 }]],
+    ['a numeric file', [{ file: 1, count: 1, totalMs: 1 }]],
+    ['an extra key', [{ file: 'attempts', count: 1, totalMs: 1, extra: 1 }]],
+    ['a non-finite totalMs', [{ file: 'attempts', count: 1, totalMs: Number.NaN }]],
+    ['a sparse array', new Array(1)],
+  ])('refuses %s with null when building', (_name, stateReads) => {
+    expect(conductorPassTimingOf(10, {}, stateReads as never)).toBeNull();
+  });
+
+  it('refuses a throwing getter on stateReads with null without invoking it', () => {
+    let calls = 0;
+    const entry = {
+      file: 'attempts',
+      get count(): number {
+        calls += 1;
+        throw new Error('nope');
+      },
+      totalMs: 1,
+    };
+    expect(conductorPassTimingOf(10, {}, [entry] as never)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a Proxy stateReads with null when building', () => {
+    const list = [READS[0]];
+    const proxy = new Proxy(list, {});
+    expect(conductorPassTimingOf(10, {}, proxy as never, isHostileProxy(proxy))).toBeNull();
+  });
+
+  it('round-trips stateReads through the reader', () => {
+    const timing = conductorPassTimingOf(2000, { 'remote-probe': { ms: 500, remoteCalls: 7 } }, READS)!;
+    expect(timing.stateReads).toEqual(READS);
+    expect(readConductorPassTiming(JSON.parse(JSON.stringify(timing)))).toEqual(timing);
+  });
+
+  it('reads a pre-PM1a2 timing without stateReads', () => {
+    const read = readConductorPassTiming(JSON.parse(JSON.stringify(base)));
+    expect(read).toEqual(base);
+    expect('stateReads' in read!).toBe(false);
+  });
+
+  it.each([
+    ['null', null],
+    ['an empty list', []],
+  ])('reads a timing whose stateReads is %s with stateReads omitted', (_name, stateReads) => {
+    const read = readConductorPassTiming(stored(stateReads));
+    expect(read).toEqual(base);
+    expect('stateReads' in read!).toBe(false);
+  });
+
+  it.each([
+    ['a number', 123],
+    ['a plain object', {}],
+    ['an array-like object with a lying enormous length', { length: 1e9 }],
+    ['an unknown file token', [{ file: 'sessions', count: 1, totalMs: 1 }]],
+    ['a negative count', [{ file: 'attempts', count: -1, totalMs: 1 }]],
+    ['a fractional totalMs', [{ file: 'attempts', count: 1, totalMs: 1.5 }]],
+    ['an over-limit count', [{ file: 'attempts', count: 1_000_000_001, totalMs: 1 }]],
+    ['a duplicate file token', [READS[0], READS[0]]],
+    ['more entries than file tokens', [READS[0], READS[1], { file: 'run-journal', count: 1, totalMs: 1 }, READS[0]]],
+    ['a numeric file', [{ file: 7, count: 1, totalMs: 1 }]],
+    ['a string count', [{ file: 'attempts', count: '1', totalMs: 1 }]],
+    ['a string totalMs', [{ file: 'attempts', count: 1, totalMs: '1' }]],
+    ['an entry with an extra key', [{ file: 'attempts', count: 1, totalMs: 1, extra: true }]],
+    ['an entry missing totalMs', [{ file: 'attempts', count: 1 }]],
+    ['a non-record entry', ['attempts']],
+    ['an own __proto__ key', [JSON.parse('{"file":"attempts","count":1,"totalMs":1,"__proto__":{"polluted":true}}')]],
+    ['an own constructor key', [JSON.parse('{"file":"attempts","count":1,"totalMs":1,"constructor":{"prototype":{"polluted":true}}}')]],
+  ])('drops only unreadable stateReads and keeps valid phase timing: %s', (_name, stateReads) => {
+    const read = readConductorPassTiming(stored(stateReads));
+    expect(read).toEqual(base);
+    expect('stateReads' in read!).toBe(false);
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('refuses a sparse stateReads array with null, since the snapshot refuses the whole record', () => {
+    expect(readConductorPassTiming(stored(new Array(2)))).toBeNull();
+  });
+
+  it('refuses a throwing getter on stateReads or its entry with null without invoking it', () => {
+    let calls = 0;
+    const throwing: Record<string, unknown> = { ...base };
+    Object.defineProperty(throwing, 'stateReads', {
+      enumerable: true,
+      get(): unknown {
+        calls += 1;
+        throw new Error('nope');
+      },
+    });
+    expect(readConductorPassTiming(throwing)).toBeNull();
+    const entry = {
+      file: 'attempts',
+      get count(): number {
+        calls += 1;
+        throw new Error('nope');
+      },
+      totalMs: 1,
+    };
+    expect(readConductorPassTiming({ ...base, stateReads: [entry] })).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a Proxy stateReads with null without firing its traps', () => {
+    let trapped = false;
+    const proxy = new Proxy([READS[0]], {
+      get(target, key, receiver) {
+        trapped = true;
+        return Reflect.get(target, key, receiver);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        trapped = true;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(readConductorPassTiming({ ...base, stateReads: proxy }, isHostileProxy(proxy))).toBeNull();
+    expect(trapped).toBe(false);
+  });
+
+  it('keeps stateReads at the stored cap without allocating more', () => {
+    const read = readConductorPassTiming(
+      stored([
+        { file: 'attempts', count: 1_000_000_000, totalMs: 1_000_000_000 },
+        { file: 'run-journal', count: 0, totalMs: 0 },
+        { file: 'lane-runs', count: 1, totalMs: 1 },
+      ]),
+    );
+    expect(read?.stateReads).toHaveLength(3);
+    expect(read?.stateReads?.[0]).toEqual({ file: 'attempts', count: 1_000_000_000, totalMs: 1_000_000_000 });
+  });
+
+  it('keeps the trace schema version and stores the timing with its stateReads in the pass trace', () => {
+    const timing = conductorPassTimingOf(3000, { 'diff-check': { ms: 1000, remoteCalls: 2 } }, READS)!;
+    const built = conductorPassTraceOf({ ...BASE, timing }, LIMITS);
+    expect(built.ok && built.record.timing).toEqual(timing);
+    expect(built.ok && built.record.schemaVersion).toBe(CONDUCTOR_PASS_TRACE_SCHEMA_VERSION);
+    expect(CONDUCTOR_PASS_TRACE_SCHEMA_VERSION).toBe(1);
+  });
+});
+
+describe('conductorPassTimingOf non-finite readings', () => {
+  it('refuses a non-finite remoteCallMs field with null (the snapshot refuses it before the build)', () => {
+    expect(conductorPassTimingOf(10, { collect: { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: Number.NaN, maxMs: 2 } } })).toBeNull();
   });
 });
