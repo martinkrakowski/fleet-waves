@@ -10,7 +10,7 @@ import {
 } from './coordination-records.js';
 
 const VALID_REPOSITORY = { owner: 'octo', repo: 'hello' } as const;
-const VALID_EXPIRES_AT_ISO = '2026-12-16T00:00:00Z';
+const VALID_EXPIRES_AT_ISO = '2026-06-16T00:00:00Z';
 
 function validGrant(): Record<string, unknown> {
   return { repository: { ...VALID_REPOSITORY }, expiresAtIso: VALID_EXPIRES_AT_ISO };
@@ -200,7 +200,7 @@ describe('parseShadowImportGrant (GR1a1 hostile inputs)', () => {
   });
 
   it('refuses an over-long expiresAtIso beyond MAX_EXPIRES_AT_ISO_LENGTH', () => {
-    const long = '2026-12-16T00:00:00.' + '0'.repeat(MAX_EXPIRES_AT_ISO_LENGTH);
+    const long = '2026-06-16T00:00:00.' + '0'.repeat(MAX_EXPIRES_AT_ISO_LENGTH);
     const raw = { repository: { ...VALID_REPOSITORY }, expiresAtIso: long };
     const result = parseShadowImportGrant(raw);
     expect(result.ok).toBe(false);
