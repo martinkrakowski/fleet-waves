@@ -387,7 +387,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
-   * Global cap first, then owned-file overlap (K7-D5, KS5). Active runs hold
+   * Prerequisites first (check-before-capacity), then the global cap, then
+   * owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
    * that lists `excludeAttemptId` is excluded. A parked run counts against
    * neither the global nor the project cap; it stays an overlap candidate (it
@@ -415,15 +416,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     // count against either cap. It still holds its worktree and work order, so
     // it stays in `active` for the overlap check below.
     const counting = active.filter((entry) => entry.state !== 'parked');
-    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
-      return {
-        blocked: true,
-        blockers: {
-          runIds: [...new Set(counting.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
-          attemptIds: [...new Set(inFlight.map((entry) => entry.attemptId))].sort((left, right) => left.localeCompare(right)),
-        },
-      };
-    }
+    // Prerequisites are checked before any capacity check (check-before-
+    // capacity ordering): a full cap must not mask a pending dependency.
     const thisOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
@@ -434,6 +428,15 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blocked: true,
         reason: 'dependency-pending',
         blockers: { runIds: [], attemptIds: [], pendingDependencies },
+      };
+    }
+    if (counting.length + inFlight.length >= this.options.maxActiveRuns) {
+      return {
+        blocked: true,
+        blockers: {
+          runIds: [...new Set(counting.map((entry) => entry.run.runId))].sort((left, right) => left.localeCompare(right)),
+          attemptIds: [...new Set(inFlight.map((entry) => entry.attemptId))].sort((left, right) => left.localeCompare(right)),
+        },
       };
     }
     const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
