@@ -120,7 +120,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   ): Promise<LaneRunFirstReservationResult> {
     const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
     if (verdict.blocked) {
-      return { outcome: 'no-capacity', blockedBy: verdict.blockers };
+      return {
+        outcome: 'no-capacity',
+        ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+        blockedBy: verdict.blockers,
+      };
     }
     const candidateHosts = this.options.candidateHosts ?? [];
     if (candidateHosts.length === 0) {
@@ -163,7 +167,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // retries). A re-check that throws must not leave the reservation
       // held (a duplicate on the next pass parks the run), so the attempt's
       // reservation is released before the throw propagates.
-      let stillBlocked: { blocked: boolean; blockers: LaneRunAdmissionBlockers };
+      let stillBlocked: {
+        blocked: boolean;
+        reason?: 'dependency-pending';
+        blockers: LaneRunAdmissionBlockers;
+      };
       try {
         stillBlocked = await this.admissionVerdict(request.workOrderId, request.attemptId);
       } catch (error) {
@@ -178,7 +186,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
           request.attemptId,
           request.nowIso,
         );
-        return { outcome: 'no-capacity', blockedBy: stillBlocked.blockers };
+        return {
+          outcome: 'no-capacity',
+          ...(stillBlocked.reason !== undefined ? { reason: stillBlocked.reason } : {}),
+          blockedBy: stillBlocked.blockers,
+        };
       }
     }
     return this.firstReservationResultOf(reserved, request);
@@ -201,7 +213,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     }
     const verdict = await this.admissionVerdict(request.workOrderId, request.attemptId);
     if (verdict.blocked) {
-      return { outcome: 'no-capacity', blockedBy: verdict.blockers };
+      return {
+        outcome: 'no-capacity',
+        ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+        blockedBy: verdict.blockers,
+      };
     }
     const pinnedHost = await this.pinnedHostNameOf(run);
     if (pinnedHost === null) {
@@ -273,7 +289,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       // A re-check that throws must not leave the reservation held (a
       // duplicate on the next pass parks the run), so the attempt's
       // reservation is released before the throw propagates.
-      let stillBlocked: { blocked: boolean; blockers: LaneRunAdmissionBlockers };
+      let stillBlocked: {
+        blocked: boolean;
+        reason?: 'dependency-pending';
+        blockers: LaneRunAdmissionBlockers;
+      };
       try {
         stillBlocked = await this.admissionVerdict(request.workOrderId, request.attemptId);
       } catch (error) {
@@ -288,7 +308,11 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
           request.attemptId,
           request.nowIso,
         );
-        return { outcome: 'no-capacity', blockedBy: stillBlocked.blockers };
+        return {
+          outcome: 'no-capacity',
+          ...(stillBlocked.reason !== undefined ? { reason: stillBlocked.reason } : {}),
+          blockedBy: stillBlocked.blockers,
+        };
       }
       return { outcome: 'admitted' };
     }
@@ -341,6 +365,28 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
+   * The declared prerequisite work orders that have not merged, sorted and
+   * deduped. A prerequisite that is unknown, in any state other than
+   * `merged`, or whose read throws is pending (fail closed).
+   */
+  private async pendingDependenciesOf(
+    prerequisiteWorkOrderIds: readonly string[],
+  ): Promise<readonly string[]> {
+    const pending: string[] = [];
+    for (const prerequisiteId of new Set(prerequisiteWorkOrderIds)) {
+      try {
+        const prerequisite = await this.options.workOrderRepo.findWorkOrderById(prerequisiteId);
+        if (prerequisite === null || prerequisite.state !== 'merged') {
+          pending.push(prerequisiteId);
+        }
+      } catch {
+        pending.push(prerequisiteId);
+      }
+    }
+    return pending.sort((left, right) => left.localeCompare(right));
+  }
+
+  /**
    * Global cap first, then owned-file overlap (K7-D5, KS5). Active runs hold
    * a reservation for one of their attempts and are not terminal; the run
    * that lists `excludeAttemptId` is excluded. A parked run counts against
@@ -352,7 +398,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   private async admissionVerdict(
     workOrderId: string,
     excludeAttemptId: string,
-  ): Promise<{ blocked: boolean; blockers: LaneRunAdmissionBlockers }> {
+  ): Promise<{ blocked: boolean; reason?: 'dependency-pending'; blockers: LaneRunAdmissionBlockers }> {
     const [runs, heldReservations] = await Promise.all([
       this.options.runRepo.list(),
       this.options.executionJournal.listActiveReservations(),
@@ -381,6 +427,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const thisOrder = await this.options.workOrderRepo.findWorkOrderById(workOrderId);
     if (thisOrder === null) {
       return { blocked: true, blockers: { runIds: [], attemptIds: [] } };
+    }
+    const pendingDependencies = await this.pendingDependenciesOf(thisOrder.prerequisiteWorkOrderIds);
+    if (pendingDependencies.length > 0) {
+      return {
+        blocked: true,
+        reason: 'dependency-pending',
+        blockers: { runIds: [], attemptIds: [], pendingDependencies },
+      };
     }
     const capVerdict = await this.projectCapVerdict(thisOrder, counting, inFlight);
     if (capVerdict.blocked) {
