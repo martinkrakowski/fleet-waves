@@ -11,8 +11,12 @@ import {
   buildActionRequest,
   isAttemptOffline,
   parseActionResponse,
+  requestAttemptAcceptance,
+  type AcceptanceSend,
   type AttemptActionTarget,
 } from "./attempt-actions";
+import { WRITE_OPERATIONS } from "../../lib/write-operations";
+import type { PostWriteOperationResult } from "../../lib/web-session";
 import type { AttemptPageData } from "./live";
 
 function pageData(
@@ -412,5 +416,246 @@ describe("actionDisabledReason", () => {
     expect(actionDisabledReason("reconcile", sample, isAttemptOffline(sample))).toBe(
       "Sample data: no live write route is backed here.",
     );
+  });
+});
+
+describe("the acceptance operation map entry (W5b)", () => {
+  it("registers acceptance for POST /v1/attempts/:id/acceptance under operate", () => {
+    const spec = WRITE_OPERATIONS["acceptance"];
+    expect(spec).toBeDefined();
+    expect(spec?.method).toBe("POST");
+    expect(spec?.scope).toBe("operate");
+    expect(spec?.buildPath({ attemptId: "attempt-1" })).toBe(
+      "/v1/attempts/attempt-1/acceptance",
+    );
+  });
+
+  it("refuses an unsafe attempt id", () => {
+    expect(WRITE_OPERATIONS["acceptance"]?.buildPath({ attemptId: "../x" })).toBeNull();
+    expect(WRITE_OPERATIONS["acceptance"]?.buildPath({})).toBeNull();
+  });
+});
+
+describe("requestAttemptAcceptance", () => {
+  const input = {
+    attemptId: "attempt-1",
+    candidateHeadSha: "abc123",
+    reviewerModel: "reviewer/glm",
+  };
+
+  function sendResponding(response: PostWriteOperationResult): {
+    send: AcceptanceSend;
+    calls: Array<Parameters<AcceptanceSend>[0]>;
+  } {
+    const calls: Array<Parameters<AcceptanceSend>[0]> = [];
+    return {
+      calls,
+      send: (request) => {
+        calls.push(request);
+        return Promise.resolve(response);
+      },
+    };
+  }
+
+  it("sends the acceptance operation through the proxy with the trimmed model", async () => {
+    const { send, calls } = sendResponding({
+      ok: true,
+      status: 200,
+      body: {
+        code: "OK",
+        result: {
+          outcome: "accepted",
+          candidateHeadSha: "abc123",
+          receiptId: "receipt-1",
+        },
+      },
+    });
+    const outcome = await requestAttemptAcceptance(
+      { ...input, reviewerModel: "  reviewer/glm  " },
+      send,
+    );
+    expect(outcome).toEqual({
+      ok: true,
+      outcome: "accepted",
+      candidateHeadSha: "abc123",
+      receiptId: "receipt-1",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.operationId).toBe("acceptance");
+    expect(calls[0]?.params).toEqual({ attemptId: "attempt-1" });
+    expect(calls[0]?.payload).toEqual({
+      candidateHeadSha: "abc123",
+      reviewerModel: "reviewer/glm",
+    });
+  });
+
+  it("treats an accepted answer naming a different head as malformed, never a pass", async () => {
+    const { send } = sendResponding({
+      ok: true,
+      status: 200,
+      body: {
+        code: "OK",
+        result: {
+          outcome: "accepted",
+          candidateHeadSha: "other456",
+          receiptId: "receipt-1",
+        },
+      },
+    });
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.kind).toBe("malformed-response");
+    }
+  });
+
+  it("refuses a blank reviewer model before any network call", async () => {
+    const { send, calls } = sendResponding({ ok: true, status: 200, body: null });
+    const outcome = await requestAttemptAcceptance(
+      { ...input, reviewerModel: "   " },
+      send,
+    );
+    expect(outcome).toEqual({
+      ok: false,
+      kind: "invalid-request",
+      reason: "Reviewer model is required.",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("reads a rejected outcome without inventing a success", async () => {
+    const { send } = sendResponding({
+      ok: true,
+      status: 200,
+      body: {
+        code: "OK",
+        result: { outcome: "rejected", reason: "the head has moved" },
+      },
+    });
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome).toEqual({
+      ok: true,
+      outcome: "rejected",
+      reason: "the head has moved",
+    });
+  });
+
+  it("reads 401 and 403 as http errors and never retries", async () => {
+    for (const status of [401, 403]) {
+      let calls = 0;
+      const send: AcceptanceSend = (_request) => {
+        calls += 1;
+        return Promise.resolve({
+          ok: false,
+          status,
+          error: "Unauthorized: the web session is not established",
+          body: { error: "Unauthorized: the web session is not established" },
+        });
+      };
+      const outcome = await requestAttemptAcceptance(input, send);
+      expect(outcome).toEqual({
+        ok: false,
+        kind: "http-error",
+        status,
+        code: null,
+        reason: "Unauthorized: the web session is not established",
+      });
+      expect(calls).toBe(1);
+    }
+  });
+
+  it("reads 409, 429 and 501 as http errors, never successes", async () => {
+    for (const [status, code] of [
+      [409, "CONFLICT"],
+      [429, "BUSY"],
+      [501, "NOT_IMPLEMENTED"],
+    ] as const) {
+      const { send } = sendResponding({
+        ok: false,
+        status,
+        error: `the write proxy answered ${status}`,
+        body: { code, result: { reason: "nope" } },
+      });
+      const outcome = await requestAttemptAcceptance(input, send);
+      expect(outcome).toEqual({
+        ok: false,
+        kind: "http-error",
+        status,
+        code,
+        reason: "nope",
+      });
+    }
+  });
+
+  it("never reports a non-OK HTTP answer as accepted, even when its body holds a valid OK success envelope", async () => {
+    const successBody = {
+      code: "OK",
+      result: {
+        outcome: "accepted",
+        candidateHeadSha: "abc123",
+        receiptId: "receipt-1",
+      },
+    };
+    for (const status of [409, 429, 500, 501]) {
+      const { send } = sendResponding({
+        ok: false,
+        status,
+        error: `the write proxy answered ${status}`,
+        body: successBody,
+      });
+      const outcome = await requestAttemptAcceptance(input, send);
+      if (outcome.ok !== false || outcome.kind !== "http-error") {
+        throw new Error(`expected an http-error for status ${status}`);
+      }
+      expect(outcome.status).toBe(status);
+      expect(outcome.reason).toContain(String(status));
+    }
+  });
+
+  it("classifies a timeout answer as a timeout", async () => {
+    const { send } = sendResponding({
+      ok: false,
+      status: null,
+      error: "The operation was aborted due to timeout",
+    });
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome).toEqual({
+      ok: false,
+      kind: "timeout",
+      reason: "The operation was aborted due to timeout",
+    });
+  });
+
+  it("classifies a fetch rejection as a network error", async () => {
+    const outcome = await requestAttemptAcceptance(input, () => {
+      throw new Error("fetch failed");
+    });
+    expect(outcome).toEqual({ ok: false, kind: "network-error", reason: "fetch failed" });
+  });
+
+  it("classifies a transport failure without a status as a network error", async () => {
+    const { send } = sendResponding({
+      ok: false,
+      status: null,
+      error: "fetch failed (ENOTFOUND)",
+    });
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome).toEqual({
+      ok: false,
+      kind: "network-error",
+      reason: "fetch failed (ENOTFOUND)",
+    });
+  });
+
+  it("reads malformed JSON and odd bodies as malformed responses", async () => {
+    for (const body of [null, "nope", 42, [], { code: "OK" }, { code: "OK", result: { outcome: "???" } }]) {
+      const { send } = sendResponding({ ok: true, status: 200, body });
+      const outcome = await requestAttemptAcceptance(input, send);
+      expect(outcome).toEqual({
+        ok: false,
+        kind: "malformed-response",
+        reason: "The acceptance answer was unreadable.",
+      });
+    }
   });
 });
