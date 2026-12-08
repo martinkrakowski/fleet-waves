@@ -41,6 +41,7 @@ import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in
 import type { PrepareFixAttemptRequest } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -1361,7 +1362,7 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
             return {
               outcome: 'prepared',
               prepared: {
-                attemptId: request.attemptId ?? '',
+                attemptId: (request as PrepareBriefPackageUseCaseRequest).attemptId ?? '',
                 briefDigest: simpleDeterministicHexDigest(request.proseMarkdown + '\n' + FULL_MANIFEST_JSON),
                 prosePath: '.lane/brief.md',
                 manifestPath: '.lane/brief-manifest.json',
@@ -1429,9 +1430,46 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
       expect(wiring.briefRequests[0]?.proseMarkdown).toContain('[gate] edit-only-diff-findings');
     });
 
-    it.todo(
-      'wires the real PrepareFixAttemptUseCase({ attemptRepo, runRepo, runJournal }) end to end: needs CDR1b1, which is not in this tree',
-    );
+    it('wires the real PrepareFixAttemptUseCase end to end for the round-2 fix prepare', async () => {
+      const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings', 1, { round0: COLLECTED_ROUND0 });
+      // The real use case refuses while any sibling attempt could still touch
+      // the shared worktree: the cleaned round-1 fix attempt is cancelled, the
+      // settled sibling state beside the collected prior.
+      await harness.attemptRepo.saveAttempt({ ...FIX_ATTEMPT, state: 'cancelled', revision: 1 });
+      const wiring = wireFixPrepare(harness);
+      const deps: AdvanceLaneRunDependencies = {
+        ...wiring.deps,
+        prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: harness.attemptRepo }),
+      };
+      const result = await advanceWith(deps);
+      expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      expect(wiring.briefRequests).toHaveLength(1);
+      expect(wiring.briefRequests[0]?.proseMarkdown).toContain('[gate] edit-only-diff-findings');
+      const record = await harness.runRepo.get(RUN_ID);
+      const fixAttemptId = record?.attemptIds[2];
+      expect(typeof fixAttemptId).toBe('string');
+      expect(record?.attemptIds).toHaveLength(3);
+      // The real use case persists the fix attempt itself: chained to the
+      // collected round-0 prior (the refused round-1 attempt carries no
+      // artifacts), with the digest the brief placement froze.
+      const saved = await harness.attemptRepo.findAttemptById(fixAttemptId!);
+      expect(saved).toMatchObject({
+        id: fixAttemptId,
+        kind: 'fix',
+        priorAttemptId: 'attempt-example-1',
+        workOrderId: 'wo-example-1',
+        state: 'intent-recorded',
+        briefDigest: simpleDeterministicHexDigest(
+          wiring.briefRequests[0]!.proseMarkdown + '\n' + FULL_MANIFEST_JSON,
+        ),
+        briefPackagePath: '.lane/brief.md',
+      });
+      // The real use case derives fixNumber from the artifact-bearing prior
+      // (the round-0 attempt, fixNumber 0): the refused round-1 fix attempt
+      // was never collected, so it contributes nothing to the numbering.
+      expect(saved?.fixNumber).toBe(1);
+      expect(wiring.fixRequests).toEqual([]);
+    });
 
     it.each(['collect-refused', 'edit-only-refused', 'no-completion-receipt'] as const)(
       'a non-normalized %s collect refusal is no fix source and refuses prepare-no-failure-source',
