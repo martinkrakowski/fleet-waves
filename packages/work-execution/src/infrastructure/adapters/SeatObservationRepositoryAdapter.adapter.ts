@@ -22,6 +22,7 @@ import type {
   SeatObservationRepositoryPort,
 } from '../../application/ports/out/SeatObservationRepositoryPort.out-port.js';
 import {
+  assertStoreWritable,
   assertValidSchemaVersionPolicy,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
@@ -114,6 +115,11 @@ export function parseSeatObservationStateRecord(raw: unknown): SeatObservationRe
 export interface SeatObservationRepositoryAdapterOptions {
   /** Directory for file-backed JSON persistence; in-memory only when omitted. */
   readonly stateDir?: string;
+  /**
+   * Read-only (telemetry plan §3.3): an unreadable file is a read error with no quarantine copy
+   * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
+   */
+  readonly readOnly?: boolean;
 }
 
 const SEAT_OBSERVATION_STORE_NAME = 'seat-observations.json';
@@ -131,6 +137,7 @@ export class SeatObservationRepositoryAdapter implements SeatObservationReposito
   }
 
   async appendSeatObservation(input: SeatObservationRecord): Promise<AppendSeatObservationOutcome> {
+    assertStoreWritable(this.options?.readOnly === true, 'SeatObservationRepositoryAdapter');
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       throw new Error('SeatObservationRepositoryAdapter refuses an invalid observation record');
     }
@@ -214,6 +221,7 @@ export class SeatObservationRepositoryAdapter implements SeatObservationReposito
     const records = await readOrQuarantineVersionedRecordList({
       filePath: target,
       parseRecord: parseVersionedSeatObservationStateRecord,
+      readOnly: this.options?.readOnly === true,
       lockHeld,
     });
     return [...records];

@@ -20,6 +20,7 @@ import type {
   SaveSeatTicketOutcome,
 } from '../../application/ports/out/SeatTicketRepositoryPort.out-port.js';
 import {
+  assertStoreWritable,
   assertValidSchemaVersionPolicy,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
@@ -102,6 +103,11 @@ export function parseSeatTicketStateRecord(raw: unknown): SeatTicketRecord | und
 export interface SeatTicketRepositoryAdapterOptions {
   /** Directory for file-backed JSON persistence; in-memory only when omitted. */
   readonly stateDir?: string;
+  /**
+   * Read-only (telemetry plan §3.3): an unreadable file is a read error with no quarantine copy
+   * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
+   */
+  readonly readOnly?: boolean;
 }
 
 const SEAT_TICKET_STORE_NAME = 'seat-tickets.json';
@@ -162,6 +168,7 @@ export class SeatTicketRepositoryAdapter implements SeatTicketRepositoryPort {
   }
 
   async saveSeatTicket(input: SeatTicketRecord): Promise<SaveSeatTicketOutcome> {
+    assertStoreWritable(this.options?.readOnly === true, 'SeatTicketRepositoryAdapter');
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       throw new Error('SeatTicketRepositoryAdapter refuses an invalid seat ticket record');
     }
@@ -229,6 +236,7 @@ export class SeatTicketRepositoryAdapter implements SeatTicketRepositoryPort {
       filePath: target,
       parseRecord: parseVersionedSeatTicketStateRecord,
       findListError: duplicateSeatTicketKeyError,
+      readOnly: this.options?.readOnly === true,
       lockHeld,
     });
     for (const item of records) {
