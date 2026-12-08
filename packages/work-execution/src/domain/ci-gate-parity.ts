@@ -150,8 +150,10 @@ const CI_PARITY_COVERED_WORKSPACE_SCRIPTS: readonly string[] = [
 
 /**
  * Whether one argv is a bare package-runner install: `yarn` or
- * `corepack yarn` (optionally through `run`) carrying only flags — or nothing
- * at all — which is an implicit install the gate's host already performed.
+ * `corepack yarn` (optionally through `run`, with flags following) carrying
+ * only flags — or nothing at all — which is an implicit install the gate's
+ * host already performed. A bare `yarn run` / `corepack yarn run` with
+ * nothing after it is an explicit script runner, never an install.
  */
 function isBareInstallCommand(argv: readonly string[]): boolean {
   let runnerIndex = 0;
@@ -162,10 +164,14 @@ function isBareInstallCommand(argv: readonly string[]): boolean {
     return false;
   }
   const rest = argv.slice(runnerIndex + 1);
-  if (rest[0] === 'run') {
+  // `run` is an explicit script runner, not an install form: strip it only
+  // when flags follow it, so a bare `yarn run` (or `corepack yarn run`) is
+  // never mistaken for an implicit install — an uncovered brief command
+  // would otherwise be dropped.
+  if (rest[0] === 'run' && rest.length > 1) {
     rest.shift();
   }
-  return rest.every((token) => token.startsWith('-'));
+  return rest.length === 0 || rest.every((token) => token.startsWith('-'));
 }
 
 /**

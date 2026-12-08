@@ -12,8 +12,8 @@ import {
   isCoveredByCiParity,
   isFilteredTestCommand,
   isPlatformRepository,
-} from '../ci-gate-parity.js';
-import { AcceptanceSpec, MAX_GATE_COMMANDS } from '../value-objects/AcceptanceSpec.vo.js';
+} from '../src/domain/ci-gate-parity.js';
+import { AcceptanceSpec, MAX_GATE_COMMANDS } from '../src/domain/value-objects/AcceptanceSpec.vo.js';
 
 function specOf(argvList: readonly (readonly string[])[]): Record<string, unknown> {
   return {
@@ -353,6 +353,10 @@ describe('isCoveredByCiParity (GATE1)', () => {
     expect(isCoveredByCiParity(['yarn', 'test', '--filter=...[origin/main]'])).toBe(true);
     expect(isCoveredByCiParity(['node', 'scripts/check-turbo-env.mjs', '--extra'])).toBe(false);
     expect(isCoveredByCiParity(['node', '--eval', 'process.exit(0)'])).toBe(false);
+    // A bare `yarn run` (or `corepack yarn run`) is an explicit script
+    // runner with no script, not an implicit install: it must stay.
+    expect(isCoveredByCiParity(['yarn', 'run'])).toBe(false);
+    expect(isCoveredByCiParity(['corepack', 'yarn', 'run'])).toBe(false);
     expect(isCoveredByCiParity([])).toBe(false);
   });
 });
@@ -561,13 +565,21 @@ describe('applyCiGateParity — covered-command deduplication and hostile input 
   });
 
   it('refuses prototype-polluting keys', () => {
-    const spec = JSON.parse(
-      '{"commitRequired":true,"diffCheck":true,"commands":[],"__proto__":{"polluted":true}}',
-    ) as Record<string, unknown>;
-    const result = applyCiGateParity({ acceptanceSpec: spec });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(typeof result.reason).toBe('string');
+    // `__proto__`, `constructor` and `prototype` are all refused: each is a
+    // hostile key snapshotPlainData rejects before any value is read.
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const spec = JSON.parse(
+        '{"commitRequired":true,"diffCheck":true,"commands":[],"__proto__":{"polluted":true}}'.replace(
+          '__proto__',
+          key,
+        ),
+      ) as Record<string, unknown>;
+      const result = applyCiGateParity({ acceptanceSpec: spec });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(typeof result.reason).toBe('string');
+      }
+      expect(result).not.toHaveProperty('ok', true);
     }
   });
 

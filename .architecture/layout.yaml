@@ -1,0 +1,13 @@
+# Directory map for hexagen-lint (hexagen arch validate).
+#
+# The lint program is scoped to shipped source via tsconfig.lint.json:
+# `hexagen arch validate` enforces a hard 30s budget on hexagen-lint, which is
+# too small for a program that also loads every test file in this monorepo, so
+# the lint tsconfig includes packages/*/src, apps/*/src and the apps/api/server
+# tree (explicitly, so the API server's architecture is checked, not only
+# apps/*/src) and excludes tests, dist and node_modules. Tests remain fully
+# covered by yarn typecheck and yarn lint.
+#
+# Context roots are not mapped: every bounded context in manifest.yaml resolves
+# to its default packages/<name> directory, so the linter's defaults apply.
+tsconfig: tsconfig.lint.json
