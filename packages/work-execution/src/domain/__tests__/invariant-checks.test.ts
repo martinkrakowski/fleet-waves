@@ -284,7 +284,11 @@ describe("INV1 gating stalls", () => {
     ];
     for (const [snap, code] of expected) {
       const r = evaluateInvariants(snap as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
-      expect(r.find((x) => x.id === "INV1")).toMatchObject({ verdict: "unknown", evidence: [code] });
+      expect(r.map((x) => x.id), code).toEqual([...INVARIANT_IDS]);
+      for (const x of r) {
+        expect(x.verdict, `${x.id} ${code}`).toBe("unknown");
+        expect(x.evidence, `${x.id} ${code}`).toEqual([code]);
+      }
     }
   });
 });
