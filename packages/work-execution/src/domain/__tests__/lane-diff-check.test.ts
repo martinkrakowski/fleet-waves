@@ -26,6 +26,7 @@ import {
   encodeDiffCheckPath,
   decodeDiffCheckPath,
   isFixedProtectedPath,
+  isGeneratedBarrel,
   pathUnderPrefix,
   validateAllowedPathPrefix,
   PROTECTED_PATH_RULES,
@@ -362,6 +363,555 @@ describe("checkLaneDiff (allowed prefixes)", () => {
     expect(verdict.ok).toBe(false);
     expect(verdict.findings).toEqual([
       { path: "packages/x/src/a.ts", rule: "secret-patterns-missing" },
+    ]);
+  });
+});
+
+describe("checkLaneDiff (hostile input at the boundary)", () => {
+  it("emits outside-allowed-paths for null, undefined, and wrong-typed entries without throwing", () => {
+    for (const changed of [
+      null,
+      undefined,
+      7,
+      "packages/x/src/domain/foo.ts",
+      () => true,
+      [barrel()],
+      { path: 5, status: "modified" },
+      { path: BARREL_PATH },
+      barrelWithout("path"),
+    ]) {
+      const verdict = barrelVerdict(changed);
+      expect(verdict.ok, JSON.stringify(changed)).toBe(false);
+      expect(verdict.findings.some((finding) => finding.rule === "outside-allowed-paths")).toBe(
+        true,
+      );
+    }
+  });
+
+  it("emits outside-allowed-paths for a throwing getter on path without running the getter", () => {
+    let getterRan = false;
+    const hostile = barrel();
+    Object.defineProperty(hostile, "path", {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        throw new Error("hostile getter");
+      },
+    });
+    let verdict: ReturnType<typeof barrelVerdict> | undefined;
+    expect(() => {
+      verdict = barrelVerdict(hostile);
+    }).not.toThrow();
+    // The record is read once, by descriptor, at the boundary: the getter never
+    // runs, and the refused record has no readable path, so its label is empty.
+    expect(getterRan).toBe(false);
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [{ path: "", rule: "outside-allowed-paths" }],
+    });
+  });
+
+  it("emits outside-allowed-paths for a throwing getter on status or addedLines without running it", () => {
+    for (const field of ["status", "addedLines"]) {
+      let getterRan = false;
+      const hostile = barrel();
+      Object.defineProperty(hostile, field, {
+        enumerable: true,
+        get() {
+          getterRan = true;
+          throw new Error("hostile getter");
+        },
+      });
+      expect(barrelVerdict(hostile), field).toEqual({
+        ok: false,
+        findings: [{ path: "", rule: "outside-allowed-paths" }],
+      });
+      expect(getterRan, field).toBe(false);
+    }
+  });
+
+  it("emits outside-allowed-paths for a missing or non-status status, under a prefix or not", () => {
+    const exactPath = "packages/x/src/domain/foo.ts";
+    for (const status of [5, null, "", "renamed", "MODIFIED", ["modified"]]) {
+      const verdict = barrelVerdict({ path: exactPath, status }, [exactPath]);
+      expect(verdict, String(status)).toEqual({
+        ok: false,
+        findings: [{ path: exactPath, rule: "outside-allowed-paths" }],
+      });
+    }
+    // A function-valued toString is refused by the decode itself, so the label is empty.
+    expect(barrelVerdict({ path: exactPath, status: { toString: () => "modified" } }, [exactPath])).toEqual({
+      ok: false,
+      findings: [{ path: "", rule: "outside-allowed-paths" }],
+    });
+    expect(barrelVerdict({ path: exactPath }, [exactPath])).toEqual({
+      ok: false,
+      findings: [{ path: exactPath, rule: "outside-allowed-paths" }],
+    });
+    // A barrel with a bad status is neither a barrel nor under a prefix.
+    expect(barrelVerdict(barrel({ status: 5 }))).toEqual(OUTSIDE);
+    expect(barrelVerdict(barrelWithout("status"))).toEqual(OUTSIDE);
+    // Each real status stays accepted under a prefix.
+    for (const status of ["added", "modified", "deleted", "untracked"]) {
+      expect(barrelVerdict({ path: exactPath, status }, [exactPath]), status).toEqual({
+        ok: true,
+        findings: [],
+      });
+    }
+  });
+
+  it("emits outside-allowed-paths for a Proxy with a hostile trap", () => {
+    const trap = (): never => {
+      throw new Error("hostile trap");
+    };
+    for (const handler of [
+      { getPrototypeOf: trap },
+      { getOwnPropertyDescriptor: trap },
+      { ownKeys: trap },
+    ]) {
+      let verdict: { ok: boolean; findings: { rule: string }[] } | undefined;
+      expect(() => {
+        verdict = barrelVerdict(new Proxy(barrel(), handler)) as never;
+      }, Object.keys(handler).join(",")).not.toThrow();
+      expect(verdict?.ok).toBe(false);
+      expect(verdict?.findings.some((finding) => finding.rule === "outside-allowed-paths")).toBe(
+        true,
+      );
+    }
+  });
+
+  it("emits outside-allowed-paths for malformed addedLines even when the path is under a prefix", () => {
+    const exactPath = "packages/x/src/domain/foo.ts";
+    const lines = [{ line: 1, text: "ok" }];
+    const sparse = [lines[0] as { line: number; text: string }];
+    delete sparse[0];
+    // A sparse array is refused by the decode itself, so its label is empty;
+    // every other shape decodes and keeps its path as the label.
+    const cases: [unknown, string][] = [
+      [7, exactPath],
+      [true, exactPath],
+      [null, exactPath],
+      [["plain string"], exactPath],
+      [[{ line: 1 }], exactPath],
+      [[{ text: "x" }], exactPath],
+      [[{ line: "1", text: "x" }], exactPath],
+      [{ length: 2 ** 32, 0: { line: 1, text: "x" } }, exactPath],
+      [sparse, ""],
+    ];
+    for (const [addedLines, label] of cases) {
+      const changed = { path: exactPath, status: "modified", addedLines };
+      expect(barrelVerdict(changed, [exactPath]), String(addedLines)).toEqual({
+        ok: false,
+        findings: [{ path: label, rule: "outside-allowed-paths" }],
+      });
+    }
+  });
+
+  it("emits outside-allowed-paths for own __proto__, constructor or prototype keys under an allowed prefix", () => {
+    const exactPath = "packages/x/src/domain/foo.ts";
+    const prefixes = [exactPath];
+    expect(
+      barrelVerdict({ path: exactPath, status: "modified", addedLines: [{ line: 1, text: "ok" }] }, prefixes),
+    ).toEqual({ ok: true, findings: [] });
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const onRecord = JSON.parse(
+        `{"${key}": {"polluted": true}, "path": "${exactPath}", "status": "modified"}`,
+      ) as unknown;
+      const onItem = JSON.parse(
+        `{"path": "${exactPath}", "status": "modified", "addedLines": [{"${key}": 1, "line": 1, "text": "ok"}]}`,
+      ) as unknown;
+      const onLaterItem = {
+        path: exactPath,
+        status: "modified",
+        addedLines: [{ line: 1, text: "ok" }, { [key]: 1, line: 2, text: "ok" }],
+      };
+      for (const changed of [onRecord, onItem, onLaterItem]) {
+        expect(barrelVerdict(changed, prefixes), key).toEqual({
+          ok: false,
+          findings: [{ path: exactPath, rule: "outside-allowed-paths" }],
+        });
+      }
+    }
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("still scans a valid record under a prefix (positive control)", () => {
+    const exactPath = "packages/x/src/domain/foo.ts";
+    expect(barrelVerdict({ path: exactPath, status: "modified" }, [exactPath])).toEqual({
+      ok: true,
+      findings: [],
+    });
+    expect(
+      barrelVerdict(barrel(), ["packages/x/src/domain/foo.ts"]),
+    ).toEqual({ ok: true, findings: [] });
+  });
+});
+
+const BARREL_MARKER = "// @generated by @hexagen/sync";
+const BARREL_PATH = "packages/x/src/domain/index.ts";
+
+function barrelLines(...texts: string[]): { line: number; text: string }[] {
+  return [BARREL_MARKER, ...texts].map((text, i) => ({ line: i + 1, text }));
+}
+
+function barrel(overrides: Record<string, unknown> = {}): LaneDiffChangedPath {
+  return {
+    path: BARREL_PATH,
+    status: "modified",
+    addedLines: barrelLines("", 'export * from "./foo.js";', 'export * from "./entities/bar.js";'),
+    ...overrides,
+  } as LaneDiffChangedPath;
+}
+
+function barrelWithout(key: string): LaneDiffChangedPath {
+  const changed = barrel() as unknown as Record<string, unknown>;
+  delete changed[key];
+  return changed as unknown as LaneDiffChangedPath;
+}
+
+function barrelVerdict(
+  changed: unknown,
+  allowedPathPrefixes: readonly string[] = ["packages/x/src/domain/foo.ts"],
+) {
+  return checkLaneDiff({
+    changedPaths: [changed as LaneDiffChangedPath],
+    allowedPathPrefixes,
+    secretPatterns: SCRIPT_PATTERNS,
+  });
+}
+
+const OUTSIDE = { ok: false, findings: [{ path: BARREL_PATH, rule: "outside-allowed-paths" }] };
+
+describe("isGeneratedBarrel", () => {
+  it("accepts a valid generated barrel and each allowed status (positive control)", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    for (const status of ["added", "modified", "untracked"]) {
+      expect(isGeneratedBarrel(barrel({ status }))).toBe(true);
+    }
+    expect(isGeneratedBarrel(barrel({ isSymlink: false }))).toBe(true);
+    expect(isGeneratedBarrel(barrel({ path: "index.ts" }))).toBe(true);
+    expect(isGeneratedBarrel(barrel({ addedLines: barrelLines() }))).toBe(true);
+    expect(isGeneratedBarrel(barrel({ addedLines: barrelLines("  \t", "") }))).toBe(true);
+  });
+
+  it("refuses a path whose last segment is not exactly index.ts", () => {
+    for (const path of ["packages/x/src/domain/foo.ts", "packages/x/src/domain/index.tsx", "packages/x/src/domain/myindex.ts", "packages/x/index.ts/foo.ts", "packages/x/src/domain/index.ts/"]) {
+      expect(isGeneratedBarrel(barrel({ path })), path).toBe(false);
+    }
+  });
+
+  it("refuses null, undefined, and non-object inputs", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    for (const value of [null, undefined, 0, 7, "index.ts", true, Symbol("x"), () => true, [barrel()]]) {
+      expect(isGeneratedBarrel(value as never)).toBe(false);
+    }
+    expect(isGeneratedBarrel(Object.create({ path: BARREL_PATH }) as never)).toBe(false);
+    // A non-plain object (own valid data, foreign prototype) is refused, on the record and on a line item.
+    class Foreign {
+      path = BARREL_PATH;
+      status = "modified";
+      addedLines = barrelLines();
+    }
+    expect(isGeneratedBarrel(new Foreign() as never)).toBe(false);
+    class ForeignLine {
+      line = 1;
+      text = BARREL_MARKER;
+    }
+    expect(isGeneratedBarrel(barrel({ addedLines: [new ForeignLine()] }))).toBe(false);
+    expect(isGeneratedBarrel(Object.assign(Object.create(null), barrel()) as never)).toBe(true);
+  });
+
+  it("refuses non-iterable addedLines", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    for (const addedLines of [7, true, {}, { 0: { line: 1, text: BARREL_MARKER } }, "// @generated by @hexagen/sync", null, undefined]) {
+      expect(isGeneratedBarrel(barrel({ addedLines })), String(addedLines)).toBe(false);
+    }
+  });
+
+  it("refuses sparse addedLines arrays with holes", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    const lines = barrelLines("", 'export * from "./foo.js";');
+    const holeInMiddle = [...lines];
+    delete holeInMiddle[1];
+    expect(holeInMiddle).toHaveLength(3);
+    expect(isGeneratedBarrel(barrel({ addedLines: holeInMiddle }))).toBe(false);
+    const holeAtStart = [...lines];
+    delete holeAtStart[0];
+    expect(isGeneratedBarrel(barrel({ addedLines: holeAtStart }))).toBe(false);
+    const trailingHole = [...lines];
+    trailingHole.length = 4;
+    expect(isGeneratedBarrel(barrel({ addedLines: trailingHole }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [...lines, undefined] }))).toBe(false);
+  });
+
+  it("refuses wrong primitive types on path, status, and addedLines entries", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    expect(isGeneratedBarrel(barrel({ path: 5 }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ status: 5 }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ status: ["modified"] }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ isSymlink: "false" }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ isSymlink: 0 }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: 5 }] }))).toBe(false);
+    expect(
+      isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: BARREL_MARKER }, { line: "2", text: 'export * from "./foo.js";' }] })),
+    ).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: BARREL_MARKER }, { line: 2, text: 7 }] }))).toBe(false);
+    // An object that would coerce to a blank line is not a string, and its toString never runs.
+    let coerced = false;
+    const coercing = {
+      toString(): string {
+        coerced = true;
+        return "";
+      },
+    };
+    expect(
+      isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: BARREL_MARKER }, { line: 2, text: coercing }] })),
+    ).toBe(false);
+    expect(coerced).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1 }] }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ text: BARREL_MARKER }] }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: ["// @generated by @hexagen/sync"] }))).toBe(false);
+  });
+
+  it("refuses throwing getter on changed or addedLines item without throwing", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    let getterRan = false;
+    const getter = {
+      enumerable: true,
+      get(): never {
+        getterRan = true;
+        throw new Error("hostile getter");
+      },
+    };
+    for (const field of ["path", "status", "addedLines", "isSymlink"]) {
+      const hostile = barrel();
+      Object.defineProperty(hostile, field, getter);
+      expect(isGeneratedBarrel(hostile), field).toBe(false);
+    }
+    for (const field of ["text", "line"]) {
+      const item = { line: 1, text: BARREL_MARKER };
+      Object.defineProperty(item, field, getter);
+      expect(isGeneratedBarrel(barrel({ addedLines: [item] })), field).toBe(false);
+    }
+    const lines = barrelLines("");
+    Object.defineProperty(lines, 1, getter);
+    expect(isGeneratedBarrel(barrel({ addedLines: lines }))).toBe(false);
+    expect(getterRan).toBe(false);
+  });
+
+  it("handles a Proxy wrapping a valid-looking record without throwing", () => {
+    // A transparent proxy is read through its traps like any object: the
+    // descriptor trap runs and the result is a boolean, never a throw. No trap
+    // immunity is claimed for it.
+    // The read is direct: only the named own properties are probed, and the
+    // key list of the record is never enumerated.
+    const seen = new Set<string>();
+    let enumerated = false;
+    const logging = new Proxy(barrel(), {
+      getOwnPropertyDescriptor(target, key) {
+        seen.add(String(key));
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      ownKeys(target) {
+        enumerated = true;
+        return Reflect.ownKeys(target);
+      },
+    });
+    expect(isGeneratedBarrel(logging)).toBe(true);
+    expect(enumerated).toBe(false);
+    expect([...seen].sort()).toEqual(
+      ["__proto__", "addedLines", "constructor", "isSymlink", "path", "prototype", "status"],
+    );
+    // A property the check does not read is never probed, whatever it holds.
+    expect(isGeneratedBarrel(barrel({ unrelated: () => 1 }))).toBe(true);
+    const trap = (): never => {
+      throw new Error("hostile trap");
+    };
+    for (const name of ["getOwnPropertyDescriptor", "getPrototypeOf", "has", "ownKeys"] as const) {
+      const proxy = new Proxy(barrel(), { [name]: trap });
+      expect(() => isGeneratedBarrel(proxy), name).not.toThrow();
+    }
+    expect(isGeneratedBarrel(new Proxy(barrel(), { getOwnPropertyDescriptor: trap }))).toBe(false);
+    expect(isGeneratedBarrel(new Proxy(barrel(), { getPrototypeOf: trap }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: new Proxy(barrelLines(""), { getOwnPropertyDescriptor: trap }) }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [new Proxy({ line: 1, text: BARREL_MARKER }, { getOwnPropertyDescriptor: trap })] }))).toBe(false);
+  });
+
+  it("refuses array-like addedLines with lying or enormous length", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    const first = { line: 1, text: BARREL_MARKER };
+    expect(isGeneratedBarrel(barrel({ addedLines: { length: 2 ** 32, 0: first } }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: { length: 1, 0: first } }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: { length: Infinity, 0: first } }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: new Array(2 ** 31) }))).toBe(false);
+    const lying = [first];
+    Object.defineProperty(lying, "length", { value: 3 });
+    expect(isGeneratedBarrel(barrel({ addedLines: lying }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [] }))).toBe(false);
+  });
+
+  it("refuses prototype-polluting own keys on changed and addedLines items", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const onChanged = JSON.parse(
+        `{"${key}": {"polluted": true}, "path": "${BARREL_PATH}", "status": "modified", "addedLines": [{"line": 1, "text": "${BARREL_MARKER}"}]}`,
+      ) as unknown;
+      expect(isGeneratedBarrel(onChanged as never), key).toBe(false);
+      const onItem = JSON.parse(
+        `{"path": "${BARREL_PATH}", "status": "modified", "addedLines": [{"${key}": 1, "line": 1, "text": "${BARREL_MARKER}"}]}`,
+      ) as unknown;
+      expect(isGeneratedBarrel(onItem as never), key).toBe(false);
+      const onLaterItem = barrel({
+        addedLines: [{ line: 1, text: BARREL_MARKER }, { [key]: 1, line: 2, text: "" }],
+      });
+      expect(isGeneratedBarrel(onLaterItem), key).toBe(false);
+    }
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+  });
+
+  it("handles large valid barrel within linear bound", () => {
+    const exports = Array.from({ length: 20_000 }, (_, i) => `export * from "./m${i}.js";`);
+    expect(isGeneratedBarrel(barrel({ addedLines: barrelLines(...exports) }))).toBe(true);
+    expect(isGeneratedBarrel(barrel({ addedLines: barrelLines(...exports, "const a = 1;") }))).toBe(false);
+  });
+
+  it("refuses a missing marker, a marker on line 2, and any non-export statement", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    const exportLine = 'export * from "./foo.js";';
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: exportLine }] }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: "" }, { line: 2, text: BARREL_MARKER }] }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ addedLines: [{ line: 1, text: `${BARREL_MARKER} ` }] }))).toBe(false);
+    for (const text of [
+      "const a = 1;",
+      'export * from "../x.js";',
+      'export * from "./a/../x.js";',
+      'export * from "./a//x.js";',
+      'export * from "./x.ts";',
+      'export * from "x.js";',
+      'export { a } from "./x.js";',
+      'export * from "./x.js"; const a = 1;',
+      ' export * from "./x.js";',
+      'export * from "./x y.js";',
+      BARREL_MARKER,
+    ]) {
+      expect(isGeneratedBarrel(barrel({ addedLines: barrelLines(exportLine, text) })), text).toBe(false);
+    }
+  });
+
+  it("refuses a deleted barrel, a symlink barrel, and a missing status or addedLines", () => {
+    expect(isGeneratedBarrel(barrel())).toBe(true);
+    expect(isGeneratedBarrel(barrel({ status: "deleted" }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ status: "renamed" }))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ isSymlink: true }))).toBe(false);
+    expect(isGeneratedBarrel(barrelWithout("addedLines"))).toBe(false);
+    expect(isGeneratedBarrel(barrel({ status: "untracked", addedLines: undefined }))).toBe(false);
+    expect(isGeneratedBarrel(barrelWithout("status"))).toBe(false);
+  });
+});
+
+describe("checkLaneDiff (generated barrels)", () => {
+  it("allows a generated barrel index.ts one level above a file or directory prefix", () => {
+    const clean = { ok: true, findings: [] };
+    expect(barrelVerdict(barrel(), ["packages/x/src/domain/foo.ts"])).toEqual(clean);
+    expect(barrelVerdict(barrel(), ["packages/x/src/domain/entities"])).toEqual(clean);
+    expect(barrelVerdict(barrel(), ["packages/x/src/domain/entities/"])).toEqual(clean);
+    expect(barrelVerdict(barrel({ status: "untracked" }), ["packages/x/src/domain/foo.ts"])).toEqual(clean);
+    expect(barrelVerdict(barrel({ path: "index.ts" }), ["foo.ts"])).toEqual({ ok: true, findings: [] });
+    // One of several prefixes is enough, and a barrel inside a prefix directory passes as ever.
+    expect(barrelVerdict(barrel(), ["apps/cli", "packages/x/src/domain/foo.ts"])).toEqual(clean);
+    expect(barrelVerdict(barrel(), ["packages/x/src"])).toEqual(clean);
+  });
+
+  it("refuses a generated barrel in a sibling directory or two levels above the prefix", () => {
+    for (const prefix of [
+      "packages/x/src/application/foo.ts",
+      "packages/x/src/domain/entities/deep/foo.ts",
+      "packages/x/src/domain/entities/deep",
+      "packages/x/src/other",
+      "packages/x/lib/foo.ts",
+      "packages/y/src/domain/foo.ts",
+    ]) {
+      expect(barrelVerdict(barrel(), [prefix]), prefix).toEqual(OUTSIDE);
+    }
+  });
+
+  it("refuses a generated root index.ts when allowedPathPrefixes contains only empty string", () => {
+    for (const prefixes of [[""], ["  "], ["/"], []]) {
+      expect(barrelVerdict(barrel({ path: "index.ts" }), prefixes)).toEqual({
+        ok: false,
+        findings: [{ path: "index.ts", rule: "outside-allowed-paths" }],
+      });
+    }
+    expect(barrelVerdict(barrel(), [""])).toEqual(OUTSIDE);
+  });
+
+  it("refuses hand-written or malformed index.ts barrels", () => {
+    const exportLine = 'export * from "./foo.js";';
+    const lines = (...texts: string[]) => texts.map((text, i) => ({ line: i + 1, text }));
+    for (const addedLines of [
+      lines(exportLine),
+      lines("", BARREL_MARKER, exportLine),
+      lines(BARREL_MARKER, "const a = 1;"),
+      lines(BARREL_MARKER, 'export * from "../x.js";'),
+      lines(BARREL_MARKER, 'export * from "./a//x.js";'),
+    ]) {
+      expect(barrelVerdict(barrel({ addedLines }))).toEqual(OUTSIDE);
+    }
+  });
+
+  it("refuses a barrel with missing addedLines or deleted status", () => {
+    expect(barrelVerdict(barrelWithout("addedLines"))).toEqual(OUTSIDE);
+    // An own `undefined` value is refused by the decode itself, so the label is empty.
+    expect(barrelVerdict(barrel({ status: "untracked", addedLines: undefined }))).toEqual({
+      ok: false,
+      findings: [{ path: "", rule: "outside-allowed-paths" }],
+    });
+    expect(barrelVerdict(barrel({ status: "untracked", addedLines: [] }))).toEqual(OUTSIDE);
+    expect(barrelVerdict(barrel({ status: "deleted" }))).toEqual(OUTSIDE);
+    expect(barrelVerdict({ path: BARREL_PATH, status: "deleted" })).toEqual(OUTSIDE);
+  });
+
+  it("refuses a symlink barrel", () => {
+    expect(barrelVerdict(barrel({ isSymlink: true }))).toEqual({
+      ok: false,
+      findings: [
+        { path: BARREL_PATH, rule: "outside-allowed-paths" },
+        { path: BARREL_PATH, rule: "symlink" },
+      ],
+    });
+  });
+
+  it("emits outside-allowed-paths for wrong-typed or polluted barrel shapes", () => {
+    expect(barrelVerdict(barrel())).toEqual({ ok: true, findings: [] });
+    for (const changed of [
+      barrel({ addedLines: [{ line: 1, text: 5 }] }),
+      barrel({ addedLines: [{ line: "1", text: BARREL_MARKER }] }),
+      JSON.parse(
+        `{"constructor": 1, "path": "${BARREL_PATH}", "status": "modified", "addedLines": [{"line": 1, "text": "${BARREL_MARKER}"}]}`,
+      ),
+    ]) {
+      expect(barrelVerdict(changed)).toEqual(OUTSIDE);
+    }
+    // A non-boolean isSymlink is not a barrel; Rule 4 still reports it as truthy.
+    expect(barrelVerdict(barrel({ isSymlink: "false" })).findings).toContainEqual({
+      path: BARREL_PATH,
+      rule: "outside-allowed-paths",
+    });
+  });
+
+  it("still scans generated barrels for secret-pattern findings", () => {
+    const changed = barrel({ addedLines: barrelLines(`export * from "./${tok}.js";`) });
+    expect(isGeneratedBarrel(changed)).toBe(true);
+    expect(barrelVerdict(changed)).toEqual({
+      ok: false,
+      findings: [{ path: BARREL_PATH, line: 2, rule: "secret-pattern:github-token" }],
+    });
+  });
+
+  it("does not lift protected-path for a generated barrel under a protected directory", () => {
+    const changed = barrel({ path: "scripts/index.ts" });
+    expect(barrelVerdict(changed, ["scripts/foo.ts"]).findings).toEqual([
+      { path: "scripts/index.ts", rule: "protected-path" },
     ]);
   });
 });

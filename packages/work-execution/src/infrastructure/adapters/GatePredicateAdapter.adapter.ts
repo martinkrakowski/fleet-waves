@@ -629,7 +629,7 @@ function worktreeCommandArgv(
  * read only from the typed `errorCode` and the helper's own fixed `error` strings.
  * Any other run answers `null`; no free text is ever copied.
  */
-function fixedNoExitCause(run: CommandRunResult): string | null {
+export function fixedNoExitCause(run: CommandRunResult): string | null {
   if (run.error === 'gate job result is not authenticated') {
     return 'job-unauthenticated';
   }
