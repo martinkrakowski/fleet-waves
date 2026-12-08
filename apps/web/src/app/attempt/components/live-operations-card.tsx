@@ -10,18 +10,26 @@ import {
   Card,
   CardBody,
   CardHeader,
+  TextInput,
   type SemanticTone,
 } from "@fleet/ui";
 import type { CliHint } from "../live-view";
 import type { AttemptPageData } from "../live";
+import type { AttemptDetail } from "../map-inspect";
 import {
   ATTEMPT_ACTION_OPS,
   ACTION_SPECS,
   actionDisabledReason,
   buildActionRequest,
   parseActionResponse,
+  requestAttemptAcceptance,
   type AttemptWriteOp,
 } from "../attempt-actions";
+import {
+  acceptanceConfirmCopy,
+  acceptanceEligibility,
+  buildAcceptanceRequest,
+} from "../acceptance-view";
 import {
   postWriteOperation,
   type PostWriteOperationResult,
@@ -51,6 +59,7 @@ interface ActionBannerState {
 
 export function LiveOperationsCard({
   data,
+  attempt,
   hints,
   isOffline,
   onCopied,
@@ -58,6 +67,8 @@ export function LiveOperationsCard({
   executeWrite = defaultExecuteWrite,
 }: {
   data: AttemptPageData;
+  /** The live attempt when `data.view === "found"`, else null. */
+  attempt: AttemptDetail | null;
   hints: readonly CliHint[];
   isOffline: boolean;
   onCopied: (message: string) => void;
@@ -68,7 +79,26 @@ export function LiveOperationsCard({
   const [pendingOp, setPendingOp] = useState<AttemptWriteOp | null>(null);
   const [inFlightOp, setInFlightOp] = useState<AttemptWriteOp | null>(null);
   const [banner, setBanner] = useState<ActionBannerState | null>(null);
-  const attempt = data.view === "found" ? data.attempt : null;
+  const [acceptanceOpen, setAcceptanceOpen] = useState(false);
+  const [reviewerModel, setReviewerModel] = useState("");
+  const [acceptancePending, setAcceptancePending] = useState(false);
+  const eligibility = acceptanceEligibility(data);
+  const acceptanceRequest =
+    eligibility.eligible && attempt !== null
+      ? buildAcceptanceRequest(
+          attempt.id,
+          eligibility.candidateHeadSha,
+          reviewerModel,
+        )
+      : null;
+  const confirmCopy =
+    eligibility.eligible && attempt !== null
+      ? acceptanceConfirmCopy(
+          attempt.id,
+          eligibility.candidateHeadSha,
+          reviewerModel,
+        )
+      : null;
 
   async function copy(hint: CliHint): Promise<void> {
     try {
@@ -170,6 +200,53 @@ export function LiveOperationsCard({
     }
   }
 
+  async function confirmAcceptance(): Promise<void> {
+    if (
+      attempt === null ||
+      !eligibility.eligible ||
+      acceptancePending ||
+      acceptanceRequest === null ||
+      !acceptanceRequest.ok
+    ) {
+      setAcceptanceOpen(false);
+      return;
+    }
+    setAcceptancePending(true);
+    const result = await requestAttemptAcceptance({
+      attemptId: attempt.id,
+      candidateHeadSha: eligibility.candidateHeadSha,
+      reviewerModel: reviewerModel,
+    });
+    setAcceptancePending(false);
+    setAcceptanceOpen(false);
+    if (result.ok && result.outcome === "accepted") {
+      setBanner({
+        tone: "ok",
+        title: "Acceptance requested.",
+        detail: `Receipt ${result.receiptId} at head ${result.candidateHeadSha}.`,
+      });
+    } else if (result.ok && result.outcome === "rejected") {
+      setBanner({
+        tone: "warn",
+        title: "Acceptance rejected.",
+        detail: result.reason,
+      });
+    } else {
+      setBanner({
+        tone: "danger",
+        title: "Request acceptance failed.",
+        detail: result.reason,
+      });
+    }
+    onActionComplete(
+      result.ok && result.outcome === "accepted"
+        ? `Acceptance requested for attempt ${attempt.id}`
+        : "Request acceptance did not complete",
+    );
+    // The write has settled; the next read is the truth, never an optimistic one.
+    void router.refresh();
+  }
+
   return (
     <Card>
       <CardHeader
@@ -216,6 +293,61 @@ export function LiveOperationsCard({
             </div>
           );
         })}
+        <div className={styles.actionRow}>
+          <Button
+            variant="outline"
+            tone="neutral"
+            disabled={!eligibility.eligible || acceptancePending}
+            aria-disabled={!eligibility.eligible ? "true" : undefined}
+            onClick={() => setAcceptanceOpen(true)}
+          >
+            Request acceptance
+          </Button>
+          {!eligibility.eligible ? (
+            <p className={styles.cliDisabled}>{eligibility.reason}</p>
+          ) : null}
+          {eligibility.eligible ? (
+            <>
+              <TextInput
+                label="Reviewer model"
+                value={reviewerModel}
+                onChange={(event) => setReviewerModel(event.target.value)}
+                disabled={acceptancePending}
+                placeholder="the reviewer's model, never a default"
+              />
+              {eligibility.reviewerSeat !== null ? (
+                <p className={styles.cliDisabled}>
+                  Recorded reviewer seat: {eligibility.reviewerSeat} (a seat
+                  role, not a model).
+                </p>
+              ) : null}
+              <AlertBox
+                open={acceptanceOpen}
+                tone="accent"
+                title={`Request acceptance for attempt ${data.attemptId}?`}
+                confirmLabel="Request acceptance"
+                cancelLabel="Cancel"
+                confirmDisabled={
+                  acceptancePending ||
+                  acceptanceRequest === null ||
+                  !acceptanceRequest.ok
+                }
+                onConfirm={() => void confirmAcceptance()}
+                onCancel={() => setAcceptanceOpen(false)}
+              >
+                {acceptanceRequest !== null && acceptanceRequest.ok ? (
+                  <>
+                    <p>{confirmCopy?.does}</p>
+                    <p>{confirmCopy?.doesNot}</p>
+                    <p>{confirmCopy?.route}</p>
+                  </>
+                ) : (
+                  <p>Reviewer model is required.</p>
+                )}
+              </AlertBox>
+            </>
+          ) : null}
+        </div>
         {banner !== null ? (
           <Banner tone={banner.tone} title={banner.title} className={styles.actionBanner}>
             <p>{banner.detail}</p>

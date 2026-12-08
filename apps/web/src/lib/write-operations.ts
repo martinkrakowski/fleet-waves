@@ -80,6 +80,12 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     scope: "operate",
     buildPath: findingOperationPath("disposition"),
   },
+  acceptance: {
+    id: "acceptance",
+    method: "POST",
+    scope: "operate",
+    buildPath: attemptOperationPath("acceptance"),
+  },
 });
 
 /** Keys that must never be looked up on a registry or params record. */
