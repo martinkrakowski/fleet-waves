@@ -1,0 +1,47 @@
+[
+  {
+    "planDigest": "7b80b5eadffe8e0a1a2bef96af5bcbd8621eb6eab85f2d3cde5982ba1ba95b5b",
+    "requestDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "createdAtIso": "2026-11-07T00:00:00.000Z",
+    "hostFilter": null,
+    "maxActiveRuns": 8,
+    "dispatchStaggerMs": 20000,
+    "conductor": {
+      "halted": false,
+      "driverLease": "absent",
+      "runCount": 0
+    },
+    "lanes": [
+      {
+        "laneId": "lane-a",
+        "hostName": "lane-host",
+        "projectId": "proj-1",
+        "population": "attempt-recorded",
+        "runnerState": "idle",
+        "runId": null,
+        "attemptId": "attempt-lane-a",
+        "workOrderId": "wo-lane-a",
+        "baseBranch": "main",
+        "chainHead": false,
+        "dependsOnLaneIds": [],
+        "admissionWave": 1,
+        "dispatchEndpointKey": "opencode:lane-host:4001",
+        "staggerOffsetMs": 0,
+        "steps": [
+          {
+            "step": "save",
+            "idempotencyKey": "relaunch/7b80b5eadffe8e0a1a2bef96af5bcbd8621eb6eab85f2d3cde5982ba1ba95b5b/lane-a/save"
+          },
+          {
+            "step": "adopt",
+            "idempotencyKey": "relaunch/7b80b5eadffe8e0a1a2bef96af5bcbd8621eb6eab85f2d3cde5982ba1ba95b5b/lane-a/adopt"
+          },
+          {
+            "step": "redispatch",
+            "idempotencyKey": "relaunch/7b80b5eadffe8e0a1a2bef96af5bcbd8621eb6eab85f2d3cde5982ba1ba95b5b/lane-a/redispatch"
+          }
+        ]
+      }
+    ]
+  }
+]
