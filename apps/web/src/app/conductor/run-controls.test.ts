@@ -48,17 +48,17 @@ describe("submitConductorHalt", () => {
     await expect(submitConductorHalt()).resolves.toEqual({ status: "ok", outcome: "halted" });
     expect(post).toHaveBeenCalledWith({
       operationId: "conductorHalt",
-      payload: {},
+      payload: { halted: true },
       timeoutMs: RUN_CONTROL_TIMEOUT_MS,
     });
   });
 
-  it("sends the reason when provided and honours a caller timeout", async () => {
+  it("sends exactly halted true and honours a caller timeout", async () => {
     answer(HALT_OK);
-    await submitConductorHalt("maintenance", { timeoutMs: 250 });
+    await submitConductorHalt({ timeoutMs: 250 });
     expect(post).toHaveBeenCalledWith({
       operationId: "conductorHalt",
-      payload: { reason: "maintenance" },
+      payload: { halted: true },
       timeoutMs: 250,
     });
   });

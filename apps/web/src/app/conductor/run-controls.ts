@@ -151,14 +151,16 @@ function mapStopOk(
 }
 
 export function submitConductorHalt(
-  reason?: string,
   options: RunControlOptions = {},
 ): Promise<RunControlOutcome> {
   return postRunControl(
     {
       ...transportOptions(options),
       operationId: "conductorHalt",
-      payload: reason === undefined ? {} : { reason },
+      // POST /v1/runs/halt feeds the body (plus its own nowIso) straight into
+      // ConductorHaltPort.set, which accepts exactly { halted, nowIso }: any
+      // other key, and a body without halted, is refused as invalid-request.
+      payload: { halted: true },
     },
     null,
     mapHaltOk,
