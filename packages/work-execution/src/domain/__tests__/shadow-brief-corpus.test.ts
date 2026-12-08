@@ -105,6 +105,26 @@ const fullBrief = [
   'Challenge Y',
 ].join('\n');
 
+const PARSE_DISPATCH_LINES = [
+  '# CO15: Split the authoring answer',
+  '',
+  'Tier 1. Size: about 45 minutes, one commit.',
+  '',
+  '## Files',
+  '',
+  '- `packages/work-execution/src/domain/brief-answer.ts`',
+  '- `packages/work-execution/src/domain/__tests__/brief-answer.test.ts`',
+  '',
+  '## Steps',
+  '',
+  '1. Split the authoring answer into its notes text and its dispatch text.',
+  '2. Refuse every answer that does not carry both markers exactly once.',
+  '3. Refuse a dispatch text that is too short to be a real brief.',
+  '',
+  'Not done until the commit exists.',
+];
+const PARSE_DISPATCH = PARSE_DISPATCH_LINES.join('\n');
+
 const imperativeProse = ['Please commit.', "Don't commit.", 'Never commit.', 'Do not commit changes.', 'Commit early and often.'];
 
 /**
@@ -188,15 +208,13 @@ const CORPUS_INPUTS: Readonly<Record<string, unknown>> = Object.freeze({
     '',
     'Candidate notes paragraph two.',
     '===DISPATCH===',
-    '# CO15',
-    '',
-    'Tier 1. Size: about 45 minutes, one commit.',
+    ...PARSE_DISPATCH_LINES,
   ].join('\n'),
   'parse-02-notes-not-in-dispatch': [
     '===NOTES===',
     'Distinctive notes sentence xyzzy-frobnicate-thud.',
     '===DISPATCH===',
-    'Dispatch body.',
+    ...PARSE_DISPATCH_LINES,
   ].join('\n'),
   'parse-03-missing-notes-marker': '===DISPATCH===\ndispatch',
   'parse-04-missing-dispatch-marker': '===NOTES===\nnotes',
@@ -443,7 +461,7 @@ describe('parseBriefAnswer hostile input', () => {
     if (!result.ok) return;
     expect(result).not.toEqual(input);
     expect(result.dispatch).not.toBe(input);
-    expect(result.dispatch).toBe('# CO15\n\nTier 1. Size: about 45 minutes, one commit.');
+    expect(result.dispatch).toBe(PARSE_DISPATCH);
     expect(result.notes).toBe('Candidate notes paragraph one.\n\nCandidate notes paragraph two.');
   });
 });

@@ -110,6 +110,9 @@ export async function checkFixPriorSettled(
     };
   }
   const siblings = await attemptRepo.listAttemptsByWorkOrder(fix.workOrderId);
+  if (!Array.isArray(siblings)) {
+    return { prior, refusal: 'Failed to list attempts for work order' };
+  }
   let blocker: AttemptRecord | undefined;
   for (const a of siblings) {
     if (a.id === fix.fixAttemptId || a.id === prior.id || FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state)) {
@@ -129,6 +132,71 @@ export async function checkFixPriorSettled(
     };
   }
   return { prior, refusal: null };
+}
+
+const MALFORMED_FIX_NUMBER_REASON = 'Malformed fixNumber on existing attempt';
+
+function readValidFixNumber(attempt: AttemptRecord): { ok: true; value: number } | { ok: false } {
+  try {
+    const value: unknown = attempt.fixNumber;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+      return { ok: true, value };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Strictly increasing per run: 1 + the highest valid fixNumber among the attempts of the run that holds the
+ * prior attempt, with the prior's own fixNumber as the floor. Without a run store (or a run holding the prior)
+ * it is `prior.fixNumber + 1`.
+ */
+async function nextRunFixNumber(
+  attemptRepo: AttemptRepositoryPort,
+  runRepo: Pick<LaneRunRepositoryPort, 'list'> | undefined,
+  workOrderId: string,
+  prior: AttemptRecord,
+): Promise<{ ok: true; fixNumber: number } | { ok: false; reason: string }> {
+  const priorFixNumber = readValidFixNumber(prior);
+  if (!priorFixNumber.ok) {
+    return { ok: false, reason: MALFORMED_FIX_NUMBER_REASON };
+  }
+  let highest = priorFixNumber.value;
+  if (runRepo !== undefined) {
+    let runs: Awaited<ReturnType<typeof runRepo.list>>;
+    try {
+      runs = await runRepo.list();
+    } catch {
+      return { ok: false, reason: 'Failed to list lane runs' };
+    }
+    if (!Array.isArray(runs)) {
+      return { ok: false, reason: 'Failed to list lane runs' };
+    }
+    const run = runs.find((candidate) => Array.isArray(candidate.attemptIds) && candidate.attemptIds.includes(prior.id));
+    if (run !== undefined) {
+      const siblings = await attemptRepo.listAttemptsByWorkOrder(workOrderId);
+      if (!Array.isArray(siblings)) {
+        return { ok: false, reason: 'Failed to list attempts for work order' };
+      }
+      for (const sibling of siblings) {
+        if (!run.attemptIds.includes(sibling.id)) {
+          continue;
+        }
+        const read = readValidFixNumber(sibling);
+        if (!read.ok) {
+          return { ok: false, reason: MALFORMED_FIX_NUMBER_REASON };
+        }
+        highest = Math.max(highest, read.value);
+      }
+    }
+  }
+  const nextFixNumber = highest + 1;
+  if (!Number.isSafeInteger(nextFixNumber)) {
+    return { ok: false, reason: MALFORMED_FIX_NUMBER_REASON };
+  }
+  return { ok: true, fixNumber: nextFixNumber };
 }
 
 function isNonEmpty(value: unknown): value is string {
@@ -280,11 +348,15 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
             variant: null,
           }
         : undefined;
+    const next = await nextRunFixNumber(this.deps.attemptRepo, this.deps.runRepo, request.workOrderId, prior);
+    if (!next.ok) {
+      return { outcome: 'refused', reason: next.reason };
+    }
     const record: AttemptRecord = {
       id: request.fixAttemptId,
       workOrderId: request.workOrderId,
       kind: 'fix',
-      fixNumber: prior.fixNumber + 1,
+      fixNumber: next.fixNumber,
       priorAttemptId: prior.id,
       worktreePath: prior.worktreePath,
       baseCommit: prior.baseCommit,
