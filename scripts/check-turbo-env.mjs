@@ -49,6 +49,11 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Host agent (apps/hostd) process boundary: the agent locates its configuration and state directories and reads the
+  // ssh forced-command line once at start-up; no build or test output depends on them.
+  "SSH_ORIGINAL_COMMAND",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
   // Lane Doctor operator configuration, read once at the sentinel CLI boundary; no build or test output depends on them.
   "FLEET_DOCTOR_IMPLEMENTER_MODELS",
   "FLEET_DOCTOR_MODEL",
