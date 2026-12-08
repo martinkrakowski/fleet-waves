@@ -1,6 +1,29 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseBriefAnswer, lintBrief } from '../brief-answer.js';
+import { MIN_DISPATCH_CHARS, parseBriefAnswer, lintBrief } from '../brief-answer.js';
+
+const REALISTIC_DISPATCH = [
+  '# CO15: Split the authoring answer',
+  '',
+  'Tier 1. Size: about 45 minutes, one commit.',
+  '',
+  '## Files',
+  '',
+  '- `packages/work-execution/src/domain/brief-answer.ts`',
+  '- `packages/work-execution/src/domain/__tests__/brief-answer.test.ts`',
+  '',
+  '## Steps',
+  '',
+  '1. Split the authoring answer into its notes text and its dispatch text.',
+  '2. Refuse every answer that does not carry both markers exactly once.',
+  '3. Refuse a dispatch text that is too short to be a real brief.',
+  '',
+  'Not done until the commit exists.',
+].join('\n');
+
+function answerWithDispatch(dispatch: string): string {
+  return ['===NOTES===', 'notes', '===DISPATCH===', dispatch].join('\n');
+}
 
 describe('parseBriefAnswer', () => {
   it('splits a well formed answer into its notes text and its dispatch text', () => {
@@ -10,15 +33,14 @@ describe('parseBriefAnswer', () => {
       '',
       'Candidate notes paragraph two.',
       '===DISPATCH===',
-      '# CO15',
-      '',
-      'Tier 1. Size: about 45 minutes, one commit.',
+      REALISTIC_DISPATCH,
     ].join('\n');
 
+    expect(REALISTIC_DISPATCH.length).toBeGreaterThanOrEqual(MIN_DISPATCH_CHARS);
     expect(parseBriefAnswer(answer)).toEqual({
       ok: true,
       notes: 'Candidate notes paragraph one.\n\nCandidate notes paragraph two.',
-      dispatch: '# CO15\n\nTier 1. Size: about 45 minutes, one commit.',
+      dispatch: REALISTIC_DISPATCH,
     });
   });
 
@@ -27,7 +49,7 @@ describe('parseBriefAnswer', () => {
       '===NOTES===',
       'Distinctive notes sentence xyzzy-frobnicate-thud.',
       '===DISPATCH===',
-      'Dispatch body.',
+      REALISTIC_DISPATCH,
     ].join('\n');
 
     const result = parseBriefAnswer(answer);
@@ -36,7 +58,51 @@ describe('parseBriefAnswer', () => {
       return;
     }
     expect(result.dispatch).not.toContain('Distinctive');
-    expect(result.dispatch).toBe('Dispatch body.');
+    expect(result.dispatch).toBe(REALISTIC_DISPATCH);
+  });
+
+  it('refuses a nine character dispatch as too short', () => {
+    expect(parseBriefAnswer(answerWithDispatch('too short'))).toEqual({
+      ok: false,
+      reason: 'dispatch-too-short',
+    });
+  });
+
+  it('refuses a dispatch one character under the floor', () => {
+    expect(parseBriefAnswer(answerWithDispatch('x'.repeat(MIN_DISPATCH_CHARS - 1)))).toEqual({
+      ok: false,
+      reason: 'dispatch-too-short',
+    });
+  });
+
+  it('accepts a dispatch of exactly the floor, trimmed and with surrounding whitespace', () => {
+    const exact = 'x'.repeat(MIN_DISPATCH_CHARS);
+    expect(parseBriefAnswer(answerWithDispatch(exact))).toEqual({ ok: true, notes: 'notes', dispatch: exact });
+    expect(parseBriefAnswer(answerWithDispatch(`  ${exact}  `))).toMatchObject({ ok: true });
+  });
+
+  it('measures the floor on the trimmed dispatch', () => {
+    const padded = `   ${'x'.repeat(MIN_DISPATCH_CHARS - 1)}   `;
+    expect(padded.length).toBeGreaterThan(MIN_DISPATCH_CHARS);
+    expect(parseBriefAnswer(answerWithDispatch(padded))).toEqual({
+      ok: false,
+      reason: 'dispatch-too-short',
+    });
+  });
+
+  it('keeps a whitespace-only dispatch as an empty dispatch', () => {
+    expect(parseBriefAnswer(answerWithDispatch('   \n\t\n  '))).toEqual({
+      ok: false,
+      reason: 'empty-dispatch',
+    });
+  });
+
+  it('reports a short secret shaped answer as secret-shaped, not too short', () => {
+    const secret = `ghp_${'a'.repeat(30)}`;
+    expect(parseBriefAnswer(answerWithDispatch(secret))).toEqual({
+      ok: false,
+      reason: 'secret-shaped',
+    });
   });
 
   it('refuses an answer without a notes marker', () => {

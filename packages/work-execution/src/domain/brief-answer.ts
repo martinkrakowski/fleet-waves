@@ -21,7 +21,11 @@ export type BriefAnswerViolation =
   | 'text-before-notes-marker'
   | 'notes-after-dispatch'
   | 'empty-dispatch'
+  | 'dispatch-too-short'
   | 'secret-shaped';
+
+// Every real brief has a title, a Tier line, ## Files and the closing line.
+export const MIN_DISPATCH_CHARS = 400;
 
 export type ParseBriefAnswerResult =
   | { readonly ok: true; readonly dispatch: string; readonly notes: string }
@@ -92,6 +96,10 @@ export function parseBriefAnswer(answer: unknown): ParseBriefAnswerResult {
 
   if (textContainsSecretShape(answer)) {
     return { ok: false, reason: 'secret-shaped' };
+  }
+
+  if (dispatch.trim().length < MIN_DISPATCH_CHARS) {
+    return { ok: false, reason: 'dispatch-too-short' };
   }
 
   return { ok: true, dispatch, notes };

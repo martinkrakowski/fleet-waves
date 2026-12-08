@@ -30,11 +30,12 @@ const DISPATCH = [
   '## Commit',
   'Commit: one commit',
   '## Validity',
-  'Valid at the base commit.',
+  'Valid at the base commit; the facts in this brief were read from that commit and no later one.',
   '## Hard to undo',
   'Nothing.',
   '## Assumptions',
-  'None.',
+  'The repository is at the base commit and the listed file is the only one the lane needs to change.',
+  'The commands in the list run from the repository root and need no network access.',
   '## Challenge this',
   'The file list.',
 ].join('\n');
@@ -261,6 +262,13 @@ describe('AuthorBriefUseCase', () => {
   it('refuses with parse-violation when the answer has no dispatch marker', async () => {
     const h = harness({ session: { outcome: 'answered', answer: `===NOTES===\n${NOTES_TEXT}\n` } });
     expect(await author(h, validRequest())).toEqual({ outcome: 'refused', reason: 'parse-violation', detail: 'missing-dispatch-marker' });
+    expect(h.prepareCalls).toHaveLength(0);
+  });
+
+  it('refuses with parse-violation and no retry when the dispatch is too short', async () => {
+    const h = harness({ session: { outcome: 'answered', answer: answerOf('too short') } });
+    expect(await author(h, validRequest())).toEqual({ outcome: 'refused', reason: 'parse-violation', detail: 'dispatch-too-short' });
+    expect(h.sessionCalls).toHaveLength(1);
     expect(h.prepareCalls).toHaveLength(0);
   });
 
