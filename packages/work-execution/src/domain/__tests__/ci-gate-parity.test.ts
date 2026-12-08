@@ -9,6 +9,7 @@ import {
   gateArgvEquals,
   invokesPackageScript,
   isCiOrderedGateCommandList,
+  isCoveredByCiParity,
   isFilteredTestCommand,
   isPlatformRepository,
 } from '../ci-gate-parity.js';
@@ -314,6 +315,276 @@ describe('applyCiGateParity (GATE1)', () => {
     if (absent.ok) {
       expect(absent.acceptanceChecks).toBeUndefined();
     }
+  });
+});
+
+describe('isCoveredByCiParity (GATE1)', () => {
+  it('covers root covered-script invocations through every runner form', () => {
+    for (const script of ['install', 'build', 'typecheck', 'lint', 'lint:arch', 'sync:check', 'test', 'test:bin', 'test:e2e', 'check:model-family-fixtures']) {
+      expect(isCoveredByCiParity(['yarn', script])).toBe(true);
+      expect(isCoveredByCiParity(['yarn', 'run', script])).toBe(true);
+      expect(isCoveredByCiParity(['corepack', 'yarn', script])).toBe(true);
+      expect(isCoveredByCiParity(['turbo', script])).toBe(true);
+    }
+  });
+
+  it('covers bare yarn and corepack yarn installs with only flags', () => {
+    expect(isCoveredByCiParity(['yarn'])).toBe(true);
+    expect(isCoveredByCiParity(['corepack', 'yarn'])).toBe(true);
+    expect(isCoveredByCiParity(['yarn', '--frozen-lockfile'])).toBe(true);
+    expect(isCoveredByCiParity(['corepack', 'yarn', '--immutable'])).toBe(true);
+  });
+
+  it('covers workspace invocations of install, build, typecheck, lint and lint:arch only', () => {
+    for (const script of ['install', 'build', 'typecheck', 'lint', 'lint:arch']) {
+      expect(isCoveredByCiParity(['yarn', 'workspace', '@fleet/cli', script])).toBe(true);
+      expect(isCoveredByCiParity(['corepack', 'yarn', 'workspace', '@fleet/cli', 'run', script])).toBe(true);
+    }
+    for (const script of ['test', 'test:bin', 'test:e2e', 'sync:check', 'check:model-family-fixtures']) {
+      expect(isCoveredByCiParity(['yarn', 'workspace', '@fleet/cli', script])).toBe(false);
+    }
+  });
+
+  it('never covers targeted workspace tests, filtered tests or custom node commands', () => {
+    expect(isCoveredByCiParity(['yarn', 'workspace', '@fleet/work-execution', 'test', 'tests/ci-gate-parity.test.ts'])).toBe(false);
+    expect(isCoveredByCiParity(['yarn', 'workspace', '@fleet/work-execution', 'test'])).toBe(false);
+    // A filtered ROOT test is covered: the parity set's full `yarn test` runs
+    // the same suite (and `isFilteredTestCommand` drops the narrow variant).
+    expect(isCoveredByCiParity(['yarn', 'test', '--filter=...[origin/main]'])).toBe(true);
+    expect(isCoveredByCiParity(['node', 'scripts/check-turbo-env.mjs', '--extra'])).toBe(false);
+    expect(isCoveredByCiParity(['node', '--eval', 'process.exit(0)'])).toBe(false);
+    expect(isCoveredByCiParity([])).toBe(false);
+  });
+});
+
+describe('applyCiGateParity — covered-command deduplication and hostile input (GT1)', () => {
+  it('drops brief commands that duplicate parity commands through any runner form', () => {
+    const spec = specOf([
+      ['yarn', 'build'],
+      ['yarn', 'run', 'build'],
+      ['corepack', 'yarn', 'build'],
+      ['turbo', 'build'],
+      ['yarn', 'workspace', '@fleet/cli', 'build'],
+      ['yarn', 'typecheck'],
+      ['corepack', 'yarn', 'run', 'lint'],
+      ['yarn', 'lint:arch'],
+      ['yarn', 'install'],
+      ['yarn'],
+      ['corepack', 'yarn', '--frozen-lockfile'],
+      ['yarn', 'sync:check'],
+      ['yarn', 'test:bin'],
+      ['yarn', 'test:e2e'],
+      ['yarn', 'check:model-family-fixtures'],
+      ['node', '--eval', 'process.exit(0)'],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    // Every surviving command is either a parity command or the one
+    // uncovered smoke command — nothing else.
+    const surviving = result.spec.commands.map((command) => command.argv);
+    expect(surviving).toEqual([
+      ...CI_PARITY_GATE_ARGV.map((argv) => [...argv]),
+      ['node', '--eval', 'process.exit(0)'],
+    ]);
+    // Each parity command appears exactly once.
+    for (const parityArgv of CI_PARITY_GATE_ARGV) {
+      expect(surviving.filter((argv) => gateArgvEquals(argv, parityArgv))).toHaveLength(1);
+    }
+    expect(result.changed).toBe(true);
+  });
+
+  it('keeps targeted workspace test and uncovered node commands in order after the parity set, with 1:1 checks', () => {
+    const spec = specOf([
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', 'tests/ci-gate-parity.test.ts'],
+      ['node', 'scripts/custom-check.mjs', '--strict'],
+      ['corepack', 'yarn', 'build'],
+    ]);
+    const result = applyCiGateParity({
+      acceptanceSpec: spec,
+      acceptanceChecks: ['workspace test', 'custom check', 'root build'],
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const commands = result.spec.commands;
+    const checks = result.acceptanceChecks as readonly string[];
+    expect(commands).toHaveLength(CI_PARITY_GATE_ARGV.length + 2);
+    expect(checks).toHaveLength(commands.length);
+    expect(commands[commands.length - 2]?.argv).toEqual([
+      'yarn', 'workspace', '@fleet/work-execution', 'test', 'tests/ci-gate-parity.test.ts',
+    ]);
+    expect(checks[commands.length - 2]).toBe('workspace test');
+    expect(commands[commands.length - 1]?.argv).toEqual(['node', 'scripts/custom-check.mjs', '--strict']);
+    expect(checks[commands.length - 1]).toBe('custom check');
+    // The root build's declared name is dropped with its command; every
+    // remaining name is distinct and generated ones sit only on inserted
+    // commands.
+    expect(new Set(checks).size).toBe(checks.length);
+    expect(checks).not.toContain('root build');
+    for (let index = 0; index < CI_PARITY_GATE_ARGV.length; index += 1) {
+      expect(checks[index]).toBe('ci-gate ' + (commands[index] as { argv: readonly string[] }).argv.join(' '));
+    }
+  });
+
+  it('refuses null and undefined input', () => {
+    for (const input of [undefined, null, 'nope', 7]) {
+      const result = applyCiGateParity(input as unknown as { acceptanceSpec: unknown });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(typeof result.reason).toBe('string');
+      }
+    }
+    for (const spec of [null, undefined]) {
+      const result = applyCiGateParity({ acceptanceSpec: spec });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(typeof result.reason).toBe('string');
+      }
+    }
+  });
+
+  it('refuses non-array commands and acceptanceChecks', () => {
+    for (const commands of [5, 'nope', { length: 1 }]) {
+      const result = applyCiGateParity({ acceptanceSpec: { commitRequired: true, diffCheck: true, commands } });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(typeof result.reason).toBe('string');
+      }
+    }
+    for (const acceptanceChecks of [5, 'nope', { length: 1 }]) {
+      const result = applyCiGateParity({ acceptanceSpec: specOf(MINIMAL), acceptanceChecks } as never);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(typeof result.reason).toBe('string');
+      }
+    }
+  });
+
+  it('refuses sparse array holes in commands and acceptanceChecks', () => {
+    const holeyCommands: unknown[] = new Array(2);
+    holeyCommands[0] = { argv: ['yarn', 'test'] };
+    const sparseSpec = applyCiGateParity({
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: holeyCommands },
+    });
+    expect(sparseSpec.ok).toBe(false);
+    if (!sparseSpec.ok) {
+      expect(sparseSpec.reason).toContain('sparse-array');
+    }
+    const holeyChecks: string[] = ['only'];
+    holeyChecks[2] = 'third';
+    const sparseChecks = applyCiGateParity({ acceptanceSpec: specOf(MINIMAL), acceptanceChecks: holeyChecks });
+    expect(sparseChecks.ok).toBe(false);
+    if (!sparseChecks.ok) {
+      expect(sparseChecks.reason).toContain('sparse-array');
+    }
+  });
+
+  it('refuses wrong primitive types in spec and checks', () => {
+    const numericArgv = applyCiGateParity({
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: [1, 2] }] },
+    });
+    expect(numericArgv.ok).toBe(false);
+    if (!numericArgv.ok) {
+      expect(typeof numericArgv.reason).toBe('string');
+    }
+    const stringCommit = applyCiGateParity({
+      acceptanceSpec: { commitRequired: 'yes', diffCheck: true, commands: [{ argv: ['yarn', 'test'] }] },
+    });
+    expect(stringCommit.ok).toBe(false);
+    if (!stringCommit.ok) {
+      expect(typeof stringCommit.reason).toBe('string');
+    }
+    const numericCheck = applyCiGateParity({ acceptanceSpec: specOf(MINIMAL), acceptanceChecks: [7] as never });
+    expect(numericCheck.ok).toBe(false);
+    if (!numericCheck.ok) {
+      expect(typeof numericCheck.reason).toBe('string');
+    }
+  });
+
+  it('refuses a hostile object with a throwing getter without invoking it', () => {
+    let getterRan = false;
+    const spec: Record<string, unknown> = {
+      commitRequired: true,
+      diffCheck: true,
+      commands: [{ argv: ['yarn', 'test'] }],
+    };
+    Object.defineProperty(spec, 'commands', {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        return [{ argv: ['yarn', 'test'] }];
+      },
+    });
+    const result = applyCiGateParity({ acceptanceSpec: spec } as never);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('accessor');
+    }
+    expect(getterRan).toBe(false);
+  });
+
+  it('refuses a Proxy wrapping a valid-looking record', () => {
+    const target = {
+      commitRequired: true,
+      diffCheck: true,
+      commands: [{ argv: ['yarn', 'test'] }],
+    };
+    const proxy = new Proxy(target, {});
+    const result = applyCiGateParity({ acceptanceSpec: proxy }, (value) => value === proxy);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('proxy');
+    }
+  });
+
+  it('refuses an array-like object with a lying or enormous length', () => {
+    const lying = { length: 1, 0: { argv: ['yarn', 'test'] } };
+    const lyingResult = applyCiGateParity({
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: lying as never },
+    });
+    expect(lyingResult.ok).toBe(false);
+    if (!lyingResult.ok) {
+      expect(typeof lyingResult.reason).toBe('string');
+    }
+    const enormous = { length: Number.MAX_SAFE_INTEGER };
+    const enormousResult = applyCiGateParity({
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: enormous as never },
+    });
+    expect(enormousResult.ok).toBe(false);
+    if (!enormousResult.ok) {
+      expect(typeof enormousResult.reason).toBe('string');
+    }
+  });
+
+  it('refuses prototype-polluting keys', () => {
+    const spec = JSON.parse(
+      '{"commitRequired":true,"diffCheck":true,"commands":[],"__proto__":{"polluted":true}}',
+    ) as Record<string, unknown>;
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(typeof result.reason).toBe('string');
+    }
+  });
+
+  it('refuses oversized input within bounds with the command-cap reason', () => {
+    // 20 uncovered commands (the spec maximum) plus the 11 parity commands
+    // would exceed the cap once merged, so the augmentation refuses.
+    const extras = Array.from({ length: MAX_GATE_COMMANDS }, (_, index) => [
+      'node',
+      '--eval',
+      'process.exit(' + String(index) + ')',
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: specOf(extras) });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toBe(CI_PARITY_LIMIT_REASON);
   });
 });
 
