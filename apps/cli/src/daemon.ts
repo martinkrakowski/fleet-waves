@@ -351,6 +351,9 @@ async function runTick(
   if (policyAnswer === null || policyAnswer.outcome !== 'known') {
     return refuse(safeReason(policyAnswer?.reason, 'policy-unreadable'));
   }
+  if (!Array.isArray(policyAnswer.repositories) || policyAnswer.repositories.length === 0) {
+    return refuse('policy-unreadable');
+  }
 
   const budgetSeconds = parsed.budgetSeconds ?? policyAnswer.daemon.budgetSeconds;
   const deadlineIso = computeTickDeadlineIso(nowIso, budgetSeconds);

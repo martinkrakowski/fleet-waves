@@ -1,6 +1,6 @@
 // DT10b: `fleet-v2 daemon tick|status|pause|resume` end to end against temporary
 // state directories and a stub `gh` transport (no network, no git, no real forge).
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -534,6 +534,43 @@ describe('daemon tick (DT10b)', () => {
     expect(closed.code).toBe(0);
     expect(lastJson(closed.out)).toMatchObject({ outcome: 'completed', paused: true, jobCount: 0 });
     expect(h.gh.calls).toHaveLength(0);
+  });
+
+  it('refuses daemon tick with policy-unreadable when FLEET_INSTALLATION_FILE points to a nonexistent file', async () => {
+    const dir = tempDir();
+    vi.stubEnv('FLEET_INSTALLATION_FILE', path.join(dir, 'missing-fleet.json'));
+    const stateDir = tempDir();
+
+    const result = await run(undefined, ['--state-dir', stateDir, 'daemon', 'tick']);
+
+    expect(result.code).toBe(1);
+    const json = lastJson(result.out);
+    expect(json).toMatchObject({ outcome: 'refused', exitCode: 1, reasonCode: 'policy-unreadable' });
+    expect(String(json.tickId)).toMatch(TICK_OK);
+    expect(result.out + result.err).not.toContain('missing-fleet');
+    expect(result.out + result.err).not.toContain(dir);
+    expect(readdirSync(stateDir, { recursive: true }).map(String).filter((entry) => /journal|merge/i.test(entry))).toEqual([]);
+  });
+
+  it('refuses daemon tick with policy-unreadable when the installation load is absent, with no forge probe and no journal entry', async () => {
+    const dir = tempDir();
+    const stateDir = tempDir();
+    const gh = ghStub();
+    const runtime = createFleetCliRuntime({
+      stateDir,
+      forgeGhRunner: gh.run,
+      loadInstallationForMergePolicy: () => loadInstallation({ file: path.join(dir, 'missing-fleet.json'), env: {} }),
+    });
+
+    const result = await run(runtime, ['daemon', 'tick']);
+
+    expect(result.code).toBe(1);
+    const json = lastJson(result.out);
+    expect(json).toMatchObject({ outcome: 'refused', exitCode: 1, reasonCode: 'policy-unreadable' });
+    expect(String(json.tickId)).toMatch(TICK_OK);
+    expect(gh.calls).toHaveLength(0);
+    expect(await runtime.conductor.laneRunJournal.listForKey(journalKey(REPO_A))).toHaveLength(0);
+    expect(result.out + result.err).not.toContain(dir);
   });
 });
 
