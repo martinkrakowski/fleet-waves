@@ -1466,12 +1466,10 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
         ),
         briefPackagePath: '.lane/brief.md',
       });
-      // fixNumber is prior.fixNumber + 1 in the use case (PrepareFixAttemptUseCase),
-      // so 1 here: the brief's 2 would need the never-collected round-1 attempt as prior.
-      // The real use case derives fixNumber from the artifact-bearing prior
-      // (the round-0 attempt, fixNumber 0): the refused round-1 fix attempt
-      // was never collected, so it contributes nothing to the numbering.
-      expect(saved?.fixNumber).toBe(1);
+      // Round 2 receives fixNumber 2: the use case computes it as 1 + the highest
+      // fixNumber among the run's existing attempts (1 from the refused round-1
+      // attempt), even though the chained prior is the round-0 attempt (fixNumber 0).
+      expect(saved?.fixNumber).toBe(2);
       expect(wiring.fixRequests).toEqual([]);
     });
 

@@ -86,6 +86,19 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     scope: "operate",
     buildPath: attemptOperationPath("acceptance"),
   },
+  conductorHalt: {
+    id: "conductorHalt",
+    method: "POST",
+    scope: "operate",
+    buildPath: () => "/v1/runs/halt",
+  },
+  runStop: {
+    id: "runStop",
+    method: "POST",
+    scope: "operate",
+    buildPath: (params) =>
+      isSafePathParam(params["runId"]) ? `/v1/runs/${params["runId"]}/stop` : null,
+  },
 });
 
 /** Keys that must never be looked up on a registry or params record. */

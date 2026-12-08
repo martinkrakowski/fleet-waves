@@ -92,6 +92,7 @@ export * from "./relaunch-step-ledger.js";
 export * from "./review-finding-scope.js";
 export * from "./review-transport-screen.js";
 export * from "./run-claim.js";
+export * from "./run-health-sample.js";
 export * from "./run-telemetry.js";
 export * from "./run-telemetry-attributes.js";
 export * from "./run-telemetry-dispositions.js";

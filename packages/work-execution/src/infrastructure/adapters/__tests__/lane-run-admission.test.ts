@@ -1112,6 +1112,200 @@ describe('LaneRunAdmissionAdapter admit (a later attempt of a run)', () => {
   });
 });
 
+describe('LaneRunAdmissionAdapter prerequisiteWorkOrderIds (DEP1)', () => {
+  const PREREQ_ID = 'wo-prereq-1';
+  const RESERVED = {
+    outcome: 'reserved',
+    hostName: HOST_NAME,
+    hostKind: 'opencode',
+    worktreePath: WORKTREE_PATH,
+    transport: 'local',
+    sshAlias: null,
+    port: null,
+  };
+
+  /** A harness whose work order declares `prerequisiteIds`, with an admit-ready run. */
+  async function prerequisiteHarness(
+    prerequisiteIds: readonly string[],
+    prerequisite: WorkOrderRecord | null = workOrderFixture({
+      id: PREREQ_ID,
+      ownedPaths: ['packages/other/src'],
+      state: 'implementing',
+    }),
+  ) {
+    const harness = makeHarness({ maxActiveRuns: 2 });
+    harness.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ prerequisiteWorkOrderIds: prerequisiteIds }),
+    );
+    if (prerequisite !== null) {
+      harness.workOrders.set(prerequisite.id, prerequisite);
+    }
+    await harness.createRun(runRecord(RUN_A_ID, ['attempt-example-1', 'attempt-example-2']));
+    harness.attempts.set('attempt-example-1', attemptFixture('attempt-example-1'));
+    await harness.holdReservation('attempt-example-1');
+    return harness;
+  }
+
+  function pendingResult(...ids: string[]) {
+    return {
+      outcome: 'no-capacity',
+      reason: 'dependency-pending',
+      blockedBy: { runIds: [], attemptIds: [], pendingDependencies: ids },
+    };
+  }
+
+  it('waits with dependency-pending while a declared prerequisite work order is open', async () => {
+    const harness = await prerequisiteHarness([PREREQ_ID]);
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID),
+    );
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult(PREREQ_ID));
+    expect(harness.reserveCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(true);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+  });
+
+  it('names every pending prerequisite once, sorted, and skips the merged ones', async () => {
+    const harness = await prerequisiteHarness([PREREQ_ID, 'wo-prereq-3', 'wo-prereq-2', PREREQ_ID]);
+    harness.workOrders.set('wo-prereq-2', workOrderFixture({ id: 'wo-prereq-2', state: 'merged' }));
+    harness.workOrders.set('wo-prereq-3', workOrderFixture({ id: 'wo-prereq-3', state: 'approved' }));
+
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID, 'wo-prereq-3'),
+    );
+  });
+
+  it('admits on a later pass once all declared prerequisite work orders are merged', async () => {
+    const harness = await prerequisiteHarness([PREREQ_ID]);
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID),
+    );
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult(PREREQ_ID));
+    expect(harness.reserveCalls).toHaveLength(0);
+
+    harness.workOrders.set(
+      PREREQ_ID,
+      workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'merged' }),
+    );
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toEqual(RESERVED);
+    expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
+    expect(harness.reserveCalls).toHaveLength(2);
+  });
+
+  it('waits with dependency-pending when a prerequisite work order is stopped without merge', async () => {
+    const harness = await prerequisiteHarness(
+      [PREREQ_ID],
+      workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'stopped' }),
+    );
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID),
+    );
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult(PREREQ_ID));
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('waits with dependency-pending when a prerequisite work-order id is unknown', async () => {
+    const harness = await prerequisiteHarness(['wo-unknown-1'], null);
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult('wo-unknown-1'),
+    );
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult('wo-unknown-1'));
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('waits with dependency-pending when reading a prerequisite work order throws', async () => {
+    const harness = await prerequisiteHarness([PREREQ_ID]);
+    harness.workOrders.set(
+      PREREQ_ID,
+      workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'merged' }),
+    );
+    const originalGet = harness.workOrders.get.bind(harness.workOrders);
+    vi.spyOn(harness.workOrders, 'get').mockImplementation((id: string) => {
+      if (id === PREREQ_ID) {
+        throw new Error('work order read failed');
+      }
+      return originalGet(id);
+    });
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID),
+    );
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult(PREREQ_ID));
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('releases the admit reservation when the post-reserve re-check finds a prerequisite pending', async () => {
+    const harness = await prerequisiteHarness([PREREQ_ID]);
+    harness.workOrders.set(
+      PREREQ_ID,
+      workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'merged' }),
+    );
+    harness.setReserveAnswer(async (request) => {
+      harness.workOrders.set(
+        PREREQ_ID,
+        workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'stopped' }),
+      );
+      const reservation = reservationFixture(request.attemptId);
+      await harness.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(pendingResult(PREREQ_ID));
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+
+  });
+
+  it('releases the first reservation when the post-reserve re-check finds a prerequisite pending', async () => {
+    const harness = makeHarness({ maxActiveRuns: 2 });
+    harness.workOrders.set('wo-example-1', workOrderFixture({ prerequisiteWorkOrderIds: [PREREQ_ID] }));
+    harness.workOrders.set(
+      PREREQ_ID,
+      workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'merged' }),
+    );
+    harness.setReserveAnswer(async (request) => {
+      harness.workOrders.set(
+        PREREQ_ID,
+        workOrderFixture({ id: PREREQ_ID, ownedPaths: ['packages/other/src'], state: 'stopped' }),
+      );
+      const reservation = reservationFixture(request.attemptId);
+      await harness.executionJournal.saveCapacityReservation(reservation);
+      return { outcome: 'reserved', reservation };
+    });
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(
+      pendingResult(PREREQ_ID),
+    );
+    expect(harness.reserveCalls).toHaveLength(1);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-1')).toBe(false);
+  });
+
+  it('admits normally when prerequisiteWorkOrderIds is empty', async () => {
+    const harness = await prerequisiteHarness([]);
+
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toEqual(RESERVED);
+    expect(await harness.adapter.admit(admitRequest())).toEqual({ outcome: 'admitted' });
+  });
+
+  it('fails closed without throwing when a stored work order lacks prerequisiteWorkOrderIds', async () => {
+    const harness = await prerequisiteHarness([]);
+    const minimal = { ...workOrderFixture() } as Record<string, unknown>;
+    delete minimal['prerequisiteWorkOrderIds'];
+    harness.workOrders.set('wo-example-1', minimal as unknown as WorkOrderRecord);
+
+    const blocked = { outcome: 'no-capacity', blockedBy: { runIds: [], attemptIds: [] } };
+    expect(await harness.adapter.reserveFirst(firstReservationRequest())).toStrictEqual(blocked);
+    expect(await harness.adapter.admit(admitRequest())).toStrictEqual(blocked);
+    expect(harness.reserveCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, 'attempt-example-2')).toBe(false);
+  });
+});
+
 describe('laneRunPackageKeys (K7-D5)', () => {
   it('test 15: packages/<x> and apps/<x prefixes name their package, others their first segment', () => {
     expect(
