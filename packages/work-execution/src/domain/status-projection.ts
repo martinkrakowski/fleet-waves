@@ -317,13 +317,12 @@ function parseEntryFields(record: PlainRecord): StatusSnapshotEntry | undefined 
   });
 }
 
-/** Refuses with a typed reason, never throws; hostile input is `hostile-input`. */
-export function readStatusEvent(value: unknown, isProxy: IsProxy): StatusEventRead {
-  const decoded = decodeRecord(value, isProxy, EVENT_LIMITS);
-  if (!decoded.ok) {
-    return decoded;
-  }
-  const record = decoded.record;
+/**
+ * Guard steps 5-8 over an already-decoded event record (the caller decoded the
+ * input once through `decodeRecord` or holds a nested record of an outer
+ * snapshot); no second `snapshotPlainData` pass.
+ */
+function parseEventRecord(record: PlainRecord): StatusEventRead {
   if (hasUnknownVersion(record)) {
     return fail('unknown-version');
   }
@@ -369,6 +368,15 @@ export function readStatusEvent(value: unknown, isProxy: IsProxy): StatusEventRe
 }
 
 /** Refuses with a typed reason, never throws; hostile input is `hostile-input`. */
+export function readStatusEvent(value: unknown, isProxy: IsProxy): StatusEventRead {
+  const decoded = decodeRecord(value, isProxy, EVENT_LIMITS);
+  if (!decoded.ok) {
+    return decoded;
+  }
+  return parseEventRecord(decoded.record);
+}
+
+/** Refuses with a typed reason, never throws; hostile input is `hostile-input`. */
 export function readStatusSnapshotEntry(value: unknown, isProxy: IsProxy): StatusSnapshotEntryRead {
   const decoded = decodeRecord(value, isProxy, EVENT_LIMITS);
   if (!decoded.ok) {
@@ -390,7 +398,11 @@ export function readStatusSnapshotIndex(value: unknown, isProxy: IsProxy): Statu
   if (!decoded.ok) {
     return decoded;
   }
-  const record = decoded.record;
+  return parseIndexRecord(decoded.record);
+}
+
+/** Guard steps 5-8 over an already-decoded index record; no second snapshot pass. */
+function parseIndexRecord(record: PlainRecord): StatusSnapshotIndexRead {
   if (hasUnknownVersion(record)) {
     return fail('unknown-version');
   }
@@ -582,7 +594,12 @@ export function reduceStatusEvents(
   }
   const parsed: StatusEventRecord[] = [];
   for (const raw of list as readonly unknown[]) {
-    const read = readStatusEvent(raw, isProxy);
+    // The chunk was decoded once above; its elements are frozen plain data, so
+    // each element is validated without a second `snapshotPlainData` pass.
+    if (!isRecord(raw)) {
+      return fail('malformed');
+    }
+    const read = parseEventRecord(raw);
     if (!read.ok) {
       return read;
     }
@@ -619,7 +636,9 @@ export function checkStatusIndexFreshness(isProxy: IsProxy, input: unknown): Sta
   if (index === null) {
     return { ok: true, status: 'missing', reason: 'missing', indexRevision: null, indexAgeMs: null };
   }
-  const read = readStatusSnapshotIndex(index, isProxy);
+  // `index` is a nested value of the already-decoded input snapshot, so it is
+  // validated without a second `snapshotPlainData` pass.
+  const read = isRecord(index) ? parseIndexRecord(index) : fail('malformed');
   if (!read.ok) {
     return stale('invalid-index', null, null);
   }

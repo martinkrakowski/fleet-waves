@@ -991,7 +991,9 @@ describe('reduceStatusEvents refusals', () => {
       ['unknown-version', validEvent({ version: 2, runId: RUN_B }), 'unknown-version'],
       ['secret-shape', validEvent({ runId: RUN_B, baseBranch: SECRET_BRANCH }), 'secret-shape'],
       ['malformed', validEvent({ runId: RUN_B, round: 9 }), 'malformed'],
-      ['too-large', validEvent({ runId: RUN_B, state: ['running'] }), 'too-large'],
+      // Decoded once at the chunk boundary, an array in a field is no longer the
+      // old per-event snapshot's too-many-items: it is a wrong field type.
+      ['array field', validEvent({ runId: RUN_B, state: ['running'] }), 'malformed'],
     ];
     for (const [, event, reason] of bad) {
       expect(reduceStatusEvents([good, event], isProxy)).toEqual({ ok: false, reason });
