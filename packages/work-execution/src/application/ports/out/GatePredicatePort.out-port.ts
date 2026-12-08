@@ -45,6 +45,18 @@ export type GatePredicateCause =
   | 'missing-generated-types'
   | 'lint-arch-timeout';
 
+/**
+ * GT3: the gate flake quarantine marking of one failing command's screened
+ * failing file. `path` is the normalized repo-relative quarantined file,
+ * `expiresOn` the inclusive last UTC calendar date (`YYYY-MM-DD`) its entry
+ * is in force, and `expired` whether that day has passed.
+ */
+export interface GateFlakeQuarantineMarking {
+  readonly path: string;
+  readonly expiresOn: string;
+  readonly expired: boolean;
+}
+
 export interface GatePredicateResult {
   /** 'commit', 'diff-check', or 'command <n>: <argv joined by spaces, cut to 120 characters>'. */
   readonly name: string;
@@ -76,6 +88,16 @@ export interface GatePredicateResult {
    * none could be determined. Absent on every other result. Never command output.
    */
   readonly failingFile?: string | null;
+  /**
+   * GT3: on a failing command whose screened failing file is on the versioned
+   * gate flake quarantine list (`domain/gate-flake-quarantine.ts`), the
+   * marking of that entry: `expired: false` while the entry is in force (the
+   * marking for the targeted-rerun path), `expired: true` once it lapsed. The
+   * verdict stays `fail` either way — a quarantined failure is never a pass —
+   * and an expired entry is also named loudly in `detail`. Absent on every
+   * other result.
+   */
+  readonly flakeQuarantine?: GateFlakeQuarantineMarking;
   /**
    * GD2: the bounded, secret-redacted tail of combined stdout and stderr.
    * On a failing command this is the command's own tail (last 32 KiB / 200

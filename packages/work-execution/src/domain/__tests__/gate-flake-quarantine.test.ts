@@ -6,6 +6,7 @@ import {
   GATE_FLAKE_QUARANTINE_FILES,
   GATE_FLAKE_QUARANTINE_MANIFEST,
   GATE_FLAKE_QUARANTINE_SCHEMA_VERSION,
+  classifyQuarantinedGateFailure,
   isQuarantinedGateFailure,
 } from '../gate-flake-quarantine.js';
 
@@ -26,12 +27,27 @@ const NINE_FILES = [
 ] as const;
 
 describe('gate flake quarantine list', () => {
-  it('is schema version 1 and lists exactly the nine known files, each once', () => {
-    expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
-    expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
+  it('is schema version 2 and lists exactly the nine known files, each once', () => {
+    expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(2);
+    expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(2);
     expect([...GATE_FLAKE_QUARANTINE_FILES].sort()).toEqual([...NINE_FILES].sort());
     expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(9);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
+  });
+
+  it('gives every entry an explicit, well-formed expiry on an already-normalized path', () => {
+    // A fixed-width ISO calendar date (YYYY-MM-DD) so entries compare as plain strings.
+    const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+    for (const e of GATE_FLAKE_QUARANTINE_MANIFEST.entries) {
+      expect(isoDate.test(e.expiresOn)).toBe(true);
+      // A path that normalization would change could never be matched, so the
+      // manifest must carry each file already normalized.
+      expect(e.path).toBe(e.path.split('/').filter((s) => s !== '' && s !== '.').join('/'));
+      // An expiry in the past would fail loudly on the first flake, so the
+      // shipped manifest must live ahead of the round that wrote it.
+      expect(e.expiresOn > '2026-12-08').toBe(true);
+    }
+    expect(new Set(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.expiresOn)).size).toBe(1);
   });
 
   it('records the finding ids that name a file', () => {
@@ -238,5 +254,139 @@ describe('isQuarantinedGateFailure', () => {
     ]) {
       expect(isQuarantinedGateFailure(path, isProxy)).toBe(false);
     }
+  });
+});
+
+describe('classifyQuarantinedGateFailure', () => {
+  /** The expiry of the first manifest entry, read as data, never hardcoded. */
+  const EXPIRES_ON = GATE_FLAKE_QUARANTINE_MANIFEST.entries[0]!.expiresOn;
+  const dayAfter = (iso: string): string =>
+    new Date(Date.parse(iso + 'T00:00:00Z') + 86_400_000).toISOString().slice(0, 10);
+  const dayBefore = (iso: string): string =>
+    new Date(Date.parse(iso + 'T00:00:00Z') - 86_400_000).toISOString().slice(0, 10);
+
+  it.each(NINE_FILES)('answers active for the quarantined file %s while its entry is in force', (file) => {
+    expect(classifyQuarantinedGateFailure(file, dayBefore(EXPIRES_ON), isProxy)).toEqual({
+      outcome: 'active',
+      path: file,
+      expiresOn: EXPIRES_ON,
+    });
+  });
+
+  it('answers active on the expiry day itself and expired the day after (inclusive expiry)', () => {
+    // On the boundary the entry is still in force; one day later it has lapsed.
+    // If the comparison were replaced by a constant or dropped, both outcomes
+    // would collapse to the same value and this pair of assertions would fail.
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, EXPIRES_ON, isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, dayAfter(EXPIRES_ON), isProxy)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2999-12-31', isProxy)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+  });
+
+  it('carries the matching entry expiry, not the first entry', () => {
+    const third = GATE_FLAKE_QUARANTINE_MANIFEST.entries[2]!;
+    expect(classifyQuarantinedGateFailure(third.path, dayBefore(third.expiresOn), isProxy)).toEqual({
+      outcome: 'active',
+      path: third.path,
+      expiresOn: third.expiresOn,
+    });
+  });
+
+  it('answers null for files that are not on the list, at any date', () => {
+    expect(classifyQuarantinedGateFailure('apps/api/test/other.test.ts', '2026-12-08', isProxy)).toBeNull();
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES + '.bak', '2999-12-31', isProxy)).toBeNull();
+  });
+
+  it('answers expired, never silent, when the current date is unreadable or malformed (fail-safe)', () => {
+    // An unknown "today" must not read as an indefinitely renewed quarantine:
+    // the loud outcome is the only safe one.
+    for (const today of [null, undefined, 42, true, '', '   ', '2026-12-8', '2026-13-01x', 'x', '2026/12/08', '2026-12-08T00:00:00Z']) {
+      expect(classifyQuarantinedGateFailure(SETUP_ROUTES, today, isProxy)).toEqual({
+        outcome: 'expired',
+        path: SETUP_ROUTES,
+        expiresOn: EXPIRES_ON,
+      });
+    }
+  });
+
+  it('refuses a hostile current date (Proxy, getter, structure) without invoking traps', () => {
+    const trapCalls: string[] = [];
+    const record = (name: string) => () => {
+      trapCalls.push(name);
+      return undefined;
+    };
+    const trapped = new Proxy({ today: '2026-12-08' }, { get: record('get') });
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, trapped, isProxy)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    let getterRuns = 0;
+    const hostile = {
+      get today(): string {
+        getterRuns += 1;
+        return '2026-12-08';
+      },
+    };
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, hostile, isProxy)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    // With no detector injected an object is refused outright, still untouched.
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, trapped)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    expect(trapCalls).toEqual([]);
+    expect(getterRuns).toBe(0);
+  });
+
+  it('inherits the failing-file refusals: hostile and malformed paths answer null at any date', () => {
+    for (const file of [
+      null,
+      undefined,
+      0,
+      true,
+      Symbol('x'),
+      '/apps/api/test/setup-routes.test.ts',
+      'apps\\api\\test\\setup-routes.test.ts',
+      'apps/api/test/../test/setup-routes.test.ts',
+      `apps/api/test/setup-routes.test.ts\0`,
+      ' '.repeat(4097),
+      'a'.repeat(4097),
+      [SETUP_ROUTES],
+      { path: SETUP_ROUTES },
+      // eslint-disable-next-line no-sparse-arrays -- the hole is the hostile input under test
+      [SETUP_ROUTES, ,],
+    ]) {
+      expect(classifyQuarantinedGateFailure(file, '2026-12-08', isProxy)).toBeNull();
+      expect(classifyQuarantinedGateFailure(file, '2999-12-31', isProxy)).toBeNull();
+    }
+  });
+
+  it('still matches normalized ./ and duplicate-slash forms, with the expiry kept', () => {
+    expect(classifyQuarantinedGateFailure(`./${SETUP_ROUTES}`, dayBefore(EXPIRES_ON), isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+    expect(classifyQuarantinedGateFailure('./apps/api//test/setup-routes.test.ts', dayAfter(EXPIRES_ON), isProxy)).toEqual({
+      outcome: 'expired',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
   });
 });
