@@ -127,6 +127,7 @@ export * from "./RepositoryFactsAdapter.adapter.js";
 export * from "./ResolvePhysicalPath.helper.js";
 export * from "./ReviewAssessmentAdapter.adapter.js";
 export * from "./ReviewRequestAdapter.adapter.js";
+export * from "./RunHealthLogAdapter.adapter.js";
 export * from "./RunnerForAttemptAdapter.adapter.js";
 export * from "./RunnerSelectorAdapter.adapter.js";
 export * from "./SandboxRunnerAdapter.adapter.js";
