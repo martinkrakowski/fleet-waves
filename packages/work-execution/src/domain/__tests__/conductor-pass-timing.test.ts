@@ -46,7 +46,7 @@ describe('conductorPassTimingOf', () => {
   it('carries a valid remoteCallMs reading and omits a malformed one without failing the timing', () => {
     const timing = conductorPassTimingOf(2000, {
       'gate-poll': { ms: 1000, remoteCalls: 2, remoteCallMs: { sumMs: 900.4, p50Ms: 400.6, maxMs: 500.2 } },
-      collect: { ms: 100, remoteCalls: 1, remoteCallMs: { sumMs: -1, p50Ms: Number.NaN, maxMs: 'x' } as never },
+      collect: { ms: 100, remoteCalls: 1, remoteCallMs: { sumMs: -1, p50Ms: 1, maxMs: 'x' } as never },
     });
     expect(timing?.phases.find((p) => p.phase === 'gate-poll')?.remoteCallMs).toEqual({ sumMs: 900, p50Ms: 401, maxMs: 500 });
     expect('remoteCallMs' in (timing?.phases.find((p) => p.phase === 'collect') ?? {})).toBe(false);
@@ -146,16 +146,42 @@ describe('readConductorPassTiming', () => {
     ['a non-iterable phases field', { durationMs: 1, phases: 'nope' }],
     ['a sparse phases array', { durationMs: 1, phases: sparsePhases }],
     ['a wrong primitive (number phase)', { durationMs: 1, phases: [{ phase: 1, ms: 0, remoteCalls: 0 }] }],
-    ['a throwing getter', {
-      get durationMs(): number {
-        throw new Error('nope');
-      },
-      phases: [],
-    }],
     ['an array-like phases with a lying enormous length', { durationMs: 1, phases: Object.assign(Object.create(Array.prototype), { length: 2 ** 31 }) }],
     ['prototype-polluting keys', Object.assign(JSON.parse('{"durationMs":1,"phases":[{"phase":"decide","ms":0,"remoteCalls":0}]}'), {})],
   ])('refuses %s with null', (_name, value) => {
     expect(readConductorPassTiming(value)).toBeNull();
+  });
+
+  it('refuses a throwing getter with null without invoking it', () => {
+    let calls = 0;
+    const hostile = {
+      get durationMs(): number {
+        calls += 1;
+        throw new Error('nope');
+      },
+      phases: [],
+    };
+    expect(readConductorPassTiming(hostile)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('carries remoteCallMs on the decide phase', () => {
+    const timing = conductorPassTimingOf(100, { decide: { ms: 0, remoteCalls: 1, remoteCallMs: { sumMs: 2, p50Ms: 2, maxMs: 2 } } });
+    const decide = timing?.phases.find((p) => p.phase === 'decide');
+    expect(decide?.remoteCalls).toBe(1);
+    expect(decide?.remoteCallMs).toEqual({ sumMs: 2, p50Ms: 2, maxMs: 2 });
+  });
+
+  it('refuses a getter readings object with null without invoking it', () => {
+    let calls = 0;
+    const readings = {
+      get collect(): { ms: number; remoteCalls: number } {
+        calls += 1;
+        return { ms: 1, remoteCalls: 1 };
+      },
+    };
+    expect(conductorPassTimingOf(10, readings)).toBeNull();
+    expect(calls).toBe(0);
   });
 
   it('refuses a Proxy record with null, without invoking any getter', () => {
@@ -199,9 +225,9 @@ describe('readConductorPassTiming', () => {
     expect(readConductorPassTiming(stored)).toBeNull();
   });
 
-  it('drops a malformed remoteCallMs when building via conductorPassTimingOf, including a non-finite field', () => {
+  it('drops an over-cap remoteCallMs when building via conductorPassTimingOf', () => {
     const timing = conductorPassTimingOf(2000, {
-      'remote-probe': { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: Number.NaN, maxMs: 2 } },
+      'remote-probe': { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: 1.5e9, maxMs: 2 } },
     });
     expect(timing).not.toBeNull();
     expect('remoteCallMs' in (timing?.phases.find((p) => p.phase === 'remote-probe') ?? {})).toBe(false);
@@ -243,5 +269,11 @@ describe('the pass trace carries the timing', () => {
     expect(built.ok && 'timing' in built.record).toBe(false);
     const stored = { ...BASE, ...LIMITS, schemaVersion: 1, timing: bad };
     expect(readConductorPassTrace(stored)).toEqual({ ok: false, reason: 'malformed' });
+  });
+});
+
+describe('conductorPassTimingOf non-finite readings', () => {
+  it('refuses a non-finite remoteCallMs field with null (the snapshot refuses it before the build)', () => {
+    expect(conductorPassTimingOf(10, { collect: { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: Number.NaN, maxMs: 2 } } })).toBeNull();
   });
 });

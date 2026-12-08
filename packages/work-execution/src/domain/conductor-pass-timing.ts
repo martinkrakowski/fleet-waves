@@ -73,17 +73,27 @@ function roundedRemoteCallMs(value: RemoteCallDurationSummary): RemoteCallDurati
   return readRemoteCallMs({ sumMs: round(value.sumMs), p50Ms: round(value.p50Ms), maxMs: round(value.maxMs) });
 }
 
+interface PhaseReading {
+  readonly ms: number;
+  readonly remoteCalls: number;
+  readonly remoteCallMs?: RemoteCallDurationSummary;
+}
+
 /**
  * Builds the stored timing from raw per-phase readings: `decide` is the pass
  * time no other phase accounted for (never negative); every phase is present.
  */
 export function conductorPassTimingOf(
   durationMs: number,
-  readings: Readonly<
-    Partial<Record<ConductorPassPhase, { readonly ms: number; readonly remoteCalls: number; readonly remoteCallMs?: RemoteCallDurationSummary }>>
-  >,
+  readings: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>,
+  isProxy: IsProxy = () => false,
 ): ConductorPassTiming | null {
   try {
+    const snap = snapshotPlainData(readings, isProxy);
+    if (!snap.ok || !isPlainRecordObject(snap.value)) {
+      return null;
+    }
+    const snapped = snap.value as Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>;
     if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || !isCount(Math.round(durationMs))) {
       return null;
     }
@@ -95,7 +105,7 @@ export function conductorPassTimingOf(
         phases.push({ phase, ms: 0, remoteCalls: 0 });
         continue;
       }
-      const reading = readings[phase];
+      const reading = snapped[phase];
       const ms = reading === undefined ? 0 : Math.max(0, Math.round(reading.ms));
       const calls = reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls));
       if (!isCount(ms) || !isCount(calls)) {
@@ -105,11 +115,13 @@ export function conductorPassTimingOf(
       accounted += ms;
       phases.push({ phase, ms, remoteCalls: calls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
-    const decideReading = readings.decide;
+    const decideReading = snapped.decide;
+    const decideRemoteCallMs = decideReading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(decideReading.remoteCallMs);
     phases[0] = {
       phase: 'decide',
       ms: Math.max(0, total - accounted),
       remoteCalls: decideReading === undefined ? 0 : Math.max(0, Math.round(decideReading.remoteCalls)),
+      ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
     };
     return { durationMs: total, phases };
   } catch {
