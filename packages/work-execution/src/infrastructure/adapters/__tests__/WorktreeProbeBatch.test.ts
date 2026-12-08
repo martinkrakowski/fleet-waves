@@ -1,10 +1,5 @@
 // PF1: the batched worktree and host probes, over a real shell script and a real git worktree.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-
-// These tests spawn real `git` and `sh` subprocesses over real worktrees; under
-// the full parallel suite the 5s default can be exceeded on a loaded host, so
-// the file carries its own bound instead of failing as a flaky timeout.
-vi.setConfig({ testTimeout: 120_000 });
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

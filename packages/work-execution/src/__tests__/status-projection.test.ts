@@ -1,6 +1,30 @@
 // SB2a: the status event / snapshot entry / snapshot index readers. Every reader
 // refuses with a typed `{ ok: false, reason }` and never throws; the reason table
 // and the guard order are pinned here case by case.
+//
+// Break-test proofs: each rule below was disabled in status-projection.ts, this file
+// was run and the named tests failed, then the implementation was restored.
+// - guard step 1 (top-level null/undefined/string/boolean): all 30 'refuses top-level
+//   <case> as malformed without calling detector' tests (five functions, six cases).
+// - update-event revision floor: 'ignores a lower or equal revision event for an
+//   existing run', 'replaying a chunk onto its own result yields an identical snapshot
+//   index', 'increments indexRevision once per applied event and not for a no-op',
+//   'sets index updatedAtMs to the maximum applied recordedAtMs', 'sets entry updatedAtMs
+//   to the last applied event recordedAtMs', 'allows ignored duplicate when indexRevision
+//   is MAX_SAFE_INTEGER'.
+// - run-created tombstone floor: 'does not resurrect a removed run when its earlier
+//   events are replayed', 'replaying a chunk onto its own result ...', 'reduces chunks
+//   sequentially through baseIndex to the same result as one pass'.
+// - freshness precedence (revision-mismatch before clock-skew): 'checkStatusIndexFreshness
+//   enforces exact precedence when multiple stale conditions hold'.
+// - prototype-polluting key scan in reduceStatusEvents: 'reduceStatusEvents refuses
+//   __proto__ own key as hostile-input' and the three 'refuse an own <key> key anywhere
+//   as hostile-input' tests.
+// - revision-overflow check: 'refuses revision-overflow at MAX_SAFE_INTEGER without
+//   incrementing'.
+// - result size cap: 'refuses when result would exceed STATUS_INDEX_MAX_RUNS as too-large'.
+// - index updatedAtMs as max (not last event): 'sets index updatedAtMs to the maximum
+//   applied recordedAtMs'.
 import { types } from 'node:util';
 
 import { containsSecretShape } from '@fleet/shared';
