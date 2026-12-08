@@ -75,7 +75,10 @@ const LINE_FEED = 0x0a;
 const SEGMENT_MODE = 0o600;
 const READ_CHUNK_BYTES = 65_536;
 
-/** The most bytes one journal record, including its line feed, may occupy when read back by range. */
+/**
+ * The most bytes one journal record, including its line feed, may occupy. It bounds both
+ * `appendLine` (a larger record is refused before anything is opened) and `readSegmentRange`.
+ */
 export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 
 function errorCode(error: unknown): string | undefined {
@@ -170,6 +173,12 @@ function serializeEntry(entryObject: unknown, path: string): string {
 export async function appendLine(path: string, entryObject: unknown, options?: JournalSegmentOptions): Promise<void> {
   const fs = options?.fs ?? DEFAULT_FS;
   const payload = Buffer.from(`${serializeEntry(entryObject, path)}\n`, 'utf8');
+  if (payload.length > MAX_RECORD_BYTES) {
+    throw new JournalSegmentError('record-too-large', {
+      path,
+      message: `journal segment record of ${payload.length} bytes exceeds the ${MAX_RECORD_BYTES} byte record limit`,
+    });
+  }
   const flags =
     fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
   await withHandle(fs, path, flags, SEGMENT_MODE, false, async (handle) => {

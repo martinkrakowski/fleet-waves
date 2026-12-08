@@ -27,6 +27,9 @@ import {
   ProjectProbeRecordAdapter,
   ProjectProfileReadAdapter,
   RunnerForAttemptAdapter,
+  SeatCatalogAdapter,
+  SeatObservationRepositoryAdapter,
+  SeatTicketRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
   ExecutorForHost,
@@ -54,7 +57,12 @@ import {
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
 } from "@fleet/work-execution";
-import { requireValidInstallationModel, type FleetInstallation } from "@fleet/installation";
+import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
+import {
+  requireValidInstallationModel,
+  resolveSeatsPolicy,
+  type FleetInstallation,
+} from "@fleet/installation";
 import {
   CancelPreparedAttemptUseCase,
   CollectAttemptArtifactsUseCase,
@@ -71,7 +79,9 @@ import {
   PrepareBriefPackageUseCase,
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
+  PreviewSeatSelectionUseCase,
   ReadOwnerTodoUseCase,
+  ReadSeatCatalogUseCase,
   ProbeProjectUseCase,
   ReconcileAttemptUseCase,
   RegisterWorkOrderUseCase,
@@ -172,6 +182,10 @@ export interface WorkComposition {
   readonly resolveAttemptImplementerSeat?: AttemptImplementerSeatResolver;
   // GET /v1/todo: the owner's to-do read model (TD4)
   readOwnerTodo: ReadOwnerTodoUseCase;
+  // GET /v1/seats: the read-only seat catalogue, plan and rotation policy
+  readSeatCatalog: Pick<ReadSeatCatalogUseCase, "execute">;
+  // GET /v1/seats/next: the advisory seat preview; reads, never takes a ticket
+  previewSeatSelection: Pick<PreviewSeatSelectionUseCase, "execute">;
 }
 
 export interface WorkCompositionOptions {
@@ -379,6 +393,8 @@ function unconfiguredWorkComposition(): WorkComposition {
       throw new Error("Not implemented: AttemptImplementerSeatResolver");
     },
     readOwnerTodo: new ReadOwnerTodoUseCase(),
+    readSeatCatalog: new ReadSeatCatalogUseCase(),
+    previewSeatSelection: new PreviewSeatSelectionUseCase(),
   };
 }
 
@@ -488,6 +504,31 @@ export function createConfiguredWorkComposition(
   // VZ6: the pass list is a read-only GET; open the trace ring read-only so a
   // malformed ring is reported unreadable and never quarantined by a GET.
   const conductorPassTrace = new ConductorPassTraceAdapter({ stateDir, readOnly: true });
+  // The seat GETs only read: the ticket and observation stores are opened
+  // read-only so a malformed file is reported unreadable and never quarantined.
+  const seatCatalog = new SeatCatalogAdapter(installationModel);
+  const readOnlySeatTicketRepo = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlySeatObservationRepo = new SeatObservationRepositoryAdapter({
+    stateDir,
+    readOnly: true,
+  });
+  const seatsPolicy = resolveSeatsPolicy(installationModel?.policy);
+  const seatHosts = Object.entries(installationModel?.hosts ?? {}).flatMap(([name, host]) =>
+    host.runner === undefined
+      ? []
+      : [
+          {
+            name,
+            kind: host.runner.kind,
+            ...(host.runner.maxLanes !== undefined ? { maxLanes: host.runner.maxLanes } : {}),
+          },
+        ],
+  );
+  const seatCostClasses = new Map(
+    (installationModel?.seats ?? []).flatMap((seat) =>
+      seat.costClass === undefined ? [] : [[seat.id, seat.costClass] as const],
+    ),
+  );
   const briefAuthoring = new BriefAuthoringAdapter();
   // H9b2: workspace and artifact reads for an attempt recorded on a named
   // host run through that recorded host's executor (the recorded host is the
@@ -675,6 +716,23 @@ export function createConfiguredWorkComposition(
         crossContext?.ownerItemsRead,
         () => new Date().toISOString(),
       ),
+    }),
+    readSeatCatalog: new ReadSeatCatalogUseCase({ seatCatalog, seatsPolicy }),
+    // No attentionPort: a corrupt ticket store never raises an item on a GET.
+    previewSeatSelection: new PreviewSeatSelectionUseCase({
+      seatCatalog,
+      workOrderRepo: readOnlyWorkOrderRepo,
+      attemptRepo: readOnlyAttemptRepo,
+      seatTicketRepo: readOnlySeatTicketRepo,
+      seatObservationRepo: readOnlySeatObservationRepo,
+      executionJournal: readOnlyExecutionJournal,
+      hosts: seatHosts,
+      laneRunJournal,
+      seatsPolicy,
+      seatCostClasses,
+      sameModelFamily: (left, right) =>
+        isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
+      nowIso: () => new Date().toISOString(),
     }),
     prepareBriefPackage: new PrepareBriefPackageUseCase({
       briefAuthoring,

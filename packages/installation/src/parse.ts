@@ -2636,9 +2636,10 @@ function checkEscalationSeat(
   const chainSeatIds = new Set<string>(
     [...(chains?.reviewer ?? []), ...(chains?.['high-risk-reviewer'] ?? [])].map((step) => step.seatId),
   );
+  const normalise = (model: string): string => model.trim().toLowerCase();
   const equalsReviewer = (seats ?? []).some(
     (candidate) =>
-      candidate.model === seat.model &&
+      normalise(candidate.model) === normalise(seat.model) &&
       (candidate.roles.includes('reviewer') ||
         candidate.roles.includes('high-risk-reviewer') ||
         chainSeatIds.has(candidate.id)),

@@ -546,6 +546,24 @@
   },
   {
     "method": "GET",
+    "path": "/v1/seats",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/seats/next",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
     "path": "/v1/snapshots",
     "envelope": [
       "operationId",
