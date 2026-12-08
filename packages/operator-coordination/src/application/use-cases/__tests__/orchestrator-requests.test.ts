@@ -155,6 +155,10 @@ function setup(): {
   return { repo, clock, useCase: new OrchestratorRequestsUseCase({ requestRepo: repo, clock }) };
 }
 
+function useCaseOf(repo: FakeRequestRepo): OrchestratorRequestsUseCase {
+  return new OrchestratorRequestsUseCase({ requestRepo: repo, clock: makeClock() });
+}
+
 function revokedProxy(target: object): object {
   const { proxy, revoke } = Proxy.revocable(target, {});
   revoke();
@@ -213,6 +217,62 @@ describe('OrchestratorRequestsUseCase', () => {
       }
       expect(repeat.request.createdAtIso).toBe(NOW_ISO);
       expect(repo.saveCalls).toHaveLength(1);
+    });
+
+    it('answers exists from the stored record when a concurrent duplicate wins the save race', async () => {
+      const { repo } = setup();
+      await useCaseOf(repo).create(body(1), SESSION);
+      // Interleaving under an advancing clock: both callers read `missing`,
+      // the first writes, the loser's save is refused as immutable-field-changed
+      // because only its timestamps differ.
+      class RacyRepo extends FakeRequestRepo {
+        private preSaveLookup = true;
+        async get(requestId: string): Promise<GetOrchestratorRequestResult> {
+          if (this.preSaveLookup) {
+            this.preSaveLookup = false;
+            return { outcome: 'missing' };
+          }
+          return super.get(requestId);
+        }
+        async save(record: OrchestratorRequestRecord, expectedRevision: number): Promise<SaveOrchestratorRequestResult> {
+          this.saveCalls.push({ record, expectedRevision });
+          if (this.records.has(record.requestId)) {
+            return { outcome: 'refused', code: 'immutable-field-changed', requestId: record.requestId };
+          }
+          return super.save(record, expectedRevision);
+        }
+      }
+      const racy = new RacyRepo();
+      racy.seed(repo.records.get(ulid(1))!);
+      const repeat = await useCaseOf(racy).create(body(1), SESSION);
+      expect(repeat.outcome).toBe('exists');
+      if (repeat.outcome !== 'exists') {
+        return;
+      }
+      expect(repeat.request.createdAtIso).toBe(NOW_ISO);
+      expect(racy.saveCalls).toHaveLength(1);
+    });
+
+    it('still refuses when the save race reveals a record with a different payload or session', async () => {
+      const { repo } = setup();
+      await useCaseOf(repo).create(body(1), SESSION);
+      class RacyRepo extends FakeRequestRepo {
+        private preSaveLookup = true;
+        async get(requestId: string): Promise<GetOrchestratorRequestResult> {
+          if (this.preSaveLookup) {
+            this.preSaveLookup = false;
+            return { outcome: 'missing' };
+          }
+          return super.get(requestId);
+        }
+        async save(record: OrchestratorRequestRecord): Promise<SaveOrchestratorRequestResult> {
+          return { outcome: 'refused', code: 'immutable-field-changed', requestId: record.requestId };
+        }
+      }
+      const racy = new RacyRepo();
+      racy.seed(openRecord(1, {}, NOW_ISO)); // same id, different session
+      const result = await useCaseOf(racy).create(body(1), OTHER_SESSION);
+      expect(result).toMatchObject({ outcome: 'refused', code: 'immutable-field-changed' });
     });
 
     it('refuses the same requestId with a different kind, project, target or session', async () => {

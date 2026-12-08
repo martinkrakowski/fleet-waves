@@ -6,7 +6,9 @@
  * getter, a throwing or revoked Proxy) is a refusal, never an exception, and no
  * outcome echoes an input value. A create opens the request through the domain
  * (closed payload, secret scan, ULID, 30-minute expiry) and looks the id up
- * before it writes, so a repeat is `exists` regardless of the advancing clock.
+ * before it writes, so a repeat is `exists` regardless of the advancing clock;
+ * when a concurrent duplicate wins the save race the loser re-reads the stored
+ * record and answers from it rather than refusing on timestamps alone.
  * A cancel names the revision the caller read. A stored request grants nothing.
  * The clock is injected; a body never supplies "now".
  */
@@ -248,6 +250,16 @@ export class OrchestratorRequestsUseCase implements OrchestratorRequestsPort {
       case 'unchanged':
         return { outcome: 'exists', request: saved.request };
       case 'refused':
+        // A concurrent duplicate create can lose the save race: both callers
+        // read `missing`, the first writes, and this record — opened under a
+        // later clock — differs only in timestamps, so the repository refuses
+        // it as immutable-field-changed. Re-read the winner and answer from it.
+        if (saved.code === 'immutable-field-changed') {
+          const raced = await this.deps.requestRepo.get(record.requestId);
+          if (raced.outcome === 'found' && sameRequest(raced.request, record)) {
+            return { outcome: 'exists', request: raced.request };
+          }
+        }
         return { outcome: 'refused', code: saved.code, reason: 'orchestrator request save was refused' };
       default:
         return { outcome: 'unknown', code: saved.code, errorCode: saved.errorCode };
