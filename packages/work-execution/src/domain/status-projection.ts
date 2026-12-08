@@ -1,9 +1,11 @@
 /**
- * SB2a: the status-event and compact snapshot index types and their readers.
+ * SB2a/SB2b: the status-event and compact snapshot index types, their readers,
+ * the status-event reducer and the index freshness check.
  *
  * Untrusted input is decoded ONCE through `snapshotPlainData` with explicit
  * limits; every later read is ordinary property access on the frozen result.
- * Each reader refuses with a typed `{ ok: false, reason }` and never throws.
+ * Each reader, `reduceStatusEvents` and `checkStatusIndexFreshness` refuse with
+ * a typed `{ ok: false, reason }` and never throw.
  * Guard order (first match wins): top-level null/undefined/string/boolean,
  * snapshot, record shape, prototype-polluting keys, `version`, exact keys,
  * field and cross-field checks, secret shape.
@@ -122,6 +124,16 @@ const EVENT_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 256,
 });
 
+// One chunk of events: an array of at most STATUS_REDUCE_MAX_EVENTS_PER_CHUNK
+// records of at most 12 nodes each, so the node bound leaves headroom.
+const REDUCE_EVENTS_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 16,
+  maxArrayLength: STATUS_REDUCE_MAX_EVENTS_PER_CHUNK,
+  maxNodes: 16_384,
+  maxStringLength: 256,
+});
+
 // maxKeys equals STATUS_INDEX_MAX_RUNS, so a `runs` or `removedRevisions` record
 // over the run bound is refused by the snapshot itself as too-many-keys.
 const INDEX_LIMITS: PlainDataLimits = Object.freeze({
@@ -156,6 +168,7 @@ const ENTRY_KEYS: readonly string[] = [
   'stopMode',
   'prNumber',
 ];
+const FRESHNESS_INPUT_KEYS: readonly string[] = ['index', 'nowMs', 'maxAgeMs', 'expectedRevision'];
 const INDEX_KEYS: readonly string[] = [
   'version',
   'indexRevision',
@@ -231,12 +244,12 @@ function isSecretShaped(baseBranch: unknown): boolean {
   return typeof baseBranch === 'string' && containsSecretShape(baseBranch);
 }
 
-/** Guard steps 1-4: the one boundary decode, mapped to the outcome table. */
-function decodeRecord(
+/** Guard steps 1-2: top-level refusals, then the one snapshot mapped to the outcome table. */
+function snapshotOrFail(
   value: unknown,
   isProxy: IsProxy,
   limits: PlainDataLimits,
-): { readonly ok: true; readonly record: PlainRecord } | StatusFailure {
+): { readonly ok: true; readonly value: unknown } | StatusFailure {
   if (value === null || value === undefined || typeof value === 'string' || typeof value === 'boolean') {
     return fail('malformed');
   }
@@ -249,6 +262,19 @@ function decodeRecord(
         ? 'too-large'
         : 'hostile-input',
     );
+  }
+  return { ok: true, value: snapshot.value };
+}
+
+/** Guard steps 1-4: the one boundary decode of a record. */
+function decodeRecord(
+  value: unknown,
+  isProxy: IsProxy,
+  limits: PlainDataLimits,
+): { readonly ok: true; readonly record: PlainRecord } | StatusFailure {
+  const snapshot = snapshotOrFail(value, isProxy, limits);
+  if (!snapshot.ok) {
+    return snapshot;
   }
   if (!isRecord(snapshot.value)) {
     return fail('malformed');
@@ -413,4 +439,203 @@ export function readStatusSnapshotIndex(value: unknown, isProxy: IsProxy): Statu
       removedRevisions: Object.freeze(removed),
     }),
   };
+}
+
+const EMPTY_INDEX: StatusSnapshotIndex = Object.freeze({
+  version: STATUS_PROJECTION_VERSION,
+  indexRevision: 0,
+  updatedAtMs: 0,
+  runs: Object.freeze({}),
+  removedRevisions: Object.freeze({}),
+});
+
+const UPDATED_FIELD = {
+  'state-changed': 'state',
+  'round-updated': 'round',
+  'base-branch-updated': 'baseBranch',
+  'stop-requested': 'stopMode',
+  'pr-updated': 'prNumber',
+} as const;
+
+type Decision = StatusSnapshotEntry | 'remove' | 'ignore' | 'unknown-run';
+
+/**
+ * The revision floor of a run is its entry revision, else its tombstone, else 0;
+ * an event applies only above it. `current` and `tombstone` are the run's entry
+ * and removal revision, if any.
+ */
+function decide(
+  event: StatusEventRecord,
+  current: StatusSnapshotEntry | undefined,
+  tombstone: number | undefined,
+): Decision {
+  if (event.kind === 'run-created') {
+    if (current !== undefined || (tombstone !== undefined && event.revision <= tombstone)) {
+      return 'ignore';
+    }
+    return Object.freeze({
+      runId: event.runId,
+      revision: event.revision,
+      updatedAtMs: event.recordedAtMs,
+      state: event.state as LaneRunStateValue,
+      round: event.round as number,
+      tier: event.tier as LaneRunTier,
+      baseBranch: event.baseBranch as BaseBranchValue,
+      stopMode: null,
+      prNumber: null,
+    });
+  }
+  if (event.kind === 'run-removed') {
+    return current === undefined || event.revision <= current.revision ? 'ignore' : 'remove';
+  }
+  if (current === undefined) {
+    return tombstone === undefined ? 'unknown-run' : 'ignore';
+  }
+  if (event.revision <= current.revision) {
+    return 'ignore';
+  }
+  const field = UPDATED_FIELD[event.kind];
+  return Object.freeze({
+    ...current,
+    revision: event.revision,
+    updatedAtMs: event.recordedAtMs,
+    [field]: event[field],
+  } as StatusSnapshotEntry);
+}
+
+function applyEvents(base: StatusSnapshotIndex, events: readonly StatusEventRecord[]): StatusReduceResult {
+  const runs = new Map(Object.entries(base.runs));
+  const removed = new Map(Object.entries(base.removedRevisions));
+  let indexRevision = base.indexRevision;
+  let updatedAtMs = base.updatedAtMs;
+  let applied = 0;
+  let ignored = 0;
+  for (const event of events) {
+    const decision = decide(event, runs.get(event.runId), removed.get(event.runId));
+    if (decision === 'unknown-run') {
+      return fail('malformed');
+    }
+    if (decision === 'ignore') {
+      ignored += 1;
+      continue;
+    }
+    if (indexRevision === Number.MAX_SAFE_INTEGER) {
+      return fail('revision-overflow');
+    }
+    indexRevision += 1;
+    applied += 1;
+    updatedAtMs = Math.max(updatedAtMs, event.recordedAtMs);
+    if (decision === 'remove') {
+      runs.delete(event.runId);
+      removed.set(event.runId, event.revision);
+    } else {
+      runs.set(event.runId, decision);
+      removed.delete(event.runId);
+    }
+    if (runs.size > STATUS_INDEX_MAX_RUNS || removed.size > STATUS_INDEX_MAX_RUNS) {
+      return fail('too-large');
+    }
+  }
+  return {
+    ok: true,
+    value: Object.freeze({
+      version: STATUS_PROJECTION_VERSION,
+      indexRevision,
+      updatedAtMs,
+      runs: Object.freeze(Object.fromEntries(runs)),
+      removedRevisions: Object.freeze(Object.fromEntries(removed)),
+    }),
+    applied,
+    ignored,
+  };
+}
+
+/**
+ * Folds one chunk of at most STATUS_REDUCE_MAX_EVENTS_PER_CHUNK events onto `baseIndex`
+ * (or the empty index) in array order; callers with more events thread `baseIndex`
+ * through successive chunks. Refuses with a typed reason, never throws, and a
+ * refusal refuses the whole chunk. Cost is O(R + E), R <= STATUS_INDEX_MAX_RUNS.
+ */
+export function reduceStatusEvents(
+  events: unknown,
+  isProxy: IsProxy,
+  baseIndex?: unknown,
+): StatusReduceResult {
+  let base = EMPTY_INDEX;
+  if (baseIndex !== undefined) {
+    const read = readStatusSnapshotIndex(baseIndex, isProxy);
+    if (!read.ok) {
+      return read;
+    }
+    base = read.value;
+  }
+  const snapshot = snapshotOrFail(events, isProxy, REDUCE_EVENTS_LIMITS);
+  if (!snapshot.ok) {
+    return snapshot;
+  }
+  const list: unknown = snapshot.value;
+  if (!Array.isArray(list)) {
+    return fail('malformed');
+  }
+  if (hasPollutingKey(list)) {
+    return fail('hostile-input');
+  }
+  const parsed: StatusEventRecord[] = [];
+  for (const raw of list as readonly unknown[]) {
+    const read = readStatusEvent(raw, isProxy);
+    if (!read.ok) {
+      return read;
+    }
+    parsed.push(read.value);
+  }
+  return applyEvents(base, parsed);
+}
+
+function stale(
+  reason: 'invalid-index' | 'invalid-clock' | 'clock-skew' | 'revision-mismatch' | 'age-exceeded',
+  indexRevision: number | null,
+  indexAgeMs: number | null,
+): StatusIndexFreshnessResult {
+  return { ok: true, status: 'stale', reason, indexRevision, indexAgeMs };
+}
+
+/**
+ * Whether `input` (`{ index, nowMs, maxAgeMs, expectedRevision }`, `index` null when
+ * absent) holds a fresh index. Refuses a malformed or hostile `input` with a typed
+ * reason, never throws; a bad `index` is a stale result, not a refusal. Cost is O(R).
+ */
+export function checkStatusIndexFreshness(isProxy: IsProxy, input: unknown): StatusIndexFreshnessResult {
+  if (typeof isProxy !== 'function') {
+    return fail('missing-detector');
+  }
+  const decoded = decodeRecord(input, isProxy, INDEX_LIMITS);
+  if (!decoded.ok) {
+    return decoded;
+  }
+  if (!hasExactKeys(decoded.record, FRESHNESS_INPUT_KEYS)) {
+    return fail('malformed');
+  }
+  const { index, nowMs, maxAgeMs, expectedRevision } = decoded.record;
+  if (index === null) {
+    return { ok: true, status: 'missing', reason: 'missing', indexRevision: null, indexAgeMs: null };
+  }
+  const read = readStatusSnapshotIndex(index, isProxy);
+  if (!read.ok) {
+    return stale('invalid-index', null, null);
+  }
+  const { indexRevision, updatedAtMs } = read.value;
+  if (!isSafeIntAtLeast(nowMs, 0) || !isSafeIntAtLeast(maxAgeMs, 0) || !isSafeIntAtLeast(expectedRevision, 0)) {
+    return stale('invalid-clock', indexRevision, null);
+  }
+  if (nowMs < updatedAtMs) {
+    return stale('clock-skew', indexRevision, null);
+  }
+  const indexAgeMs = nowMs - updatedAtMs;
+  if (indexRevision !== expectedRevision) {
+    return stale('revision-mismatch', indexRevision, indexAgeMs);
+  }
+  if (indexAgeMs > maxAgeMs) {
+    return stale('age-exceeded', indexRevision, indexAgeMs);
+  }
+  return { ok: true, status: 'fresh', reason: 'fresh', indexRevision, indexAgeMs };
 }
