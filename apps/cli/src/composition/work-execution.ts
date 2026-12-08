@@ -53,6 +53,8 @@ import {
   LaneDiffCheckAdapter,
   LanePlanRepositoryAdapter,
   MergeRecordRepositoryAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
   LegacyTrainStateReadAdapter,
   ListMergeQueueUseCase,
   ListUnregisteredProjectsUseCase,
@@ -699,6 +701,10 @@ export function composeExecution(input: ComposeExecutionInput) {
   // WB5b: a completed merge saves its record (merge-records.json) beside the
   // other work-execution stores; without it `merge-pr` refuses.
   const mergeRecordRepository = new MergeRecordRepositoryAdapter({ stateDir });
+  // Fix prepare and dispatch only read the lane runs and their journal (a normalized collect refusal
+  // excuses an ended sibling), so both stores are opened read-only.
+  const laneRunRepo = new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
+  const laneRunJournal = new LaneRunJournalAdapter({ stateDir, readOnly: true });
   // PT1ca: an overlap-refused registration is kept in held-work-orders.json
   // (in memory without a stateDir) and listed by `work-order held`.
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });
@@ -852,6 +858,8 @@ export function composeExecution(input: ComposeExecutionInput) {
       computeDigest: sha256HexDigest,
       allowedSeats,
       processTreeTermination,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
       // SN2: the lane diff check for a clean strict-descendant head adoption
       // runs on the dispatching runner's recorded host.
       laneDiffCheckFor: (recorded) => {
@@ -914,7 +922,11 @@ export function composeExecution(input: ComposeExecutionInput) {
       spendLedger,
       isProxy: types.isProxy,
     }),
-    prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: attemptRepository }),
+    prepareFixAttempt: new PrepareFixAttemptUseCase({
+      attemptRepo: attemptRepository,
+      runRepo: laneRunRepo,
+      runJournal: laneRunJournal,
+    }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({
       attemptRepo: attemptRepository,
       journal: executionJournal,

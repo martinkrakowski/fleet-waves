@@ -26,6 +26,7 @@ export {
 export { Switch, type SwitchProps } from './Switch';
 export { Select, type SelectProps } from './Select';
 export { Textarea, type TextareaProps } from './Textarea';
+export { TextInput, type TextInputProps } from './TextInput';
 export { Accordion, type AccordionProps } from './Accordion';
 export { StatCard, type StatCardProps } from './StatCard';
 export {

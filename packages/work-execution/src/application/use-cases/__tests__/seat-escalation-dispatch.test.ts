@@ -61,6 +61,8 @@ const LEASE_UNTIL = '2026-10-27T10:05:00.000Z';
 const HOLDER = 'driver';
 const COMMIT_A = 'a'.repeat(40);
 const HEAD12_A = 'a'.repeat(12);
+const COMMIT_B = 'b'.repeat(40);
+const HEAD12_B = 'b'.repeat(12);
 const WORKTREE = '/tmp/opencode/wo-example-1/wt-example-1';
 const DEFAULT_PROSE = '# Task\n\nFix the acceptance problem.\n';
 const ESCALATION_SEAT = 'fx-2';
@@ -202,26 +204,6 @@ function collectedAttempt(): AttemptRecord {
     stopReason: 'none',
     createdAtIso: NOW,
     updatedAtIso: NOW,
-  };
-}
-
-/** A collected fix attempt of the run (`fixNumber` 1 or 2) on fix seat `seatIndex`, its head the same commit. */
-function collectedFixAttempt(fixNumber: 1 | 2, seatIndex: 0 | 1): AttemptRecord {
-  return {
-    ...collectedAttempt(),
-    id: ATTEMPT_IDS[fixNumber] as string,
-    kind: 'fix',
-    fixNumber,
-    priorAttemptId: ATTEMPT_IDS[fixNumber - 1] as string,
-    seatSelection: {
-      role: 'fix',
-      seatIndex,
-      seatId: seatIndex === 0 ? 'fx-1' : 'fx-2',
-      model: seatIndex === 0 ? 'fix-model-1' : 'fix-model-2',
-      tool: 'opencode',
-      variant: null,
-      agent: null,
-    },
   };
 }
 
@@ -739,22 +721,45 @@ describe('AdvanceLaneRunUseCase: a failed escalation round is final (R7b2a)', ()
   });
 
   it('re-parks finally after failed escalation round and refuses second escalation (review-failed)', async () => {
-    const harness = await makeHarness(
-      runRecord({ round: 2, attemptIds: ATTEMPT_IDS, cursors: { 'first-pass': 0, fix: 1, review: null } }),
-      [collectedAttempt(), collectedFixAttempt(1, 0), collectedFixAttempt(2, 1)],
-    );
-    // The escalation attempt was collected and its code review failed at the last round.
-    await appendReviewFailure(harness);
-    await conduct(harness, 'fixing', 'escalation-seat');
+    const harness = await parkedAtRoundTwo();
+    const attemptId = await escalateAndPrepare(harness);
+    await admit(harness, attemptId);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'dispatch', reasonCode: 'dispatch-started' });
+
+    // The escalation attempt ran and was collected at a new head commit.
+    const dispatched = (await harness.attemptRepo.findAttemptById(attemptId)) as AttemptRecord;
+    const escalated = collectedAttempt();
+    await harness.attemptRepo.saveAttempt({
+      ...dispatched,
+      state: 'collected',
+      revision: (dispatched.revision ?? 0) + 1,
+      updatedAtIso: LATER,
+      completionReceipt: { ...(escalated.completionReceipt as NonNullable<AttemptRecord['completionReceipt']>), attemptId },
+      artifacts: { ...(escalated.artifacts as NonNullable<AttemptRecord['artifacts']>), headCommit: COMMIT_B, commitsSinceBase: [COMMIT_B] },
+    });
+
+    // Its round-2 code review failed.
+    const key = stepKey('code-review', 2, 0, null, HEAD12_B);
+    expect(
+      (await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, 'review-' + harness.deps.newUlid(), NOW))).outcome,
+    ).toBe('appended');
+    expect(
+      (
+        await harness.runJournal.append(
+          laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', 'review-failed' as LaneRunResultReasonCode, NOW, null),
+        )
+      ).outcome,
+    ).toBe('appended');
     await conduct(harness, 'code-review');
 
+    // The failed escalated round is final: no second escalation, no further fix.
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null });
-    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.fixRequests).toHaveLength(1);
+    expect((await harness.runRepo.get(RUN_ID))?.seatEscalation).toBeNull();
 
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
     expect(await fixingEscalationConducts(harness)).toHaveLength(1);
-    expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('blocker-after-round-2');
-    expect((await harness.runRepo.get(RUN_ID))?.seatEscalation ?? null).toBeNull();
+    expect(await resultsOf(harness, 'park-escalated')).toHaveLength(1);
   });
 
   it('does not journal the once-per-run marker when the decision cannot be saved on the record', async () => {

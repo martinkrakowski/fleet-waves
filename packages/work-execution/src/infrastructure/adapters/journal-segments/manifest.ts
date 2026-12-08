@@ -63,6 +63,8 @@ export interface DurableFileFs {
   readonly rename: (from: string, to: string) => Promise<void>;
   readonly unlink: (path: string) => Promise<void>;
   readonly link: (existing: string, created: string) => Promise<void>;
+  /** Lists the directory for the sweep of leftover `.prior` links; defaults to `fsPromises.readdir`. */
+  readonly readdir?: (path: string) => Promise<string[]>;
   readonly lstat: (path: string) => Promise<{ isSymbolicLink(): boolean }>;
   readonly constants: JournalSegmentFs['constants'] & Pick<typeof fsConstants, 'O_EXCL'>;
 }
@@ -312,7 +314,10 @@ export async function readManifest(manifestPath: string, fsDeps?: Partial<Durabl
  * Raised when a write failed after the rename and the prior target could not be put back. It is
  * the one outcome where the target may hold the new content although the write was rejected, so
  * it is a distinct error rather than the original failure. `backupPath` still names the prior file
- * when one existed.
+ * while that backup link exists; it is `undefined` when no backup existed or when the link was
+ * already renamed back over the target and only the directory `fsync` after that rename failed.
+ * No other failure of `writeFileDurably` means this: once the new target is durable, cleanup of
+ * backup links is best-effort and never rejects the write.
  */
 export class DurableWriteNotRestoredError extends Error {
   readonly targetPath: string;
@@ -334,15 +339,42 @@ export class DurableWriteNotRestoredError extends Error {
  * Put the prior target back after a post-rename failure. The prior file is kept alive by a hard
  * link made before the rename, so restoring needs no read of its content (an unreadable file
  * restores like any other): the backup link is renamed over the target, or an absent target is
- * unlinked again.
+ * unlinked again. `state.backupPath` is cleared as soon as the rename consumed the link, so a later
+ * `fsyncDirectory` failure never reports a path that no longer exists.
  */
-async function restorePrior(fs: DurableFileFs, targetPath: string, backupPath: string | undefined): Promise<void> {
-  if (backupPath === undefined) {
+async function restorePrior(fs: DurableFileFs, targetPath: string, state: { backupPath: string | undefined }): Promise<void> {
+  if (state.backupPath === undefined) {
     await fs.unlink(targetPath);
   } else {
-    await fs.rename(backupPath, targetPath);
+    await fs.rename(state.backupPath, targetPath);
+    state.backupPath = undefined;
   }
   await fsyncDirectory(dirname(targetPath), { fs: { open: fs.open, lstat: fs.lstat, constants: fs.constants } });
+}
+
+/**
+ * Remove leftover `.<name>.<pid>.<uuid>.prior` links of earlier crashed writes. Runs only after the
+ * new target is durable, so it is best-effort: a failure to list or unlink must not reject a write
+ * that already took effect, and a link that vanished meanwhile is not a failure either.
+ */
+async function sweepPriorLinks(fs: DurableFileFs, directory: string, targetPath: string): Promise<void> {
+  const escaped = basename(targetPath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const backupName = new RegExp(`^\\.${escaped}\\.\\d+\\.[0-9a-fA-F-]+\\.prior$`);
+  let names: string[];
+  try {
+    names = await (fs.readdir ?? ((path: string) => fsPromises.readdir(path)))(directory);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (backupName.test(name)) {
+      try {
+        await fs.unlink(join(directory, name));
+      } catch {
+        // best-effort: the new target is already durable
+      }
+    }
+  }
 }
 
 /**
@@ -368,7 +400,8 @@ async function linkBackup(fs: DurableFileFs, targetPath: string, backupPath: str
  * (the write is refused when the target cannot be pinned) and removes the temp file. A failure
  * after the rename restores the pinned prior target by renaming the link back, then rethrows the
  * original error; if that restoration itself fails, `DurableWriteNotRestoredError` is thrown
- * instead and the backup link is left in place. One writer per directory is assumed: the caller
+ * instead and the backup link is left in place. After the target is durable, the backup link and any
+ * leftover `.prior` links of earlier crashes are removed best-effort. One writer per directory is assumed: the caller
  * serialises writes, since a restore would otherwise overwrite a concurrent writer's newer target.
  */
 export async function writeFileDurably(targetPath: string, text: string, fsDeps?: Partial<DurableFileFs>): Promise<void> {
@@ -410,10 +443,11 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
       await handle.close().catch(() => undefined);
     }
     if (renamed) {
+      const state = { backupPath: backedUp ? backupPath : undefined };
       try {
-        await restorePrior(fs, targetPath, backedUp ? backupPath : undefined);
+        await restorePrior(fs, targetPath, state);
       } catch (restoreError: unknown) {
-        throw new DurableWriteNotRestoredError(targetPath, backedUp ? backupPath : undefined, error, restoreError);
+        throw new DurableWriteNotRestoredError(targetPath, state.backupPath, error, restoreError);
       }
     } else {
       await fs.unlink(tempPath).catch(() => undefined);
@@ -426,6 +460,7 @@ export async function writeFileDurably(targetPath: string, text: string, fsDeps?
   if (backedUp) {
     await fs.unlink(backupPath).catch(() => undefined);
   }
+  await sweepPriorLinks(fs, directory, targetPath);
 }
 
 /** Validate then durably write `MANIFEST.json`. An invalid manifest is refused before any I/O. */

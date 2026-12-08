@@ -24,10 +24,60 @@ import type {
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
 } from '../ports/in/PrepareFixAttemptPort.in-port.js';
+import { laneRunAttemptCollectRefusalNormalized } from '../../domain/lane-run-step-facts.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 
 export interface PrepareFixAttemptDependencies {
   readonly attemptRepo: AttemptRepositoryPort;
+  /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
+  readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
+}
+
+export interface FixPriorLaneRunReads {
+  readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
+}
+
+/**
+ * True only when the run holding `attemptId` journalled a normalized collect refusal as that attempt's
+ * latest final collect result. Any missing port, missing run, malformed read or thrown error is false,
+ * so the ended sibling stays a blocker.
+ */
+async function isEndedSiblingNormalized(
+  attemptId: string,
+  workOrderId: string,
+  laneRun: FixPriorLaneRunReads | undefined,
+): Promise<boolean> {
+  const runRepo = laneRun?.runRepo;
+  const runJournal = laneRun?.runJournal;
+  if (runRepo === undefined || runJournal === undefined) {
+    return false;
+  }
+  try {
+    const runs = await runRepo.list();
+    if (!Array.isArray(runs)) {
+      return false;
+    }
+    const run = runs.find(
+      (candidate) =>
+        candidate.workOrderId === workOrderId &&
+        Array.isArray(candidate.attemptIds) &&
+        candidate.attemptIds.includes(attemptId),
+    );
+    if (run === undefined) {
+      return false;
+    }
+    const entries = await runJournal.listForRun(run.runId);
+    if (!Array.isArray(entries)) {
+      return false;
+    }
+    return laneRunAttemptCollectRefusalNormalized(entries, run.runId, attemptId);
+  } catch {
+    return false;
+  }
 }
 
 export interface FixPriorCheckResult {
@@ -43,6 +93,7 @@ export interface FixPriorCheckResult {
 export async function checkFixPriorSettled(
   attemptRepo: AttemptRepositoryPort,
   fix: { readonly fixAttemptId: string; readonly workOrderId: string; readonly priorAttemptId: string | null },
+  laneRun?: FixPriorLaneRunReads,
 ): Promise<FixPriorCheckResult> {
   if (!fix.priorAttemptId || fix.priorAttemptId.trim().length === 0) {
     return { prior: null, refusal: 'Prior attempt not found for work order' };
@@ -59,12 +110,17 @@ export async function checkFixPriorSettled(
     };
   }
   const siblings = await attemptRepo.listAttemptsByWorkOrder(fix.workOrderId);
-  const blocker = siblings.find(
-    (a) =>
-      a.id !== fix.fixAttemptId &&
-      a.id !== prior.id &&
-      !FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state),
-  );
+  let blocker: AttemptRecord | undefined;
+  for (const a of siblings) {
+    if (a.id === fix.fixAttemptId || a.id === prior.id || FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state)) {
+      continue;
+    }
+    if (a.state === 'ended' && (await isEndedSiblingNormalized(a.id, fix.workOrderId, laneRun))) {
+      continue;
+    }
+    blocker = a;
+    break;
+  }
   if (blocker) {
     const blockerLabel = attemptStateLabel(blocker.state);
     return {
@@ -116,11 +172,15 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       return { outcome: 'refused', reason: 'briefDigest and briefPackagePath must be non-empty strings' };
     }
 
-    const check = await checkFixPriorSettled(this.deps.attemptRepo, {
-      fixAttemptId: request.fixAttemptId,
-      workOrderId: request.workOrderId,
-      priorAttemptId: request.priorAttemptId,
-    });
+    const check = await checkFixPriorSettled(
+      this.deps.attemptRepo,
+      {
+        fixAttemptId: request.fixAttemptId,
+        workOrderId: request.workOrderId,
+        priorAttemptId: request.priorAttemptId,
+      },
+      { runRepo: this.deps.runRepo, runJournal: this.deps.runJournal },
+    );
     if (check.refusal !== null || check.prior === null) {
       return { outcome: 'refused', reason: check.refusal ?? 'Prior attempt not found for work order' };
     }

@@ -84,6 +84,7 @@ function renderSidebar(
   const operationsCard = () => (
     <LiveOperationsCard
       data={data}
+      attempt={data.view === "found" ? data.attempt : null}
       hints={cliHints(data)}
       isOffline={offline}
       onCopied={onCopied}
@@ -119,6 +120,7 @@ function renderSidebar(
           />
           <LiveOperationsCard
             data={data}
+            attempt={data.attempt}
             hints={cliHints(data)}
             isOffline={offline}
             onCopied={onCopied}
@@ -247,6 +249,7 @@ function renderRecord(
         </Banner>
           <LiveOperationsCard
             data={data}
+            attempt={null}
             hints={cliHints(data)}
             isOffline={isAttemptOffline(data)}
             onCopied={onCopied}
