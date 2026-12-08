@@ -57,6 +57,7 @@ import {
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
 } from "@fleet/work-execution";
+import { types } from "node:util";
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
   requireValidInstallationModel,
@@ -81,7 +82,9 @@ import {
   PreparePullRequestFeedbackFixUseCase,
   PreviewSeatSelectionUseCase,
   ReadOwnerTodoUseCase,
+  ReadSeatAssignmentsUseCase,
   ReadSeatCatalogUseCase,
+  RecordSeatObservationUseCase,
   ProbeProjectUseCase,
   ReconcileAttemptUseCase,
   RegisterWorkOrderUseCase,
@@ -98,6 +101,7 @@ import {
 import { ProbeLimiter } from "./probe-limiter";
 import { withPendingFixLimit } from "./pending-fix-guard";
 import { composePullRequestFeedbackFix } from "./pr-feedback-fix";
+import { newUlid } from "./ulid";
 import { withRunActiveRefusal, type GuardedCancelPreparedResult } from "./cancel-prepared-guard";
 import { withRunOwnedStopRefusal, type GuardedStopAttemptResult } from "./stop-attempt-guard";
 
@@ -186,6 +190,10 @@ export interface WorkComposition {
   readSeatCatalog: Pick<ReadSeatCatalogUseCase, "execute">;
   // GET /v1/seats/next: the advisory seat preview; reads, never takes a ticket
   previewSeatSelection: Pick<PreviewSeatSelectionUseCase, "execute">;
+  // POST /v1/seats/observations: the external seat observation write (SR7-r3b)
+  recordSeatObservation: Pick<RecordSeatObservationUseCase, "execute">;
+  // GET /v1/work-orders/:id/seats: the read-only seat-assignment read (SR7-r3b)
+  readSeatAssignments: Pick<ReadSeatAssignmentsUseCase, "execute">;
 }
 
 export interface WorkCompositionOptions {
@@ -395,6 +403,14 @@ function unconfiguredWorkComposition(): WorkComposition {
     readOwnerTodo: new ReadOwnerTodoUseCase(),
     readSeatCatalog: new ReadSeatCatalogUseCase(),
     previewSeatSelection: new PreviewSeatSelectionUseCase(),
+    // Unconfigured, the observation write throws Not implemented (501): an
+    // API without a runtime never records a seat observation.
+    recordSeatObservation: {
+      execute: async () => {
+        throw new Error("Not implemented: RecordSeatObservationUseCase");
+      },
+    },
+    readSeatAssignments: new ReadSeatAssignmentsUseCase(),
   };
 }
 
@@ -513,6 +529,9 @@ export function createConfiguredWorkComposition(
     readOnly: true,
   });
   const seatsPolicy = resolveSeatsPolicy(installationModel?.policy);
+  const highRiskReviewerSeatIds = installationModel?.chains?.["high-risk-reviewer"]?.map(
+    (step) => step.seatId,
+  );
   const seatHosts = Object.entries(installationModel?.hosts ?? {}).flatMap(([name, host]) =>
     host.runner === undefined
       ? []
@@ -654,6 +673,27 @@ export function createConfiguredWorkComposition(
     executeForgeAction: executeAuthorizedForgeAction,
   });
 
+  // The seat observation write is durable only when the runtime was given a
+  // real state directory: in-memory state is disposable by definition, so an
+  // API without one keeps the use case unwired and every POST answers 501.
+  const recordSeatObservation = hasDurableStateDir
+    ? new RecordSeatObservationUseCase({
+        observations: new SeatObservationRepositoryAdapter({ stateDir: stateDir as string }),
+        attempts: readOnlyAttemptRepo,
+        isProxy: types.isProxy,
+        nowIso: () => new Date().toISOString(),
+        mintObservationId: () => newUlid(),
+        observationCooldownMinutes: seatsPolicy.observationCooldownMinutes,
+        runRepo: laneRunRepo,
+        runJournal: laneRunJournal,
+        ...(highRiskReviewerSeatIds !== undefined ? { highRiskReviewerSeatIds } : {}),
+      })
+    : {
+        execute: async () => {
+          throw new Error("Not implemented: RecordSeatObservationUseCase");
+        },
+      };
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -733,6 +773,22 @@ export function createConfiguredWorkComposition(
       sameModelFamily: (left, right) =>
         isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
       nowIso: () => new Date().toISOString(),
+    }),
+    recordSeatObservation,
+    // No attentionPort: the seat-assignment read never raises an item.
+    readSeatAssignments: new ReadSeatAssignmentsUseCase({
+      workOrderRepo: readOnlyWorkOrderRepo,
+      attemptRepo: readOnlyAttemptRepo,
+      seatCatalog,
+      seatTicketRepo: readOnlySeatTicketRepo,
+      seatObservationRepo: readOnlySeatObservationRepo,
+      executionJournal: readOnlyExecutionJournal,
+      laneRunJournal,
+      seatsPolicy,
+      isProxy: types.isProxy,
+      nowIso: () => new Date().toISOString(),
+      ...(seatHosts !== undefined ? { hosts: seatHosts } : {}),
+      ...(seatCostClasses !== undefined ? { seatCostClasses } : {}),
     }),
     prepareBriefPackage: new PrepareBriefPackageUseCase({
       briefAuthoring,
