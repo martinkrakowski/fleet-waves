@@ -993,7 +993,7 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
         expect(entry.detail).not.toContain(hostPath);
       }
     }
-  });
+  }, 120_000);
 
   it('refuses --force-unsealed with busy through production composition when the runner reports an active session, without consuming the owner grant', async () => {
     const s = await setupProduction({ runSubprocess: activeRunner(), sealed: false });

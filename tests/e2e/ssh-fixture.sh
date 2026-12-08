@@ -42,35 +42,55 @@ if [ "$cmd" = stop ]; then
   [ "$#" -ge 2 ] || usage
   d=$2
   # End any `ssh -N` or `ssh -f -N` port forwards opened through this fixture
-  # (RunnerTunnelAdapter passes no -f, ocm-run does): their argv names the
-  # alias `fleet-e2e` and this fixture's own ssh config (`-F`). The argv test
-  # and the signal are ONE operation: pkill matches the full argv against a
-  # pattern naming this fixture's config and signals what matched in the same
-  # call, so there is no shell-level window between a check and a kill in which
-  # a pid could exit and be reused by an unrelated process (a separate ps then
-  # kill would leave one). A pid whose argv no longer matches (for example one
-  # that exec'd something else) is never signaled. The pattern's `[s]sh` keeps
-  # it from matching a command line that merely carries the pattern.
-  # The signal is also restricted to this user (-U): the forwarders are always
-  # this user's own processes, so an unrelated process of another user that
-  # inherited a recycled pid is never a candidate. What is left is the
-  # scan-then-signal step inside pkill itself, a window of microseconds in
-  # which a candidate would also have to carry this fixture's unique config
-  # path in its argv; no shell-level check can narrow that further.
-  # TERM first, then a bounded wait, then KILL for anything that survives.
-  if command -v pkill >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
-    config_re=$(printf '%s' "$d/home/.ssh/config" | sed 's/[][\.*^$+?(){}|]/\\&/g')
-    forwarder_re="[s]sh.*( -F ${config_re}( .*)? -N .*fleet-e2e| -N( .*)? -F ${config_re} .*fleet-e2e)"
-    uid=$(id -u)
-    pkill -TERM -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
-    i=0
-    while [ "$i" -lt 20 ]; do
-      pgrep -U "$uid" -f -- "$forwarder_re" >/dev/null 2>&1 || break
-      sleep 0.1
-      i=$((i + 1))
+  # (RunnerTunnelAdapter passes no -f, ocm-run does): their argv carries this
+  # fixture's own ssh config path (`-F <dir>/home/.ssh/config`, forced by the
+  # `bin/ssh` wrapper). One `grep -z` over `/proc/*/cmdline` (NUL-separated
+  # argv) matches the exact config path as one whole argument: no pattern
+  # match on the command line and no `pkill -f`. The path reaches grep on
+  # stdin, never in its argv, so the scan cannot match itself. Only this
+  # user's processes are candidates (the `Uid:` line of `/proc/<pid>/status`).
+  # An unreadable entry (the process exited mid-scan, or no `/proc` at all) is
+  # skipped quietly. Each signal follows the argv match of that same scan,
+  # and the KILL pass scans again, so a pid that exited and was reused, or
+  # that exec'd another binary after the TERM, is never signaled
+  # (fail-closed). The shell-level gap between a match and its signal cannot
+  # be narrowed further.
+  # TERM first, then a bounded wait (2 s), then KILL for anything that survives.
+  uid=$(id -u)
+  config_path="$d/home/.ssh/config"
+  proc_uid() {
+    { while read -r key value _; do
+        if [ "$key" = 'Uid:' ]; then
+          echo "$value"
+          break
+        fi
+      done < "/proc/$1/status"; } 2>/dev/null
+  }
+  # scan_forwarders [SIGNAL]: signals every matching pid when SIGNAL is given;
+  # returns 0 when at least one matched, 1 when none did.
+  scan_forwarders() {
+    signal=${1:-}
+    found=1
+    files=$(printf '%s\n' "$config_path" | LC_ALL=C grep -alzxF -f - /proc/[0-9]*/cmdline 2>/dev/null)
+    for file in $files; do
+      pid=${file#/proc/}
+      pid=${pid%/cmdline}
+      [ "$pid" = "$$" ] && continue
+      [ "$(proc_uid "$pid")" = "$uid" ] || continue
+      found=0
+      if [ -n "$signal" ]; then
+        kill "-$signal" "$pid" 2>/dev/null || true
+      fi
     done
-    pkill -KILL -U "$uid" -f -- "$forwarder_re" 2>/dev/null || true
-  fi
+    return "$found"
+  }
+  scan_forwarders TERM || true
+  i=0
+  while [ "$i" -lt 20 ] && scan_forwarders; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  scan_forwarders KILL || true
   pidfile="$d/sshd.pid"
   if [ -f "$pidfile" ]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
