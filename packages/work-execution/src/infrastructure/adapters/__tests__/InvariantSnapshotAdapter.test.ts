@@ -201,15 +201,17 @@ describe('InvariantSnapshotAdapter probes', () => {
         passTimings: reader([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]),
         seatChains: reader([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]),
         worktreeGc: reader({ state: 'enabled' }),
+        activeRunsBacklog: reader({ activeRuns: 0, lastActiveRunAtIso: '2026-12-02T10:00:00.000Z', parked: 1, held: 0, queued: 2 }),
       },
     });
     const snap = await read(adapter, 5000);
+    expect(snap.activeRunsBacklog).toEqual({ activeRuns: 0, lastActiveRunAtIso: '2026-12-02T10:00:00.000Z', parked: 1, held: 0, queued: 2 });
     expect(snap.passTimings).toEqual([{ durationMs: 1000, slowestPhase: 'collect', slowestPhaseCalls: 1 }]);
     expect(snap.creditBalance).toEqual({ usd: 12 });
     expect(snap.haltMarker).toEqual({ state: 'clear' });
     expect(snap.seatChains).toEqual([{ role: 'fix', steps: 1, usable: 1, unavailable: [] }]);
     expect(snap.worktreeGc).toEqual({ state: 'enabled' });
-    expect(seen).toHaveLength(8);
+    expect(seen).toHaveLength(9);
     expect(seen.every((ms) => ms > 0 && ms <= 5000)).toBe(true);
   });
 
@@ -227,6 +229,50 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.creditBalance).toEqual(UNAVAILABLE);
     expect(snap.seatStats).toEqual(UNAVAILABLE);
     expect(snap.haltMarker).toEqual(UNAVAILABLE);
+  });
+
+  it('forwards the activeRunsBacklog reader answer under its own key with the remaining budget', async () => {
+    const seen: number[] = [];
+    const answer = { activeRuns: 3, lastActiveRunAtIso: null, parked: 0, held: 1, queued: 0 };
+    const { adapter } = build({
+      readers: {
+        activeRunsBacklog: async (ms) => {
+          seen.push(ms);
+          return answer;
+        },
+      },
+    });
+    const snap = await read(adapter, 4000);
+    expect(snap.activeRunsBacklog).toEqual(answer);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(0);
+    expect(seen[0]).toBeLessThanOrEqual(4000);
+  });
+
+  it('is { unavailable: true } for activeRunsBacklog when no reader is configured', async () => {
+    const snap = await read(build({ readers: { haltMarker: async () => ({ state: 'clear' }) } }).adapter);
+    expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
+    expect(snap.haltMarker).toEqual({ state: 'clear' });
+  });
+
+  it('is { unavailable: true } for activeRunsBacklog when its reader hangs past the deadline, throws or rejects', async () => {
+    const hang = build({ readers: { activeRunsBacklog: () => new Promise(() => undefined) } });
+    expect((await read(hang.adapter, 30)).activeRunsBacklog).toEqual(UNAVAILABLE);
+    const throws = build({
+      readers: {
+        activeRunsBacklog: () => {
+          throw new Error('boom');
+        },
+      },
+    });
+    expect((await read(throws.adapter)).activeRunsBacklog).toEqual(UNAVAILABLE);
+    const rejects = build({ readers: { activeRunsBacklog: () => Promise.reject(new Error('boom')) } });
+    expect((await read(rejects.adapter)).activeRunsBacklog).toEqual(UNAVAILABLE);
+  });
+
+  it('rejects a non-function activeRunsBacklog reader as an unavailable adapter', async () => {
+    const { adapter } = build({ readers: { activeRunsBacklog: 'x' as never } });
+    expect(await adapter.read(1000)).toEqual({ ok: false, reason: 'unavailable' });
   });
 });
 
@@ -342,6 +388,8 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const { adapter, executor } = build();
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
+      expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
+      expect(Object.keys(snap)).toHaveLength(14);
       expect(executor.calls).toHaveLength(0);
     }
   });

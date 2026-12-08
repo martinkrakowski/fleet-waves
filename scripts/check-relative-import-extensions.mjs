@@ -47,7 +47,12 @@ const EXCLUDED = new Map([
   ],
 ]);
 // Workspaces always checked, besides every `packages/*` workspace.
-const CHECKED_APPS = new Set(["apps/cli", "apps/api", "apps/mcp"]);
+const CHECKED_APPS = new Set([
+  "apps/cli",
+  "apps/api",
+  "apps/mcp",
+  "apps/hostd",
+]);
 const HELP = `Usage: node ${NAME}.mjs [--root <dir>]
 Checks every CHECKED workspace's TypeScript source for relative imports
 missing an explicit file extension (plain Node ESM resolution). CHECKED is

@@ -122,7 +122,7 @@ export function reviewFactsOf(
     state === 'brief-check' || state === 'code-review'
       ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12)
       : state === 'awaiting-premerge' || state === 'merging'
-        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords)
+        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
         : { ok: false };
   return { reviewSeat, briefCheck, codeReview, preMergeReview };
 }
@@ -1977,6 +1977,18 @@ async function fixRenderHandoverStep(
   return { status: 'ok', value: { briefText: brief.text, numberedFixes: brief.numberedFixes } };
 }
 
+/**
+ * The findings the handover renders: the receipts' when there are any, else (escalation round only)
+ * the park's bounded findings, so an escalated park prepares cleanly instead of refusing
+ * `prepare-nothing-to-fix`.
+ */
+function receiptOrParkFindingsOf(
+  shared: FixPrepareShared,
+  receiptFindings: readonly HandoverFinding[],
+): readonly HandoverFinding[] {
+  return receiptFindings.length > 0 ? receiptFindings : escalationParkFindingsOf(shared);
+}
+
 /** The inputs of the dispatch step. */
 interface FixDispatchInput {
   readonly prior: AttemptRecord;
@@ -1984,6 +1996,38 @@ interface FixDispatchInput {
   readonly recordedHost: AttemptRunnerRecord;
   readonly briefText: string;
   readonly numberedFixes: readonly string[];
+}
+
+/** R7b: the configured escalation seat id when this fix round is the escalation round, else undefined. */
+function escalationSeatIdOf(shared: FixPrepareWired): string | undefined {
+  if (shared.gathered.facts.seatEscalated !== true) {
+    return undefined;
+  }
+  const seat = shared.ctx.deps.escalationSeat;
+  const configured = typeof seat === 'string' ? seat.trim() : '';
+  if (configured === '') {
+    return undefined;
+  }
+  // R7b2a: the seat the escalation decision recorded must still be the configured one.
+  const recorded = shared.record.seatEscalation?.seat;
+  return recorded === undefined || recorded === configured ? configured : undefined;
+}
+
+/**
+ * R7b2a: the park's bounded findings the escalation decision handed to the seat, as the renderer's
+ * findings. Empty unless this is the escalation round and the record carries them. Pure, O(findings).
+ */
+function escalationParkFindingsOf(shared: FixPrepareShared): readonly HandoverFinding[] {
+  if (shared.gathered.facts.seatEscalated !== true) {
+    return [];
+  }
+  return (shared.record.seatEscalation?.findings ?? []).map((finding) => ({
+    findingId: finding.findingId,
+    severity: finding.severity,
+    summary: finding.summary,
+    filePath: finding.filePath,
+    line: finding.line,
+  }));
 }
 
 /**
@@ -2028,6 +2072,13 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (briefRequest === null) {
     return refusePrepared('prepare-brief-request-incomplete');
   }
+  // R7b: the escalation round binds its fix attempt to the configured
+  // escalation seat. An escalated run whose seat is no longer configured never
+  // falls back to the round-robin seat.
+  const escalationSeatId = escalationSeatIdOf(shared);
+  if (shared.gathered.facts.seatEscalated === true && escalationSeatId === undefined) {
+    return refusePrepared('prepare-fix-refused');
+  }
   let briefResult: PrepareBriefPackageResult;
   try {
     briefResult = await shared.ports.prepareBrief.prepareBriefPackage(briefRequest);
@@ -2043,6 +2094,7 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     ...briefFixRequest,
     briefDigest: briefResult.prepared.briefDigest,
     briefPackagePath: briefResult.prepared.prosePath,
+    ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
   };
   let prepared: PrepareFixAttemptResult;
   try {
@@ -2140,7 +2192,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: [...review.value, ...gateFindings.value],
+    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value]),
     gatePredicates: gate.value,
     proofCommands: proof.value,
     originalBrief: original.value,

@@ -19,6 +19,7 @@ import {
   type DoctorLine,
   type DoctorProbes,
   type FreeTierAction,
+  type FreeTierDraft,
 } from "@fleet/onboarding";
 import {
   loadInstallation,
@@ -31,6 +32,7 @@ import {
   printDiff,
   printErrors,
   readInstallationState,
+  type InstallationState,
 } from "./hosts.js";
 import { formatDoctorLine, type CliIo } from "./index.js";
 import type { RecordSeatObservationPort } from "@fleet/work-execution";
@@ -140,85 +142,109 @@ type ParsedObserveArgs =
     }
   | { readonly ok: false; readonly error: string };
 
-/** Parse one `seats observe` invocation; every problem is a usage message. */
-function parseObserveArgs(tokens: readonly string[]): ParsedObserveArgs {
-  const values: {
-    seatId?: string;
-    outcome?: string;
-    attemptId?: string;
-    reviewRequestId?: string;
-    observationId?: string;
-    observedAt?: string;
-    dryRun: boolean;
-  } = { dryRun: false };
-  const set = (flag: string, value: string): string | null => {
-    if (flag === "seat") {
-      if (values.seatId !== undefined) return "seat";
-      values.seatId = value;
-      return null;
-    }
-    if (flag === "outcome") {
-      if (values.outcome !== undefined) return "outcome";
-      values.outcome = value;
-      return null;
-    }
-    if (flag === "attempt") {
-      if (values.attemptId !== undefined) return "attempt";
-      values.attemptId = value;
-      return null;
-    }
-    if (flag === "review-request") {
-      if (values.reviewRequestId !== undefined) return "review-request";
-      values.reviewRequestId = value;
-      return null;
-    }
-    if (flag === "observation-id") {
-      if (values.observationId !== undefined) return "observation-id";
-      values.observationId = value;
-      return null;
-    }
-    if (values.observedAt !== undefined) return "observed-at";
-    values.observedAt = value;
-    return null;
-  };
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (isHelpToken(token)) {
-      return { ok: true, help: true };
-    }
-    if (!token.startsWith("--") || token === "--") {
-      return { ok: false, error: `Unexpected argument: ${token}\n${OBSERVE_HELP}` };
-    }
-    const body = token.slice(2);
-    const separator = body.indexOf("=");
-    const flag = separator === -1 ? body : body.slice(0, separator);
-    const inlineValue = separator === -1 ? undefined : body.slice(separator + 1);
-    if (!(flag in OBSERVE_FLAGS)) {
-      return { ok: false, error: `Unknown seats observe option: --${flag}\n${OBSERVE_HELP}` };
-    }
-    if (!OBSERVE_FLAGS[flag]) {
-      if (inlineValue !== undefined) {
-        return { ok: false, error: `--${flag} takes no value\n${OBSERVE_HELP}` };
-      }
-      values.dryRun = true;
-      continue;
-    }
-    let value: string;
-    if (inlineValue !== undefined) {
-      value = inlineValue;
-    } else {
-      index += 1;
-      const next = tokens[index];
-      if (next === undefined || next.startsWith("--")) {
-        return { ok: false, error: `--${flag} requires a value\n${OBSERVE_HELP}` };
-      }
-      value = next;
-    }
-    const repeated = set(flag, value);
-    if (repeated !== null) {
-      return { ok: false, error: `--${repeated} was given twice\n${OBSERVE_HELP}` };
-    }
+/** The mutable accumulator the `observe` flag tokens fill in. */
+interface ObserveFlagValues {
+  seatId?: string;
+  outcome?: string;
+  attemptId?: string;
+  reviewRequestId?: string;
+  observationId?: string;
+  observedAt?: string;
+  dryRun: boolean;
+}
+
+/** Maps each value-taking `observe` flag to its field in `ObserveFlagValues`. */
+const OBSERVE_VALUE_KEYS: Readonly<
+  Record<string, keyof Omit<ObserveFlagValues, "dryRun">>
+> = {
+  seat: "seatId",
+  outcome: "outcome",
+  attempt: "attemptId",
+  "review-request": "reviewRequestId",
+  "observation-id": "observationId",
+  "observed-at": "observedAt",
+};
+
+/**
+ * Record one `--flag value` pair in the accumulator; the flag's own name
+ * when it was already given, `null` when the value was stored.
+ */
+function setObserveValue(
+  values: ObserveFlagValues,
+  flag: string,
+  value: string,
+): string | null {
+  // The lookup must be own-property only: a plain object would resolve an
+  // inherited name such as `toString` instead of leaving the flag unmapped,
+  // and an unmapped flag falls through to `observedAt` exactly as `set`
+  // always did.
+  const key = Object.hasOwn(OBSERVE_VALUE_KEYS, flag)
+    ? OBSERVE_VALUE_KEYS[flag]
+    : "observedAt";
+  if (values[key] !== undefined) {
+    return key === "observedAt" ? "observed-at" : flag;
   }
+  values[key] = value;
+  return null;
+}
+
+/** The outcome of parsing one `observe` token. */
+type ObserveFlagTokenResult =
+  | { readonly ok: true; readonly help?: true; readonly nextIndex: number }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Parse one `observe` token against the accumulator: `--help` (in any of
+ * its spellings), a positional or bare `--`, an unknown flag, `--flag=value`
+ * for a value flag, `--dry-run` (which takes no value), and a value taken
+ * from the next token. `nextIndex` is the last consumed token's index.
+ */
+function parseObserveFlagToken(
+  token: string,
+  tokens: readonly string[],
+  index: number,
+  values: ObserveFlagValues,
+): ObserveFlagTokenResult {
+  if (isHelpToken(token)) {
+    return { ok: true, help: true, nextIndex: index };
+  }
+  if (!token.startsWith("--") || token === "--") {
+    return { ok: false, error: `Unexpected argument: ${token}\n${OBSERVE_HELP}` };
+  }
+  const body = token.slice(2);
+  const separator = body.indexOf("=");
+  const flag = separator === -1 ? body : body.slice(0, separator);
+  const inlineValue = separator === -1 ? undefined : body.slice(separator + 1);
+  if (!(flag in OBSERVE_FLAGS)) {
+    return { ok: false, error: `Unknown seats observe option: --${flag}\n${OBSERVE_HELP}` };
+  }
+  if (!OBSERVE_FLAGS[flag]) {
+    if (inlineValue !== undefined) {
+      return { ok: false, error: `--${flag} takes no value\n${OBSERVE_HELP}` };
+    }
+    values.dryRun = true;
+    return { ok: true, nextIndex: index };
+  }
+  let value: string;
+  if (inlineValue !== undefined) {
+    value = inlineValue;
+  } else {
+    index += 1;
+    const next = tokens[index];
+    if (next === undefined || next.startsWith("--")) {
+      return { ok: false, error: `--${flag} requires a value\n${OBSERVE_HELP}` };
+    }
+    value = next;
+  }
+  const repeated = setObserveValue(values, flag, value);
+  if (repeated !== null) {
+    return { ok: false, error: `--${repeated} was given twice\n${OBSERVE_HELP}` };
+  }
+  return { ok: true, nextIndex: index };
+}
+
+/** Apply the `observe` required/mutually-exclusive rules to the accumulator. */
+function validateObserveValues(values: ObserveFlagValues): ParsedObserveArgs {
   if (values.seatId === undefined) {
     return { ok: false, error: `--seat is required\n${OBSERVE_HELP}` };
   }
@@ -248,6 +274,23 @@ function parseObserveArgs(tokens: readonly string[]): ParsedObserveArgs {
     ...(values.observedAt !== undefined ? { observedAt: values.observedAt } : {}),
     dryRun: values.dryRun,
   };
+}
+
+/** Parse one `seats observe` invocation; every problem is a usage message. */
+function parseObserveArgs(tokens: readonly string[]): ParsedObserveArgs {
+  const values: ObserveFlagValues = { dryRun: false };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const parsed = parseObserveFlagToken(token, tokens, index, values);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    if (parsed.help === true) {
+      return { ok: true, help: true };
+    }
+    index = parsed.nextIndex;
+  }
+  return validateObserveValues(values);
 }
 
 /** `seats observe`: record one observation through the execution stack (SR6). */
@@ -291,6 +334,56 @@ function isHelpToken(token: string): boolean {
   return token === "help" || token === "--help" || token === "-h";
 }
 
+/** The outcome of validating one `free-tier` positional token. */
+type FreeTierPositionalResult =
+  | { readonly ok: true; readonly action: FreeTierAction | "status" }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Validate one `free-tier` positional token against the action already
+ * given: a second positional is an unexpected argument, anything but
+ * `status`, `on` or `off` is an unknown action.
+ */
+function parseFreeTierAction(
+  token: string,
+  actionGiven: boolean,
+): FreeTierPositionalResult {
+  if (actionGiven) {
+    return {
+      ok: false,
+      error: `Unexpected argument: ${token}\n${SEATS_HELP}`,
+    };
+  }
+  if (token !== "status" && token !== "on" && token !== "off") {
+    return {
+      ok: false,
+      error: `Unknown free-tier action: ${token}\n${SEATS_HELP}`,
+    };
+  }
+  return { ok: true, action: token };
+}
+
+/** Validate one `free-tier` `--flag` token: `--yes` only, no inline value. */
+function parseFreeTierFlag(
+  token: string,
+): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+  const body = token.slice(2);
+  const separator = body.indexOf("=");
+  const flag = separator === -1 ? body : body.slice(0, separator);
+  const inlineValue =
+    separator === -1 ? undefined : body.slice(separator + 1);
+  if (flag !== "yes") {
+    return {
+      ok: false,
+      error: `Unknown seats free-tier option: --${flag}\n${SEATS_HELP}`,
+    };
+  }
+  if (inlineValue !== undefined) {
+    return { ok: false, error: `--yes takes no value\n${SEATS_HELP}` };
+  }
+  return { ok: true };
+}
+
 /** Parse one seats invocation; every problem is a usage message, never a guess. */
 function parseSeatsArgs(tokens: readonly string[]): ParsedSeatsArgs {
   if (tokens.some(isHelpToken)) {
@@ -307,35 +400,17 @@ function parseSeatsArgs(tokens: readonly string[]): ParsedSeatsArgs {
   let yes = false;
   for (const token of tokens.slice(1)) {
     if (!token.startsWith("--") || token === "--") {
-      if (actionGiven) {
-        return {
-          ok: false,
-          error: `Unexpected argument: ${token}\n${SEATS_HELP}`,
-        };
+      const positional = parseFreeTierAction(token, actionGiven);
+      if (!positional.ok) {
+        return positional;
       }
-      if (token !== "status" && token !== "on" && token !== "off") {
-        return {
-          ok: false,
-          error: `Unknown free-tier action: ${token}\n${SEATS_HELP}`,
-        };
-      }
-      action = token;
+      action = positional.action;
       actionGiven = true;
       continue;
     }
-    const body = token.slice(2);
-    const separator = body.indexOf("=");
-    const flag = separator === -1 ? body : body.slice(0, separator);
-    const inlineValue =
-      separator === -1 ? undefined : body.slice(separator + 1);
-    if (flag !== "yes") {
-      return {
-        ok: false,
-        error: `Unknown seats free-tier option: --${flag}\n${SEATS_HELP}`,
-      };
-    }
-    if (inlineValue !== undefined) {
-      return { ok: false, error: `--yes takes no value\n${SEATS_HELP}` };
+    const flag = parseFreeTierFlag(token);
+    if (!flag.ok) {
+      return flag;
     }
     yes = true;
   }
@@ -376,15 +451,20 @@ async function showFreeTierStatus(file: string, io: CliIo): Promise<number> {
   return 0;
 }
 
-/** `seats free-tier on|off`: draft, diff, confirm and compare-and-swap write. */
-async function changeFreeTier(
+/** Every state `readInstallationState` can report but a v2 file. */
+type NonV2InstallationState = Exclude<InstallationState, { status: "v2" }>;
+
+/**
+ * Handle every non-v2 installation state for `free-tier on|off`: the exit
+ * code and output when the state already settles the change. A v2 state
+ * never reaches this helper, so no exit code is outstanding on return.
+ */
+function handleNonV2FreeTierState(
   file: string,
+  state: NonV2InstallationState,
   action: FreeTierAction,
-  yes: boolean,
   io: CliIo,
-  options: SeatsCliOptions,
-): Promise<number> {
-  const state = await readInstallationState(file);
+): number {
   if (state.status === "unreadable") {
     io.stderr(`${file}: could not be read (${state.reason})\n`);
     return 1;
@@ -406,18 +486,28 @@ async function changeFreeTier(
     );
     return 0;
   }
-  if (state.status === "v1") {
-    if (action === "off") {
-      io.stderr(
-        "the installation file is schema version 1, which has no policy section; migrate to v2 before turning free seats off\n",
-      );
-      return 1;
-    }
-    io.stdout("free-tier is already on (schema version 1); nothing was written\n");
-    return 0;
+  if (action === "off") {
+    io.stderr(
+      "the installation file is schema version 1, which has no policy section; migrate to v2 before turning free seats off\n",
+    );
+    return 1;
   }
+  io.stdout("free-tier is already on (schema version 1); nothing was written\n");
+  return 0;
+}
 
-  const draft = draftFreeTier(state.value, action);
+/**
+ * Handle the draft of `free-tier on|off` on a v2 file: invalid draft,
+ * nothing to change, impact rendering and the refusal when the candidate
+ * would be invalid. The exit code when finished or refused, `null` when the
+ * caller should go on to `confirmAndWrite`.
+ */
+function handleFreeTierDraft(
+  stateRead: InstallationState["read"],
+  action: FreeTierAction,
+  draft: FreeTierDraft,
+  io: CliIo,
+): number | null {
   if (draft.status === "invalid") {
     io.stderr(
       "the installation file is invalid; fix it by hand before changing free-tier:\n",
@@ -440,17 +530,39 @@ async function changeFreeTier(
     printErrors(io, draft.errors);
     printDiff(
       io,
-      state.read.status === "read" ? state.read.text : "",
+      stateRead.status === "read" ? stateRead.text : "",
       draft.candidate,
     );
     io.stderr("nothing was written\n");
     return 1;
   }
+  return null;
+}
 
+/** `seats free-tier on|off`: draft, diff, confirm and compare-and-swap write. */
+async function changeFreeTier(
+  file: string,
+  action: FreeTierAction,
+  yes: boolean,
+  io: CliIo,
+  options: SeatsCliOptions,
+): Promise<number> {
+  const state = await readInstallationState(file);
+  if (state.status !== "v2") {
+    return handleNonV2FreeTierState(file, state, action, io);
+  }
+  const draft = draftFreeTier(state.value, action);
+  const draftCode = handleFreeTierDraft(state.read, action, draft, io);
+  if (draftCode !== null) {
+    return draftCode;
+  }
+  // The helper returned null only for a usable draft, so the candidate is
+  // the draft variant's; the assertion recovers that fact for the compiler.
+  const ready = draft as Extract<FreeTierDraft, { status: "draft" }>;
   const code = await confirmAndWrite(
     file,
     state.read,
-    draft.candidate,
+    ready.candidate,
     { yes },
     io,
     { confirm: options.confirm },

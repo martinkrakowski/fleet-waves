@@ -179,6 +179,10 @@ function buildConductorDriver(parts: {
   >;
   /** PF2: the phantom-run guard wiring; absent in the dry-run driver, which probes no host. */
   readonly phantomGuard?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['phantomGuard'];
+  /** ORR1: the orphan capacity reservation reaper run on each completed pass; absent in the dry-run driver, which releases nothing. */
+  readonly orphanReservations?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['orphanReservations'];
+  /** ORR1: how long a pass waits for the reaper; absent uses the use case default. */
+  readonly orphanReservationsDeadlineMs?: number;
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -193,6 +197,10 @@ function buildConductorDriver(parts: {
     ...(parts.passConcurrency === undefined ? {} : { passConcurrency: parts.passConcurrency }),
     ...(parts.stall === undefined ? {} : parts.stall),
     ...(parts.phantomGuard === undefined ? {} : { phantomGuard: parts.phantomGuard }),
+    ...(parts.orphanReservations === undefined ? {} : { orphanReservations: parts.orphanReservations }),
+    ...(parts.orphanReservationsDeadlineMs === undefined
+      ? {}
+      : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -259,6 +267,32 @@ function carryWiringOf(
   return {
     receiptCarryEvidence: new GitMirrorReceiptCarryEvidenceAdapter({ stateDir }),
     repositoryDigest: mergeQueueRepositoryDigest(repository),
+  };
+}
+
+/**
+ * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
+ * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
+ * omitted when it names no installation seat or a seat with a blank model (never
+ * fabricated), and the reviewer model when no reviewer seat resolves a non-blank one.
+ */
+export function escalationWiringOf(installation?: FleetInstallation): {
+  readonly escalationSeat?: string;
+  readonly reviewerModel?: string;
+} {
+  const configured = installation?.policy?.conductor?.escalationSeat;
+  if (typeof configured !== 'string' || configured.trim() === '') {
+    return {};
+  }
+  const seats = installation?.seats ?? [];
+  const escalation = seats.find((seat) => seat.id === configured.trim());
+  const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
+  const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
+  const v1Model = installation?.reviewer?.model?.trim() ?? '';
+  const reviewerModel = chainModel !== '' ? chainModel : v1Model;
+  return {
+    ...(escalation !== undefined && escalation.model?.trim() !== '' ? { escalationSeat: escalation.id } : {}),
+    ...(reviewerModel !== '' ? { reviewerModel } : {}),
   };
 }
 
@@ -369,6 +403,8 @@ export function buildLiveConductorDriver(
     // carry across a clean base merge. Both need the installation's state
     // directory and forge repository; absent either, the hold keeps waiting.
     ...carryWiringOf(runtime, options.stateDir),
+    // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
+    ...escalationWiringOf(runtime.installation),
   });
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
@@ -418,6 +454,8 @@ export function buildLiveConductorDriver(
         worktreeExistence: execution.worktreeExistence,
         graceMinutes: policy.phantomRunGraceMinutes,
       },
+      // ORR1: the live reaper (never the dry-run one) releases reservations no attempt backs.
+      orphanReservations: conductor.reapOrphanReservations,
     }),
     passTrace,
     passRecorder,

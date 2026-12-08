@@ -32,14 +32,14 @@ describe('DetachedGateJobs', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  const request = (argv: string[], over: { mode?: 'start' | 'read'; timeoutMs?: number; key?: string; jobRef?: string; runId?: string } = {}) => ({
+  const request = (argv: string[], over: { mode?: 'start' | 'read'; timeoutMs?: number; key?: string; jobRef?: string; runId?: string; maxOutputBytes?: number } = {}) => ({
     ...(over.runId === undefined ? {} : { runId: over.runId }),
     jobRef: over.jobRef ?? REF,
     mode: over.mode ?? ('start' as const),
     key: over.key ?? key,
     timeoutMs: over.timeoutMs ?? 60_000,
     argv,
-    maxOutputBytes: 1_000_000,
+    maxOutputBytes: over.maxOutputBytes ?? 1_000_000,
   });
   const dirOf = (ref = REF): string => join(root, ref);
 
@@ -172,6 +172,12 @@ describe('DetachedGateJobs', () => {
     expect(readdirSync(base)).not.toContain('survived');
     const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs: 1000 }));
     expect(done.state === 'done' && done.run.errorCode).toBe('timeout');
+    expect(done.state).toBe('done');
+    if (done.state === 'done') {
+      expect(done.run.exitCode).toBeNull();
+      expect(done.run.errorCode).toBe('timeout');
+      expect(done.run.error).toBe('gate job exceeded its deadline');
+    }
   }, 20_000);
 
   it('reports a job killed without an exit code as died, never as a pass', async () => {
@@ -183,6 +189,48 @@ describe('DetachedGateJobs', () => {
     await sleep(300);
     const done = await jobs.poll(request(argv, { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
+    expect(done.state).toBe('done');
+    if (done.state === 'done') {
+      expect(done.run.exitCode).toBeNull();
+      expect(done.run.errorCode).toBe('spawn-error');
+      expect(done.run.error).toBe('gate job ended without an exit code');
+    }
+  }, 15_000);
+
+  it('refuses a FINISHED result with an empty or invalid MAC as unauthenticated', async () => {
+    const argv = ['sh', '-c', 'exit 0'];
+    await jobs.poll(request(argv));
+    // Wait until the wrapper has exited and written its own exit file, so it cannot overwrite the forgery.
+    let settled = await jobs.poll(request(argv, { mode: 'read' }));
+    for (let attempt = 0; attempt < 100 && settled.state !== 'done'; attempt += 1) {
+      await sleep(50);
+      settled = await jobs.poll(request(argv, { mode: 'read' }));
+    }
+    expect(settled.state).toBe('done');
+    // A finished record with no MAC at all, then one with a MAC of the wrong value.
+    for (const mac of ['', '0'.repeat(64)]) {
+      writeFileSync(join(dirOf(), 'exit'), `0 9999999999 ${mac}\n`);
+      const done = await jobs.poll(request(argv, { mode: 'read' }));
+      expect(done.state).toBe('done');
+      if (done.state === 'done') {
+        expect(done.run.exitCode).toBeNull();
+        expect(done.run.errorCode).toBe('spawn-error');
+        expect(done.run.error).toBe('gate job result is not authenticated');
+      }
+    }
+  }, 15_000);
+
+  it('refuses a job whose output exceeds maxOutputBytes with max-buffer', async () => {
+    const argv = ['sh', '-c', "head -c 2000 /dev/zero | tr '\\0' x; exit 0"];
+    await jobs.poll(request(argv, { maxOutputBytes: 100 }));
+    await sleep(800);
+    const done = await jobs.poll(request(argv, { mode: 'read', maxOutputBytes: 100 }));
+    expect(done.state).toBe('done');
+    if (done.state === 'done') {
+      expect(done.run.exitCode).toBeNull();
+      expect(done.run.errorCode).toBe('max-buffer');
+      expect(done.run.error).toBe('gate job output exceeded its cap');
+    }
   }, 15_000);
 
   it('never runs the command when its pid cannot be recorded', async () => {
@@ -217,7 +265,12 @@ describe('DetachedGateJobs', () => {
   it('treats a journalled job whose directory is gone as lost and starts nothing', async () => {
     const ran = join(base, 'ran');
     const done = await jobs.poll(request(['sh', '-c', `touch "${ran}"`], { mode: 'read' }));
-    expect(done.state === 'done' && done.run.exitCode).toBeNull();
+    expect(done.state).toBe('done');
+    if (done.state === 'done') {
+      expect(done.run.exitCode).toBeNull();
+      expect(done.run.errorCode).toBe('spawn-error');
+      expect(done.run.error).toBe('gate job record is gone from the host');
+    }
     await sleep(300);
     expect(readdirSync(base)).not.toContain('ran');
   });

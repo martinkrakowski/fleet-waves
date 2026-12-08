@@ -194,10 +194,11 @@ describe('DetachedGateJobs.listJobs by key hash', () => {
     expect(calls).toBe(0);
   });
 
-  it('refuses a malformed hash and more than 64 hashes', async () => {
+  it('refuses a malformed hash and more than 512 hashes, accepting 65', async () => {
     const jobs = new DetachedGateJobs(new LocalExecutor(), { root });
     expect(await jobs.listJobs({ keyHashes: ['not-a-hash'] })).toEqual({ ok: false });
-    expect(await jobs.listJobs({ keyHashes: Array.from({ length: 65 }, () => 'a'.repeat(24)) })).toEqual({ ok: false });
+    expect(await jobs.listJobs({ keyHashes: Array.from({ length: 65 }, () => 'a'.repeat(24)) })).toEqual({ ok: true, jobs: [] });
+    expect(await jobs.listJobs({ keyHashes: Array.from({ length: 513 }, () => 'a'.repeat(24)) })).toEqual({ ok: false });
   });
 
   it('refuses a full listing cut at the 512 job cap instead of returning part of it', async () => {

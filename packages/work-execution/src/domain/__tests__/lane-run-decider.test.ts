@@ -595,6 +595,77 @@ describe('global rules', () => {
     }
   });
 
+  describe('G8: a normalized fix-round collect refusal', () => {
+    const collectRefused = (overrides: Partial<LaneRunFacts> = {}): LaneRunFacts =>
+      baseFacts({
+        state: 'collecting',
+        attempt: attemptFact({ round: 1, phase: 'ended' }),
+        refusedStep: 'collect',
+        collectRefusalNormalized: true,
+        worktreeCleanForCollectRetry: true,
+        ...overrides,
+      });
+    const parkedCollect = {
+      kind: 'park', reason: 'step-refused', qualifier: 'collect', parkedFrom: 'collecting',
+    } as const;
+
+    it('round 1 with a clean worktree enters fixing', () => {
+      const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+      const facts = collectRefused();
+      assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'fixing' });
+    });
+
+    it('round 2 with a clean worktree parks blocker-after-round-2', () => {
+      const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+      const facts = collectRefused({ attempt: attemptFact({ round: 2, phase: 'ended' }) });
+      assertDecision(facts, rec, decide(rec, facts), {
+        kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'collecting',
+      });
+    });
+
+    it('round 0 parks step-refused collect', () => {
+      const rec = record({});
+      const facts = collectRefused({ attempt: attemptFact({ round: 0, phase: 'ended' }) });
+      assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+    });
+
+    it('a non-normalized refusal parks step-refused collect', () => {
+      const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+      for (const collectRefusalNormalized of [false, undefined]) {
+        const facts = collectRefused({ collectRefusalNormalized });
+        assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+      }
+    });
+
+    it('a dirty, unread or absent worktree fact parks step-refused collect', () => {
+      const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+      for (const worktreeCleanForCollectRetry of [false, undefined]) {
+        const facts = collectRefused({ worktreeCleanForCollectRetry });
+        assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+      }
+    });
+  });
+
+  describe('G8b: a refused fix-round prepare', () => {
+    it('parks step-refused prepare in fixing from the prepare fact alone while the prior attempt is ended', () => {
+      const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+      const facts = baseFacts({
+        state: 'fixing',
+        attempt: attemptFact({ round: 1, phase: 'ended' }),
+        refusedStep: null,
+        prepareRefusedAtFixRound: true,
+      });
+      assertDecision(facts, rec, decide(rec, facts), {
+        kind: 'park', reason: 'step-refused', qualifier: 'prepare', parkedFrom: 'fixing',
+      });
+    });
+
+    it('does not park outside fixing on the prepare fact', () => {
+      const facts = baseFacts({ state: 'ready', prepareRefusedAtFixRound: true });
+      expect(decide(record({}), facts).kind).not.toBe('park');
+    });
+  });
+
   it('a pending unread intent wins over a stop request in either mode', () => {
     const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'unread' as const };
     for (const stopMode of ['force', 'graceful'] as const) {
@@ -1067,6 +1138,44 @@ describe('gating state', () => {
     });
   });
 
+  it('R7b: a seat-escalated fixing run prepares its fix in round 2 on the escalation seat; unescalated it parks blocker-after-round-2', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const collected = attemptFact({ round: 2, seatIndex: 0, phase: 'collected', dispatchResult: 'started' });
+    const escalated = baseFacts({
+      state: 'fixing',
+      attempt: collected,
+      implementerSeat: { ok: true, seatIndex: 1 },
+      seatEscalated: true,
+    });
+    assertDecision(escalated, rec, decide(rec, escalated), {
+      kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/1/a4`, round: 2, seatIndex: 1, head12: null, retry: null,
+    });
+    for (const seatEscalated of [false, undefined]) {
+      const plain = baseFacts({
+        state: 'fixing',
+        attempt: collected,
+        implementerSeat: { ok: true, seatIndex: 1 },
+        ...(seatEscalated === undefined ? {} : { seatEscalated }),
+      });
+      assertDecision(plain, rec, decide(rec, plain), {
+        kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'fixing',
+      });
+    }
+  });
+
+  it('R7b: a seat-escalated fixing run with no escalation seat parks seat-plan-exhausted, never blocker-after-round-2', () => {
+    const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ round: 2, phase: 'collected' }),
+      implementerSeat: { ok: false },
+      seatEscalated: true,
+    });
+    assertDecision(facts, rec, decide(rec, facts), {
+      kind: 'park', reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'fixing',
+    });
+  });
+
   // GD1: the round's single gate-failed run retries once under /retry<n+1>.
   it('GD1: a single gate-failed run retries once under /retry<n+1>', () => {
     const facts = baseFacts({
@@ -1390,6 +1499,34 @@ describe('review rules per kind', () => {
     });
   });
 
+  it.each(['brief-check', 'code-review'] as const)('V6d: %s first no-receipt on a seat-none seat moves to the next seat and never retries the vanished seat, while other details still retry', (kind) => {
+    const seatNone = reviewFacts(
+      kind,
+      { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      { reviewSeat: { ok: true, seatIndex: 1 } },
+    );
+    expect(decide(record({}), seatNone)).toEqual({
+      kind: 'act', step: kind, key: `${RUN_ID}/r0/${kind}/1@${HEAD}`, round: 0, seatIndex: 1, head12: HEAD, retry: null,
+    });
+    const otherDetail = reviewFacts(
+      kind,
+      { verdict: 'no-receipt', seatIndex: 0, retries: 0 },
+      { reviewSeat: { ok: true, seatIndex: 1 } },
+    );
+    expect(decide(record({}), otherDetail)).toEqual({
+      kind: 'act', step: kind, key: `${RUN_ID}/r0/${kind}/0@${HEAD}/retry1`, round: 0, seatIndex: 0, head12: HEAD, retry: 1,
+    });
+  });
+
+  it.each(['brief-check', 'code-review'] as const)('V6e: %s first no-receipt on a seat-none seat with no other seat parks review-seat-unavailable instead of retrying it', (kind) => {
+    for (const reviewSeat of [{ ok: false } as const, { ok: true, seatIndex: 0 } as const]) {
+      const facts = reviewFacts(kind, { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true }, { reviewSeat });
+      assertDecision(facts, record({}), decide(record({}), facts), {
+        kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: kind,
+      });
+    }
+  });
+
   it.each(['brief-check', 'code-review'] as const)('V7: %s a review verdict the conductor could not read retries the same seat once', (kind) => {
     const facts = reviewFacts(kind, { verdict: 'unknown', seatIndex: 0, retries: 0 });
     expect(decide(record({}), facts)).toEqual({
@@ -1558,6 +1695,35 @@ describe('fixing state', () => {
     });
   });
 
+  it('a normalized collect refusal leaves an ended round-1 attempt that prepares round 2', () => {
+    const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const facts = baseFacts({
+      state: 'fixing',
+      attempt: attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' }),
+      collectRefusalNormalized: true,
+    });
+    expect(decide(rec, facts)).toEqual({
+      kind: 'act', step: 'prepare', key: `${RUN_ID}/r2/prepare/0/a3`, round: 2, seatIndex: 0, head12: null, retry: null,
+    });
+  });
+
+  it('an ended prior attempt still waits prior-not-ended without a normalized refusal, at round 0, or at another round', () => {
+    const round1 = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+    const ended = attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' });
+    for (const collectRefusalNormalized of [false, undefined]) {
+      const facts = baseFacts({ state: 'fixing', attempt: ended, collectRefusalNormalized });
+      expect(decide(round1, facts)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+    }
+    const round0 = baseFacts({
+      state: 'fixing', attempt: attemptFact({ phase: 'ended' }), collectRefusalNormalized: true,
+    });
+    expect(decide(record({}), round0)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+    const otherRound = baseFacts({
+      state: 'fixing', attempt: attemptFact({ round: 0, phase: 'ended' }), collectRefusalNormalized: true,
+    });
+    expect(decide(round1, otherRound)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+  });
+
   it('X5: parks when the next seat is exhausted', () => {
     const rec = record({ attemptIds: ['attempt-example-1'] });
     const facts = baseFacts({
@@ -1711,6 +1877,21 @@ describe('accepting, premerge, PR and CI states', () => {
       reviewSeat: { ok: false },
     });
     expect(decide(record({}), noSeat)).toEqual({
+      kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'awaiting-premerge',
+    });
+  });
+
+  it('P1c2: a pre-merge no-receipt on a seat-none seat moves to the next seat without the retry', () => {
+    const vanished = awaitingPremerge({
+      preMergeReview: { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      reviewSeat: { ok: true, seatIndex: 1 },
+    });
+    expect(decide(record({}), vanished)).toEqual(premergeAct(1, null));
+    const onlySeat = awaitingPremerge({
+      preMergeReview: { verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true },
+      reviewSeat: { ok: false },
+    });
+    expect(decide(record({}), onlySeat)).toEqual({
       kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'awaiting-premerge',
     });
   });

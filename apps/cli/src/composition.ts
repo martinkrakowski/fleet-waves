@@ -185,7 +185,10 @@ import {
   type GhInvocationResult,
   type SubprocessRunner,
   type CommandExecutorPort,
-  type AcceptanceReceiptReadAdapter,
+  AcceptanceReceiptReadAdapter,
+  AppendScorecardUseCase,
+  CompareScorecardUseCase,
+  LaneScorecardFileAdapter,
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
   type StallAttentionAdapter,
@@ -196,6 +199,7 @@ import {
   type RunTelemetryMarkPort,
   type HostAudibleAlertPort,
   type CutoverJournalPort,
+  type DetachedGateJobsOptions,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -373,6 +377,11 @@ export interface FleetCliRuntimeOptions {
    * composes the gate predicates.
    */
   readonly attemptGate?: EvaluateAttemptGatePort;
+  /**
+   * Host state root and ptrace-scope file of the conductor's detached gate jobs
+   * (tests only). Production omits it, so `DetachedGateJobs` uses its host default.
+   */
+  readonly detachedGateJobOptions?: DetachedGateJobsOptions;
   /**
    * Test-only delegate for the forge action's reviewed gh subprocess and the
    * live head read; production binds the reviewed gh subprocess and the live
@@ -1173,6 +1182,9 @@ export interface FleetCliRuntime {
     readonly killallTrainPause: KillallTrainPauseAdapter;
     /** CO30a: `cutover status` and `cutover rollback`; switch and retire are CO30b. */
     readonly manageCutover: ManageCutoverUseCase;
+    readonly scorecard: LaneScorecardFileAdapter;
+    readonly appendScorecard: AppendScorecardUseCase;
+    readonly compareScorecard: CompareScorecardUseCase;
     /** SH8a: the shadow day-writer behind `cutover shadow record-day`; undefined without a durable state directory. */
     readonly recordShadowDay?: RecordShadowDayUseCase;
     /** AT1: the owner attestation writer behind `cutover shadow attest`; undefined without a durable state directory. */
@@ -2144,6 +2156,29 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ...(countUnrecordedLanes === undefined ? {} : { countUnrecordedLanes }),
     ...(readRetirementLedger === undefined ? {} : { readRetirementLedger }),
   });
+  const scorecard = new LaneScorecardFileAdapter({ stateDir });
+  const scorecardRunRepo = durableCutover ? new LaneRunRepositoryAdapter({ stateDir, readOnly: true }) : conductor.laneRunRepository;
+  const scorecardAttemptRepo = durableCutover ? new AttemptRepositoryAdapter({ stateDir, readOnly: true }) : attemptRepository;
+  const scorecardRunJournal = durableCutover ? new LaneRunJournalAdapter({ stateDir, readOnly: true }) : conductor.laneRunJournal;
+  const scorecardWorkOrderRepo = durableCutover ? new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }) : workOrderRepository;
+  const scorecardReceipts = durableCutover
+    ? telemetry.acceptanceReceiptRead
+    : new AcceptanceReceiptReadAdapter({ inspector: evidence.inspectAcceptanceEvidence });
+  const appendScorecard = new AppendScorecardUseCase({
+    runRepo: scorecardRunRepo,
+    attemptRepo: scorecardAttemptRepo,
+    runJournal: scorecardRunJournal,
+    receipts: scorecardReceipts,
+    scorecard,
+  });
+  const compareScorecard = new CompareScorecardUseCase({
+    scorecard,
+    runRepo: scorecardRunRepo,
+    attemptRepo: scorecardAttemptRepo,
+    runJournal: scorecardRunJournal,
+    workOrderRepo: scorecardWorkOrderRepo,
+    forgeRead,
+  });
 
   const reviewLocator = reviewLocatorRef.locator;
   if (reviewLocator === undefined) {
@@ -2391,6 +2426,9 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       cutoverJournal,
       killallTrainPause,
       manageCutover,
+      scorecard,
+      appendScorecard,
+      compareScorecard,
       preparePullRequestFeedbackFix,
       /** AR3c1: the shared process-tree termination adapter and live relaunch apply. */
       processTreeTermination: execution.processTreeTermination,
