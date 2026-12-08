@@ -28,7 +28,7 @@ import { createFleetCliRuntime, type FleetCliRuntime } from '../../composition.j
 import { runCli } from '../../index.js';
 import type { TunnelSpawner } from '../../runner-tunnel.js';
 import { buildLiveConductorDriver, type ConductorDriver } from '../../conductor-wiring.js';
-import { resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
+import { processHasArgument, resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
 
 /** [0-9A-HJKMNP-TV-Z]: the ULID charset minus I, L, O and U. */
 const ID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -488,7 +488,7 @@ const TUNNEL_EXIT_WAIT_MS = 2000;
  * so teardown can end the forwarders `release()` leaves running. A pid leaves
  * the set when its child closes, so a finished child's pid is never signaled.
  */
-function makeRunnerTunnelSpawner(): {
+function makeRunnerTunnelSpawner(sshConfigPath: string): {
   readonly spawner: TunnelSpawner;
   readonly stopAll: () => Promise<void>;
 } {
@@ -527,15 +527,26 @@ function makeRunnerTunnelSpawner(): {
       return false;
     }
   };
+  // Fail closed: a pid is signaled only while its argv, re-read now, still
+  // holds the fixture's ssh config (an exec'd or reused pid never matches).
+  const stillForwarder = async (pids: readonly number[]): Promise<number[]> => {
+    const matching: number[] = [];
+    for (const pid of pids) {
+      if (await processHasArgument(pid, sshConfigPath)) {
+        matching.push(pid);
+      }
+    }
+    return matching;
+  };
   const stopAll = async (): Promise<void> => {
     const targets = [...pids];
     if (targets.length === 0) {
       return;
     }
-    signalAll(targets, 'SIGTERM');
+    signalAll(await stillForwarder(targets), 'SIGTERM');
     await waitForPidsToExit(targets, TUNNEL_EXIT_WAIT_MS);
     signalAll(
-      targets.filter((pid) => pids.has(pid) && isAlive(pid)),
+      await stillForwarder(targets.filter((pid) => pids.has(pid) && isAlive(pid))),
       'SIGKILL',
     );
   };
@@ -819,7 +830,7 @@ export async function startConductedFixture(
   };
   process.env.PATH = `${pathbin}:${e2e.bin}:${process.env.PATH ?? ''}`;
 
-  const runnerTunnels = makeRunnerTunnelSpawner();
+  const runnerTunnels = makeRunnerTunnelSpawner(path.join(e2e.home, '.ssh', 'config'));
   let stopped = false;
   // The `.lane/brief.md` a fix-placement failure made read-only (Q1c), restored on stop.
   let failedBriefPath: string | null = null;

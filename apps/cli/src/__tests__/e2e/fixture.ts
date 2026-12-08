@@ -348,6 +348,20 @@ export async function findProcessesWithArgument(configPath: string): Promise<num
   return found;
 }
 
+/**
+ * Whether `pid`'s current `/proc/<pid>/cmdline` argv holds `configPath` as one
+ * whole argument. Unreadable (gone, no `/proc`) answers false, so a caller
+ * that signals only on true fails closed against a reused or exec'd pid.
+ */
+export async function processHasArgument(pid: number, configPath: string): Promise<boolean> {
+  try {
+    const argv = (await fs.readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0');
+    return argv.includes(configPath);
+  } catch {
+    return false;
+  }
+}
+
 async function signalFixtureForwarders(
   configPath: string,
   signal: NodeJS.Signals,
