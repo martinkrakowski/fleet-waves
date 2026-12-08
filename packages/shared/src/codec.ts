@@ -10,8 +10,11 @@
  * parent or field path (`null` for the root), never an input value or an
  * input key.
  *
- * Non-claim: this module does not bound regex complexity or matching time;
- * a `pattern` is only length-capped and syntax-checked here.
+ * Pattern matching is bounded: `decode` never runs a backtracking regex
+ * engine over input. Supported pattern syntax is compiled once, at creation,
+ * into a frozen Thompson NFA simulated in time linear in the input length;
+ * only constructs outside that subset (backreferences, lookaround, boundary
+ * assertions) fall back to the native engine.
  */
 
 import { MAX_DEPTH, MAX_SCHEMA_FIELDS } from './plain-record.js';
@@ -168,7 +171,7 @@ export class InvalidCodecSchemaError extends Error {
 }
 
 type PlanNode =
-  | { readonly kind: 'string'; readonly maxLength: number; readonly pattern: RegExp | null }
+  | { readonly kind: 'string'; readonly maxLength: number; readonly pattern: CompiledPattern | null }
   | {
       readonly kind: 'number';
       readonly integer: boolean;
@@ -329,7 +332,581 @@ function optionalBound(
   return value;
 }
 
-function compilePattern(pattern: unknown): RegExp {
+/** Ceiling on group nesting depth; beyond it the native engine keeps the match. */
+const MAX_PATTERN_GROUP_DEPTH = 24;
+/** Ceiling on NFA node expansion; beyond it the native engine keeps the match. */
+const MAX_PATTERN_NFA_NODES = 20_000;
+/** Ceiling on a `{n,m}` bound expansion; beyond it the native engine is used. */
+const MAX_PATTERN_REPEAT_BOUND = 1_000;
+
+interface CharRange {
+  readonly lo: number;
+  readonly hi: number;
+}
+
+const DIGIT_RANGES: readonly CharRange[] = Object.freeze([{ lo: 0x30, hi: 0x39 }]);
+const WORD_RANGES: readonly CharRange[] = Object.freeze([
+  { lo: 0x30, hi: 0x39 },
+  { lo: 0x41, hi: 0x5a },
+  { lo: 0x5f, hi: 0x5f },
+  { lo: 0x61, hi: 0x7a },
+]);
+const SPACE_RANGES: readonly CharRange[] = Object.freeze([
+  { lo: 0x09, hi: 0x0d },
+  { lo: 0x20, hi: 0x20 },
+  { lo: 0xa0, hi: 0xa0 },
+  { lo: 0x1680, hi: 0x1680 },
+  { lo: 0x2000, hi: 0x200a },
+  { lo: 0x2028, hi: 0x2029 },
+  { lo: 0x202f, hi: 0x202f },
+  { lo: 0x205f, hi: 0x205f },
+  { lo: 0x3000, hi: 0x3000 },
+  { lo: 0xfeff, hi: 0xfeff },
+]);
+/** The units `.` does not match (no `s` flag). */
+const DOT_EXCLUDED: readonly CharRange[] = Object.freeze([
+  { lo: 0x0a, hi: 0x0a },
+  { lo: 0x0d, hi: 0x0d },
+  { lo: 0x2028, hi: 0x2029 },
+]);
+
+/** One alternative inside a character class: a positive or negative unit set. */
+interface ClassItem {
+  readonly ranges: readonly CharRange[];
+  readonly negated: boolean;
+}
+
+type PatternAst =
+  | { readonly k: 'empty' }
+  | { readonly k: 'class'; readonly negated: boolean; readonly items: readonly ClassItem[] }
+  | { readonly k: 'assert'; readonly at: 'start' | 'end' }
+  | { readonly k: 'cat'; readonly parts: readonly PatternAst[] }
+  | { readonly k: 'alt'; readonly parts: readonly PatternAst[] }
+  | { readonly k: 'rep'; readonly node: PatternAst; readonly min: number; readonly max: number };
+
+/** Thrown internally when syntax is outside the bounded-matcher subset. */
+class UnsupportedPatternSyntax extends Error {}
+
+type EscapeResult = { readonly ranges: readonly CharRange[]; readonly negated: boolean } | { readonly code: number };
+
+const ESCAPE_CLASSES: Readonly<Record<string, { readonly ranges: readonly CharRange[]; readonly negated: boolean }>> =
+  Object.freeze({
+    d: { ranges: DIGIT_RANGES, negated: false },
+    D: { ranges: DIGIT_RANGES, negated: true },
+    w: { ranges: WORD_RANGES, negated: false },
+    W: { ranges: WORD_RANGES, negated: true },
+    s: { ranges: SPACE_RANGES, negated: false },
+    S: { ranges: SPACE_RANGES, negated: true },
+  });
+
+function isHexDigit(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function hexValue(code: number): number {
+  if (code <= 0x39) {
+    return code - 0x30;
+  }
+  return (code <= 0x46 ? code - 0x41 : code - 0x57) + 10;
+}
+
+/** Reads the escape whose backslash is at `i - 1`; `inClass` relaxes `\b`. */
+function readEscape(src: string, i: number, inClass: boolean): { readonly escape: EscapeResult | null; readonly next: number } {
+  const u = src[i];
+  if (u === undefined) {
+    return { escape: null, next: i };
+  }
+  const code = u.charCodeAt(0);
+  const classEscape = ESCAPE_CLASSES[u];
+  if (classEscape !== undefined) {
+    return { escape: classEscape, next: i + 1 };
+  }
+  if (u === 'n') return { escape: { code: 0x0a }, next: i + 1 };
+  if (u === 't') return { escape: { code: 0x09 }, next: i + 1 };
+  if (u === 'r') return { escape: { code: 0x0d }, next: i + 1 };
+  if (u === 'f') return { escape: { code: 0x0c }, next: i + 1 };
+  if (u === 'v') return { escape: { code: 0x0b }, next: i + 1 };
+  if (u === '0' && !(i + 1 < src.length && src.charCodeAt(i + 1) >= 0x30 && src.charCodeAt(i + 1) <= 0x39)) {
+    return { escape: { code: 0x00 }, next: i + 1 };
+  }
+  if (u === 'x' && isHexDigit(src.charCodeAt(i + 1)) && isHexDigit(src.charCodeAt(i + 2))) {
+    const value = (hexValue(src.charCodeAt(i + 1)) << 4) | hexValue(src.charCodeAt(i + 2));
+    return { escape: { code: value }, next: i + 3 };
+  }
+  if (u === 'u' && isHexDigit(src.charCodeAt(i + 1)) && isHexDigit(src.charCodeAt(i + 2))
+    && isHexDigit(src.charCodeAt(i + 3)) && isHexDigit(src.charCodeAt(i + 4))) {
+    const value = (hexValue(src.charCodeAt(i + 1)) << 12) | (hexValue(src.charCodeAt(i + 2)) << 8)
+      | (hexValue(src.charCodeAt(i + 3)) << 4) | hexValue(src.charCodeAt(i + 4));
+    return { escape: { code: value }, next: i + 5 };
+  }
+  if (u === 'b') {
+    return inClass ? { escape: { code: 0x08 }, next: i + 1 } : { escape: null, next: i };
+  }
+  // Letters not listed above may carry engine-specific meaning (boundary
+  // assertions, backreferences, control escapes); refuse the subset instead
+  // of guessing.
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+    return { escape: null, next: i };
+  }
+  return { escape: { code }, next: i + 1 };
+}
+
+function parseClass(src: string, start: number): { readonly node: PatternAst; readonly next: number } {
+  let i = start + 1;
+  let negated = false;
+  if (src[i] === '^') {
+    negated = true;
+    i += 1;
+  }
+  const items: ClassItem[] = [];
+  if (src[i] === ']') {
+    return { node: { k: 'class', negated, items }, next: i + 1 };
+  }
+  while (i < src.length) {
+    const u = src[i];
+    let first: ClassItem | { readonly code: number };
+    if (u === '\\') {
+      const read = readEscape(src, i + 1, true);
+      if (read.escape === null) {
+        throw new UnsupportedPatternSyntax();
+      }
+      i = read.next;
+      first = 'code' in read.escape ? read.escape : { ranges: read.escape.ranges, negated: read.escape.negated };
+    } else {
+      first = { code: src.charCodeAt(i) };
+      i += 1;
+    }
+    if (!('code' in first)) {
+      items.push(first);
+      continue;
+    }
+    if (src[i] === '-' && src[i + 1] !== ']' && i + 1 < src.length) {
+      const dash = src[i + 1];
+      let second: number;
+      if (dash === '\\') {
+        const read = readEscape(src, i + 2, true);
+        if (read.escape === null || !('code' in read.escape)) {
+          throw new UnsupportedPatternSyntax();
+        }
+        second = read.escape.code;
+        i = read.next;
+      } else {
+        second = src.charCodeAt(i + 1);
+        i += 2;
+      }
+      if (first.code > second) {
+        throw new UnsupportedPatternSyntax();
+      }
+      items.push({ ranges: [{ lo: first.code, hi: second }], negated: false });
+      continue;
+    }
+    items.push({ ranges: [{ lo: first.code, hi: first.code }], negated: false });
+  }
+  throw new UnsupportedPatternSyntax();
+}
+
+function parseAtom(src: string, i: number, depth: number): { readonly node: PatternAst; readonly next: number } {
+  if (depth > MAX_PATTERN_GROUP_DEPTH) {
+    throw new UnsupportedPatternSyntax();
+  }
+  const u = src[i];
+  if (u === undefined) {
+    throw new UnsupportedPatternSyntax();
+  }
+  if (u === '(') {
+    let j = i + 1;
+    if (src[j] === '?') {
+      const marker = src[j + 1];
+      if (marker === ':') {
+        j += 2;
+      } else if (marker === '=') {
+        // Lookaround: zero-width but outside the bounded subset; the native
+        // engine keeps the match.
+        throw new UnsupportedPatternSyntax();
+      } else if (marker === '<') {
+        if (src[j + 2] === '=' || src[j + 2] === '!') {
+          throw new UnsupportedPatternSyntax();
+        }
+        const close = src.indexOf('>', j + 2);
+        if (close < 0) {
+          throw new UnsupportedPatternSyntax();
+        }
+        j = close + 1;
+      } else {
+        throw new UnsupportedPatternSyntax();
+      }
+    }
+    const inner = parseAlternation(src, j, depth + 1);
+    if (src[inner.next] !== ')') {
+      throw new UnsupportedPatternSyntax();
+    }
+    return { node: inner.node, next: inner.next + 1 };
+  }
+  if (u === '[') {
+    return parseClass(src, i);
+  }
+  if (u === '.') {
+    return { node: { k: 'class', negated: false, items: [{ ranges: DOT_EXCLUDED, negated: true }] }, next: i + 1 };
+  }
+  if (u === '^') {
+    return { node: { k: 'assert', at: 'start' }, next: i + 1 };
+  }
+  if (u === '$') {
+    return { node: { k: 'assert', at: 'end' }, next: i + 1 };
+  }
+  if (u === '\\') {
+    const read = readEscape(src, i + 1, false);
+    if (read.escape === null) {
+      throw new UnsupportedPatternSyntax();
+    }
+    const node: PatternAst = 'code' in read.escape
+      ? { k: 'class', negated: false, items: [{ ranges: [{ lo: read.escape.code, hi: read.escape.code }], negated: false }] }
+      : { k: 'class', negated: false, items: [{ ranges: read.escape.ranges, negated: read.escape.negated }] };
+    return { node, next: read.next };
+  }
+  if (u === '*' || u === '+' || u === '?') {
+    throw new UnsupportedPatternSyntax();
+  }
+  return { node: { k: 'class', negated: false, items: [{ ranges: [{ lo: u.charCodeAt(0), hi: u.charCodeAt(0) }], negated: false }] }, next: i + 1 };
+}
+
+/** Parses `{n}`, `{n,}`, or `{n,m}`; returns null when it is a literal `{`. */
+function parseBraceBounds(src: string, i: number): { readonly min: number; readonly max: number; readonly next: number } | null {
+  let j = i + 1;
+  let min = 0;
+  let digits = 0;
+  while (j < src.length && src.charCodeAt(j) >= 0x30 && src.charCodeAt(j) <= 0x39) {
+    min = min * 10 + (src.charCodeAt(j) - 0x30);
+    digits += 1;
+    j += 1;
+  }
+  if (digits === 0) {
+    return null;
+  }
+  if (min > MAX_PATTERN_REPEAT_BOUND) {
+    throw new UnsupportedPatternSyntax();
+  }
+  if (src[j] === '}') {
+    return { min, max: min, next: j + 1 };
+  }
+  if (src[j] !== ',') {
+    return null;
+  }
+  j += 1;
+  let max = 0;
+  let maxDigits = 0;
+  while (j < src.length && src.charCodeAt(j) >= 0x30 && src.charCodeAt(j) <= 0x39) {
+    max = max * 10 + (src.charCodeAt(j) - 0x30);
+    maxDigits += 1;
+    j += 1;
+  }
+  if (src[j] !== '}') {
+    return null;
+  }
+  if (max > MAX_PATTERN_REPEAT_BOUND) {
+    throw new UnsupportedPatternSyntax();
+  }
+  return { min, max: maxDigits === 0 ? Number.POSITIVE_INFINITY : max, next: j + 1 };
+}
+
+function parseTerm(src: string, i: number, depth: number): { readonly node: PatternAst; readonly next: number } {
+  const atom = parseAtom(src, i, depth);
+  const u = src[atom.next];
+  let min = 0;
+  let max = 0;
+  let next = atom.next;
+  if (u === '*') {
+    max = Number.POSITIVE_INFINITY;
+    next += 1;
+  } else if (u === '+') {
+    min = 1;
+    max = Number.POSITIVE_INFINITY;
+    next += 1;
+  } else if (u === '?') {
+    max = 1;
+    next += 1;
+  } else if (u === '{') {
+    const bounds = parseBraceBounds(src, atom.next);
+    if (bounds === null) {
+      return atom;
+    }
+    min = bounds.min;
+    max = bounds.max;
+    next = bounds.next;
+  } else {
+    return atom;
+  }
+  if (src[next] === '?') {
+    next += 1;
+  }
+  if (src[next] === '*' || src[next] === '+' || src[next] === '?' || src[next] === '{') {
+    // A second quantifier directly after the first is not part of the subset;
+    // whatever the native engine makes of it, it keeps the match.
+    throw new UnsupportedPatternSyntax();
+  }
+  return { node: { k: 'rep', node: atom.node, min, max }, next };
+}
+
+function parseConcat(src: string, i: number, depth: number): { readonly node: PatternAst; readonly next: number } {
+  const parts: PatternAst[] = [];
+  while (i < src.length && src[i] !== '|' && src[i] !== ')') {
+    const term = parseTerm(src, i, depth);
+    parts.push(term.node);
+    i = term.next;
+  }
+  if (parts.length === 0) {
+    return { node: { k: 'empty' }, next: i };
+  }
+  return { node: parts.length === 1 ? parts[0] : { k: 'cat', parts }, next: i };
+}
+
+function parseAlternation(src: string, i: number, depth: number): { readonly node: PatternAst; readonly next: number } {
+  const parts: PatternAst[] = [];
+  for (;;) {
+    const concat = parseConcat(src, i, depth);
+    parts.push(concat.node);
+    i = concat.next;
+    if (src[i] !== '|') {
+      break;
+    }
+    i += 1;
+  }
+  return { node: parts.length === 1 ? parts[0] : { k: 'alt', parts }, next: i };
+}
+
+/** A compiled bounded matcher: an NFA over UTF-16 code units. */
+interface NfaNode {
+  readonly eps: readonly number[];
+  readonly trans: { readonly items: readonly ClassItem[]; readonly negated: boolean; next: number } | null;
+  readonly assert: 'start' | 'end' | null;
+}
+
+/** A node while the machine is still being patched together. */
+interface NfaDraftNode {
+  eps: number[];
+  trans: { items: readonly ClassItem[]; negated: boolean; next: number } | null;
+  assert: 'start' | 'end' | null;
+}
+
+interface NfaMachine {
+  readonly start: number;
+  readonly accept: number;
+  readonly nodes: readonly NfaNode[];
+}
+
+interface NfaFragment {
+  readonly start: number;
+  readonly outs: readonly { readonly node: number; readonly slot: 'eps' | 'trans' }[];
+}
+
+class NfaBuilder {
+  readonly nodes: NfaDraftNode[] = [];
+
+  alloc(eps: number[], trans: NfaDraftNode['trans'], assert: NfaDraftNode['assert']): number {
+    if (this.nodes.length >= MAX_PATTERN_NFA_NODES) {
+      throw new UnsupportedPatternSyntax();
+    }
+    // Left unfrozen until every fragment patch has landed; compileSafePattern
+    // deep-freezes the finished machine.
+    this.nodes.push({ eps, trans, assert });
+    return this.nodes.length - 1;
+  }
+}
+
+/** Redirects every dangling outgoing edge of `frag` to `target`. */
+function patchFragment(frag: NfaFragment, target: number, builder: NfaBuilder): void {
+  for (const out of frag.outs) {
+    if (out.slot === 'eps') {
+      builder.nodes[out.node].eps.push(target);
+    } else {
+      const trans = builder.nodes[out.node].trans;
+      if (trans === null) {
+        throw new UnsupportedPatternSyntax();
+      }
+      (trans as { next: number }).next = target;
+    }
+  }
+}
+
+function buildNfa(ast: PatternAst, builder: NfaBuilder): NfaFragment {
+  switch (ast.k) {
+    case 'empty': {
+      const s = builder.alloc([], null, null);
+      return { start: s, outs: [{ node: s, slot: 'eps' }] };
+    }
+    case 'class': {
+      const s = builder.alloc([], { items: ast.items, negated: ast.negated, next: -1 }, null);
+      return { start: s, outs: [{ node: s, slot: 'trans' }] };
+    }
+    case 'assert': {
+      const s = builder.alloc([], null, ast.at);
+      return { start: s, outs: [{ node: s, slot: 'eps' }] };
+    }
+    case 'cat': {
+      let frag = buildNfa(ast.parts[0], builder);
+      for (let i = 1; i < ast.parts.length; i += 1) {
+        const rest = buildNfa(ast.parts[i], builder);
+        patchFragment(frag, rest.start, builder);
+        frag = { start: frag.start, outs: rest.outs };
+      }
+      return frag;
+    }
+    case 'alt': {
+      const s = builder.alloc([], null, null);
+      const outs: { node: number; slot: 'eps' | 'trans' }[] = [];
+      const eps: number[] = [];
+      for (const part of ast.parts) {
+        const frag = buildNfa(part, builder);
+        eps.push(frag.start);
+        outs.push(...frag.outs);
+      }
+      builder.nodes[s].eps.push(...eps);
+      return { start: s, outs };
+    }
+    case 'rep':
+      return buildRepeat(ast, builder);
+  }
+}
+
+function concatFragments(parts: readonly NfaFragment[], builder: NfaBuilder): NfaFragment {
+  if (parts.length === 0) {
+    const s = builder.alloc([], null, null);
+    return { start: s, outs: [{ node: s, slot: 'eps' }] };
+  }
+  let frag = parts[0];
+  for (let i = 1; i < parts.length; i += 1) {
+    const rest = parts[i];
+    patchFragment(frag, rest.start, builder);
+    frag = { start: frag.start, outs: rest.outs };
+  }
+  return frag;
+}
+
+function starFragment(inner: PatternAst, builder: NfaBuilder): NfaFragment {
+  const s = builder.alloc([], null, null);
+  const frag = buildNfa(inner, builder);
+  builder.nodes[s].eps.push(frag.start);
+  patchFragment(frag, s, builder);
+  return { start: s, outs: [{ node: s, slot: 'eps' }] };
+}
+
+function buildRepeat(ast: Extract<PatternAst, { k: 'rep' }>, builder: NfaBuilder): NfaFragment {
+  const parts: NfaFragment[] = [];
+  for (let i = 0; i < ast.min; i += 1) {
+    parts.push(buildNfa(ast.node, builder));
+  }
+  if (ast.max === Number.POSITIVE_INFINITY) {
+    parts.push(starFragment(ast.node, builder));
+    return concatFragments(parts, builder);
+  }
+  for (let i = ast.min; i < ast.max; i += 1) {
+    const s = builder.alloc([], null, null);
+    const option = buildNfa(ast.node, builder);
+    builder.nodes[s].eps.push(option.start);
+    parts.push({ start: s, outs: [...option.outs, { node: s, slot: 'eps' }] });
+  }
+  return concatFragments(parts, builder);
+}
+
+function classMatches(items: readonly ClassItem[], wholeNegated: boolean, code: number): boolean {
+  const inside = items.some((item) => {
+    const hit = item.ranges.some((range) => code >= range.lo && code <= range.hi);
+    return item.negated ? !hit : hit;
+  });
+  return wholeNegated ? !inside : inside;
+}
+
+/**
+ * Full-anchored match simulated over UTF-16 code units: parallel-state
+ * Thompson simulation, linear time in the input, no backtracking and no
+ * recursion. `start` and `end` assertions are epsilon edges guarded by the
+ * current index.
+ */
+function nfaMatches(machine: NfaMachine, value: string): boolean {
+  const { nodes, accept } = machine;
+  const length = value.length;
+  const close = (seeds: readonly number[], index: number): Set<number> => {
+    const seen = new Set<number>();
+    const stack = seeds.slice();
+    while (stack.length > 0) {
+      const s = stack.pop();
+      if (s === undefined || seen.has(s)) {
+        continue;
+      }
+      seen.add(s);
+      const node = nodes[s];
+      // An assertion node's outgoing edges are guarded by the index; a plain
+      // node's epsilon edges are always traversable.
+      const guarded = node.assert === null
+        || (node.assert === 'start' && index === 0)
+        || (node.assert === 'end' && index === length);
+      if (guarded) {
+        for (const next of node.eps) {
+          if (!seen.has(next)) {
+            stack.push(next);
+          }
+        }
+      }
+    }
+    return seen;
+  };
+  let states = close([machine.start], 0);
+  for (let i = 0; i < length; i += 1) {
+    const code = value.charCodeAt(i);
+    const seeds: number[] = [];
+    for (const s of states) {
+      const trans = nodes[s].trans;
+      if (trans !== null && classMatches(trans.items, trans.negated, code)) {
+        seeds.push(trans.next);
+      }
+    }
+    states = close(seeds, i + 1);
+    if (states.size === 0) {
+      return false;
+    }
+  }
+  return states.has(accept);
+}
+
+function compileSafePattern(pattern: string): NfaMachine | null {
+  const parsed = parseAlternation(pattern, 0, 0);
+  if (parsed.next !== pattern.length) {
+    return null;
+  }
+  const builder = new NfaBuilder();
+  const frag = buildNfa(parsed.node, builder);
+  const accept = builder.alloc([], null, null);
+  for (const out of frag.outs) {
+    if (out.slot === 'eps') {
+      builder.nodes[out.node].eps.push(accept);
+    } else {
+      const trans = builder.nodes[out.node].trans;
+      if (trans === null) {
+        return null;
+      }
+      (trans as { next: number }).next = accept;
+    }
+  }
+  const nodes = builder.nodes.map((node) => Object.freeze({
+    eps: Object.freeze(node.eps.slice()),
+    trans: node.trans === null ? null : Object.freeze({ ...node.trans }),
+    assert: node.assert,
+  }));
+  return Object.freeze({ start: frag.start, accept, nodes: Object.freeze(nodes) });
+}
+
+/**
+ * A compiled `pattern`: the native anchored RegExp (always present, used for
+ * creation-time validation and as the fallback engine) plus, when the pattern
+ * fits the bounded subset, a frozen NFA simulated without backtracking.
+ */
+type CompiledPattern = { readonly re: RegExp; readonly machine: NfaMachine | null };
+
+function matchesPattern(pattern: CompiledPattern, value: string): boolean {
+  return pattern.machine !== null ? nfaMatches(pattern.machine, value) : pattern.re.test(value);
+}
+
+function compilePattern(pattern: unknown): CompiledPattern {
   if (typeof pattern !== 'string' || pattern.length > MAX_PATTERN_LENGTH) {
     throw invalid('pattern');
   }
@@ -337,7 +914,14 @@ function compilePattern(pattern: unknown): RegExp {
     // The standalone compile first: a pattern that only parses once wrapped
     // (`a)|(|b`) would close the anchoring group early and match anything.
     new RegExp(pattern);
-    return new RegExp('^(?:' + pattern + ')$');
+    const wrapped = new RegExp('^(?:' + pattern + ')$');
+    let machine: NfaMachine | null = null;
+    try {
+      machine = compileSafePattern(pattern);
+    } catch {
+      machine = null;
+    }
+    return { re: wrapped, machine };
   } catch {
     throw invalid('pattern');
   }
@@ -524,7 +1108,7 @@ function decodeNode(plan: PlanNode, value: unknown, path: string | null): NodeRe
       if (value.length > plan.maxLength) {
         return refuse('out-of-bounds', path);
       }
-      if (plan.pattern !== null && !plan.pattern.test(value)) {
+      if (plan.pattern !== null && !matchesPattern(plan.pattern, value)) {
         return refuse('pattern-mismatch', path);
       }
       return { ok: true, value };

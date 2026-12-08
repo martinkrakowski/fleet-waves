@@ -466,6 +466,23 @@ describe('createCodec', () => {
     expectRefusal(codec.decode({ a: 'a\n' }), 'pattern-mismatch', 'a');
   });
 
+  it('matches ambiguous quantifier patterns in bounded time', () => {
+    const codec = make(objectOf({ a: { kind: 'string', pattern: '(a+)+$' } }));
+    const started = Date.now();
+    expect(codec.decode({ a: 'a'.repeat(16_384) }).ok).toBe(true);
+    expectRefusal(codec.decode({ a: 'a'.repeat(16_383) + '!' }), 'pattern-mismatch', 'a');
+    expect(codec.decode({ a: 'ab' }).ok).toBe(false);
+    expect(codec.decode({ a: 'aba' }).ok).toBe(false);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('keeps native-engine semantics for patterns outside the bounded subset', () => {
+    const lookahead = make(objectOf({ a: { kind: 'string', pattern: 'a(?=b)b' } }));
+    expect(lookahead.decode({ a: 'ab' }).ok).toBe(true);
+    expectRefusal(lookahead.decode({ a: 'ac' }), 'pattern-mismatch', 'a');
+    expectRefusal(lookahead.decode({ a: 'b' }), 'pattern-mismatch', 'a');
+  });
+
   it('returns hostile when env is null or Object.getOwnPropertyDescriptor throws', () => {
     const { proxy, revoke } = Proxy.revocable({ isProxy: types.isProxy }, {});
     const codec = make(objectOf({}), 'test.schema', proxy);
