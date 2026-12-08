@@ -150,10 +150,9 @@ const CI_PARITY_COVERED_WORKSPACE_SCRIPTS: readonly string[] = [
 
 /**
  * Whether one argv is a bare package-runner install: `yarn` or
- * `corepack yarn` (optionally through `run`, with flags following) carrying
- * only flags — or nothing at all — which is an implicit install the gate's
- * host already performed. A bare `yarn run` / `corepack yarn run` with
- * nothing after it is an explicit script runner, never an install.
+ * `corepack yarn` carrying only flags — or nothing at all — which is an
+ * implicit install the gate's host already performed. A `yarn run` /
+ * `corepack yarn run` form is an explicit script runner, never an install.
  */
 function isBareInstallCommand(argv: readonly string[]): boolean {
   let runnerIndex = 0;
@@ -164,13 +163,9 @@ function isBareInstallCommand(argv: readonly string[]): boolean {
     return false;
   }
   const rest = argv.slice(runnerIndex + 1);
-  // `run` is an explicit script runner, not an install form: strip it only
-  // when flags follow it, so a bare `yarn run` (or `corepack yarn run`) is
-  // never mistaken for an implicit install — an uncovered brief command
-  // would otherwise be dropped.
-  if (rest[0] === 'run' && rest.length > 1) {
-    rest.shift();
-  }
+  // `run` is an explicit script runner, never an install form: a bare
+  // `yarn run` (or `corepack yarn run`) — with or without flags after it —
+  // stays uncovered, so an uncovered brief command is never dropped here.
   return rest.length === 0 || rest.every((token) => token.startsWith('-'));
 }
 
@@ -261,6 +256,42 @@ export type CiGateParityResult =
     }
   | { readonly ok: false; readonly reason: string };
 
+/**
+ * The keys a hostile input may carry to pollute prototypes. `snapshotPlainData`
+ * deliberately accepts them as own keys (its output objects are
+ * `Object.create(null)` and each key is re-added with `defineProperty`, so the
+ * snapshot itself is safe), which is why the parity gate checks the snapshot
+ * for them itself and refuses closed.
+ */
+const PROTOTYPE_POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * Whether any object reachable in a plain snapshot carries one of the
+ * prototype-polluting keys as an own key. The snapshot is frozen plain data
+ * produced by `snapshotPlainData`, so the walk reads only own enumerable
+ * keys of plain records and dense arrays, bounded by the snapshot's limits.
+ */
+function containsPrototypePollutingKey(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsPrototypePollutingKey);
+  }
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => PROTOTYPE_POLLUTING_KEYS.includes(key))) {
+    return true;
+  }
+  return Object.values(record).some(containsPrototypePollutingKey);
+}
+
+/**
+ * The fixed refusal when the snapshot carries a prototype-polluting key. The
+ * key names are fixed above, so the reason never echoes input text.
+ */
+export const PROTOTYPE_POLLUTING_REASON =
+  'acceptanceSpec input carries a prototype-polluting key (__proto__, constructor or prototype)';
+
 const CHECK_NAME_PREFIX = 'ci-gate ';
 
 /**
@@ -299,6 +330,12 @@ export function applyCiGateParity(
     };
   }
   const plain = snapshot.value as CiGateParityInput;
+  // `snapshotPlainData` accepts prototype-polluting keys as own keys (its
+  // output is prototype-free and `defineProperty`-built), so the gate refuses
+  // them here, before any value is read into the spec.
+  if (containsPrototypePollutingKey(snapshot.value)) {
+    return { ok: false, reason: PROTOTYPE_POLLUTING_REASON };
+  }
   const created = AcceptanceSpec.create(plain.acceptanceSpec);
   if (!created.success || created.value === undefined) {
     return { ok: false, reason: created.error?.message ?? 'acceptanceSpec is invalid' };

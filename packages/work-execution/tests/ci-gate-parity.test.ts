@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CI_PARITY_GATE_ARGV,
   CI_PARITY_LIMIT_REASON,
+  PROTOTYPE_POLLUTING_REASON,
   applyCiGateParity,
   gateArgvEquals,
   invokesPackageScript,
@@ -357,6 +358,11 @@ describe('isCoveredByCiParity (GATE1)', () => {
     // runner with no script, not an implicit install: it must stay.
     expect(isCoveredByCiParity(['yarn', 'run'])).toBe(false);
     expect(isCoveredByCiParity(['corepack', 'yarn', 'run'])).toBe(false);
+    // A `run` with only flags after it is likewise an explicit script
+    // runner invocation (flags are its script arguments), not an implicit
+    // install: stripping `run` must not turn the flags into an install.
+    expect(isCoveredByCiParity(['yarn', 'run', '--flag'])).toBe(false);
+    expect(isCoveredByCiParity(['corepack', 'yarn', 'run', '--flag'])).toBe(false);
     expect(isCoveredByCiParity([])).toBe(false);
   });
 });
@@ -565,11 +571,13 @@ describe('applyCiGateParity — covered-command deduplication and hostile input 
   });
 
   it('refuses prototype-polluting keys', () => {
-    // `__proto__`, `constructor` and `prototype` are all refused: each is a
-    // hostile key snapshotPlainData rejects before any value is read.
+    // `__proto__`, `constructor` and `prototype` are all refused. The spec
+    // itself is valid (non-empty commands), so the refusal can come only
+    // from the polluting key: `snapshotPlainData` accepts these keys as own
+    // keys, and the gate refuses them after the snapshot.
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const spec = JSON.parse(
-        '{"commitRequired":true,"diffCheck":true,"commands":[],"__proto__":{"polluted":true}}'.replace(
+        '{"commitRequired":true,"diffCheck":true,"commands":[{"argv":["node","--eval","process.exit(0)"]}],"__proto__":{"polluted":true}}'.replace(
           '__proto__',
           key,
         ),
@@ -577,9 +585,25 @@ describe('applyCiGateParity — covered-command deduplication and hostile input 
       const result = applyCiGateParity({ acceptanceSpec: spec });
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(typeof result.reason).toBe('string');
+        expect(result.reason).toBe(PROTOTYPE_POLLUTING_REASON);
       }
-      expect(result).not.toHaveProperty('ok', true);
+    }
+    // The key also refuses when it sits on a nested record, and — proving
+    // the check is what refuses, not the shape — the same spec without the
+    // polluting key is accepted.
+    const nested = {
+      commitRequired: true,
+      diffCheck: true,
+      commands: [{ argv: ['node', '--eval', 'process.exit(0)'] }],
+    };
+    expect(applyCiGateParity({ acceptanceSpec: nested }).ok).toBe(true);
+    const nestedHostile = JSON.parse(
+      '{"commitRequired":true,"diffCheck":true,"commands":[{"argv":["node","--eval","process.exit(0)"],"__proto__":{"polluted":true}}]}',
+    ) as Record<string, unknown>;
+    const nestedResult = applyCiGateParity({ acceptanceSpec: nestedHostile });
+    expect(nestedResult.ok).toBe(false);
+    if (!nestedResult.ok) {
+      expect(nestedResult.reason).toBe(PROTOTYPE_POLLUTING_REASON);
     }
   });
 
