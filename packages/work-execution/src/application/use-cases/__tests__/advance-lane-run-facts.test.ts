@@ -1432,14 +1432,16 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
 
     it('wires the real PrepareFixAttemptUseCase end to end for the round-2 fix prepare', async () => {
       const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings', 1, { round0: COLLECTED_ROUND0 });
-      // The real use case refuses while any sibling attempt could still touch
-      // the shared worktree: the cleaned round-1 fix attempt is cancelled, the
-      // settled sibling state beside the collected prior.
-      await harness.attemptRepo.saveAttempt({ ...FIX_ATTEMPT, state: 'cancelled', revision: 1 });
+      // The seeded round-1 fix attempt stays `ended`: the real use case excuses
+      // it through the normalized-refusal journal path (CDR1b1), no hand-saved state.
       const wiring = wireFixPrepare(harness);
       const deps: AdvanceLaneRunDependencies = {
         ...wiring.deps,
-        prepareFixAttempt: new PrepareFixAttemptUseCase({ attemptRepo: harness.attemptRepo }),
+        prepareFixAttempt: new PrepareFixAttemptUseCase({
+          attemptRepo: harness.attemptRepo,
+          runRepo: harness.runRepo,
+          runJournal: harness.runJournal,
+        }),
       };
       const result = await advanceWith(deps);
       expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
@@ -1464,6 +1466,8 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
         ),
         briefPackagePath: '.lane/brief.md',
       });
+      // fixNumber is prior.fixNumber + 1 in the use case (PrepareFixAttemptUseCase),
+      // so 1 here: the brief's 2 would need the never-collected round-1 attempt as prior.
       // The real use case derives fixNumber from the artifact-bearing prior
       // (the round-0 attempt, fixNumber 0): the refused round-1 fix attempt
       // was never collected, so it contributes nothing to the numbering.
