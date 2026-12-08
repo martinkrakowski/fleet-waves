@@ -536,23 +536,26 @@ describe('daemon tick (DT10b)', () => {
     expect(h.gh.calls).toHaveLength(0);
   });
 
-  it('refuses daemon tick with policy-unreadable when FLEET_INSTALLATION_FILE points to a nonexistent file', async () => {
+  // The MergePolicyPort contract returns `outcome: 'known'` with `repositories: []` for a valid
+  // installation with zero configured merge repositories: that is valid empty configuration, so the
+  // tick completes as a no-op rather than refusing as `policy-unreadable`.
+  it('completes a no-op tick with exit 0 when FLEET_INSTALLATION_FILE points to a nonexistent file, with no forge probe and no journal entry', async () => {
     const dir = tempDir();
     vi.stubEnv('FLEET_INSTALLATION_FILE', path.join(dir, 'missing-fleet.json'));
     const stateDir = tempDir();
 
     const result = await run(undefined, ['--state-dir', stateDir, 'daemon', 'tick']);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(0);
     const json = lastJson(result.out);
-    expect(json).toMatchObject({ outcome: 'refused', exitCode: 1, reasonCode: 'policy-unreadable' });
+    expect(json).toMatchObject({ outcome: 'completed', exitCode: 0, repositoryCount: 0, jobCount: 0 });
     expect(String(json.tickId)).toMatch(TICK_OK);
     expect(result.out + result.err).not.toContain('missing-fleet');
     expect(result.out + result.err).not.toContain(dir);
     expect(readdirSync(stateDir, { recursive: true }).map(String).filter((entry) => /journal|merge/i.test(entry))).toEqual([]);
   });
 
-  it('refuses daemon tick with policy-unreadable when the installation load is absent, with no forge probe and no journal entry', async () => {
+  it('completes a no-op tick with exit 0 when the installation load is absent, with no forge probe and no journal entry', async () => {
     const dir = tempDir();
     const stateDir = tempDir();
     const gh = ghStub();
@@ -564,9 +567,9 @@ describe('daemon tick (DT10b)', () => {
 
     const result = await run(runtime, ['daemon', 'tick']);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(0);
     const json = lastJson(result.out);
-    expect(json).toMatchObject({ outcome: 'refused', exitCode: 1, reasonCode: 'policy-unreadable' });
+    expect(json).toMatchObject({ outcome: 'completed', exitCode: 0, repositoryCount: 0, jobCount: 0 });
     expect(String(json.tickId)).toMatch(TICK_OK);
     expect(gh.calls).toHaveLength(0);
     expect(await runtime.conductor.laneRunJournal.listForKey(journalKey(REPO_A))).toHaveLength(0);
