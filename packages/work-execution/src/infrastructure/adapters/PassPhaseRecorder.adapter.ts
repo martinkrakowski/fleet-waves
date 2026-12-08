@@ -11,9 +11,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import {
+  CONDUCTOR_STATE_READ_FILES,
   conductorPassTimingOf,
   type ConductorPassPhase,
   type ConductorPassTiming,
+  type ConductorStateReadFile,
+  type ConductorStateReadTiming,
   medianOf,
 } from '../../domain/conductor-pass-timing.js';
 
@@ -75,8 +78,38 @@ export function noteRemoteCall(): () => void {
   }
 }
 
+/**
+ * Called by a state-file adapter when it starts a whole-file read; a no-op
+ * outside a pass. The returned callback finishes the read once (idempotent) and
+ * adds its wall time to that file's count and total. Never throws.
+ */
+export function noteStateRead(file: ConductorStateReadFile): () => void {
+  try {
+    const store = context.getStore();
+    if (store === undefined) {
+      return () => {};
+    }
+    const startedAtMs = store.recorder.nowMs();
+    let finished = false;
+    return () => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      try {
+        store.recorder.addStateRead(file, Math.max(0, store.recorder.nowMs() - startedAtMs));
+      } catch {
+        // Telemetry never affects the read.
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export class PassPhaseRecorder {
   private readonly phases = new Map<ConductorPassPhase, PhaseAccumulator>();
+  private readonly stateReads = new Map<ConductorStateReadFile, { count: number; totalMs: number }>();
   private startedAtMs = 0;
 
   constructor(private readonly clockMs: () => number = () => performance.now()) {}
@@ -84,6 +117,7 @@ export class PassPhaseRecorder {
   /** Runs one pass inside this recorder's context and returns its result with the pass timing. */
   async measure<T>(pass: () => Promise<T>): Promise<{ readonly result: T; readonly timing: ConductorPassTiming | null }> {
     this.phases.clear();
+    this.stateReads.clear();
     this.startedAtMs = this.clockMs();
     const result = await context.run({ recorder: this, phase: 'decide', nested: { ms: 0 } }, pass);
     return { result, timing: this.timing() };
@@ -126,12 +160,26 @@ export class PassPhaseRecorder {
     this.phases.set(phase, current);
   }
 
+  addStateRead(file: ConductorStateReadFile, durationMs: number): void {
+    const current = this.stateReads.get(file) ?? { count: 0, totalMs: 0 };
+    current.count += 1;
+    current.totalMs += durationMs;
+    this.stateReads.set(file, current);
+  }
+
   timing(): ConductorPassTiming | null {
+    const stateReads: ConductorStateReadTiming[] = [];
+    for (const file of CONDUCTOR_STATE_READ_FILES) {
+      const read = this.stateReads.get(file);
+      if (read !== undefined && read.count > 0) {
+        stateReads.push({ file, count: read.count, totalMs: read.totalMs });
+      }
+    }
     const readings: Partial<Record<ConductorPassPhase, PhaseAccumulator>> = {};
     for (const [phase, value] of this.phases) {
       readings[phase] = value;
     }
-    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, {
+    const phaseReadings = {
       ...readings,
       ...Object.fromEntries(
         Object.entries(readings).map(([phase, acc]) => [
@@ -153,7 +201,8 @@ export class PassPhaseRecorder {
               },
         ]),
       ),
-    });
+    };
+    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads);
   }
 
   private add(phase: ConductorPassPhase, ms: number, calls: number): void {

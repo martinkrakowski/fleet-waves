@@ -37,10 +37,23 @@ export interface ConductorPassPhaseTiming {
   readonly remoteCallMs?: RemoteCallDurationSummary;
 }
 
+/** The whole-file state reads a pass measures. */
+export const CONDUCTOR_STATE_READ_FILES = ['attempts', 'run-journal', 'lane-runs'] as const;
+export type ConductorStateReadFile = (typeof CONDUCTOR_STATE_READ_FILES)[number];
+
+/** Whole-file reads of one state file during a pass: how many, and their summed wall time (milliseconds, rounded). */
+export interface ConductorStateReadTiming {
+  readonly file: ConductorStateReadFile;
+  readonly count: number;
+  readonly totalMs: number;
+}
+
 export interface ConductorPassTiming {
   readonly durationMs: number;
   /** Every phase, in `CONDUCTOR_PASS_PHASES` order. */
   readonly phases: readonly ConductorPassPhaseTiming[];
+  /** Whole-file state reads made during the pass, one entry per file read at least once; absent when none or not recorded. */
+  readonly stateReads?: readonly ConductorStateReadTiming[];
 }
 
 function isCount(value: unknown): value is number {
@@ -73,6 +86,47 @@ function roundedRemoteCallMs(value: RemoteCallDurationSummary): RemoteCallDurati
   return readRemoteCallMs({ sumMs: round(value.sumMs), p50Ms: round(value.p50Ms), maxMs: round(value.maxMs) });
 }
 
+function isStateReadFile(value: unknown): value is ConductorStateReadFile {
+  return typeof value === 'string' && (CONDUCTOR_STATE_READ_FILES as readonly string[]).includes(value);
+}
+
+const STATE_READ_KEYS: readonly string[] = ['file', 'count', 'totalMs'];
+
+/**
+ * Validates a snapshotted state-read list: an array of at most one entry per
+ * file token, each exactly `{ file, count, totalMs }`. `round` rounds the
+ * numeric fields first (live readings); anything invalid is undefined.
+ */
+function readStateReads(value: unknown, round: boolean): readonly ConductorStateReadTiming[] | undefined {
+  if (!Array.isArray(value) || value.length > CONDUCTOR_STATE_READ_FILES.length) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const out: ConductorStateReadTiming[] = [];
+  for (const item of value as unknown[]) {
+    if (!isPlainRecordObject(item)) {
+      return undefined;
+    }
+    const entry: Record<string, unknown> = item;
+    const keys = Object.keys(entry);
+    if (keys.length !== STATE_READ_KEYS.length || !keys.every((key) => STATE_READ_KEYS.includes(key))) {
+      return undefined;
+    }
+    const { file, count, totalMs } = entry;
+    if (!isStateReadFile(file) || seen.has(file) || typeof count !== 'number' || typeof totalMs !== 'number') {
+      return undefined;
+    }
+    const readCount = round ? Math.max(0, Math.round(count)) : count;
+    const readTotalMs = round ? Math.max(0, Math.round(totalMs)) : totalMs;
+    if (!isCount(readCount) || !isCount(readTotalMs)) {
+      return undefined;
+    }
+    seen.add(file);
+    out.push({ file, count: readCount, totalMs: readTotalMs });
+  }
+  return out;
+}
+
 interface PhaseReading {
   readonly ms: number;
   readonly remoteCalls: number;
@@ -86,6 +140,7 @@ interface PhaseReading {
 export function conductorPassTimingOf(
   durationMs: number,
   readings: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>,
+  stateReads?: readonly ConductorStateReadTiming[],
   isProxy: IsProxy = () => false,
 ): ConductorPassTiming | null {
   try {
@@ -123,7 +178,22 @@ export function conductorPassTimingOf(
       remoteCalls: decideReading === undefined ? 0 : Math.max(0, Math.round(decideReading.remoteCalls)),
       ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
     };
-    return { durationMs: total, phases };
+    let readStates: readonly ConductorStateReadTiming[] | undefined;
+    if (stateReads !== undefined) {
+      const stateSnap = snapshotPlainData(stateReads, isProxy);
+      if (!stateSnap.ok) {
+        return null;
+      }
+      readStates = readStateReads(stateSnap.value, true);
+      if (readStates === undefined) {
+        return null;
+      }
+    }
+    return {
+      durationMs: total,
+      phases,
+      ...(readStates === undefined || readStates.length === 0 ? {} : { stateReads: readStates }),
+    };
   } catch {
     return null;
   }
@@ -156,7 +226,13 @@ export function readConductorPassTiming(raw: unknown, isProxy: IsProxy = () => f
       const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
       phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
-    return { durationMs: record.durationMs, phases };
+    // An unreadable stateReads costs only itself: the phase timing is still valid.
+    const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
+    return {
+      durationMs: record.durationMs,
+      phases,
+      ...(stateReads === undefined || stateReads.length === 0 ? {} : { stateReads }),
+    };
   } catch {
     return null;
   }

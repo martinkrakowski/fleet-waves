@@ -64,6 +64,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { noteStateRead } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `lane-runs.json` (Q5a, D6). */
 export const LANE_RUN_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('lane-runs.json', {
@@ -396,45 +397,50 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
   ): Promise<Map<string, LaneRunRecord>> {
     const records = new Map<string, LaneRunRecord>();
     const noWrite = mode === 'peek' || this.options.readOnly === true;
-    let buffer: Buffer;
-    if (noWrite) {
-      // One bounded, no-follow read: a symlink, a non-regular file or an
-      // oversized file is unreadable, and nothing is ever quarantined.
-      const bounded = await readBoundedStoreBytes(target);
-      if (bounded.status === 'missing') {
-        return records;
-      }
-      if (bounded.status !== 'ok') {
-        throw new StateFileUnreadableReadOnlyError(target, bounded.status);
-      }
-      buffer = bounded.bytes;
-    } else {
-      try {
-        buffer = await fs.readFile(target);
-      } catch (error: unknown) {
-        if (
-          typeof error === 'object' &&
-          error !== null &&
-          (error as { code?: string }).code === 'ENOENT'
-        ) {
+    const finishRead = noteStateRead('lane-runs');
+    try {
+      let buffer: Buffer;
+      if (noWrite) {
+        // One bounded, no-follow read: a symlink, a non-regular file or an
+        // oversized file is unreadable, and nothing is ever quarantined.
+        const bounded = await readBoundedStoreBytes(target);
+        if (bounded.status === 'missing') {
           return records;
         }
-        throw error;
+        if (bounded.status !== 'ok') {
+          throw new StateFileUnreadableReadOnlyError(target, bounded.status);
+        }
+        buffer = bounded.bytes;
+      } else {
+        try {
+          buffer = await fs.readFile(target);
+        } catch (error: unknown) {
+          if (
+            typeof error === 'object' &&
+            error !== null &&
+            (error as { code?: string }).code === 'ENOENT'
+          ) {
+            return records;
+          }
+          throw error;
+        }
       }
-    }
-    const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
-    if (inspection.status === 'unknown-version') {
-      throw new StateFileUnknownVersionError(target, inspection.recordIndex);
-    }
-    if (inspection.status === 'unreadable') {
-      if (mode === 'peek') {
-        throw new StateFileUnreadableReadOnlyError(target, inspection.detail);
+      const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
+      if (inspection.status === 'unknown-version') {
+        throw new StateFileUnknownVersionError(target, inspection.recordIndex);
       }
-      return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options.readOnly === true);
+      if (inspection.status === 'unreadable') {
+        if (mode === 'peek') {
+          throw new StateFileUnreadableReadOnlyError(target, inspection.detail);
+        }
+        return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options.readOnly === true);
+      }
+      for (const item of inspection.records) {
+        records.set(item.runId, item);
+      }
+      return records;
+    } finally {
+      finishRead();
     }
-    for (const item of inspection.records) {
-      records.set(item.runId, item);
-    }
-    return records;
   }
 }
