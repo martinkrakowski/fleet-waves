@@ -253,8 +253,10 @@ export class OrchestratorRequestsUseCase implements OrchestratorRequestsPort {
         // A concurrent duplicate create can lose the save race: both callers
         // read `missing`, the first writes, and this record — opened under a
         // later clock — differs only in timestamps, so the repository refuses
-        // it as immutable-field-changed. Re-read the winner and answer from it.
-        if (saved.code === 'immutable-field-changed') {
+        // it as revision-conflict (expected revision 0, stored 1) or, for a
+        // store that checks fields first, immutable-field-changed. Re-read the
+        // winner and answer from it.
+        if (saved.code === 'revision-conflict' || saved.code === 'immutable-field-changed') {
           const raced = await this.deps.requestRepo.get(record.requestId);
           if (raced.outcome === 'found' && sameRequest(raced.request, record)) {
             return { outcome: 'exists', request: raced.request };
