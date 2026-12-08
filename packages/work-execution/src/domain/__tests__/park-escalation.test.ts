@@ -585,6 +585,34 @@ describe('decideSeatEscalation', () => {
     expect(decideSeatEscalation(seatInput({ history: new Array(1_000_000).fill(1) }), isProxy)).toEqual(stay('history-too-long'));
   });
 
+  it('accepts 256 realistic full-size journal entries (16+ keys including carry) and refuses 257 as history-too-long', () => {
+    const runId = 'run-01JB0000000000000000000000';
+    const realisticEntry = (index: number): Record<string, unknown> => ({
+      entryId: `01JB${String(index).padStart(22, '0')}`,
+      version: 1,
+      kind: 'result',
+      key: `${runId}/r2/fix@${String(index).padStart(12, '0')}`,
+      runId,
+      recordedAtIso: '2026-10-27T10:00:00.000Z',
+      mode: null,
+      expectedRevision: null,
+      mintedId: null,
+      outcome: 'refused',
+      reasonCode: 'gate-failed',
+      detail: null,
+      grantId: null,
+      state: 'fixing',
+      attemptId: 'attempt-example-1',
+      carry: Object.fromEntries(Array.from({ length: 16 }, (_, k) => [`field${k}`, `value-${index}-${k}`])),
+    });
+    const full = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, (_, index) => realisticEntry(index));
+    // Every entry is well-formed, so a rejection can only come from the cost bounds.
+    expect(decideSeatEscalation(seatInput({ history: full }), isProxy)).toEqual(ESCALATE_SEAT_B);
+    expect(decideSeatEscalation(seatInput({ history: [...full, realisticEntry(PARK_ESCALATION_HISTORY_MAX)] }), isProxy)).toEqual(
+      stay('history-too-long'),
+    );
+  });
+
   it('refuses with escalation-seat-equals-reviewer when escalationSeat matches reviewerModel', () => {
     for (const [escalationSeat, reviewerModel] of [
       ['model-a', 'model-a'],
@@ -734,18 +762,19 @@ describe('decideSeatEscalation', () => {
       expect(decideSeatEscalation(seatInput({ history }), isProxy)).toEqual(malformedHistory);
     }
 
-    // Cost bounds: too many nodes, too deep and cyclic input are refused without a walk past the limit.
+    // Cost bounds: each history entry is projected to { reasonCode, mode }, so a wide, deep or cyclic entry
+    // escalates; a 33-key entry is still refused, and so is a nested findings value.
     const wide = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`k${i}`, i]));
-    expect(decideSeatEscalation(seatInput({ history: Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, () => ({ ...wide })) }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, () => ({ ...wide })) }), isProxy)).toEqual(ESCALATE_SEAT_B);
     expect(decideSeatEscalation(seatInput({ history: [{ ...wide, k32: 1 }] }), isProxy)).toEqual(malformedHistory);
     let nested: Record<string, unknown> = { leaf: 1 };
     for (let i = 0; i < 10; i += 1) {
       nested = { next: nested };
     }
-    expect(decideSeatEscalation(seatInput({ history: [nested] }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: [nested] }), isProxy)).toEqual(ESCALATE_SEAT_B);
     const cyclic: Record<string, unknown> = { entryId: 'e1' };
     cyclic.self = cyclic;
-    expect(decideSeatEscalation(seatInput({ history: [cyclic] }), isProxy)).toEqual(malformedHistory);
+    expect(decideSeatEscalation(seatInput({ history: [cyclic] }), isProxy)).toEqual(ESCALATE_SEAT_B);
     expect(decideSeatEscalation(seatInput({ parked: parkedWith('blocker-after-round-2', { findings: [{ ...FINDING, extra: nested }] }) }), isProxy)).toEqual(malformedParked);
   });
 });
