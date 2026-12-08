@@ -6,18 +6,27 @@
  * the h3 web handler in process: no socket, no timer.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { types } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AddressInfo } from "node:net";
-import { createApp, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
+import {
+  createApp,
+  createEvent,
+  createRouter,
+  eventHandler,
+  type EventHandler,
+  type H3Event,
+} from "h3";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { parseInstallation, type FleetInstallation } from "@fleet/installation";
+import { parseInstallation, resolveSeatsPolicy, type FleetInstallation } from "@fleet/installation";
 import {
   AttemptRepositoryAdapter,
+  ExecutionJournalAdapter,
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
+  SeatTicketRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   type AttemptRecord,
   type WorkOrderRecord,
@@ -39,6 +48,8 @@ import {
 } from "../server/wiring/work/composition.js";
 
 const NOW = "2026-12-08T10:00:00.000Z";
+const MINTED_OBSERVATION_ID = "obs-minted-1";
+const OBSERVATION_COOLDOWN_MINUTES = 90;
 const PROJECT = "project-seats-obs-1";
 const WORK_ORDER_ID = "wo-seats-obs-1";
 const ATTEMPT_ID = "attempt-seats-obs-1";
@@ -163,8 +174,7 @@ interface Envelope {
 
 describe("seat observation and work-order seat routes", () => {
   let tempDir: string;
-  let server: Server;
-  let baseUrl: string;
+  let route: EventHandler;
   let observationsPost: EventHandler;
   let seatsGet: EventHandler;
 
@@ -175,7 +185,7 @@ describe("seat observation and work-order seat routes", () => {
     ]);
   });
 
-  beforeEach(async () => {
+  beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "fleet-api-seats-obs-test-"));
     configureWorkComposition(null);
     const app = createApp();
@@ -183,35 +193,43 @@ describe("seat observation and work-order seat routes", () => {
     router.post("/v1/seats/observations", eventHandler((event) => observationsPost(event)));
     router.get("/v1/work-orders/:id/seats", eventHandler((event) => seatsGet(event)));
     app.use(router.handler);
-
-    server = createServer(toNodeListener(app));
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", () => resolve());
-    });
-    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    route = router.handler;
   });
 
-  afterEach(async () => {
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-    });
+  afterEach(() => {
     configureWorkComposition(null);
     rmSync(tempDir, { recursive: true, force: true });
   });
+
+  /**
+   * A h3 event over a minimal node request/response pair: no socket, no
+   * listener, no timer. The body is pre-attached in h3's raw-body slot so the
+   * route reads it twice (bounded read, then JSON parse) without a stream.
+   */
+  function syntheticEvent(method: string, url: string, body?: Buffer): H3Event {
+    const headers: Record<string, string> = { host: "localhost" };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      headers["content-length"] = String(body.byteLength);
+    }
+    const req = { method, url, headers } as unknown as IncomingMessage;
+    const res = { statusCode: 200, statusMessage: "" } as unknown as ServerResponse;
+    const event = createEvent(req, res);
+    if (body !== undefined) {
+      event._requestBody = body as unknown as NonNullable<H3Event["_requestBody"]>;
+    }
+    return event;
+  }
 
   async function call(
     method: string,
     path: string,
     body?: string,
   ): Promise<{ status: number; text: string; body: Envelope }> {
-    const response = await fetch(`${baseUrl}${path}`, {
-      method,
-      ...(body === undefined
-        ? {}
-        : { body, headers: { "content-type": "application/json" } }),
-    });
-    const text = await response.text();
-    return { status: response.status, text, body: JSON.parse(text) as Envelope };
+    const event = syntheticEvent(method, path, body === undefined ? undefined : Buffer.from(body));
+    const result = await route(event);
+    const text = JSON.stringify(result ?? null);
+    return { status: event.node.res.statusCode, text, body: result as Envelope };
   }
 
   const post = (body: unknown): Promise<{ status: number; text: string; body: Envelope }> =>
@@ -221,10 +239,61 @@ describe("seat observation and work-order seat routes", () => {
     call("GET", `/v1/work-orders/${id}/seats`);
 
   function configure(options: { stateDir?: string } = {}): void {
+    const stateDir = options.stateDir;
+    if (stateDir === undefined) {
+      configureWorkComposition({ installation: installationFixture() });
+      return;
+    }
     configureWorkComposition({
-      ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
-      installation: installationFixture(),
+      ...createConfiguredWorkComposition({
+        stateDir,
+        installation: installationFixture(),
+      }),
+      ...deterministicSeatUseCases(stateDir),
     });
+  }
+
+  /**
+   * The composition's seat use cases rebuilt over the same temp-dir stores
+   * with a fixed clock and a fixed observation id: every recorded timestamp
+   * and minted id in the tests is deterministic.
+   */
+  function deterministicSeatUseCases(
+    stateDir: string,
+  ): Pick<WorkComposition, "recordSeatObservation" | "readSeatAssignments"> {
+    const installation = installationFixture();
+    return {
+      recordSeatObservation: new RecordSeatObservationUseCase({
+        observations: new SeatObservationRepositoryAdapter({ stateDir }),
+        attempts: new AttemptRepositoryAdapter({ stateDir }),
+        isProxy: types.isProxy,
+        nowIso: () => NOW,
+        mintObservationId: () => MINTED_OBSERVATION_ID,
+        observationCooldownMinutes: OBSERVATION_COOLDOWN_MINUTES,
+      }),
+      readSeatAssignments: new ReadSeatAssignmentsUseCase({
+        workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
+        attemptRepo: new AttemptRepositoryAdapter({ stateDir, readOnly: true }),
+        seatCatalog: new SeatCatalogAdapter(installation),
+        seatTicketRepo: new SeatTicketRepositoryAdapter({ stateDir, readOnly: true }),
+        seatObservationRepo: new SeatObservationRepositoryAdapter({ stateDir, readOnly: true }),
+        executionJournal: new ExecutionJournalAdapter({ stateDir, readOnly: true }),
+        seatsPolicy: resolveSeatsPolicy(installation.policy),
+        isProxy: types.isProxy,
+        nowIso: () => NOW,
+      }),
+    };
+  }
+
+  /** The configured composition, seat use cases fixed-clock, before stubbing. */
+  function configuredBase(): WorkComposition {
+    return {
+      ...createConfiguredWorkComposition({
+        stateDir: tempDir,
+        installation: installationFixture(),
+      }),
+      ...deterministicSeatUseCases(tempDir),
+    };
   }
 
   /** The configured composition with the seat use cases replaced by stubs. */
@@ -232,10 +301,7 @@ describe("seat observation and work-order seat routes", () => {
     stubs: Partial<Pick<WorkComposition, "recordSeatObservation" | "readSeatAssignments">>,
   ): void {
     configureWorkComposition({
-      ...createConfiguredWorkComposition({
-        stateDir: tempDir,
-        installation: installationFixture(),
-      }),
+      ...configuredBase(),
       ...stubs,
     });
   }
@@ -285,7 +351,7 @@ describe("seat observation and work-order seat routes", () => {
       expect(result.observation.via).toBe("mcp");
       expect(result.observation.seatId).toBe("impl-a");
       expect(result.observation.outcome).toBe("rate-limited");
-      expect(typeof result.observation.observationId).toBe("string");
+      expect(result.observation.observationId).toBe(MINTED_OBSERVATION_ID);
       expect(result.cooling).toBe(true);
       expect(await new SeatObservationRepositoryAdapter({ stateDir: tempDir }).listSeatObservations()).toHaveLength(1);
     });
@@ -426,10 +492,7 @@ describe("seat observation and work-order seat routes", () => {
     });
 
     it("POST /v1/seats/observations refuses Proxy and throwing-getter payloads without crashing", async () => {
-      const base = createConfiguredWorkComposition({
-        stateDir: tempDir,
-        installation: installationFixture(),
-      });
+      const base = configuredBase();
       await seedState();
       configureStubs({
         recordSeatObservation: {
@@ -507,7 +570,7 @@ describe("seat observation and work-order seat routes", () => {
         observationId: "obs-cool-1",
         seatId: "impl-a",
         outcome: "rate-limited",
-        observedAtIso: new Date().toISOString(),
+        observedAtIso: NOW,
         subject: { attemptId: ATTEMPT_ID },
         via: "mcp",
       });
@@ -557,10 +620,11 @@ describe("seat observation and work-order seat routes", () => {
 
     it("GET /v1/work-orders/:id/seats rejects invalid route parameters with 400", async () => {
       configure({ stateDir: tempDir });
-      // `fetch` normalizes bare dot segments away, so the route-level refusals
-      // here are malformed percent-encoding and control characters; a hostile
-      // but well-formed id is the use case's own 404, never a route refusal.
-      for (const id of ["%zz", "%0a"]) {
+      // A bare dot segment no longer needs a client excuse: the synthetic
+      // request hands the path to the router verbatim, so `.`, `..`,
+      // malformed percent-encoding and control characters all reach
+      // routeParam and are refused with 400, never echoed.
+      for (const id of [".", "..", "%zz", "%0a"]) {
         const res = await get(id);
         expect(res.status, id).toBe(400);
         expect(res.body.code, id).toBe("INVALID_REQUEST");
@@ -605,10 +669,7 @@ describe("seat observation and work-order seat routes", () => {
     });
 
     it("GET /v1/work-orders/:id/seats refuses Proxy and throwing-getter inputs without crashing", async () => {
-      const base = createConfiguredWorkComposition({
-        stateDir: tempDir,
-        installation: installationFixture(),
-      });
+      const base = configuredBase();
       await seedState();
       configureStubs({
         readSeatAssignments: {
