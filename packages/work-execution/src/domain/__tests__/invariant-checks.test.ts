@@ -142,6 +142,150 @@ describe("INV1 gating stalls", () => {
   });
   it("is unknown when unavailable", () => {
     expect(verdictOf("INV1", { gatingStalls: UNAVAILABLE })).toBe("unknown");
+    expect(run({ gatingStalls: UNAVAILABLE }).find((r) => r.id === "INV1")).toMatchObject({
+      id: "INV1",
+      verdict: "unknown",
+      evidence: ["refusal:probe-unavailable"],
+    });
+  });
+
+  const inv1 = (gatingStalls: unknown, thresholds?: unknown) =>
+    run({ gatingStalls }, thresholds).find((r) => r.id === "INV1")!;
+  const entry = (runId: string, ageMin: number, jobPresent: boolean, extraMs = 0) => ({
+    runId,
+    gatingSinceIso: minutesAgo(ageMin, extraMs),
+    jobPresent,
+  });
+
+  it("reports noJob and oldestMin counted over the stalled entries only", () => {
+    const r = inv1([
+      entry("a", 31, true),
+      entry("b", 3, false),
+      entry("c", 45, true),
+      entry("d", 1, false),
+      entry("e", 29, true),
+      entry("f", 40, false),
+    ]);
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45"]);
+  });
+
+  it("does not let an unstalled entry set oldestMin or noJob", () => {
+    const r = inv1([entry("a", 3, false), entry("b", 29, true), entry("c", 1, false)]);
+    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3"]);
+  });
+
+  it("floors oldestMin to whole minutes", () => {
+    const r = inv1([entry("a", 31, true, 59_999)], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31"]);
+  });
+
+  it("reports noJob=0 and oldestMin=0 when nothing is stalled", () => {
+    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0"]);
+    expect(inv1([entry("a", 29, true), entry("b", 1, false)]).evidence).toEqual([
+      "stalled=0",
+      "min=5",
+      "noJob=0",
+      "oldestMin=0",
+    ]);
+  });
+
+  it("counts every stalled entry without a job in noJob on a failing pass", () => {
+    const r = inv1([entry("a", 50, false), entry("b", 60, false), entry("c", 35, true)], {
+      gatingStallMinCount: 3,
+    });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60"]);
+  });
+
+  it("INV1 returns unknown with refusal:malformed-field for malformed gatingStalls entries", () => {
+    const good = (n: number) => Array.from({ length: n }, (_, i) => entry(`r${i}`, 40, true));
+    const bad: unknown[] = [
+      "not-an-array",
+      7,
+      true,
+      { length: 1, 0: entry("a", 40, true) },
+      { length: 2 ** 31 },
+      [null],
+      ["x"],
+      [[entry("a", 40, true)]],
+      [{ ...entry("a", 40, true), runId: 5 }],
+      [{ ...entry("a", 40, true), gatingSinceIso: 5 }],
+      [{ ...entry("a", 40, true), jobPresent: "true" }],
+      [{ ...entry("a", 40, true), jobPresent: 1 }],
+      [{ ...entry("a", 40, true), gatingSinceIso: "yesterday" }],
+      [{ ...entry("a", 40, true), gatingSinceIso: "2026-12-02T11:00:00" }],
+      [{ gatingSinceIso: minutesAgo(40), jobPresent: true }],
+      [{ runId: "a", jobPresent: true }],
+      [{ runId: "a", gatingSinceIso: minutesAgo(40) }],
+      [...good(5), { ...entry("z", 40, true), jobPresent: "no" }],
+    ];
+    for (const probe of bad) {
+      const r = inv1(probe);
+      expect(r.verdict, JSON.stringify(probe)).toBe("unknown");
+      expect(r.evidence, JSON.stringify(probe)).toEqual(["refusal:malformed-field"]);
+    }
+  });
+
+  it("reads only own fields: an inherited or __proto__ payload is never a reading", () => {
+    const polluted = JSON.parse(
+      `[{"__proto__":{"runId":"a","gatingSinceIso":"${minutesAgo(40)}","jobPresent":true}}]`,
+    );
+    expect(inv1(polluted)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+    const withCtor = JSON.parse(
+      `[{"constructor":{"x":1},"prototype":{"y":2},"runId":"a","gatingSinceIso":"${minutesAgo(40)}","jobPresent":false}]`,
+    );
+    expect(inv1(withCtor, { gatingStallMinCount: 1 })).toMatchObject({
+      verdict: "fail",
+      evidence: ["stalled=1", "min=1", "noJob=1", "oldestMin=40"],
+    });
+  });
+
+  it("INV1 refuses hostile gatingStalls input with refusal:hostile-input", () => {
+    let ran = false;
+    const throwing = [
+      {
+        runId: "a",
+        gatingSinceIso: minutesAgo(40),
+        get jobPresent() {
+          ran = true;
+          throw new Error("boom");
+        },
+      },
+    ];
+    const sparse = new Array(3);
+    sparse[2] = entry("a", 40, true);
+    const hostile: [string, unknown][] = [
+      ["undefined", undefined],
+      ["sparse array", sparse],
+      ["throwing getter", throwing],
+      ["proxy probe", new Proxy([entry("a", 40, true)], {})],
+      ["proxy item", [new Proxy(entry("a", 40, true), {})]],
+      ["oversized array", Array.from({ length: 513 }, (_, i) => entry(`r${i}`, 40, true))],
+      ["enormous array", Array.from({ length: 100_000 }, () => 1)],
+    ];
+    for (const [label, probe] of hostile) {
+      const r = run({ gatingStalls: probe });
+      expect(r, label).toHaveLength(INVARIANT_IDS.length);
+      expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
+      expect(
+        r.every((x) => x.verdict === "unknown" && x.evidence.length === 1 && x.evidence[0] === "refusal:hostile-input"),
+        label,
+      ).toBe(true);
+    }
+    expect(ran).toBe(false);
+  });
+
+  it("refuses every check with refusal:invalid-snapshot for a null snapshot and refusal:hostile-input for an undefined one", () => {
+    const expected: [unknown, string][] = [
+      [null, "refusal:invalid-snapshot"],
+      [undefined, "refusal:hostile-input"],
+    ];
+    for (const [snap, code] of expected) {
+      const r = evaluateInvariants(snap as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+      expect(r.find((x) => x.id === "INV1")).toMatchObject({ verdict: "unknown", evidence: [code] });
+    }
   });
 });
 
