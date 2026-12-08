@@ -33,7 +33,7 @@ export interface ConductorPassPhaseTiming {
   readonly ms: number;
   /** Remote executor calls made while this phase was active. */
   readonly remoteCalls: number;
-  /** Wall-time summary of those calls' durations; absent when none recorded. */
+  /** Wall-time summary of those calls; sums per-call wall time (overlapping calls can exceed the phase ms); absent when none recorded. */
   readonly remoteCallMs?: RemoteCallDurationSummary;
 }
 

@@ -95,7 +95,7 @@ describe('PassPhaseRecorder', () => {
     expect(collect?.remoteCallMs).toEqual({ sumMs: 650, p50Ms: 150, maxMs: 300 });
   });
 
-  it('is consistent: per-phase remoteCallMs.sumMs never exceeds the phase ms total', async () => {
+  it('sequential calls: sumMs stays within phase ms', async () => {
     const clock = fakeClock();
     const recorder = new PassPhaseRecorder(clock.now);
     const { timing } = await recorder.measure(async () => {
