@@ -1,5 +1,5 @@
 import { types } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createCodec,
   InvalidCodecSchemaError,
@@ -9,8 +9,10 @@ import {
   MAX_SCHEMA_NODES,
   MAX_SCHEMA_STRING_LENGTH,
 } from '../codec.js';
-import type { CodecEnv, DecodeResult, RootCodecSchema, Validated } from '../codec.js';
+import type { CodecEnv, DecodeRefusalReason, DecodeResult, RootCodecSchema, Validated } from '../codec.js';
 import { MAX_DEPTH, MAX_SCHEMA_FIELDS } from '../plain-record.js';
+import { DEFAULT_PLAIN_DATA_LIMITS } from '../plain-data-snapshot.js';
+import { ADVERSARIAL_CORPUS, runAdversarialCorpus } from '../adversarial-corpus.js';
 
 const env: CodecEnv = { isProxy: types.isProxy };
 
@@ -442,14 +444,18 @@ describe('createCodec', () => {
     expectInvalid(field({ kind: 'number', maxLength: 1 }));
   });
 
-  it('compiles standalone RegExp before wrapping and rejects early-closing patterns', () => {
+  it('rejects malformed, early-closing, and native-RegExp-invalid patterns', () => {
     const field = (pattern: unknown) => (): unknown =>
       make(objectOf({ a: { kind: 'string', pattern } }));
 
-    for (const pattern of ['a)|(|b', 'x)|(.*', '[])|(|[]']) {
+    // Early-closing and malformed patterns: refused as a whole, layer by layer.
+    for (const pattern of ['a)|(|b', 'x)|(.*', '[])|(|[]', '(', '[', '*', '\\', 'a{2,1}']) {
       expectInvalid(field(pattern));
     }
-    for (const pattern of ['(', '[', '*', '\\', 'a{2,1}', '(?<n>a)(?<n>b)']) {
+    // Rejected by the native engine alone: duplicate group names are legal
+    // NFA-subset syntax `compileSafePattern` does not check, so only the
+    // standalone `new RegExp` compile can refuse them.
+    for (const pattern of ['(?<n>a)(?<n>b)']) {
       expectInvalid(field(pattern));
     }
     for (const pattern of [5, null, {}, [], undefined, /a/]) {
@@ -517,7 +523,7 @@ describe('createCodec', () => {
     expect(field('a\\0b')()).toBeDefined();
   });
 
-  it('returns hostile when env is null or Object.getOwnPropertyDescriptor throws', () => {
+  it('returns hostile on decode when env is a revoked Proxy or descriptor lookup throws, and rejects null env at creation', () => {
     const { proxy, revoke } = Proxy.revocable({ isProxy: types.isProxy }, {});
     const codec = make(objectOf({}), 'test.schema', proxy);
     expect(codec.decode({}).ok).toBe(true);
@@ -771,5 +777,219 @@ describe('createCodec', () => {
     expectInvalid(() => createCodec('typed', { kind: 'object', exact: true, fields: { a: { optional: true } } }, env));
     // @ts-expect-error object schemas must declare exact true
     expectInvalid(() => createCodec('typed', { kind: 'object', exact: false, fields: {} }, env));
+  });
+});
+
+describe('bounded-time pattern matching', () => {
+  const field = (pattern: string) => (): unknown =>
+    make(objectOf({ a: { kind: 'string', pattern } }));
+
+  it('refuses pathological patterns on long non-matching inputs with linear character reads', () => {
+    const input = 'a'.repeat(16_383) + '!';
+    for (const pattern of ['(a|a?)+$', '([a-z]+)*$', 'a*a*a*a*a*b']) {
+      const codec = make(objectOf({ a: { kind: 'string', pattern } }));
+      const spy = vi.spyOn(String.prototype, 'charCodeAt');
+      try {
+        spy.mockClear();
+        expectRefusal(codec.decode({ a: input }), 'pattern-mismatch', 'a');
+        expect(spy.mock.calls.length).toBeLessThanOrEqual(input.length);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  }, 5_000);
+
+  it('refuses patterns exceeding group depth, NFA node, or repeat-bound limits', () => {
+    for (const pattern of [
+      '('.repeat(25) + 'a' + ')'.repeat(25),
+      '(?:a{1000}){21}',
+      'a{0,1001}',
+    ]) {
+      let thrown: unknown;
+      try {
+        field(pattern)();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(InvalidCodecSchemaError);
+      expect((thrown as InvalidCodecSchemaError).reason).toBe('pattern');
+    }
+  });
+});
+
+describe('adversarial corpus', () => {
+  const CORPUS_SCHEMA = objectOf({ a: { kind: 'string', maxLength: 8 } });
+
+  it('runAdversarialCorpus accepts a createCodec instance and CodecEnv at typecheck', () => {
+    const codec = createCodec('corpus', CORPUS_SCHEMA as RootCodecSchema, env);
+    const outcomes: readonly { id: string; refused: boolean }[] = runAdversarialCorpus(codec, env);
+    expect(outcomes.every((outcome) => typeof outcome.id === 'string')).toBe(true);
+  });
+
+  it('decodes valid { a: "x" } with the corpus schema', () => {
+    const codec = make(CORPUS_SCHEMA, 'corpus');
+    expect(codec.decode({ a: 'x' })).toEqual({ ok: true, value: { a: 'x' } });
+  });
+
+  const EXPECTED_REASON: Record<string, DecodeRefusalReason> = {
+    // Kernel-refused: snapshotPlainData refuses and decode forwards path null.
+    proxy: 'proxy',
+    'revoked-proxy': 'proxy',
+    getter: 'accessor',
+    setter: 'accessor',
+    cycle: 'cycle',
+    'symbol-key': 'symbol-key',
+    'sparse-array': 'sparse-array',
+    'over-deep': 'too-deep',
+    'over-wide': 'too-many-keys',
+    'over-long-string': 'too-long',
+    'huge-array-length': 'too-many-items',
+    nan: 'non-finite-number',
+    infinity: 'non-finite-number',
+    'negative-zero': 'negative-zero',
+    'non-plain-prototype': 'not-plain',
+    'class-instance': 'not-plain',
+    'function-value': 'unsupported-type',
+    // Kernel-accepted, codec-refused by the decoding layer.
+    'proto-key': 'reserved-key',
+    'constructor-key': 'reserved-key',
+    'array-like': 'unknown-key',
+  };
+
+  it('covers every ADVERSARIAL_CORPUS entry id in EXPECTED_REASON', () => {
+    expect(Object.keys(EXPECTED_REASON).sort()).toEqual(ADVERSARIAL_CORPUS.map((e) => e.id).sort());
+  });
+
+  it.each(ADVERSARIAL_CORPUS)('refuses corpus entry $id with its expected reason', (entry) => {
+    const codec = make(CORPUS_SCHEMA, 'corpus');
+    expect(codec.decode(entry.build())).toEqual({
+      ok: false,
+      reason: EXPECTED_REASON[entry.id],
+      path: null,
+    });
+  });
+});
+
+describe('kernel-boundary snapshot forwarding', () => {
+  const NESTED_SCHEMA = objectOf({
+    a: objectOf({ b: { kind: 'array', items: { kind: 'string' } } }),
+  });
+  const plainCodec = make(NESTED_SCHEMA, 'nested');
+  const arrayCodec = make({ kind: 'array', items: objectOf({ a: { kind: 'string' } }) }, 'array');
+  const exactCodec = make(objectOf({ a: { kind: 'string' } }), 'exact');
+
+  it('refuses a Proxy and a revoked Proxy with proxy and path null', () => {
+    expectRefusal(plainCodec.decode(new Proxy({ a: { b: [] } }, {})), 'proxy', null);
+    const revoked = Proxy.revocable({ a: { b: [] } }, {});
+    revoked.revoke();
+    expectRefusal(plainCodec.decode(revoked.proxy), 'proxy', null);
+  });
+
+  it('refuses a nested own getter at a.b[0] with accessor and path null without invoking it', () => {
+    let reads = 0;
+    const items: unknown[] = [];
+    Object.defineProperty(items, 0, {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return 'x';
+      },
+    });
+    expectRefusal(plainCodec.decode({ a: { b: items } }), 'accessor', null);
+    expect(reads).toBe(0);
+  });
+
+  it('refuses a nested non-enumerable property at a.b with not-enumerable and path null', () => {
+    const inner: Record<string, unknown> = {};
+    Object.defineProperty(inner, 'b', { value: 1, enumerable: false });
+    expectRefusal(plainCodec.decode({ a: inner }), 'not-enumerable', null);
+  });
+
+  it('refuses a nested sparse array hole at a.b[0] with sparse-array and path null', () => {
+    // eslint-disable-next-line no-sparse-arrays -- a hole is the hostile shape under test
+    expectRefusal(plainCodec.decode({ a: { b: [, 'y', 'z'] } }), 'sparse-array', null);
+  });
+
+  it('refuses a nested arguments object at a.b with not-enumerable and path null', () => {
+    function takeArguments(): unknown {
+      // eslint-disable-next-line prefer-rest-params -- a mapped `arguments` object is the hostile shape under test
+      return arguments;
+    }
+    expectRefusal(plainCodec.decode({ a: { b: takeArguments() } }), 'not-enumerable', null);
+  });
+
+  it('refuses a class instance new Box() with not-plain and path null', () => {
+    class Box {
+      value = 1;
+    }
+    expectRefusal(plainCodec.decode({ a: { b: [] }, box: new Box() }), 'not-plain', null);
+  });
+
+  it('refuses a typed array Uint8Array with not-plain and path null', () => {
+    expectRefusal(plainCodec.decode({ a: { b: new Uint8Array([1, 2]) } }), 'not-plain', null);
+  });
+
+  it('refuses a plain array-like against an array schema with wrong-type', () => {
+    expectRefusal(arrayCodec.decode({ 0: 'a', length: 1 }), 'wrong-type', null);
+  });
+
+  it('refuses a plain array-like against an exact object schema with unknown-key', () => {
+    expectRefusal(exactCodec.decode({ 0: 'a', length: 1 }), 'unknown-key', null);
+  });
+
+  it('refuses a circular reference with cycle and path null', () => {
+    const cycle: Record<string, unknown> = {};
+    cycle['self'] = cycle;
+    expectRefusal(plainCodec.decode(cycle), 'cycle', null);
+  });
+
+  it('refuses undefined, bigint, symbol, and function with unsupported-type and path null', () => {
+    for (const input of [undefined, 1n, Symbol('s'), () => 1]) {
+      expectRefusal(exactCodec.decode(input), 'unsupported-type', null);
+    }
+  });
+
+  it('refuses NaN and Infinity with non-finite-number and path null', () => {
+    for (const input of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expectRefusal(exactCodec.decode(input), 'non-finite-number', null);
+    }
+  });
+
+  it('refuses negative zero with negative-zero and path null', () => {
+    expectRefusal(exactCodec.decode(-0), 'negative-zero', null);
+  });
+
+  it('refuses a symbol own key with symbol-key and path null', () => {
+    expectRefusal(exactCodec.decode({ a: 'x', [Symbol('s')]: 1 }), 'symbol-key', null);
+  });
+
+  it('refuses an input deeper than DEFAULT_PLAIN_DATA_LIMITS.maxDepth with too-deep and path null', () => {
+    let deep: Record<string, unknown> = {};
+    for (let i = 0; i < DEFAULT_PLAIN_DATA_LIMITS.maxDepth + 1; i += 1) {
+      deep = { child: deep };
+    }
+    expectRefusal(exactCodec.decode(deep), 'too-deep', null);
+  });
+
+  it('refuses an object with more than DEFAULT_PLAIN_DATA_LIMITS.maxKeys keys with too-many-keys and path null', () => {
+    const wide: Record<string, unknown> = {};
+    for (let i = 0; i <= DEFAULT_PLAIN_DATA_LIMITS.maxKeys; i += 1) {
+      wide[`k${i}`] = i;
+    }
+    expectRefusal(exactCodec.decode(wide), 'too-many-keys', null);
+  });
+
+  it('refuses an input exceeding DEFAULT_PLAIN_DATA_LIMITS.maxNodes with too-many-nodes and path null', () => {
+    const branch = (depth: number): unknown =>
+      depth === 0 ? { leaf: true } : { l: branch(depth - 1), r: branch(depth - 1) };
+    expectRefusal(exactCodec.decode(branch(12)), 'too-many-nodes', null);
+  });
+
+  it('refuses an enormous array length with too-many-items and path null', () => {
+    expectRefusal(arrayCodec.decode(new Array(1_000_000)), 'too-many-items', null);
+  });
+
+  it('refuses an over-long string with too-long and path null', () => {
+    expectRefusal(exactCodec.decode('x'.repeat(DEFAULT_PLAIN_DATA_LIMITS.maxStringLength + 1)), 'too-long', null);
   });
 });
