@@ -341,9 +341,7 @@ describe('cutover switch shadow parks through the CLI (SW2b3)', () => {
     await expect(fs.stat(path.join(fx.stateDir, 'cutover.json'))).rejects.toThrow();
     await expect(fs.stat(path.join(fx.stateDir, 'cutover-journal.json'))).rejects.toThrow();
     await expect(fs.stat(path.join(fx.stateDir, 'shadow-park-journal.json'))).rejects.toThrow();
-    // The fixture shells out to real git; the default 5s is too tight on a
-    // loaded host.
-  }, 60_000);
+  });
 
   it('releases an ordinary shadow parked entry end to end and journals its intent in the shadow-park store', async () => {
     const fx = await fixture({ policy: SHADOW_POLICY });
@@ -393,5 +391,5 @@ describe('cutover switch shadow parks through the CLI (SW2b3)', () => {
     if (everyCutoverKey.outcome === 'listed') {
       expect(everyCutoverKey.entries.every((entry) => entry.key.startsWith('cutover/switch@'))).toBe(true);
     }
-  }, 60_000);
+  });
 });
