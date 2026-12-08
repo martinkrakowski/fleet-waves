@@ -194,6 +194,31 @@ export const WORKTREE_GC_CALL_TIMEOUT_MS = 15_000;
 /** How long a refused run is skipped by later sweeps before it is looked at again. */
 export const WORKTREE_GC_REFUSED_MEMO_MS = 6 * 60 * 60 * 1000;
 
+/**
+ * A copy of a persisted refused memo whose every expiry is capped at one memo window from `nowMs`, so
+ * a corrupt or hostile state file cannot park a run for longer than a sweep would. A shorter expiry is
+ * never lengthened; an unreadable entry, an unsafe key or an entry past the cap is dropped.
+ */
+export function clampRefusedMemo(memo: Readonly<Record<string, number>> | undefined, nowMs: number): Record<string, number> {
+  const ceiling = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
+  const clamped: Record<string, number> = {};
+  if (memo === undefined) {
+    return clamped;
+  }
+  let count = 0;
+  for (const [runId, expiry] of Object.entries(memo)) {
+    if (count >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+      break;
+    }
+    if (runId === '__proto__' || runId === 'constructor' || runId === 'prototype' || !Number.isFinite(expiry)) {
+      continue;
+    }
+    clamped[runId] = Math.min(expiry, ceiling);
+    count += 1;
+  }
+  return clamped;
+}
+
 /** The call's answer, or a rejection when it runs past `ms` (the call itself is not cancelled). */
 async function withTimeout<T>(
   promise: Promise<T>,
@@ -563,6 +588,7 @@ export class WorktreeGcGate {
   ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
     const store = this.store;
     if (store === undefined) {
+      this.refusedMemo = clampRefusedMemo(this.refusedMemo, nowMs);
       const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
       if (reason === null) {
         this.takeLease(nowMs, leaseMs);
@@ -580,7 +606,7 @@ export class WorktreeGcGate {
           this.lastRunMs = current.lastRunMs;
           this.runningUntilMs = current.runningUntilMs;
           this.cursor = current.cursor ?? null;
-          this.refusedMemo = { ...(current.refusedMemo ?? {}) };
+          this.refusedMemo = clampRefusedMemo(current.refusedMemo, nowMs);
         } else {
           this.runningUntilMs = 0;
         }
@@ -639,7 +665,10 @@ export class WorktreeGcGate {
   /** Fold one sweep's progress into the gate's cursor and refused memo (in memory; the caller persists). */
   private applyProgress(nowMs: number, nextCursor: string | null, refusedRunIds: readonly string[]): void {
     this.cursor = nextCursor;
-    const live = Object.entries(this.refusedMemo).filter(([, expiry]) => expiry > nowMs);
+    const ceiling = nowMs + WORKTREE_GC_REFUSED_MEMO_MS;
+    const live = Object.entries(this.refusedMemo)
+      .filter(([, expiry]) => expiry > nowMs)
+      .map(([runId, expiry]): [string, number] => [runId, Math.min(expiry, ceiling)]);
     const memo: Record<string, number> = Object.fromEntries(live);
     for (const runId of refusedRunIds) {
       if (Object.keys(memo).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
