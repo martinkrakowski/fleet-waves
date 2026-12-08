@@ -8,7 +8,7 @@
 
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -18,7 +18,8 @@ import { isFleetInstallationV2, parseInstallation } from '@fleet/installation';
 import { ExecutorForHost, SshExecutor } from '@fleet/work-execution';
 import type { CommandExecutorPort } from '@fleet/work-execution';
 
-import { resolveE2eDir, startE2eFixture } from './fixture.js';
+import { findProcessesWithArgument, resolveE2eDir, startE2eFixture } from './fixture.js';
+import { pickDialablePortPair } from './port-pair.js';
 
 /** The legacy executor must never be used: the record confirms an ssh host. */
 class ThrowingExecutor implements CommandExecutorPort {
@@ -102,6 +103,64 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
         await expect(fs.stat(fixture.dir)).rejects.toThrow();
       },
     );
+
+    /**
+     * Starts a fixture, opens one real `ssh -N` forwarder through its wrapper
+     * (the argv RunnerTunnelAdapter spawns, `-F <fixture config>` forced by
+     * the wrapper), runs `body`, and tears down in `finally` as a test would.
+     */
+    async function runWithForwarder(
+      seen: { config: string },
+      body: () => void,
+    ): Promise<void> {
+      const fixture = await startE2eFixture();
+      const config = path.join(fixture.home, '.ssh', 'config');
+      seen.config = config;
+      try {
+        const port = await pickDialablePortPair();
+        const child = spawn(
+          path.join(fixture.bin, 'ssh'),
+          ['-N', '-L', `127.0.0.1:${port + 1}:127.0.0.1:${port}`, '--', fixture.alias],
+          { detached: true, stdio: 'ignore' },
+        );
+        child.once('error', () => {});
+        for (let i = 0; i < 100; i += 1) {
+          if ((await findProcessesWithArgument(config)).length > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        // The forwarder is really running before the teardown is judged.
+        expect((await findProcessesWithArgument(config)).length).toBeGreaterThan(0);
+        body();
+      } finally {
+        await fixture.stop();
+      }
+    }
+
+    it(
+      'leaves no ssh forwarder for the fixture config after stop',
+      { timeout: 60000 },
+      async () => {
+        const seen = { config: '' };
+        await runWithForwarder(seen, () => {});
+        expect(seen.config).not.toBe('');
+        expect(await findProcessesWithArgument(seen.config)).toEqual([]);
+      },
+    );
+
+    it(
+      'leaves no ssh forwarder for the fixture config when the test body fails',
+      { timeout: 60000 },
+      async () => {
+        const seen = { config: '' };
+        await expect(
+          runWithForwarder(seen, () => {
+            throw new Error('simulated test failure');
+          }),
+        ).rejects.toThrow('simulated test failure');
+        expect(seen.config).not.toBe('');
+        expect(await findProcessesWithArgument(seen.config)).toEqual([]);
+      },
+    );
   },
 );
 
@@ -147,11 +206,11 @@ async function runStop(args: readonly string[]): Promise<{ code: number; stderr:
   });
 }
 
-const hasPgrep = spawnSync('sh', ['-c', 'command -v pgrep && command -v pkill && command -v ps'], {
-  stdio: 'ignore',
-}).status === 0;
+const hasProc =
+  existsSync('/proc/self/cmdline') &&
+  spawnSync('sh', ['-c', 'command -v ps'], { stdio: 'ignore' }).status === 0;
 
-describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () => {
+describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () => {
   let root = '';
   const forwarders: Forwarder[] = [];
 
@@ -239,10 +298,10 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
     async () => {
       // On TERM this forwarder execs `sleep 30` in place: the pid survives
       // with a different argv, as a reused pid would. This pins the re-match
-      // before the KILL fallback (the script re-scans the argv, restricted to
-      // this user, and signals in the same pkill call, never from a pid list
-      // saved earlier). It cannot reach the microsecond window inside pkill
-      // itself between its scan and its signal; that one is not testable.
+      // before the KILL fallback (the script re-scans /proc/<pid>/cmdline,
+      // restricted to this user, never signaling from a pid list saved
+      // earlier). It cannot reach the shell-level gap between one pid's argv
+      // check and its signal; that one is not testable.
       const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\nwhile :; do sleep 1; done");
       const b = await forwarder('dirB', 'sleep 30');
       const result = await runStop(['stop', a.dir]);
@@ -258,6 +317,20 @@ describe.skipIf(!hasPgrep)('ssh-fixture.sh stop and the ssh -N forwarders', () =
         encoding: 'utf8',
       }).stdout;
       expect(args).toContain('sleep 30');
+    },
+  );
+
+  it(
+    'continues cleanly when a forwarder exits before cleanup',
+    { timeout: 30000 },
+    async () => {
+      const a = await forwarder('dirA', 'exit 0');
+      const b = await forwarder('dirB', 'sleep 30');
+      await a.exited;
+      const result = await runStop(['stop', a.dir]);
+      expect(result.code).toBe(0);
+      await expect(fs.stat(a.dir)).rejects.toThrow();
+      expect(isAlive(b.pid)).toBe(true);
     },
   );
 

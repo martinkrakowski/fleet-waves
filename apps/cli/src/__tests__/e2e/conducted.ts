@@ -9,7 +9,7 @@
  * everything stays inside its own disposable directory.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -26,6 +26,7 @@ import type { VerificationReceiptRecord } from '@fleet/evidence-and-acceptance';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../../composition.js';
 import { runCli } from '../../index.js';
+import type { TunnelSpawner } from '../../runner-tunnel.js';
 import { buildLiveConductorDriver, type ConductorDriver } from '../../conductor-wiring.js';
 import { resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
 
@@ -478,6 +479,69 @@ async function waitForPidsToExit(pids: readonly number[], deadlineMs: number): P
   }
 }
 
+/** How long teardown waits for a runner tunnel forwarder to exit after TERM. */
+const TUNNEL_EXIT_WAIT_MS = 2000;
+
+/**
+ * The runtime's runner tunnel spawner for the fixture: the same detached
+ * `ssh -N` child the production spawner starts, with each live pid recorded
+ * so teardown can end the forwarders `release()` leaves running. A pid leaves
+ * the set when its child closes, so a finished child's pid is never signaled.
+ */
+function makeRunnerTunnelSpawner(): {
+  readonly spawner: TunnelSpawner;
+  readonly stopAll: () => Promise<void>;
+} {
+  const pids = new Set<number>();
+  const spawner: TunnelSpawner = (argv) => {
+    const child = spawn(argv[0]!, argv.slice(1), { stdio: 'ignore', detached: true });
+    const pid = child.pid;
+    if (pid !== undefined) {
+      pids.add(pid);
+    }
+    const exited = new Promise<{ code: number | null }>((resolve) => {
+      child.once('error', () => resolve({ code: null }));
+      child.once('close', (code) => {
+        if (pid !== undefined) {
+          pids.delete(pid);
+        }
+        resolve({ code: code ?? null });
+      });
+    });
+    return { exited, stop: () => child.kill(), release: () => child.unref() };
+  };
+  const signalAll = (targets: readonly number[], signal: NodeJS.Signals): void => {
+    for (const pid of targets) {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // ESRCH or EPERM: gone or not ours; carry on with the remaining pids.
+      }
+    }
+  };
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const stopAll = async (): Promise<void> => {
+    const targets = [...pids];
+    if (targets.length === 0) {
+      return;
+    }
+    signalAll(targets, 'SIGTERM');
+    await waitForPidsToExit(targets, TUNNEL_EXIT_WAIT_MS);
+    signalAll(
+      targets.filter((pid) => pids.has(pid) && isAlive(pid)),
+      'SIGKILL',
+    );
+  };
+  return { spawner, stopAll };
+}
+
 function ocmRunWrapperScript(realOcmRunBin: string, argvLog: string, envLog: string, stderrLog: string): string {
   return [
     '#!/bin/sh',
@@ -755,6 +819,7 @@ export async function startConductedFixture(
   };
   process.env.PATH = `${pathbin}:${e2e.bin}:${process.env.PATH ?? ''}`;
 
+  const runnerTunnels = makeRunnerTunnelSpawner();
   let stopped = false;
   // The `.lane/brief.md` a fix-placement failure made read-only (Q1c), restored on stop.
   let failedBriefPath: string | null = null;
@@ -794,8 +859,13 @@ export async function startConductedFixture(
         }
       }
       await waitForPidsToExit(pids, FAKE_CLIENT_EXIT_WAIT_MS);
-      // 2) the ssh fixture stop now also ends the ssh -f -N tunnel.
-      await e2e.stop();
+      // 2) the runner tunnel forwarders the runtime released (TERM, then KILL),
+      //    then the ssh fixture stop, which also ends the ssh -f -N tunnel.
+      try {
+        await runnerTunnels.stopAll();
+      } finally {
+        await e2e.stop();
+      }
     } finally {
       // 3) drop exactly our own two dirs from the current PATH: any stop order
       // leaves the other fixture's entries intact and no deleted dir behind.
@@ -934,6 +1004,7 @@ export async function startConductedFixture(
           warnings: [],
         }),
         ocmRunBin: path.join(pathbin, 'ocm-run'),
+        runnerTunnelSpawner: runnerTunnels.spawner,
         forgeGhRunner: gh.forgeGhRunner,
         ghBinaryCandidates: [path.join(pathbin, 'gh')],
         forgeActionDelegate: {
