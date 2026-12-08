@@ -476,11 +476,45 @@ describe('createCodec', () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  it('keeps native-engine semantics for patterns outside the bounded subset', () => {
-    const lookahead = make(objectOf({ a: { kind: 'string', pattern: 'a(?=b)b' } }));
-    expect(lookahead.decode({ a: 'ab' }).ok).toBe(true);
-    expectRefusal(lookahead.decode({ a: 'ac' }), 'pattern-mismatch', 'a');
-    expectRefusal(lookahead.decode({ a: 'b' }), 'pattern-mismatch', 'a');
+  it('agrees with the native engine on supported patterns', () => {
+    const patterns = [
+      '[a-z]+', '[^a-z]', 'a|b', '(a|ab)(c|bcd)(d*)', '(?:ab)*c?', 'a{2,3}', 'a{2,}b', 'x{0}y',
+      '^a$', 'a^b', '.', '.*', '[\\d_]+', '\\w+\\s?\\W', '[]', '[^]', '[a\\-z]', '[\\]x]', '\\.\\*',
+      '(?<n>a)b', '(a)(b)?', '()', 'a{', 'a{,2}', '[\\x41-\\x43]', '\\u0041+', '\\n|\\t', '',
+    ];
+    const inputs = [
+      '', 'a', 'b', 'ab', 'abc', 'aab', 'aaa', 'aaaa', 'abcd', 'abcdd', 'c', 'cc', 'y', 'xy', 'x',
+      'A', 'ABC', '_', '1a', ' ', 'a b', 'a!', '\n', '\t', '.*', ']', '-', 'a{', 'a{,2}', 'a{,2}b',
+      'ab\n', 'zz9',
+    ];
+    for (const pattern of patterns) {
+      const codec = make(objectOf({ a: { kind: 'string', pattern } }));
+      const native = new RegExp('^(?:' + pattern + ')$');
+      for (const input of inputs) {
+        expect(codec.decode({ a: input }).ok, `${pattern} on ${JSON.stringify(input)}`)
+          .toBe(native.test(input));
+      }
+    }
+  });
+
+  it('refuses patterns outside the bounded subset instead of matching them natively', () => {
+    const field = (pattern: string) => (): unknown =>
+      make(objectOf({ a: { kind: 'string', pattern } }));
+    for (const pattern of [
+      'a(?=b)b',
+      '(?=a)(a+)+$',
+      '(a)\\1',
+      '(a)\\2',
+      '[\\1]',
+      '(?<n>a)\\k<n>',
+      'a\\b',
+      'a{1001}',
+      '(?!a)b',
+    ]) {
+      expectInvalid(field(pattern));
+    }
+    expect(field('(a)')()).toBeDefined();
+    expect(field('a\\0b')()).toBeDefined();
   });
 
   it('returns hostile when env is null or Object.getOwnPropertyDescriptor throws', () => {

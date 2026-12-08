@@ -11,10 +11,11 @@
  * input key.
  *
  * Pattern matching is bounded: `decode` never runs a backtracking regex
- * engine over input. Supported pattern syntax is compiled once, at creation,
- * into a frozen Thompson NFA simulated in time linear in the input length;
- * only constructs outside that subset (backreferences, lookaround, boundary
- * assertions) fall back to the native engine.
+ * engine over input. Pattern syntax is compiled once, at creation, into a
+ * frozen Thompson NFA simulated in time linear in the input length; a pattern
+ * outside that subset (backreferences, lookaround, boundary assertions, over
+ * the size ceilings) is refused with `InvalidCodecSchemaError`, never matched
+ * by the native engine.
  */
 
 import { MAX_DEPTH, MAX_SCHEMA_FIELDS } from './plain-record.js';
@@ -332,11 +333,11 @@ function optionalBound(
   return value;
 }
 
-/** Ceiling on group nesting depth; beyond it the native engine keeps the match. */
+/** Ceiling on group nesting depth; beyond it the pattern is refused. */
 const MAX_PATTERN_GROUP_DEPTH = 24;
-/** Ceiling on NFA node expansion; beyond it the native engine keeps the match. */
+/** Ceiling on NFA node expansion; beyond it the pattern is refused. */
 const MAX_PATTERN_NFA_NODES = 20_000;
-/** Ceiling on a `{n,m}` bound expansion; beyond it the native engine is used. */
+/** Ceiling on a `{n,m}` bound expansion; beyond it the pattern is refused. */
 const MAX_PATTERN_REPEAT_BOUND = 1_000;
 
 interface CharRange {
@@ -443,9 +444,10 @@ function readEscape(src: string, i: number, inClass: boolean): { readonly escape
     return inClass ? { escape: { code: 0x08 }, next: i + 1 } : { escape: null, next: i };
   }
   // Letters not listed above may carry engine-specific meaning (boundary
-  // assertions, backreferences, control escapes); refuse the subset instead
-  // of guessing.
-  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+  // assertions, named backreferences, control escapes) and digits are
+  // backreferences or legacy octal escapes; refuse the subset instead of
+  // guessing.
+  if ((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
     return { escape: null, next: i };
   }
   return { escape: { code }, next: i + 1 };
@@ -464,6 +466,9 @@ function parseClass(src: string, start: number): { readonly node: PatternAst; re
   }
   while (i < src.length) {
     const u = src[i];
+    if (u === ']') {
+      return { node: { k: 'class', negated, items }, next: i + 1 };
+    }
     let first: ClassItem | { readonly code: number };
     if (u === '\\') {
       const read = readEscape(src, i + 1, true);
@@ -520,8 +525,7 @@ function parseAtom(src: string, i: number, depth: number): { readonly node: Patt
       if (marker === ':') {
         j += 2;
       } else if (marker === '=') {
-        // Lookaround: zero-width but outside the bounded subset; the native
-        // engine keeps the match.
+        // Lookaround: zero-width but outside the bounded subset.
         throw new UnsupportedPatternSyntax();
       } else if (marker === '<') {
         if (src[j + 2] === '=' || src[j + 2] === '!') {
@@ -640,8 +644,7 @@ function parseTerm(src: string, i: number, depth: number): { readonly node: Patt
     next += 1;
   }
   if (src[next] === '*' || src[next] === '+' || src[next] === '?' || src[next] === '{') {
-    // A second quantifier directly after the first is not part of the subset;
-    // whatever the native engine makes of it, it keeps the match.
+    // A second quantifier directly after the first is not part of the subset.
     throw new UnsupportedPatternSyntax();
   }
   return { node: { k: 'rep', node: atom.node, min, max }, next };
@@ -895,15 +898,11 @@ function compileSafePattern(pattern: string): NfaMachine | null {
   return Object.freeze({ start: frag.start, accept, nodes: Object.freeze(nodes) });
 }
 
-/**
- * A compiled `pattern`: the native anchored RegExp (always present, used for
- * creation-time validation and as the fallback engine) plus, when the pattern
- * fits the bounded subset, a frozen NFA simulated without backtracking.
- */
-type CompiledPattern = { readonly re: RegExp; readonly machine: NfaMachine | null };
+/** A compiled `pattern`: a frozen NFA simulated without backtracking. */
+type CompiledPattern = { readonly machine: NfaMachine };
 
 function matchesPattern(pattern: CompiledPattern, value: string): boolean {
-  return pattern.machine !== null ? nfaMatches(pattern.machine, value) : pattern.re.test(value);
+  return nfaMatches(pattern.machine, value);
 }
 
 function compilePattern(pattern: unknown): CompiledPattern {
@@ -914,14 +913,12 @@ function compilePattern(pattern: unknown): CompiledPattern {
     // The standalone compile first: a pattern that only parses once wrapped
     // (`a)|(|b`) would close the anchoring group early and match anything.
     new RegExp(pattern);
-    const wrapped = new RegExp('^(?:' + pattern + ')$');
-    let machine: NfaMachine | null = null;
-    try {
-      machine = compileSafePattern(pattern);
-    } catch {
-      machine = null;
+    new RegExp('^(?:' + pattern + ')$');
+    const machine = compileSafePattern(pattern);
+    if (machine === null) {
+      throw invalid('pattern');
     }
-    return { re: wrapped, machine };
+    return Object.freeze({ machine });
   } catch {
     throw invalid('pattern');
   }
