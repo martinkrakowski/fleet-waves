@@ -322,6 +322,19 @@ export class RunHealthLogAdapter implements RunHealthLogPort {
   }
 
   private async pruneFiles(dir: string, cutoff: number): Promise<RunHealthLogPruneResult> {
+    // Never prune through a symlinked directory: readdir/lstat/unlink below would operate on the
+    // link target, potentially deleting stale logs outside the state directory.
+    try {
+      const directory = await fs.lstat(dir);
+      if (directory.isSymbolicLink() || !directory.isDirectory()) {
+        return { outcome: 'refused', reason: 'prune-failed' };
+      }
+    } catch (error: unknown) {
+      if (errorCode(error) === 'ENOENT') {
+        return { outcome: 'pruned', removedCount: 0 };
+      }
+      return { outcome: 'refused', reason: 'prune-failed' };
+    }
     let names: string[];
     try {
       names = await fs.readdir(dir);

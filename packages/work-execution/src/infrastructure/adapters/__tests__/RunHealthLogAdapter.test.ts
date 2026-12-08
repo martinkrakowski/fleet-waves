@@ -352,6 +352,22 @@ describe('RunHealthLogAdapter', () => {
     expect(await log.read(RUN_A)).toEqual({ outcome: 'missing' });
   });
 
+  it('refuses to prune through a symlinked run-health directory with prune-failed', async () => {
+    // The run-health directory itself is a symlink to a foreign directory holding a stale,
+    // prunable-looking file; pruning must refuse rather than readdir/unlink through the link.
+    rmSync(logDir, { force: true, recursive: true });
+    const foreign = join(dir, 'foreign');
+    mkdirSync(foreign);
+    const stale = join(foreign, `${RUN_A}.jsonl`);
+    writeFileSync(stale, 'keep\n');
+    utimesSync(stale, 1_000, 1_000);
+    symlinkSync(foreign, logDir);
+    expect(await new RunHealthLogAdapter({ stateDir: dir }).prune(NOW_MS)).toEqual({ outcome: 'refused', reason: 'prune-failed' });
+    expect(readFileSync(stale, 'utf8')).toBe('keep\n');
+    rmSync(foreign, { recursive: true });
+    rmSync(logDir);
+  });
+
   it('returns prune-failed when run-health directory cannot be read or file cannot be unlinked', async () => {
     writeFileSync(logDir, 'not a directory');
     expect(await new RunHealthLogAdapter({ stateDir: dir }).prune(NOW_MS)).toEqual({ outcome: 'refused', reason: 'prune-failed' });
