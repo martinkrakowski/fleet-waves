@@ -172,7 +172,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     const withPrefix = (argv: readonly string[]): string => {
       const joined = argv.join(' ');
       if (joined === 'yarn test') {
-        return '/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=4 TURBO_CONCURRENCY=2 yarn test';
+        return '/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 TURBO_CONCURRENCY=2 yarn test';
       }
       if (joined === 'yarn test:e2e') {
         return '/usr/bin/env CI=true FLEET_E2E_SSH=1 yarn test:e2e';
@@ -204,7 +204,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
     const testLine = executor.started.find((line) => line.endsWith('yarn test'));
     expect(testLine).toBeDefined();
-    expect(testLine).toBe('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=4 TURBO_CONCURRENCY=2 yarn test');
+    expect(testLine).toBe('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 TURBO_CONCURRENCY=2 yarn test');
   });
 
   it('carries CI=true and FLEET_E2E_SSH=1 for the test:e2e command in the argv', async () => {
@@ -292,7 +292,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     executor.e2ePrerequisitesPresent = false;
     const adapter = makeAdapter(executor, 1, { receiptReuse: hitAlways });
     const results = commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
-    expect(executor.started).toContain('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=4 TURBO_CONCURRENCY=2 yarn test');
+    expect(executor.started).toContain('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 TURBO_CONCURRENCY=2 yarn test');
     const e2e = results[results.length - 1];
     expect(e2e.verdict).toBe('fail');
     expect(e2e.detail).toContain('e2e prerequisites missing');
