@@ -270,6 +270,32 @@ function carryWiringOf(
   };
 }
 
+/**
+ * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
+ * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
+ * omitted when it names no installation seat or a seat with a blank model (never
+ * fabricated), and the reviewer model when no reviewer seat resolves a non-blank one.
+ */
+export function escalationWiringOf(installation?: FleetInstallation): {
+  readonly escalationSeat?: string;
+  readonly reviewerModel?: string;
+} {
+  const configured = installation?.policy?.conductor?.escalationSeat;
+  if (typeof configured !== 'string' || configured.trim() === '') {
+    return {};
+  }
+  const seats = installation?.seats ?? [];
+  const escalation = seats.find((seat) => seat.id === configured.trim());
+  const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
+  const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
+  const v1Model = installation?.reviewer?.model?.trim() ?? '';
+  const reviewerModel = chainModel !== '' ? chainModel : v1Model;
+  return {
+    ...(escalation !== undefined && escalation.model?.trim() !== '' ? { escalationSeat: escalation.id } : {}),
+    ...(reviewerModel !== '' ? { reviewerModel } : {}),
+  };
+}
+
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
   options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
@@ -377,6 +403,8 @@ export function buildLiveConductorDriver(
     // carry across a clean base merge. Both need the installation's state
     // directory and forge repository; absent either, the hold keeps waiting.
     ...carryWiringOf(runtime, options.stateDir),
+    // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
+    ...escalationWiringOf(runtime.installation),
   });
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
