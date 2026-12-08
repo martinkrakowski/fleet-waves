@@ -55,8 +55,12 @@ const HEAD12 = HEAD.slice(0, 12);
 const OWNER = 'fleet-org';
 const REPO_A = 'alpha';
 
-/** The base instant every clock read in this file answers, fixed once at load. */
-const T0 = new Date().toISOString();
+/**
+ * The base instant every clock read in a test answers, fixed at the start of that test. The
+ * merge-queue store still checks deadlines against the real clock, so a base fixed at module
+ * load goes stale on a loaded host and turns the short tick budgets into expired deadlines.
+ */
+let T0 = new Date().toISOString();
 
 let clockOffsetMs = 0;
 
@@ -88,6 +92,7 @@ afterEach(() => {
 // CO-WD9a: no test in this file may ever start a real speech program, even when
 // a developer has FLEET_AUDIBLE_ALERT set in their own shell.
 beforeEach(() => {
+  T0 = new Date().toISOString();
   clockOffsetMs = 0;
   vi.stubEnv('FLEET_AUDIBLE_ALERT', '');
 });
