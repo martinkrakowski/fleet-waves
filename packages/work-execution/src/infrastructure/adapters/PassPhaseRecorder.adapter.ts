@@ -56,8 +56,8 @@ export function noteRemoteCall(): () => void {
     if (store === undefined) {
       return () => {};
     }
-    store.recorder.addCall(store.phase);
     const startedAtMs = store.recorder.nowMs();
+    store.recorder.addCall(store.phase);
     let finished = false;
     return () => {
       if (finished) {

@@ -145,6 +145,28 @@ describe('PassPhaseRecorder', () => {
     }
   });
 
+  it('returns a no-op and records nothing when the clock throws on the start read', async () => {
+    const clock = fakeClock();
+    let calls = 0;
+    const recorder = new PassPhaseRecorder(() => {
+      calls += 1;
+      if (calls === 3) {
+        throw new Error('clock');
+      }
+      return clock.now();
+    });
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('collect', async () => {
+        const finish = noteRemoteCall();
+        expect(() => finish()).not.toThrow();
+      });
+    });
+    const collect = timing?.phases.find((p) => p.phase === 'collect');
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(collect?.remoteCalls).toBe(0);
+    expect('remoteCallMs' in (collect ?? {})).toBe(false);
+  });
+
   it('does not double-count when the finish callback fires twice', async () => {
     const clock = fakeClock();
     const recorder = new PassPhaseRecorder(clock.now);
