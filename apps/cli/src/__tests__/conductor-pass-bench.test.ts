@@ -13,7 +13,17 @@ import { describe, expect, it } from 'vitest';
 
 import { LANE_RUN_ID_PATTERN, LaneRunRepositoryAdapter } from '@fleet/work-execution';
 
-import { BENCH_SIZES, benchSize, decideArgv, seedRuns, USAGE_LINE } from '../bench/conductor-pass-bench.js';
+import {
+  BENCH_SIZES,
+  benchProductionDryRunSetup,
+  benchSize,
+  decideArgv,
+  PRODUCTION_JOURNAL_BYTES,
+  PRODUCTION_RUNS,
+  PRODUCTION_SETUP_BOUND_MS,
+  seedRuns,
+  USAGE_LINE,
+} from '../bench/conductor-pass-bench.js';
 
 describe('conductor-pass-bench', () => {
   it('seeds n run records, each with revision 1, no lease, and a ULID-shaped id', async () => {
@@ -46,6 +56,36 @@ describe('conductor-pass-bench', () => {
       expect(Number.isFinite(report.reads[key])).toBe(true);
     }
   });
+
+  it('seeds a journal of about the target size in one write and reads it with one grouped call', async () => {
+    const report = await benchProductionDryRunSetup({ runs: 5, targetBytes: 200_000 });
+    expect(report.runs).toBe(5);
+    expect(report.listForRunsCalls).toBe(1);
+    expect(report.listForRunCalls).toBe(0);
+    expect(report.journalBytes).toBeGreaterThan(200_000 * 0.9);
+    expect(report.journalBytes).toBeLessThan(200_000 * 1.1);
+  });
+
+  it('fails when the setup exceeds its bound', async () => {
+    await expect(benchProductionDryRunSetup({ runs: 3, targetBytes: 50_000, boundMs: 0 })).rejects.toThrow(
+      /the bound is 0 ms/,
+    );
+  });
+
+  it(
+    'reads an 800-run, ~16 MB journal in one grouped call and no per-run call, within the bound',
+    async () => {
+      const report = await benchProductionDryRunSetup();
+      expect(report.runs).toBe(PRODUCTION_RUNS);
+      expect(report.journalBytes).toBeGreaterThan(PRODUCTION_JOURNAL_BYTES * 0.9);
+      expect(report.journalBytes).toBeLessThan(PRODUCTION_JOURNAL_BYTES * 1.1);
+      expect(report.entries).toBeGreaterThan(PRODUCTION_RUNS);
+      expect(report.listForRunsCalls).toBe(1);
+      expect(report.listForRunCalls).toBe(0);
+      expect(report.setupMs).toBeLessThan(PRODUCTION_SETUP_BOUND_MS);
+    },
+    300_000,
+  );
 
   it('exposes the three benchmark sizes 10, 100, 1000', () => {
     expect(BENCH_SIZES).toEqual([10, 100, 1000]);

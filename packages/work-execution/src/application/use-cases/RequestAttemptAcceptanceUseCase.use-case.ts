@@ -66,7 +66,11 @@ import type {
   GatePredicateResult,
   GatePredicateVerdict,
 } from '../ports/out/GatePredicatePort.out-port.js';
-import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import {
+  DuplicateJournalEntryError,
+  GATE_JOB_RECORD_APPEND_BUDGET_MS,
+  type ExecutionJournalPort,
+} from '../ports/out/ExecutionJournalPort.out-port.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 function isNonEmptyString(value: unknown): value is string {
@@ -821,6 +825,8 @@ export interface RequestAttemptAcceptanceDependencies {
    * is a scaffold convenience, not an authority source.
    */
   readonly now?: () => string;
+  /** Monotonic millisecond clock for the job-record append budget; defaults to performance.now. A backward step is ignored. */
+  readonly nowMs?: () => number;
   /**
    * GD2: the evidence archive a failing predicate's bounded output tail is
    * archived into; the journal then carries only its `evidence://` reference.
@@ -898,6 +904,9 @@ async function validateReviewerEligibility(
   }
   return null;
 }
+
+/** The pending reason when a gate job record could not be written; the next pass retries. */
+const GATE_RECORD_NOT_WRITTEN_REASON = 'gate job record could not be written to the journal (the job is not running, or will be re-polled); head ';
 
 export class RequestAttemptAcceptanceUseCase
   implements RequestAttemptAcceptancePort, EvaluateAttemptGatePort
@@ -1339,9 +1348,49 @@ export class RequestAttemptAcceptanceUseCase
         );
       }
 
+      // Each job's record is journalled before its job starts (the adapter awaits this), under the shared
+      // append budget; a duplicate means an earlier poll journalled it, any other failure stops the start.
+      const recordNowMs = deps.nowMs ?? (() => performance.now());
+      // The budget measures only time spent inside appends: the gate's own commit, diff and install
+      // preamble runs before the first record and must never count against it.
+      let recordElapsedMs = 0;
+      let recordFailed = false;
+      const recordJob = async (job: GateJobRecord): Promise<void> => {
+        const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - recordElapsedMs;
+        if (remainingMs <= 0) {
+          recordFailed = true;
+          throw new Error('Gate job record append budget spent');
+        }
+        const detail = encodeGateJobRecord(job);
+        if (detail === null) {
+          recordFailed = true;
+          throw new Error('Gate job record is not well-formed text');
+        }
+        const beganMs = recordNowMs();
+        try {
+          await journal.appendJournalEntry({
+            id: gateRunPrefix(id, candidateHeadSha, effectiveRun) + 'job:' + job.jobRef,
+            attemptId: id,
+            workOrderId: attempt.workOrderId,
+            action: 'accept',
+            baseCommit: attempt.baseCommit,
+            recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+            sessionId: attempt.sessionId,
+            status: 'intent-recorded',
+            detail,
+          }, { lockTimeoutMs: remainingMs });
+        } catch (error: unknown) {
+          if (!(error instanceof DuplicateJournalEntryError)) {
+            recordFailed = true;
+            throw error;
+          }
+        } finally {
+          recordElapsedMs += Math.max(0, recordNowMs() - beganMs);
+        }
+      };
       const gateResult = await gatePort.evaluateGatePredicates({
         ...(allowPending
-          ? { jobKey: gateKey, knownJobs: knownJobs ?? [] }
+          ? { jobKey: gateKey, knownJobs: knownJobs ?? [], recordJob }
           : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
@@ -1364,7 +1413,22 @@ export class RequestAttemptAcceptanceUseCase
           }
           records.push({ ref: job.jobRef, detail });
         }
+        if (recordFailed) {
+          return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+        }
+        const nowMs = deps.nowMs ?? (() => performance.now());
+        let lastMs = nowMs();
+        let elapsedMs = recordElapsedMs;
         for (const record of records) {
+          // Elapsed time only accumulates forward steps, so a clock stepping backward never refreshes the budget.
+          const tickMs = nowMs();
+          elapsedMs += Math.max(0, tickMs - lastMs);
+          lastMs = tickMs;
+          const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
+          if (remainingMs <= 0) {
+            // The whole batch shares one budget inside the conductor lease: stop; the next pass re-polls.
+            return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+          }
           try {
             await journal.appendJournalEntry({
               id: prefix + 'job:' + record.ref,
@@ -1376,9 +1440,14 @@ export class RequestAttemptAcceptanceUseCase
               sessionId: attempt.sessionId,
               status: 'intent-recorded',
               detail: record.detail,
-            });
-          } catch {
-            // Already journalled by an earlier poll of the same job.
+            }, { lockTimeoutMs: remainingMs });
+          } catch (error: unknown) {
+            // Already journalled by an earlier poll of the same job. Any other failure (for example a
+            // lock timeout) is not success, and must not end the pass for every run: this gate stays
+            // pending, the remaining records are not appended, and the next pass re-polls.
+            if (!(error instanceof DuplicateJournalEntryError)) {
+              return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+            }
           }
         }
         return { verdict: 'pending', reason: 'gate jobs are running for head ' + candidateHeadSha };

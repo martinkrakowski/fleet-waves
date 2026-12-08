@@ -23,6 +23,26 @@ export interface LaneRunParkRequest {
   readonly findings?: readonly LaneRunParkFindingView[];
 }
 
+/**
+ * One Tier 2 run waiting at `premerge-pending` on one exact head. `prNumber`
+ * is the run record's own number (null while unknown) and must stay the same
+ * for the whole (run, head) occurrence: the summary names it.
+ */
+export interface LaneRunPremergeWaitRequest {
+  readonly projectId: string;
+  readonly workOrderId: string;
+  readonly runId: string;
+  readonly prNumber: number | null;
+  /** The full 40-lowercase-hex head the pending `premerge` status is pinned to. */
+  readonly headSha: string;
+}
+
+/** The run whose premerge-wait notice a terminal premerge outcome resolves. */
+export interface LaneRunPremergeWaitClearRequest {
+  readonly projectId: string;
+  readonly runId: string;
+}
+
 export type LaneRunParkNoticeResult =
   | { readonly outcome: 'recorded'; readonly questionId?: string }
   | { readonly outcome: 'exists'; readonly questionId?: string }
@@ -43,4 +63,13 @@ export interface LaneRunParkNoticePort {
   askParkQuestion(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult>;
   /** Read the question previously asked under the key; reads write nothing. */
   findParkQuestion(request: { readonly key: string }): Promise<LaneRunParkFindResult>;
+  /**
+   * Raise the durable `conductor-premerge-wait` attention item of a Tier 2 run
+   * waiting at `premerge-pending`: one per (run, head); a repeat at the same
+   * head writes nothing, even after the item was cleared. Optional so a port
+   * built before it stays valid; an unbound port raises nothing.
+   */
+  recordPremergeWaitAttention?(request: LaneRunPremergeWaitRequest): Promise<LaneRunParkNoticeResult>;
+  /** Resolve the run's premerge-wait item once a terminal premerge outcome ends the wait; a missing or cleared item is `exists`. */
+  clearPremergeWaitAttention?(request: LaneRunPremergeWaitClearRequest): Promise<LaneRunParkNoticeResult>;
 }

@@ -6,7 +6,7 @@
  * not built, at most eight steps. Leases are released separately on shutdown.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { types } from 'node:util';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -27,6 +27,7 @@ import type { ConductorDriverLeasePort } from '../../ports/out/ConductorDriverLe
 import type { AdvanceLaneRunPort, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { RunConductorPassResult } from '../../ports/in/RunConductorPassPort.in-port.js';
 import type { KillallHaltMarkerPort } from '../../ports/out/KillallHaltMarkerPort.out-port.js';
+import { ReapOrphanReservationsUseCase } from '../ReapOrphanReservationsUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { RequestLaneRunStopUseCase } from '../RequestLaneRunStopUseCase.use-case.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
@@ -2678,5 +2679,169 @@ describe('RunConductorPassUseCase run discovery', () => {
     expect(second.runs).toEqual([{ runId: RUN_ID_2, outcome: 'advanced', steps: [{ outcome: 'waiting', reason: 'admission' }] }]);
     expect(advance.calls).toHaveLength(1);
     expect(advance.calls[0]!.request.runId).toBe(RUN_ID_2);
+  });
+});
+
+describe('RunConductorPassUseCase orphan capacity reservations (ORR1)', () => {
+  const REAP_REQUEST_AT = (nowIso: string) => ({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true });
+
+  function passOver(
+    fx: Stores,
+    orphanReservations: RunConductorPassDependencies['orphanReservations'],
+    options: { readonly now?: () => string; readonly orphanReservationsDeadlineMs?: number } = {},
+  ): RunConductorPassUseCase {
+    return new RunConductorPassUseCase({
+      isProxy: types.isProxy,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: new ScriptedAdvance(new Map()),
+      now: options.now ?? (() => NOW),
+      ...(orphanReservations === undefined ? {} : { orphanReservations }),
+      ...(options.orphanReservationsDeadlineMs === undefined ? {} : { orphanReservationsDeadlineMs: options.orphanReservationsDeadlineMs }),
+    });
+  }
+
+  function claim(attemptId: string, id: string) {
+    return {
+      id,
+      attemptId,
+      hostId: 'host-1',
+      held: true,
+      seatTool: 'opencode' as const,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    };
+  }
+
+  it('releases a reservation whose start crashed before the attempt write on the next pass past the grace window', async () => {
+    const fx = stores();
+    const executionJournal = new ExecutionJournalAdapter();
+    const attemptRepo = new AttemptRepositoryAdapter();
+    const reaper = new ReapOrphanReservationsUseCase({
+      executionJournal,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      attemptRepo,
+      newUlid: freshUlidFactory(),
+    });
+    // The crash: the start reserved the only slot and died before it wrote its attempt record.
+    const reserved = await executionJournal.reserveCapacityAtomically({
+      attemptId: 'attempt-crashed',
+      maxSlots: 1,
+      record: claim('attempt-crashed', 'res-crashed'),
+    });
+    expect(reserved.outcome).toBe('reserved');
+    expect(await attemptRepo.findAttemptById('attempt-crashed')).toBeNull();
+    // The queued start of the same work order finds no free slot.
+    const queuedBefore = await executionJournal.reserveCapacityAtomically({
+      attemptId: 'attempt-queued',
+      maxSlots: 1,
+      record: claim('attempt-queued', 'res-queued'),
+    });
+    expect(queuedBefore).toMatchObject({ outcome: 'no-free-slot', heldCount: 1, maxSlots: 1 });
+
+    let clock = SOON;
+    const pass = passOver(fx, reaper, { now: () => clock });
+
+    // Inside the grace window (2 minutes) the pass leaves the reservation alone.
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: SOON })).toMatchObject({ outcome: 'completed' });
+    expect((await executionJournal.listActiveReservations()).map((entry) => entry.id)).toEqual(['res-crashed']);
+
+    // Past the grace window (6 minutes) the next completed pass releases it.
+    clock = LATER;
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: LATER })).toMatchObject({ outcome: 'completed' });
+    expect(await executionJournal.listActiveReservations()).toEqual([]);
+    const queuedAfter = await executionJournal.reserveCapacityAtomically({
+      attemptId: 'attempt-queued',
+      maxSlots: 1,
+      record: claim('attempt-queued', 'res-queued'),
+    });
+    expect(queuedAfter).toMatchObject({ outcome: 'reserved' });
+  });
+
+  it('does not release the reservation of an attempt that was written, however old the reservation is', async () => {
+    const fx = stores();
+    const executionJournal = new ExecutionJournalAdapter();
+    const attemptRepo = new AttemptRepositoryAdapter();
+    const reaper = new ReapOrphanReservationsUseCase({
+      executionJournal,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      attemptRepo,
+      newUlid: freshUlidFactory(),
+    });
+    await executionJournal.reserveCapacityAtomically({ attemptId: 'attempt-live', maxSlots: 1, record: claim('attempt-live', 'res-live') });
+    await attemptRepo.saveAttempt({
+      id: 'attempt-live',
+      workOrderId: 'wo-example-1',
+      kind: 'initial',
+      fixNumber: 0,
+      priorAttemptId: null,
+      worktreePath: '/wt',
+      baseCommit: 'a'.repeat(40),
+      state: 'running',
+      revision: 1,
+      createdAtIso: NOW,
+      updatedAtIso: NOW,
+      outcome: null,
+      briefDigest: null,
+      briefPackagePath: null,
+      sessionId: null,
+      completionReceipt: null,
+      artifacts: null,
+    } as AttemptRecord);
+
+    expect(await passOver(fx, reaper, { now: () => LATER }).runPass({ holderId: HOLDER, nowIso: LATER })).toMatchObject({ outcome: 'completed' });
+    expect((await executionJournal.listActiveReservations()).map((entry) => entry.id)).toEqual(['res-live']);
+  });
+
+  it('calls the reaper once per completed pass with releaseUnstartedNoAttempt set and never on a refused pass', async () => {
+    const fx = stores();
+    const reap = vi.fn(async () => ({ outcome: 'unknown', reason: 'runs-unreadable' }) as const);
+    const pass = passOver(fx, { reapOrphanReservations: reap });
+
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({ outcome: 'completed' });
+    expect(reap).toHaveBeenCalledTimes(1);
+    expect(reap).toHaveBeenLastCalledWith(REAP_REQUEST_AT(NOW));
+
+    // Another holder while the driver lease is live: the pass is refused and reaps nothing.
+    expect(await pass.runPass({ holderId: HOLDER_2, nowIso: SOON })).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+    expect(reap).toHaveBeenCalledTimes(1);
+  });
+
+  it('completes the pass even when orphanReservations throws or exceeds its deadline', async () => {
+    const outcomes: readonly (readonly [string, () => Promise<unknown>, number | undefined])[] = [
+      ['a rejection', () => Promise.reject(new Error('store down')), undefined],
+      ['a refusal', () => Promise.resolve({ outcome: 'refused', reason: 'invalid-request' }), undefined],
+      ['an unknown outcome', () => Promise.resolve({ outcome: 'unknown', reason: 'reservations-unreadable' }), undefined],
+      ['an answer that never comes', () => new Promise(() => undefined), 20],
+    ];
+    for (const [name, answer, deadlineMs] of outcomes) {
+      const fx = stores();
+      const reap = vi.fn(answer);
+      const started = Date.now();
+      const result = await passOver(fx, { reapOrphanReservations: reap as never }, deadlineMs === undefined ? {} : { orphanReservationsDeadlineMs: deadlineMs }).runPass({
+        holderId: HOLDER,
+        nowIso: NOW,
+      });
+      expect(result, name).toMatchObject({ outcome: 'completed', halted: false });
+      expect(reap, name).toHaveBeenCalledTimes(1);
+      expect(Date.now() - started, name).toBeLessThan(2_000);
+    }
+    // A port that throws before it returns a promise is swallowed the same way.
+    const synchronous = vi.fn(() => {
+      throw new Error('boom');
+    });
+    expect(await passOver(stores(), { reapOrphanReservations: synchronous as never }).runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({
+      outcome: 'completed',
+    });
+    expect(synchronous).toHaveBeenCalledTimes(1);
+  });
+
+  it('completes the pass normally when orphanReservations is not wired', async () => {
+    expect(await passOver(stores(), undefined).runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({ outcome: 'completed', halted: false });
   });
 });

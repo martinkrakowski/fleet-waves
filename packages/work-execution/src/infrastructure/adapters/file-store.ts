@@ -1594,19 +1594,21 @@ export async function readBoundedStoreBytes(
 
 /**
  * The records in a record-list store's bytes; a missing file (null) is an empty list. An unparsable file is
- * quarantined and `StateFileUnreadableError` is thrown, through `rejectUnreadableStateFile`.
+ * quarantined and `StateFileUnreadableError` is thrown, through `rejectUnreadableStateFile`; a read-only
+ * reader (`readOnly = true`) instead throws `StateFileUnreadableReadOnlyError` and touches nothing on disk.
  */
 export async function parseRecordListOrQuarantine<T>(
   target: string,
   bytes: Buffer | null,
   parse: (raw: unknown) => T | undefined,
+  readOnly = false,
 ): Promise<readonly T[]> {
   if (bytes === null) {
     return [];
   }
   const inspection = inspectRecordListBytes(bytes, parse);
   if (inspection.status !== 'ok') {
-    return rejectUnreadableStateFile(target, inspection.detail, bytes, false);
+    return rejectUnreadableStateFile(target, inspection.detail, bytes, readOnly);
   }
   return [...inspection.records];
 }

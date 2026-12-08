@@ -12,7 +12,7 @@ import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import type { LaneRunParkFindingView } from './park-findings-view.js';
-import { copyParkFindings } from './park-findings-view.js';
+import { copyParkFinding, copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
 
@@ -150,6 +150,37 @@ export function copyParkRecord(parked: LaneRunParkRecord | null): LaneRunParkRec
   return {
     ...parked,
     findings: copyParkFindings(parked.findings),
+  };
+}
+
+/**
+ * R7b2a: the seat escalation `checkParkEscalation` decided, kept on the run record from the
+ * `parked → fixing` escalation until the escalation attempt is dispatched (or the run re-parks).
+ * `seat` is the configured escalation seat, `freshSession` is always `true` (the escalation
+ * attempt never resumes the parked session) and `findings` are the park's bounded findings
+ * (possibly none) handed to the seat.
+ */
+export interface LaneRunSeatEscalationRecord {
+  readonly seat: string;
+  readonly freshSession: true;
+  readonly findings: readonly LaneRunParkFindingView[];
+}
+
+/** Fresh plain copy of a seat escalation; `null` and absent are returned as they are. */
+export function copySeatEscalation(escalation: LaneRunSeatEscalationRecord | null): LaneRunSeatEscalationRecord | null;
+export function copySeatEscalation(
+  escalation: LaneRunSeatEscalationRecord | null | undefined,
+): LaneRunSeatEscalationRecord | null | undefined;
+export function copySeatEscalation(
+  escalation: LaneRunSeatEscalationRecord | null | undefined,
+): LaneRunSeatEscalationRecord | null | undefined {
+  if (escalation === undefined || escalation === null) {
+    return escalation;
+  }
+  return {
+    seat: escalation.seat,
+    freshSession: true,
+    findings: escalation.findings.map(copyParkFinding),
   };
 }
 
@@ -305,4 +336,10 @@ export interface LaneRunRecord {
    * `reviewTransportRetryCountOf`.
    */
   readonly reviewTransportRetry?: LaneRunReviewRetryRecord | null;
+  /**
+   * R7b2a: the seat escalation decided when a park at round 2 was escalated (`tryEscalatePark`);
+   * `null` or absent reads as none. Cleared when the escalation attempt is dispatched and whenever
+   * the run re-parks, so a failed escalation round can never carry it into a second escalation.
+   */
+  readonly seatEscalation?: LaneRunSeatEscalationRecord | null;
 }

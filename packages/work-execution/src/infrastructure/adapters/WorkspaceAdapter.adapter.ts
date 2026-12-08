@@ -642,6 +642,9 @@ const REMOVAL_GIT_READ_PREFIX = [
 /** C2': the bounded output buffer of one hardened git read. */
 const REMOVAL_READ_MAX_BUFFER_BYTES = 1_048_576;
 
+/** The bounded output buffer of the activity file walk: a lane worktree with `node_modules` lists ~40k files at ~47 bytes per line. */
+const REMOVAL_WALK_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+
 /**
  * C2': one hardened git read. A thrown executor rejection is answered as an
  * unanswered `CommandRunResult` (`exitCode: null`), which every caller reads
@@ -1399,7 +1402,10 @@ async function walkTreeActivity(
     flavour === 'gnu'
       ? ['find', worktreePath, '-name', '.git', '-prune', '-o', '-type', 'f', '-exec', 'stat', '-c', '%Y %y', '{}', '+']
       : ['find', worktreePath, '-name', '.git', '-prune', '-o', '-type', 'f', '-exec', 'stat', '-f', '%m %Fm', '{}', '+'];
-  const walkRun = await executor.run(walkArgv, { timeoutMs: GIT_TIMEOUT_MS });
+  const walkRun = await executor.run(walkArgv, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    maxBufferBytes: REMOVAL_WALK_MAX_BUFFER_BYTES,
+  });
   let newestMs: number | null = null;
   let coarse = false;
   for (const line of walkRun.stdout.split('\n')) {

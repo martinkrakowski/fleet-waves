@@ -84,13 +84,37 @@ function expectCodesInOrder(rawActual: readonly string[], expected: readonly str
   // The gate and the brief-check review are opened in the same pass and run
   // concurrently, so their results land in either order; read a brief-check
   // result that precedes the gate result as if the gate came first.
-  const actual = [...rawActual];
+  const actual: string[] = [];
+  let retryPairDropped = false;
+  for (let i = 0; i < rawActual.length; i += 1) {
+    const code = rawActual[i] as string;
+    if (code === 'collected') {
+      retryPairDropped = false;
+    }
+    // Under host load the gate can come back unknown once and be retried; that
+    // one adjacent pair, resolved by a passing gate, is noise. Anything else is not.
+    if (
+      !retryPairDropped &&
+      code === 'gate-unknown' &&
+      rawActual[i + 1] === 'gate-unknown-retried' &&
+      rawActual[i + 2] === 'gate-passed'
+    ) {
+      retryPairDropped = true;
+      i += 1;
+      continue;
+    }
+    actual.push(code);
+  }
   for (let i = 1; i + 2 < actual.length; i += 1) {
     if (actual[i - 1] === 'collected' && actual[i] === 'review-passed' && actual[i + 1] === 'gate-passed') {
       actual[i] = 'gate-passed';
       actual[i + 1] = 'review-passed';
     }
   }
+  expect(
+    actual.filter((code) => code === 'gate-unknown' || code === 'gate-unknown-retried'),
+    `unrecognised or excessive gate retry codes in [${actual.join(', ')}]`,
+  ).toEqual([]);
   let cursor = 0;
   for (const code of actual) {
     if (cursor < expected.length && code === expected[cursor]) {
@@ -194,6 +218,67 @@ async function queueEntriesOf(current: ConductedFixture) {
   const deadlineIso = new Date(Date.now() + 60_000).toISOString();
   return current.runtime.execution.mergeQueueRepository.listMergeEntries({ deadlineIso });
 }
+
+describe('expectCodesInOrder', () => {
+  const expected = ['collected', 'gate-passed', 'review-passed', 'review-passed'];
+
+  it('accepts one gate retry pair resolved by a passing gate after a brief-check result', () => {
+    expect(() =>
+      expectCodesInOrder(
+        ['collected', 'review-passed', 'gate-unknown', 'gate-unknown-retried', 'gate-passed', 'review-passed'],
+        expected,
+      ),
+    ).not.toThrow();
+  });
+
+  it('accepts one gate retry pair resolved by a passing gate before the reviews', () => {
+    expect(() =>
+      expectCodesInOrder(
+        ['collected', 'gate-unknown', 'gate-unknown-retried', 'gate-passed', 'review-passed', 'review-passed'],
+        expected,
+      ),
+    ).not.toThrow();
+  });
+
+  it('refuses a lone gate-unknown', () => {
+    expect(() =>
+      expectCodesInOrder(['collected', 'gate-unknown', 'gate-passed', 'review-passed', 'review-passed'], expected),
+    ).toThrow();
+  });
+
+  it('refuses two retry pairs after one collected', () => {
+    expect(() =>
+      expectCodesInOrder(
+        [
+          'collected',
+          'gate-unknown',
+          'gate-unknown-retried',
+          'gate-unknown',
+          'gate-unknown-retried',
+          'gate-passed',
+          'review-passed',
+          'review-passed',
+        ],
+        expected,
+      ),
+    ).toThrow();
+  });
+
+  it('refuses a retry pair that is not immediately followed by gate-passed', () => {
+    expect(() =>
+      expectCodesInOrder(
+        ['collected', 'gate-unknown', 'gate-unknown-retried', 'review-passed', 'gate-passed', 'review-passed'],
+        expected,
+      ),
+    ).toThrow();
+  });
+
+  it('refuses a missing review-passed', () => {
+    expect(() =>
+      expectCodesInOrder(['collected', 'gate-unknown', 'gate-unknown-retried', 'gate-passed', 'review-passed'], expected),
+    ).toThrow();
+  });
+});
 
 describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over ssh (Q1c)', () => {
   it('scenario 5: a conducted run reaches the owner-merge park through gate, reviews, acceptance and open-PR', async () => {
@@ -468,6 +553,49 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     // From the review-failed journal entry to the park: at most two passes.
     expect(reviewFailedPass).not.toBeNull();
     expect(parkPass - (reviewFailedPass as number)).toBeLessThanOrEqual(2);
+  }, TEST_TIMEOUT_MS);
+
+  it('scenario 8 (GUX1b): two concurrent fixtures keep private gate job roots and both reach the owner-merge park', async () => {
+    const [first, second] = await Promise.all([
+      startFixture({ committingLane: true }),
+      startFixture({ committingLane: true }),
+    ]);
+
+    expect(first.gateJobsRoot).not.toBe(second.gateJobsRoot);
+    for (const fixture of [first, second]) {
+      const relative = path.relative(fixture.dir, fixture.gateJobsRoot);
+      expect(relative.length).toBeGreaterThan(0);
+      expect(relative.startsWith('..') || path.isAbsolute(relative)).toBe(false);
+    }
+
+    const starts = await Promise.all([first.start(1), second.start(1)]);
+    expect(starts.map((result) => result.code)).toEqual([0, 0]);
+
+    await Promise.all([
+      driveUntilParked(first, HAPPY_PATH_PASS_BUDGET),
+      driveUntilParked(second, HAPPY_PATH_PASS_BUDGET),
+    ]);
+
+    for (const fixture of [first, second]) {
+      expectCodesInOrder(await resultReasonCodesOf(fixture), [
+        'dispatch-started',
+        'collected',
+        'gate-passed',
+        'review-passed',
+        'review-passed',
+        'accepted',
+        'pr-opened',
+        'premerge-success',
+      ]);
+      const run = await runRecordOf(fixture);
+      expect(run).not.toBeNull();
+      expect(run!.parked).toMatchObject({ reason: 'owner-merge' });
+    }
+
+    await first.stop();
+    await expect(fs.access(first.dir)).rejects.toThrow();
+    await expect(fs.access(first.gateJobsRoot)).rejects.toThrow();
+    await expect(fs.access(second.gateJobsRoot)).resolves.toBeUndefined();
   }, TEST_TIMEOUT_MS);
 });
 

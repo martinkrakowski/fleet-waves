@@ -592,6 +592,88 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
     expect(result).toEqual({ outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' });
   });
 
+  describe('escalationSeatId (R7b)', () => {
+    const planned = {
+      state: 'collected' as const,
+      outcome: 'done' as const,
+      stopReason: 'none' as const,
+      seatPlan: planJson,
+      seatSelection: fpSelection,
+      runner: RUNNER_MERCURY,
+    };
+
+    it('binds the named fix seat instead of the round-robin seat, in a fresh attempt', async () => {
+      const setup = makeFixSetup({ prior: planned });
+      // Without the id the rotation would pick fx-1.
+      const result = await setup.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: ' fx-2 ' }));
+
+      expect(result.outcome).toBe('prepared');
+      if (result.outcome !== 'prepared') {
+        throw new Error('unreachable');
+      }
+      expect(result.attempt.seatSelection).toEqual(fixSelection(1, 'fx-2', 'acme/glm-5.3', 'low'));
+      expect(result.attempt.seatPlan).toEqual(planJson);
+      expect(result.attempt.sessionId).toBeNull();
+      expect(result.attempt.kind).toBe('fix');
+      expect(setup.attemptRepo.attempts.get('attempt-fix-1')?.seatSelection?.seatId).toBe('fx-2');
+    });
+
+    it('binds a trigger-gated seat that the rotation would still hold back', async () => {
+      const setup = makeFixSetup({ prior: planned });
+      const result = await setup.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: 'fx-3' }));
+
+      expect(result.outcome).toBe('prepared');
+      if (result.outcome === 'prepared') {
+        expect(result.attempt.seatSelection?.seatId).toBe('fx-3');
+        expect(result.attempt.seatSelection?.seatIndex).toBe(2);
+      }
+    });
+
+    it('refuses a seat that is not a fix seat of the plan, saving nothing', async () => {
+      for (const seat of ['nope', 'fp-1', 'rv-1']) {
+        const setup = makeFixSetup({ prior: planned });
+        const result = await setup.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: seat }));
+        expect(result).toEqual({
+          outcome: 'refused',
+          reason: 'No fix seat available: the escalation seat is not a fix seat of the plan',
+        });
+        expect(setup.attemptRepo.attempts.has('attempt-fix-1')).toBe(false);
+      }
+    });
+
+    it('refuses an unhealthy escalation seat rather than falling back to another seat', async () => {
+      const setup = makeFixSetup({ prior: planned });
+      const result = await setup.useCase.prepareFixAttempt(
+        validFixRequest({ escalationSeatId: 'fx-2', unhealthySeatIds: ['fx-2'] }),
+      );
+      expect(result).toEqual({ outcome: 'refused', reason: 'No fix seat available: the escalation seat is unhealthy' });
+      expect(setup.attemptRepo.attempts.has('attempt-fix-1')).toBe(false);
+    });
+
+    it('refuses a blank id, a non-string id, a malformed unhealthy list and a prior without a plan', async () => {
+      const blank = makeFixSetup({ prior: planned });
+      expect(await blank.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: '  ' }))).toEqual({
+        outcome: 'refused',
+        reason: 'escalationSeatId must be a non-empty string',
+      });
+      expect(
+        await blank.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: 7 as unknown as string })),
+      ).toEqual({ outcome: 'refused', reason: 'escalationSeatId must be a non-empty string' });
+      expect(
+        await blank.useCase.prepareFixAttempt(
+          validFixRequest({ escalationSeatId: 'fx-1', unhealthySeatIds: 'fx-2' as unknown as readonly string[] }),
+        ),
+      ).toEqual({ outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' });
+
+      const planless = makeFixSetup({ prior: { state: 'collected' } });
+      expect(await planless.useCase.prepareFixAttempt(validFixRequest({ escalationSeatId: 'fx-1' }))).toEqual({
+        outcome: 'refused',
+        reason: 'Escalation seat needs a valid seat plan on the prior attempt',
+      });
+      expect(planless.attemptRepo.attempts.has('attempt-fix-1')).toBe(false);
+    });
+  });
+
   it('keeps today’s behaviour for a prior without a seat plan (D1)', async () => {
     const setup = makeFixSetup({ prior: { state: 'collected' } });
 

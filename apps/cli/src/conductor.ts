@@ -29,8 +29,8 @@
  * I/O here goes through the injected `CliIo`.
  */
 
-import { readFileSync } from 'node:fs';
-import { mkdtemp, copyFile as fsCopyFile, rm as fsRm } from 'node:fs/promises';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFile as fsCopyFile, rm as fsRm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -2269,7 +2269,7 @@ function isEnoent(error: unknown): boolean {
 }
 
 /** The scratch adapters of a dry-run: on `scratchDir`, or in-memory without one. */
-function storesForScratch(scratchDir: string | null): DryRunStores {
+export function storesForScratch(scratchDir: string | null): DryRunStores {
   const stateDir = scratchDir ?? undefined;
   // The scratch journal verifies the run-lease tokens it is given against the
   // scratch run store, exactly as the composed live stores do. One adapter
@@ -2291,12 +2291,19 @@ function storesForScratch(scratchDir: string | null): DryRunStores {
   };
 }
 
-/** Every run-journal entry of the scratch stores, in deterministic order. */
-async function scratchJournalEntries(stores: DryRunStores): Promise<readonly LaneRunJournalEntryRecord[]> {
+/**
+ * Every run-journal entry of the scratch stores, in deterministic order. One
+ * grouped read of the journal serves every run: a per-run read would parse the
+ * whole file once per run.
+ */
+export async function scratchJournalEntries(stores: DryRunStores): Promise<readonly LaneRunJournalEntryRecord[]> {
   const runs = await stores.runRepo.list();
+  const grouped = await stores.runJournal.listForRuns(runs.map((record) => record.runId));
   const entries: LaneRunJournalEntryRecord[] = [];
-  for (const record of runs) {
-    entries.push(...(await stores.runJournal.listForRun(record.runId)));
+  for (const group of grouped.values()) {
+    for (const entry of group) {
+      entries.push(entry);
+    }
   }
   return entries.sort(
     (left, right) =>
@@ -2390,14 +2397,46 @@ async function dryRunCommand(
   flags: RunFlags,
 ): Promise<number> {
   let scratchDir: string | null = null;
+  const cleanupScratchSync = (): void => {
+    if (scratchDir === null) {
+      return;
+    }
+    const dir = scratchDir;
+    scratchDir = null;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // A signal handler never throws: the exit below still happens.
+    }
+  };
+  // Bound before the scratch directory exists, so a signal at any point after
+  // creation (copy, journal scan, a pass, between passes) removes it and exits
+  // non-zero instead of leaving it behind.
+  // Node passes no argument to a signal-event listener, so the signal name is
+  // bound per registration rather than read from the handler's argument.
+  const onSignal = (signal: NodeJS.Signals): void => {
+    cleanupScratchSync();
+    detachSignals();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  const onSigint = (): void => onSignal('SIGINT');
+  const onSigterm = (): void => onSignal('SIGTERM');
+  const detachSignals = (): void => {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   try {
     if (options.stateDir !== undefined) {
-      scratchDir = await mkdtemp(join(tmpdir(), 'fleet-v2-conductor-dry-run-'));
+      // Synchronous, so no signal can land between the directory's creation and its being tracked.
+      const scratch = mkdtempSync(join(tmpdir(), 'fleet-v2-conductor-dry-run-'));
+      scratchDir = scratch;
       const copyFile = options.copyFile ?? fsCopyFile;
       for (const file of DRY_RUN_STORE_FILES) {
         const source = join(options.stateDir, file);
         try {
-          await copyFile(source, join(scratchDir, file));
+          await copyFile(source, join(scratch, file));
         } catch (error) {
           if (isEnoent(error)) {
             continue;
@@ -2441,6 +2480,7 @@ async function dryRunCommand(
       },
     });
   } finally {
+    detachSignals();
     if (scratchDir !== null) {
       await fsRm(scratchDir, { recursive: true, force: true });
     }

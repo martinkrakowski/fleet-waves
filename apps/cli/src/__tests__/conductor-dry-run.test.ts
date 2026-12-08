@@ -14,8 +14,12 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { copyFile as fsCopyFile } from 'node:fs/promises';
+
 import type { AttemptRecord, BaseBranchValue } from '@fleet/work-execution';
 import {
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
   buildLaneRunStepKey,
   laneRunConductEntry,
   laneRunIntentEntry,
@@ -23,6 +27,7 @@ import {
 } from '@fleet/work-execution';
 import { parseInstallation, type FleetInstallation } from '@fleet/installation';
 
+import { seedProductionJournal, seedRuns } from '../bench/conductor-pass-bench.js';
 import { laneRunnerCandidateHosts } from '../conductor-wiring.js';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli } from '../index.js';
@@ -446,6 +451,7 @@ describe('conductor run --dry-run (K7-8)', () => {
     process.env.TMPDIR = privateTmp;
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     if (savedTmpdir === undefined) {
       delete process.env.TMPDIR;
     } else {
@@ -692,6 +698,188 @@ describe('conductor run --dry-run (K7-8)', () => {
     expect(stderr).not.toContain(dir);
     expect(hashStateFiles(dir)).toEqual(beforeHashes);
     expect(dryRunScratchDirs()).toEqual(beforeScratch);
+  });
+
+  it(
+    'reads the run journal once per scan for 800 runs, never once per run, and leaves the real state untouched',
+    async () => {
+      const dir = tempStateDir();
+      await seedRuns(dir, 800);
+      const runIds = (await new LaneRunRepositoryAdapter({ stateDir: dir }).list()).map((run) => run.runId);
+      expect(runIds).toHaveLength(800);
+      await seedProductionJournal(dir, runIds, 2 * 1024 * 1024);
+      const runtime = runtimeOf(dir);
+      const beforeHashes = hashStateFiles(dir);
+      const beforeScratch = dryRunScratchDirs();
+      const listForRuns = vi.spyOn(LaneRunJournalAdapter.prototype, 'listForRuns');
+      const listForRun = vi.spyOn(LaneRunJournalAdapter.prototype, 'listForRun');
+
+      const result = await runConductor(runtime, ['run', '--dry-run', '--once'], {
+        stateDir: dir,
+        sleep: async () => undefined,
+      });
+
+      expect(result.code).toBe(0);
+      expect(passLines(result.stdout)).toHaveLength(1);
+      expect(listForRun).not.toHaveBeenCalled();
+      // The setup scan, the pass's own grouped read and the scan after the pass: three reads, not 800 per scan.
+      expect(listForRuns).toHaveBeenCalledTimes(3);
+      expect(hashStateFiles(dir)).toEqual(beforeHashes);
+      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+    },
+    300_000,
+  );
+
+  describe('SIGINT and SIGTERM', () => {
+    const savedListeners = new Map<NodeJS.Signals, readonly ((...args: unknown[]) => void)[]>();
+    beforeEach(() => {
+      // Only the dry-run's own handlers may see the emitted signal, never the test runner's.
+      for (const name of ['SIGINT', 'SIGTERM'] as const) {
+        savedListeners.set(name, process.listeners(name) as ((...args: unknown[]) => void)[]);
+        process.removeAllListeners(name);
+      }
+    });
+    afterEach(() => {
+      for (const [name, listeners] of savedListeners) {
+        process.removeAllListeners(name);
+        for (const listener of listeners) {
+          process.on(name, listener);
+        }
+      }
+      savedListeners.clear();
+      vi.restoreAllMocks();
+    });
+
+    class ExitCalled extends Error {
+      constructor(readonly code: number | undefined) {
+        super('process.exit called');
+      }
+    }
+
+    function mockExit(): ReturnType<typeof vi.spyOn> {
+      return vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+        throw new ExitCalled(code);
+      }) as never);
+    }
+
+    /** Runs the command, tolerating the sentinel that the mocked `process.exit` throws. */
+    async function runIgnoringExit(
+      runtime: FleetCliRuntime,
+      args: readonly string[],
+      cliOptions: Omit<ConductorCliOptions, 'now'>,
+    ): Promise<void> {
+      try {
+        await runConductor(runtime, args, cliOptions);
+      } catch (error) {
+        if (!(error instanceof ExitCalled)) {
+          throw error;
+        }
+      }
+    }
+
+    it('SIGTERM during the scratch copy removes the scratch directory and exits 143', async () => {
+      const dir = tempStateDir();
+      const runtime = runtimeOf(dir);
+      await seedCompletedStart(runtime);
+      const beforeHashes = hashStateFiles(dir);
+      const beforeScratch = dryRunScratchDirs();
+      const exit = mockExit();
+      let copied = 0;
+
+      await runIgnoringExit(runtime, ['run', '--dry-run', '--once'], {
+        stateDir: dir,
+        copyFile: async (source, destination) => {
+          await fsCopyFile(source, destination);
+          copied += 1;
+          if (copied === 2) {
+            expect(dryRunScratchDirs()).toHaveLength(beforeScratch.length + 1);
+            process.emit('SIGTERM');
+          }
+        },
+      });
+
+      expect(exit).toHaveBeenCalledWith(143);
+      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+      expect(hashStateFiles(dir)).toEqual(beforeHashes);
+      expect(process.listenerCount('SIGTERM')).toBe(0);
+      expect(process.listenerCount('SIGINT')).toBe(0);
+    });
+
+    it('SIGINT during the scratch copy exits 130', async () => {
+      const dir = tempStateDir();
+      const runtime = runtimeOf(dir);
+      await seedCompletedStart(runtime);
+      const beforeScratch = dryRunScratchDirs();
+      const exit = mockExit();
+
+      await runIgnoringExit(runtime, ['run', '--dry-run', '--once'], {
+        stateDir: dir,
+        copyFile: async () => {
+          process.emit('SIGINT');
+        },
+      });
+
+      expect(exit).toHaveBeenCalledWith(130);
+      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+    });
+
+    it('SIGTERM during a pass removes the scratch directory and exits 143', async () => {
+      const dir = tempStateDir();
+      const runtime = runtimeOf(dir);
+      await seedCompletedStart(runtime);
+      const beforeHashes = hashStateFiles(dir);
+      const beforeScratch = dryRunScratchDirs();
+      const exit = mockExit();
+      const original = LaneRunJournalAdapter.prototype.listForRuns;
+      let reads = 0;
+      // Read 1 is the setup scan; read 2 is the pass's own grouped read, inside runPass.
+      vi.spyOn(LaneRunJournalAdapter.prototype, 'listForRuns').mockImplementation(function (this: LaneRunJournalAdapter, ids) {
+        reads += 1;
+        if (reads === 2) {
+          process.emit('SIGTERM');
+        }
+        return original.call(this, ids);
+      });
+
+      await runIgnoringExit(runtime, ['run', '--dry-run', '--once'], { stateDir: dir, sleep: async () => undefined });
+
+      expect(reads).toBe(2);
+      expect(exit).toHaveBeenCalledWith(143);
+      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+      expect(hashStateFiles(dir)).toEqual(beforeHashes);
+    });
+
+    it('SIGTERM between passes removes the scratch directory and exits 143', async () => {
+      const dir = tempStateDir();
+      const runtime = runtimeOf(dir);
+      await seedCompletedStart(runtime);
+      const beforeHashes = hashStateFiles(dir);
+      const beforeScratch = dryRunScratchDirs();
+      const exit = mockExit();
+
+      await runIgnoringExit(runtime, ['run', '--dry-run'], {
+        stateDir: dir,
+        sleep: async () => {
+          process.emit('SIGTERM');
+        },
+      });
+
+      expect(exit).toHaveBeenCalledWith(143);
+      expect(dryRunScratchDirs()).toEqual(beforeScratch);
+      expect(hashStateFiles(dir)).toEqual(beforeHashes);
+    });
+
+    it('removes its handlers after a normal return', async () => {
+      const dir = tempStateDir();
+      const runtime = runtimeOf(dir);
+      await seedCompletedStart(runtime);
+
+      const result = await runConductor(runtime, ['run', '--dry-run', '--once'], { stateDir: dir, sleep: async () => undefined });
+
+      expect(result.code).toBe(0);
+      expect(process.listenerCount('SIGTERM')).toBe(0);
+      expect(process.listenerCount('SIGINT')).toBe(0);
+    });
   });
 
   it('drives a seeded fix round: the prepare brief fake is called and the fix attempt prepares (KF-6)', async () => {
