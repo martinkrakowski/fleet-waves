@@ -279,6 +279,8 @@ function isNonNegFinite(v: unknown): v is number {
 function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
   let stalled = 0;
+  let noJob = 0;
+  let oldestStalledMs = 0;
   for (const raw of p as unknown[]) {
     if (!isRec(raw)) return MALFORMED;
     const since = own(raw, "gatingSinceIso");
@@ -294,13 +296,22 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
     if (
       ageMs >= t.gatingStallMinutes * 60_000 ||
       (!jobPresent && ageMs >= t.missingJobGraceMinutes * 60_000)
-    )
+    ) {
       stalled += 1;
+      if (!jobPresent) noJob += 1;
+      if (ageMs > oldestStalledMs) oldestStalledMs = ageMs;
+    }
   }
   const fail = stalled >= t.gatingStallMinCount;
+  const oldestMin = stalled === 0 ? 0 : Math.max(0, Math.floor(oldestStalledMs / 60_000));
   return {
     verdict: fail ? "fail" : "ok",
-    evidence: [`stalled=${stalled}`, `min=${t.gatingStallMinCount}`],
+    evidence: [
+      `stalled=${stalled}`,
+      `min=${t.gatingStallMinCount}`,
+      `noJob=${noJob}`,
+      `oldestMin=${oldestMin}`,
+    ],
   };
 }
 

@@ -1,0 +1,13 @@
+[
+  {
+    "version": 1,
+    "observationId": "obs-0001",
+    "seatId": "seat-alpha",
+    "outcome": "rate-limited",
+    "observedAtIso": "2026-11-10T00:00:00.000Z",
+    "subject": {
+      "attemptId": "attempt-lane-a"
+    },
+    "via": "cli"
+  }
+]

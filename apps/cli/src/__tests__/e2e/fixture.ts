@@ -316,15 +316,101 @@ async function terminateChild(child: ChildProcess): Promise<void> {
   clearTimeout(timer);
 }
 
+const FORWARDER_TERM_WAIT_MS = 2000;
+const FORWARDER_POLL_MS = 100;
+
+/**
+ * The pids of this user's processes whose `/proc/<pid>/cmdline` argv holds
+ * `configPath` as one whole argument (an `ssh -F <config>` forwarder). An
+ * unreadable entry (process gone mid-scan, no `/proc`) is skipped quietly.
+ */
+export async function findProcessesWithArgument(configPath: string): Promise<number[]> {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  let entries: string[];
+  try {
+    entries = await fs.readdir('/proc');
+  } catch {
+    return [];
+  }
+  const found: number[] = [];
+  for (const entry of entries) {
+    if (!/^[0-9]+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    try {
+      if (uid !== undefined && (await fs.stat(`/proc/${entry}`)).uid !== uid) continue;
+      const argv = (await fs.readFile(`/proc/${entry}/cmdline`, 'utf8')).split('\0');
+      if (argv.includes(configPath)) found.push(pid);
+    } catch {
+      // Exited mid-scan or unreadable: not ours to signal.
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether `pid`'s current `/proc/<pid>/cmdline` argv holds `configPath` as one
+ * whole argument. Unreadable (gone, no `/proc`) answers false, so a caller
+ * that signals only on true fails closed against a reused or exec'd pid.
+ */
+export async function processHasArgument(pid: number, configPath: string): Promise<boolean> {
+  try {
+    const argv = (await fs.readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0');
+    return argv.includes(configPath);
+  } catch {
+    return false;
+  }
+}
+
+async function signalFixtureForwarders(
+  configPath: string,
+  signal: NodeJS.Signals,
+): Promise<number> {
+  const pids = await findProcessesWithArgument(configPath);
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // ESRCH or EPERM: gone or not ours; carry on with the remaining pids.
+    }
+  }
+  return pids.length;
+}
+
+/**
+ * Stops every ssh forwarder started against the fixture's `-F <config>`:
+ * TERM, a bounded wait, then KILL only for pids whose argv is re-read and
+ * still holds the config path (fail-closed against pid reuse).
+ */
+export async function stopFixtureForwarders(configPath: string): Promise<void> {
+  if ((await signalFixtureForwarders(configPath, 'SIGTERM')) === 0) return;
+  const deadline = Date.now() + FORWARDER_TERM_WAIT_MS;
+  while (Date.now() < deadline) {
+    if ((await findProcessesWithArgument(configPath)).length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, FORWARDER_POLL_MS));
+  }
+  await signalFixtureForwarders(configPath, 'SIGKILL');
+}
+
 export async function startE2eFixture(): Promise<E2eFixture> {
   const e2eDir = resolveE2eDir();
   const ssh = runSshFixture(e2eDir, ['start']);
   let fake: FakeServer | undefined;
+  const sshConfigPath = path.join(ssh.home, '.ssh', 'config');
   const stopSshFixture = (): void => {
     execFileSync('sh', [path.join(e2eDir, 'ssh-fixture.sh'), 'stop', ssh.dir], {
       stdio: 'ignore',
       timeout: 15000,
     });
+  };
+  // The script's own forwarder cleanup may be skipped or fail; the /proc
+  // fallback runs after it either way.
+  const stopSshFixtureAndForwarders = async (): Promise<void> => {
+    try {
+      stopSshFixture();
+    } finally {
+      await stopFixtureForwarders(sshConfigPath);
+    }
   };
   try {
     const stateDir = path.join(ssh.dir, 'state');
@@ -361,7 +447,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
           await terminateChild(fake.child);
         }
       } finally {
-        stopSshFixture();
+        await stopSshFixtureAndForwarders();
       }
     };
 
@@ -386,7 +472,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
       }
     }
     try {
-      stopSshFixture();
+      await stopSshFixtureAndForwarders();
     } catch {
       // Best effort: the original failure is the one to surface.
     }
