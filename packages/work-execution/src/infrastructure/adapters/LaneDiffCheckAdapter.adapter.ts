@@ -778,6 +778,10 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     const verdict = checkLaneDiff({
       changedPaths,
       allowedPathPrefixes: request.allowedPathPrefixes,
+      ...(request.ownedPaths !== undefined ? { ownedPaths: request.ownedPaths } : {}),
+      ...(request.expectedArtifacts !== undefined
+        ? { expectedArtifacts: request.expectedArtifacts }
+        : {}),
       ...(request.policyProtectedPaths !== undefined
         ? { policyProtectedPaths: request.policyProtectedPaths }
         : {}),
@@ -1198,6 +1202,10 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         ...(content.has(entry.path) ? { addedLines: content.get(entry.path) } : {}),
       })),
       allowedPathPrefixes: request.allowedPathPrefixes,
+      ...(request.ownedPaths !== undefined ? { ownedPaths: request.ownedPaths } : {}),
+      ...(request.expectedArtifacts !== undefined
+        ? { expectedArtifacts: request.expectedArtifacts }
+        : {}),
       ...(request.policyProtectedPaths !== undefined
         ? { policyProtectedPaths: request.policyProtectedPaths }
         : {}),
