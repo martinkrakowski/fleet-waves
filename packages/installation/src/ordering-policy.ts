@@ -151,8 +151,8 @@ function readProjectOrderingPolicy(
     errors.push(`${path}: unknown key`);
   }
   const policy: { -readonly [K in keyof ProjectOrderingPolicy]: ProjectOrderingPolicy[K] } = {};
-  const mode = readOwnDataProperty(value, 'mode');
-  if (mode !== undefined) {
+  if (Object.hasOwn(value, 'mode')) {
+    const mode = readOwnDataProperty(value, 'mode');
     if (typeof mode !== 'string') {
       errors.push(`${path}.mode: must be a string`);
     } else {
@@ -219,8 +219,11 @@ export function readOrderingPolicyBlock(value: unknown): OrderingPolicyRead {
 
 function resolveEntry(entry: ProjectOrderingPolicy): ResolvedProjectOrderingPolicy {
   const defaults = DEFAULT_PROJECT_ORDERING_POLICY;
+  if (!isOrderingMode(entry.mode)) {
+    return freshDefaultProjectOrderingPolicy();
+  }
   return Object.freeze({
-    mode: isOrderingMode(entry.mode) ? entry.mode : defaults.mode,
+    mode: entry.mode,
     staleAfterMinutes: entry.staleAfterMinutes ?? defaults.staleAfterMinutes,
     weights: Object.freeze({
       relief: entry.weights?.relief ?? defaults.weights.relief,

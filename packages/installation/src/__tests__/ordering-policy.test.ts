@@ -259,6 +259,11 @@ describe('policy.ordering block reader', () => {
     expect(JSON.stringify(result)).not.toContain('987654');
   });
 
+  it('refuses an explicitly present undefined mode as a non-string mode', () => {
+    const result = readOrderingPolicyBlock({ 'project-a': { mode: undefined } });
+    expect(result).toEqual({ ok: false, errors: ['policy.ordering.project-a.mode: must be a string'] });
+  });
+
   it('accepts every declared mode with no warning', () => {
     for (const mode of ORDERING_MODES) {
       expect(readOrderingPolicyBlock({ 'project-a': { mode } })).toEqual({
@@ -318,6 +323,15 @@ describe('resolveProjectOrderingPolicy', () => {
     expect(resolveProjectOrderingPolicy({ ordering: { 'project-a': { mode: 'auto' } } }, 'project-a')).toEqual(
       DEFAULT_PROJECT_ORDERING_POLICY,
     );
+  });
+
+  it('resolves an unknown mode to the full default policy, dropping every custom field', () => {
+    expect(
+      resolveProjectOrderingPolicy(
+        { ordering: { 'project-a': { mode: 'auto', staleAfterMinutes: 30, weights: { relief: 99 } } } },
+        'project-a',
+      ),
+    ).toEqual(DEFAULT_PROJECT_ORDERING_POLICY);
   });
 
   it('resolves an absent project to the default', () => {
