@@ -37,8 +37,12 @@ import {
   MERGE_VETO_KEYS,
   NO_FORGE_KEYS,
   OWNER_KEYS,
+  ORDERING_BANDS_KEYS,
+  ORDERING_THROTTLE_KEYS,
+  ORDERING_WEIGHTS_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
+  PROJECT_ORDERING_KEYS,
   PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
@@ -78,8 +82,13 @@ import type {
   MergePolicySection,
   MergeRepositoryPolicy,
   MergeVetoPolicy,
+  OrderingBandsPolicy,
+  OrderingPolicySection,
+  OrderingThrottlePolicy,
+  OrderingWeightsPolicy,
   OwnerSection,
   PolicySection,
+  ProjectOrderingPolicy,
   ProviderBudget,
   ProcedureCoverage,
   RunnerCapabilityDeclaration,
@@ -246,7 +255,24 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     sentinel: (sentinel) => serializeSentinelPolicy(sentinel as SentinelPolicy),
     merge: (merge) => serializeMergePolicy(merge as MergePolicySection),
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
+    ordering: (ordering) => serializeOrdering(ordering as OrderingPolicySection),
   });
+}
+
+function serializeOrdering(ordering: OrderingPolicySection): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const projectId of Object.keys(ordering).sort(compareCodeUnits)) {
+    const project = readOwnDataProperty(ordering as Record<string, unknown>, projectId);
+    if (project === undefined) {
+      continue;
+    }
+    out[projectId] = serializeByKeys(project as ProjectOrderingPolicy, PROJECT_ORDERING_KEYS, {
+      weights: (weights) => serializeByKeys(weights as OrderingWeightsPolicy, ORDERING_WEIGHTS_KEYS),
+      bands: (bands) => serializeByKeys(bands as OrderingBandsPolicy, ORDERING_BANDS_KEYS),
+      throttle: (throttle) => serializeByKeys(throttle as OrderingThrottlePolicy, ORDERING_THROTTLE_KEYS),
+    });
+  }
+  return out;
 }
 
 function serializeSentinelPolicy(sentinel: SentinelPolicy): Record<string, unknown> {

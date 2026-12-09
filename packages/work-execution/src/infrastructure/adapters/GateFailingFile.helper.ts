@@ -93,48 +93,75 @@ function linesOf(text: string, defaultDir: string | null): OutputLine[] {
   });
 }
 
-function firstScreened(
-  lines: readonly OutputLine[],
-  pattern: RegExp,
-  worktreePath: string,
-  followedBy?: RegExp,
-): string | null {
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] as OutputLine;
-    const match = pattern.exec(line.text);
-    if (match === null || match[1] === undefined) {
-      continue;
-    }
-    if (followedBy !== undefined && !followedBy.test(lines[index + 1]?.text ?? '')) {
-      continue;
-    }
-    const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
-    if (screened !== null && !isSecretShaped(screened)) {
-      return screened;
-    }
-  }
-  return null;
+interface FailingFileRule {
+  readonly pattern: RegExp;
+  readonly followedBy?: RegExp;
 }
 
-/** The screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */
+const FAILING_FILE_RULES: readonly FailingFileRule[] = [
+  { pattern: VITEST_FAIL },
+  { pattern: VITEST_FRAME },
+  { pattern: TSC_ERROR },
+  { pattern: ESLINT_HEADER, followedBy: ESLINT_ROW },
+];
+
+/** Output order is the contract: each line is read once, and the first rule that names a file on it wins. */
+function collectScreened(found: string[], lines: readonly OutputLine[], worktreePath: string): void {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] as OutputLine;
+    for (const rule of FAILING_FILE_RULES) {
+      const match = rule.pattern.exec(line.text);
+      if (match === null || match[1] === undefined) {
+        continue;
+      }
+      if (rule.followedBy !== undefined && !rule.followedBy.test(lines[index + 1]?.text ?? '')) {
+        continue;
+      }
+      const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
+      if (screened !== null && !isSecretShaped(screened) && !found.includes(screened)) {
+        found.push(screened);
+      }
+      break;
+    }
+  }
+}
+
+/** Every distinct screened failing file named by `stdout` and `stderr` of the command `argv`, first-seen order; `[]` when none. */
+export function extractFailingFiles(
+  stdout: unknown,
+  stderr: unknown,
+  worktreePath: unknown,
+  argv?: unknown,
+): readonly string[] {
+  // Malformed inputs are refused, not tolerated: a non-string stream, a
+  // non-string worktree path or a non-array argv stops extraction outright,
+  // even when the remaining inputs look valid, so a partial call can never
+  // report a path it half-understood.
+  if (
+    typeof stdout !== 'string' ||
+    typeof stderr !== 'string' ||
+    typeof worktreePath !== 'string' ||
+    !Array.isArray(argv)
+  ) {
+    return [];
+  }
+  try {
+    const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
+    const lines = linesOf(text, commandWorkspaceDir(argv));
+    const found: string[] = [];
+    collectScreened(found, lines, worktreePath);
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+/** The first screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */
 export function extractFailingFile(
   stdout: unknown,
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
 ): string | null {
-  try {
-    const parts = [stdout, stderr].filter((part): part is string => typeof part === 'string');
-    const text = parts.join('\n').slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
-    const root = typeof worktreePath === 'string' ? worktreePath : '';
-    const lines = linesOf(text, commandWorkspaceDir(argv));
-    return (
-      firstScreened(lines, VITEST_FAIL, root) ??
-      firstScreened(lines, VITEST_FRAME, root) ??
-      firstScreened(lines, TSC_ERROR, root) ??
-      firstScreened(lines, ESLINT_HEADER, root, ESLINT_ROW)
-    );
-  } catch {
-    return null;
-  }
+  return extractFailingFiles(stdout, stderr, worktreePath, argv)[0] ?? null;
 }
