@@ -540,28 +540,101 @@ function isAbortLine(line: string): boolean {
   return /aborted the session/.test(line) || /aborting it/.test(line);
 }
 
+/** A launcher output line longer than this is not scanned: the output is truncated. */
+const MAX_LAUNCHER_LINE_LENGTH = 4096;
+
+/**
+ * Visits each line of one launcher output stream by index, without splitting
+ * the whole stream. Returns false when the stream holds more than
+ * `MAX_STATUS_LINES` lines or a line longer than `MAX_LAUNCHER_LINE_LENGTH`.
+ */
+function forEachLauncherLine(text: string, visit: (line: string) => void): boolean {
+  let position = 0;
+  let lines = 0;
+  while (position < text.length) {
+    if (lines >= MAX_STATUS_LINES) return false;
+    lines += 1;
+    const newline = text.indexOf('\n', position);
+    const end = newline === -1 ? text.length : newline;
+    if (end - position > MAX_LAUNCHER_LINE_LENGTH) return false;
+    visit(text.slice(position, end));
+    position = end + 1;
+  }
+  return true;
+}
+
 /**
  * Session ids the start subprocess itself named, split by whether the start
  * reported aborting them. An id is "named" only where the runner reports one:
  * after the word `session` ("session started: <id>", "aborted the session
  * <id>", "session <id> did not appear") or in a JSON `"sessionID"`/`"id"`
  * field; a `ses_…` inside a directory path never counts. Ids on the runner's
- * abort lines are additionally "aborted".
+ * abort lines are additionally "aborted", and only an `aborted the session
+ * <id>` line makes an id "confirmedAborted". Output past a bound is `truncated`.
  */
-function startOutputIds(stdout: string, stderr: string): { named: Set<string>; aborted: Set<string> } {
+function startOutputIds(stdout: string, stderr: string): {
+  named: Set<string>;
+  aborted: Set<string>;
+  confirmedAborted: Set<string>;
+  truncated: boolean;
+} {
   const named = new Set<string>();
   const aborted = new Set<string>();
-  for (const line of [...stdout.split('\n'), ...stderr.split('\n')]) {
-    const ids = [
-      ...line.matchAll(/\bsession(?: started:)? (ses_[A-Za-z0-9_-]+)\b/g),
-      ...line.matchAll(/"(?:sessionID|id)"\s*:\s*"(ses_[A-Za-z0-9_-]+)"/g),
-    ].map((match) => match[1]);
-    for (const id of ids) {
-      named.add(id);
-      if (isAbortLine(line)) aborted.add(id);
-    }
+  const confirmedAborted = new Set<string>();
+  let truncated = false;
+  for (const stream of [stdout, stderr]) {
+    const complete = forEachLauncherLine(stream, (line) => {
+      const ids = [
+        ...line.matchAll(/\bsession(?: started:)? (ses_[A-Za-z0-9_-]+)\b/g),
+        ...line.matchAll(/"(?:sessionID|id)"\s*:\s*"(ses_[A-Za-z0-9_-]+)"/g),
+      ].map((match) => match[1]);
+      for (const id of ids) {
+        named.add(id);
+        if (isAbortLine(line)) aborted.add(id);
+      }
+      for (const match of line.matchAll(/\baborted the session (ses_[A-Za-z0-9_-]+)\b/g)) {
+        confirmedAborted.add(match[1]);
+      }
+    });
+    if (!complete) truncated = true;
   }
-  return { named, aborted };
+  return { named, aborted, confirmedAborted, truncated };
+}
+
+/**
+ * Every `ses_…` token in the launcher output, read by the same bounded line
+ * walk. `unnamedIntent` is set for an abort-intent line that carries no token,
+ * since its session cannot be confirmed.
+ */
+function sessionTokenScan(stdout: string, stderr: string): {
+  tokens: Set<string>;
+  unnamedIntent: boolean;
+  truncated: boolean;
+} {
+  const tokens = new Set<string>();
+  let unnamedIntent = false;
+  let truncated = false;
+  for (const stream of [stdout, stderr]) {
+    const complete = forEachLauncherLine(stream, (line) => {
+      const lineTokens = [...line.matchAll(/ses_[A-Za-z0-9_-]+/g)].map((match) => match[0]);
+      for (const token of lineTokens) tokens.add(token);
+      if (/aborting it/.test(line) && lineTokens.length === 0) unnamedIntent = true;
+    });
+    if (!complete) truncated = true;
+  }
+  return { tokens, unnamedIntent, truncated };
+}
+
+/**
+ * True only when the launcher output is fully read, carries no abort intent
+ * without an id, and every session id it carries is one it confirmed aborting.
+ * Vacuously true when no session id appears at all.
+ */
+function startAbortsConfirmed(stdout: string, stderr: string): boolean {
+  const { confirmedAborted, truncated: idsTruncated } = startOutputIds(stdout, stderr);
+  const scan = sessionTokenScan(stdout, stderr);
+  if (idsTruncated || scan.truncated || scan.unnamedIntent) return false;
+  return [...scan.tokens].every((token) => confirmedAborted.has(token));
 }
 
 /** An ssh destination that could inject options or split words never spawns. */
@@ -845,9 +918,16 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       const id = status.ids[0];
       // Only adopt a status id the start itself named, and never one the
       // start reported aborting: the start subprocess owns this outcome.
-      const { named, aborted } = startOutputIds(startStdout, startStderr);
-      if (named.has(id) && !aborted.has(id)) {
+      // Output past a bound may hide either fact, so it never adopts.
+      const { named, aborted, truncated } = startOutputIds(startStdout, startStderr);
+      if (!truncated && named.has(id) && !aborted.has(id)) {
         return this.startedSessionResult(id, agent, model, variant);
+      }
+      if (truncated) {
+        return {
+          outcome: 'unknown',
+          reason: `${startDetail}; start output exceeds the scan bound; status lists ${id}`,
+        };
       }
       return {
         outcome: 'unknown',
@@ -856,13 +936,7 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
           : `${startDetail}; status lists ${id}, which this start did not create`,
       };
     }
-    if (
-      allowRunnerUnavailable &&
-      status.confirmedEmpty &&
-      startOutputIds(startStdout, startStderr).named.size === 0 &&
-      parseSessionId(startStdout) === null &&
-      parseSessionId(startStderr) === null
-    ) {
+    if (allowRunnerUnavailable && status.confirmedEmpty && startAbortsConfirmed(startStdout, startStderr)) {
       return { outcome: 'runner-unavailable', reason: startDetail };
     }
     return { outcome: 'unknown', reason: `${startDetail}; status: ${status.reason}` };
