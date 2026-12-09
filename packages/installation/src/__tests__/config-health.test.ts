@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { assessConfigHealth, assessReaper, configHealthMessages } from '../config-health.js';
+import { assessConfigHealth, assessOrdering, assessReaper, configHealthMessages } from '../config-health.js';
+import { ORDERING_MAX_PROJECTS } from '../ordering-policy.js';
 
 const seat = (id: string, extra: Record<string, unknown> = {}) => ({ id, tool: 'opencode', model: 'm', roles: ['implementer'], costClass: 'paid', ...extra });
 const model = (over: Record<string, unknown> = {}) => ({
@@ -92,7 +93,7 @@ describe('assessConfigHealth chains', () => {
 
   it('answers an empty assessment for a non-record, a proxy-free array, null and undefined', () => {
     for (const input of [undefined, null, [], 'x', 3]) {
-      expect(assessConfigHealth(input)).toEqual({ chains: [], reaper: 'absent' });
+      expect(assessConfigHealth(input)).toEqual({ chains: [], reaper: 'absent', ordering: [] });
     }
   });
 });
@@ -117,5 +118,91 @@ describe('assessReaper', () => {
   it('puts a worktree GC warning in the messages when the reaper is not enabled', () => {
     const messages = configHealthMessages(assessConfigHealth(model({ policy: {} })));
     expect(messages.warnings).toEqual(['worktree GC is off (policy.conductor.reaper absent)']);
+  });
+});
+
+describe('assessOrdering', () => {
+  it('reports nothing when the block is absent or valid', () => {
+    expect(assessOrdering(undefined)).toEqual([]);
+    expect(assessOrdering({})).toEqual([]);
+    expect(assessOrdering({ ordering: undefined })).toEqual([]);
+    expect(assessOrdering({ ordering: {} })).toEqual([]);
+    expect(assessOrdering({ ordering: { alpha: { mode: 'shadow' }, beta: { mode: 'live' }, gamma: {} } })).toEqual([]);
+  });
+
+  it('is unreadable as a whole for a null, array, primitive or getter block, never healthy', () => {
+    const unreadable = [{ projectId: '*', reason: 'unreadable' }];
+    expect(assessOrdering({ ordering: null })).toEqual(unreadable);
+    expect(assessOrdering({ ordering: [] })).toEqual(unreadable);
+    expect(assessOrdering({ ordering: 'x' })).toEqual(unreadable);
+    expect(assessOrdering({ ordering: 3 })).toEqual(unreadable);
+    expect(assessOrdering('x')).toEqual(unreadable);
+    expect(assessOrdering({ get ordering() { throw new Error('boom'); } })).toEqual(unreadable);
+  });
+
+  it('is unreadable as a whole past the project bound without walking the entries', () => {
+    const ordering: Record<string, unknown> = {};
+    for (let index = 0; index <= ORDERING_MAX_PROJECTS; index += 1) {
+      ordering[`p${index}`] = { mode: 'auto' };
+    }
+    expect(assessOrdering({ ordering })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+  });
+
+  it('accepts exactly the bound of project entries', () => {
+    const ordering: Record<string, unknown> = {};
+    for (let index = 0; index < ORDERING_MAX_PROJECTS; index += 1) {
+      ordering[`p${index}`] = { mode: 'off' };
+    }
+    expect(assessOrdering({ ordering })).toEqual([]);
+  });
+
+  it('reports a non-record or throwing-getter project entry as unreadable, sorted by project id', () => {
+    const ordering = {
+      zeta: 'x',
+      alpha: { get mode() { throw new Error('boom'); } },
+      beta: null,
+      gamma: { mode: 'shadow' },
+      get delta() { throw new Error('boom'); },
+    };
+    expect(assessOrdering({ ordering })).toEqual([
+      { projectId: 'alpha', reason: 'unreadable' },
+      { projectId: 'beta', reason: 'unreadable' },
+      { projectId: 'delta', reason: 'unreadable' },
+      { projectId: 'zeta', reason: 'unreadable' },
+    ]);
+  });
+
+  it('reports an unknown or non-string mode as unknown-mode without echoing the value', () => {
+    expect(assessOrdering({ ordering: { alpha: { mode: 'auto' } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
+    expect(assessOrdering({ ordering: { alpha: { mode: 7 } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
+    expect(assessOrdering({ ordering: { alpha: { mode: null } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
+    expect(JSON.stringify(assessOrdering({ ordering: { alpha: { mode: 'auto' } } }))).not.toContain('auto');
+  });
+});
+
+describe('assessConfigHealth ordering', () => {
+  it('carries ordering issues into the assessment and messages without touching chains or the reaper', () => {
+    const health = assessConfigHealth(model({ policy: { conductor: { reaper: { enabled: true } }, ordering: { alpha: { mode: 'auto' }, beta: 'x' } } }));
+    expect(health.ordering).toEqual([
+      { projectId: 'alpha', reason: 'unknown-mode' },
+      { projectId: 'beta', reason: 'unreadable' },
+    ]);
+    expect(health.reaper).toBe('enabled');
+    expect(configHealthMessages(health)).toEqual({
+      warnings: ['policy.ordering.alpha: unknown-mode', 'policy.ordering.beta: unreadable'],
+      errors: [],
+    });
+  });
+
+  it('emits the whole-block warning for an unreadable ordering block', () => {
+    const health = assessConfigHealth(model({ policy: { conductor: { reaper: { enabled: true } }, ordering: [] } }));
+    expect(health.ordering).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+    expect(configHealthMessages(health).warnings).toEqual(['policy.ordering.*: unreadable']);
+  });
+
+  it('adds no ordering warning for a valid block', () => {
+    const health = assessConfigHealth(model({ policy: { conductor: { reaper: { enabled: true } }, ordering: { alpha: { mode: 'live' } } } }));
+    expect(health.ordering).toEqual([]);
+    expect(configHealthMessages(health)).toEqual({ warnings: [], errors: [] });
   });
 });
