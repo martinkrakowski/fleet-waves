@@ -99,6 +99,107 @@ export const MAX_CLI_PROMPT_BYTES = 120_000;
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:-]*$/;
 
+/**
+ * Check one agy template element. Returns whether the following element is the
+ * value of a value-taking flag and whether this element pins plan mode.
+ */
+function assertAgyFlagElement(
+  element: string,
+  nextElement: string | undefined,
+): { skipNext: boolean; isPlanMode: boolean } {
+  if (element.startsWith('--mode=')) {
+    throw new Error('review argv template must not grant an edit mode');
+  }
+  if (element === '--mode') {
+    if (nextElement !== 'plan') {
+      throw new Error('review argv template must not grant an edit mode');
+    }
+    return { skipNext: false, isPlanMode: true };
+  }
+  if (['--print', '--model', '--output-format'].includes(element)) {
+    // A value-taking flag must be followed by its value, never by another flag it would swallow.
+    if (nextElement === undefined || nextElement.startsWith('-')) {
+      throw new Error(`review argv template flag ${element} has no value`);
+    }
+    return { skipNext: true, isPlanMode: false };
+  }
+  if (element.startsWith('-')) {
+    throw new Error(`review argv template carries a flag the agy review does not use: ${element}`);
+  }
+  return { skipNext: false, isPlanMode: false };
+}
+
+/** Plan mode must be pinned, never left to agy's undocumented default: exactly one `--mode plan` pair. */
+function validateAgyReviewTemplate(template: readonly string[]): void {
+  let planModes = 0;
+  for (let i = 0; i < template.length; i += 1) {
+    const { skipNext, isPlanMode } = assertAgyFlagElement(template[i], template[i + 1]);
+    if (isPlanMode) {
+      planModes += 1;
+    }
+    if (skipNext) {
+      i += 1;
+    }
+  }
+  if (planModes !== 1) {
+    throw new Error('review argv template must pin --mode plan exactly once');
+  }
+}
+
+function countTemplatePlaceholders(template: readonly string[]): {
+  modelSeen: number;
+  promptSeen: number;
+  promptFileSeen: number;
+} {
+  let modelSeen = 0;
+  let promptSeen = 0;
+  let promptFileSeen = 0;
+  for (const element of template) {
+    if (element === '{model}') {
+      modelSeen += 1;
+    } else if (element === '{prompt}') {
+      promptSeen += 1;
+    } else if (element === '{promptFile}') {
+      promptFileSeen += 1;
+    }
+  }
+  return { modelSeen, promptSeen, promptFileSeen };
+}
+
+function validateTemplatePlaceholders(template: readonly string[], promptFile: string | undefined): void {
+  const { modelSeen, promptSeen, promptFileSeen } = countTemplatePlaceholders(template);
+  if (modelSeen !== 1) {
+    throw new Error('review argv template must hold {model} exactly once');
+  }
+  if (promptSeen + promptFileSeen !== 1) {
+    throw new Error('review argv template must hold exactly one of {prompt} or {promptFile}');
+  }
+  if (promptFileSeen === 1 && promptFile === undefined) {
+    throw new Error('review argv template needs {promptFile}, but no prompt file was provided');
+  }
+}
+
+function replaceTemplateElement(
+  element: string,
+  model: string,
+  prompt: string,
+  promptFile: string | undefined,
+): string {
+  if (element === '{model}') {
+    return model;
+  }
+  if (element === '{prompt}') {
+    return prompt;
+  }
+  if (element === '{promptFile}') {
+    return promptFile as string;
+  }
+  if (element.includes('{')) {
+    throw new Error(`unsupported placeholder in review argv template: ${element}`);
+  }
+  return element;
+}
+
 export function substituteReviewArgv(
   template: readonly string[],
   model: string,
@@ -112,75 +213,11 @@ export function substituteReviewArgv(
     throw new Error('review argv template must not carry --dangerously-skip-permissions or --yolo');
   }
   if (template[0] === 'agy') {
-    // Plan mode must be pinned, never left to agy's undocumented default: exactly one `--mode plan` pair.
-    let planModes = 0;
-    for (let i = 0; i < template.length; i += 1) {
-      const element = template[i];
-      if (element.startsWith('--mode=')) {
-        throw new Error('review argv template must not grant an edit mode');
-      }
-      if (element === '--mode') {
-        if (template[i + 1] !== 'plan') {
-          throw new Error('review argv template must not grant an edit mode');
-        }
-        planModes += 1;
-        continue;
-      }
-      if (['--print', '--model', '--output-format'].includes(element)) {
-        // A value-taking flag must be followed by its value, never by another flag it would swallow.
-        const value = template[i + 1];
-        if (value === undefined || value.startsWith('-')) {
-          throw new Error(`review argv template flag ${element} has no value`);
-        }
-        i += 1;
-        continue;
-      }
-      if (element.startsWith('-')) {
-        throw new Error(`review argv template carries a flag the agy review does not use: ${element}`);
-      }
-    }
-    if (planModes !== 1) {
-      throw new Error('review argv template must pin --mode plan exactly once');
-    }
+    validateAgyReviewTemplate(template);
   }
+  validateTemplatePlaceholders(template, promptFile);
 
-  let modelSeen = 0;
-  let promptSeen = 0;
-  let promptFileSeen = 0;
-  for (const element of template) {
-    if (element === '{model}') {
-      modelSeen += 1;
-    } else if (element === '{prompt}') {
-      promptSeen += 1;
-    } else if (element === '{promptFile}') {
-      promptFileSeen += 1;
-    }
-  }
-  if (modelSeen !== 1) {
-    throw new Error('review argv template must hold {model} exactly once');
-  }
-  if (promptSeen + promptFileSeen !== 1) {
-    throw new Error('review argv template must hold exactly one of {prompt} or {promptFile}');
-  }
-  if (promptFileSeen === 1 && promptFile === undefined) {
-    throw new Error('review argv template needs {promptFile}, but no prompt file was provided');
-  }
-
-  return template.map((element) => {
-    if (element === '{model}') {
-      return model;
-    }
-    if (element === '{prompt}') {
-      return prompt;
-    }
-    if (element === '{promptFile}') {
-      return promptFile as string;
-    }
-    if (element.includes('{')) {
-      throw new Error(`unsupported placeholder in review argv template: ${element}`);
-    }
-    return element;
-  });
+  return template.map((element) => replaceTemplateElement(element, model, prompt, promptFile));
 }
 
 /** The fixed reason the CLI transport refuses a kind that needs the repository rather than a diff. */
@@ -340,78 +377,204 @@ function readGrokReviewReply(stdout: string): string {
   return readJsonReplyField(stdout, 'text');
 }
 
+/**
+ * Steps 1, 1b, 2, 3 and 4: the reviewer model, the kind, and the location reads
+ * that must all succeed before a scratch dir exists or anything is spawned.
+ */
+async function validateRequestAndReadLocation(
+  options: CliReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+): Promise<{ before: string; statusBefore: string; diff: string }> {
+  // 1. Verify reviewer model matches options.model
+  if (request.reviewerModel !== options.model) {
+    throw new Error(
+      `reviewer model mismatch: request specified "${request.reviewerModel}" but transport configured for "${options.model}"`,
+    );
+  }
+
+  // 1b. An unknown kind, or a kind this transport cannot serve (brief-verify
+  // needs the repository), is refused before any read, scratch dir or spawn.
+  if (request.kind !== undefined) {
+    cliKindPromptPlan(request.kind);
+  }
+
+  // 2. Verify head before review
+  const before = await options.location.readHead();
+  if (before !== request.candidateHeadSha) {
+    throw new Error(
+      `head mismatch before review: expected ${request.candidateHeadSha}, found ${String(before)}`,
+    );
+  }
+
+  // 3. Read the worktree status before review
+  const statusBefore = await options.location.readStatus();
+  if (statusBefore === null) {
+    throw new Error('cannot read the worktree status before review');
+  }
+
+  // 4. Read the diff under review
+  const diff = await options.location.readDiff(options.location.baseCommit, request.candidateHeadSha);
+  if (diff === null) {
+    throw new Error('cannot read the diff under review');
+  }
+  if (diff.trim() === '') {
+    throw new Error('the diff under review is empty; nothing to review');
+  }
+
+  return { before, statusBefore, diff };
+}
+
+/** Step 5: build the embedded prompt and enforce the size cap. */
+function buildAndValidateCliPrompt(
+  options: CliReviewTransportOptions,
+  request: RunIndependentReviewRequest,
+  diff: string,
+): { prompt: string; isAgy: boolean; isGrok: boolean } {
+  const nonce = (options.makeNonce ?? defaultNonce)();
+  // The tool is the template's program, so a copied template is still agy or grok.
+  const isAgy = options.argvTemplate[0] === 'agy';
+  const isGrok = options.argvTemplate[0] === 'grok';
+  const basePrompt = buildEmbeddedReviewPrompt(request, diff, nonce);
+  // Headless agy auto-denies shell commands and then answers empty, so its
+  // prompt starts with the no-shell preamble; the grok prompt is unchanged.
+  const prompt = isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
+  const bytes = Buffer.byteLength(prompt, 'utf8');
+  const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
+  if (bytes > maxPromptBytes) {
+    const bytesText = String(bytes);
+    const maxText = String(maxPromptBytes);
+    throw new Error(`diff too large for a single-turn CLI review: ${bytesText} bytes exceeds ${maxText}`);
+  }
+  return { prompt, isAgy, isGrok };
+}
+
+/**
+ * The grok transport places the prompt in `<scratch>/prompt.md` (mode 0600)
+ * and reviews from the empty `<scratch>/empty` folder beside it, as the
+ * orchestrator does; the agy transport keeps the prompt as one argv element
+ * and its `cwd` is the scratch dir itself.
+ */
+async function prepareScratchLayout(
+  scratch: string,
+  prompt: string,
+  usesPromptFile: boolean,
+): Promise<{ cwd: string; promptFile: string | undefined }> {
+  const promptFile = usesPromptFile ? join(scratch, 'prompt.md') : undefined;
+  const cwd = usesPromptFile ? join(scratch, 'empty') : scratch;
+  if (promptFile !== undefined) {
+    await writeFile(promptFile, prompt, { mode: 0o600 });
+    await mkdir(cwd);
+  }
+  return { cwd, promptFile };
+}
+
+/**
+ * Both CLI reviewers run with `--output-format json`: unwrap the wrapper and
+ * take the reply text from the documented field (`response` for agy, `text`
+ * for grok).
+ */
+function unwrapCliStdout(stdout: string, isAgy: boolean, isGrok: boolean): string {
+  if (isAgy) {
+    return readAgyReviewReply(stdout);
+  }
+  if (isGrok) {
+    return readGrokReviewReply(stdout);
+  }
+  return stdout;
+}
+
+/** Steps 7 and 8: a failed command, an empty answer or a one-line manual answer is a failed review, never a pass. */
+function parseAndValidateOutcomeText(
+  outcome: SpawnRunOutcome,
+  isAgy: boolean,
+  isGrok: boolean,
+  kind: RunIndependentReviewRequest['kind'],
+): string {
+  // A non-zero exit is a failed review; a timeout-shaped failure is a
+  // `timeout`, anything else a `transport` failure.
+  if (outcome.exitCode !== 0) {
+    const code = String(outcome.exitCode);
+    const detail = outcome.stderr || outcome.error || '';
+    const timedOut = outcome.error !== undefined && /timed?\s*out|timeout/i.test(outcome.error);
+    throw new ReviewTransportError(
+      `reviewer CLI failed with exit code ${code}: ${detail}`,
+      timedOut ? 'timeout' : 'transport',
+    );
+  }
+
+  const text = unwrapCliStdout(outcome.stdout, isAgy, isGrok);
+  const nonBlankLines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
+  if (nonBlankLines.length === 0) {
+    throw new Error('reviewer CLI returned an empty response');
+  }
+  // A manual review (no kind) keeps the one-line guard: single-line prose is
+  // the failed review the guard exists for. A conductor reply (a kind) always
+  // reaches the structured parser (RV5), so one-line free text resolves to
+  // `unknown` / `unparseable-verdict` there.
+  if (kind === undefined && nonBlankLines.length < 2) {
+    throw new Error('reviewer CLI returned a one-line response');
+  }
+  return text;
+}
+
+/** Steps 9 and 10: read-only is proven structurally by the head and status after the review. */
+async function verifyReadOnlyState(
+  location: ReviewLocation,
+  candidateHeadSha: string,
+  before: string,
+  statusBefore: string,
+  scratchUntouched: boolean,
+): Promise<boolean> {
+  // 9. Verify head and status after the review
+  const after = await location.readHead();
+  const statusAfter = await location.readStatus();
+
+  // 10. Read-only is proven structurally
+  return (
+    scratchUntouched &&
+    before === candidateHeadSha &&
+    after === candidateHeadSha &&
+    statusAfter !== null &&
+    statusAfter === statusBefore
+  );
+}
+
+/** Steps 11 and 12: parse the verdict and findings and build the completed review result. */
+function buildCompletedReviewResult(
+  text: string,
+  kind: RunIndependentReviewRequest['kind'],
+  readOnlyVerified: boolean,
+): IndependentReviewTransportResult {
+  // 11. Parse the verdict and findings from the plain-text stdout
+  // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
+  const parsed =
+    kind !== undefined ? parseReviewReplyStrict(text, text) : parseReviewReply(text, text);
+  const rawOutput = text.length > MAX_RAW_OUTPUT_LENGTH ? text.slice(-MAX_RAW_OUTPUT_LENGTH) : text;
+
+  // 12. Return the completed review
+  return {
+    rawOutput,
+    readOnlyVerified,
+    result: parsed.result,
+    findings: parsed.findings,
+    completedAtIso: new Date().toISOString(),
+    ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
+  };
+}
+
 export function createCliReviewTransport(
   options: CliReviewTransportOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
   return async (request: RunIndependentReviewRequest): Promise<IndependentReviewTransportResult> => {
-    // 1. Verify reviewer model matches options.model
-    if (request.reviewerModel !== options.model) {
-      throw new Error(
-        `reviewer model mismatch: request specified "${request.reviewerModel}" but transport configured for "${options.model}"`,
-      );
-    }
+    const { before, statusBefore, diff } = await validateRequestAndReadLocation(options, request);
+    const { prompt, isAgy, isGrok } = buildAndValidateCliPrompt(options, request, diff);
 
-    // 1b. An unknown kind, or a kind this transport cannot serve (brief-verify
-    // needs the repository), is refused before any read, scratch dir or spawn.
-    if (request.kind !== undefined) {
-      cliKindPromptPlan(request.kind);
-    }
-
-    // 2. Verify head before review
-    const before = await options.location.readHead();
-    if (before !== request.candidateHeadSha) {
-      throw new Error(
-        `head mismatch before review: expected ${request.candidateHeadSha}, found ${String(before)}`,
-      );
-    }
-
-    // 3. Read the worktree status before review
-    const statusBefore = await options.location.readStatus();
-    if (statusBefore === null) {
-      throw new Error('cannot read the worktree status before review');
-    }
-
-    // 4. Read the diff under review
-    const diff = await options.location.readDiff(options.location.baseCommit, request.candidateHeadSha);
-    if (diff === null) {
-      throw new Error('cannot read the diff under review');
-    }
-    if (diff.trim() === '') {
-      throw new Error('the diff under review is empty; nothing to review');
-    }
-
-    // 5. Build the embedded prompt and enforce the size cap
-    const nonce = (options.makeNonce ?? defaultNonce)();
-    // The tool is the template's program, so a copied template is still agy or grok.
-    const isAgy = options.argvTemplate[0] === 'agy';
-    const isGrok = options.argvTemplate[0] === 'grok';
-    const basePrompt = buildEmbeddedReviewPrompt(request, diff, nonce);
-    // Headless agy auto-denies shell commands and then answers empty, so its
-    // prompt starts with the no-shell preamble; the grok prompt is unchanged.
-    const prompt = isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
-    const bytes = Buffer.byteLength(prompt, 'utf8');
-    const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
-    if (bytes > maxPromptBytes) {
-      const bytesText = String(bytes);
-      const maxText = String(maxPromptBytes);
-      throw new Error(`diff too large for a single-turn CLI review: ${bytesText} bytes exceeds ${maxText}`);
-    }
-
-    // 6. Prepare the scratch layout: the grok transport places the prompt in
-    // `<scratch>/prompt.md` (mode 0600) and reviews from the empty
-    // `<scratch>/empty` folder beside it, as the orchestrator does; the agy
-    // transport keeps the prompt as one argv element and its `cwd` is the
-    // scratch dir itself. Then substitute the fixed argv template.
+    // 6. Prepare the scratch layout, then substitute the fixed argv template.
     const scratch = await (options.makeScratchDir ?? defaultMakeScratchDir)();
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
     const usesPromptFile = options.argvTemplate.includes('{promptFile}');
     try {
-      const promptFile = usesPromptFile ? join(scratch, 'prompt.md') : undefined;
-      const cwd = usesPromptFile ? join(scratch, 'empty') : scratch;
-      if (promptFile !== undefined) {
-        await writeFile(promptFile, prompt, { mode: 0o600 });
-        await mkdir(cwd);
-      }
+      const { cwd, promptFile } = await prepareScratchLayout(scratch, prompt, usesPromptFile);
       const argv = substituteReviewArgv(options.argvTemplate, options.model, prompt, promptFile);
 
       const outcome = await (options.spawn ?? runSpawnOutcome)(argv[0], argv.slice(1), {
@@ -423,65 +586,16 @@ export function createCliReviewTransport(
       const leftovers = await readdir(cwd);
       const scratchUntouched = leftovers.length === 0;
 
-      // 7. Non-zero exit is a failed review; a timeout-shaped failure is a
-      // `timeout`, anything else a `transport` failure.
-      if (outcome.exitCode !== 0) {
-        const code = String(outcome.exitCode);
-        const detail = outcome.stderr || outcome.error || '';
-        const timedOut = outcome.error !== undefined && /timed?\s*out|timeout/i.test(outcome.error);
-        throw new ReviewTransportError(
-          `reviewer CLI failed with exit code ${code}: ${detail}`,
-          timedOut ? 'timeout' : 'transport',
-        );
-      }
+      const text = parseAndValidateOutcomeText(outcome, isAgy, isGrok, request.kind);
+      const readOnlyVerified = await verifyReadOnlyState(
+        options.location,
+        request.candidateHeadSha,
+        before,
+        statusBefore,
+        scratchUntouched,
+      );
 
-      // 8. An empty or one-line answer is a failed review, never a pass.
-      // Both CLI reviewers run with `--output-format json`: unwrap the wrapper
-      // and take the reply text from the documented field (`response` for agy,
-      // `text` for grok). The unwrapped reply then meets the same line guard.
-      const text =
-        isAgy ? readAgyReviewReply(outcome.stdout) : isGrok ? readGrokReviewReply(outcome.stdout) : outcome.stdout;
-      const nonBlankLines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
-      if (nonBlankLines.length === 0) {
-        throw new Error('reviewer CLI returned an empty response');
-      }
-      // A manual review (no kind) keeps the one-line guard: single-line
-      // prose is the failed review the guard exists for. A conductor reply
-      // (a kind) always reaches the structured parser (RV5), so one-line
-      // free text resolves to `unknown` / `unparseable-verdict` there.
-      if (request.kind === undefined && nonBlankLines.length < 2) {
-        throw new Error('reviewer CLI returned a one-line response');
-      }
-
-      // 9. Verify head and status after the review
-      const after = await options.location.readHead();
-      const statusAfter = await options.location.readStatus();
-
-      // 10. Read-only is proven structurally
-      const readOnlyVerified =
-        scratchUntouched &&
-        before === request.candidateHeadSha &&
-        after === request.candidateHeadSha &&
-        statusAfter !== null &&
-        statusAfter === statusBefore;
-
-      // 11. Parse the verdict and findings from the plain-text stdout
-      // A conductor request (a kind) is validated strictly; a manual request keeps today's parse.
-      const parsed =
-        request.kind !== undefined
-          ? parseReviewReplyStrict(text, text)
-          : parseReviewReply(text, text);
-      const rawOutput = text.length > MAX_RAW_OUTPUT_LENGTH ? text.slice(-MAX_RAW_OUTPUT_LENGTH) : text;
-
-      // 12. Return the completed review
-      return {
-        rawOutput,
-        readOnlyVerified,
-        result: parsed.result,
-        findings: parsed.findings,
-        completedAtIso: new Date().toISOString(),
-        ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
-      };
+      return buildCompletedReviewResult(text, request.kind, readOnlyVerified);
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

@@ -20,6 +20,7 @@ import {
 } from './park-findings-view.js';
 import {
   readBoundedDenseArray,
+  readDataProperty,
   readPlainRecordWithOptionalKeys,
   snapshotPlainDataRecord,
 } from './plain-record-reads.js';
@@ -309,6 +310,167 @@ function readSeatParked(parked: unknown): SnapshotRecord | null {
   return parked;
 }
 
+/** One history entry after projection: only the two fields the escalation marker reads. */
+interface SeatHistoryProjection {
+  readonly reasonCode: unknown;
+  readonly mode: unknown;
+}
+
+type SeatHistoryRead =
+  | { readonly kind: 'ok'; readonly entries: readonly SeatHistoryProjection[] }
+  | { readonly kind: 'too-long' }
+  | { readonly kind: 'malformed' };
+
+const SEAT_HISTORY_MALFORMED: SeatHistoryRead = { kind: 'malformed' };
+const SEAT_HISTORY_TOO_LONG: SeatHistoryRead = { kind: 'too-long' };
+
+/**
+ * Whether `value` has at most `max` own enumerable string keys. A `for...in`
+ * walk counts them and stops at `max + 1`, so an over-wide object is refused
+ * before any key list is built or any key is copied. It reads no value, so no
+ * getter runs; a walk that throws is refused.
+ */
+function hasAtMostEnumerableKeys(value: object, max: number): boolean {
+  try {
+    let seen = 0;
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) {
+        seen += 1;
+        if (seen > max) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One history entry, decoded at the boundary with `snapshotPlainDataRecord`
+ * (which reads only own descriptors, so no getter ever runs) and projected to
+ * `{ reasonCode, mode }` (absent fields read as `null`). The entry must be a
+ * plain, non-empty record of at most `maxKeys` own enumerable data keys, with
+ * no symbol, hidden, accessor or prototype-polluting key. A Proxy is refused
+ * before any other operation touches it, and the key count is gated before
+ * the copy. Null when the entry is malformed.
+ */
+function projectSeatHistoryEntry(entry: unknown, isProxy: IsProxy): SeatHistoryProjection | null {
+  if (typeof entry !== 'object' || entry === null || isProxy(entry) || !isPlainRecordObject(entry)) {
+    return null;
+  }
+  if (!hasAtMostEnumerableKeys(entry, SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys)) {
+    return null;
+  }
+  const copy = snapshotPlainDataRecord(entry);
+  if (copy === null) {
+    return null;
+  }
+  const keys = Object.keys(copy);
+  if (keys.length === 0) {
+    return null;
+  }
+  if (keys.some((key) => PROTOTYPE_POLLUTING_KEYS.includes(key))) {
+    return null;
+  }
+  return {
+    reasonCode: Object.hasOwn(copy, 'reasonCode') ? copy.reasonCode : null,
+    mode: Object.hasOwn(copy, 'mode') ? copy.mode : null,
+  };
+}
+
+/**
+ * The `history` array, decoded at the boundary with `readBoundedDenseArray`
+ * and projected entry by entry. The length is gated first, so a history
+ * longer than the cap is `too-long` before any element is read; the bounded
+ * reader then refuses a subclass, a hole, a hidden or padded index, a symbol
+ * or an extra key before any element is handed to the projection.
+ */
+function projectSeatHistory(history: unknown, isProxy: IsProxy): SeatHistoryRead {
+  try {
+    if (isProxy(history) || !Array.isArray(history)) {
+      return SEAT_HISTORY_MALFORMED;
+    }
+    const length = readDataProperty(history, 'length', isProxy);
+    if (!length.ok || typeof length.value !== 'number') {
+      return SEAT_HISTORY_MALFORMED;
+    }
+    if (length.value > PARK_ESCALATION_HISTORY_MAX) {
+      return SEAT_HISTORY_TOO_LONG;
+    }
+    const bounded = readBoundedDenseArray(history, PARK_ESCALATION_HISTORY_MAX);
+    if (bounded === null) {
+      return SEAT_HISTORY_MALFORMED;
+    }
+    const entries: SeatHistoryProjection[] = [];
+    for (const entry of bounded.array) {
+      const projected = projectSeatHistoryEntry(entry, isProxy);
+      if (projected === null) {
+        return SEAT_HISTORY_MALFORMED;
+      }
+      entries.push(projected);
+    }
+    return { kind: 'ok', entries };
+  } catch {
+    return SEAT_HISTORY_MALFORMED;
+  }
+}
+
+type SeatInputPreparation =
+  | { readonly kind: 'ready'; readonly input: Record<string, unknown> }
+  | { readonly kind: 'refused'; readonly decision: SeatEscalationDecision };
+
+/**
+ * The pre-snapshot pass over the caller's input, decoded at the boundary with
+ * the shared plain-record readers (`isPlainRecordObject`, `readDataProperty`,
+ * `snapshotPlainDataRecord`, `readBoundedDenseArray`): the root key count is
+ * gated before any key is copied, an own `history` accessor is refused as
+ * `malformed-history` without being read, the root is copied once through its
+ * own descriptors (no getter or Proxy trap ever runs), and `history` is
+ * projected so the snapshot walks `O(256 * 2)` nodes rather than the caller's
+ * full entries. It refuses a non-record root, an accessor, hidden, symbol or
+ * prototype-polluting root key, and returns a fresh null-prototype root
+ * holding the projected history and the caller's other values, which
+ * `snapshotPlainData` then copies.
+ */
+function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparation {
+  if (typeof isProxy !== 'function') {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  // The detector runs before any other operation, so a Proxy is refused
+  // before a single trap can fire.
+  if (typeof input !== 'object' || input === null || isProxy(input) || !isPlainRecordObject(input)) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  if (!hasAtMostEnumerableKeys(input, SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys)) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  if (Object.hasOwn(input, 'history') && !readDataProperty(input, 'history', isProxy).ok) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_HISTORY };
+  }
+  const decoded = snapshotPlainDataRecord(input);
+  if (decoded === null || hasPollutingKey(decoded)) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  const root = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(decoded)) {
+    let value: unknown = decoded[key];
+    if (key === 'history' && value !== undefined) {
+      const history = projectSeatHistory(value, isProxy);
+      if (history.kind === 'too-long') {
+        return { kind: 'refused', decision: { kind: 'stay-parked', reason: 'history-too-long' } };
+      }
+      if (history.kind === 'malformed') {
+        return { kind: 'refused', decision: STAY_SEAT_MALFORMED_HISTORY };
+      }
+      value = history.entries;
+    }
+    root[key] = value;
+  }
+  return { kind: 'ready', input: root };
+}
+
 /**
  * The pure seat-escalation decision (R7a): whether a park may escalate to the
  * configured `escalationSeat` in a fresh session. It decides domain
@@ -316,25 +478,34 @@ function readSeatParked(parked: unknown): SnapshotRecord | null {
  * NOT prove the stop, stale-revision or one-way-door guard: R7b must route
  * every seat escalation through `checkParkEscalation`.
  *
- * `input` is `{ parked, history, round, escalationSeat?, reviewerModel? }` and
- * is read ONCE through `snapshotPlainData`, so no getter or Proxy trap ever
- * runs and every later read is of the frozen copy. Every refusal is a typed
- * `stay-parked` value; the function never throws:
- * - a snapshot refusal on a `history` path is `malformed-history`
- *   (`history-too-long` for `too-many-items`), any other refusal (null or
- *   undefined input, a Proxy, a getter, a sparse `parked.findings`, an own
- *   key set to `undefined`, a wrong shape) is `malformed-parked-record`;
+ * `input` is `{ parked, history, round, escalationSeat?, reviewerModel? }`.
+ * It is decoded at the boundary through the shared plain-record readers —
+ * no getter or Proxy trap ever runs — and `history` is projected to
+ * `{ reasonCode, mode }` per entry; the
+ * projected root is then read ONCE through `snapshotPlainData`, so every later
+ * read is of the frozen copy. Every refusal is a typed `stay-parked` value; the
+ * function never throws:
+ * - a refusal on `history` (including a bad entry) is `malformed-history`
+ *   (`history-too-long` when its length exceeds `PARK_ESCALATION_HISTORY_MAX`),
+ *   any other refusal (null or undefined input, a Proxy, a getter, a sparse
+ *   `parked.findings`, an own key set to `undefined`, a wrong shape) is
+ *   `malformed-parked-record`;
  * - checks run in order: parked shape, feature off (`escalationSeat` absent
  *   or `null`: `park-reason-not-escalatable`), seat and reviewer model types,
  *   seat equals reviewer, `round >= 2`, eligible reason, then `history`
- *   (every entry validated before the escalation marker search).
+ *   (the projected entries are searched for the escalation marker).
  *
- * Cost: `O(maxNodes)`, bounded by the snapshot limits (depth 8, 32 keys, at
- * most `PARK_ESCALATION_HISTORY_MAX` items, 8192 nodes).
+ * Cost: `O(N * K)` for the history projection (`N <= 256` entries, `K <= 32`
+ * keys each), then `O(maxNodes)` for the snapshot, bounded by the snapshot
+ * limits (depth 8, 32 keys, 8192 nodes).
  */
 export function decideSeatEscalation(input: unknown, isProxy: IsProxy): SeatEscalationDecision {
   try {
-    const snapshot = snapshotPlainData(input, isProxy, SEAT_ESCALATION_SNAPSHOT_LIMITS);
+    const prepared = prepareSeatInput(input, isProxy);
+    if (prepared.kind === 'refused') {
+      return prepared.decision;
+    }
+    const snapshot = snapshotPlainData(prepared.input, isProxy, SEAT_ESCALATION_SNAPSHOT_LIMITS);
     if (!snapshot.ok) {
       const path = snapshot.path;
       if (path !== null && (path === 'history' || path.startsWith('history.') || path.startsWith('history['))) {
@@ -381,16 +552,7 @@ export function decideSeatEscalation(input: unknown, isProxy: IsProxy): SeatEsca
     if (!Array.isArray(history)) {
       return STAY_SEAT_MALFORMED_HISTORY;
     }
-    if (history.length > PARK_ESCALATION_HISTORY_MAX) {
-      return { kind: 'stay-parked', reason: 'history-too-long' };
-    }
-    const entries = history as readonly unknown[];
-    for (const entry of entries) {
-      if (!isSnapshotRecord(entry) || Object.keys(entry).length === 0 || hasPollutingKey(entry)) {
-        return STAY_SEAT_MALFORMED_HISTORY;
-      }
-    }
-    if ((entries as readonly SnapshotRecord[]).some(isParkEscalationMarker)) {
+    if ((history as readonly SnapshotRecord[]).some(isParkEscalationMarker)) {
       return { kind: 'stay-parked', reason: 'already-escalated' };
     }
     const findings = Object.freeze(

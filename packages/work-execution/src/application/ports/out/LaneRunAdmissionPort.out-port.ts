@@ -42,11 +42,18 @@ export interface LaneRunAdmissionBlockers {
   /** How each blocker overlaps the requested work order's owned paths.
    *  Absent on global-cap and project-cap blockers. */
   readonly overlaps?: readonly LaneRunAdmissionOverlap[];
+  /** Declared prerequisite work-order ids not yet `merged` (unknown, unreadable
+   *  and terminal-without-merge ones included, fail closed), sorted, deduped. */
+  readonly pendingDependencies?: readonly string[];
 }
 
 export type LaneRunAdmissionResult =
   | { readonly outcome: 'admitted' }
-  | { readonly outcome: 'no-capacity'; readonly blockedBy?: LaneRunAdmissionBlockers }
+  | {
+      readonly outcome: 'no-capacity';
+      readonly reason?: 'dependency-pending';
+      readonly blockedBy?: LaneRunAdmissionBlockers;
+    }
   | { readonly outcome: 'refused'; readonly reason: string };
 
 /**
