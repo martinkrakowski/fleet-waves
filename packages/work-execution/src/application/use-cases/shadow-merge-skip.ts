@@ -177,7 +177,7 @@ export interface ReadJournaledWouldAlreadyMergedInput {
 /**
  * Journaled shadow dry-runs for this repository, from one `listForKeyPrefix`
  * of `merge/<repoDigest>/`. Live passes do not read. A missing method, a
- * throw, a non-array answer, an oversized listing, or a hostile iterable
+ * throw while reading that method, a throw, a non-array answer, an oversized listing, or a hostile iterable
  * (a Proxy whose iterator trap throws) fails open to empty sets. A spent
  * budget does not call the port. A record counts only when it is a `dry-run`
  * result whose reasonCode is the parsed merge action.
@@ -192,7 +192,15 @@ export async function readJournaledWouldAlreadyMerged(
     return { outcome: 'budget-exhausted' };
   }
   const journal = input.journal;
-  const listForKeyPrefix = journal?.listForKeyPrefix;
+  // The optional-method read is itself hostile input: a throwing getter or a
+  // Proxy get trap must fail open here, never escape this read as
+  // `pass-failed`. Cost bound: one O(1) property read inside the guard.
+  let listForKeyPrefix: unknown;
+  try {
+    listForKeyPrefix = (journal as { listForKeyPrefix?: unknown } | null | undefined)?.listForKeyPrefix;
+  } catch {
+    return openShadowSkipIndex();
+  }
   if (journal === null || journal === undefined || typeof listForKeyPrefix !== 'function') {
     return openShadowSkipIndex();
   }

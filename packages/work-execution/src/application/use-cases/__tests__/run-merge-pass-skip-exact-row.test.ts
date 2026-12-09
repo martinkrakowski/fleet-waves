@@ -232,15 +232,36 @@ function makeHarness(input: {
   readonly omitPrefix?: boolean;
   readonly journal?: LaneRunJournalAdapter;
   readonly forgeResult?: ReadForgeMergeResult;
+  /** Wrap the journal so reading `listForKeyPrefix` throws (a hostile port). */
+  readonly hostilePrefixAccess?: 'proxy' | 'getter';
 } = { records: [] }): Harness {
   const journal = input.journal ?? new LaneRunJournalAdapter({ verifyFence: async () => null });
   const prefix: PrefixCounter = { calls: 0 };
   const forge = forgeReadFake(input.forgeResult ?? retroForge());
+  const journalDependency = journalPort(journal, prefix, { list: input.list, omit: input.omitPrefix });
+  const dependency: RunMergePassDependencies['journal'] =
+    input.hostilePrefixAccess === undefined
+      ? journalDependency
+      : input.hostilePrefixAccess === 'proxy'
+        ? (new Proxy(journalDependency as object, {
+            get(target, property, receiver) {
+              if (property === 'listForKeyPrefix') {
+                throw new Error('hostile journal get trap');
+              }
+              return Reflect.get(target, property, receiver);
+            },
+          }) as RunMergePassDependencies['journal'])
+        : ({
+            ...journalDependency,
+            get listForKeyPrefix(): unknown {
+              throw new Error('hostile journal getter');
+            },
+          } as RunMergePassDependencies['journal']);
   const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
     queue: queueOf(input.records),
     forgeRead: forge,
     verification: verificationFake,
-    journal: journalPort(journal, prefix, { list: input.list, omit: input.omitPrefix }),
+    journal: dependency,
     halt: haltFake,
     newUlid: () => {
       ulids += 1;
@@ -817,6 +838,75 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
     expect(result.outcome).toBe('completed');
     expect(harness.forge.calls).toBe(1);
     expect(result.entries.map((row) => row.entryId)).toEqual([entry.entryId]);
+  });
+
+  it('a valid would-already-merged dry-run result on the entry own head excludes the entry: no forge read for it', async () => {
+    // Asserts the positive direction: a row that satisfies every exact-row
+    // condition (kind result, outcome dry-run, reasonCode equal to the parsed
+    // would-already-merged action, this repository, a canonical pull request
+    // and a 12-hex head) does exclude the matching entry, while another entry
+    // without a settled row stays live and is forge-read. Cost bound: one
+    // journal record, two entries, one pass, one forge read.
+    const settled = makeEntry({ pullRequest: 1 });
+    const live = makeEntry({ pullRequest: 2 });
+    const harness = makeHarness({
+      records: [settled, live],
+      list: () => [dryRun(keyFor(1, HEAD12, 'would-already-merged'), 'would-already-merged')],
+    });
+
+    const result = await harness.useCase.runMergePass(harness.request);
+
+    expect(result.outcome).toBe('completed');
+    expect(result.reasonCode).toBeNull();
+    expect(harness.forge.calls).toBe(1);
+    expect(result.entries.map((row) => row.entryId)).toEqual([live.entryId]);
+  });
+
+  it('a valid would-supersede dry-run on the entry head together with would-already-merged under another head excludes the entry', async () => {
+    // Asserts the second match direction of matchesJournaledAlreadyMerged: a
+    // would-already-merged dry-run under OTHER_HEAD12 alone excludes nothing,
+    // but with a would-supersede dry-run on the entry own head the entry is
+    // settled. Cost bound: two journal records, two entries, one pass, one
+    // forge read.
+    const settled = makeEntry({ pullRequest: 1 });
+    const live = makeEntry({ pullRequest: 2 });
+    const harness = makeHarness({
+      records: [settled, live],
+      list: () => [
+        dryRun(keyFor(1, OTHER_HEAD12, 'would-already-merged'), 'would-already-merged'),
+        dryRun(keyFor(1, HEAD12, 'would-supersede'), 'would-supersede'),
+      ],
+    });
+
+    const result = await harness.useCase.runMergePass(harness.request);
+
+    expect(result.outcome).toBe('completed');
+    expect(result.reasonCode).toBeNull();
+    expect(harness.forge.calls).toBe(1);
+    expect(result.entries.map((row) => row.entryId)).toEqual([live.entryId]);
+  });
+
+  it('refusal: a journal whose listForKeyPrefix read throws fails open and forge-reads the entry', async () => {
+    // Asserts: reading the optional port method is itself guarded — a Proxy
+    // get trap and a throwing getter on `listForKeyPrefix` each fail open to
+    // the empty index instead of escaping the read as `pass-failed`; the entry
+    // stays live and is forge-read. Cost bound: one O(1) trap per variant, one
+    // entry, one pass per variant.
+    for (const hostile of ['proxy', 'getter'] as const) {
+      const entry = makeEntry({ pullRequest: 1 });
+      const harness = makeHarness({
+        records: [entry],
+        forgeResult: pendingForge(),
+        hostilePrefixAccess: hostile,
+      });
+
+      const result = await harness.useCase.runMergePass(harness.request);
+
+      expect(result.outcome).toBe('completed');
+      expect(result.reasonCode).not.toBe('pass-failed');
+      expect(harness.forge.calls).toBe(1);
+      expect(result.entries.map((row) => row.entryId)).toEqual([entry.entryId]);
+    }
   });
 
   it('refusal: exhausted budget before the journal listing returns budget-exhausted without listing or forge read', async () => {
