@@ -366,6 +366,18 @@ describe('hostd stdio session', () => {
     expect(await loadConfig(configPath, stateDir)).toEqual({ ok: false, reason: 'malformed' });
   });
 
+  it('config refuses an audit log whose path runs through a dangling symlink in stateDir', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-dangling-'));
+    const stateDir = path.join(dir, 'state');
+    await mkdir(stateDir, { recursive: true });
+    const missingOutside = path.join(dir, 'outside', 'not-yet');
+    await symlink(missingOutside, path.join(stateDir, 'logs'));
+    const configPath = path.join(dir, 'dangling.json');
+    await writeFile(configPath, JSON.stringify({ worktreeRoots: ['/srv/wt'], auditLogPath: 'logs/audit.jsonl' }));
+    expect(await loadConfig(configPath, stateDir)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
   it('an audit log write failure fails closed and refuses the request with internal', async () => {
     const h = harness({
       audit: {

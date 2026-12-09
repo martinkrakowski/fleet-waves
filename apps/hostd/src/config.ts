@@ -1,4 +1,4 @@
-import { readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 const MAX_WORKTREE_ROOTS = 64;
@@ -38,6 +38,15 @@ function readWorktreeRoots(value: unknown): readonly string[] | undefined {
   return roots;
 }
 
+async function entryExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function realPathOfExistingAncestor(target: string): Promise<string> {
   let current = target;
   const suffix: string[] = [];
@@ -46,6 +55,7 @@ async function realPathOfExistingAncestor(target: string): Promise<string> {
       const resolved = await realpath(current);
       return suffix.length === 0 ? resolved : path.join(resolved, ...suffix.reverse());
     } catch {
+      if (await entryExists(current)) throw new Error('unresolvable path component');
       const parent = path.dirname(current);
       if (parent === current) return current;
       suffix.push(path.relative(parent, current));
