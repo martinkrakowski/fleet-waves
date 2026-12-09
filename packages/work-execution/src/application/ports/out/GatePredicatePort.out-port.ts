@@ -77,6 +77,17 @@ export interface GatePredicateResult {
    */
   readonly failingFile?: string | null;
   /**
+   * GT2a: on a failing command, every distinct screened repo-relative file its output
+   * names, in first-seen order; `failingFile` is the first entry or `null`. Absent on every
+   * other result. Never command output.
+   */
+  readonly failingFiles?: readonly string[];
+  /**
+   * GT2a: `true` when the journalled `failingFiles` list was capped at `MAX_JOURNAL_FAILING_FILES`.
+   * Absent unless the list was capped; absent on every other result.
+   */
+  readonly failingFilesTruncated?: boolean;
+  /**
    * GD2: the bounded, secret-redacted tail of combined stdout and stderr.
    * On a failing command this is the command's own tail (last 32 KiB / 200
    * lines). On `environment-not-installed` it is the failed install's tail

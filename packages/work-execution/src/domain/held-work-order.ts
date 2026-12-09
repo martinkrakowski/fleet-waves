@@ -9,12 +9,11 @@
  * `path-<12-hex>` codes only, never a path.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
 
-import type { PlanRef, WorkOrderRisk } from './execution-records.js';
+import { WORK_ORDER_RISKS, type PlanRef, type WorkOrderRisk } from './execution-records.js';
 import { isCanonicalIso } from './lane-activity-records.js';
 import { isSharedAppendPath } from './lane-run-packages.js';
-import { readExactPlainRecord } from './plain-record-reads.js';
 import { validateWorktreeRelativePath } from './worktree-path.js';
 
 export const MAX_PULL_REQUEST_CHANGED_FILES = 100;
@@ -389,6 +388,7 @@ export interface HeldWorkOrderRecord {
   readonly blockerId: string;
   readonly pathCode: string;
   readonly heldAtIso: string;
+  readonly request?: HeldWorkOrderRequestSnapshot;
 }
 
 /**
@@ -447,6 +447,22 @@ const RECORD_KEYS = [
   'pathCode',
   'heldAtIso',
 ] as const;
+const RECORD_OPTIONAL_KEYS = ['request'] as const;
+const REQUEST_REQUIRED_KEYS = [
+  'projectId',
+  'taskId',
+  'laneId',
+  'repository',
+  'baseCommit',
+  'ownedPaths',
+  'policyRevision',
+  'risk',
+  'baseBranch',
+  'prerequisiteWorkOrderIds',
+] as const;
+const REQUEST_OPTIONAL_KEYS = ['planRef', 'supersedesWorkOrderId', 'pullRequestTitle'] as const;
+const PLAN_REF_KEYS = ['projectId', 'planId', 'laneId'] as const;
+
 function isBoundedPlainString(value: unknown, maxLength: number): value is string {
   return (
     typeof value === 'string' &&
@@ -508,6 +524,129 @@ export function readDenseUnknownArray(value: unknown, max: number): readonly unk
   }
 }
 
+/** A snapshot object (never an array) whose own keys are all allowed and whose required keys are all present. */
+function exactSnapshotObject(
+  value: unknown,
+  required: readonly string[],
+  optional: readonly string[],
+): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (!Object.keys(record).every((key) => required.includes(key) || optional.includes(key))) {
+    return null;
+  }
+  return required.every((key) => Object.hasOwn(record, key)) ? record : null;
+}
+
+function screenedStringList(
+  value: unknown,
+  max: number,
+  screen: (item: unknown) => string | null,
+): string[] | null {
+  if (!Array.isArray(value) || value.length > max) {
+    return null;
+  }
+  const items: string[] = [];
+  for (const item of value) {
+    const screened = screen(item);
+    if (screened === null) {
+      return null;
+    }
+    items.push(screened);
+  }
+  return items;
+}
+
+/** A registration request snapshot read strictly from an already-snapshotted value; `null` when anything is off. */
+function validateHeldWorkOrderRequestSnapshot(value: unknown): HeldWorkOrderRequestSnapshot | null {
+  const request = exactSnapshotObject(value, REQUEST_REQUIRED_KEYS, REQUEST_OPTIONAL_KEYS);
+  if (request === null) {
+    return null;
+  }
+  const {
+    projectId,
+    taskId,
+    laneId,
+    repository,
+    baseCommit,
+    ownedPaths,
+    policyRevision,
+    risk,
+    baseBranch,
+    prerequisiteWorkOrderIds,
+    planRef,
+    supersedesWorkOrderId,
+    pullRequestTitle,
+  } = request;
+  if (
+    !isBoundedPlainString(projectId, MAX_HELD_ID_LENGTH) ||
+    !isBoundedPlainString(taskId, MAX_HELD_ID_LENGTH) ||
+    !isBoundedPlainString(laneId, MAX_HELD_ID_LENGTH) ||
+    !isBoundedPlainString(repository, MAX_REPOSITORY_LENGTH) ||
+    !isBoundedPlainString(baseCommit, MAX_HELD_ID_LENGTH) ||
+    !isBoundedPlainString(policyRevision, MAX_HELD_ID_LENGTH) ||
+    !isBoundedPlainString(baseBranch, MAX_HELD_ID_LENGTH)
+  ) {
+    return null;
+  }
+  const screenedRisk = WORK_ORDER_RISKS.find((candidate) => candidate === risk);
+  if (screenedRisk === undefined) {
+    return null;
+  }
+  const paths = screenedStringList(ownedPaths, MAX_OWNED_PATHS, screenRepoRelativePath);
+  const prerequisites = screenedStringList(prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS, (item) =>
+    isBoundedPlainString(item, MAX_HELD_ID_LENGTH) && ID_TOKEN_PATTERN.test(item) ? item : null,
+  );
+  if (paths === null || prerequisites === null) {
+    return null;
+  }
+  let plan: PlanRef | undefined;
+  if (planRef !== undefined) {
+    const ref = exactSnapshotObject(planRef, PLAN_REF_KEYS, []);
+    if (
+      ref === null ||
+      !isBoundedPlainString(ref.projectId, MAX_HELD_ID_LENGTH) ||
+      !isBoundedPlainString(ref.planId, MAX_HELD_ID_LENGTH) ||
+      !isBoundedPlainString(ref.laneId, MAX_HELD_ID_LENGTH)
+    ) {
+      return null;
+    }
+    plan = { projectId: ref.projectId, planId: ref.planId, laneId: ref.laneId };
+  }
+  let supersedes: string | undefined;
+  if (supersedesWorkOrderId !== undefined) {
+    if (!isBoundedPlainString(supersedesWorkOrderId, MAX_HELD_ID_LENGTH) || !ID_TOKEN_PATTERN.test(supersedesWorkOrderId)) {
+      return null;
+    }
+    supersedes = supersedesWorkOrderId;
+  }
+  let title: string | undefined;
+  if (pullRequestTitle !== undefined) {
+    const parsedTitle = parsePullRequestTitle(pullRequestTitle);
+    if (!parsedTitle.ok) {
+      return null;
+    }
+    title = parsedTitle.title;
+  }
+  return {
+    projectId,
+    taskId,
+    laneId,
+    repository,
+    baseCommit,
+    ownedPaths: paths,
+    policyRevision,
+    risk: screenedRisk,
+    baseBranch,
+    prerequisiteWorkOrderIds: prerequisites,
+    ...(plan === undefined ? {} : { planRef: plan }),
+    ...(supersedes === undefined ? {} : { supersedesWorkOrderId: supersedes }),
+    ...(title === undefined ? {} : { pullRequestTitle: title }),
+  };
+}
+
 function isValidBlocker(kind: unknown, id: unknown): kind is OverlapBlockerKind {
   if (kind === 'active-work-order') {
     return isBoundedPlainString(id, MAX_HELD_ID_LENGTH) && ID_TOKEN_PATTERN.test(id);
@@ -522,13 +661,26 @@ function isValidBlocker(kind: unknown, id: unknown): kind is OverlapBlockerKind 
 }
 
 /**
- * A held record read strictly (own data properties only, screened paths and tokens,
- * no secret shape anywhere). Ids and codes only; never stores ownedPaths, taskId,
- * laneId, policyRevision or free text. `null` when anything is off. Never throws.
+ * A held record read strictly (screened paths and tokens, no secret shape
+ * anywhere). The value is read ONCE through `snapshotPlainData` with `isProxy`
+ * as the detector (production: `types.isProxy`; without it the detector is a
+ * constant `false`), and every later read uses that snapshot. `request` is
+ * optional: absent on legacy records, and when present it is validated strictly
+ * (screened paths and ids, a known risk, a screened pull-request title) and kept,
+ * so HLD1a1w and HLD1b can persist and re-register it. The request key present
+ * with an `undefined` value is refused by the snapshot. `null` when anything is
+ * off. Never throws.
  */
-export function validateHeldWorkOrderRecord(value: unknown): HeldWorkOrderRecord | null {
+export function validateHeldWorkOrderRecord(
+  value: unknown,
+  isProxy?: (candidate: unknown) => boolean,
+): HeldWorkOrderRecord | null {
   try {
-    const record = readExactPlainRecord(value, RECORD_KEYS);
+    const snapshot = snapshotPlainData(value, isProxy ?? (() => false));
+    if (!snapshot.ok) {
+      return null;
+    }
+    const record = exactSnapshotObject(snapshot.value, RECORD_KEYS, RECORD_OPTIONAL_KEYS);
     if (record === null || record.version !== 1) {
       return null;
     }
@@ -563,6 +715,14 @@ export function validateHeldWorkOrderRecord(value: unknown): HeldWorkOrderRecord
     if (typeof blockerId !== 'string' || !isValidBlocker(blockerKind, blockerId)) {
       return null;
     }
+    let request: HeldWorkOrderRequestSnapshot | undefined;
+    if (Object.hasOwn(record, 'request')) {
+      const parsedRequest = validateHeldWorkOrderRequestSnapshot(record.request);
+      if (parsedRequest === null) {
+        return null;
+      }
+      request = parsedRequest;
+    }
     return {
       version: 1,
       stage,
@@ -574,6 +734,7 @@ export function validateHeldWorkOrderRecord(value: unknown): HeldWorkOrderRecord
       blockerId,
       pathCode,
       heldAtIso,
+      ...(request === undefined ? {} : { request }),
     };
   } catch {
     return null;

@@ -49,8 +49,12 @@ import type {
   NoDecisionsSection,
   NoForgeSection,
   OpencodeHostRunnerSection,
+  OrderingBandsPolicy,
+  OrderingThrottlePolicy,
+  OrderingWeightsPolicy,
   OwnerSection,
   PolicySection,
+  ProjectOrderingPolicy,
   ProviderBudget,
   ProcedureCoverage,
   ReviewerSection,
@@ -360,6 +364,37 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'sentinel',
   'merge',
   'daemon',
+  'ordering',
+]);
+
+export const PROJECT_ORDERING_KEYS: readonly string[] = freezeKeys<ProjectOrderingPolicy>()([
+  'mode',
+  'staleAfterMinutes',
+  'weights',
+  'bands',
+  'throttle',
+]);
+
+export const ORDERING_WEIGHTS_KEYS: readonly string[] = freezeKeys<OrderingWeightsPolicy>()([
+  'relief',
+  'criticalPath',
+  'unblocks',
+  'cost',
+  'age',
+]);
+
+export const ORDERING_BANDS_KEYS: readonly string[] = freezeKeys<OrderingBandsPolicy>()([
+  'reliefStep',
+  'criticalPathMinutes',
+  'unblocksStep',
+  'costMinutes',
+  'maxWavesPassedOver',
+]);
+
+export const ORDERING_THROTTLE_KEYS: readonly string[] = freezeKeys<OrderingThrottlePolicy>()([
+  'slowPassSeconds',
+  'gateQueueDepth',
+  'maxStartsWhenThrottled',
 ]);
 
 export const FORBIDDEN_ROUTE_KEYS: readonly string[] = freezeKeys<ForbiddenRouteRule>()([
