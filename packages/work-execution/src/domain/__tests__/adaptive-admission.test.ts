@@ -297,6 +297,92 @@ describe('trustworthy shadow data', () => {
     expect(unknown.allowance).toBe(red.allowance);
   });
 
+  describe('a known non-core metric turning unknown while red', () => {
+    const RED_AT = 1_810_000;
+    const redState = (): ReturnType<typeof step> => {
+      const grown = runCalm(START, 0, 1_800_000);
+      const red = step(grown.state, withCpuSome(RED_AT, 90));
+      expect(red.level).toBe('red');
+      expect(red.allowance).toBe(4);
+      return red;
+    };
+    const holdsRed = (over: Partial<AdmissionSignals>): void => {
+      const red = redState();
+      let cur = red;
+      // Calm for 400 s: without the hold the red level would release on known data.
+      for (let t = RED_AT + 10_000; t <= RED_AT + 400_000; t += 10_000) {
+        cur = step(cur.state, calm(t, over));
+        expect(cur.level).toBe('red');
+        expect(cur.allowance).toBe(4);
+        expect(cur.paused).toBe(true);
+      }
+    };
+
+    it('red + remainingCreditUsd null holds red and does not halve again', () => {
+      holdsRed({ remainingCreditUsd: null });
+    });
+
+    it('red + btrfs lastMs null holds red and does not halve again', () => {
+      holdsRed({ btrfsCommitMs: { maxMs: 100, lastMs: null } });
+    });
+
+    it('red + btrfsCommitMs null holds red and does not halve again', () => {
+      holdsRed({ btrfsCommitMs: null });
+    });
+
+    it('a non-core unknown records unknownSinceMs once and does not turn green into amber', () => {
+      const first = step(START, calm(0));
+      const unknown = step(first.state, calm(10_000, { remainingCreditUsd: null }));
+      expect(unknown.level).toBe('green');
+      expect(unknown.state.unknownSinceMs?.remainingCreditUsd).toBe(10_000);
+      const again = step(unknown.state, calm(20_000, { remainingCreditUsd: null }));
+      expect(again.state.unknownSinceMs?.remainingCreditUsd).toBe(10_000);
+    });
+
+    it('a never-known non-core metric null in a red state does not hold red once known metrics clear', () => {
+      let cur = step(START, calm(0));
+      cur = step(cur.state, withCpuSome(10_000, 90));
+      expect(cur.level).toBe('red');
+      let greenAt: number | null = null;
+      for (let t = 20_000; t <= 600_000; t += 10_000) {
+        cur = step(cur.state, calm(t));
+        if (greenAt === null && cur.level === 'green') {
+          greenAt = t;
+        }
+      }
+      expect(greenAt).not.toBeNull();
+      expect(greenAt as number).toBeLessThan(POLICY.slowWindowMs);
+      expect(cur.level).toBe('green');
+      expect(cur.state.fastEwma?.['psi.cpu.full']).toBeUndefined();
+      expect(cur.state.unknownSinceMs?.['psi.cpu.full']).toBeUndefined();
+    });
+
+    it('non-core unknown expires after slowWindowMs', () => {
+      const red = redState();
+      const since = RED_AT + 10_000;
+      const first = step(red.state, calm(since, { remainingCreditUsd: null }));
+      expect(first.level).toBe('red');
+      expect(first.state.unknownSinceMs?.remainingCreditUsd).toBe(since);
+      const before = step(first.state, calm(since + POLICY.slowWindowMs - 1, { remainingCreditUsd: null }));
+      expect(before.level).toBe('red');
+      expect(before.allowance).toBe(4);
+      const expired = step(before.state, calm(since + POLICY.slowWindowMs, { remainingCreditUsd: null }));
+      expect(expired.level).toBe('green');
+      expect(expired.state.fastEwma?.remainingCreditUsd).toBeUndefined();
+      expect(expired.state.slowEwma?.remainingCreditUsd).toBeUndefined();
+      expect(expired.state.unknownSinceMs?.remainingCreditUsd).toBeUndefined();
+    });
+
+    it('a returning non-core metric clears its unknownSinceMs entry', () => {
+      const first = step(START, calm(0));
+      const unknown = step(first.state, calm(10_000, { remainingCreditUsd: null }));
+      expect(unknown.state.unknownSinceMs?.remainingCreditUsd).toBe(10_000);
+      const back = step(unknown.state, calm(20_000, { remainingCreditUsd: 100 }));
+      expect(back.state.unknownSinceMs?.remainingCreditUsd).toBeUndefined();
+      expect(back.state.fastEwma?.remainingCreditUsd).toBeDefined();
+    });
+  });
+
   it('one green sample after a sampling gap does not grow the allowance', () => {
     const early = runCalm(START, 0, 500_000);
     const afterGap = step(early.state, calm(700_000));
@@ -362,7 +448,7 @@ describe('refusals', () => {
     delete missing.psi;
     expect(refusal(POLICY, START, missing)).toBe('invalid-signals');
     expect(refusal(POLICY, START, { ...calm(0), extra: 1 })).toBe('invalid-signals');
-    expect(refusal(POLICY, START, { ...calm(0), ['__proto__']: 1 })).not.toBe('ok');
+    expect(refusal(POLICY, START, { ...calm(0), ['__proto__']: 1 })).toBe('invalid-signals');
     expect(refusal(POLICY, START, calm(0, { provider429Count: Number.NaN }))).toBe('invalid-signals');
     expect(refusal(POLICY, START, calm(0, { provider429Count: Number.POSITIVE_INFINITY }))).toBe('invalid-signals');
     expect(refusal(POLICY, START, calm(0, { provider429Count: -1 }))).toBe('invalid-signals');
@@ -444,6 +530,16 @@ describe('refusals', () => {
     expect(refusal(POLICY, { ...START, allowance: 99 }, calm(0))).toBe('invalid-state');
     expect(refusal(POLICY, { ...START, level: 'blue' }, calm(0))).toBe('invalid-state');
     expect(refusal(POLICY, { ...START, fastEwma: { bogus: 1 } }, calm(0))).toBe('invalid-state');
+  });
+
+  it('refuses a state with a malformed or missing unknownSinceMs', () => {
+    expect(refusal(POLICY, { ...START, unknownSinceMs: { bogus: 1 } }, calm(0))).toBe('invalid-state');
+    expect(refusal(POLICY, { ...START, unknownSinceMs: { remainingCreditUsd: -1 } }, calm(0))).toBe('invalid-state');
+    expect(refusal(POLICY, { ...START, unknownSinceMs: { remainingCreditUsd: -0 } }, calm(0))).toBe('invalid-state');
+    expect(refusal(POLICY, { ...START, unknownSinceMs: JSON.parse('{"__proto__":1}') as unknown }, calm(0))).toBe('invalid-state');
+    const missing: Record<string, unknown> = { ...START };
+    delete missing.unknownSinceMs;
+    expect(refusal(POLICY, missing, calm(0))).toBe('invalid-state');
   });
 
   it('the default policy is itself valid', () => {

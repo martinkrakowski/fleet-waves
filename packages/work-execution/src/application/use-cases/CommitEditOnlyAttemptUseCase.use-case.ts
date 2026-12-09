@@ -433,6 +433,45 @@ export class CommitEditOnlyAttemptUseCase {
       return { outcome: 'refused', reason: 'no-allowed-prefixes', findings: [] };
     }
     const allowedPathPrefixes = densePrefixes.array as readonly string[];
+    // OWN1: the owned paths are required: a missing, empty or malformed list
+    // refuses before any diff check runs (fail closed, never a pass).
+    const densePaths = readBoundedDenseArray(brief.manifest['ownedPaths'], PREFIX_CAP);
+    if (
+      densePaths === null ||
+      densePaths.length === 0 ||
+      !densePaths.array.every((item) => isNonEmptyString(item))
+    ) {
+      await appendEditOnlyJournalEntry(
+        deps.journal,
+        attempt,
+        baseCommitForEntry,
+        attempt.sessionId ?? null,
+        nowIso,
+        'refused',
+        'edit-only commit refused: no-owned-paths',
+      );
+      return { outcome: 'refused', reason: 'no-allowed-prefixes', findings: [] };
+    }
+    const ownedPaths = densePaths.array as readonly string[];
+    // OWN1: the expected artifacts are optional; when present they must be a
+    // bounded dense array of non-empty strings.
+    let expectedArtifacts: readonly string[] = [];
+    if (brief.manifest['expectedArtifacts'] !== undefined) {
+      const denseExpected = readBoundedDenseArray(brief.manifest['expectedArtifacts'], PREFIX_CAP);
+      if (denseExpected === null || !denseExpected.array.every((item) => isNonEmptyString(item))) {
+        await appendEditOnlyJournalEntry(
+          deps.journal,
+          attempt,
+          baseCommitForEntry,
+          attempt.sessionId ?? null,
+          nowIso,
+          'refused',
+          'edit-only commit refused: invalid-expected-artifacts',
+        );
+        return { outcome: 'refused', reason: 'no-allowed-prefixes', findings: [] };
+      }
+      expectedArtifacts = denseExpected.array as readonly string[];
+    }
 
     // Step 6: the lane diff check on the recorded host, with the same prefixes.
     const diffCheck = deps.laneDiffCheckFor(attempt);
@@ -443,6 +482,8 @@ export class CommitEditOnlyAttemptUseCase {
       worktreePath: attempt.worktreePath,
       baseCommit: attempt.baseCommit,
       allowedPathPrefixes,
+      ownedPaths,
+      expectedArtifacts,
       policyProtectedPaths: deps.policyProtectedPaths,
     });
     if (diffVerdict.outcome === 'error') {
@@ -494,6 +535,8 @@ export class CommitEditOnlyAttemptUseCase {
             worktreePath: attempt.worktreePath,
             baseCommit: attempt.baseCommit,
             allowedPathPrefixes,
+            ownedPaths,
+            expectedArtifacts,
             policyProtectedPaths: deps.policyProtectedPaths,
           });
           return verdict.outcome === 'findings' ? 'findings' : verdict.outcome === 'error' ? 'error' : 'clean';
