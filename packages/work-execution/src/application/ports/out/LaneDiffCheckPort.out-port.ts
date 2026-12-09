@@ -23,6 +23,10 @@ export interface LaneDiffCheckRequest {
   readonly baseCommit: string;
   /** The frozen brief's allowed path prefixes. */
   readonly allowedPathPrefixes: readonly string[];
+  /** The frozen brief's owned paths; omitted leaves the owned rule inactive. */
+  readonly ownedPaths?: readonly string[];
+  /** The frozen brief's expected artifact paths, which pass the owned rule. */
+  readonly expectedArtifacts?: readonly string[];
   /** Policy additions to the fixed protected list. */
   readonly policyProtectedPaths?: readonly string[];
   /** Secret shapes; when omitted the shared registry (`@fleet/shared`, Q0) is used. */
