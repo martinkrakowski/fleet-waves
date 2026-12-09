@@ -367,6 +367,73 @@ interface FlagSpec {
  * flag, a missing value or a bare positional is a usage error (one stderr
  * line, null). Cost: one pass over `argv`.
  */
+interface ParsedFlagValue {
+  readonly value: string;
+  /** The index the caller's loop should continue from. */
+  readonly nextIndex: number;
+}
+
+/** Extracts and validates the value of a non-boolean flag (`--flag=value` or `--flag value`). */
+function readFlagValue(
+  argv: readonly string[],
+  index: number,
+  equals: number,
+  token: string,
+  name: string,
+  io: CliIo,
+): ParsedFlagValue | null {
+  if (equals !== -1) {
+    const inline = token.slice(equals + 1);
+    if (inline === '') {
+      io.stderr(`--${name} requires a value\n`);
+      return null;
+    }
+    return { value: inline, nextIndex: index };
+  }
+  const next = argv[index + 1];
+  if (next === undefined || next.startsWith('--') || next === '') {
+    io.stderr(`--${name} requires a value\n`);
+    return null;
+  }
+  return { value: next, nextIndex: index + 1 };
+}
+
+/** Validates one argv token against the spec and records its value in `out`; returns the next index or null. */
+function parseFlagToken(
+  argv: readonly string[],
+  index: number,
+  spec: FlagSpec,
+  out: Map<string, string[]>,
+  io: CliIo,
+): number | null {
+  const token = argv[index]!;
+  if (!token.startsWith('--')) {
+    io.stderr(`Unexpected argument: ${token}\n`);
+    return null;
+  }
+  const equals = token.indexOf('=');
+  const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
+  const isBoolean = spec.booleans.includes(name);
+  if (!isBoolean && !spec.values.includes(name)) {
+    io.stderr(`Unknown flag: --${name}\n`);
+    return null;
+  }
+  if (out.has(name) && !spec.repeatable.includes(name)) {
+    io.stderr(`Repeated flag: --${name}\n`);
+    return null;
+  }
+  let value = 'true';
+  let consumed = index;
+  if (!isBoolean) {
+    const parsed = readFlagValue(argv, index, equals, token, name, io);
+    if (parsed === null) return null;
+    value = parsed.value;
+    consumed = parsed.nextIndex;
+  }
+  out.set(name, [...(out.get(name) ?? []), value]);
+  return consumed;
+}
+
 function parseFlags(
   argv: readonly string[],
   spec: FlagSpec,
@@ -374,41 +441,9 @@ function parseFlags(
 ): Map<string, string[]> | null {
   const out = new Map<string, string[]>();
   for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]!;
-    if (!token.startsWith('--')) {
-      io.stderr(`Unexpected argument: ${token}\n`);
-      return null;
-    }
-    const equals = token.indexOf('=');
-    const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
-    const isBoolean = spec.booleans.includes(name);
-    if (!isBoolean && !spec.values.includes(name)) {
-      io.stderr(`Unknown flag: --${name}\n`);
-      return null;
-    }
-    if (out.has(name) && !spec.repeatable.includes(name)) {
-      io.stderr(`Repeated flag: --${name}\n`);
-      return null;
-    }
-    let value = 'true';
-    if (!isBoolean) {
-      if (equals !== -1) {
-        value = token.slice(equals + 1);
-      } else {
-        const next = argv[index + 1];
-        if (next === undefined || next.startsWith('--')) {
-          io.stderr(`--${name} requires a value\n`);
-          return null;
-        }
-        value = next;
-        index += 1;
-      }
-      if (value === '') {
-        io.stderr(`--${name} requires a value\n`);
-        return null;
-      }
-    }
-    out.set(name, [...(out.get(name) ?? []), value]);
+    const consumed = parseFlagToken(argv, index, spec, out, io);
+    if (consumed === null) return null;
+    index = consumed;
   }
   return out;
 }
@@ -610,12 +645,19 @@ interface AttachFailure {
   readonly reason: string;
 }
 
-async function attachCommand(
-  argv: readonly string[],
-  io: CliIo,
-  runtime: OrchestratorRuntimeLike | undefined,
-  options: OrchestratorCliOptions,
-): Promise<number> {
+interface AttachArgs {
+  readonly cliKind: string;
+  readonly model: string | undefined;
+  readonly host: string | undefined;
+  readonly projects: string[];
+  readonly claims: string[];
+  readonly intervalMs: number;
+  readonly maxMs: number | undefined;
+  readonly once: boolean;
+}
+
+/** Parses and validates the attach flags; any usage problem prints one stderr line and returns null (exit 2). */
+function parseAttachArgs(argv: readonly string[], io: CliIo): AttachArgs | null {
   const flags = parseFlags(
     argv,
     {
@@ -625,16 +667,16 @@ async function attachCommand(
     },
     io,
   );
-  if (flags === null) return 2;
+  if (flags === null) return null;
   const cliKind = single(flags, 'kind');
   if (cliKind === undefined || !(ORCHESTRATOR_CLI_KINDS as readonly string[]).includes(cliKind)) {
     io.stderr(`--kind is required and must be one of ${ORCHESTRATOR_CLI_KINDS.join(', ')}\n`);
-    return 2;
+    return null;
   }
   const claims = flags.get('claim') ?? ['dispatch-attempt'];
   if (!claims.every((claim) => (ORCHESTRATOR_REQUEST_KINDS as readonly string[]).includes(claim))) {
     io.stderr(`--claim must be one of ${ORCHESTRATOR_REQUEST_KINDS.join(', ')}\n`);
-    return 2;
+    return null;
   }
   let intervalMs = DEFAULT_INTERVAL_MS;
   let maxMs: number | undefined;
@@ -646,51 +688,97 @@ async function attachCommand(
   } catch (error) {
     if (error instanceof CliUsageError) {
       io.stderr(`${error.message}\n`);
-      return 2;
+      return null;
     }
     throw error;
   }
   if (intervalMs <= 0 || intervalMs > MAX_INTERVAL_MS) {
     io.stderr(`--interval must be greater than zero and at most ${MAX_INTERVAL_MS / 1000}s\n`);
-    return 2;
+    return null;
   }
   if (maxMs !== undefined && maxMs <= 0) {
     io.stderr('--max must be greater than zero\n');
-    return 2;
+    return null;
   }
+  return {
+    cliKind,
+    model: single(flags, 'model'),
+    host: single(flags, 'host'),
+    projects: flags.get('project') ?? [],
+    claims,
+    intervalMs,
+    maxMs,
+    once: flags.has('once'),
+  };
+}
 
+type SnapshottingSessionRepo = ReturnType<typeof createSnapshottingSessionRepo>;
+type AttachRequests = Pick<OrchestratorRequestRepositoryPort, 'list'>;
+type AttachSleep = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+interface AttachRuntime {
+  readonly wrapped: SnapshottingSessionRepo;
+  readonly requests: AttachRequests;
+  readonly register: RegisterOrchestratorSessionUseCase;
+  readonly heartbeat: HeartbeatOrchestratorSessionUseCase;
+  readonly retire: RetireOrchestratorSessionUseCase;
+  readonly now: () => string;
+  readonly clockMs: () => number;
+  readonly orchestratorId: string;
+}
+
+/** Validates the coordination ports and the clock; prints the matching refusal and returns null when unavailable. */
+function prepareAttachRuntime(
+  runtime: OrchestratorRuntimeLike | undefined,
+  options: OrchestratorCliOptions,
+  io: CliIo,
+): AttachRuntime | null {
   const coordination = coordinationOf(runtime);
   const sessionRepo = coordination?.orchestratorSessionRepository;
   const requestRepo = coordination?.orchestratorRequestRepository;
   if (!hasMethods(sessionRepo, ['get', 'save', 'list']) || !hasMethods(requestRepo, ['list'])) {
     printJson(io, STORE_UNAVAILABLE);
-    return 1;
+    return null;
   }
-
   const now = options.now ?? (() => new Date().toISOString());
   const clockMs = (): number => Date.parse(now());
   if (!isValidIso(now())) {
     printJson(io, { outcome: 'unknown', reason: 'the clock could not be read' });
-    return 1;
+    return null;
   }
   const clock = { nowIso: now };
   const wrapped = createSnapshottingSessionRepo(sessionRepo as RawSessionRepo);
-  const requests = requestRepo as Pick<OrchestratorRequestRepositoryPort, 'list'>;
-  const register = new RegisterOrchestratorSessionUseCase({ sessionRepo: wrapped, clock });
-  const heartbeat = new HeartbeatOrchestratorSessionUseCase({ sessionRepo: wrapped, clock });
-  const retire = new RetireOrchestratorSessionUseCase({ sessionRepo: wrapped, clock });
-  const orchestratorId = `orch-${(options.newOrchestratorId ?? newUlid)()}`;
+  const requests = requestRepo as AttachRequests;
+  return {
+    wrapped,
+    requests,
+    register: new RegisterOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
+    heartbeat: new HeartbeatOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
+    retire: new RetireOrchestratorSessionUseCase({ sessionRepo: wrapped, clock }),
+    now,
+    clockMs,
+    orchestratorId: `orch-${(options.newOrchestratorId ?? newUlid)()}`,
+  };
+}
 
+/** Registers the session; returns false after printing the refused or unknown outcome. */
+async function registerAttachSession(
+  register: RegisterOrchestratorSessionUseCase,
+  orchestratorId: string,
+  args: AttachArgs,
+  options: OrchestratorCliOptions,
+  io: CliIo,
+): Promise<boolean> {
   try {
     const registered = snapshotOutcome(
       await register.registerOrchestratorSession(
         {
           orchestratorId,
-          cliKind: cliKind as OrchestratorCliKind,
-          model: single(flags, 'model') ?? null,
-          host: single(flags, 'host') ?? options.hostName ?? hostname(),
-          projects: flags.get('project') ?? [],
-          claims,
+          cliKind: args.cliKind as OrchestratorCliKind,
+          model: args.model ?? null,
+          host: args.host ?? options.hostName ?? hostname(),
+          projects: args.projects,
+          claims: args.claims,
         },
         ATTACH_SCOPES,
         ATTACH_TOKEN_ID,
@@ -699,135 +787,247 @@ async function attachCommand(
     );
     if (registered.outcome !== 'registered') {
       printJson(io, { outcome: 'refused', reason: registered.reason ?? 'the session was not registered' });
-      return 1;
+      return false;
     }
+    return true;
   } catch (error) {
     printJson(io, { outcome: 'unknown', reason: describeError(error) });
-    return 1;
+    return false;
   }
+}
 
-  const abort = new AbortController();
-  const onStop = (): void => abort.abort();
-  const stopSignal = options.stopSignal;
-  if (stopSignal?.aborted === true) abort.abort();
+/** Registers the stop listeners and returns their removal as a cleanup callback. */
+function attachStopListeners(
+  stopSignal: AbortSignal | undefined,
+  attachStdinClose: boolean,
+  onStop: () => void,
+): () => void {
   stopSignal?.addEventListener('abort', onStop, { once: true });
   process.on('SIGINT', onStop);
   process.on('SIGTERM', onStop);
-  if (options.attachStdinClose === true) {
+  if (attachStdinClose) {
     process.stdin.on('end', onStop);
     process.stdin.on('close', onStop);
     process.stdin.resume();
   }
-
-  /** Record one successful poll on the session; one retry after a revision conflict. */
-  const recordPoll = async (): Promise<AttachFailure | null> => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const stored = await wrapped.get(orchestratorId);
-      if (stored === null) return { outcome: 'not-found', reason: 'the session is no longer stored' };
-      const session = OrchestratorSession.create(stored.session);
-      if (!session.success || !isRegisteredByToken(session.value.toRecord(), ATTACH_TOKEN_ID)) {
-        return { outcome: 'not-owner', reason: 'the stored session is not owned by this command' };
-      }
-      const updated = session.value.recordRequestsPoll(now());
-      if (!updated.success) return { outcome: 'refused', reason: updated.error.message };
-      try {
-        await wrapped.save(updated.value.toRecord(), stored.revision);
-        return null;
-      } catch (error) {
-        if (!(error instanceof OrchestratorSessionRevisionConflictError)) throw error;
-      }
-    }
-    return { outcome: 'refused', reason: 'another writer moved this session twice; poll again' };
-  };
-
-  const seen = new Set<string>();
-  let failure: AttachFailure | null = null;
-  // A failed poll is reported at once and retried next round, but the first one is
-  // remembered: unknown state is never success, so the run ends with exit 1.
-  let pollFailure: AttachFailure | null = null;
-  let endReason = 'stopped';
-  const sleep = options.sleep ?? abortableSleep;
-  const deadline = maxMs === undefined ? Number.POSITIVE_INFINITY : clockMs() + maxMs;
-  try {
-    for (let round = 0; ; round += 1) {
-      if (abort.signal.aborted) {
-        endReason = 'stopped';
-        break;
-      }
-      if (round > 0 && clockMs() >= deadline) {
-        endReason = 'max-elapsed';
-        break;
-      }
-      const beat = snapshotOutcome(
-        await heartbeat.heartbeatOrchestratorSession({ orchestratorId }, ATTACH_TOKEN_ID),
-        ['renewed', 'not-found', 'not-owner', 'refused'],
-      );
-      if (beat.outcome !== 'renewed') {
-        failure = { outcome: beat.outcome, reason: beat.reason ?? `the heartbeat answered ${beat.outcome}` };
-        break;
-      }
-      let polled: RequestListRead;
-      try {
-        polled = snapshotRequestList(await requests.list({ state: 'queued', limit: DEFAULT_PENDING_LIMIT }));
-      } catch {
-        polled = { ok: false, outcome: 'unknown', reason: 'the orchestrator request store could not be read' };
-      }
-      if (!polled.ok) {
-        io.stderr(`${JSON.stringify({ outcome: polled.outcome, reason: polled.reason })}\n`);
-        pollFailure ??= { outcome: polled.outcome, reason: polled.reason };
-      } else {
-        const nowMs = clockMs();
-        for (const request of polled.requests) {
-          if (request.state !== 'queued' || !(Date.parse(request.expiresAtIso) > nowMs)) continue;
-          if (seen.has(request.requestId)) continue;
-          rememberRequestId(seen, request.requestId);
-          const targetId = (request.target as unknown as Record<string, string>)[
-            ORCHESTRATOR_REQUEST_TARGET_KEY[request.kind]
-          ];
-          io.stdout(`fleet-v2 web request queued (data): ${request.kind} ${targetId}\n`);
-        }
-        const recorded = await recordPoll();
-        if (recorded !== null) {
-          failure = recorded;
-          break;
-        }
-      }
-      if (flags.has('once')) {
-        endReason = 'once';
-        break;
-      }
-      const remaining = deadline - clockMs();
-      if (remaining <= 0) {
-        endReason = 'max-elapsed';
-        break;
-      }
-      await sleep(Math.min(intervalMs, remaining), abort.signal);
-    }
-  } catch (error) {
-    failure = { outcome: 'unknown', reason: describeError(error) };
-  } finally {
+  return (): void => {
     stopSignal?.removeEventListener('abort', onStop);
     process.removeListener('SIGINT', onStop);
     process.removeListener('SIGTERM', onStop);
-    if (options.attachStdinClose === true) {
+    if (attachStdinClose) {
       process.stdin.removeListener('end', onStop);
       process.stdin.removeListener('close', onStop);
       process.stdin.pause();
     }
-  }
+  };
+}
 
+/** Record one successful poll on the session; one retry after a revision conflict. */
+async function recordAttachPoll(
+  wrapped: SnapshottingSessionRepo,
+  orchestratorId: string,
+  now: () => string,
+): Promise<AttachFailure | null> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const stored = await wrapped.get(orchestratorId);
+    if (stored === null) return { outcome: 'not-found', reason: 'the session is no longer stored' };
+    const session = OrchestratorSession.create(stored.session);
+    if (!session.success || !isRegisteredByToken(session.value.toRecord(), ATTACH_TOKEN_ID)) {
+      return { outcome: 'not-owner', reason: 'the stored session is not owned by this command' };
+    }
+    const updated = session.value.recordRequestsPoll(now());
+    if (!updated.success) return { outcome: 'refused', reason: updated.error.message };
+    try {
+      await wrapped.save(updated.value.toRecord(), stored.revision);
+      return null;
+    } catch (error) {
+      if (!(error instanceof OrchestratorSessionRevisionConflictError)) throw error;
+    }
+  }
+  return { outcome: 'refused', reason: 'another writer moved this session twice; poll again' };
+}
+
+interface AttachPollRound {
+  /** A failure that ends the attach loop at once. */
+  readonly failure: AttachFailure | null;
+  /** A failed poll to remember: unknown state is never success, so the run ends with exit 1. */
+  readonly pollFailure: AttachFailure | null;
+}
+
+/** One poll of the request store: announce unseen queued requests, then record the poll on the session. */
+async function pollAttachOnce(
+  requests: AttachRequests,
+  wrapped: SnapshottingSessionRepo,
+  orchestratorId: string,
+  clockMs: () => number,
+  now: () => string,
+  seen: Set<string>,
+  io: CliIo,
+): Promise<AttachPollRound> {
+  let polled: RequestListRead;
+  try {
+    polled = snapshotRequestList(await requests.list({ state: 'queued', limit: DEFAULT_PENDING_LIMIT }));
+  } catch {
+    polled = { ok: false, outcome: 'unknown', reason: 'the orchestrator request store could not be read' };
+  }
+  if (!polled.ok) {
+    io.stderr(`${JSON.stringify({ outcome: polled.outcome, reason: polled.reason })}\n`);
+    return { failure: null, pollFailure: { outcome: polled.outcome, reason: polled.reason } };
+  }
+  const nowMs = clockMs();
+  for (const request of polled.requests) {
+    if (request.state !== 'queued' || !(Date.parse(request.expiresAtIso) > nowMs)) continue;
+    if (seen.has(request.requestId)) continue;
+    rememberRequestId(seen, request.requestId);
+    const targetId = (request.target as unknown as Record<string, string>)[
+      ORCHESTRATOR_REQUEST_TARGET_KEY[request.kind]
+    ];
+    io.stdout(`fleet-v2 web request queued (data): ${request.kind} ${targetId}\n`);
+  }
+  const recorded = await recordAttachPoll(wrapped, orchestratorId, now);
+  return { failure: recorded, pollFailure: null };
+}
+
+interface AttachLoopResult {
+  readonly failure: AttachFailure | null;
+  readonly pollFailure: AttachFailure | null;
+  readonly endReason: string;
+}
+
+/** The heartbeat/poll/sleep loop; ends on abort, deadline, heartbeat failure, failed poll record or `--once`. */
+async function runAttachLoop(
+  heartbeat: HeartbeatOrchestratorSessionUseCase,
+  requests: AttachRequests,
+  wrapped: SnapshottingSessionRepo,
+  orchestratorId: string,
+  clockMs: () => number,
+  now: () => string,
+  seen: Set<string>,
+  io: CliIo,
+  signal: AbortSignal,
+  deadline: number,
+  intervalMs: number,
+  sleep: AttachSleep,
+  once: boolean,
+): Promise<AttachLoopResult> {
+  let failure: AttachFailure | null = null;
+  let pollFailure: AttachFailure | null = null;
+  let endReason = 'stopped';
+  for (let round = 0; ; round += 1) {
+    if (signal.aborted) {
+      endReason = 'stopped';
+      break;
+    }
+    if (round > 0 && clockMs() >= deadline) {
+      endReason = 'max-elapsed';
+      break;
+    }
+    const beat = snapshotOutcome(
+      await heartbeat.heartbeatOrchestratorSession({ orchestratorId }, ATTACH_TOKEN_ID),
+      ['renewed', 'not-found', 'not-owner', 'refused'],
+    );
+    if (beat.outcome !== 'renewed') {
+      failure = { outcome: beat.outcome, reason: beat.reason ?? `the heartbeat answered ${beat.outcome}` };
+      break;
+    }
+    const polled = await pollAttachOnce(requests, wrapped, orchestratorId, clockMs, now, seen, io);
+    if (polled.failure !== null) {
+      failure = polled.failure;
+      break;
+    }
+    pollFailure ??= polled.pollFailure;
+    if (once) {
+      endReason = 'once';
+      break;
+    }
+    const remaining = deadline - clockMs();
+    if (remaining <= 0) {
+      endReason = 'max-elapsed';
+      break;
+    }
+    await sleep(Math.min(intervalMs, remaining), signal);
+  }
+  return { failure, pollFailure, endReason };
+}
+
+/** Retires the session; `exitNow` reports a retire failure that must end the command immediately with exit 1. */
+async function retireAttachSession(
+  retire: RetireOrchestratorSessionUseCase,
+  orchestratorId: string,
+  failure: AttachFailure | null,
+  io: CliIo,
+): Promise<{ failure: AttachFailure | null; exitNow: boolean }> {
   try {
     const retired = snapshotOutcome(
       await retire.retireOrchestratorSession({ orchestratorId }, ATTACH_TOKEN_ID),
       ['retired', 'not-found', 'not-owner', 'refused'],
     );
     if (retired.outcome !== 'retired' && failure === null) {
-      failure = { outcome: 'unknown', reason: retired.reason ?? `the retire answered ${retired.outcome}` };
+      return {
+        failure: { outcome: 'unknown', reason: retired.reason ?? `the retire answered ${retired.outcome}` },
+        exitNow: false,
+      };
     }
+    return { failure, exitNow: false };
   } catch (error) {
     printJson(io, { outcome: 'unknown', reason: describeError(error) });
-    return 1;
+    return { failure, exitNow: true };
   }
+}
+
+async function attachCommand(
+  argv: readonly string[],
+  io: CliIo,
+  runtime: OrchestratorRuntimeLike | undefined,
+  options: OrchestratorCliOptions,
+): Promise<number> {
+  const args = parseAttachArgs(argv, io);
+  if (args === null) return 2;
+  const prepared = prepareAttachRuntime(runtime, options, io);
+  if (prepared === null) return 1;
+  const { wrapped, requests, register, heartbeat, retire, now, clockMs, orchestratorId } = prepared;
+  if (!(await registerAttachSession(register, orchestratorId, args, options, io))) return 1;
+
+  const abort = new AbortController();
+  const onStop = (): void => abort.abort();
+  const stopSignal = options.stopSignal;
+  if (stopSignal?.aborted === true) abort.abort();
+  const removeStopListeners = attachStopListeners(stopSignal, options.attachStdinClose === true, onStop);
+
+  const seen = new Set<string>();
+  const sleep = options.sleep ?? abortableSleep;
+  const deadline = args.maxMs === undefined ? Number.POSITIVE_INFINITY : clockMs() + args.maxMs;
+  let failure: AttachFailure | null = null;
+  let pollFailure: AttachFailure | null = null;
+  let endReason = 'stopped';
+  try {
+    const loop = await runAttachLoop(
+      heartbeat,
+      requests,
+      wrapped,
+      orchestratorId,
+      clockMs,
+      now,
+      seen,
+      io,
+      abort.signal,
+      deadline,
+      args.intervalMs,
+      sleep,
+      args.once,
+    );
+    failure = loop.failure;
+    pollFailure = loop.pollFailure;
+    endReason = loop.endReason;
+  } catch (error) {
+    failure = { outcome: 'unknown', reason: describeError(error) };
+  } finally {
+    removeStopListeners();
+  }
+
+  const retired = await retireAttachSession(retire, orchestratorId, failure, io);
+  if (retired.exitNow) return 1;
+  failure = retired.failure;
   if (failure === null && pollFailure !== null) failure = pollFailure;
   if (failure !== null) {
     printJson(io, { outcome: failure.outcome, orchestratorId, reason: failure.reason });
