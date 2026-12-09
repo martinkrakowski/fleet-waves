@@ -71,6 +71,15 @@ describe('extractFailingFile (PT1a)', () => {
     expect(extractFailingFile(undefined, null, 42, 'not-an-array')).toBeNull();
     expect(extractFailingFile({}, [], undefined)).toBeNull();
   });
+
+  it('refuses malformed inputs even when the remaining output looks valid', () => {
+    const valid = ' FAIL  src/a.test.ts > suite > first';
+    expect(extractFailingFile(valid, undefined, WORKTREE, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, 5, WORKTREE, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, '', undefined, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, '', WORKTREE, 'not-an-array')).toBeNull();
+    expect(extractFailingFile(valid, '', WORKTREE, null)).toBeNull();
+  });
 });
 
 describe('extractFailingFiles (GT2a)', () => {
@@ -125,6 +134,15 @@ describe('extractFailingFiles (GT2a)', () => {
       },
     });
     expect(extractFailingFiles(' FAIL  src/a.test.ts > a', '', WORKTREE, hostileArgv)).toEqual([]);
+  });
+
+  it('refuses malformed inputs even when the remaining output looks valid', () => {
+    const valid = ' FAIL  src/a.test.ts > suite > first';
+    expect(extractFailingFiles(valid, undefined, WORKTREE, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, 5, WORKTREE, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, '', undefined, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, '', WORKTREE, 'not-an-array')).toEqual([]);
+    expect(extractFailingFiles(valid, '', WORKTREE, null)).toEqual([]);
   });
 
   it('skips refused and secret-shaped candidates and returns empty when none pass', () => {

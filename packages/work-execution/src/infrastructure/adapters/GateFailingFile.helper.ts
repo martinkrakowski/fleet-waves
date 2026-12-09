@@ -123,16 +123,26 @@ export function extractFailingFiles(
   worktreePath: unknown,
   argv?: unknown,
 ): readonly string[] {
+  // Malformed inputs are refused, not tolerated: a non-string stream, a
+  // non-string worktree path or a non-array argv stops extraction outright,
+  // even when the remaining inputs look valid, so a partial call can never
+  // report a path it half-understood.
+  if (
+    typeof stdout !== 'string' ||
+    typeof stderr !== 'string' ||
+    typeof worktreePath !== 'string' ||
+    !Array.isArray(argv)
+  ) {
+    return [];
+  }
   try {
-    const parts = [stdout, stderr].filter((part): part is string => typeof part === 'string');
-    const text = parts.join('\n').slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
-    const root = typeof worktreePath === 'string' ? worktreePath : '';
+    const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
     const lines = linesOf(text, commandWorkspaceDir(argv));
     const found: string[] = [];
-    collectScreened(found, lines, VITEST_FAIL, root);
-    collectScreened(found, lines, VITEST_FRAME, root);
-    collectScreened(found, lines, TSC_ERROR, root);
-    collectScreened(found, lines, ESLINT_HEADER, root, ESLINT_ROW);
+    collectScreened(found, lines, VITEST_FAIL, worktreePath);
+    collectScreened(found, lines, VITEST_FRAME, worktreePath);
+    collectScreened(found, lines, TSC_ERROR, worktreePath);
+    collectScreened(found, lines, ESLINT_HEADER, worktreePath, ESLINT_ROW);
     return found;
   } catch {
     return [];
