@@ -93,12 +93,13 @@ function linesOf(text: string, defaultDir: string | null): OutputLine[] {
   });
 }
 
-function firstScreened(
+function collectScreened(
+  found: string[],
   lines: readonly OutputLine[],
   pattern: RegExp,
   worktreePath: string,
   followedBy?: RegExp,
-): string | null {
+): void {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as OutputLine;
     const match = pattern.exec(line.text);
@@ -109,32 +110,41 @@ function firstScreened(
       continue;
     }
     const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
-    if (screened !== null && !isSecretShaped(screened)) {
-      return screened;
+    if (screened !== null && !isSecretShaped(screened) && !found.includes(screened)) {
+      found.push(screened);
     }
   }
-  return null;
 }
 
-/** The screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */
+/** Every distinct screened failing file named by `stdout` and `stderr` of the command `argv`, first-seen order; `[]` when none. */
+export function extractFailingFiles(
+  stdout: unknown,
+  stderr: unknown,
+  worktreePath: unknown,
+  argv?: unknown,
+): readonly string[] {
+  try {
+    const parts = [stdout, stderr].filter((part): part is string => typeof part === 'string');
+    const text = parts.join('\n').slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
+    const root = typeof worktreePath === 'string' ? worktreePath : '';
+    const lines = linesOf(text, commandWorkspaceDir(argv));
+    const found: string[] = [];
+    collectScreened(found, lines, VITEST_FAIL, root);
+    collectScreened(found, lines, VITEST_FRAME, root);
+    collectScreened(found, lines, TSC_ERROR, root);
+    collectScreened(found, lines, ESLINT_HEADER, root, ESLINT_ROW);
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+/** The first screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */
 export function extractFailingFile(
   stdout: unknown,
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
 ): string | null {
-  try {
-    const parts = [stdout, stderr].filter((part): part is string => typeof part === 'string');
-    const text = parts.join('\n').slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
-    const root = typeof worktreePath === 'string' ? worktreePath : '';
-    const lines = linesOf(text, commandWorkspaceDir(argv));
-    return (
-      firstScreened(lines, VITEST_FAIL, root) ??
-      firstScreened(lines, VITEST_FRAME, root) ??
-      firstScreened(lines, TSC_ERROR, root) ??
-      firstScreened(lines, ESLINT_HEADER, root, ESLINT_ROW)
-    );
-  } catch {
-    return null;
-  }
+  return extractFailingFiles(stdout, stderr, worktreePath, argv)[0] ?? null;
 }
