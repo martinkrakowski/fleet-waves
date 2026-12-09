@@ -16,7 +16,7 @@ import { isWholeValuePlaceholder } from './placeholder-evidence.js';
 /** At most this many findings one structured answer may carry. */
 export const MAX_STRUCTURED_FINDINGS = 100;
 /** At most this many characters one finding summary may carry. */
-export const MAX_FINDING_SUMMARY_LENGTH = 300;
+export const MAX_REVIEW_FINDING_SUMMARY_LENGTH = 300;
 /** At most this many characters one finding file path may carry. */
 export const MAX_FINDING_FILE_LENGTH = 500;
 /** At most this many characters one whole review reply may carry. */
@@ -185,7 +185,7 @@ function isValidFindingLine(line: unknown): line is number | null {
 function isValidFindingSummary(summary: unknown): summary is string {
   if (
     typeof summary !== 'string' ||
-    summary.length > MAX_FINDING_SUMMARY_LENGTH ||
+    summary.length > MAX_REVIEW_FINDING_SUMMARY_LENGTH ||
     summary.trim().length === 0 ||
     containsDisallowedControlCharacters(summary) ||
     isWholeValuePlaceholder(summary) ||

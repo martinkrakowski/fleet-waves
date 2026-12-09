@@ -1,7 +1,7 @@
 import type { FindingSeverity } from './evidence-records.js';
 
 export const MAX_FINDING_CAUSE_COUNT = 1024;
-export const MAX_FINDING_CAUSE_SUMMARY_LENGTH = 16384;
+export const MAX_FINDING_SUMMARY_LENGTH = 16384;
 
 export const FINDING_CAUSE_CODES = [
   'missing-dependent-tests',
@@ -67,7 +67,7 @@ export function classifyFindingCauses(
 
   for (const finding of findings) {
     if (!isFindingEntry(finding)) return { ok: false, reason: 'invalid-input' };
-    if (finding.summary.length > MAX_FINDING_CAUSE_SUMMARY_LENGTH) {
+    if (finding.summary.length > MAX_FINDING_SUMMARY_LENGTH) {
       return { ok: false, reason: 'budget-exhausted' };
     }
   }

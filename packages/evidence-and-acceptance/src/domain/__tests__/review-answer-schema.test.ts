@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   MAX_FINDING_FILE_LENGTH,
-  MAX_FINDING_SUMMARY_LENGTH,
+  MAX_REVIEW_FINDING_SUMMARY_LENGTH,
   MAX_REVIEW_REPLY_LENGTH,
   MAX_STRUCTURED_FINDINGS,
   classifyUnreadableReviewAnswer,
@@ -162,7 +162,7 @@ describe('validateReviewAnswerObject', () => {
       (_, index) => finding('nit', `src/f${index}.ts`, index + 1, `note ${index}`),
     );
     expect(validateReviewAnswerObject(fail(manyFindings)).ok).toBe(true);
-    expect(validateReviewAnswerObject(fail([finding('nit', 'src/a.ts', 1, 'z'.repeat(MAX_FINDING_SUMMARY_LENGTH))])).ok).toBe(true);
+    expect(validateReviewAnswerObject(fail([finding('nit', 'src/a.ts', 1, 'z'.repeat(MAX_REVIEW_FINDING_SUMMARY_LENGTH))])).ok).toBe(true);
     expect(validateReviewAnswerObject(fail([finding('nit', 'a'.repeat(MAX_FINDING_FILE_LENGTH), null, 'note')])).ok).toBe(true);
   });
 

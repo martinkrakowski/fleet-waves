@@ -6,7 +6,7 @@ import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
 import {
   MAX_REVIEW_REPLY_LENGTH,
   MAX_STRUCTURED_FINDINGS,
-  MAX_FINDING_SUMMARY_LENGTH,
+  MAX_REVIEW_FINDING_SUMMARY_LENGTH,
   containsReviewSecretShape,
   classifyUnreadableReviewAnswer,
   extractSingleTrailingJsonFence,
@@ -1229,7 +1229,7 @@ function boundedFallbackFindings(parsed: ParsedFindingLines): ReviewFindingRecor
       break;
     }
     const summary = finding.summary;
-    if (summary.length > MAX_FINDING_SUMMARY_LENGTH) {
+    if (summary.length > MAX_REVIEW_FINDING_SUMMARY_LENGTH) {
       continue;
     }
     if (isWholeValuePlaceholder(summary) || containsReviewSecretShape(summary)) {
