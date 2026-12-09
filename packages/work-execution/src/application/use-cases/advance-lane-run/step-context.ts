@@ -25,6 +25,7 @@ import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalatio
 import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../../domain/park-escalation.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
@@ -669,6 +670,37 @@ export async function dirtyWorktreeFactOf(
   return headAdvanced === undefined ? undefined : { trackedFilesChanged: bounded.length, headAdvanced };
 }
 
+export type SeatEscalationPrecheck =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: 'prior-not-collected-or-cancelled' | 'missing-seat-plan' | 'escalation-seat-not-in-plan';
+    };
+
+/**
+ * R7b guards that read stored records: the latest attempt must be collected or
+ * cancelled, and the escalation seat must be a fix seat of the frozen plan on
+ * the first attempt. Pure; a refusal keeps the run parked.
+ */
+export function seatEscalationPrecheck(
+  gathered: GatheredLaneRunFacts,
+  escalationSeat: string | null | undefined,
+): SeatEscalationPrecheck {
+  const attempt = gathered.facts.attempt;
+  if (attempt === null || (attempt.phase !== 'collected' && attempt.phase !== 'cancelled')) {
+    return { ok: false, reason: 'prior-not-collected-or-cancelled' };
+  }
+  const planResult = SeatPlan.create(gathered.attemptRecords[0]?.seatPlan);
+  if (!planResult.success || planResult.value === undefined) {
+    return { ok: false, reason: 'missing-seat-plan' };
+  }
+  const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
+  if (!planResult.value.getSeats('fix').some((seat) => seat.id === wanted)) {
+    return { ok: false, reason: 'escalation-seat-not-in-plan' };
+  }
+  return { ok: true };
+}
+
 /**
  * Escalate a parked `fix-no-progress` run into `fixing` (`commit-pending`)
  * once, when the worktree has tracked uncommitted edits (CE1w). Every refusal
@@ -718,6 +750,9 @@ export async function tryEscalatePark(
     if (record.parked?.reason !== 'fix-no-progress') {
       return STAY_PARKED;
     }
+  }
+  if (seatEscalation && !seatEscalationPrecheck(gathered, escalationSeat).ok) {
+    return STAY_PARKED;
   }
   const dirtyWorktree = seatEscalation ? undefined : await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
   // The escalation history is a fresh journal read. The value is untrusted:

@@ -14,6 +14,9 @@
  * be frozen as `['yarn', '<script>']` without ever naming a shell.
  */
 
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
+
 import { AcceptanceSpec, MAX_GATE_COMMANDS } from './value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from './value-objects/AcceptanceSpec.vo.js';
 
@@ -113,6 +116,104 @@ export function invokesPackageScript(argv: readonly string[], script: string): b
 }
 
 /**
+ * The root package-runner scripts a conducted gate already runs through the
+ * CI-parity set (or through the install the gate's host performs before it):
+ * any brief command invoking one of these at root scope is a duplicate.
+ */
+const CI_PARITY_COVERED_ROOT_SCRIPTS: readonly string[] = [
+  'install',
+  'build',
+  'typecheck',
+  'lint',
+  'lint:arch',
+  'sync:check',
+  'test',
+  'test:bin',
+  'test:e2e',
+  'check:model-family-fixtures',
+];
+
+/**
+ * The workspace scripts the parity set already covers for every workspace:
+ * the root build, typecheck, lint and lint:arch run the same checks a
+ * per-workspace invocation would, so a `yarn workspace <pkg> <script>` form
+ * of these is a duplicate too. Workspace `test` is NOT covered: the parity
+ * set runs the full suite, and a targeted workspace test stays.
+ */
+const CI_PARITY_COVERED_WORKSPACE_SCRIPTS: readonly string[] = [
+  'install',
+  'build',
+  'typecheck',
+  'lint',
+  'lint:arch',
+];
+
+/**
+ * Whether one argv is a bare package-runner install: `yarn` or
+ * `corepack yarn` carrying only flags — or nothing at all — which is an
+ * implicit install the gate's host already performed. A `yarn run` /
+ * `corepack yarn run` form is an explicit script runner, never an install.
+ */
+function isBareInstallCommand(argv: readonly string[]): boolean {
+  let runnerIndex = 0;
+  if (argv[0] === 'corepack' && argv[1] === 'yarn') {
+    runnerIndex = 1;
+  }
+  if (argv[runnerIndex] !== 'yarn') {
+    return false;
+  }
+  const rest = argv.slice(runnerIndex + 1);
+  // `run` is an explicit script runner, never an install form: a bare
+  // `yarn run` (or `corepack yarn run`) — with or without flags after it —
+  // stays uncovered, so an uncovered brief command is never dropped here.
+  return rest.length === 0 || rest.every((token) => token.startsWith('-'));
+}
+
+/**
+ * The workspace script one argv invokes through
+ * `yarn workspace <pkg> [run] <script>` (or the `corepack yarn` form), or
+ * `null` when argv is not such a workspace command.
+ */
+function invokedWorkspaceScript(argv: readonly string[]): string | null {
+  let runnerIndex = 0;
+  if (argv[0] === 'corepack' && argv[1] === 'yarn') {
+    runnerIndex = 1;
+  }
+  if (argv[runnerIndex] !== 'yarn' || argv[runnerIndex + 1] !== 'workspace') {
+    return null;
+  }
+  const pkg = argv[runnerIndex + 2];
+  if (pkg === undefined || pkg.startsWith('-')) {
+    return null;
+  }
+  let scriptIndex = runnerIndex + 3;
+  if (argv[scriptIndex] === 'run') {
+    scriptIndex += 1;
+  }
+  return argv[scriptIndex] ?? null;
+}
+
+/**
+ * Whether a brief command is already covered by the CI-parity gate set: it
+ * invokes one of the covered root scripts through any package runner
+ * (`yarn build`, `yarn run build`, `corepack yarn build`, `turbo build`, …),
+ * is a bare install (`yarn`, `corepack yarn --frozen-lockfile`), or invokes
+ * one of the covered scripts per-workspace (`yarn workspace <pkg> build`).
+ * A targeted workspace test command and any custom `node` or script command
+ * are never covered.
+ */
+export function isCoveredByCiParity(argv: readonly string[]): boolean {
+  if (CI_PARITY_COVERED_ROOT_SCRIPTS.some((script) => invokesPackageScript(argv, script))) {
+    return true;
+  }
+  if (isBareInstallCommand(argv)) {
+    return true;
+  }
+  const workspaceScript = invokedWorkspaceScript(argv);
+  return workspaceScript !== null && CI_PARITY_COVERED_WORKSPACE_SCRIPTS.includes(workspaceScript);
+}
+
+/**
  * A test command narrowed by a `--filter` argument (`yarn test --filter=…`,
  * `turbo test --filter=…`, `yarn turbo run test --filter=…`): CI's
  * build-test job always runs the full `turbo test`, so a conducted gate
@@ -155,6 +256,42 @@ export type CiGateParityResult =
     }
   | { readonly ok: false; readonly reason: string };
 
+/**
+ * The keys a hostile input may carry to pollute prototypes. `snapshotPlainData`
+ * deliberately accepts them as own keys (its output objects are
+ * `Object.create(null)` and each key is re-added with `defineProperty`, so the
+ * snapshot itself is safe), which is why the parity gate checks the snapshot
+ * for them itself and refuses closed.
+ */
+const PROTOTYPE_POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * Whether any object reachable in a plain snapshot carries one of the
+ * prototype-polluting keys as an own key. The snapshot is frozen plain data
+ * produced by `snapshotPlainData`, so the walk reads only own enumerable
+ * keys of plain records and dense arrays, bounded by the snapshot's limits.
+ */
+function containsPrototypePollutingKey(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsPrototypePollutingKey);
+  }
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => PROTOTYPE_POLLUTING_KEYS.includes(key))) {
+    return true;
+  }
+  return Object.values(record).some(containsPrototypePollutingKey);
+}
+
+/**
+ * The fixed refusal when the snapshot carries a prototype-polluting key. The
+ * key names are fixed above, so the reason never echoes input text.
+ */
+export const PROTOTYPE_POLLUTING_REASON =
+  'acceptanceSpec input carries a prototype-polluting key (__proto__, constructor or prototype)';
+
 const CHECK_NAME_PREFIX = 'ci-gate ';
 
 /**
@@ -166,10 +303,40 @@ const CHECK_NAME_PREFIX = 'ci-gate ';
  * augmented command, in order, keeping each declared name on its own command
  * and generating distinct `ci-gate <argv>` names for the inserted ones.
  *
- * Pure: `AcceptanceSpec.create` does the validation and never throws.
+ * Pure: the untrusted `input` is read once through `snapshotPlainData`
+ * (with the caller-supplied `isProxy` detector, defaulting to one that
+ * detects nothing for pure callers) and `AcceptanceSpec.create` does the
+ * validation; neither throws.
  */
-export function applyCiGateParity(input: CiGateParityInput): CiGateParityResult {
-  const created = AcceptanceSpec.create(input.acceptanceSpec);
+export function applyCiGateParity(
+  input: CiGateParityInput,
+  isProxy: IsProxy = () => false,
+): CiGateParityResult {
+  // Read the untrusted input ONCE, before touching `acceptanceSpec` or
+  // `acceptanceChecks`: the snapshot deep-copies plain data and refuses any
+  // Proxy, accessor, sparse array, hostile key or bound overflow up front.
+  const snapshot = snapshotPlainData(input, isProxy);
+  if (
+    !snapshot.ok ||
+    typeof snapshot.value !== 'object' ||
+    snapshot.value === null ||
+    Array.isArray(snapshot.value)
+  ) {
+    return {
+      ok: false,
+      reason: snapshot.ok
+        ? 'acceptanceSpec input is not a plain record'
+        : 'acceptanceSpec input is not plain data: ' + snapshot.reason,
+    };
+  }
+  const plain = snapshot.value as CiGateParityInput;
+  // `snapshotPlainData` accepts prototype-polluting keys as own keys (its
+  // output is prototype-free and `defineProperty`-built), so the gate refuses
+  // them here, before any value is read into the spec.
+  if (containsPrototypePollutingKey(snapshot.value)) {
+    return { ok: false, reason: PROTOTYPE_POLLUTING_REASON };
+  }
+  const created = AcceptanceSpec.create(plain.acceptanceSpec);
   if (!created.success || created.value === undefined) {
     return { ok: false, reason: created.error?.message ?? 'acceptanceSpec is invalid' };
   }
@@ -178,7 +345,7 @@ export function applyCiGateParity(input: CiGateParityInput): CiGateParityResult 
   // KF-13a: declared acceptance checks must be non-empty distinct strings
   // naming one check per command, in order. The same rules as the prepare's
   // own validation, applied to the input before any augmentation.
-  const declaredChecks = input.acceptanceChecks;
+  const declaredChecks = plain.acceptanceChecks;
   if (
     declaredChecks !== undefined &&
     (!Array.isArray(declaredChecks) ||
@@ -225,7 +392,11 @@ export function applyCiGateParity(input: CiGateParityInput): CiGateParityResult 
     const command = original[index];
     // A filtered test command is upgraded away: the required full `yarn test`
     // above covers it, and the narrow variant never runs on a conducted gate.
-    if (isFilteredTestCommand(command.argv)) {
+    // A command already covered by the parity set through another runner form
+    // (`yarn run build`, `corepack yarn build`, `turbo build`, a bare
+    // `yarn` install, `yarn workspace <pkg> build`, …) is dropped for the
+    // same reason: it would run the same checks a second time.
+    if (isFilteredTestCommand(command.argv) || isCoveredByCiParity(command.argv)) {
       continue;
     }
     const key = command.argv.join('\u0000');
