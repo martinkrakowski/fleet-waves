@@ -735,6 +735,55 @@ export interface ProviderBudget {
   readonly monthlyUsd: number;
 }
 
+export type OrderingMode = 'off' | 'shadow' | 'live';
+
+/** A per-project ordering weight: an integer from 0 to 100 (`ORDERING_BOUNDS`). */
+export interface OrderingWeightsPolicy {
+  readonly relief?: number;
+  readonly criticalPath?: number;
+  readonly unblocks?: number;
+  readonly cost?: number;
+  readonly age?: number;
+}
+
+export interface OrderingBandsPolicy {
+  readonly reliefStep?: number;
+  readonly criticalPathMinutes?: number;
+  readonly unblocksStep?: number;
+  readonly costMinutes?: number;
+  readonly maxWavesPassedOver?: number;
+}
+
+export interface OrderingThrottlePolicy {
+  readonly slowPassSeconds?: number;
+  readonly gateQueueDepth?: number;
+  readonly maxStartsWhenThrottled?: number;
+}
+
+/** One project's `policy.ordering` entry as written. Absent fields take the defaults in `ordering-policy.ts`. */
+export interface ProjectOrderingPolicy {
+  /** An unknown string is kept as written and resolves to `off`. */
+  readonly mode?: OrderingMode | (string & {});
+  readonly staleAfterMinutes?: number;
+  readonly weights?: OrderingWeightsPolicy;
+  readonly bands?: OrderingBandsPolicy;
+  readonly throttle?: OrderingThrottlePolicy;
+}
+
+/** The `policy.ordering` block as written, keyed by project id. */
+export type OrderingPolicySection = Readonly<Record<string, ProjectOrderingPolicy>>;
+
+/** The effective ordering policy for one project: every field present (`resolveProjectOrderingPolicy`). */
+export interface ResolvedProjectOrderingPolicy {
+  readonly mode: OrderingMode;
+  readonly staleAfterMinutes: number;
+  readonly weights: Readonly<Required<OrderingWeightsPolicy>>;
+  readonly bands: Readonly<Required<OrderingBandsPolicy>>;
+  readonly throttle: Readonly<Required<OrderingThrottlePolicy>>;
+}
+
+export type ResolvedOrderingPolicySection = Readonly<Record<string, ResolvedProjectOrderingPolicy>>;
+
 export interface PolicySection {
   readonly forbiddenRoutes?: readonly ForbiddenRouteRule[];
   /** Absent means no cap anywhere; read it through `providerBudgets`. */
@@ -766,6 +815,8 @@ export interface PolicySection {
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */
   readonly daemon?: MergeDaemonSection;
+  /** Absent means every project is off (`DEFAULT_PROJECT_ORDERING_POLICY`); read it through `resolveProjectOrderingPolicy`. */
+  readonly ordering?: OrderingPolicySection;
 }
 
 /** The v2 `shelf` section with the local provider (D1, default). */
