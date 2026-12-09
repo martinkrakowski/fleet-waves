@@ -27,7 +27,7 @@ const NINE_FILES = [
 ] as const;
 
 describe('gate flake quarantine list', () => {
-  it('is schema version 2 and lists exactly the nine known files, each once', () => {
+  it('is schema version 1 and lists exactly the nine known files, each once', () => {
     expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
     expect([...GATE_FLAKE_QUARANTINE_FILES].sort()).toEqual([...NINE_FILES].sort());
