@@ -41,6 +41,32 @@ function facts(units: readonly unknown[]): unknown {
   return { units };
 }
 
+interface PlannedLaneSpec {
+  readonly id: string;
+  readonly repository?: string;
+  readonly status?: string;
+  readonly tier?: number;
+  readonly ownedPaths?: string[];
+  readonly sharedFiles?: string[];
+  readonly packages?: string[];
+  readonly after?: string[];
+  readonly sources?: { source: string; status: 'read' | 'not-read'; reason?: string }[];
+  [key: string]: unknown;
+}
+
+function lane(spec: PlannedLaneSpec): Record<string, unknown> {
+  return {
+    repository: 'repo-a',
+    status: 'planned',
+    tier: 1,
+    ...spec,
+  };
+}
+
+function factsWithPlannedLanes(units: readonly unknown[], plannedLanes: readonly unknown[]): unknown {
+  return { units, plannedLanes };
+}
+
 function expectRefusal(result: unknown, reason: string, path: string | null): void {
   expect(result).toMatchObject({ ok: false, reason, path });
 }
@@ -243,6 +269,44 @@ describe('buildWorkOrderingGraph', () => {
           { from: 'c', to: 'b', kind: 'exclusive-order' },
         ]),
       );
+    });
+
+    it('keeps a unit not ready with exclusive-order-not-merged when its exclusive-order predecessor is not merged', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', state: 'implementing', exclusiveOrder: [{ lanes: ['a', 'b'] }] }),
+        unit({ id: 'b' }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.units.find((n) => n.id === 'b')).toMatchObject({
+        ready: false,
+        blockers: ['exclusive-order-not-merged'],
+      });
+    });
+
+    it('keeps a unit blocked through a chained exclusive order until the first predecessor is merged', () => {
+      const blocked = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', state: 'implementing', exclusiveOrder: [{ lanes: ['a', 'b', 'c'] }] }),
+        unit({ id: 'b' }),
+        unit({ id: 'c' }),
+      ]), isProxy);
+      if (!blocked.ok) {
+        throw new Error('expected ok');
+      }
+      expect(blocked.graph.units.find((n) => n.id === 'c')).toMatchObject({
+        ready: false,
+        blockers: ['exclusive-order-not-merged'],
+      });
+      const ready = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', state: 'merged', exclusiveOrder: [{ lanes: ['a', 'b', 'c'] }] }),
+        unit({ id: 'b', state: 'merged' }),
+        unit({ id: 'c' }),
+      ]), isProxy);
+      if (!ready.ok) {
+        throw new Error('expected ok');
+      }
+      expect(ready.graph.units.find((n) => n.id === 'c')).toMatchObject({ ready: true, blockers: [] });
     });
   });
 
@@ -459,6 +523,216 @@ describe('buildWorkOrderingGraph', () => {
   });
 
   describe('implementation sensitivity (no constant or identity implementation passes)', () => {
+  describe('planned lanes', () => {
+    it('covers planned lanes as graph nodes with their plan status and tier', () => {
+      const result = buildWorkOrderingGraph(factsWithPlannedLanes(
+        [unit({ id: 'a', state: 'merged' })],
+        [lane({ id: 'lane-1', tier: 2 })],
+      ), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      const planned = result.graph.units.find((n) => n.id === 'lane-1');
+      expect(planned).toMatchObject({ id: 'lane-1', repository: 'repo-a', state: 'planned', tier: 2 });
+      expect(result.graph.units).toHaveLength(2);
+    });
+
+    it('keeps a work order waiting on a planned lane not-ready with after-not-merged', () => {
+      const result = buildWorkOrderingGraph(factsWithPlannedLanes(
+        [unit({ id: 'a', after: ['lane-1'] })],
+        [lane({ id: 'lane-1' })],
+      ), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      const a = result.graph.units.find((n) => n.id === 'a');
+      expect(a).toMatchObject({ ready: false, blockers: ['after-not-merged'] });
+      expect(result.graph.edges).toEqual([{ from: 'a', to: 'lane-1', kind: 'after' }]);
+    });
+
+    it('groups a planned lane with a work order sharing a package key into one serial group', () => {
+      const result = buildWorkOrderingGraph(factsWithPlannedLanes(
+        [unit({ id: 'a', packages: ['packages/core'] })],
+        [lane({ id: 'lane-1', packages: ['packages/core/src'] })],
+      ), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+      expect(result.graph.serialGroups[0]).toMatchObject({ repository: 'repo-a', unitIds: ['a', 'lane-1'] });
+    });
+
+    it('records overlap-unknown for a planned lane without owned paths while still grouping on shared files', () => {
+      const result = buildWorkOrderingGraph(factsWithPlannedLanes(
+        [unit({ id: 'a', sharedFiles: ['docs/plan.md'] })],
+        [lane({ id: 'lane-1', sharedFiles: ['docs/plan.md'] })],
+      ), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.unknownTerms).toContain('overlap-unknown:lane-1');
+      expect(result.graph.serialGroups).toHaveLength(1);
+    });
+
+    it('refuses a cycle through planned-lane after references with the cycle named', () => {
+      const result = buildWorkOrderingGraph(factsWithPlannedLanes(
+        [unit({ id: 'a', after: ['lane-1'] })],
+        [lane({ id: 'lane-1', after: ['a'] })],
+      ), isProxy);
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'cycle-in-records',
+        cycle: 'a -> lane-1 -> a',
+      });
+    });
+
+    it('refuses an unknown planned-lane status and an invalid planned-lane tier', () => {
+      expectRefusal(
+        buildWorkOrderingGraph(factsWithPlannedLanes([], [lane({ id: 'l1', status: 'queued' })]), isProxy),
+        'invalid-input',
+        'plannedLanes[0].status',
+      );
+      expectRefusal(
+        buildWorkOrderingGraph(factsWithPlannedLanes([], [lane({ id: 'l1', tier: 3 })]), isProxy),
+        'invalid-input',
+        'plannedLanes[0].tier',
+      );
+    });
+
+    it('refuses a planned-lane id colliding with a work-order id', () => {
+      expectRefusal(
+        buildWorkOrderingGraph(factsWithPlannedLanes([unit({ id: 'a' })], [lane({ id: 'a' })]), isProxy),
+        'invalid-input',
+        'plannedLanes.id',
+      );
+    });
+
+    it('refuses an extra key and a missing id on a planned lane', () => {
+      expectRefusal(
+        buildWorkOrderingGraph(factsWithPlannedLanes([], [lane({ id: 'l1', extra: 1 })]), isProxy),
+        'invalid-input',
+        'plannedLanes[0].extra',
+      );
+      expectRefusal(
+        buildWorkOrderingGraph(factsWithPlannedLanes([], [{ repository: 'r', status: 'planned', tier: 1 }]), isProxy),
+        'invalid-input',
+        'plannedLanes[0].id',
+      );
+    });
+  });
+
+  describe('H2 overlap index (no pairwise scan)', () => {
+    it('groups units through a bare packages tree key over its child keys', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', packages: ['packages'] }),
+        unit({ id: 'b', packages: ['packages/core'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+    });
+
+    it('fails closed: a unit with an empty ownedPaths list overlaps every owned-path unit of its repository', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', ownedPaths: [] }),
+        unit({ id: 'b', ownedPaths: ['packages/other/src'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+    });
+
+    it('fails closed: a unit with a dot segment in an owned path overlaps every owned-path unit of its repository', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', ownedPaths: ['packages/../core'] }),
+        unit({ id: 'b', ownedPaths: ['packages/other/src'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+    });
+
+    it('does not group two units whose only shared root is a shared append file used only as shared', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', ownedPaths: ['yarn.lock'] }),
+        unit({ id: 'b', ownedPaths: ['yarn.lock'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(0);
+    });
+
+    it('groups units when one side uses the shared root from a non-shared path', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', ownedPaths: ['yarn.lock'] }),
+        unit({ id: 'b', ownedPaths: ['yarn.lock*'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+    });
+
+    it('groups a chain of three units sharing one file into a single serial group', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', sharedFiles: ['docs/plan.md'] }),
+        unit({ id: 'b', sharedFiles: ['docs/plan.md'] }),
+        unit({ id: 'c', sharedFiles: ['docs/plan.md'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.serialGroups).toHaveLength(1);
+      expect(result.graph.serialGroups[0]).toMatchObject({ unitIds: ['a', 'b', 'c'] });
+      expect(result.graph.units.map((n) => n.serialGroupIds)).toEqual([
+        ['serial:repo-a:0'],
+        ['serial:repo-a:0'],
+        ['serial:repo-a:0'],
+      ]);
+    });
+
+    it('serializes a chain of three Tier 2 units sharing one file without creating a cycle', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({ id: 'a', tier: 2, sharedFiles: ['yarn.lock'] }),
+        unit({ id: 'm', tier: 2, sharedFiles: ['yarn.lock'] }),
+        unit({ id: 'z', tier: 2, sharedFiles: ['yarn.lock'] }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      expect(result.graph.edges).toEqual([
+        { from: 'm', to: 'a', kind: 'tier2-shared-file' },
+        { from: 'z', to: 'm', kind: 'tier2-shared-file' },
+      ]);
+      expect(result.graph.units.find((n) => n.id === 'z')).toMatchObject({
+        ready: false,
+        blockers: ['tier2-shared-file-not-merged'],
+      });
+    });
+
+    it('builds one group across many units without overlap pairs staying separate', () => {
+      const shared: unknown[] = [];
+      const separate: unknown[] = [];
+      for (let i = 0; i < 60; i += 1) {
+        const id = `u${String(i).padStart(2, '0')}`;
+        shared.push(unit({ id, sharedFiles: ['docs/plan.md'] }));
+        separate.push(unit({ id, sharedFiles: [`docs/plan-${id}.md`] }));
+      }
+      const grouped = buildWorkOrderingGraph(facts(shared), isProxy);
+      const ungrouped = buildWorkOrderingGraph(facts(separate), isProxy);
+      if (!grouped.ok || !ungrouped.ok) {
+        throw new Error('expected ok');
+      }
+      expect(grouped.graph.serialGroups).toHaveLength(1);
+      expect(grouped.graph.serialGroups[0]?.unitIds).toHaveLength(60);
+      expect(ungrouped.graph.serialGroups).toHaveLength(0);
+    });
+  });
+
     it('distinguishes merged from unmerged targets rather than always-ready or never-ready', () => {
       const ready = buildWorkOrderingGraph(facts([
         unit({ id: 'base', state: 'merged' }),

@@ -1,21 +1,25 @@
 /**
  * WO1: pure domain module for automatic work ordering (work-board plan,
  * ordering section). It validates untrusted ordering facts once through
- * `snapshotPlainData`, builds the dependency and overlap graph over queued,
- * held and planned units, evaluates the hard constraints and refuses cycles.
+ * `snapshotPlainData`, builds the dependency and overlap graph over work-order
+ * units (queued, held, and every other `WorkOrderStateValue`) and over planned
+ * lanes (the plan sidecar's own records, `status: 'planned' | 'deferred' |
+ * 'dropped'`), evaluates the hard constraints and refuses cycles.
  *
  * Hard constraints:
  * - H1 (dependencies and prerequisites): `after` targets, `exclusiveOrder`
  *   predecessors and registered `prerequisiteWorkOrderIds` must be merged
  *   before a unit is ready; an unresolved reference keeps the unit not ready
- *   with an explicit blocker code.
+ *   with an explicit blocker code. Exclusive-order predecessors wait too: a
+ *   unit whose exclusive-order predecessor is unmerged is never returned
+ *   ready.
  * - H2 (path, shared-file and package-key overlap): two units in the same
  *   repository whose owned paths, shared files or package keys overlap form a
  *   deterministic serial group; serial exclusion, never a precedence edge.
  * - H3 (Tier 2 shared-file merge-to-merge serialization): two Tier 2 units in
- *   the same repository sharing an exact file add a strict dependency edge so
- *   the successor (greater id) is not ready until the predecessor (lesser id)
- *   is `merged` — not merely inactive or in flight.
+ *   the same repository sharing an exact file add a strict dependency chain so
+ *   the successor (greater id) is not ready until its predecessor is `merged`
+ *   — not merely inactive or in flight.
  *
  * Pure: no model calls, no clock, no I/O, never throws. Every failure path
  * returns a typed refusal; untrusted input is read exactly once through
@@ -26,29 +30,36 @@
  * Cost bounds: one bounded snapshot pass over the input (`O(own keys)` per
  * object: one `for...in` walk bounded by `maxKeys` plus one `Reflect.ownKeys`
  * enumeration inside `snapshotPlainData`), strict validation over the frozen
- * snapshot, `O(U + E)` graph construction and an iterative (explicit-stack)
- * DFS over at most `MAX_ORDERING_UNITS` nodes and `MAX_ORDERING_EDGES` edges.
- * H2 pair checks are `O(U^2)` bounded overlap calls over at most
- * `MAX_ORDERING_UNITS` units, each call linear in the pair's own paths.
+ * snapshot, then `O(U + E)` graph construction and an iterative (explicit
+ * stack) DFS over at most `MAX_ORDERING_UNITS` nodes and `MAX_ORDERING_EDGES`
+ * edges. H2 never scans unit pairs: overlaps are found through per-repository
+ * term indexes — exact shared-file buckets, package-key buckets with bare-tree
+ * (`packages` / `apps`) expansion, and an owned-root prefix trie with
+ * shared-append exemption — so construction stays linear in the number of
+ * units and overlap terms, not quadratic in units.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits, type PlainDataRefusalReason } from '@fleet/shared';
 import {
-  laneRunOwnedPathsOverlap,
-  laneRunPackagesOverlap,
+  isSharedAppendPath,
+  laneRunOwnedPathHasDotSegment,
+  laneRunOwnedRoots,
+  laneRunPackageKeys,
 } from './lane-run-packages.js';
+import { PLANNED_LANE_STATUSES, PLANNED_LANE_TIERS } from './lane-plan-records.js';
+import type { PlannedLaneStatus, PlannedLaneTier } from './lane-plan-records.js';
 import { WORK_ORDER_STATES } from './value-objects/WorkOrderState.vo.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
 
 // --- Bounds ---------------------------------------------------------------
 
-/** At most this many units in one ordering graph. */
+/** At most this many units (work orders plus planned lanes) in one ordering graph. */
 export const MAX_ORDERING_UNITS = 500;
 
 /** At most this many dependency edges (H1 plus H3) in one ordering graph. */
 export const MAX_ORDERING_EDGES = 5_000;
 
-/** Longest unit or repository id this unit reads. */
+/** Longest unit, repository or lane id this unit reads. */
 const MAX_ORDERING_ID_LENGTH = 200;
 
 /** Longest owned path, shared file, package or source name this unit reads. */
@@ -70,14 +81,14 @@ export const WORK_ORDERING_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 
 // --- Input facts ----------------------------------------------------------
 
-/** One source reading attached to a unit (same shape as a board source reading). */
+/** One source reading attached to a unit or planned lane. */
 export interface WorkOrderingSourceReading {
   readonly source: string;
   readonly status: 'read' | 'not-read';
   readonly reason?: string | null;
 }
 
-/** One unit's declared ordering facts, exactly as an untrusted caller may send them. */
+/** One work-order unit's declared ordering facts, exactly as an untrusted caller may send them. */
 export interface WorkOrderingUnitInput {
   readonly id: string;
   readonly repository: string;
@@ -87,7 +98,7 @@ export interface WorkOrderingUnitInput {
   readonly ownedPaths?: readonly string[];
   readonly sharedFiles?: readonly string[];
   readonly packages?: readonly string[];
-  /** Ids of other units in the same facts this unit waits on. */
+  /** Ids of other units or planned lanes in the same facts this unit waits on. */
   readonly after?: readonly string[];
   /** Serial orders: each entry orders its lanes; lane k waits on lane k-1. */
   readonly exclusiveOrder?: readonly { readonly lanes: readonly string[] }[];
@@ -95,9 +106,30 @@ export interface WorkOrderingUnitInput {
   readonly sources?: readonly WorkOrderingSourceReading[];
 }
 
+/**
+ * One planned lane's declared ordering facts (plan sidecar §3.2): a lane that
+ * is not yet a work order, named by its plan status instead of a
+ * `WorkOrderStateValue`. A planned lane is never `merged`, so anything waiting
+ * on it stays not ready, and it participates in `after` edges, overlap serial
+ * groups and cycle refusal exactly like a unit.
+ */
+export interface WorkOrderingPlannedLaneInput {
+  readonly id: string;
+  readonly repository: string;
+  readonly status: PlannedLaneStatus;
+  readonly tier: PlannedLaneTier;
+  /** Planned lanes carry no owned paths yet: their overlap coverage is unknown. */
+  readonly ownedPaths?: readonly string[];
+  readonly sharedFiles?: readonly string[];
+  readonly packages?: readonly string[];
+  readonly after?: readonly string[];
+  readonly sources?: readonly WorkOrderingSourceReading[];
+}
+
 /** The validated, frozen ordering facts: every field present and typed. */
 export interface WorkOrderingFacts {
   readonly units: readonly WorkOrderingUnitInput[];
+  readonly plannedLanes: readonly WorkOrderingPlannedLaneInput[];
 }
 
 // --- Graph ----------------------------------------------------------------
@@ -126,11 +158,14 @@ export interface WorkOrderingSerialGroup {
   readonly unitIds: readonly string[];
 }
 
-/** One evaluated unit in the built graph. */
+/** A node's state: a work-order state, or a planned lane's plan status. */
+export type WorkOrderingUnitState = WorkOrderStateValue | PlannedLaneStatus;
+
+/** One evaluated unit or planned lane in the built graph. */
 export interface WorkOrderingUnitNode {
   readonly id: string;
   readonly repository: string;
-  readonly state: WorkOrderStateValue;
+  readonly state: WorkOrderingUnitState;
   readonly tier: 0 | 1 | 2;
   /** True when no H1 or H3 blocker stands; false also when unknown. */
   readonly ready: boolean;
@@ -149,7 +184,8 @@ export interface WorkOrderingGraph {
   /**
    * Every term this unit could not evaluate: `source-not-read:<source>` for an
    * unreadable source and `overlap-unknown:<unitId>` for a unit whose
-   * `ownedPaths` are absent. Never an unreadable source read as clear or zero.
+   * `ownedPaths` are absent in a repository with more than one node. Never an
+   * unreadable source read as clear or zero.
    */
   readonly unknownTerms: readonly string[];
 }
@@ -209,9 +245,13 @@ const UNIT_KEYS: readonly string[] = [
   'id', 'repository', 'state', 'tier', 'ownedPaths', 'sharedFiles', 'packages',
   'after', 'exclusiveOrder', 'prerequisiteWorkOrderIds', 'sources',
 ];
+const PLANNED_LANE_KEYS: readonly string[] = [
+  'id', 'repository', 'status', 'tier', 'ownedPaths', 'sharedFiles', 'packages',
+  'after', 'sources',
+];
 const EXCLUSIVE_KEYS: readonly string[] = ['lanes'];
 const SOURCE_KEYS: readonly string[] = ['source', 'status', 'reason'];
-const ROOT_KEYS: readonly string[] = ['units'];
+const ROOT_KEYS: readonly string[] = ['units', 'plannedLanes'];
 
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
@@ -223,6 +263,8 @@ function hasControlCharacter(value: string): boolean {
 }
 
 const ORDERING_STATES: readonly string[] = WORK_ORDER_STATES;
+const LANE_STATUSES: readonly string[] = PLANNED_LANE_STATUSES;
+const LANE_TIERS: readonly number[] = PLANNED_LANE_TIERS;
 
 interface ValidationFailure {
   readonly ok: false;
@@ -293,7 +335,7 @@ function readStringArray(
   return { ok: true, value: out };
 }
 
-function readTier(record: Record<string, unknown>, path: string): { ok: true; value: 0 | 1 | 2 } | ValidationFailure {
+function readTierField(record: Record<string, unknown>, path: string): { ok: true; value: 0 | 1 | 2 } | ValidationFailure {
   const value = record.tier;
   if (typeof value !== 'number' || !Number.isInteger(value) || (value !== 0 && value !== 1 && value !== 2)) {
     return invalid(`${path}.tier`);
@@ -309,6 +351,94 @@ function readState(record: Record<string, unknown>, path: string): { ok: true; v
   return { ok: true, value: value as WorkOrderStateValue };
 }
 
+function readStatus(record: Record<string, unknown>, path: string): { ok: true; value: PlannedLaneStatus } | ValidationFailure {
+  const value = record.status;
+  if (!isString(value) || !LANE_STATUSES.includes(value)) {
+    return invalid(`${path}.status`);
+  }
+  return { ok: true, value: value as PlannedLaneStatus };
+}
+
+/** The overlap and dependency fields shared by units and planned lanes. */
+interface CommonFields {
+  readonly ownedPaths: string[] | undefined;
+  readonly sharedFiles: string[] | undefined;
+  readonly packages: string[] | undefined;
+  readonly after: string[] | undefined;
+  readonly sources: WorkOrderingSourceReading[] | undefined;
+}
+
+function readCommonFields(record: Record<string, unknown>, path: string): { ok: true; value: CommonFields } | ValidationFailure {
+  const ownedPaths = record.ownedPaths === undefined
+    ? undefined
+    : readStringArray(record, 'ownedPaths', path, MAX_ORDERING_TERM_LENGTH);
+  if (ownedPaths !== undefined && !ownedPaths.ok) {
+    return ownedPaths;
+  }
+  const sharedFiles = record.sharedFiles === undefined
+    ? undefined
+    : readStringArray(record, 'sharedFiles', path, MAX_ORDERING_TERM_LENGTH);
+  if (sharedFiles !== undefined && !sharedFiles.ok) {
+    return sharedFiles;
+  }
+  const packages = record.packages === undefined
+    ? undefined
+    : readStringArray(record, 'packages', path, MAX_ORDERING_TERM_LENGTH);
+  if (packages !== undefined && !packages.ok) {
+    return packages;
+  }
+  const after = record.after === undefined ? undefined : readStringArray(record, 'after', path, MAX_ORDERING_ID_LENGTH);
+  if (after !== undefined && !after.ok) {
+    return after;
+  }
+  let sources: WorkOrderingSourceReading[] | undefined;
+  if (record.sources !== undefined) {
+    const rawSources = record.sources;
+    if (!Array.isArray(rawSources)) {
+      return invalid(`${path}.sources`);
+    }
+    sources = [];
+    for (let sourceIndex = 0; sourceIndex < rawSources.length; sourceIndex += 1) {
+      const sourcePath = `${path}.sources[${sourceIndex}]`;
+      const source = rawSources[sourceIndex] as unknown;
+      if (!isPlainObject(source)) {
+        return invalid(sourcePath);
+      }
+      const sourceKeys = checkKeys(source, SOURCE_KEYS, sourcePath);
+      if (sourceKeys !== null) {
+        return sourceKeys;
+      }
+      const name = readString(source, 'source', sourcePath, MAX_ORDERING_TERM_LENGTH);
+      if (!name.ok) {
+        return name;
+      }
+      const status = source.status;
+      if (status !== 'read' && status !== 'not-read') {
+        return invalid(`${sourcePath}.status`);
+      }
+      const reason = source.reason;
+      if (reason !== undefined && reason !== null && !isString(reason)) {
+        return invalid(`${sourcePath}.reason`);
+      }
+      sources.push({
+        source: name.value,
+        status,
+        ...(reason === undefined ? {} : { reason }),
+      });
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      ownedPaths: ownedPaths === undefined ? undefined : ownedPaths.value,
+      sharedFiles: sharedFiles === undefined ? undefined : sharedFiles.value,
+      packages: packages === undefined ? undefined : packages.value,
+      after: after === undefined ? undefined : after.value,
+      sources,
+    },
+  };
+}
+
 function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: WorkOrderingFacts } | ValidationFailure {
   const rootKeys = checkKeys(snapshot, ROOT_KEYS, '');
   if (rootKeys !== null) {
@@ -317,6 +447,10 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
   const rawUnits = snapshot.units;
   if (!Array.isArray(rawUnits)) {
     return invalid('units');
+  }
+  const rawPlanned = snapshot.plannedLanes === undefined ? [] : snapshot.plannedLanes;
+  if (!Array.isArray(rawPlanned)) {
+    return invalid('plannedLanes');
   }
   // Size over `MAX_ORDERING_UNITS` is the caller's `input-too-large` refusal,
   // not a shape failure; here only well-formedness is checked.
@@ -343,37 +477,13 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     if (!state.ok) {
       return state;
     }
-    const tier = readTier(unit, path);
+    const tier = readTierField(unit, path);
     if (!tier.ok) {
       return tier;
     }
-    const ownedPaths = unit.ownedPaths === undefined
-      ? undefined
-      : readStringArray(unit, 'ownedPaths', path, MAX_ORDERING_TERM_LENGTH);
-    if (ownedPaths !== undefined && !ownedPaths.ok) {
-      return ownedPaths;
-    }
-    const sharedFiles = unit.sharedFiles === undefined
-      ? undefined
-      : readStringArray(unit, 'sharedFiles', path, MAX_ORDERING_TERM_LENGTH);
-    if (sharedFiles !== undefined && !sharedFiles.ok) {
-      return sharedFiles;
-    }
-    const packages = unit.packages === undefined
-      ? undefined
-      : readStringArray(unit, 'packages', path, MAX_ORDERING_TERM_LENGTH);
-    if (packages !== undefined && !packages.ok) {
-      return packages;
-    }
-    const after = unit.after === undefined ? undefined : readStringArray(unit, 'after', path, MAX_ORDERING_ID_LENGTH);
-    if (after !== undefined && !after.ok) {
-      return after;
-    }
-    const prerequisite = unit.prerequisiteWorkOrderIds === undefined
-      ? undefined
-      : readStringArray(unit, 'prerequisiteWorkOrderIds', path, MAX_ORDERING_ID_LENGTH);
-    if (prerequisite !== undefined && !prerequisite.ok) {
-      return prerequisite;
+    const common = readCommonFields(unit, path);
+    if (!common.ok) {
+      return common;
     }
     let exclusiveOrder: { lanes: string[] }[] | undefined;
     if (unit.exclusiveOrder !== undefined) {
@@ -399,58 +509,71 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
         exclusiveOrder.push({ lanes: lanes.value });
       }
     }
-    let sources: WorkOrderingSourceReading[] | undefined;
-    if (unit.sources !== undefined) {
-      const rawSources = unit.sources;
-      if (!Array.isArray(rawSources)) {
-        return invalid(`${path}.sources`);
-      }
-      sources = [];
-      for (let sourceIndex = 0; sourceIndex < rawSources.length; sourceIndex += 1) {
-        const sourcePath = `${path}.sources[${sourceIndex}]`;
-        const source = rawSources[sourceIndex] as unknown;
-        if (!isPlainObject(source)) {
-          return invalid(sourcePath);
-        }
-        const sourceKeys = checkKeys(source, SOURCE_KEYS, sourcePath);
-        if (sourceKeys !== null) {
-          return sourceKeys;
-        }
-        const name = readString(source, 'source', sourcePath, MAX_ORDERING_TERM_LENGTH);
-        if (!name.ok) {
-          return name;
-        }
-        const status = source.status;
-        if (status !== 'read' && status !== 'not-read') {
-          return invalid(`${sourcePath}.status`);
-        }
-        const reason = source.reason;
-        if (reason !== undefined && reason !== null && !isString(reason)) {
-          return invalid(`${sourcePath}.reason`);
-        }
-        sources.push({
-          source: name.value,
-          status,
-          ...(reason === undefined ? {} : { reason }),
-        });
-      }
+    const prerequisite = unit.prerequisiteWorkOrderIds === undefined
+      ? undefined
+      : readStringArray(unit, 'prerequisiteWorkOrderIds', path, MAX_ORDERING_ID_LENGTH);
+    if (prerequisite !== undefined && !prerequisite.ok) {
+      return prerequisite;
     }
     units.push({
       id: id.value,
       repository: repository.value,
       state: state.value,
       tier: tier.value,
-      ...(ownedPaths === undefined ? {} : { ownedPaths: ownedPaths.value }),
-      ...(sharedFiles === undefined ? {} : { sharedFiles: sharedFiles.value }),
-      ...(packages === undefined ? {} : { packages: packages.value }),
-      ...(after === undefined ? {} : { after: after.value }),
+      ...(common.value.ownedPaths === undefined ? {} : { ownedPaths: common.value.ownedPaths }),
+      ...(common.value.sharedFiles === undefined ? {} : { sharedFiles: common.value.sharedFiles }),
+      ...(common.value.packages === undefined ? {} : { packages: common.value.packages }),
+      ...(common.value.after === undefined ? {} : { after: common.value.after }),
       ...(exclusiveOrder === undefined ? {} : { exclusiveOrder }),
       ...(prerequisite === undefined ? {} : { prerequisiteWorkOrderIds: prerequisite.value }),
-      ...(sources === undefined ? {} : { sources }),
+      ...(common.value.sources === undefined ? {} : { sources: common.value.sources }),
     });
   }
-  // Each id appears at most once: a duplicate id would silently merge two
-  // units' edges and readiness.
+  const plannedLanes: WorkOrderingPlannedLaneInput[] = [];
+  for (let index = 0; index < rawPlanned.length; index += 1) {
+    const lane = rawPlanned[index] as unknown;
+    const path = `plannedLanes[${index}]`;
+    if (!isPlainObject(lane)) {
+      return invalid(path);
+    }
+    const keyFailure = checkKeys(lane, PLANNED_LANE_KEYS, path);
+    if (keyFailure !== null) {
+      return keyFailure;
+    }
+    const id = readString(lane, 'id', path, MAX_ORDERING_ID_LENGTH);
+    if (!id.ok) {
+      return id;
+    }
+    const repository = readString(lane, 'repository', path, MAX_ORDERING_ID_LENGTH);
+    if (!repository.ok) {
+      return repository;
+    }
+    const status = readStatus(lane, path);
+    if (!status.ok) {
+      return status;
+    }
+    const rawTier = lane.tier;
+    if (typeof rawTier !== 'number' || !Number.isInteger(rawTier) || !LANE_TIERS.includes(rawTier)) {
+      return invalid(`${path}.tier`);
+    }
+    const common = readCommonFields(lane, path);
+    if (!common.ok) {
+      return common;
+    }
+    plannedLanes.push({
+      id: id.value,
+      repository: repository.value,
+      status: status.value,
+      tier: rawTier as PlannedLaneTier,
+      ...(common.value.ownedPaths === undefined ? {} : { ownedPaths: common.value.ownedPaths }),
+      ...(common.value.sharedFiles === undefined ? {} : { sharedFiles: common.value.sharedFiles }),
+      ...(common.value.packages === undefined ? {} : { packages: common.value.packages }),
+      ...(common.value.after === undefined ? {} : { after: common.value.after }),
+      ...(common.value.sources === undefined ? {} : { sources: common.value.sources }),
+    });
+  }
+  // Each id appears at most once across units and planned lanes: a duplicate
+  // id would silently merge two nodes' edges and readiness.
   const seen = new Set<string>();
   for (const unit of units) {
     if (seen.has(unit.id)) {
@@ -458,7 +581,13 @@ function validateFacts(snapshot: Record<string, unknown>): { ok: true; facts: Wo
     }
     seen.add(unit.id);
   }
-  return { ok: true, facts: { units } };
+  for (const lane of plannedLanes) {
+    if (seen.has(lane.id)) {
+      return invalid('plannedLanes.id');
+    }
+    seen.add(lane.id);
+  }
+  return { ok: true, facts: { units, plannedLanes } };
 }
 
 // --- Graph construction ---------------------------------------------------
@@ -476,18 +605,22 @@ interface DfsFrame {
 /** Adds an edge, refusing (false) when the cap is exceeded. */
 class EdgeCollector {
   readonly edges: WorkOrderingEdge[] = [];
-  readonly bySource = new Map<string, string[]>();
+  /** Outgoing edges per source, insertion order, deduplicated. */
+  readonly bySource = new Map<string, WorkOrderingEdge[]>();
 
   add(from: string, to: string, kind: WorkOrderingEdgeKind): boolean {
     if (this.edges.length >= MAX_ORDERING_EDGES) {
       return false;
     }
-    this.edges.push({ from, to, kind });
     const list = this.bySource.get(from);
+    if (list !== undefined && list.some((edge) => edge.kind === kind && edge.to === to)) {
+      return true;
+    }
+    this.edges.push({ from, to, kind });
     if (list === undefined) {
-      this.bySource.set(from, [to]);
-    } else if (!list.includes(to)) {
-      list.push(to);
+      this.bySource.set(from, [{ from, to, kind }]);
+    } else {
+      list.push({ from, to, kind });
     }
     return true;
   }
@@ -497,40 +630,90 @@ function sortedUnique(values: readonly string[]): string[] {
   return [...new Set(values)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/** One node in the combined graph: a work order or a planned lane. */
+interface OrderingNode {
+  readonly id: string;
+  readonly repository: string;
+  readonly state: WorkOrderingUnitState;
+  readonly tier: 0 | 1 | 2;
+  readonly ownedPaths: readonly string[] | undefined;
+  readonly sharedFiles: readonly string[];
+  readonly packages: readonly string[] | undefined;
+  readonly after: readonly string[];
+  readonly exclusiveOrder: readonly { readonly lanes: readonly string[] }[];
+  readonly prerequisite: readonly string[];
+  readonly sources: readonly WorkOrderingSourceReading[];
+}
+
+function toOrderingNode(unit: WorkOrderingUnitInput): OrderingNode {
+  return {
+    id: unit.id,
+    repository: unit.repository,
+    state: unit.state,
+    tier: unit.tier,
+    ownedPaths: unit.ownedPaths,
+    sharedFiles: unit.sharedFiles ?? [],
+    packages: unit.packages,
+    after: unit.after ?? [],
+    exclusiveOrder: unit.exclusiveOrder ?? [],
+    prerequisite: unit.prerequisiteWorkOrderIds ?? [],
+    sources: unit.sources ?? [],
+  };
+}
+
+function toOrderingNodeFromLane(lane: WorkOrderingPlannedLaneInput): OrderingNode {
+  return {
+    id: lane.id,
+    repository: lane.repository,
+    state: lane.status,
+    tier: lane.tier,
+    ownedPaths: lane.ownedPaths,
+    sharedFiles: lane.sharedFiles ?? [],
+    packages: lane.packages,
+    after: lane.after ?? [],
+    exclusiveOrder: [],
+    prerequisite: [],
+    sources: lane.sources ?? [],
+  };
+}
+
+/** Separator for composite index keys; unit ids never contain it. */
+const KEY_SEPARATOR = '\u0000';
+
 /**
  * Builds the ordering graph from already-validated, snapshotted facts.
  * Returns a refusal when the edge cap is exceeded or a cycle is found.
  */
 function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
-  const units = facts.units;
-  const byId = new Map<string, WorkOrderingUnitInput>();
-  for (const unit of units) {
-    byId.set(unit.id, unit);
+  const nodes = [
+    ...facts.units.map(toOrderingNode),
+    ...facts.plannedLanes.map(toOrderingNodeFromLane),
+  ];
+  const byId = new Map<string, OrderingNode>();
+  for (const node of nodes) {
+    byId.set(node.id, node);
   }
-  const idsSorted = units.map((unit) => unit.id).sort((a, b) => (a < b ? -1 : 1));
+  const idsSorted = nodes.map((node) => node.id).sort((a, b) => (a < b ? -1 : 1));
 
   // --- H1 edges ---
   const collector = new EdgeCollector();
   for (const id of idsSorted) {
-    const unit = byId.get(id) as WorkOrderingUnitInput;
-    const after = unit.after ?? [];
-    for (const target of after) {
+    const node = byId.get(id) as OrderingNode;
+    for (const target of node.after) {
       if (byId.has(target)) {
         if (!collector.add(id, target, 'after')) {
           return tooManyEdges();
         }
       }
     }
-    const prerequisite = unit.prerequisiteWorkOrderIds ?? [];
-    for (const target of prerequisite) {
+    for (const target of node.prerequisite) {
       if (byId.has(target)) {
         if (!collector.add(id, target, 'prerequisite')) {
           return tooManyEdges();
         }
       }
     }
-    const exclusiveOrder = unit.exclusiveOrder ?? [];
-    for (const entry of exclusiveOrder) {
+    for (const entry of node.exclusiveOrder) {
       const lanes = entry.lanes;
       for (let k = 1; k < lanes.length; k += 1) {
         const from = lanes[k] as string;
@@ -544,9 +727,7 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
     }
   }
 
-  // --- H2 serial groups (overlap, same repository) ---
-  const serialGroups: WorkOrderingSerialGroup[] = [];
-  const groupIdsByUnit = new Map<string, string[]>();
+  // --- H2 serial groups (overlap, same repository), O(U + E) via term indexes ---
   // Union-find over overlap pairs; groups later named deterministically.
   const parent = new Map<string, string>();
   const find = (node: string): string => {
@@ -572,84 +753,291 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
       parent.set(ra < rb ? ra : rb, ra < rb ? rb : ra);
     }
   };
-  let overlapUnknown = false;
-  for (let i = 0; i < idsSorted.length; i += 1) {
-    const left = byId.get(idsSorted[i] as string) as WorkOrderingUnitInput;
-    for (let j = i + 1; j < idsSorted.length; j += 1) {
-      const right = byId.get(idsSorted[j] as string) as WorkOrderingUnitInput;
-      if (left.repository !== right.repository) {
-        continue;
-      }
-      const filesOverlap = (left.sharedFiles ?? []).some((file) => (right.sharedFiles ?? []).includes(file));
-      const packagesOverlap = left.packages !== undefined && right.packages !== undefined && laneRunPackagesOverlap(
-        { repository: left.repository, ownedPaths: left.packages },
-        { repository: right.repository, ownedPaths: right.packages },
-      );
-      let ownedOverlap = false;
-      if (left.ownedPaths === undefined || right.ownedPaths === undefined) {
-        overlapUnknown = true;
-      } else {
-        ownedOverlap = laneRunOwnedPathsOverlap(
-          { repository: left.repository, ownedPaths: left.ownedPaths },
-          { repository: right.repository, ownedPaths: right.ownedPaths },
-        );
-      }
-      if (filesOverlap || packagesOverlap || ownedOverlap) {
-        union(left.id, right.id);
-      }
+  const chainUnion = (ids: readonly string[]): void => {
+    for (let k = 1; k < ids.length; k += 1) {
+      union(ids[k - 1] as string, ids[k] as string);
     }
-  }
-  const membersByRoot = new Map<string, string[]>();
+  };
+
+  // R1: exact shared-file overlap — one bucket per (repository, file).
+  const fileBuckets = new Map<string, string[]>();
   for (const id of idsSorted) {
-    const root = find(id);
-    const members = membersByRoot.get(root);
-    if (members === undefined) {
-      membersByRoot.set(root, [id]);
-    } else {
-      members.push(id);
+    const node = byId.get(id) as OrderingNode;
+    for (const file of node.sharedFiles) {
+      const key = `${node.repository}${KEY_SEPARATOR}${file}`;
+      const bucket = fileBuckets.get(key);
+      if (bucket === undefined) {
+        fileBuckets.set(key, [id]);
+      } else {
+        bucket.push(id);
+      }
     }
   }
-  // Groups hold at least two units (a single unit is never serialized against
-  // itself), named `serial:<repository>:<index>` in ascending unit-id order.
-  const groupRoots = [...membersByRoot.entries()]
-    .filter(([, members]) => members.length >= 2)
-    .map(([root, members]) => ({ root, members }))
-    .sort((a, b) => (a.members[0] as string < (b.members[0] as string) ? -1 : 1));
-  for (let index = 0; index < groupRoots.length; index += 1) {
-    const group = groupRoots[index] as { root: string; members: string[] };
-    const repository = (byId.get(group.members[0] as string) as WorkOrderingUnitInput).repository;
-    const groupId = `serial:${repository}:${index}`;
-    serialGroups.push({ id: groupId, repository, unitIds: [...group.members] });
-    for (const member of group.members) {
-      const ids = groupIdsByUnit.get(member);
-      if (ids === undefined) {
-        groupIdsByUnit.set(member, [groupId]);
+  for (const ids of fileBuckets.values()) {
+    if (ids.length >= 2) {
+      chainUnion(ids);
+    }
+  }
+
+  // R2: package-key overlap over the declared `packages` (both sides must
+  // declare packages): one bucket per (repository, key), with a bare
+  // `packages` / `apps` tree key overlapping its own child keys.
+  const packageKeyBuckets = new Map<string, string[]>();
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
+    if (node.packages === undefined) {
+      continue;
+    }
+    for (const key of laneRunPackageKeys(node.packages)) {
+      const composite = `${node.repository}${KEY_SEPARATOR}${key}`;
+      const bucket = packageKeyBuckets.get(composite);
+      if (bucket === undefined) {
+        packageKeyBuckets.set(composite, [id]);
       } else {
-        ids.push(groupId);
+        bucket.push(id);
+      }
+    }
+  }
+  for (const ids of packageKeyBuckets.values()) {
+    chainUnion(ids);
+  }
+  for (const [composite, ids] of packageKeyBuckets) {
+    const [repository, key] = composite.split(KEY_SEPARATOR) as [string, string];
+    if (key !== 'packages' && key !== 'apps') {
+      continue;
+    }
+    const bare = ids[0] as string;
+    for (const [childComposite, childIds] of packageKeyBuckets) {
+      if (childComposite.startsWith(`${repository}${KEY_SEPARATOR}${key}/`)) {
+        union(bare, childIds[0] as string);
       }
     }
   }
 
-  // --- H3 Tier 2 shared-file merge-to-merge edges ---
-  for (let i = 0; i < idsSorted.length; i += 1) {
-    const left = byId.get(idsSorted[i] as string) as WorkOrderingUnitInput;
-    if (left.tier !== 2 || (left.sharedFiles ?? []).length === 0) {
+  // R3: owned-path overlap, per repository, over the `laneRunOwnedPathsOverlap`
+  // relation classified per node so no pair scan is needed:
+  // - a node whose owned paths carry a `.` or `..` segment, or a node with no
+  //   usable root and no package key, overlaps (fails closed) every
+  //   owned-path-bearing node of the repository: all of them union through a
+  //   per-repository anchor;
+  // - nodes with usable roots (A) overlap through a prefix trie of their roots
+  //   (ancestor or equal, with the shared-append exemption at equal roots);
+  // - nodes without roots but with package keys (B) overlap A and B nodes
+  //   through the same package-key buckets, never A through A.
+  const byRepository = new Map<string, OrderingNode[]>();
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
+    const members = byRepository.get(node.repository);
+    if (members === undefined) {
+      byRepository.set(node.repository, [node]);
+    } else {
+      members.push(node);
+    }
+  }
+  /** Repositories with more than one node where some node names no owned paths. */
+  const reposWithUnknownOverlap = new Set<string>();
+  interface OwnedKeyBucket { readonly a: string[]; readonly b: string[] }
+  for (const [repository, members] of byRepository) {
+    if (members.length < 2) {
       continue;
     }
-    for (let j = i + 1; j < idsSorted.length; j += 1) {
-      const right = byId.get(idsSorted[j] as string) as WorkOrderingUnitInput;
-      if (right.tier !== 2 || left.repository !== right.repository) {
+    const dotOrClosed: OrderingNode[] = [];
+    const withRoots: OrderingNode[] = [];
+    const keyOnly: OrderingNode[] = [];
+    let anyWithoutOwnedPaths = false;
+    for (const node of members) {
+      if (node.ownedPaths === undefined) {
+        anyWithoutOwnedPaths = true;
         continue;
       }
-      const shared = (left.sharedFiles ?? []).some((file) => (right.sharedFiles ?? []).includes(file));
-      if (!shared) {
+      if (node.ownedPaths.some(laneRunOwnedPathHasDotSegment)) {
+        dotOrClosed.push(node);
         continue;
       }
-      // Deterministic direction: the lesser id merges first; the successor
-      // (greater id) is not ready until the predecessor is `merged`.
-      const predecessor = left.id < right.id ? left.id : right.id;
-      const successor = left.id < right.id ? right.id : left.id;
-      if (!collector.add(successor, predecessor, 'tier2-shared-file')) {
+      if (laneRunOwnedRoots(node.ownedPaths).length > 0) {
+        withRoots.push(node);
+      } else if (laneRunPackageKeys(node.ownedPaths).length > 0) {
+        keyOnly.push(node);
+      } else {
+        dotOrClosed.push(node);
+      }
+    }
+    if (anyWithoutOwnedPaths) {
+      reposWithUnknownOverlap.add(repository);
+    }
+    if (dotOrClosed.length > 0) {
+      // Fails closed against every owned-path-bearing node of the repository.
+      const anchor = `${KEY_SEPARATOR}anchor${KEY_SEPARATOR}${repository}`;
+      parent.set(anchor, anchor);
+      for (const node of members) {
+        if (node.ownedPaths !== undefined) {
+          union(anchor, node.id);
+        }
+      }
+      continue;
+    }
+    if (withRoots.length > 0) {
+      // Prefix trie over owned roots; a terminal node records the units that
+      // end there and which of them use the root from a non-shared path.
+      interface TrieNode {
+        readonly children: Map<string, TrieNode>;
+        readonly ids: string[];
+        readonly nonSharedIds: string[];
+      }
+      const trieRoot: TrieNode = { children: new Map(), ids: [], nonSharedIds: [] };
+      const nodeAt = (segments: readonly string[]): TrieNode => {
+        let current = trieRoot;
+        for (const segment of segments) {
+          let child = current.children.get(segment);
+          if (child === undefined) {
+            child = { children: new Map(), ids: [], nonSharedIds: [] };
+            current.children.set(segment, child);
+          }
+          current = child;
+        }
+        return current;
+      };
+      const sharedRootsOf = (node: OrderingNode): ReadonlySet<string> =>
+        new Set(node.ownedPaths?.filter(isSharedAppendPath).map((path) => path.trim()) ?? []);
+      const nonSharedRootsOf = (node: OrderingNode): ReadonlySet<string> =>
+        new Set(laneRunOwnedRoots((node.ownedPaths ?? []).filter((path) => !isSharedAppendPath(path))));
+      for (const node of withRoots) {
+        const nonShared = nonSharedRootsOf(node);
+        for (const root of new Set(laneRunOwnedRoots(node.ownedPaths as readonly string[]))) {
+          const terminal = nodeAt(root.split('/'));
+          if (!terminal.ids.includes(node.id)) {
+            terminal.ids.push(node.id);
+          }
+          if (nonShared.has(root) && !terminal.nonSharedIds.includes(node.id)) {
+            terminal.nonSharedIds.push(node.id);
+          }
+        }
+      }
+      for (const node of withRoots) {
+        const shared = sharedRootsOf(node);
+        const nonShared = nonSharedRootsOf(node);
+        for (const root of new Set(laneRunOwnedRoots(node.ownedPaths as readonly string[]))) {
+          // This unit's use of `root` is shared-only when it only ever names
+          // it through a shared-append path.
+          const sharedOnly = shared.has(root) && !nonShared.has(root);
+          const segments = root.split('/');
+          let current: TrieNode = trieRoot;
+          for (let depth = 0; depth < segments.length; depth += 1) {
+            current = current.children.get(segments[depth] as string) as TrieNode;
+            if (current.ids.length === 0) {
+              continue;
+            }
+            const isTerminal = depth === segments.length - 1;
+            if (!isTerminal) {
+              // A strict ancestor terminal: the roots differ, so they always overlap.
+              for (const other of current.ids) {
+                if (other !== node.id) {
+                  union(node.id, other);
+                }
+              }
+              continue;
+            }
+            // Equal roots: the shared-append exemption — a pair whose uses are
+            // both shared-only never overlaps, anything else does.
+            for (const other of current.ids) {
+              if (other === node.id) {
+                continue;
+              }
+              const otherSharedOnly = !current.nonSharedIds.includes(other);
+              if (!(sharedOnly && otherSharedOnly)) {
+                union(node.id, other);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (keyOnly.length > 0) {
+      // Package-key rule between root-less nodes (B) and rooted nodes (A);
+      // two rooted nodes never union through keys.
+      const ownedKeyBuckets = new Map<string, OwnedKeyBucket>();
+      for (const node of withRoots) {
+        for (const key of laneRunPackageKeys(node.ownedPaths as readonly string[])) {
+          const composite = `${repository}${KEY_SEPARATOR}${key}`;
+          const bucket = ownedKeyBuckets.get(composite);
+          if (bucket === undefined) {
+            ownedKeyBuckets.set(composite, { a: [node.id], b: [] });
+          } else {
+            bucket.a.push(node.id);
+          }
+        }
+      }
+      for (const node of keyOnly) {
+        for (const key of laneRunPackageKeys(node.ownedPaths as readonly string[])) {
+          const composite = `${repository}${KEY_SEPARATOR}${key}`;
+          const bucket = ownedKeyBuckets.get(composite);
+          if (bucket === undefined) {
+            ownedKeyBuckets.set(composite, { a: [], b: [node.id] });
+          } else {
+            bucket.b.push(node.id);
+          }
+        }
+      }
+      for (const [composite, bucket] of ownedKeyBuckets) {
+        if (bucket.b.length > 0) {
+          chainUnion(bucket.b);
+          for (const id of bucket.a) {
+            union(id, bucket.b[0] as string);
+          }
+        }
+        const [repositoryKey, key] = composite.split(KEY_SEPARATOR) as [string, string];
+        if (key !== 'packages' && key !== 'apps') {
+          continue;
+        }
+        // A bare tree key overlaps its child keys when either side is a
+        // root-less (B) node; the bare bucket's own members are already
+        // connected above when a B is present.
+        const bareFirst = bucket.b[0] ?? bucket.a[0];
+        if (bareFirst === undefined) {
+          continue;
+        }
+        for (const [childComposite, childBucket] of ownedKeyBuckets) {
+          if (!childComposite.startsWith(`${repositoryKey}${KEY_SEPARATOR}${key}/`)) {
+            continue;
+          }
+          if (bucket.b.length > 0) {
+            for (const id of [...childBucket.a, ...childBucket.b]) {
+              union(bareFirst, id);
+            }
+          } else {
+            // Bare side is rooted (A): only the child's root-less members overlap.
+            for (const id of childBucket.b) {
+              union(bareFirst, id);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- H3 Tier 2 shared-file merge-to-merge edges (exact file buckets) ---
+  const tier2Buckets = new Map<string, string[]>();
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
+    if (node.tier !== 2) {
+      continue;
+    }
+    for (const file of node.sharedFiles) {
+      const composite = `${node.repository}${KEY_SEPARATOR}${file}`;
+      const bucket = tier2Buckets.get(composite);
+      if (bucket === undefined) {
+        tier2Buckets.set(composite, [id]);
+      } else {
+        bucket.push(id);
+      }
+    }
+  }
+  for (const ids of tier2Buckets.values()) {
+    // A strict chain, lesser id first: every unit in the bucket waits on its
+    // predecessor, so the last (greatest id) is not ready until the first is
+    // `merged` — the same transitive serialization the pairwise edges gave.
+    for (let k = 1; k < ids.length; k += 1) {
+      if (!collector.add(ids[k] as string, ids[k - 1] as string, 'tier2-shared-file')) {
         return tooManyEdges();
       }
     }
@@ -659,7 +1047,8 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
   const color = new Map<string, number>();
   const path: string[] = [];
   const frames: DfsFrame[] = [];
-  const dfsNeighborOf = (node: string): readonly string[] => collector.bySource.get(node) ?? [];
+  const dfsNeighborOf = (node: string): readonly string[] =>
+    (collector.bySource.get(node) ?? []).map((edge) => edge.to);
   const cycleOf = (greyNode: string): string => {
     const start = path.indexOf(greyNode);
     const rendered: string[] = [];
@@ -705,57 +1094,86 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
 
   // --- Readiness (H1 and H3 blockers) and unknown terms ---
   const unknownTerms = new Set<string>();
-  if (overlapUnknown) {
-    for (const unit of units) {
-      if (unit.ownedPaths === undefined) {
-        unknownTerms.add(`overlap-unknown:${unit.id}`);
-      }
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
+    if (node.ownedPaths === undefined && reposWithUnknownOverlap.has(node.repository)) {
+      unknownTerms.add(`overlap-unknown:${node.id}`);
     }
   }
   const mergedIds = new Set<string>();
-  for (const unit of units) {
-    if (unit.state === 'merged') {
-      mergedIds.add(unit.id);
+  for (const node of nodes) {
+    if (node.state === 'merged') {
+      mergedIds.add(node.id);
     }
   }
-  const nodes: WorkOrderingUnitNode[] = [];
+  const membersByRoot = new Map<string, string[]>();
   for (const id of idsSorted) {
-    const unit = byId.get(id) as WorkOrderingUnitInput;
+    const root = find(id);
+    const members = membersByRoot.get(root);
+    if (members === undefined) {
+      membersByRoot.set(root, [id]);
+    } else {
+      members.push(id);
+    }
+  }
+  // Groups hold at least two units (a single unit is never serialized against
+  // itself), named `serial:<repository>:<index>` in ascending unit-id order.
+  const groupRoots = [...membersByRoot.entries()]
+    .filter(([, members]) => members.length >= 2)
+    .map(([root, members]) => ({ root, members }))
+    .sort((a, b) => ((a.members[0] as string) < (b.members[0] as string) ? -1 : 1));
+  const serialGroups: WorkOrderingSerialGroup[] = [];
+  const groupIdsByUnit = new Map<string, string[]>();
+  for (let index = 0; index < groupRoots.length; index += 1) {
+    const group = groupRoots[index] as { root: string; members: string[] };
+    const repository = (byId.get(group.members[0] as string) as OrderingNode).repository;
+    const groupId = `serial:${repository}:${index}`;
+    serialGroups.push({ id: groupId, repository, unitIds: [...group.members] });
+    for (const member of group.members) {
+      const ids = groupIdsByUnit.get(member);
+      if (ids === undefined) {
+        groupIdsByUnit.set(member, [groupId]);
+      } else {
+        ids.push(groupId);
+      }
+    }
+  }
+  const nodesOut: WorkOrderingUnitNode[] = [];
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
     const blockers: string[] = [];
-    for (const target of unit.after ?? []) {
+    for (const target of node.after) {
       if (!byId.has(target)) {
         blockers.push('after-unresolved');
       } else if (!mergedIds.has(target)) {
         blockers.push('after-not-merged');
       }
     }
-    for (const target of unit.prerequisiteWorkOrderIds ?? []) {
+    for (const target of node.prerequisite) {
       if (!byId.has(target)) {
         blockers.push('prerequisite-unresolved');
       } else if (!mergedIds.has(target)) {
         blockers.push('prerequisite-not-merged');
       }
     }
-    // H3: any Tier 2 shared-file predecessor that is not `merged` blocks.
-    const tier2Edges = collector.edges.filter(
-      (edge) => edge.kind === 'tier2-shared-file' && edge.from === id,
-    );
-    for (const edge of tier2Edges) {
-      if (!mergedIds.has(edge.to)) {
-        blockers.push('tier2-shared-file-not-merged');
+    // H1 exclusive order and H3 shared file: any outgoing edge whose target
+    // is not `merged` blocks readiness (predecessor-wait).
+    for (const edge of collector.bySource.get(id) ?? []) {
+      if ((edge.kind === 'exclusive-order' || edge.kind === 'tier2-shared-file') && !mergedIds.has(edge.to)) {
+        blockers.push(edge.kind === 'exclusive-order' ? 'exclusive-order-not-merged' : 'tier2-shared-file-not-merged');
       }
     }
-    for (const reading of unit.sources ?? []) {
+    for (const reading of node.sources) {
       if (reading.status === 'not-read') {
         unknownTerms.add(`source-not-read:${reading.source}`);
       }
     }
-    const readyKnown = !(unit.sources ?? []).some((reading) => reading.status === 'not-read');
-    nodes.push({
+    const readyKnown = !node.sources.some((reading) => reading.status === 'not-read');
+    nodesOut.push({
       id,
-      repository: unit.repository,
-      state: unit.state,
-      tier: unit.tier,
+      repository: node.repository,
+      state: node.state,
+      tier: node.tier,
       // Unknown readiness is never clear: `ready` stays false when a not-read
       // source leaves the evaluation unknown.
       ready: readyKnown && blockers.length === 0,
@@ -768,7 +1186,7 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
   return {
     ok: true,
     graph: {
-      units: nodes,
+      units: nodesOut,
       edges: collector.edges,
       serialGroups,
       unknownTerms: sortedUnique([...unknownTerms]),
@@ -810,7 +1228,7 @@ export function buildWorkOrderingGraph(input: unknown, isProxy: IsProxy): WorkOr
     return validated;
   }
   const facts = validated.facts;
-  if (facts.units.length > MAX_ORDERING_UNITS) {
+  if (facts.units.length + facts.plannedLanes.length > MAX_ORDERING_UNITS) {
     return { ok: false, reason: 'input-too-large', path: 'units' };
   }
   return buildGraph(facts);

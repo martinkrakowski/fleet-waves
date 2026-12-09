@@ -92,8 +92,8 @@ function ownedRootOf(ownedPath: string): string | null {
   return root;
 }
 
-/** The non-null owned roots of a work order, in order. */
-function usableOwnedRoots(ownedPaths: readonly string[]): string[] {
+/** The non-null owned roots of a work order, in order. Pure; never throws. */
+export function laneRunOwnedRoots(ownedPaths: readonly string[]): string[] {
   const roots: string[] = [];
   for (const ownedPath of ownedPaths) {
     const root = ownedRootOf(ownedPath);
@@ -105,7 +105,7 @@ function usableOwnedRoots(ownedPaths: readonly string[]): string[] {
 }
 
 /** Whether two owned roots overlap: equal, or one a `/`-boundary directory prefix of the other. */
-function ownedRootsOverlap(left: string, right: string): boolean {
+export function laneRunOwnedRootsOverlap(left: string, right: string): boolean {
   return left === right || right.startsWith(left + '/') || left.startsWith(right + '/');
 }
 
@@ -139,7 +139,7 @@ export function isSharedAppendPath(ownedPath: string): boolean {
 }
 
 /** Whether an owned path has a `.` or `..` segment, so its literal text does not say which tree it names. */
-function hasDotSegment(ownedPath: string): boolean {
+export function laneRunOwnedPathHasDotSegment(ownedPath: string): boolean {
   return typeof ownedPath === 'string' && ownedPath.trim().split('/').some((segment) => segment === '.' || segment === '..');
 }
 
@@ -159,26 +159,26 @@ export function laneRunOwnedPathsOverlap(
   if (a.repository !== b.repository) {
     return false;
   }
-  if (a.ownedPaths.some(hasDotSegment) || b.ownedPaths.some(hasDotSegment)) {
+  if (a.ownedPaths.some(laneRunOwnedPathHasDotSegment) || b.ownedPaths.some(laneRunOwnedPathHasDotSegment)) {
     return true;
   }
-  const aRoots = usableOwnedRoots(a.ownedPaths);
-  const bRoots = usableOwnedRoots(b.ownedPaths);
+  const aRoots = laneRunOwnedRoots(a.ownedPaths);
+  const bRoots = laneRunOwnedRoots(b.ownedPaths);
   // The shared sets hold the trimmed paths themselves, not their normalized
   // roots: a glob such as `yarn.lock*` reduces to the root `yarn.lock` but is
   // never shared, so a root that a non-shared path also produces must not be
   // exempt on that path's behalf.
   const aShared = new Set(a.ownedPaths.filter((path) => isSharedAppendPath(path)).map((path) => path.trim()));
   const bShared = new Set(b.ownedPaths.filter((path) => isSharedAppendPath(path)).map((path) => path.trim()));
-  const aNonSharedRoots = usableOwnedRoots(a.ownedPaths.filter((path) => !isSharedAppendPath(path)));
-  const bNonSharedRoots = usableOwnedRoots(b.ownedPaths.filter((path) => !isSharedAppendPath(path)));
+  const aNonSharedRoots = laneRunOwnedRoots(a.ownedPaths.filter((path) => !isSharedAppendPath(path)));
+  const bNonSharedRoots = laneRunOwnedRoots(b.ownedPaths.filter((path) => !isSharedAppendPath(path)));
   if (aRoots.length > 0 && bRoots.length > 0) {
     return aRoots.some(
       (left) =>
         bRoots.some(
           (right) =>
             !(left === right && aShared.has(left) && bShared.has(right) && !aNonSharedRoots.includes(left) && !bNonSharedRoots.includes(right)) &&
-            ownedRootsOverlap(left, right),
+            laneRunOwnedRootsOverlap(left, right),
         ),
     );
   }
