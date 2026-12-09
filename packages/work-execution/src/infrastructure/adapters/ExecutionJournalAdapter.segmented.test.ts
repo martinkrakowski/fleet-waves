@@ -312,6 +312,26 @@ describe('ExecutionJournalAdapter segmented journal', () => {
       expect(await snapshotState(stateDir), String(version)).toBe(before);
     }
   });
+
+  it('refuses an append that encounters an unknown-schemaVersion stored record with StateFileUnknownVersionError', async () => {
+    // The append path meets stored records before it writes: the legacy
+    // duplicate check reads `journal.json` first, so an unknown-version record
+    // already on disk must propagate through the public `appendJournalEntry`
+    // (not only through the helper-level `appendSegmentedEntry` check) and the
+    // refused append must write nothing.
+    for (const version of [2, '1', 1.5]) {
+      const stateDir = path.join(tempDir, `append-version-${String(version)}`);
+      await fs.mkdir(stateDir);
+      const original = JSON.stringify([{ ...validRawRecord('e-old', 'att-1'), schemaVersion: version }]);
+      await fs.writeFile(path.join(stateDir, 'journal.json'), original);
+      const adapter = new ExecutionJournalAdapter({ stateDir });
+
+      await expect(adapter.appendJournalEntry(journalEntry('e-new', 'att-1')), String(version)).rejects.toBeInstanceOf(
+        StateFileUnknownVersionError,
+      );
+      expect(await fs.readFile(path.join(stateDir, 'journal.json'), 'utf8'), String(version)).toBe(original);
+    }
+  });
 });
 
 describe('parseSegmentedJournalEntryStateRecord hostile input', () => {

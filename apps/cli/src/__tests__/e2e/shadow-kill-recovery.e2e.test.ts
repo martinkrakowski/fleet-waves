@@ -417,10 +417,13 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     const h = killingHarness((stateDir) => queueHasParkedEntry(stateDir, 'checks'), ghStub('FAILURE'));
     await enqueue(h.runtime, REPO_A);
 
-    // `--budget-seconds 5` keeps the killed tick's lease short (15 s), so the
+    // `--budget-seconds 15` keeps the killed tick's lease short (25 s), so the
     // recovery tick can take over inside the 30 s park backoff window the
     // killed park recorded: the takeover must then leave the entry untouched.
-    const first = await run(h.runtime, ['daemon', 'tick', '--budget-seconds', '5']);
+    // The budget is also the pass's wall-clock deadline, checked against the
+    // real clock when the park persists; 15 s leaves that persist room even
+    // when the whole suite runs under heavy load.
+    const first = await run(h.runtime, ['daemon', 'tick', '--budget-seconds', '15']);
     expect(first.code, `${first.out}\n${first.err}`).toBe(0);
     expect(existsSync(h.killDir), readFileSync(path.join(h.stateDir, 'merge-queue.json'), 'utf8')).toBe(true);
 
@@ -454,7 +457,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     // never reached, and this assertion alone cannot kill an always-false
     // `sameMergeEntryContent`. The guard itself is pinned at the call site
     // where it answers true — the `S10 kill-9 #3 guard pin` test below.
-    advance(10_000); // clock now T0 + 20_000 ms: past the 15 s lease, before the 30 s backoff
+    advance(17_000); // clock now T0 + 27_000 ms: past the 25 s lease, before the 30 s backoff
     const recovery = runtimeOver(h.killDir, ghStub('FAILURE'));
     const result = await run(recovery, ['daemon', 'tick']);
     expect(result.code).toBe(0);
@@ -496,7 +499,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     // "not the same content", and the update IS written. An always-true
     // mutation of the guard would freeze the entry at the killed park's
     // attempt and revision instead.
-    advance(20_000); // clock now T0 + 40_000 ms: past the killed park's T0 + 30 s backoff
+    advance(20_000); // clock now T0 + 47_000 ms: past the killed park's T0 + 30 s backoff
     const reparked = await run(runtimeOver(h.killDir, ghStub('FAILURE')), ['daemon', 'tick']);
     expect(reparked.code).toBe(0);
     expect(lastJson(reparked.out)).toMatchObject({ outcome: 'completed', exitCode: 0 });
@@ -570,7 +573,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     const h = killingHarness((stateDir) => queueHasParkedEntry(stateDir, 'checks'), ghStub('FAILURE'));
     await enqueue(h.runtime, REPO_A);
 
-    const first = await run(h.runtime, ['daemon', 'tick', '--budget-seconds', '5']);
+    const first = await run(h.runtime, ['daemon', 'tick', '--budget-seconds', '15']);
     expect(first.code, `${first.out}\n${first.err}`).toBe(0);
     expect(existsSync(h.killDir)).toBe(true);
     const query = { repository: { owner: OWNER, repo: REPO_A }, deadlineIso: clockIsoPlus(60_000) };
@@ -580,7 +583,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     expect(killedEntry).toMatchObject({ state: 'parked', reason: 'checks', attempt: 1 });
 
     // Before the lease expires: refused takeover.
-    advance(10_000);
+    advance(10_000); // clock now T0 + 10_000 ms: inside the 25 s lease
     const whileHeld = runtimeOver(h.killDir, ghStub('FAILURE'));
     const held = await run(whileHeld, ['daemon', 'tick']);
     expect(held.code).toBe(0);
@@ -591,7 +594,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
 
     // Past the expiry, still inside the backoff: the takeover leaves the park
     // untouched (the unchanged-entry half, pinned by kill-9 #3).
-    advance(10_000); // clock now T0 + 20_000 ms: past the 15 s lease, before the 30 s backoff
+    advance(17_000); // clock now T0 + 27_000 ms: past the 25 s lease, before the 30 s backoff
     const recovery = runtimeOver(h.killDir, ghStub('FAILURE'));
     const takeover = await run(recovery, ['daemon', 'tick']);
     expect(takeover.code).toBe(0);
@@ -607,7 +610,7 @@ describe('S10: shadow kill-9 mid-pass recovery', () => {
     // The facts change: the `gate` check goes green. Past the killed park's
     // backoff window the decider re-enters the parked entry ready, and the
     // entry IS updated with its revision advanced.
-    advance(20_000); // clock now T0 + 40_000 ms: past the killed park's T0 + 30 s backoff
+    advance(20_000); // clock now T0 + 47_000 ms: past the killed park's T0 + 30 s backoff
     const recovered = runtimeOver(h.killDir, ghStub('SUCCESS'));
     const green = await run(recovered, ['daemon', 'tick']);
     expect(green.code).toBe(0);
