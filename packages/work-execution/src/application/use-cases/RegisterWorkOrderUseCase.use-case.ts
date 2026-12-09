@@ -17,11 +17,13 @@
  * never released. Nothing here ever echoes a path or a secret-shaped value.
  */
 
+import type { IsProxy } from '@fleet/shared';
 import {
   DEFAULT_WORK_ORDER_RISK,
   parseWorkOrderRisk,
 } from '../../domain/execution-records.js';
 import type { PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
+import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
   DEFAULT_BASE_BRANCH,
   parseBaseBranch,
@@ -108,6 +110,8 @@ export interface RegisterWorkOrderDependencies {
   readonly recordAttentionCode?: (code: string) => Promise<void> | void;
   readonly recordAttention?: (code: string) => Promise<void> | void;
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
+  /** The trusted proxy detector for the untrusted `depends` text; absent treats nothing as a proxy. */
+  readonly isProxy?: IsProxy;
 }
 
 const DEFAULT_OVERLAP_CHECK_BUDGET_MS = 30_000;
@@ -126,6 +130,7 @@ const REQUEST_KEYS: readonly string[] = [
   'ownedPaths',
   'policyRevision',
   'prerequisiteWorkOrderIds',
+  'depends',
   'risk',
   'nowIso',
   'baseBranch',
@@ -369,6 +374,9 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
     }
     prerequisites = read;
   }
+  if (snapshot.depends !== undefined && typeof snapshot.depends !== 'string') {
+    return null;
+  }
   return {
     ...snapshot,
     ...(ownedPaths !== undefined ? { ownedPaths } : {}),
@@ -417,6 +425,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         return { outcome: 'refused', reason: 'invalid-pull-request-title' };
       }
       pullRequestTitle = parsedTitle.title;
+    }
+
+    let dependsUnits: readonly string[] = [];
+    if (Object.hasOwn(request, 'depends') && request.depends !== undefined) {
+      const parsedDepends = parseBriefDepends(request.depends, deps.isProxy ?? (() => false));
+      if (!parsedDepends.ok) {
+        return { outcome: 'refused', reason: 'invalid-depends' };
+      }
+      dependsUnits = parsedDepends.units;
     }
 
     const requiredFields: readonly (keyof RegisterWorkOrderRequest)[] = [
@@ -534,6 +551,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
 
     const existing = await deps.workOrderRepo.listWorkOrdersByProject(projectId);
 
+    const dependsResolution = resolveBriefDependsWorkOrderIds(dependsUnits, existing, request.workOrderId);
+    if (!dependsResolution.ok) {
+      return { outcome: 'refused', reason: dependsResolution.reason };
+    }
+
     // Lineage (WO-1): a new work order may name the terminal work order it supersedes. Validated
     // after the duplicate-id check and the project listing, before the path-overlap loop; the
     // listing above is the full candidate set for the "already superseded" scan because a
@@ -582,7 +604,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       }
     }
 
-    const prerequisites = request.prerequisiteWorkOrderIds ?? [];
+    // Item 1 (fix round 1): the explicit list and the resolved DEPENDS list are
+    // each capped at 128 individually, so their deduplicated union must be
+    // capped too — otherwise disjoint lists could persist up to 256 ids.
+    const prerequisites = [
+      ...new Set([...(request.prerequisiteWorkOrderIds ?? []), ...dependsResolution.prerequisiteWorkOrderIds]),
+    ];
+    if (prerequisites.length > MAX_PREREQUISITE_WORK_ORDER_IDS) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
     const digestFn = deps.computeDigest ?? pureSha256Hex;
     const briefRequestRef = request.briefRequestRef ?? null;
     const snapshot: HeldWorkOrderRequestSnapshot = {

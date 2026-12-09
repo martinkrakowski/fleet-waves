@@ -17,6 +17,11 @@ export interface RegisterWorkOrderRequest {
   readonly ownedPaths: readonly string[];
   readonly policyRevision: string;
   readonly prerequisiteWorkOrderIds?: readonly string[];
+  /**
+   * Optional brief `DEPENDS` text (`DEPENDS: DEP1, DEP2` or `none`). Each unit
+   * resolves to a same-project work order and is recorded as a prerequisite.
+   */
+  readonly depends?: string;
   /** `standard` or `high`; absent registers `high` (plan A5). Frozen once registered. */
   readonly risk?: WorkOrderRisk;
   /**
@@ -101,6 +106,9 @@ export type RegisterWorkOrderResult =
       readonly reason:
         | 'overlap-unknown'
         | 'invalid-request'
+        | 'invalid-depends'
+        | 'dependency-unresolvable'
+        | 'ambiguous-dependency'
         | 'invalid-pull-request-title'
         | 'intent-digest-mismatch'
         | 'store-unavailable'
