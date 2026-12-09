@@ -232,7 +232,7 @@ export function assessOrdering(policy: unknown): readonly OrderingHealthIssue[] 
         continue;
       }
       const mode = readOwnDataProperty(entry, 'mode');
-      if (mode !== undefined && !(typeof mode === 'string' && (ORDERING_MODES as readonly string[]).includes(mode))) {
+      if ((mode !== undefined || Object.hasOwn(entry, 'mode')) && !(typeof mode === 'string' && (ORDERING_MODES as readonly string[]).includes(mode))) {
         issues.push({ projectId, reason: 'unknown-mode' });
       }
     }

@@ -176,6 +176,7 @@ describe('assessOrdering', () => {
     expect(assessOrdering({ ordering: { alpha: { mode: 'auto' } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
     expect(assessOrdering({ ordering: { alpha: { mode: 7 } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
     expect(assessOrdering({ ordering: { alpha: { mode: null } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
+    expect(assessOrdering({ ordering: { alpha: { mode: undefined } } })).toEqual([{ projectId: 'alpha', reason: 'unknown-mode' }]);
     expect(JSON.stringify(assessOrdering({ ordering: { alpha: { mode: 'auto' } } }))).not.toContain('auto');
   });
 });
