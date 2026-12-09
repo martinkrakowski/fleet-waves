@@ -641,7 +641,7 @@ is_generated_barrel() {
     }
     { bad = 1 }
     END { exit (NR < 1 || bad) ? 1 : 0 }
-  ' "$1" 2>/dev/null
+  ' "./$1" 2>/dev/null
 }
 if [ "$owned_set" = 1 ]; then
   read_owned_list "$owned_file" owned "$T/owned.list" || owned_malformed=1
@@ -668,7 +668,7 @@ if [ "$owned_set" = 1 ]; then
         ok = 0
         for (i = 1; i <= n && !ok; i++) {
           p = o[i]
-          if (p != "" && ($0 == p || substr($0, 1, length(p) + 1) == p "/")) ok = 1
+          if (p != "" && (($0 "") == (p "") || substr($0, 1, length(p) + 1) == (p "/"))) ok = 1
         }
         if (!ok && ($0 in e)) ok = 1
         if (!ok) print

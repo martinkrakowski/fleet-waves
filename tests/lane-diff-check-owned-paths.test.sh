@@ -58,7 +58,20 @@ own packages/x/; chk; check 'case-sensitive: packages/x/ does not own Packages/x
 fresh packages/x/a.ts
 own 'packages/*'; chk; check 'a star entry does not act as a glob (1)' '[ "$(rc)" = 1 ]'
 own 'packages/?/a.ts'; chk; check 'a question-mark entry does not act as a glob (1)' '[ "$(rc)" = 1 ]'
-own '../x' './packages' '/packages/x' 'a]b' 'a[b'; chk; check 'dot-dot, dot-slash, leading slash and bracket entries are valid, matched literally (1, not malformed-refused by name)' '[ "$(rc)" = 1 ] && refused packages/x/a.ts'
+own '../x' './packages' '/packages/x' 'a]b' 'a[b'; chk; check 'dot-dot, dot-slash, leading slash and bracket entries are not malformed, and do not match other paths (1)' '[ "$(rc)" = 1 ] && refused packages/x/a.ts'
+fresh 'a[b/f.ts' 'a]b/g.ts'
+own '../x' './packages' '/packages/x' 'a]b' 'a[b'; chk; check 'paths under literal bracket entries are owned although the list also holds dot-dot, dot-slash and slash entries (0)' '[ "$(rc)" = 0 ]'
+fresh '../x' 2>/dev/null; fresh packages/a.ts
+own '../x' './packages' 'a[b'; chk; check 'a ./ entry is literal: it does not own packages/a.ts (1)' '[ "$(rc)" = 1 ] && refused packages/a.ts'
+fresh 010 10.0 1e1 10/f.ts
+own 10; chk; check 'string comparison: owned 10 does not own 010, 10.0 or 1e1, but owns 10/f.ts (1)' '[ "$(rc)" = 1 ] && refused 010 && refused 10.0 && refused 1e1 && ! refused 10/f.ts'
+fresh 10
+own 10; chk; check 'owned 10 owns the file 10 itself (0)' '[ "$(rc)" = 0 ]'
+fresh 10; exp 010; own 11; chk --expected-artifacts "$T/exp"; check 'expectedArtifacts 010 does not match 10 (1)' '[ "$(rc)" = 1 ] && refused 10'
+fresh a=b/other.ts a=b/index.ts; printf '%s\n' "$BARREL" > "$R/a=b/index.ts"
+own a=b/other.ts; chk; check 'a path containing = is not read as an awk assignment: barrel passes, no path is swallowed (0)' '[ "$(rc)" = 0 ]'
+fresh a=b/index.ts z/q.ts; printf '%s\n' "$BARREL" > "$R/a=b/index.ts"
+own a=b/other.ts; chk; check 'a path containing = does not hide a later refused path (1)' '[ "$(rc)" = 1 ] && refused z/q.ts'
 fresh 'x[1]/a.ts'
 own 'x[1]'; chk; check 'a literal bracket directory entry owns its files (0)' '[ "$(rc)" = 0 ]'
 
