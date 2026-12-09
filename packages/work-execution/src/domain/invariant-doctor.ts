@@ -303,6 +303,14 @@ function byteLength(text: string): number {
   return ENCODER.encode(text).length;
 }
 
+/**
+ * Redacts and byte-caps one prior finding summary for direct adapter input: client content and
+ * secret shapes are replaced by a marker, never echoed, before the value can reach a prompt.
+ */
+export function sanitizePriorFindingSummary(raw: string): string {
+  return cutToBytes(redactExcerpt(raw), MAX_SUMMARY_LENGTH);
+}
+
 /** Redacts one excerpt: client content and secret shapes are replaced by a marker, never echoed. */
 function redactExcerpt(raw: string): string {
   if (hasClientContent(raw)) {

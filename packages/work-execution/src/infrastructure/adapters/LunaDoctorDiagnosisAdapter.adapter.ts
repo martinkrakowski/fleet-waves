@@ -29,8 +29,8 @@ import {
   isBlindDrivenEvidence,
   MAX_EXCERPTS,
   MAX_PRIOR_FINDINGS,
-  MAX_SUMMARY_LENGTH,
   MAX_VERDICT_HISTORY,
+  sanitizePriorFindingSummary,
 } from '../../domain/invariant-doctor.js';
 
 export type DoctorSchemaEnforcement = 'native-json-schema' | 'json-object';
@@ -260,7 +260,7 @@ export class LunaDoctorDiagnosisAdapter implements DoctorDiagnosisPort {
       excerpts: excerpts as readonly string[],
       evidenceDigest,
       verdictHistory: history as readonly string[],
-      priorFindings: (priors as readonly string[]).map((summary) => summary.slice(0, MAX_SUMMARY_LENGTH)),
+      priorFindings: (priors as readonly string[]).map((summary) => sanitizePriorFindingSummary(summary)),
     };
   }
 

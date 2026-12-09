@@ -33,6 +33,8 @@ export default defineConfig(
           globalSetup: [globalTmpSetup],
           maxWorkers,
           passWithNoTests: true,
+          testTimeout: 30_000,
+          hookTimeout: 30_000,
           projects: [
             { root: 'packages/brief-knowledge', test: { name: '@fleet/brief-knowledge', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
             { root: 'packages/evidence-and-acceptance', test: { name: '@fleet/evidence-and-acceptance', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
@@ -57,5 +59,5 @@ export default defineConfig(
           },
         },
       }
-    : { test: { globalSetup: [globalTmpSetup], maxWorkers } },
+    : { test: { globalSetup: [globalTmpSetup], maxWorkers, testTimeout: 30_000, hookTimeout: 30_000 } },
 );

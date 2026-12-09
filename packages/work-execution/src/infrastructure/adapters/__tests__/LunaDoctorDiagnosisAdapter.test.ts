@@ -387,6 +387,15 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
     expect(prompt.priorFindings).toEqual(['p'.repeat(280), 'short']);
   });
 
+  it('redacts a secret-shaped direct prior finding summary before it reaches the prompt', async () => {
+    const fakeKey = `sk-${'a1B2c3D4'.repeat(4)}`;
+    const sent = await seenPrompt({ ...bundle(), priorFindings: [`token ${fakeKey} seen`, 'clean note'] } as never);
+    const prompt = JSON.parse(sent.prompt) as { priorFindings: string[] };
+    expect(prompt.priorFindings[0]).not.toContain(fakeKey);
+    expect(prompt.priorFindings[0]).toContain('secret-shaped');
+    expect(prompt.priorFindings[1]).toBe('clean note');
+  });
+
   it('refuses malformed priorFindings in the bundle with a named reason and makes no call', async () => {
     let called = false;
     const a = adapter(async () => {
