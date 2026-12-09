@@ -5,9 +5,9 @@
  * store read-only and never raises attention. The route handlers run in
  * process over an h3 event built on a stream-backed request: no socket, no
  * timer. The observation clock is fixed by an explicit `observedAtIso` in the
- * body; the read's cooling window is evaluated against the wall clock, so the
- * cooling fixture uses one timestamp taken when this module loads, well inside
- * the cooldown window.
+ * body; the read's cooling window is evaluated against the wall clock, so every
+ * test freezes the `Date` clock at a fixed instant one minute after the
+ * observation, well inside the cooldown window.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -16,17 +16,21 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { types } from "node:util";
 import { createEvent, type EventHandler } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseInstallation, type FleetInstallation } from "@fleet/installation";
 import {
   AttemptRepositoryAdapter,
+  ExecutionJournalAdapter,
+  SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
+  SeatTicketRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   type AttemptRecord,
   type WorkOrderRecord,
 } from "@fleet/work-execution";
 import {
+  ReadSeatAssignmentsUseCase,
   RecordSeatObservationUseCase,
   type RecordSeatObservationDependencies,
 } from "@fleet/work-execution/use-cases";
@@ -38,7 +42,9 @@ import {
 } from "../server/wiring/work/composition.js";
 
 const NOW = "2026-12-08T10:00:00.000Z";
-const OBSERVED_AT = new Date().toISOString();
+const OBSERVED_AT = "2026-12-09T10:00:00.000Z";
+const FROZEN_AT = "2026-12-09T10:01:00.000Z";
+const HEAD_SHA = "c".repeat(40);
 const PROJECT = "project-observations-1";
 const WORK_ORDER_ID = "wo-observations-1";
 const HOSTILE = "MARK-HOSTILE-INPUT";
@@ -199,12 +205,15 @@ describe("seat observation and work-order seat routes", () => {
   });
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(FROZEN_AT));
     tempDir = mkdtempSync(join(tmpdir(), "fleet-api-observations-test-"));
     configureWorkComposition(null);
   });
 
   afterEach(() => {
     configureWorkComposition(null);
+    vi.useRealTimers();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -582,6 +591,73 @@ describe("seat observation and work-order seat routes", () => {
         attemptId: "att-observed-1",
         seatId: "impl-a",
         cooling: { reason: "cooling-observed", observationId: "obs-explicit-1" },
+      });
+    });
+
+    it("GET /v1/work-orders/:id/seats returns a review assignment read from a receipt at the attempt head", async () => {
+      const installation = installationFixture();
+      configure({ installation });
+      await seedWorkOrder();
+      await seedAttempt(
+        attemptFixture({
+          artifacts: {
+            headCommit: HEAD_SHA,
+            commitsSinceBase: [],
+            collectedArtifactPaths: [],
+            notes: "present",
+          },
+          reviewerSeat: "rev-a",
+        }),
+      );
+      configureStubs({
+        readSeatAssignments: new ReadSeatAssignmentsUseCase({
+          workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+          attemptRepo: new AttemptRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+          seatCatalog: new SeatCatalogAdapter(installation),
+          seatTicketRepo: new SeatTicketRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+          seatObservationRepo: new SeatObservationRepositoryAdapter({ stateDir: tempDir, readOnly: true }),
+          executionJournal: new ExecutionJournalAdapter({ stateDir: tempDir, readOnly: true }),
+          reviewRequest: {
+            findLatestReceiptOfKind: async (request) =>
+              request.kind === "code-review"
+                ? {
+                    outcome: "found",
+                    receipt: {
+                      receiptId: "rcpt-review-1",
+                      requestId: "req-review-1",
+                      kind: "code-review",
+                      reviewerModel: "openrouter/vendor/review-model",
+                      candidateHeadSha: HEAD_SHA,
+                      verdict: "passed",
+                      findings: [],
+                    },
+                  }
+                : { outcome: "not-found" },
+          },
+          isProxy: types.isProxy,
+          nowIso: () => FROZEN_AT,
+        }),
+      });
+      const res = await getSeats(WORK_ORDER_ID);
+      expect(res.status).toBe(200);
+      expect(res.body.code).toBe("OK");
+      expect(res.body.result).toMatchObject({
+        outcome: "found",
+        workOrderId: WORK_ORDER_ID,
+        reviews: [
+          {
+            attemptId: "att-observed-1",
+            candidateHeadSha: HEAD_SHA,
+            kind: "code-review",
+            seatId: "rev-a",
+            model: "openrouter/vendor/review-model",
+            receiptId: "rcpt-review-1",
+            requestId: "req-review-1",
+            verdict: "passed",
+            familyCheck: "pass",
+          },
+        ],
+        familyRuleHolds: true,
       });
     });
 
