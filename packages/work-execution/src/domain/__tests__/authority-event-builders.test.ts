@@ -132,7 +132,25 @@ describe('authorityEventForMembershipChange', () => {
   });
 
   it('refuses Proxy inputs via isProxy detector and revoked or throwing Proxies', () => {
-    expect(authorityEventForMembershipChange(validInput(), () => true)).toEqual({
+    // A valid-looking Proxy plus a detector that identifies that Proxy: the
+    // refusal must come from the detector, not from anything else about the
+    // record. The same record without a Proxy wrapper is accepted by the same
+    // detector, so the test pins detector behaviour rather than the record.
+    const plainRecord = validInput();
+    const looksValid = new Proxy(plainRecord, {});
+    const detectorForThatProxy: IsProxy = (value) => value === looksValid;
+    expect(authorityEventForMembershipChange(looksValid, detectorForThatProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    expect(authorityEventForMembershipChange(plainRecord, detectorForThatProxy).ok).toBe(true);
+    expect(authorityEventForKeyChange(looksValid, detectorForThatProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+    const breakGlassLooksValid = new Proxy(validBreakGlassInput(), {});
+    const detectorForBreakGlassProxy: IsProxy = (value) => value === breakGlassLooksValid;
+    expect(authorityEventForBreakGlass(breakGlassLooksValid, detectorForBreakGlassProxy)).toEqual({
       ok: false,
       reason: 'invalid-input',
     });
