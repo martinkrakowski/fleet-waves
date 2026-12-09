@@ -639,6 +639,8 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
       'merge/',
       0,
       true,
+      null,
+      undefined,
     ]) {
       const entry = makeEntry({ pullRequest: 1 });
       const harness = makeHarness({ records: [entry], list: () => listing });
@@ -686,6 +688,23 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
         },
       ],
     });
+
+    const result = await harness.useCase.runMergePass(harness.request);
+
+    expect(result.outcome).toBe('completed');
+    expect(result.reasonCode).toBeNull();
+    expect(harness.forge.calls).toBe(1);
+    expect(result.entries.map((row) => row.entryId)).toEqual([entry.entryId]);
+  });
+
+  it('refusal: a revoked Proxy listing fails open: the entry is forge-read, never pass-failed', async () => {
+    // Asserts: Array.isArray throws on a revoked Proxy; the guard turns that
+    // into an empty index so the pass completes with the entry forge-read.
+    // Cost bound: O(1), one entry, one pass.
+    const entry = makeEntry({ pullRequest: 1 });
+    const { proxy, revoke } = Proxy.revocable([] as unknown[], {});
+    revoke();
+    const harness = makeHarness({ records: [entry], list: () => proxy });
 
     const result = await harness.useCase.runMergePass(harness.request);
 

@@ -216,23 +216,21 @@ export async function readJournaledWouldAlreadyMerged(
   } catch {
     return openShadowSkipIndex();
   }
-  if (!Array.isArray(records)) {
-    return openShadowSkipIndex();
-  }
-  // One O(1) length read bounds the scan: an enormous claimed length is never
-  // iterated, and a lying length getter fails open too.
-  let oversized: boolean;
+  // Array.isArray throws on a revoked Proxy, so it sits inside the guard with
+  // the O(1) length read. An enormous claimed length is never iterated, and a
+  // lying length getter fails open too.
+  let usable: boolean;
   try {
-    oversized = records.length > SHADOW_SKIP_MAX_RECORDS;
+    usable = Array.isArray(records) && records.length <= SHADOW_SKIP_MAX_RECORDS;
   } catch {
     return openShadowSkipIndex();
   }
-  if (oversized) {
+  if (!usable) {
     return openShadowSkipIndex();
   }
   let index: ShadowSkipIndex;
   try {
-    index = shadowSkipIndexFromRecords(records, input.repoDigest);
+    index = shadowSkipIndexFromRecords(records as readonly unknown[], input.repoDigest);
   } catch {
     // A hostile iterable (a Proxy whose iterator trap throws, for example)
     // fails open to empty sets; it never escapes this read as `pass-failed`.
