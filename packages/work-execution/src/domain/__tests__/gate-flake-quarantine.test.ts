@@ -28,8 +28,8 @@ const NINE_FILES = [
 
 describe('gate flake quarantine list', () => {
   it('is schema version 2 and lists exactly the nine known files, each once', () => {
-    expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(2);
-    expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(2);
+    expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
+    expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
     expect([...GATE_FLAKE_QUARANTINE_FILES].sort()).toEqual([...NINE_FILES].sort());
     expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(9);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
@@ -311,7 +311,7 @@ describe('classifyQuarantinedGateFailure', () => {
   it('answers expired, never silent, when the current date is unreadable or malformed (fail-safe)', () => {
     // An unknown "today" must not read as an indefinitely renewed quarantine:
     // the loud outcome is the only safe one.
-    for (const today of [null, undefined, 42, true, '', '   ', '2026-12-8', '2026-13-01x', 'x', '2026/12/08', '2026-12-08T00:00:00Z']) {
+    for (const today of [null, undefined, 42, true, '', '   ', '2026-12-8', '2026-02-31', '2026-13-01x', 'x', '2026/12/08', '2026-12-08T00:00:00Z']) {
       expect(classifyQuarantinedGateFailure(SETUP_ROUTES, today, isProxy)).toEqual({
         outcome: 'expired',
         path: SETUP_ROUTES,

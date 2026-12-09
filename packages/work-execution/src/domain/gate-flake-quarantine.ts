@@ -21,7 +21,7 @@
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
 
-export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 2 as const;
+export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 1 as const;
 
 /**
  * An ISO calendar date (`YYYY-MM-DD`, UTC) with fixed width, so two dates
@@ -178,6 +178,13 @@ function readIsoCalendarDate(todayIso: unknown, isProxy: IsProxy): string | null
   try {
     const snap = snapshotPlainData(todayIso, isProxy, TODAY_LIMITS);
     if (!snap.ok || typeof snap.value !== 'string' || !ISO_CALENDAR_DATE.test(snap.value)) {
+      return null;
+    }
+    const y = Number(snap.value.slice(0, 4));
+    const m = Number(snap.value.slice(5, 7));
+    const d = Number(snap.value.slice(8, 10));
+    const t = new Date(Date.UTC(y, m - 1, d));
+    if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d) {
       return null;
     }
     return snap.value;
