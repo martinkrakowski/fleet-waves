@@ -9,6 +9,8 @@
  */
 
 import { isPlainRecord, readOwnDataProperty } from './policy-read.js';
+import { ORDERING_MAX_PROJECTS, ORDERING_MODES } from './ordering-policy.js';
+import type { OrderingMode } from './types.js';
 
 /** The chain roles the assessment walks, in report order. */
 export const CONFIG_HEALTH_CHAIN_ROLES = ['implementer', 'fix', 'reviewer', 'high-risk-reviewer'] as const;
@@ -39,9 +41,16 @@ export interface ChainHealth {
 /** `absent` when the policy names no reaper section, `disabled` when it says `enabled: false`. */
 export type ReaperState = 'enabled' | 'disabled' | 'absent' | 'unreadable';
 
+/** Why one `policy.ordering` project entry is a problem (WO3). */
+export interface OrderingHealthIssue {
+  readonly projectId: string;
+  readonly reason: 'unknown-mode' | 'unreadable';
+}
+
 export interface ConfigHealth {
   readonly chains: readonly ChainHealth[];
   readonly reaper: ReaperState;
+  readonly ordering: readonly OrderingHealthIssue[];
 }
 
 function readRecord(value: unknown, key: string): unknown {
@@ -191,10 +200,43 @@ export function assessReaper(policy: unknown): ReaperState {
   return enabled === true ? 'enabled' : enabled === false ? 'disabled' : 'unreadable';
 }
 
+/** One policy-ordering health issue per problem: `unreadable` for a bad block or entry, `unknown-mode` for a mode none of `off`, `shadow`, `live` (WO3). Ids and codes only. */
+export function assessOrdering(policy: unknown): readonly OrderingHealthIssue[] {
+  if (!isPlainRecord(policy)) {
+    return [];
+  }
+  const ordering = readOwnDataProperty(policy, 'ordering');
+  if (ordering === undefined) {
+    return [];
+  }
+  if (!isPlainRecord(ordering)) {
+    return [{ projectId: '*', reason: 'unreadable' }];
+  }
+  const projectIds = Object.keys(ordering).filter(
+    (projectId) => readOwnDataProperty(ordering, projectId) !== undefined,
+  );
+  if (projectIds.length > ORDERING_MAX_PROJECTS) {
+    return [{ projectId: '*', reason: 'unreadable' }];
+  }
+  const issues: OrderingHealthIssue[] = [];
+  for (const projectId of projectIds) {
+    const entry = readOwnDataProperty(ordering, projectId);
+    if (!isPlainRecord(entry)) {
+      issues.push({ projectId, reason: 'unreadable' });
+      continue;
+    }
+    const mode = readOwnDataProperty(entry, 'mode');
+    if (mode !== undefined && !(typeof mode === 'string' && ORDERING_MODES.includes(mode as OrderingMode))) {
+      issues.push({ projectId, reason: 'unknown-mode' });
+    }
+  }
+  return issues;
+}
+
 /** Assesses a parsed installation model. An undefined or non-record model yields no chains and an `absent` reaper. */
 export function assessConfigHealth(model: unknown): ConfigHealth {
   if (!isPlainRecord(model)) {
-    return { chains: [], reaper: 'absent' };
+    return { chains: [], reaper: 'absent', ordering: [] };
   }
   const seats = readSeats(model);
   const tools = readTools(model);
@@ -215,7 +257,8 @@ export function assessConfigHealth(model: unknown): ConfigHealth {
       }
     }
   }
-  return { chains, reaper: assessReaper(readOwnDataProperty(model, 'policy')) };
+  const policy = readOwnDataProperty(model, 'policy');
+  return { chains, reaper: assessReaper(policy), ordering: assessOrdering(policy) };
 }
 
 /** One printable line per problem (warning or error), ids and codes only; empty when the configuration is healthy. */
@@ -235,6 +278,9 @@ export function configHealthMessages(health: ConfigHealth): { readonly warnings:
   }
   if (health.reaper !== 'enabled') {
     warnings.push(`worktree GC is off (policy.conductor.reaper ${health.reaper})`);
+  }
+  for (const issue of health.ordering) {
+    warnings.push(`policy.ordering.${issue.projectId}: ${issue.reason}`);
   }
   return { warnings, errors };
 }

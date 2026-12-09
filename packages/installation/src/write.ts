@@ -36,12 +36,16 @@ import {
   MERGE_REPO_KEYS,
   MERGE_VETO_KEYS,
   NO_FORGE_KEYS,
+  ORDERING_BANDS_KEYS,
+  ORDERING_THROTTLE_KEYS,
+  ORDERING_WEIGHTS_KEYS,
   OWNER_KEYS,
   POLICY_DAEMON_KEYS,
   POLICY_KEYS,
   PROVIDER_BUDGET_KEYS,
   PROCEDURE_COVERAGE_KEYS,
   PROCEDURE_KEYS,
+  PROJECT_ORDERING_KEYS,
   SEATS_POLICY_KEYS,
   SENTINEL_INVARIANTS_KEYS,
   SENTINEL_POLICY_KEYS,
@@ -78,8 +82,13 @@ import type {
   MergePolicySection,
   MergeRepositoryPolicy,
   MergeVetoPolicy,
+  OrderingBandsPolicy,
+  OrderingPolicySection,
+  OrderingThrottlePolicy,
+  OrderingWeightsPolicy,
   OwnerSection,
   PolicySection,
+  ProjectOrderingPolicy,
   ProviderBudget,
   ProcedureCoverage,
   RunnerCapabilityDeclaration,
@@ -246,7 +255,25 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     sentinel: (sentinel) => serializeSentinelPolicy(sentinel as SentinelPolicy),
     merge: (merge) => serializeMergePolicy(merge as MergePolicySection),
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
+    ordering: (ordering) => serializeOrderingPolicy(ordering as OrderingPolicySection),
   });
+}
+
+function serializeOrderingPolicy(ordering: OrderingPolicySection): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const projectIds = Object.keys(ordering).sort(compareCodeUnits);
+  for (const projectId of projectIds) {
+    const entry = readOwnDataProperty(ordering, projectId);
+    if (entry === undefined) {
+      continue;
+    }
+    out[projectId] = serializeByKeys(entry as ProjectOrderingPolicy, PROJECT_ORDERING_KEYS, {
+      weights: (weights) => serializeByKeys(weights as OrderingWeightsPolicy, ORDERING_WEIGHTS_KEYS),
+      bands: (bands) => serializeByKeys(bands as OrderingBandsPolicy, ORDERING_BANDS_KEYS),
+      throttle: (throttle) => serializeByKeys(throttle as OrderingThrottlePolicy, ORDERING_THROTTLE_KEYS),
+    });
+  }
+  return out;
 }
 
 function serializeSentinelPolicy(sentinel: SentinelPolicy): Record<string, unknown> {

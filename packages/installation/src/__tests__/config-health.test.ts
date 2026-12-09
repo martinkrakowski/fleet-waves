@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { assessConfigHealth, assessReaper, configHealthMessages } from '../config-health.js';
+import { assessConfigHealth, assessOrdering, assessReaper, configHealthMessages } from '../config-health.js';
 
 const seat = (id: string, extra: Record<string, unknown> = {}) => ({ id, tool: 'opencode', model: 'm', roles: ['implementer'], costClass: 'paid', ...extra });
 const model = (over: Record<string, unknown> = {}) => ({
@@ -92,7 +92,7 @@ describe('assessConfigHealth chains', () => {
 
   it('answers an empty assessment for a non-record, a proxy-free array, null and undefined', () => {
     for (const input of [undefined, null, [], 'x', 3]) {
-      expect(assessConfigHealth(input)).toEqual({ chains: [], reaper: 'absent' });
+      expect(assessConfigHealth(input)).toEqual({ chains: [], reaper: 'absent', ordering: [] });
     }
   });
 });
@@ -117,5 +117,48 @@ describe('assessReaper', () => {
   it('puts a worktree GC warning in the messages when the reaper is not enabled', () => {
     const messages = configHealthMessages(assessConfigHealth(model({ policy: {} })));
     expect(messages.warnings).toEqual(['worktree GC is off (policy.conductor.reaper absent)']);
+  });
+});
+
+describe('assessOrdering', () => {
+  it('is empty when policy.ordering is absent or valid', () => {
+    expect(assessOrdering(undefined)).toEqual([]);
+    expect(assessOrdering({})).toEqual([]);
+    expect(assessOrdering({ ordering: { p: { mode: 'shadow' } } })).toEqual([]);
+  });
+
+  it('reports unreadable for a non-record block, a non-record entry, or too many projects', () => {
+    expect(assessOrdering({ ordering: 'x' })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+    expect(assessOrdering({ ordering: [] })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+    expect(assessOrdering({ ordering: { p: 'x' } })).toEqual([{ projectId: 'p', reason: 'unreadable' }]);
+    const many: Record<string, unknown> = {};
+    for (let index = 0; index < 65; index += 1) {
+      many[`p${index}`] = { mode: 'off' };
+    }
+    expect(assessOrdering({ ordering: many })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+  });
+
+  it('reports unknown-mode for a mode none of off, shadow, live, without echoing the value', () => {
+    expect(assessOrdering({ ordering: { p: { mode: 'auto' } } })).toEqual([
+      { projectId: 'p', reason: 'unknown-mode' },
+    ]);
+    expect(assessOrdering({ ordering: { p: { mode: 7 } } })).toEqual([
+      { projectId: 'p', reason: 'unknown-mode' },
+    ]);
+  });
+
+  it('emits one warning per issue in the messages, ids and codes only', () => {
+    const messages = configHealthMessages({
+      chains: [],
+      reaper: 'enabled',
+      ordering: [
+        { projectId: 'p', reason: 'unknown-mode' },
+        { projectId: 'q', reason: 'unreadable' },
+      ],
+    });
+    expect(messages.warnings).toEqual([
+      'policy.ordering.p: unknown-mode',
+      'policy.ordering.q: unreadable',
+    ]);
   });
 });

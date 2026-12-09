@@ -277,6 +277,15 @@ const fullV2File = {
       },
     },
     daemon: { intervalSeconds: 90, budgetSeconds: 60, settleSeconds: 30, chainRefresh: 'shadow', stallAfterMinutes: 45, autoResumeMax: 3 },
+    ordering: {
+      'example-project': {
+        mode: 'shadow',
+        staleAfterMinutes: 30,
+        weights: { relief: 2, criticalPath: 3, unblocks: 1, cost: 1, age: 2 },
+        bands: { reliefStep: 1, criticalPathMinutes: 20, unblocksStep: 1, costMinutes: 10, maxWavesPassedOver: 2 },
+        throttle: { slowPassSeconds: 60, gateQueueDepth: 3, maxStartsWhenThrottled: 2 },
+      },
+    },
   },
   shelf: {
     provider: 'git',

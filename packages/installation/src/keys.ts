@@ -49,7 +49,11 @@ import type {
   NoDecisionsSection,
   NoForgeSection,
   OpencodeHostRunnerSection,
+  OrderingBandsPolicy,
+  OrderingThrottlePolicy,
+  OrderingWeightsPolicy,
   OwnerSection,
+  ProjectOrderingPolicy,
   PolicySection,
   ProviderBudget,
   ProcedureCoverage,
@@ -360,11 +364,46 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'sentinel',
   'merge',
   'daemon',
+  'ordering',
 ]);
 
 export const FORBIDDEN_ROUTE_KEYS: readonly string[] = freezeKeys<ForbiddenRouteRule>()([
   'tool',
   'modelPattern',
+]);
+
+/** One `policy.ordering.<projectId>` entry (WO3). */
+export const PROJECT_ORDERING_KEYS: readonly string[] = freezeKeys<ProjectOrderingPolicy>()([
+  'mode',
+  'staleAfterMinutes',
+  'weights',
+  'bands',
+  'throttle',
+]);
+
+/** The `policy.ordering.<projectId>.weights` block. */
+export const ORDERING_WEIGHTS_KEYS: readonly string[] = freezeKeys<OrderingWeightsPolicy>()([
+  'relief',
+  'criticalPath',
+  'unblocks',
+  'cost',
+  'age',
+]);
+
+/** The `policy.ordering.<projectId>.bands` block. */
+export const ORDERING_BANDS_KEYS: readonly string[] = freezeKeys<OrderingBandsPolicy>()([
+  'reliefStep',
+  'criticalPathMinutes',
+  'unblocksStep',
+  'costMinutes',
+  'maxWavesPassedOver',
+]);
+
+/** The `policy.ordering.<projectId>.throttle` block. */
+export const ORDERING_THROTTLE_KEYS: readonly string[] = freezeKeys<OrderingThrottlePolicy>()([
+  'slowPassSeconds',
+  'gateQueueDepth',
+  'maxStartsWhenThrottled',
 ]);
 
 /** One `policy.providerBudgets` entry (CL2). */

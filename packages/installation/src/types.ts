@@ -501,6 +501,86 @@ export interface ResolvedSeatsPolicy {
   readonly observationCooldownMinutes: number;
 }
 
+/** The opt-in `policy.ordering` mode: `off` until explicitly opted in (WO3). */
+export type OrderingMode = 'off' | 'shadow' | 'live';
+
+/** The `policy.ordering.<projectId>.weights` block. Every field is optional. */
+export interface OrderingWeightsPolicy {
+  readonly relief?: number;
+  readonly criticalPath?: number;
+  readonly unblocks?: number;
+  readonly cost?: number;
+  readonly age?: number;
+}
+
+/** The effective weights: every field present (`resolveProjectOrderingPolicy`). */
+export interface ResolvedOrderingWeightsPolicy {
+  readonly relief: number;
+  readonly criticalPath: number;
+  readonly unblocks: number;
+  readonly cost: number;
+  readonly age: number;
+}
+
+/** The `policy.ordering.<projectId>.bands` block. Every field is optional. */
+export interface OrderingBandsPolicy {
+  readonly reliefStep?: number;
+  readonly criticalPathMinutes?: number;
+  readonly unblocksStep?: number;
+  readonly costMinutes?: number;
+  readonly maxWavesPassedOver?: number;
+}
+
+/** The effective bands: every field present (`resolveProjectOrderingPolicy`). */
+export interface ResolvedOrderingBandsPolicy {
+  readonly reliefStep: number;
+  readonly criticalPathMinutes: number;
+  readonly unblocksStep: number;
+  readonly costMinutes: number;
+  readonly maxWavesPassedOver: number;
+}
+
+/** The `policy.ordering.<projectId>.throttle` block. Every field is optional. */
+export interface OrderingThrottlePolicy {
+  readonly slowPassSeconds?: number;
+  readonly gateQueueDepth?: number;
+  readonly maxStartsWhenThrottled?: number;
+}
+
+/** The effective throttle: every field present (`resolveProjectOrderingPolicy`). */
+export interface ResolvedOrderingThrottlePolicy {
+  readonly slowPassSeconds: number;
+  readonly gateQueueDepth: number;
+  readonly maxStartsWhenThrottled: number;
+}
+
+/**
+ * One project's `policy.ordering` entry as written. An unknown `mode` string is kept verbatim for
+ * round-tripping and resolves fail-closed to `off` (`resolveProjectOrderingPolicy`).
+ */
+export interface ProjectOrderingPolicy {
+  readonly mode?: OrderingMode | (string & {});
+  readonly staleAfterMinutes?: number;
+  readonly weights?: OrderingWeightsPolicy;
+  readonly bands?: OrderingBandsPolicy;
+  readonly throttle?: OrderingThrottlePolicy;
+}
+
+/** The v2 `policy.ordering` block: project id to that project's ordering policy. */
+export type OrderingPolicySection = Readonly<Record<string, ProjectOrderingPolicy>>;
+
+/** One project's effective ordering policy: every field present and bounded. */
+export interface ResolvedProjectOrderingPolicy {
+  readonly mode: OrderingMode;
+  readonly staleAfterMinutes: number;
+  readonly weights: ResolvedOrderingWeightsPolicy;
+  readonly bands: ResolvedOrderingBandsPolicy;
+  readonly throttle: ResolvedOrderingThrottlePolicy;
+}
+
+/** The effective `policy.ordering` section: project id to that project's resolved policy. */
+export type ResolvedOrderingPolicySection = Readonly<Record<string, ResolvedProjectOrderingPolicy>>;
+
 /**
  * The v2 `policy.sentinel.invariants` block as written. Every field is optional; absent means the default
  * (`resolveSentinelPolicy`). `minFreeDiskGiB` maps absolute root paths to a minimum free GiB.
@@ -766,6 +846,8 @@ export interface PolicySection {
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */
   readonly daemon?: MergeDaemonSection;
+  /** Absent means no project has ordering on (`DEFAULT_PROJECT_ORDERING_POLICY`, mode `off`); read it through `resolveOrderingPolicy`. */
+  readonly ordering?: OrderingPolicySection;
 }
 
 /** The v2 `shelf` section with the local provider (D1, default). */
