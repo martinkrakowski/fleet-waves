@@ -604,9 +604,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       }
     }
 
+    // Item 1 (fix round 1): the explicit list and the resolved DEPENDS list are
+    // each capped at 128 individually, so their deduplicated union must be
+    // capped too — otherwise disjoint lists could persist up to 256 ids.
     const prerequisites = [
       ...new Set([...(request.prerequisiteWorkOrderIds ?? []), ...dependsResolution.prerequisiteWorkOrderIds]),
     ];
+    if (prerequisites.length > MAX_PREREQUISITE_WORK_ORDER_IDS) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
     const digestFn = deps.computeDigest ?? pureSha256Hex;
     const briefRequestRef = request.briefRequestRef ?? null;
     const snapshot: HeldWorkOrderRequestSnapshot = {

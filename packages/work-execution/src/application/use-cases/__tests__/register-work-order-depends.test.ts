@@ -318,4 +318,35 @@ describe('RegisterWorkOrderUseCase depends', () => {
     expect(repo.saves).toHaveLength(1);
     expect(repo.saves[0]!.prerequisiteWorkOrderIds).toEqual(['wo-proj-dep1-1', 'wo-proj-dep2-1']);
   });
+
+  it('caps the deduplicated union of explicit prerequisites and resolved depends ids at MAX_PREREQUISITE_WORK_ORDER_IDS', async () => {
+    // Explicit prerequisite ids must exist, so seed merged orders for them in other lanes.
+    const seeded = (count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        order({
+          id: `wo-proj-exp-${index}`,
+          laneId: `lane-exp-${index}`,
+          state: 'stopped',
+        }),
+      );
+    // 127 explicit ids + 1 resolved depends id outside them = exactly 128: allowed.
+    const atLimitRepo = makeRepo([...seeded(127), order({ id: 'wo-proj-dep2-1', laneId: 'lane-dep2', state: 'merged' })]);
+    const atLimit = Array.from({ length: 127 }, (_, index) => `wo-proj-exp-${index}`);
+    expect(new Set([...atLimit, 'wo-proj-dep2-1']).size).toBe(128);
+    const okResult = await useCaseFor(atLimitRepo.port).registerWorkOrder(
+      asRequest(validRequest({ prerequisiteWorkOrderIds: atLimit, depends: 'dep2' })),
+    );
+    expect(okResult.outcome).toBe('registered');
+    expect(atLimitRepo.saves[0]!.prerequisiteWorkOrderIds).toHaveLength(128);
+
+    // 128 explicit ids + 1 resolved depends id outside them = 129: refused.
+    const overLimitRepo = makeRepo([...seeded(128), order({ id: 'wo-proj-dep2-1', laneId: 'lane-dep2', state: 'merged' })]);
+    const overLimit = Array.from({ length: 128 }, (_, index) => `wo-proj-exp-${index}`);
+    expect(new Set([...overLimit, 'wo-proj-dep2-1']).size).toBe(129);
+    const overResult = await useCaseFor(overLimitRepo.port).registerWorkOrder(
+      asRequest(validRequest({ prerequisiteWorkOrderIds: overLimit, depends: 'dep2' })),
+    );
+    expect(overResult).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(overLimitRepo.saves).toHaveLength(0);
+  });
 });
