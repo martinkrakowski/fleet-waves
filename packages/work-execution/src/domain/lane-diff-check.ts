@@ -51,6 +51,16 @@ export interface CheckLaneDiffInput {
    * an old brief without the field can never pass the edit-only check.
    */
   readonly allowedPathPrefixes: readonly string[];
+  /**
+   * The frozen brief's owned paths (a narrower scope than the allowed read
+   * prefixes). Omitted (`undefined`) leaves the rule inactive for legacy
+   * callers; present, every changed path must fall under one of them, equal
+   * an `expectedArtifacts` entry, or be a generated barrel that belongs to
+   * one. A `null`, non-array, or malformed list refuses every changed path.
+   */
+  readonly ownedPaths?: readonly string[];
+  /** Exact paths the brief expects the lane to produce; they pass the owned rule. */
+  readonly expectedArtifacts?: readonly string[];
   /** Policy additions to the fixed protected list. */
   readonly policyProtectedPaths?: readonly string[];
   /**
@@ -570,9 +580,70 @@ function validateChangedPath(value: unknown): ValidatedChangedPath | null {
   };
 }
 
+/** Entries the owned and expected lists may never carry: prototype-polluting names. */
+const OWNED_LIST_FORBIDDEN_ENTRIES: readonly string[] = ["__proto__", "constructor", "prototype"];
+
+/** The decoded owned and expected lists of one check. */
+interface OwnedScopeLists {
+  readonly ownedPaths: readonly string[];
+  readonly expectedArtifacts: readonly string[];
+}
+
 /**
- * Check one worktree's change set: allowed prefixes, protected paths and
- * secret shapes on added lines. Pure: no filesystem, no subprocess.
+ * The owned scope of one check, decoded once: `null` when `ownedPaths` is
+ * omitted (the rule is inactive), `"refused"` when either list is malformed
+ * (every changed path is then refused), otherwise the decoded lists.
+ */
+type OwnedScope = OwnedScopeLists | "refused" | null;
+
+/**
+ * One owned or expected list as a dense array of non-empty strings, read once
+ * through `snapshotPlainData`. Null for anything else: a non-array, a hole, an
+ * accessor, a Proxy (with a detector), an over-long array, a non-string or
+ * blank entry, or a prototype-polluting entry.
+ */
+function decodeOwnedList(value: unknown, isProxy: IsProxy): readonly string[] | null {
+  const snap = snapshotPlainData(value, isProxy, LANE_DIFF_SNAPSHOT_LIMITS);
+  if (!snap.ok || !Array.isArray(snap.value)) return null;
+  const entries = snap.value as readonly unknown[];
+  for (const entry of entries) {
+    if (
+      typeof entry !== "string" ||
+      entry.trim() === "" ||
+      OWNED_LIST_FORBIDDEN_ENTRIES.includes(entry)
+    ) {
+      return null;
+    }
+  }
+  return entries as readonly string[];
+}
+
+/** Decodes the owned scope from the two raw input fields, each read once by the caller. */
+function decodeOwnedScope(ownedPaths: unknown, expectedArtifacts: unknown, isProxy: IsProxy): OwnedScope {
+  if (ownedPaths === undefined) return null;
+  const owned = decodeOwnedList(ownedPaths, isProxy);
+  const expected = expectedArtifacts === undefined ? [] : decodeOwnedList(expectedArtifacts, isProxy);
+  if (owned === null || expected === null) return "refused";
+  return { ownedPaths: owned, expectedArtifacts: expected };
+}
+
+/**
+ * True when a valid changed path is owned: under an owned path, exactly an
+ * expected artifact, or a generated barrel that belongs to an owned path.
+ * `snapshotValue` is the frozen snapshot the barrel check reads.
+ */
+function ownedByScope(scope: OwnedScopeLists, path: string, snapshotValue: unknown): boolean {
+  return (
+    scope.ownedPaths.some((entry) => pathUnderPrefix(path, entry)) ||
+    scope.expectedArtifacts.some((entry) => path === entry) ||
+    (isGeneratedBarrel(snapshotValue as LaneDiffChangedPath) &&
+      barrelBelongsToPrefix(path, scope.ownedPaths))
+  );
+}
+
+/**
+ * Check one worktree's change set: allowed prefixes, owned paths, protected
+ * paths and secret shapes on added lines. Pure: no filesystem, no subprocess.
  *
  * Every untrusted changed-path record is decoded once, at the boundary, with
  * `snapshotPlainData`, and every later read uses that snapshot, never the
@@ -589,8 +660,13 @@ export function checkLaneDiff(input: CheckLaneDiffInput): LaneDiffVerdict {
   // Fail closed: a missing list is the same as an empty one — a refusal.
   const patterns = input.secretPatterns ?? [];
   const isProxy = input.isProxy ?? NO_PROXY_DETECTOR;
+  // The owned lists are decoded once, before the loop; each raw field is read
+  // a single time and only its snapshot is used afterwards.
+  const ownedScope = decodeOwnedScope(input.ownedPaths, input.expectedArtifacts, isProxy);
+  let visited = 0;
 
   for (const changed of input.changedPaths) {
+    visited += 1;
     // Decode the record once, here, before any rule reads it.
     const snap = snapshotPlainData(changed, isProxy, LANE_DIFF_SNAPSHOT_LIMITS);
     const changedData = snap.ok ? validateChangedPath(snap.value) : null;
@@ -602,6 +678,9 @@ export function checkLaneDiff(input: CheckLaneDiffInput): LaneDiffVerdict {
       // Rule 1 fails closed: an undecodable or wrong-shaped record is never
       // under an allowed prefix.
       findings.push({ path, rule: "outside-allowed-paths" });
+      if (ownedScope !== null) {
+        findings.push({ path, rule: "outside-owned-paths" });
+      }
       if (patterns.length === 0) {
         findings.push({ path, rule: "secret-patterns-missing" });
       }
@@ -618,6 +697,14 @@ export function checkLaneDiff(input: CheckLaneDiffInput): LaneDiffVerdict {
         barrelBelongsToPrefix(changedData.path, prefixes));
     if (!underAllowed) {
       findings.push({ path: changedData.path, rule: "outside-allowed-paths" });
+    }
+    // Rule 1b (OWN1): with owned paths active, a changed path must be owned,
+    // expected or a barrel of an owned path. A malformed scope refuses all.
+    if (
+      ownedScope === "refused" ||
+      (ownedScope !== null && !ownedByScope(ownedScope, changedData.path, frozen))
+    ) {
+      findings.push({ path: changedData.path, rule: "outside-owned-paths" });
     }
     // Rule 2: protected paths are refused. The fixed list is lifted only by
     // a prefix that explicitly names the protected path or directory; policy
@@ -654,6 +741,10 @@ export function checkLaneDiff(input: CheckLaneDiffInput): LaneDiffVerdict {
     if (changedData.isSymlink) {
       findings.push({ path: changedData.path, rule: "symlink" });
     }
+  }
+  // A malformed owned scope with no changed path still refuses, with an empty label.
+  if (ownedScope === "refused" && visited === 0) {
+    findings.push({ path: "", rule: "outside-owned-paths" });
   }
 
   // Rule 5 (KF-27): config key names that make git run a helper program are
