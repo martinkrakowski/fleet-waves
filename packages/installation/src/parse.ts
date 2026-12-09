@@ -48,6 +48,7 @@ import type {
   MergeRepositoryPolicy,
   MergeVetoConsumerSettings,
   MergeVetoPolicy,
+  OrderingPolicySection,
   OwnerSection,
   PolicySection,
   ProcedureCoverage,
@@ -154,6 +155,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
+import { readOrderingPolicyBlock } from './ordering-policy.js';
 
 export type ParseResult =
   | { ok: true; installation: FleetInstallation; warnings?: string[] }
@@ -2359,6 +2361,16 @@ function parseV2Policy(
   const sentinel: SentinelPolicy | undefined = parsePolicyBlock(section, 'sentinel', readSentinelPolicyBlock, errors);
   const merge = parseMergePolicy(section, errors);
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
+  let ordering: OrderingPolicySection | undefined;
+  if (Object.hasOwn(section, 'ordering')) {
+    const read = readOrderingPolicyBlock(section.ordering);
+    if (read.ok) {
+      ordering = read.policy;
+      warnings.push(...read.warnings);
+    } else {
+      errors.push(...read.errors);
+    }
+  }
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2374,6 +2386,7 @@ function parseV2Policy(
     ...(sentinel !== undefined ? { sentinel } : {}),
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
+    ...(ordering !== undefined ? { ordering } : {}),
   };
 }
 

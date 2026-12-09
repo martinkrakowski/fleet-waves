@@ -14,7 +14,7 @@ const isProxy = types.isProxy;
 
 const SETUP_ROUTES = 'apps/api/test/setup-routes.test.ts';
 
-const NINE_FILES = [
+const QUARANTINED_FILES = [
   'apps/api/test/setup-routes.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts',
@@ -24,14 +24,16 @@ const NINE_FILES = [
   'packages/work-execution/test/LaneDiffCommitRange.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts',
   'apps/cli/src/__tests__/conductor-reap.test.ts',
+  'apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts',
 ] as const;
 
 describe('gate flake quarantine list', () => {
-  it('is schema version 1 and lists exactly the nine known files, each once', () => {
+  it('is schema version 1 and lists exactly the eleven known files, each once, in manifest order', () => {
     expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
-    expect([...GATE_FLAKE_QUARANTINE_FILES].sort()).toEqual([...NINE_FILES].sort());
-    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(9);
+    expect(GATE_FLAKE_QUARANTINE_FILES).toEqual([...QUARANTINED_FILES]);
+    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(11);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
   });
 
@@ -53,9 +55,11 @@ describe('gate flake quarantine list', () => {
   it('records the finding ids that name a file', () => {
     const findings = Object.fromEntries(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => [e.path, e.finding]));
     expect(findings[SETUP_ROUTES]).toBe('F230');
-    expect(findings[NINE_FILES[1]]).toBe('F231');
-    expect(findings[NINE_FILES[2]]).toBe('F235');
-    expect(findings[NINE_FILES[3]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[1]]).toBe('F231');
+    expect(findings[QUARANTINED_FILES[2]]).toBe('F235');
+    expect(findings[QUARANTINED_FILES[3]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[9]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[10]]).toBeNull();
   });
 
   it('is frozen at every level so a caller cannot extend it', () => {
@@ -71,7 +75,7 @@ describe('gate flake quarantine list', () => {
 });
 
 describe('isQuarantinedGateFailure', () => {
-  it.each(NINE_FILES)('matches the quarantined file %s', (file) => {
+  it.each(QUARANTINED_FILES)('matches the quarantined file %s', (file) => {
     expect(isQuarantinedGateFailure(file, isProxy)).toBe(true);
   });
 
@@ -80,7 +84,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('matches normalized ./ and duplicate-slash forms of every quarantined file', () => {
-    for (const file of NINE_FILES) {
+    for (const file of QUARANTINED_FILES) {
       expect(isQuarantinedGateFailure(`./${file}`, isProxy)).toBe(true);
       expect(isQuarantinedGateFailure(`././${file}`, isProxy)).toBe(true);
       expect(isQuarantinedGateFailure(file.replace(/\//g, '//'), isProxy)).toBe(true);
@@ -89,6 +93,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('does not match unrelated test files', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     for (const file of [
       'apps/api/test/other.test.ts',
       'packages/work-execution/src/domain/__tests__/gate-flake-quarantine.test.ts',
@@ -101,6 +106,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('refuses null, undefined, and non-string inputs as false', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     for (const input of [null, undefined, 0, 1, 42, true, false, Symbol('x'), 10n, () => SETUP_ROUTES]) {
       expect(isQuarantinedGateFailure(input, isProxy)).toBe(false);
     }
@@ -109,6 +115,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('refuses a quarantined path wrapped in an array, record, or String object', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     expect(isQuarantinedGateFailure([SETUP_ROUTES], isProxy)).toBe(false);
     expect(isQuarantinedGateFailure(new Set([SETUP_ROUTES]), isProxy)).toBe(false);
     expect(isQuarantinedGateFailure({ path: SETUP_ROUTES }, isProxy)).toBe(false);
@@ -169,6 +176,11 @@ describe('isQuarantinedGateFailure', () => {
     expect(isQuarantinedGateFailure(JSON.parse(`{"constructor":"${SETUP_ROUTES}"}`), isProxy)).toBe(false);
     expect(isQuarantinedGateFailure(JSON.parse(`{"prototype":"${SETUP_ROUTES}"}`), isProxy)).toBe(false);
     expect(isQuarantinedGateFailure(JSON.parse(`{"__proto__":{"path":"${SETUP_ROUTES}"}}`), isProxy)).toBe(false);
+
+    // A non-iterable where an array is declared, and a symbol-keyed iterable.
+    expect(isQuarantinedGateFailure({ length: 1, [Symbol.iterator]: 1 }, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure({ [Symbol.iterator]: () => [SETUP_ROUTES][Symbol.iterator]() }, isProxy)).toBe(false);
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
   });
 
   it('refuses a deep or wide structure and a cyclic one', () => {
@@ -190,9 +202,14 @@ describe('isQuarantinedGateFailure', () => {
     };
     expect(isQuarantinedGateFailure({ path: SETUP_ROUTES }, throwing)).toBe(false);
     expect(isQuarantinedGateFailure(SETUP_ROUTES, 'nope' as never)).toBe(false);
+    // The detector also vets the snapshot's own limits argument, so a throwing
+    // detector refuses even a plain path (fail closed), while a working one matches it.
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, throwing)).toBe(false);
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
   });
 
   it('refuses empty, whitespace-only, over-long, and NUL-containing paths', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     expect(isQuarantinedGateFailure('', isProxy)).toBe(false);
     expect(isQuarantinedGateFailure('   ', isProxy)).toBe(false);
     expect(isQuarantinedGateFailure('\t\n', isProxy)).toBe(false);
@@ -215,6 +232,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('refuses absolute paths, backslashes, drive prefixes, and parent-directory traversals', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     for (const path of [
       '/apps/api/test/setup-routes.test.ts',
       '//apps/api/test/setup-routes.test.ts',
@@ -233,6 +251,7 @@ describe('isQuarantinedGateFailure', () => {
   });
 
   it('refuses bare basenames, prefixes, suffixes, extra segments, and wrong case', () => {
+    expect(isQuarantinedGateFailure(SETUP_ROUTES, isProxy)).toBe(true);
     for (const path of [
       'setup-routes.test.ts',
       'test/setup-routes.test.ts',
@@ -265,7 +284,7 @@ describe('classifyQuarantinedGateFailure', () => {
   const dayBefore = (iso: string): string =>
     new Date(Date.parse(iso + 'T00:00:00Z') - 86_400_000).toISOString().slice(0, 10);
 
-  it.each(NINE_FILES)('answers active for the quarantined file %s while its entry is in force', (file) => {
+  it.each(QUARANTINED_FILES)('answers active for the quarantined file %s while its entry is in force', (file) => {
     expect(classifyQuarantinedGateFailure(file, dayBefore(EXPIRES_ON), isProxy)).toEqual({
       outcome: 'active',
       path: file,
@@ -304,6 +323,11 @@ describe('classifyQuarantinedGateFailure', () => {
   });
 
   it('answers null for files that are not on the list, at any date', () => {
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2026-12-08', isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
     expect(classifyQuarantinedGateFailure('apps/api/test/other.test.ts', '2026-12-08', isProxy)).toBeNull();
     expect(classifyQuarantinedGateFailure(SETUP_ROUTES + '.bak', '2999-12-31', isProxy)).toBeNull();
   });
@@ -311,6 +335,11 @@ describe('classifyQuarantinedGateFailure', () => {
   it('answers expired, never silent, when the current date is unreadable or malformed (fail-safe)', () => {
     // An unknown "today" must not read as an indefinitely renewed quarantine:
     // the loud outcome is the only safe one.
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2026-12-08', isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
     for (const today of [null, undefined, 42, true, '', '   ', '2026-12-8', '2026-02-31', '2026-13-01x', 'x', '2026/12/08', '2026-12-08T00:00:00Z']) {
       expect(classifyQuarantinedGateFailure(SETUP_ROUTES, today, isProxy)).toEqual({
         outcome: 'expired',
@@ -352,9 +381,36 @@ describe('classifyQuarantinedGateFailure', () => {
     });
     expect(trapCalls).toEqual([]);
     expect(getterRuns).toBe(0);
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2026-12-08', isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
+  });
+
+  it('refuses a hostile current date that is an array, sparse, prototype-polluted, or deep without reading it as a date', () => {
+    let deep: unknown = '2026-12-08';
+    for (let i = 0; i < 40; i += 1) {
+      deep = [deep];
+    }
+    const sparse = new Array<string>(2);
+    sparse[1] = '2026-12-08';
+    for (const today of [['2026-12-08'], sparse, new Array<string>(1), { length: 1, 0: '2026-12-08' }, JSON.parse('{"__proto__":"2026-12-08"}'), deep]) {
+      expect(classifyQuarantinedGateFailure(SETUP_ROUTES, today, isProxy)).toEqual({
+        outcome: 'expired',
+        path: SETUP_ROUTES,
+        expiresOn: EXPIRES_ON,
+      });
+    }
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2026-12-08', isProxy)).toEqual({
+      outcome: 'active',
+      path: SETUP_ROUTES,
+      expiresOn: EXPIRES_ON,
+    });
   });
 
   it('inherits the failing-file refusals: hostile and malformed paths answer null at any date', () => {
+    expect(classifyQuarantinedGateFailure(SETUP_ROUTES, '2026-12-08', isProxy)).not.toBeNull();
     for (const file of [
       null,
       undefined,
@@ -371,6 +427,12 @@ describe('classifyQuarantinedGateFailure', () => {
       { path: SETUP_ROUTES },
       // eslint-disable-next-line no-sparse-arrays -- the hole is the hostile input under test
       [SETUP_ROUTES, ,],
+      new Proxy([SETUP_ROUTES], {}),
+      { get path(): string { throw new Error('getter ran'); } },
+      { length: 2 ** 32, 0: SETUP_ROUTES },
+      JSON.parse(`{"__proto__":"${SETUP_ROUTES}"}`),
+      JSON.parse(`{"constructor":"${SETUP_ROUTES}"}`),
+      JSON.parse(`{"prototype":"${SETUP_ROUTES}"}`),
     ]) {
       expect(classifyQuarantinedGateFailure(file, '2026-12-08', isProxy)).toBeNull();
       expect(classifyQuarantinedGateFailure(file, '2999-12-31', isProxy)).toBeNull();
