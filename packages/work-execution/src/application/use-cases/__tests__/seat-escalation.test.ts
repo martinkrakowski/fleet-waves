@@ -521,19 +521,23 @@ describe('checkParkEscalation: hostile input is a typed refusal, never a throw',
     expect(check(seatInput({ history: [...atCap, historyEntry(1)] }))).toEqual({ ok: false, reason: 'history-too-long' });
   });
 
-  it('bounds the work: a history past the node, key or depth limit is a typed malformed-history', () => {
-    // 256 entries of 31 keys (32 nodes each) plus the parked record exceed the 8192-node budget.
+  it('bounds the work: an entry past the key limit is a typed malformed-history; wide but legal histories are projected', () => {
+    // Each entry is projected to { reasonCode, mode } before the snapshot, so
+    // 256 wide (31-key) entries stay inside the 8192-node budget: the
+    // snapshot walks 256 x 3 nodes, not the caller's full entries.
     const wide = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, () =>
       Object.fromEntries(Array.from({ length: 31 }, (_unused, index) => [`k${index}`, 'v'])),
     );
-    expect(check(seatInput({ history: wide }))).toEqual({ ok: false, reason: 'malformed-history' });
+    expect(check(seatInput({ history: wide }))).toEqual(ESCALATED);
     const manyKeys = [Object.fromEntries(Array.from({ length: 33 }, (_unused, index) => [`k${index}`, 1]))];
     expect(check(seatInput({ history: manyKeys }))).toEqual({ ok: false, reason: 'malformed-history' });
     let nested: unknown = 1;
     for (let depth = 0; depth < 9; depth += 1) {
       nested = { child: nested };
     }
-    expect(check(seatInput({ history: [nested] }))).toEqual({ ok: false, reason: 'malformed-history' });
+    // A deep entry is also projected away: only its two projected fields are
+    // ever snapshotted, so depth beyond the entry's own shape is invisible.
+    expect(check(seatInput({ history: [nested] }))).toEqual(ESCALATED);
     const withinBudget = Array.from({ length: 200 }, () =>
       Object.fromEntries(Array.from({ length: 31 }, (_unused, index) => [`k${index}`, 'v'])),
     );
