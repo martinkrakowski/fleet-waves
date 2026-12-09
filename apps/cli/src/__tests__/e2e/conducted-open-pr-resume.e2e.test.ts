@@ -16,10 +16,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../../index.js';
 import { startConductedFixture, type ConductedFixture } from './conducted.js';
 
-const TEST_TIMEOUT_MS = 150000;
+// Under load the gate's ambiguous `gate-unknown` retries (GU1) each burn a
+// pass before the retry's own result, so the park budget carries room for
+// several of them on top of the happy path.
+const TEST_TIMEOUT_MS = 360000;
 const PASS_PAUSE_MS = 750;
-const DRIVE_BUDGET_MS = 120000;
-const PASS_BUDGET = 16;
+const DRIVE_BUDGET_MS = 300000;
+const PASS_BUDGET = 32;
 
 const liveFixtures = new Set<ConductedFixture>();
 

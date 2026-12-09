@@ -189,6 +189,13 @@ while [ "$attempt" -lt 5 ]; do
     echo "PidFile $d/sshd.pid"
     echo 'PermitUserEnvironment no'
     echo "AllowUsers $user"
+    # Ten e2e fixtures can run in one vitest pass, each opening several ssh
+    # execs at the same conductor pass; the default MaxStartups (10
+    # unauthenticated connections, with probabilistic early drop beyond it)
+    # then drops connections that come back as exit 255 — the gate reads such
+    # a hop as `unknown`, and two in a row park the run. Raise the ceiling so
+    # load never manufactures a gate read.
+    echo 'MaxStartups 100'
   } > "$cfg"
   rm -f "$d/sshd.pid" "$d/sshd.log"
   "$sshd_bin" -f "$cfg" -E "$d/sshd.log" >/dev/null 2>&1
@@ -257,6 +264,10 @@ chmod 600 "$home/.ssh/known_hosts"
   echo "UserKnownHostsFile $home/.ssh/known_hosts"
   echo 'StrictHostKeyChecking yes'
   echo 'BatchMode yes'
+  # One dropped connection under load must not fail a step: retry the TCP
+  # attempt and bound the connect wait instead of answering 255 at once.
+  echo 'ConnectionAttempts 3'
+  echo 'ConnectTimeout 10'
 } > "$home/.ssh/config"
 chmod 600 "$home/.ssh/config"
 
