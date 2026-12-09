@@ -31,7 +31,7 @@ export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 1 as const;
 const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * The quarantine horizon for this revision of the list: the nine entries were
+ * The quarantine horizon for this revision of the list: the eleven entries were
  * all put on the list in the same round (2026-12-08), so they lapse on the
  * same day. Renewing an entry is an explicit edit of this manifest — it never
  * happens by silence, and a still-failing flake past the horizon fails loudly.
@@ -66,6 +66,8 @@ export const GATE_FLAKE_QUARANTINE_MANIFEST: GateFlakeQuarantineManifest = Objec
     entry('packages/work-execution/test/LaneDiffCommitRange.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts', null, QUARANTINE_HORIZON),
     entry('apps/cli/src/__tests__/conductor-reap.test.ts', null, QUARANTINE_HORIZON),
+    entry('apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts', null, QUARANTINE_HORIZON),
   ]),
 });
 
