@@ -749,6 +749,17 @@ function doctorText(summary: DoctorSummary): string {
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
 }
 
+/** For each failing check, the ids of the other failing checks in the same pass; unknown checks never count. */
+function coFailureExcerpts(results: RunInvariantChecksResult['results']): Readonly<Record<string, readonly string[]>> {
+  const failingIds = (results ?? []).filter((r) => r.verdict === 'fail').map((r) => r.id);
+  const excerpts: Record<string, readonly string[]> = {};
+  for (const id of failingIds) {
+    const others = failingIds.filter((other) => other !== id);
+    if (others.length > 0) excerpts[id] = [`cofail=${others.join(',')}`];
+  }
+  return excerpts;
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -767,9 +778,11 @@ async function runDoctor(
       if (!composed.ok) return { status: 'skipped', reason: composed.reason };
       run = composed.run;
     }
+    const excerptsByInvariant = coFailureExcerpts(doctorResults);
     const request: DiagnoseInvariantFailureRequest = {
       projectId: doctorProjectId(options),
       results: doctorResults,
+      ...(Object.keys(excerptsByInvariant).length === 0 ? {} : { excerptsByInvariant }),
       deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
       ...doctorDebounce(options),
       unchangedDebounceMinutes: sentinelDoctorUnchangedDebounceMinutes(options),

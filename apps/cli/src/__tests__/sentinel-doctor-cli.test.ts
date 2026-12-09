@@ -1,11 +1,14 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { types } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { evaluateInvariants } from '@fleet/work-execution';
 import type {
   DiagnoseInvariantFailureRequest,
   DiagnoseInvariantFailureResult,
   InvariantResult,
+  InvariantSnapshot,
   RunInvariantChecksResult,
 } from '@fleet/work-execution';
 
@@ -168,6 +171,80 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
       run: async () => ({ outcome: 'ok', exitCode: 1, results: results({ INV7: 'unknown' }), blind: [{ id: 'INV7', consecutive: 7 }] }),
     });
     expect(c.out.join('')).toContain('sentinel-blind INV7 consecutive-unknown=7');
+  });
+
+  it('sends the INV1 stall counts and the co-failing ids of a real INV1 + INV11 failure to the doctor', async () => {
+    const entry = (runId: string, ageMin: number, jobPresent: boolean) => ({
+      runId,
+      gatingSinceIso: new Date(Date.parse(NOW) - ageMin * 60_000).toISOString(),
+      jobPresent,
+    });
+    const snapshot = {
+      gatingStalls: [entry('a', 50, false), entry('b', 40, true), entry('c', 35, false), entry('d', 31, true), entry('e', 45, true), entry('f', 1, true)],
+      worktreeCapacity: { available: 10, active: 2 },
+      diskFreeGiB: [{ root: '/a', freeGiB: 100 }],
+      creditBalance: { usd: 50 },
+      seatStats: [{ seat: 'glm', errors: 0, total: 10 }],
+      driverRestarts: [],
+      driverLease: { present: true, lapsed: false, activeRuns: 3 },
+      haltMarker: { state: 'clear' },
+      journalIntegrity: { corruptCount: 0 },
+      activeRunWorktrees: [],
+      passTimings: [3, 4, 5].map((n) => ({ durationMs: n * 400_000, slowestPhase: 'gate-poll', slowestPhaseCalls: n })),
+      seatChains: [{ role: 'fix', steps: 2, usable: 2, unavailable: [] }],
+      worktreeGc: { state: 'enabled' },
+      activeRunsBacklog: { activeRuns: 2, lastActiveRunAtIso: NOW, parked: 0, held: 0, queued: 0 },
+    };
+    const evaluated = evaluateInvariants(snapshot as unknown as InvariantSnapshot, { minFreeDiskGiB: { '/a': 10 } }, NOW, types.isProxy);
+    expect(evaluated.filter((r) => r.verdict === 'fail').map((r) => r.id)).toEqual(['INV1', 'INV11']);
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: async () => ({ outcome: 'ok', exitCode: 1, results: evaluated }),
+      doctor: async (request) => {
+        seen.push(request);
+        return COMPLETED;
+      },
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0].excerptsByInvariant).toEqual({ INV1: ['cofail=INV11'], INV11: ['cofail=INV1'] });
+    expect(seen[0].results.find((r) => r.id === 'INV1')?.evidence).toEqual(['stalled=5', 'min=5', 'noJob=2', 'oldestMin=50']);
+  });
+
+  it('lists every other failing id in cofail, in result order, and counts a blind-driven failure', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const doctor = async (request: DiagnoseInvariantFailureRequest) => {
+      seen.push(request);
+      return COMPLETED;
+    };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: run({ INV1: 'fail', INV3: 'fail', INV5: 'fail' }), doctor });
+    expect(seen[0].excerptsByInvariant).toEqual({
+      INV1: ['cofail=INV3,INV5'],
+      INV3: ['cofail=INV1,INV5'],
+      INV5: ['cofail=INV1,INV3'],
+    });
+    const blindRun = async (): Promise<RunInvariantChecksResult> => ({
+      outcome: 'ok',
+      exitCode: 1,
+      results: results({ INV2: 'unknown', INV4: 'fail' }),
+      blind: [{ id: 'INV2', consecutive: 6 }],
+    });
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: blindRun, doctor });
+    expect(seen[1].excerptsByInvariant).toEqual({ INV2: ['cofail=INV4'], INV4: ['cofail=INV2'] });
+  });
+
+  it('omits excerptsByInvariant on a single failure and excludes unknown checks from cofail', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const doctor = async (request: DiagnoseInvariantFailureRequest) => {
+      seen.push(request);
+      return COMPLETED;
+    };
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: run({ INV3: 'fail', INV8: 'unknown', INV9: 'unknown' }), doctor });
+    expect(seen).toHaveLength(1);
+    expect('excerptsByInvariant' in seen[0]).toBe(false);
+    await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: run({ INV1: 'fail', INV3: 'fail', INV8: 'unknown' }), doctor });
+    expect(seen[1].excerptsByInvariant).toEqual({ INV1: ['cofail=INV3'], INV3: ['cofail=INV1'] });
+    expect(JSON.stringify(seen[1].excerptsByInvariant)).not.toContain('INV8');
   });
 
   it('does not run the doctor without --doctor', async () => {

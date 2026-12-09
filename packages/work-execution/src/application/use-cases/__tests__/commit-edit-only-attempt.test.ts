@@ -26,7 +26,8 @@ import type {
   LaneDiffCheckRequest,
   LaneDiffCheckResult,
 } from '../../ports/out/LaneDiffCheckPort.out-port.js';
-import type { LaneDiffFinding } from '../../../domain/lane-diff-check.js';
+import { checkLaneDiff, type LaneDiffChangedPath, type LaneDiffFinding } from '../../../domain/lane-diff-check.js';
+import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { CommitEditOnlyAttemptUseCase } from '../CommitEditOnlyAttemptUseCase.use-case.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
@@ -113,6 +114,7 @@ function briefFiles(manifest: Record<string, unknown>) {
 function frozenManifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     allowedPathPrefixes: ['packages/example/'],
+    ownedPaths: ['packages/example/'],
     ...overrides,
   };
 }
@@ -179,6 +181,8 @@ function makeLane(options: {
   initialDiffOutcome?: LaneDiffCheckResult;
   workspaceOutcome?: CommitLaneOutputResult;
   inspectWorktree?: ((request: InspectWorktreeRequest) => unknown) | 'missing';
+  /** When set, the diff port runs the pure `checkLaneDiff` over these changed paths with the request's scope. */
+  domainChangedPaths?: LaneDiffChangedPath[];
 } = {}): LaneSetup {
   const repo = makeAttemptRepo();
   const journal = makeJournal();
@@ -189,6 +193,16 @@ function makeLane(options: {
   const diffPort: LaneDiffCheckPort = {
     async checkLaneDiff(request) {
       diffRequests.push(request);
+      if (options.domainChangedPaths !== undefined) {
+        const verdict = checkLaneDiff({
+          changedPaths: options.domainChangedPaths,
+          allowedPathPrefixes: request.allowedPathPrefixes,
+          ownedPaths: request.ownedPaths,
+          expectedArtifacts: request.expectedArtifacts,
+          secretPatterns: LANE_DIFF_SECRET_PATTERNS,
+        });
+        return verdict.ok ? { outcome: 'clean' } : { outcome: 'findings', findings: verdict.findings };
+      }
       return diffOutcome;
     },
   };
@@ -579,6 +593,102 @@ describe('CommitEditOnlyAttemptUseCase', () => {
     expect(result).toMatchObject({ outcome: 'refused', reason: 'no-allowed-prefixes' });
     expect(lane.commits).toHaveLength(0);
     expect(manyPrefixes).toHaveLength(4097);
+  });
+
+  it('refuses no-allowed-prefixes when manifest has no ownedPaths or empty ownedPaths', async () => {
+    const malformed: Record<string, unknown>[] = [
+      { allowedPathPrefixes: ['packages/example/'] },
+      frozenManifest({ ownedPaths: undefined }),
+      frozenManifest({ ownedPaths: [] }),
+      frozenManifest({ ownedPaths: null }),
+      frozenManifest({ ownedPaths: 'packages/example/' }),
+      frozenManifest({ ownedPaths: ['packages/example/', 7] }),
+      frozenManifest({ ownedPaths: Array.from({ length: 4097 }, () => 'packages/example/') }),
+    ];
+    for (const manifest of malformed) {
+      const bundle = briefFiles(manifest);
+      const lane = makeLane({ attempt: endedAttempt({ briefDigest: bundle.digest }), brief: bundle });
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+      expect(result).toEqual({ outcome: 'refused', reason: 'no-allowed-prefixes', findings: [] });
+      expect(lane.journal.entries.map((entry) => entry.detail)).toEqual([
+        'edit-only commit refused: no-owned-paths',
+      ]);
+      expect(lane.commits).toHaveLength(0);
+      expect(lane.diffRequests).toHaveLength(0);
+    }
+    // Positive control: the same lane with a valid owned list commits.
+    expect((await makeLane().useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).outcome).toBe('committed');
+  });
+
+  it('refuses when manifest expectedArtifacts is malformed', async () => {
+    const malformed: Record<string, unknown>[] = [
+      frozenManifest({ expectedArtifacts: 'packages/example/report.md' }),
+      frozenManifest({ expectedArtifacts: null }),
+      frozenManifest({ expectedArtifacts: ['packages/example/report.md', 5] }),
+      frozenManifest({ expectedArtifacts: [''] }),
+      frozenManifest({ expectedArtifacts: Array.from({ length: 4097 }, () => 'packages/example/r.md') }),
+    ];
+    for (const manifest of malformed) {
+      const bundle = briefFiles(manifest);
+      const lane = makeLane({ attempt: endedAttempt({ briefDigest: bundle.digest }), brief: bundle });
+      const result = await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+      expect(result).toEqual({ outcome: 'refused', reason: 'no-allowed-prefixes', findings: [] });
+      expect(lane.journal.entries.map((entry) => entry.detail)).toEqual([
+        'edit-only commit refused: invalid-expected-artifacts',
+      ]);
+      expect(lane.commits).toHaveLength(0);
+    }
+    // Positive control: a valid list, and an absent one (defaults to empty), commit.
+    const valid = briefFiles(frozenManifest({ expectedArtifacts: ['packages/example/report.md'] }));
+    const validLane = makeLane({ attempt: endedAttempt({ briefDigest: valid.digest }), brief: valid });
+    expect((await validLane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).outcome).toBe('committed');
+    expect((await makeLane().useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).outcome).toBe('committed');
+  });
+
+  it('forwards ownedPaths and expectedArtifacts to checkLaneDiff at collect and at the staged re-scan', async () => {
+    const bundle = briefFiles(
+      frozenManifest({
+        ownedPaths: ['packages/example/owned/'],
+        expectedArtifacts: ['packages/example/report.md'],
+      }),
+    );
+    const lane = makeLane({ attempt: endedAttempt({ briefDigest: bundle.digest }), brief: bundle });
+    await lane.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+    expect(lane.diffRequests[0]).toMatchObject({
+      ownedPaths: ['packages/example/owned/'],
+      expectedArtifacts: ['packages/example/report.md'],
+    });
+    await lane.commits[0]!.verifyStagedContent!();
+    expect(lane.diffRequests[lane.diffRequests.length - 1]).toMatchObject({
+      ownedPaths: ['packages/example/owned/'],
+      expectedArtifacts: ['packages/example/report.md'],
+    });
+  });
+
+  it('refuses diff-findings when a changed path is inside allowedPathPrefixes but outside ownedPaths', async () => {
+    const narrow = briefFiles(frozenManifest({ ownedPaths: ['packages/example/owned/'] }));
+    const outside = makeLane({
+      attempt: endedAttempt({ briefDigest: narrow.digest }),
+      brief: narrow,
+      domainChangedPaths: [{ path: 'packages/example/other.ts', status: 'added' }],
+    });
+    const refused = await outside.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' });
+    expect(refused).toEqual({
+      outcome: 'refused',
+      reason: 'diff-findings',
+      findings: [{ path: 'packages/example/other.ts', rule: 'outside-owned-paths' }],
+    });
+    expect(outside.commits).toHaveLength(0);
+    expect(outside.journal.entries[0]!.detail).toBe(
+      'edit-only commit refused: diff-findings (outside-owned-paths@packages/example/other.ts)',
+    );
+    // Positive control: a path under the owned directory commits in the same lane shape.
+    const owned = makeLane({
+      attempt: endedAttempt({ briefDigest: narrow.digest }),
+      brief: narrow,
+      domainChangedPaths: [{ path: 'packages/example/owned/a.ts', status: 'added' }],
+    });
+    expect((await owned.useCase.commitEditOnlyAttempt({ attemptId: 'attempt-1' })).outcome).toBe('committed');
   });
 
   it('findings are refused diff-findings, the workspace is never called and the journal names the rule and path only (CB8)', async () => {

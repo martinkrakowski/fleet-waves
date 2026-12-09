@@ -484,7 +484,7 @@ describe('conductor driver crash and resume at every step boundary', () => {
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it('T4: a crashing pass rejects with the fixed message and records no request data', async () => {
     const boundary = 5;

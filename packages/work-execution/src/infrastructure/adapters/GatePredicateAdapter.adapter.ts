@@ -180,8 +180,8 @@ const GIT_TIMEOUT_MS = 60 * 1000;
  * when the build consumed the budget.
  */
 const E2E_JOB_BUDGET_MS = 15 * 60 * 1000;
-/** Vitest workers a conducted gate's test command may start (the config's own default is the same). */
-const GATE_TEST_WORKERS = 4;
+/** Vitest workers a conducted gate's test command may start; intentionally lowered to 3 to avoid worker oversubscription on the runner host. */
+const GATE_TEST_WORKERS = 3;
 /** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
 const GATE_TURBO_CONCURRENCY = 2;
 /** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
