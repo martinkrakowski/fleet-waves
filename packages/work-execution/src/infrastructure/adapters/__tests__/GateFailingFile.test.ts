@@ -98,6 +98,21 @@ describe('extractFailingFiles (GT2a)', () => {
     ]);
   });
 
+  it('keeps output order across pattern kinds so the first file is the first one named', () => {
+    const output = [
+      ' ❯ src/frame.test.ts:4:2',
+      ' FAIL  src/later.test.ts > suite > second',
+      ' ❯ src/frame.test.ts:9:1',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, WORK_EXECUTION_TEST)).toEqual([
+      'packages/work-execution/src/frame.test.ts',
+      'packages/work-execution/src/later.test.ts',
+    ]);
+    expect(extractFailingFile(output, '', WORKTREE, WORK_EXECUTION_TEST)).toBe(
+      'packages/work-execution/src/frame.test.ts',
+    );
+  });
+
   it('returns every distinct screened file for a multi-file tsc failure', () => {
     const output = [
       'apps/cli/src/x.ts(1,2): error TS2322: first',

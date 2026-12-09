@@ -93,25 +93,35 @@ function linesOf(text: string, defaultDir: string | null): OutputLine[] {
   });
 }
 
-function collectScreened(
-  found: string[],
-  lines: readonly OutputLine[],
-  pattern: RegExp,
-  worktreePath: string,
-  followedBy?: RegExp,
-): void {
+interface FailingFileRule {
+  readonly pattern: RegExp;
+  readonly followedBy?: RegExp;
+}
+
+const FAILING_FILE_RULES: readonly FailingFileRule[] = [
+  { pattern: VITEST_FAIL },
+  { pattern: VITEST_FRAME },
+  { pattern: TSC_ERROR },
+  { pattern: ESLINT_HEADER, followedBy: ESLINT_ROW },
+];
+
+/** Output order is the contract: each line is read once, and the first rule that names a file on it wins. */
+function collectScreened(found: string[], lines: readonly OutputLine[], worktreePath: string): void {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as OutputLine;
-    const match = pattern.exec(line.text);
-    if (match === null || match[1] === undefined) {
-      continue;
-    }
-    if (followedBy !== undefined && !followedBy.test(lines[index + 1]?.text ?? '')) {
-      continue;
-    }
-    const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
-    if (screened !== null && !isSecretShaped(screened) && !found.includes(screened)) {
-      found.push(screened);
+    for (const rule of FAILING_FILE_RULES) {
+      const match = rule.pattern.exec(line.text);
+      if (match === null || match[1] === undefined) {
+        continue;
+      }
+      if (rule.followedBy !== undefined && !rule.followedBy.test(lines[index + 1]?.text ?? '')) {
+        continue;
+      }
+      const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
+      if (screened !== null && !isSecretShaped(screened) && !found.includes(screened)) {
+        found.push(screened);
+      }
+      break;
     }
   }
 }
@@ -139,10 +149,7 @@ export function extractFailingFiles(
     const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
     const lines = linesOf(text, commandWorkspaceDir(argv));
     const found: string[] = [];
-    collectScreened(found, lines, VITEST_FAIL, worktreePath);
-    collectScreened(found, lines, VITEST_FRAME, worktreePath);
-    collectScreened(found, lines, TSC_ERROR, worktreePath);
-    collectScreened(found, lines, ESLINT_HEADER, worktreePath, ESLINT_ROW);
+    collectScreened(found, lines, worktreePath);
     return found;
   } catch {
     return [];
