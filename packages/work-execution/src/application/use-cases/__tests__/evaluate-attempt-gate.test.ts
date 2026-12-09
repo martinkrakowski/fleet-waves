@@ -8,7 +8,11 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { RequestAttemptAcceptanceUseCase, parseStoredPredicateResult } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import {
+  MAX_JOURNAL_FAILING_FILES,
+  RequestAttemptAcceptanceUseCase,
+  parseStoredPredicateResult,
+} from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type { RequestAttemptAcceptanceRequest } from '../../ports/in/RequestAttemptAcceptancePort.in-port.js';
@@ -1190,6 +1194,81 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const { deps } = makeDeps({ gate });
     const result = await new RequestAttemptAcceptanceUseCase(deps).evaluateAttemptGate(gateRequest());
     expect(result.verdict).toBe('failed');
+  });
+});
+
+describe('evaluateAttemptGate failingFiles journal (GT2a)', () => {
+  const COMMAND_NAME = 'command 1: corepack yarn build';
+
+  function gateWithFailingFiles(failingFiles: readonly string[]): FakeGatePredicatePort {
+    return new FakeGatePredicatePort({
+      outcome: 'evaluated',
+      results: [
+        ...PASS_RESULTS.slice(0, 2),
+        {
+          name: COMMAND_NAME,
+          kind: 'command',
+          verdict: 'fail',
+          exitCode: 1,
+          durationMs: 1,
+          detail: 'exit 1',
+          failingFile: failingFiles[0] ?? null,
+          failingFiles,
+        },
+      ],
+    });
+  }
+
+  function storedCommand(entries: readonly ActionJournalEntryRecord[]): GatePredicateResult | null | undefined {
+    return entries.map((entry) => parseStoredPredicateResult(entry)).find((result) => result?.name === COMMAND_NAME);
+  }
+
+  it('round-trips every failing file through the journal write and parseStoredPredicateResult', async () => {
+    const files = ['packages/work-execution/src/a.ts', 'packages/work-execution/src/b.ts'];
+    const { deps, journal } = makeDeps({ gate: gateWithFailingFiles(files) });
+    const result = await new RequestAttemptAcceptanceUseCase(deps).evaluateAttemptGate(gateRequest());
+    expect(result.verdict).toBe('failed');
+
+    const stored = storedCommand(journal.entries);
+    expect(stored).toMatchObject({ verdict: 'fail', failingFile: files[0], failingFiles: files });
+    expect(stored).not.toHaveProperty('failingFilesTruncated');
+  });
+
+  it('caps failingFiles at MAX_JOURNAL_FAILING_FILES with truncated flag and ignores malformed stored failingFiles', async () => {
+    const many = Array.from({ length: MAX_JOURNAL_FAILING_FILES + 5 }, (_, index) => `packages/work-execution/src/f${index}.ts`);
+    const { deps, journal } = makeDeps({ gate: gateWithFailingFiles(many) });
+    await new RequestAttemptAcceptanceUseCase(deps).evaluateAttemptGate(gateRequest());
+
+    const entry = journal.entries.find((candidate) => parseStoredPredicateResult(candidate)?.name === COMMAND_NAME);
+    expect(entry).toBeDefined();
+    const detail = JSON.parse(entry?.detail as string) as Record<string, unknown>;
+    expect(detail.failingFiles).toEqual(many.slice(0, MAX_JOURNAL_FAILING_FILES));
+    expect(detail.truncated).toBe(true);
+    expect(storedCommand(journal.entries)).toMatchObject({
+      failingFiles: many.slice(0, MAX_JOURNAL_FAILING_FILES),
+      failingFilesTruncated: true,
+    });
+
+    const base = { predicate: COMMAND_NAME, kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'exit 1' };
+    const withFiles = (failingFiles: unknown) =>
+      ({ ...entry, detail: JSON.stringify({ ...base, failingFiles }) }) as ActionJournalEntryRecord;
+
+    const nonArray = parseStoredPredicateResult(withFiles('packages/work-execution/src/a.ts'));
+    expect(nonArray).not.toBeNull();
+    expect(nonArray).not.toHaveProperty('failingFiles');
+    expect(nonArray).not.toHaveProperty('failingFilesTruncated');
+
+    const mixed = parseStoredPredicateResult(
+      withFiles([
+        '/home/someone/abs.ts',
+        42,
+        'packages/work-execution/src/ok.ts',
+        'packages/work-execution/src/ok.ts',
+        '../../escape.ts',
+      ]),
+    );
+    expect(mixed).toMatchObject({ failingFiles: ['packages/work-execution/src/ok.ts'] });
+    expect(mixed).not.toHaveProperty('failingFilesTruncated');
   });
 });
 
