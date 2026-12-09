@@ -29,6 +29,8 @@
 
 import { isPlainRecordObject } from './record-schema-version.js';
 import { isZonedIsoDateTime } from './conductor-halt.js';
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataRefusalReason } from '@fleet/shared';
 
 /**
  * The consumer-side stop authority event. Exactly FC12A's seven keys, with
@@ -212,4 +214,306 @@ export function authorityEventForStop(input: unknown): AuthorityEventMappingResu
     // inside `isPlainRecordObject`; the refusal is typed, never a throw.
     return { ok: false, reason: 'invalid-input' };
   }
+}
+
+/**
+ * Pure builders for the membership-change, key-change and break-glass
+ * authority events (FC12G). Each event is LOCAL to `work-execution` and
+ * mirrors FC12A's seven-field `AuthorityEvent` contract by value; the
+ * supplier modules are never imported across the seam.
+ *
+ * Hostile-input rule: the untrusted input is read ONCE, wholesale, through
+ * `snapshotPlainData` (`@fleet/shared`) with `DEFAULT_PLAIN_DATA_LIMITS`,
+ * using an injected `isProxy` detector. Every later read touches only the
+ * frozen snapshot, so no trap or getter of the original can run again. No
+ * refusal ever echoes a supplied value, and the break-glass `reasonDigest`
+ * is validated only — it is never emitted on the event.
+ */
+
+/** The FC12A event kinds this context emits. */
+export type EmittedAuthorityEventKind = 'membership-change' | 'key-change' | 'operator-access';
+
+/** Exactly FC12A's seven keys, with `kind` narrowed to what this context emits. */
+export interface EmittedAuthorityEvent {
+  readonly eventId: string;
+  readonly kind: EmittedAuthorityEventKind;
+  readonly actor: string;
+  /** `null` means the default organisation (FC12A's rule). */
+  readonly organizationId: string | null;
+  readonly atIso: string;
+  readonly beforeRevision: string | null;
+  readonly afterRevision: string | null;
+}
+
+/** Refusal codes the FC12G builders return; none echo any supplied value. */
+export type AuthorityEventBuildRefusal =
+  | 'invalid-input'
+  | 'invalid-event-id'
+  | 'invalid-actor'
+  | 'invalid-organization-id'
+  | 'invalid-at-iso'
+  | 'invalid-revision'
+  | 'invalid-reason-digest';
+
+/** The outcome of one FC12G builder call. */
+export type AuthorityEventBuildResult =
+  | { readonly ok: true; readonly event: EmittedAuthorityEvent }
+  | { readonly ok: false; readonly reason: AuthorityEventBuildRefusal };
+
+/** The digest shape a break-glass `reasonDigest` must match (lowercase hex, 64 characters). */
+const REASON_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/** Hostile or structural `snapshotPlainData` refusals: all map to `invalid-input`. */
+const STRUCTURAL_REFUSALS: readonly PlainDataRefusalReason[] = [
+  'proxy',
+  'accessor',
+  'not-plain',
+  'not-enumerable',
+  'symbol-key',
+  'sparse-array',
+  'cycle',
+  'detector-threw',
+  'hostile',
+  'invalid-limits',
+  'too-many-keys',
+  'too-many-items',
+  'too-many-nodes',
+  'too-deep',
+];
+
+/** Maps one `snapshotPlainData` refusal, by reason and field path, to a builder refusal. */
+function mapSnapshotRefusal(reason: PlainDataRefusalReason, path: string | null): AuthorityEventBuildRefusal {
+  if (STRUCTURAL_REFUSALS.includes(reason) || path === null) {
+    return 'invalid-input';
+  }
+  if (path === 'eventId' || path.startsWith('eventId.')) {
+    return 'invalid-event-id';
+  }
+  if (path === 'actor' || path.startsWith('actor.')) {
+    return 'invalid-actor';
+  }
+  if (path === 'organizationId' || path.startsWith('organizationId.')) {
+    return 'invalid-organization-id';
+  }
+  if (path === 'atIso' || path.startsWith('atIso.')) {
+    return 'invalid-at-iso';
+  }
+  if (
+    path === 'beforeRevision' ||
+    path === 'afterRevision' ||
+    path.startsWith('beforeRevision.') ||
+    path.startsWith('afterRevision.')
+  ) {
+    return 'invalid-revision';
+  }
+  if (path === 'reasonDigest' || path.startsWith('reasonDigest.')) {
+    return 'invalid-reason-digest';
+  }
+  return 'invalid-input';
+}
+
+/** The keys required of a membership-change or key-change input, in FC12A field order. */
+const EVENT_INPUT_KEYS: readonly string[] = [
+  'eventId',
+  'actor',
+  'organizationId',
+  'atIso',
+  'beforeRevision',
+  'afterRevision',
+];
+
+/** The keys required of a break-glass input: the six event keys plus the validated-only digest. */
+const BREAK_GLASS_INPUT_KEYS: readonly string[] = [...EVENT_INPUT_KEYS, 'reasonDigest'];
+
+/** The strict key-read outcome of the one own-key enumeration on the snapshot. */
+type BuilderInputRead =
+  | { readonly ok: true; readonly snapshot: Record<string, unknown> }
+  | { readonly ok: false; readonly refusal: AuthorityEventBuildRefusal };
+
+/**
+ * Reads untrusted builder input ONCE through `snapshotPlainData` and checks
+ * the frozen snapshot's key set with a single `Reflect.ownKeys` enumeration,
+ * refusing prototype-polluting, symbol, non-enumerable, missing and extra
+ * keys. The snapshot value returned is a frozen deep copy: every later read
+ * is a plain read of a plain object, never of the original input.
+ */
+function readBuilderInput(
+  input: unknown,
+  requiredKeys: readonly string[],
+  isProxy: IsProxy,
+): BuilderInputRead {
+  const snap = snapshotPlainData(input, isProxy);
+  if (!snap.ok) {
+    return { ok: false, refusal: mapSnapshotRefusal(snap.reason, snap.path) };
+  }
+  const snapshot = snap.value;
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return { ok: false, refusal: 'invalid-input' };
+  }
+  let ownKeys: PropertyKey[];
+  try {
+    ownKeys = Reflect.ownKeys(snapshot);
+  } catch {
+    return { ok: false, refusal: 'invalid-input' };
+  }
+  // One enumeration: refuses prototype-polluting, symbol and extra keys and
+  // bounds the key count at O(1) per key afterwards.
+  if (ownKeys.length !== requiredKeys.length) {
+    return { ok: false, refusal: 'invalid-input' };
+  }
+  for (const key of ownKeys) {
+    if (typeof key !== 'string' || PROTOTYPE_KEYS.includes(key)) {
+      return { ok: false, refusal: 'invalid-input' };
+    }
+    if (!requiredKeys.includes(key)) {
+      return { ok: false, refusal: 'invalid-input' };
+    }
+  }
+  return { ok: true, snapshot: snapshot as Record<string, unknown> };
+}
+
+/** Shared validation-and-emission body: one snapshot read, then field checks and emission. */
+function buildAuthorityEvent(
+  input: unknown,
+  requiredKeys: readonly string[],
+  kind: EmittedAuthorityEventKind,
+  isProxy: IsProxy,
+): AuthorityEventBuildResult {
+  const read = readBuilderInput(input, requiredKeys, isProxy);
+  if (!read.ok) {
+    return { ok: false, reason: read.refusal };
+  }
+  return emitAuthorityEvent(read.snapshot, kind);
+}
+
+/** Validates `eventId` on the frozen snapshot. */
+function checkEventId(snapshot: Record<string, unknown>): AuthorityEventBuildRefusal | null {
+  const value = snapshot['eventId'];
+  if (typeof value !== 'string' || !isBoundedRequiredText(value, MAX_STOP_AUTHORITY_FIELD_LENGTH)) {
+    return 'invalid-event-id';
+  }
+  return null;
+}
+
+/** Validates `actor` on the frozen snapshot. */
+function checkActor(snapshot: Record<string, unknown>): AuthorityEventBuildRefusal | null {
+  const value = snapshot['actor'];
+  if (typeof value !== 'string' || !AUTHORITY_ACTOR_PATTERN.test(value)) {
+    return 'invalid-actor';
+  }
+  return null;
+}
+
+/** Validates `organizationId` on the frozen snapshot. */
+function checkOrganizationId(snapshot: Record<string, unknown>): AuthorityEventBuildRefusal | null {
+  const value = snapshot['organizationId'];
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string' || !isBoundedRequiredText(value, MAX_STOP_AUTHORITY_FIELD_LENGTH)) {
+    return 'invalid-organization-id';
+  }
+  return null;
+}
+
+/** Validates `atIso` on the frozen snapshot (never reads a clock). */
+function checkAtIso(snapshot: Record<string, unknown>): AuthorityEventBuildRefusal | null {
+  const value = snapshot['atIso'];
+  if (typeof value !== 'string') {
+    return 'invalid-at-iso';
+  }
+  if (value.length > MAX_STOP_AUTHORITY_AT_ISO_LENGTH || !isZonedIsoDateTime(value)) {
+    return 'invalid-at-iso';
+  }
+  return null;
+}
+
+/** Validates `beforeRevision` and `afterRevision` on the frozen snapshot. */
+function checkRevisions(snapshot: Record<string, unknown>): AuthorityEventBuildRefusal | null {
+  for (const key of ['beforeRevision', 'afterRevision']) {
+    const value = snapshot[key];
+    if (value === null) {
+      continue;
+    }
+    if (typeof value !== 'string' || !isBoundedRequiredText(value, MAX_STOP_AUTHORITY_FIELD_LENGTH)) {
+      return 'invalid-revision';
+    }
+  }
+  return null;
+}
+
+/** Shared field-validation-and-emission body over an already key-checked snapshot. */
+function emitAuthorityEvent(
+  snapshot: Record<string, unknown>,
+  kind: EmittedAuthorityEventKind,
+): AuthorityEventBuildResult {
+  const refusal =
+    checkEventId(snapshot) ??
+    checkActor(snapshot) ??
+    checkOrganizationId(snapshot) ??
+    checkAtIso(snapshot) ??
+    checkRevisions(snapshot);
+  if (refusal !== null) {
+    return { ok: false, reason: refusal };
+  }
+  return {
+    ok: true,
+    event: Object.freeze({
+      eventId: snapshot['eventId'] as string,
+      kind: kind as EmittedAuthorityEventKind,
+      actor: snapshot['actor'] as string,
+      organizationId: snapshot['organizationId'] as string | null,
+      atIso: snapshot['atIso'] as string,
+      beforeRevision: snapshot['beforeRevision'] as string | null,
+      afterRevision: snapshot['afterRevision'] as string | null,
+    }),
+  };
+}
+
+/**
+ * Maps one untrusted membership-change input into a frozen seven-key
+ * `EmittedAuthorityEvent` with `kind: 'membership-change'`. Never throws,
+ * never reads a clock, never runs a getter or Proxy trap and never echoes a
+ * supplied value into a reason.
+ */
+export function authorityEventForMembershipChange(
+  input: unknown,
+  isProxy: IsProxy = () => false,
+): AuthorityEventBuildResult {
+  return buildAuthorityEvent(input, EVENT_INPUT_KEYS, 'membership-change', isProxy);
+}
+
+/**
+ * Maps one untrusted key-change input into a frozen seven-key
+ * `EmittedAuthorityEvent` with `kind: 'key-change'`. No key-material field
+ * is accepted (an input carrying one has an extra key and refuses) and none
+ * is emitted.
+ */
+export function authorityEventForKeyChange(
+  input: unknown,
+  isProxy: IsProxy = () => false,
+): AuthorityEventBuildResult {
+  return buildAuthorityEvent(input, EVENT_INPUT_KEYS, 'key-change', isProxy);
+}
+
+/**
+ * Maps one untrusted break-glass input into a frozen seven-key
+ * `EmittedAuthorityEvent` with `kind: 'operator-access'`. The required
+ * `reasonDigest` is validated against `/^[0-9a-f]{64}$/` and NEVER emitted:
+ * the returned event carries only the seven FC12A keys, never the digest,
+ * raw reason text or any extra field.
+ */
+export function authorityEventForBreakGlass(
+  input: unknown,
+  isProxy: IsProxy = () => false,
+): AuthorityEventBuildResult {
+  const read = readBuilderInput(input, BREAK_GLASS_INPUT_KEYS, isProxy);
+  if (!read.ok) {
+    return { ok: false, reason: read.refusal };
+  }
+  const digest = read.snapshot['reasonDigest'];
+  if (typeof digest !== 'string' || !REASON_DIGEST_PATTERN.test(digest)) {
+    return { ok: false, reason: 'invalid-reason-digest' };
+  }
+  return emitAuthorityEvent(read.snapshot, 'operator-access');
 }
