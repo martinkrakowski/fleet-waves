@@ -20,6 +20,7 @@ import {
 } from './park-findings-view.js';
 import {
   readBoundedDenseArray,
+  readDataProperty,
   readPlainRecordWithOptionalKeys,
   snapshotPlainDataRecord,
 } from './plain-record-reads.js';
@@ -324,15 +325,42 @@ const SEAT_HISTORY_MALFORMED: SeatHistoryRead = { kind: 'malformed' };
 const SEAT_HISTORY_TOO_LONG: SeatHistoryRead = { kind: 'too-long' };
 
 /**
+ * Whether `value` has at most `max` own enumerable string keys. A `for...in`
+ * walk counts them and stops at `max + 1`, so an over-wide object is refused
+ * before any key list is built or any key is copied. It reads no value, so no
+ * getter runs; a walk that throws is refused.
+ */
+function hasAtMostEnumerableKeys(value: object, max: number): boolean {
+  try {
+    let seen = 0;
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) {
+        seen += 1;
+        if (seen > max) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * One history entry, decoded at the boundary with `snapshotPlainDataRecord`
  * (which reads only own descriptors, so no getter ever runs) and projected to
  * `{ reasonCode, mode }` (absent fields read as `null`). The entry must be a
  * plain, non-empty record of at most `maxKeys` own enumerable data keys, with
  * no symbol, hidden, accessor or prototype-polluting key. A Proxy is refused
- * before any other operation touches it. Null when the entry is malformed.
+ * before any other operation touches it, and the key count is gated before
+ * the copy. Null when the entry is malformed.
  */
 function projectSeatHistoryEntry(entry: unknown, isProxy: IsProxy): SeatHistoryProjection | null {
-  if (typeof entry !== 'object' || entry === null || isProxy(entry)) {
+  if (typeof entry !== 'object' || entry === null || isProxy(entry) || !isPlainRecordObject(entry)) {
+    return null;
+  }
+  if (!hasAtMostEnumerableKeys(entry, SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys)) {
     return null;
   }
   const copy = snapshotPlainDataRecord(entry);
@@ -340,7 +368,7 @@ function projectSeatHistoryEntry(entry: unknown, isProxy: IsProxy): SeatHistoryP
     return null;
   }
   const keys = Object.keys(copy);
-  if (keys.length === 0 || keys.length > SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys) {
+  if (keys.length === 0) {
     return null;
   }
   if (keys.some((key) => PROTOTYPE_POLLUTING_KEYS.includes(key))) {
@@ -360,25 +388,33 @@ function projectSeatHistoryEntry(entry: unknown, isProxy: IsProxy): SeatHistoryP
  * or an extra key before any element is handed to the projection.
  */
 function projectSeatHistory(history: unknown, isProxy: IsProxy): SeatHistoryRead {
-  if (isProxy(history)) {
-    return SEAT_HISTORY_MALFORMED;
-  }
-  if (Array.isArray(history) && history.length > PARK_ESCALATION_HISTORY_MAX) {
-    return SEAT_HISTORY_TOO_LONG;
-  }
-  const bounded = readBoundedDenseArray(history, PARK_ESCALATION_HISTORY_MAX);
-  if (bounded === null) {
-    return SEAT_HISTORY_MALFORMED;
-  }
-  const entries: SeatHistoryProjection[] = [];
-  for (const entry of bounded.array) {
-    const projected = projectSeatHistoryEntry(entry, isProxy);
-    if (projected === null) {
+  try {
+    if (isProxy(history) || !Array.isArray(history)) {
       return SEAT_HISTORY_MALFORMED;
     }
-    entries.push(projected);
+    const length = readDataProperty(history, 'length', isProxy);
+    if (!length.ok || typeof length.value !== 'number') {
+      return SEAT_HISTORY_MALFORMED;
+    }
+    if (length.value > PARK_ESCALATION_HISTORY_MAX) {
+      return SEAT_HISTORY_TOO_LONG;
+    }
+    const bounded = readBoundedDenseArray(history, PARK_ESCALATION_HISTORY_MAX);
+    if (bounded === null) {
+      return SEAT_HISTORY_MALFORMED;
+    }
+    const entries: SeatHistoryProjection[] = [];
+    for (const entry of bounded.array) {
+      const projected = projectSeatHistoryEntry(entry, isProxy);
+      if (projected === null) {
+        return SEAT_HISTORY_MALFORMED;
+      }
+      entries.push(projected);
+    }
+    return { kind: 'ok', entries };
+  } catch {
+    return SEAT_HISTORY_MALFORMED;
   }
-  return { kind: 'ok', entries };
 }
 
 type SeatInputPreparation =
@@ -387,14 +423,16 @@ type SeatInputPreparation =
 
 /**
  * The pre-snapshot pass over the caller's input, decoded at the boundary with
- * the shared plain-record readers (`isPlainRecordObject`,
- * `snapshotPlainDataRecord`, `readBoundedDenseArray`): the root is copied
- * once through its own descriptors (no getter or Proxy trap ever runs), and
- * `history` is projected so the snapshot walks `O(256 * 2)` nodes rather than
- * the caller's full entries. It refuses a non-record root, an accessor,
- * hidden, symbol or prototype-polluting root key, and returns a fresh
- * null-prototype root holding the projected history and the caller's other
- * values, which `snapshotPlainData` then copies.
+ * the shared plain-record readers (`isPlainRecordObject`, `readDataProperty`,
+ * `snapshotPlainDataRecord`, `readBoundedDenseArray`): the root key count is
+ * gated before any key is copied, an own `history` accessor is refused as
+ * `malformed-history` without being read, the root is copied once through its
+ * own descriptors (no getter or Proxy trap ever runs), and `history` is
+ * projected so the snapshot walks `O(256 * 2)` nodes rather than the caller's
+ * full entries. It refuses a non-record root, an accessor, hidden, symbol or
+ * prototype-polluting root key, and returns a fresh null-prototype root
+ * holding the projected history and the caller's other values, which
+ * `snapshotPlainData` then copies.
  */
 function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparation {
   if (typeof isProxy !== 'function') {
@@ -404,6 +442,12 @@ function prepareSeatInput(input: unknown, isProxy: IsProxy): SeatInputPreparatio
   // before a single trap can fire.
   if (typeof input !== 'object' || input === null || isProxy(input) || !isPlainRecordObject(input)) {
     return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  if (!hasAtMostEnumerableKeys(input, SEAT_ESCALATION_SNAPSHOT_LIMITS.maxKeys)) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_PARKED };
+  }
+  if (Object.hasOwn(input, 'history') && !readDataProperty(input, 'history', isProxy).ok) {
+    return { kind: 'refused', decision: STAY_SEAT_MALFORMED_HISTORY };
   }
   const decoded = snapshotPlainDataRecord(input);
   if (decoded === null || hasPollutingKey(decoded)) {
