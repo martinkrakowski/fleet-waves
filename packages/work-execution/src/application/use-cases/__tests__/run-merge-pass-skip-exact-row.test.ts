@@ -714,6 +714,20 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
     expect(result.entries.map((row) => row.entryId)).toEqual([entry.entryId]);
   });
 
+  it('refusal: a transparent Proxy around an otherwise valid would-already-merged row is not a hit: the entry is forge-read', async () => {
+    // Asserts: the isProxy detector refuses the row before any field read, so
+    // the proxied valid row excludes nothing. Cost bound: O(1), one row.
+    const entry = makeEntry({ pullRequest: 1 });
+    const row = new Proxy(dryRun(keyFor(1, HEAD12, 'would-already-merged'), 'would-already-merged'), {});
+    const harness = makeHarness({ records: [entry], list: () => [row] });
+
+    const result = await harness.useCase.runMergePass(harness.request);
+
+    expect(result.outcome).toBe('completed');
+    expect(harness.forge.calls).toBe(1);
+    expect(result.entries.map((r) => r.entryId)).toEqual([entry.entryId]);
+  });
+
   it('refusal: a Proxy listing whose get traps throw fails open: the entry is forge-read, never pass-failed', async () => {
     // Asserts: Array.isArray of a Proxy over an array is true, so the read
     // reaches the length check; a get trap that throws on every property fails

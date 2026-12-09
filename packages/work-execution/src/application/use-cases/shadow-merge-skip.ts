@@ -5,6 +5,7 @@
  * No I/O beyond the journal port passed by the caller.
  */
 
+import type { IsProxy } from '@fleet/shared';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
@@ -54,8 +55,13 @@ export function openShadowSkipIndex(): Extract<AlreadyMergedIndex, { outcome: 'i
 export function shadowSkipHit(
   record: unknown,
   repoDigest: string,
+  isProxy?: IsProxy,
 ): { readonly key: string; readonly action: ShadowSkipAction; readonly pullRequest: number } | null {
   try {
+    // A transparent Proxy row is refused before any field read (O(1)).
+    if (isProxy !== undefined && isProxy(record)) {
+      return null;
+    }
     const view = record as {
       kind: unknown;
       outcome: unknown;
@@ -95,13 +101,13 @@ export function shadowSkipHit(
  * array with a hostile `Symbol.iterator` cannot extend the scan. A record that
  * cannot be read is ignored.
  */
-export function shadowSkipIndexFromRecords(records: readonly unknown[], repoDigest: string): ShadowSkipIndex {
+export function shadowSkipIndexFromRecords(records: readonly unknown[], repoDigest: string, isProxy?: IsProxy): ShadowSkipIndex {
   const alreadyMergedKeys = new Set<string>();
   const alreadyMergedPullRequests = new Set<number>();
   const supersededKeys = new Set<string>();
   const length = Math.min(records.length, SHADOW_SKIP_MAX_RECORDS);
   for (let position = 0; position < length; position += 1) {
-    const hit = shadowSkipHit(records[position], repoDigest);
+    const hit = shadowSkipHit(records[position], repoDigest, isProxy);
     if (hit === null) {
       continue;
     }
@@ -178,6 +184,8 @@ export interface ReadJournaledWouldAlreadyMergedInput {
   readonly shadow: boolean;
   readonly nowIso: string;
   readonly deadlineIso: string;
+  /** Trusted Proxy detector; a Proxy row is never a skip hit. */
+  readonly isProxy?: IsProxy;
 }
 
 /**
@@ -230,7 +238,7 @@ export async function readJournaledWouldAlreadyMerged(
   }
   let index: ShadowSkipIndex;
   try {
-    index = shadowSkipIndexFromRecords(records as readonly unknown[], input.repoDigest);
+    index = shadowSkipIndexFromRecords(records as readonly unknown[], input.repoDigest, input.isProxy);
   } catch {
     // A hostile iterable (a Proxy whose iterator trap throws, for example)
     // fails open to empty sets; it never escapes this read as `pass-failed`.
