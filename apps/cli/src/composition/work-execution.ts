@@ -812,6 +812,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       lanePlanRepo: lanePlanRepository,
       heldWorkOrderRepo: heldWorkOrderRepository,
       computeDigest: sha256HexDigest,
+      isProxy: types.isProxy,
     }),
     importLanePlan: new ImportLanePlanUseCase({
       lanePlanRepo: lanePlanRepository,
