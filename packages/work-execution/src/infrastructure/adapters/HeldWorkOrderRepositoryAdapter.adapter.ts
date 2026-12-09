@@ -11,6 +11,7 @@
  */
 
 import * as path from 'node:path';
+import { types } from 'node:util';
 
 import type {
   CompleteHoldIntentResult,
@@ -85,7 +86,7 @@ export function parseVersionedHeldWorkOrderStateRecord(
         body[key] = snapshot[key];
       }
     }
-    const record = validateHeldWorkOrderRecord(body);
+    const record = validateHeldWorkOrderRecord(body, types.isProxy);
     return record === null
       ? { status: 'invalid' }
       : { status: 'ok', record, schemaVersion: versionCheck.schemaVersion };
@@ -183,7 +184,7 @@ export class HeldWorkOrderRepositoryAdapter implements HeldWorkOrderRepositoryPo
   }
 
   async recordHoldIntent(input: HeldWorkOrderRecord): Promise<RecordHoldIntentResult> {
-    const record = validateHeldWorkOrderRecord(input);
+    const record = validateHeldWorkOrderRecord(input, types.isProxy);
     if (record === null || record.stage !== 'intent') {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
