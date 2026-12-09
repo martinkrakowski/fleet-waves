@@ -28,9 +28,12 @@ import {
   type ExecutionRunnerHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionDelegate,
+  type ForgeActionRequest,
   type ForgeReadAdapter,
   type GhInvocationResult,
   type resolveRoleExecutors,
+  type UsageRoute,
+  type UsageRouteRefusal,
   forgeActionPushesBranch,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
@@ -45,6 +48,7 @@ import type {
   readGitHead,
   readGitHeadLocally,
   readGitHeadOverSsh,
+  RecordedHeadRoute,
 } from '../composition.js';
 
 export interface ComposeExecutionHostsInput {
@@ -163,12 +167,15 @@ function classifyBriefAttemptId(attemptId: unknown): BriefAttemptIdClass {
  * would read as "No attempt is recorded for ...". Only a successfully read
  * store with zero (or several) matches returns null.
  */
-async function findUniqueBriefAttempt(
-  projectId: string,
-  digest: string,
+/**
+ * Read the attempt list and its length once, refusing a list whose shape the
+ * locator cannot read. Over the cap the list cannot prove a unique match, so
+ * the result is null (fail closed); a readable list comes back with the
+ * length captured exactly once, so the scan never re-reads it.
+ */
+async function readBoundedAttemptList(
   attemptRepository: BriefAttemptStore,
-  workOrderRepository: BriefWorkOrderStore,
-): Promise<AttemptRecord | null> {
+): Promise<{ readonly attempts: readonly unknown[]; readonly count: number } | null> {
   const listed = await attemptRepository.listAllAttempts();
   if (!Array.isArray(listed)) {
     throw new Error('The attempt repository returned a list that cannot be read');
@@ -177,35 +184,73 @@ async function findUniqueBriefAttempt(
   if (!Number.isSafeInteger(count) || count < 0) {
     throw new Error('The attempt repository returned a list whose length cannot be read');
   }
-  // Over the cap the list cannot prove a unique match, so the result is null
-  // (fail closed), never a throw and never a partial scan of the list.
   if (count > MAX_BRIEF_ATTEMPTS_READ) {
     return null;
   }
+  return { attempts: listed, count };
+}
+
+/**
+ * The entry's work order id when it is an object whose brief digest matches
+ * and whose work order id is a string; null otherwise (sparse holes, null,
+ * non-object entries and digest mismatches all skip). The untrusted entry's
+ * `workOrderId` is read exactly once here — a throwing getter or a changing
+ * value is observed the same single time the original guard read it.
+ */
+function hasBriefDigestAndWorkOrderId(attempt: unknown, digest: string): string | null {
+  if (attempt === undefined || attempt === null || typeof attempt !== 'object') {
+    return null;
+  }
+  const record = attempt as AttemptRecord;
+  if (record.briefDigest !== digest) {
+    return null;
+  }
+  const workOrderId = record.workOrderId;
+  return typeof workOrderId === 'string' ? workOrderId : null;
+}
+
+/**
+ * The matched entry's work order must belong to `projectId`. A repository
+ * failure propagates; an `undefined` record is a store the locator cannot
+ * read and throws. A `null` record is simply not that project.
+ */
+async function matchesProjectWorkOrder(
+  workOrderId: string,
+  projectId: string,
+  workOrderRepository: BriefWorkOrderStore,
+): Promise<boolean> {
+  const workOrder = await workOrderRepository.findWorkOrderById(workOrderId);
+  if (workOrder === undefined) {
+    throw new Error('The work order repository returned a record that cannot be read');
+  }
+  return workOrder?.projectId === projectId;
+}
+
+async function findUniqueBriefAttempt(
+  projectId: string,
+  digest: string,
+  attemptRepository: BriefAttemptStore,
+  workOrderRepository: BriefWorkOrderStore,
+): Promise<AttemptRecord | null> {
+  const bounded = await readBoundedAttemptList(attemptRepository);
+  if (bounded === null) {
+    return null;
+  }
+  const { attempts: listed, count } = bounded;
   let match: AttemptRecord | null = null;
   for (let index = 0; index < count; index += 1) {
     const attempt = listed[index];
-    if (attempt === undefined || attempt === null || typeof attempt !== 'object') {
+    const workOrderId = hasBriefDigestAndWorkOrderId(attempt, digest);
+    if (workOrderId === null) {
       continue;
     }
-    if (attempt.briefDigest !== digest) {
-      continue;
-    }
-    const workOrderId = attempt.workOrderId;
-    if (typeof workOrderId !== 'string') {
-      continue;
-    }
-    const workOrder = await workOrderRepository.findWorkOrderById(workOrderId);
-    if (workOrder === undefined) {
-      throw new Error('The work order repository returned a record that cannot be read');
-    }
-    if (workOrder?.projectId !== projectId) {
+    if (!(await matchesProjectWorkOrder(workOrderId, projectId, workOrderRepository))) {
       continue;
     }
     if (match !== null) {
       return null;
     }
-    match = attempt;
+    match = attempt as AttemptRecord;
   }
   return match;
 }
@@ -235,6 +280,281 @@ export async function findAttemptForReview(
     return null;
   }
   return attemptRepository.findAttemptById(attemptId);
+}
+
+/** The attempt read both runner adapters share: one recorded attempt per id. */
+function buildAttemptResolvers(attemptRepository: BriefAttemptStore): {
+  resolveWorktreePath: (attemptId: string) => Promise<string | null>;
+  resolveAttempt: (attemptId: string) => Promise<AttemptRecord | null>;
+} {
+  return {
+    resolveWorktreePath: async (attemptId) =>
+      (await attemptRepository.findAttemptById(attemptId))?.worktreePath ?? null,
+    resolveAttempt: async (attemptId) => await attemptRepository.findAttemptById(attemptId),
+  };
+}
+
+/**
+ * The runner capability fields the single runner and the per-attempt runner
+ * both take from the lane-runner profile; an absent profile contributes
+ * nothing (the adapter keeps its own defaults).
+ */
+function buildRunnerProfileFields(
+  runnerProfile: ReturnType<typeof resolveRunnerCapabilityProfile>,
+): {
+  capabilities?: NonNullable<ReturnType<typeof resolveRunnerCapabilityProfile>>['capabilities'];
+  runnerTransport?: NonNullable<ReturnType<typeof resolveRunnerCapabilityProfile>>['transport'];
+} {
+  if (runnerProfile === undefined) {
+    return {};
+  }
+  return { capabilities: runnerProfile.capabilities, runnerTransport: runnerProfile.transport };
+}
+
+/**
+ * AG-5: the agy runner of the installation's agy lane-runner host. Its
+ * executor runs `bin/agy-run` on that host; its mode is the host's declared
+ * agyMode (D7). Absent host or executor: no agy runner, and an agy
+ * reservation is refused as runner-not-available.
+ */
+function buildAgyRunner(
+  agyHost: NonNullable<ComposeExecutionHostsInput['agyHost']> | undefined,
+  executorForHostName: ComposeExecutionHostsInput['executorForHostName'],
+  installationModel: FleetInstallationModel | undefined,
+  resolvers: ReturnType<typeof buildAttemptResolvers>,
+): AgyRunnerAdapter | undefined {
+  if (agyHost === undefined) {
+    return undefined;
+  }
+  const agyExecutor = executorForHostName(agyHost.name);
+  if (!agyExecutor.ok) {
+    return undefined;
+  }
+  const agyProfile = resolveRunnerCapabilityProfile({
+    [agyHost.name]: installationModel!.hosts[agyHost.name],
+  });
+  return new AgyRunnerAdapter({
+    executor: agyExecutor.executor,
+    hostName: agyHost.name,
+    ...(agyHost.sshAlias !== undefined ? { sshAlias: agyHost.sshAlias } : {}),
+    mode: agyHost.mode,
+    ...(agyProfile !== undefined
+      ? { capabilities: agyProfile.capabilities, transport: agyProfile.transport }
+      : {}),
+    resolveWorktreePath: resolvers.resolveWorktreePath,
+    resolveAttempt: resolvers.resolveAttempt,
+  });
+}
+
+/**
+ * KF-15b: the usage read asks the opencode server that ran the session
+ * (`ocm-run --usage`) over the route a review of the same attempt dials: the
+ * installation host's alias, port and auth file, or the legacy environment
+ * route. A route that cannot be built refuses, which the adapter reports as
+ * `unavailable` without running anything.
+ */
+function buildOpencodeRouteForAttempt(
+  reviewLocatorRef: ComposeExecutionHostsInput['reviewLocatorRef'],
+): (attempt: AttemptRecord) => UsageRoute | UsageRouteRefusal {
+  return (attempt) => {
+    const locator = reviewLocatorRef.locator;
+    if (locator === undefined) {
+      return { ok: false, reason: 'no review locator composed' };
+    }
+    const route = locator.routeFor(attempt.runner ?? null);
+    if (route.kind === 'none') {
+      return { ok: false, reason: route.reason };
+    }
+    if (route.remotePort === undefined) {
+      return { ok: false, reason: 'no runner port recorded or configured' };
+    }
+    const sshHost = route.remoteHost !== undefined && route.remoteHost !== '' ? route.remoteHost : null;
+    return {
+      ok: true,
+      remotePort: route.remotePort,
+      sshHost,
+      authFile: route.kind === 'installation' && route.authFile !== undefined ? route.authFile : null,
+      transport: sshHost === null ? 'local' : 'ssh',
+    };
+  };
+}
+
+/** The ports and configuration the head verification reads through. */
+interface VerifyHeadDeps {
+  readonly worktreeSshHost: string | undefined;
+  readonly readGitHeadOverSsh: typeof readGitHeadOverSsh;
+  readonly readGitHeadLocally: typeof readGitHeadLocally;
+  readonly readGitHead: typeof readGitHead;
+  readonly runGitCommand: (args: readonly string[]) => Promise<string>;
+}
+
+/** The recorded route's ssh alias, or null for a local (or absent) route. */
+function recordedSshAliasOf(recordedRoute: RecordedHeadRoute | null): string | null {
+  return recordedRoute !== null && recordedRoute.route === 'ssh' ? recordedRoute.alias : null;
+}
+
+/**
+ * Read the verified HEAD through the recorded host's transport: an ssh host
+ * through its alias, a local recorded host locally, and a legacy record
+ * through the legacy route exactly as before.
+ */
+async function readAttemptHeadSha(
+  attempt: AttemptRecord,
+  recordedRoute: RecordedHeadRoute | null,
+  deps: VerifyHeadDeps,
+): Promise<string> {
+  if (recordedRoute === null) {
+    return deps.readGitHead(attempt.worktreePath, deps.worktreeSshHost);
+  }
+  if (recordedRoute.route === 'ssh') {
+    return deps.readGitHeadOverSsh(attempt.worktreePath, recordedRoute.alias);
+  }
+  return deps.readGitHeadLocally(attempt.worktreePath);
+}
+
+/**
+ * Fetch the verified branch head across from a worktree on another host and
+ * push it to origin. An unsafe ssh host refuses before any git command runs.
+ */
+async function fetchAndPushBranchFromSshHost(
+  sshHost: string,
+  worktreePath: () => string,
+  branchRef: string,
+  pushArgs: readonly string[],
+  runGitCommand: (args: readonly string[]) => Promise<string>,
+): Promise<void> {
+  if (!isSafeSshHost(sshHost)) {
+    throw new Error(`Refusing to fetch from unsafe SSH host: '${sshHost}'`);
+  }
+  // The worktree path is read only after the host is accepted, so a changing
+  // or throwing getter can never run ahead of the refusal.
+  const path = worktreePath();
+  await runGitCommand(['fetch', `${sshHost}:${path}`, branchRef, '--force']);
+  await runGitCommand(pushArgs);
+}
+
+/**
+ * A worktree that lives on another host has its branch only on that host's
+ * repository; `gh pr create` (and `push-to-pr`, which updates an existing
+ * PR's branch) needs the branch on origin, so the verified head is fetched
+ * across and pushed before the PR is opened. Only the recorded-ssh, recorded
+ * local with the push-origin flag, and legacy-ssh paths seed; every other
+ * shape seeds nothing.
+ */
+async function seedOriginIfNeeded(input: {
+  readonly shouldSeedOrigin: boolean;
+  readonly recordedResolved: boolean;
+  readonly recordedSshAlias: string | null;
+  readonly worktreeSshHost: string | undefined;
+  /** Read lazily: never touched before the seeding gate or the host refusal. */
+  readonly worktreePath: () => string;
+  readonly branchRef: string;
+  readonly pushArgs: readonly string[];
+} & Pick<VerifyHeadDeps, 'runGitCommand'>): Promise<void> {
+  const {
+    shouldSeedOrigin,
+    recordedResolved,
+    recordedSshAlias,
+    worktreeSshHost,
+    worktreePath,
+    branchRef,
+    pushArgs,
+    runGitCommand,
+  } = input;
+  if (!shouldSeedOrigin) {
+    return;
+  }
+  if (recordedSshAlias !== null) {
+    await fetchAndPushBranchFromSshHost(recordedSshAlias, worktreePath, branchRef, pushArgs, runGitCommand);
+    return;
+  }
+  if (recordedResolved && process.env.FLEET_FORGE_PUSH_ORIGIN === '1') {
+    // A recorded local host: the worktree lives on this machine, so the
+    // orchestrator fetches from the worktree path itself.
+    await runGitCommand(['fetch', worktreePath(), branchRef, '--force']);
+    await runGitCommand(pushArgs);
+    return;
+  }
+  if (!recordedResolved && worktreeSshHost !== undefined && !existsSync(worktreePath())) {
+    // Legacy record: today's fetch across the configured worktree ssh host,
+    // unchanged.
+    await fetchAndPushBranchFromSshHost(worktreeSshHost, worktreePath, branchRef, pushArgs, runGitCommand);
+  }
+}
+
+/**
+ * The reviewed GitHub CLI subprocess verifies the live HEAD of the attempt's
+ * own worktree before anything is pushed or merged, so a moved branch head is
+ * never pushed or merged on stale readiness.
+ */
+function createVerifyCurrentHeadSha(deps: {
+  readonly attemptRepository: BriefAttemptStore;
+  readonly executorForHost: ExecutorForHost;
+  readonly headRouteForExecutor: typeof headRouteForExecutor;
+} & VerifyHeadDeps): (branchName: string, request: ForgeActionRequest) => Promise<string> {
+  return async (branchName, request) => {
+    const attempt = await deps.attemptRepository.findAttemptById(request.attemptId);
+    if (attempt === null) {
+      throw new Error(`No attempt is recorded for ${request.attemptId}`);
+    }
+    // H9b2: the recorded host is the truth. Every recorded runner block is
+    // resolved through the ExecutorForHost helper: a record with a hostName
+    // is confirmed against the installation, and an alias-only record
+    // resolves through the single installation ssh host with that alias or
+    // is refused, naming the record (owner decision D2) — it never falls
+    // back to the legacy route. When the helper resolves an installation
+    // host, the recorded host's transport reads HEAD, seeds and fetches —
+    // local reads locally, an ssh host through its alias — and a host that
+    // changed or was removed refuses. A legacy record (no runner block, or
+    // the helper's legacy executor) keeps today's behaviour exactly, with
+    // the `existsSync(worktreePath)` heuristic behind the legacy branch
+    // only.
+    const recorded = attempt.runner ?? null;
+    const recordedResolution = deps.executorForHost.executorForRecordedHost(recorded);
+    if (!recordedResolution.ok) {
+      // A changed, removed or unresolvable host refuses, naming the record.
+      throw new Error(recordedResolution.reason);
+    }
+    const recordedResolved = recordedResolution.hostSpec !== undefined;
+    const recordedRoute = recordedResolved
+      ? deps.headRouteForExecutor(recordedResolution.executor)
+      : null;
+    const head = await readAttemptHeadSha(attempt, recordedRoute, deps);
+    // Only the branch-pushing kinds (push-and-open-pr, push-to-pr) build the
+    // push plumbing; every other kind (post-status, merge-pr) returns the
+    // verified head unchanged (KS7a-2).
+    if (!forgeActionPushesBranch(request.kind)) {
+      return head;
+    }
+    const branchRef = `${head}:refs/heads/${branchName}`;
+    // push-to-pr updates an existing PR branch: never force it (a non-fast-forward
+    // push fails and the action is ambiguous); the other kinds keep `-f`.
+    const pushArgs =
+      request.kind === 'push-to-pr'
+        ? ['push', 'origin', branchRef]
+        : ['push', '-f', 'origin', branchRef];
+    const recordedSshAlias = recordedSshAliasOf(recordedRoute);
+    const recordedWantsSeed = recordedResolved
+      ? recordedSshAlias !== null || process.env.FLEET_FORGE_PUSH_ORIGIN === '1'
+      : null;
+    const shouldSeedOrigin =
+      forgeActionPushesBranch(request.kind) &&
+      head === request.expectedHeadSha &&
+      (recordedWantsSeed !== null
+        ? recordedWantsSeed
+        : deps.worktreeSshHost !== undefined || process.env.FLEET_FORGE_PUSH_ORIGIN === '1');
+    await seedOriginIfNeeded({
+      shouldSeedOrigin,
+      recordedResolved,
+      recordedSshAlias,
+      worktreeSshHost: deps.worktreeSshHost,
+      worktreePath: () => attempt.worktreePath,
+      branchRef,
+      pushArgs,
+      runGitCommand: deps.runGitCommand,
+    });
+    return head;
+  };
 }
 
 export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
@@ -310,6 +630,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // script is the default; the worktree locator is resolved from the recorded
   // attempt so a later CLI process (reconcile, stop, collect) addresses the
   // same directory the dispatch used.
+  const attemptResolvers = buildAttemptResolvers(attemptRepository);
   const runner = new ExecutionRunnerAdapter({
     ocmRunBin,
     remotePort: runnerRemotePort,
@@ -323,12 +644,9 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     // The capability report comes from the installation's lane-runner entry
     // with the loader-derived source (D4); the transport trims the runner
     // environment on a single machine (D5).
-    ...(runnerProfile !== undefined ? { capabilities: runnerProfile.capabilities } : {}),
-    ...(runnerProfile !== undefined ? { runnerTransport: runnerProfile.transport } : {}),
-    resolveWorktreePath: async (attemptId) =>
-      (await attemptRepository.findAttemptById(attemptId))?.worktreePath ?? null,
-    resolveAttempt: async (attemptId) =>
-      await attemptRepository.findAttemptById(attemptId),
+    ...buildRunnerProfileFields(runnerProfile),
+    resolveWorktreePath: attemptResolvers.resolveWorktreePath,
+    resolveAttempt: attemptResolvers.resolveAttempt,
   });
   // H9b1: inspect, reconcile, stop and collect act through the attempt's
   // recorded host. One adapter per host name is built and cached from the
@@ -347,42 +665,14 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     executor: roleExecutors.orchestrator,
     agyExecutorForHost,
     runSubprocess: options?.runSubprocess,
-    ...(runnerProfile !== undefined ? { capabilities: runnerProfile.capabilities } : {}),
-    ...(runnerProfile !== undefined ? { runnerTransport: runnerProfile.transport } : {}),
-    resolveWorktreePath: async (attemptId) =>
-      (await attemptRepository.findAttemptById(attemptId))?.worktreePath ?? null,
-    resolveAttempt: async (attemptId) =>
-      await attemptRepository.findAttemptById(attemptId),
+    ...buildRunnerProfileFields(runnerProfile),
+    resolveWorktreePath: attemptResolvers.resolveWorktreePath,
+    resolveAttempt: attemptResolvers.resolveAttempt,
   });
-  // AG-5: the agy runner of the installation's agy lane-runner host. Its
-  // executor runs `bin/agy-run` on that host; its mode is the host's declared
-  // agyMode (D7). Absent host or executor: no agy runner, and an agy
-  // reservation is refused as runner-not-available.
-  const agyExecutor = agyHost === undefined ? undefined : executorForHostName(agyHost.name);
-  const agyProfile =
-    agyHost === undefined
-      ? undefined
-      : resolveRunnerCapabilityProfile({
-          [agyHost.name]: installationModel!.hosts[agyHost.name],
-        });
-  const agyRunner =
-    agyHost !== undefined && agyExecutor !== undefined && agyExecutor.ok
-      ? new AgyRunnerAdapter({
-          executor: agyExecutor.executor,
-          hostName: agyHost.name,
-          ...(agyHost.sshAlias !== undefined ? { sshAlias: agyHost.sshAlias } : {}),
-          mode: agyHost.mode,
-          ...(agyProfile !== undefined
-            ? {
-                capabilities: agyProfile.capabilities,
-                transport: agyProfile.transport,
-              }
-            : {}),
-          resolveWorktreePath: async (attemptId) =>
-            (await attemptRepository.findAttemptById(attemptId))?.worktreePath ?? null,
-          resolveAttempt: async (attemptId) => await attemptRepository.findAttemptById(attemptId),
-        })
-      : undefined;
+  // AG-5: the agy runner of the installation's agy lane-runner host. Absent
+  // host or executor: no agy runner, and an agy reservation is refused as
+  // runner-not-available.
+  const agyRunner = buildAgyRunner(agyHost, executorForHostName, installationModel, attemptResolvers);
   // AG-5: the selector implements both runner kinds for dispatch. The single
   // agy runner is handed to dispatch; a second agy host is never dispatched to
   // (its recorded attempts still resolve through runnerForAttempt per host).
@@ -397,27 +687,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // `unavailable` without running anything.
   const opencodeUsage = new OpencodeApiUsageAdapter({
     ocmRunBin,
-    routeForAttempt: (attempt) => {
-      const locator = reviewLocatorRef.locator;
-      if (locator === undefined) {
-        return { ok: false, reason: 'no review locator composed' };
-      }
-      const route = locator.routeFor(attempt.runner ?? null);
-      if (route.kind === 'none') {
-        return { ok: false, reason: route.reason };
-      }
-      if (route.remotePort === undefined) {
-        return { ok: false, reason: 'no runner port recorded or configured' };
-      }
-      const sshHost = route.remoteHost !== undefined && route.remoteHost !== '' ? route.remoteHost : null;
-      return {
-        ok: true,
-        remotePort: route.remotePort,
-        sshHost,
-        authFile: route.kind === 'installation' && route.authFile !== undefined ? route.authFile : null,
-        transport: sshHost === null ? 'local' : 'ssh',
-      };
-    },
+    routeForAttempt: buildOpencodeRouteForAttempt(reviewLocatorRef),
   });
   // Hand-written brief files arrive per request; no default prose is assumed.
   const briefAuthoring = new BriefAuthoringAdapter();
@@ -439,113 +709,16 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
             : buildMergeGhChildEnv(ghConfigDir, (options?.env as NodeJS.ProcessEnv) ?? process.env),
           timeoutMs,
         ),
-      verifyCurrentHeadSha: async (branchName, request) => {
-      const attempt = await attemptRepository.findAttemptById(request.attemptId);
-      if (attempt === null) {
-        throw new Error(`No attempt is recorded for ${request.attemptId}`);
-      }
-      // H9b2: the recorded host is the truth. Every recorded runner block is
-      // resolved through the ExecutorForHost helper: a record with a hostName
-      // is confirmed against the installation, and an alias-only record
-      // resolves through the single installation ssh host with that alias or
-      // is refused, naming the record (owner decision D2) — it never falls
-      // back to the legacy route. When the helper resolves an installation
-      // host, the recorded host's transport reads HEAD, seeds and fetches —
-      // local reads locally, an ssh host through its alias — and a host that
-      // changed or was removed refuses. A legacy record (no runner block, or
-      // the helper's legacy executor) keeps today's behaviour exactly, with
-      // the `existsSync(worktreePath)` heuristic behind the legacy branch
-      // only.
-      const recorded = attempt.runner ?? null;
-      const recordedResolution = executorForHost.executorForRecordedHost(recorded);
-      if (!recordedResolution.ok) {
-        // A changed, removed or unresolvable host refuses, naming the record.
-        throw new Error(recordedResolution.reason);
-      }
-      const recordedResolved = recordedResolution.hostSpec !== undefined;
-      const recordedRoute = recordedResolved
-        ? headRouteForExecutor(recordedResolution.executor)
-        : null;
-      const recordedSshAlias = recordedRoute?.route === 'ssh' ? recordedRoute.alias : null;
-      const head =
-        recordedRoute !== null
-          ? recordedRoute.route === 'ssh'
-            ? await readGitHeadOverSsh(attempt.worktreePath, recordedRoute.alias)
-            : await readGitHeadLocally(attempt.worktreePath)
-          : await readGitHead(attempt.worktreePath, worktreeSshHost);
-      // Only the branch-pushing kinds (push-and-open-pr, push-to-pr) build the
-      // push plumbing; every other kind (post-status, merge-pr) returns the
-      // verified head unchanged (KS7a-2).
-      if (!forgeActionPushesBranch(request.kind)) {
-        return head;
-      }
-      // A worktree that lives on another host has its branch only on that
-      // host's repository; `gh pr create` (and `push-to-pr`, which updates an
-      // existing PR's branch) needs the branch on origin, so the verified head
-      // is fetched across and pushed before the PR is opened.
-      const branchRef = `${head}:refs/heads/${branchName}`;
-      // push-to-pr updates an existing PR branch: never force it (a non-fast-forward
-      // push fails and the action is ambiguous); the other kinds keep `-f`.
-      const pushArgs =
-        request.kind === 'push-to-pr'
-          ? ['push', 'origin', branchRef]
-          : ['push', '-f', 'origin', branchRef];
-      const recordedWantsSeed =
-        recordedResolved
-          ? recordedSshAlias !== null ||
-            process.env.FLEET_FORGE_PUSH_ORIGIN === '1'
-          : null;
-      const shouldSeedOrigin =
-        forgeActionPushesBranch(request.kind) &&
-        head === request.expectedHeadSha &&
-        (recordedWantsSeed !== null
-          ? recordedWantsSeed
-          : worktreeSshHost !== undefined ||
-            process.env.FLEET_FORGE_PUSH_ORIGIN === '1');
-      if (shouldSeedOrigin && recordedSshAlias !== null) {
-        if (!isSafeSshHost(recordedSshAlias)) {
-          throw new Error(
-            `Refusing to fetch from unsafe SSH host: '${recordedSshAlias}'`,
-          );
-        }
-        await runGitCommand([
-          'fetch',
-          `${recordedSshAlias}:${attempt.worktreePath}`,
-          branchRef,
-          '--force',
-        ]);
-        await runGitCommand(pushArgs);
-      } else if (
-        shouldSeedOrigin &&
-        recordedResolved &&
-        recordedSshAlias === null &&
-        process.env.FLEET_FORGE_PUSH_ORIGIN === '1'
-      ) {
-        // A recorded local host: the worktree lives on this machine, so the
-        // orchestrator fetches from the worktree path itself.
-        await runGitCommand(['fetch', attempt.worktreePath, branchRef, '--force']);
-        await runGitCommand(pushArgs);
-      } else if (
-        shouldSeedOrigin &&
-        !recordedResolved &&
-        worktreeSshHost !== undefined &&
-        !existsSync(attempt.worktreePath)
-      ) {
-        // Legacy record: today's fetch across the configured worktree ssh
-        // host, unchanged.
-        if (!isSafeSshHost(worktreeSshHost)) {
-          throw new Error(`Refusing to fetch from unsafe SSH host: '${worktreeSshHost}'`);
-        }
-        await runGitCommand([
-          'fetch',
-          `${worktreeSshHost}:${attempt.worktreePath}`,
-          branchRef,
-          '--force',
-        ]);
-        await runGitCommand(pushArgs);
-      }
-      return head;
-    },
+      verifyCurrentHeadSha: createVerifyCurrentHeadSha({
+        attemptRepository,
+        executorForHost,
+        headRouteForExecutor,
+        worktreeSshHost,
+        readGitHeadOverSsh,
+        readGitHeadLocally,
+        readGitHead,
+        runGitCommand,
+      }),
     pullRequestRead: forgeRead,
     ...(forgeGithubSection !== undefined
       ? { repository: { owner: forgeGithubSection.owner, repo: forgeGithubSection.repo } }

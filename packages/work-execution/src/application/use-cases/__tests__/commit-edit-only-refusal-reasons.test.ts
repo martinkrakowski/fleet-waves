@@ -82,7 +82,7 @@ function runnerRecord(): AttemptRunnerRecord {
 
 function endedAttempt(): AttemptRecord {
   const prose = '# Frozen brief prose';
-  const manifestRaw = JSON.stringify({ allowedPathPrefixes: ['packages/example/'] });
+  const manifestRaw = JSON.stringify({ allowedPathPrefixes: ['packages/example/'], ownedPaths: ['packages/example/'] });
   return {
     id: 'attempt-1',
     workOrderId: 'wo-1',
@@ -125,7 +125,7 @@ function makeLane(diffOutcome: LaneDiffCheckResult): {
   const artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'readBriefFile'> = {
     async readBriefManifest(_worktreePath, manifestPath) {
       if (manifestPath === undefined || !manifestPath.endsWith('-manifest.json')) return null;
-      return JSON.stringify({ allowedPathPrefixes: ['packages/example/'] });
+      return JSON.stringify({ allowedPathPrefixes: ['packages/example/'], ownedPaths: ['packages/example/'] });
     },
     async readBriefFile(_worktreePath, relativePath) {
       if (relativePath !== '.lane/brief.md') return null;
