@@ -1004,17 +1004,18 @@ describe('RegisterWorkOrderUseCase pull request title', () => {
     expect(JSON.stringify(second)).not.toContain('Second title');
   });
 
-  it('a held record does not store the pull request title text', async () => {
+  it('a held record keeps the title only in its request snapshot, never in the refusal', async () => {
     const state = setup();
     await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-a' }));
     const refused = await state.useCase.registerWorkOrder(
       request({ workOrderId: 'wo-b', pullRequestTitle: 'Store this title' }),
     );
     expect(refused).toMatchObject({ outcome: 'refused', held: true });
+    expect(JSON.stringify(refused)).not.toContain('Store this title');
     const held = await state.heldWorkOrderRepo.listHeldWorkOrders();
     expect(held.outcome).toBe('ok');
     if (held.outcome === 'ok') {
-      expect(JSON.stringify(held.records[0])).not.toContain('Store this title');
+      expect(held.records[0]?.request?.pullRequestTitle).toBe('Store this title');
     }
   });
 
