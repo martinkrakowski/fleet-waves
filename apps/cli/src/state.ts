@@ -274,6 +274,103 @@ function formatBeforeRecords(result: StateFileReadResult): string {
   return 'unreadable';
 }
 
+/** The inputs `stateRestore` needs once usage validation passed; `null` means a usage error was printed. */
+function resolveRestoreInputs(
+  argv: readonly string[],
+  io: CliIo,
+): { readonly from: string; readonly yes: boolean; readonly file: string; readonly descriptor: StateFileDescriptor } | null {
+  const parsed = parseRestoreArgs(argv, io);
+  if (parsed === null) {
+    return null;
+  }
+  const { from, yes, positionals } = parsed;
+  if (positionals.length !== 1) {
+    io.stderr(`state restore requires exactly one store file\n${STATE_HELP}\n`);
+    return null;
+  }
+  const file = positionals[0]!;
+  if (from === undefined) {
+    io.stderr(`state restore requires --from <quarantine copy>\n${STATE_HELP}\n`);
+    return null;
+  }
+  const descriptor = STATE_FILE_DESCRIPTORS.find((d) => d.basename === file);
+  if (descriptor === undefined) {
+    io.stderr(
+      `unknown store file '${file}'; expected one of: ${STATE_FILE_DESCRIPTORS.map((d) => d.basename).join(', ')}\n`,
+    );
+    return null;
+  }
+  return { from, yes, file, descriptor };
+}
+
+/** The four summary lines `state restore` prints before confirmation. */
+function printRestoreSummary(
+  io: CliIo,
+  currentPath: string,
+  currentResult: StateFileReadResult,
+  current: Buffer | null,
+  candidate: Extract<StateFileReadResult, { readonly status: 'ok' }>,
+  read: { readonly name: string; readonly bytes: Buffer },
+): void {
+  const currentSuffix = current === null ? '' : `, ${current.length} bytes, sha256 ${sha256Hex(current).slice(0, 12)}`;
+  const before = formatBeforeRecords(currentResult);
+  io.stdout(`restore ${currentPath}\n`);
+  io.stdout(`  current:   ${describeStateFileResult(currentResult)}${currentSuffix}\n`);
+  io.stdout(
+    `  candidate: ok (${candidate.recordCount} ${recordWord(candidate.recordCount)}), ${read.bytes.length} bytes, sha256 ${sha256Hex(read.bytes).slice(0, 12)}, from quarantine/${read.name}\n`,
+  );
+  io.stdout(`  records:   ${before} -> ${candidate.recordCount}\n`);
+}
+
+/** A readable or unsupported-version current store is never replaced; prints the refusal and returns true. */
+function refuseUnreplaceableCurrent(io: CliIo, file: string, currentResult: StateFileReadResult): boolean {
+  if (currentResult.status === 'ok') {
+    io.stderr(
+      `${file} is readable (${currentResult.recordCount} ${recordWord(currentResult.recordCount)}); state restore replaces only a missing or unreadable store\n`,
+    );
+    io.stdout('nothing changed\n');
+    return true;
+  }
+  if (currentResult.status === 'unknown-version') {
+    io.stderr(`${file} has an unsupported schemaVersion; state restore replaces only a missing or unreadable store\n`);
+    io.stdout('nothing changed\n');
+    return true;
+  }
+  return false;
+}
+
+/** Run the protected restore; a throw or a CAS refusal fails closed with exit 1, success prints both final lines. */
+async function executeRestore(
+  io: CliIo,
+  stateDir: string,
+  descriptor: StateFileDescriptor,
+  file: string,
+  read: { readonly name: string; readonly bytes: Buffer },
+  current: Buffer | null,
+): Promise<number> {
+  let outcome: RestoreStateFileOutcome;
+  try {
+    outcome = await descriptor.restore({
+      stateDir,
+      candidate: read.bytes,
+      expectedCurrentSha256: current === null ? null : sha256Hex(current),
+      protectNames: [read.name],
+    });
+  } catch (error: unknown) {
+    io.stderr(`restore failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    io.stdout('the store file was not changed; run state check to see the quarantine copies\n');
+    return 1;
+  }
+  if (outcome.status === 'refused') {
+    io.stderr(`${outcome.reason}\n`);
+    io.stdout('nothing changed\n');
+    return 1;
+  }
+  io.stdout(`restored ${file} (${outcome.recordCount} ${recordWord(outcome.recordCount)})\n`);
+  io.stdout(outcome.previousCopyPath === null ? 'there was no previous file\n' : `previous bytes kept at ${outcome.previousCopyPath}\n`);
+  return 0;
+}
+
 /** `fleet-v2 state restore <file> --from <copy> [--yes]` (lane E1b-3b). */
 async function stateRestore(
   argv: readonly string[],
@@ -281,27 +378,11 @@ async function stateRestore(
   stateDir: string,
   options: StateCliOptions,
 ): Promise<number> {
-  const parsed = parseRestoreArgs(argv, io);
-  if (parsed === null) {
+  const inputs = resolveRestoreInputs(argv, io);
+  if (inputs === null) {
     return 2;
   }
-  const { from, yes, positionals } = parsed;
-  if (positionals.length !== 1) {
-    io.stderr(`state restore requires exactly one store file\n${STATE_HELP}\n`);
-    return 2;
-  }
-  const file = positionals[0]!;
-  if (from === undefined) {
-    io.stderr(`state restore requires --from <quarantine copy>\n${STATE_HELP}\n`);
-    return 2;
-  }
-  const descriptor = STATE_FILE_DESCRIPTORS.find((d) => d.basename === file);
-  if (descriptor === undefined) {
-    io.stderr(
-      `unknown store file '${file}'; expected one of: ${STATE_FILE_DESCRIPTORS.map((d) => d.basename).join(', ')}\n`,
-    );
-    return 2;
-  }
+  const { from, yes, file, descriptor } = inputs;
   const read = await descriptor.readQuarantineCopy(stateDir, from);
   if (read.status === 'refused') {
     io.stderr(`${read.reason}\n`);
@@ -323,27 +404,8 @@ async function stateRestore(
   }
   const current = currentRead.bytes;
   const currentResult: StateFileReadResult = current === null ? { status: 'missing' } : descriptor.inspect(current);
-  const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
-  const currentSuffix = current === null ? '' : `, ${current.length} bytes, sha256 ${sha(current).slice(0, 12)}`;
-  const before = formatBeforeRecords(currentResult);
-  io.stdout(`restore ${currentPath}\n`);
-  io.stdout(`  current:   ${describeStateFileResult(currentResult)}${currentSuffix}\n`);
-  io.stdout(
-    `  candidate: ok (${candidate.recordCount} ${recordWord(candidate.recordCount)}), ${read.bytes.length} bytes, sha256 ${sha(read.bytes).slice(0, 12)}, from quarantine/${read.name}\n`,
-  );
-  io.stdout(`  records:   ${before} -> ${candidate.recordCount}\n`);
-  if (currentResult.status === 'ok') {
-    io.stderr(
-      `${file} is readable (${currentResult.recordCount} ${recordWord(currentResult.recordCount)}); state restore replaces only a missing or unreadable store\n`,
-    );
-    io.stdout('nothing changed\n');
-    return 1;
-  }
-  if (currentResult.status === 'unknown-version') {
-    io.stderr(
-      `${file} has an unsupported schemaVersion; state restore replaces only a missing or unreadable store\n`,
-    );
-    io.stdout('nothing changed\n');
+  printRestoreSummary(io, currentPath, currentResult, current, candidate, read);
+  if (refuseUnreplaceableCurrent(io, file, currentResult)) {
     return 1;
   }
   if (!yes) {
@@ -353,27 +415,7 @@ async function stateRestore(
       return 1;
     }
   }
-  let outcome: RestoreStateFileOutcome;
-  try {
-    outcome = await descriptor.restore({
-      stateDir,
-      candidate: read.bytes,
-      expectedCurrentSha256: current === null ? null : sha(current),
-      protectNames: [read.name],
-    });
-  } catch (error: unknown) {
-    io.stderr(`restore failed: ${error instanceof Error ? error.message : String(error)}\n`);
-    io.stdout('the store file was not changed; run state check to see the quarantine copies\n');
-    return 1;
-  }
-  if (outcome.status === 'refused') {
-    io.stderr(`${outcome.reason}\n`);
-    io.stdout('nothing changed\n');
-    return 1;
-  }
-  io.stdout(`restored ${file} (${outcome.recordCount} ${recordWord(outcome.recordCount)})\n`);
-  io.stdout(outcome.previousCopyPath === null ? 'there was no previous file\n' : `previous bytes kept at ${outcome.previousCopyPath}\n`);
-  return 0;
+  return executeRestore(io, stateDir, descriptor, file, read, current);
 }
 
 /** The three attempt-scoped stores `state compact` rewrites, in apply order. */
@@ -641,6 +683,60 @@ async function confirmCompaction(io: CliIo, options: StateCliOptions): Promise<b
   }
 }
 
+/** The result of one store's compaction attempt; a refusal carries its safe reason. */
+type CompactOutcome = Awaited<ReturnType<NonNullable<StateFileDescriptor['compact']>>>;
+
+/** A compaction result that is neither a refusal nor a failure — the only kind the plan can report. */
+type CompactSuccessOutcome = Exclude<CompactOutcome, { readonly status: 'refused' }>;
+
+type CompactOneStoreResult =
+  | { readonly refusal: string }
+  | { readonly outcome: CompactSuccessOutcome };
+
+/** Compact one store through its descriptor; every failure becomes a typed refusal instead of a throw. */
+async function compactOneStore(
+  stateDir: string,
+  store: CompactStore<{ readonly id: string }> & { readonly sha256: string },
+  keepIds: readonly string[],
+): Promise<CompactOneStoreResult> {
+  const descriptor = STATE_FILE_DESCRIPTORS.find((candidate) => candidate.basename === store.basename);
+  if (descriptor?.compact === undefined) {
+    return { refusal: 'the store cannot be compacted' };
+  }
+  let outcome: CompactOutcome;
+  try {
+    outcome = await descriptor.compact({
+      stateDir,
+      keepIds,
+      expectedCurrentSha256: store.sha256,
+    });
+  } catch {
+    return { refusal: 'the compaction failed' };
+  }
+  if (outcome.status === 'refused') {
+    return { refusal: safeCompactReason(outcome.reason, stateDir) };
+  }
+  const success: CompactSuccessOutcome = outcome;
+  return { outcome: success };
+}
+
+/** Print the unchanged or compacted line (plus the quarantine note); returns 1 only for a compaction. */
+function reportCompactedOutcome(
+  io: CliIo,
+  basename: CompactBasename,
+  outcome: CompactSuccessOutcome,
+): number {
+  if (outcome.status === 'unchanged') {
+    io.stdout(`unchanged ${basename}: ${outcome.recordCount} ${recordWord(outcome.recordCount)}\n`);
+    return 0;
+  }
+  io.stdout(`compacted ${basename}: ${outcome.beforeCount} -> ${outcome.afterCount} records\n`);
+  if (outcome.quarantinePath !== null) {
+    io.stdout(`pre-compaction bytes kept at quarantine/${path.basename(outcome.quarantinePath)}\n`);
+  }
+  return 1;
+}
+
 /** Apply the plan store by store; the first refusal stops the loop, and stores already compacted stay compacted. */
 async function applyCompaction(
   io: CliIo,
@@ -653,38 +749,13 @@ async function applyCompaction(
       io.stdout(`missing ${store.basename}: nothing to compact\n`);
       continue;
     }
-    const descriptor = STATE_FILE_DESCRIPTORS.find((candidate) => candidate.basename === store.basename);
-    let refusal: string | null = null;
-    let outcome: Awaited<ReturnType<NonNullable<StateFileDescriptor['compact']>>> | null = null;
-    if (descriptor?.compact === undefined) {
-      refusal = 'the store cannot be compacted';
-    } else {
-      try {
-        outcome = await descriptor.compact({
-          stateDir,
-          keepIds: plan.keepLists[index]!,
-          expectedCurrentSha256: store.sha256,
-        });
-      } catch {
-        refusal = 'the compaction failed';
-      }
-    }
-    if (outcome?.status === 'refused') {
-      refusal = safeCompactReason(outcome.reason, stateDir);
-    }
-    if (refusal !== null || outcome === null) {
-      io.stderr(`state compact refused: ${store.basename}: ${refusal ?? 'the compaction failed'}\n`);
+    const sha256 = store.sha256;
+    const result = await compactOneStore(stateDir, { ...store, sha256 }, plan.keepLists[index]!);
+    if ('refusal' in result) {
+      io.stderr(`state compact refused: ${store.basename}: ${result.refusal}\n`);
       return { compactedCount, failed: true };
     }
-    if (outcome.status === 'unchanged') {
-      io.stdout(`unchanged ${store.basename}: ${outcome.recordCount} ${recordWord(outcome.recordCount)}\n`);
-    } else if (outcome.status === 'compacted') {
-      compactedCount += 1;
-      io.stdout(`compacted ${store.basename}: ${outcome.beforeCount} -> ${outcome.afterCount} records\n`);
-      if (outcome.quarantinePath !== null) {
-        io.stdout(`pre-compaction bytes kept at quarantine/${path.basename(outcome.quarantinePath)}\n`);
-      }
-    }
+    compactedCount += reportCompactedOutcome(io, store.basename, result.outcome);
   }
   return { compactedCount, failed: false };
 }
