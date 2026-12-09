@@ -380,6 +380,13 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
     expect((JSON.parse((await seenPrompt(bundle())).prompt) as { priorFindings: string[] }).priorFindings).toEqual([]);
   });
 
+  it('bounds each direct prior finding summary to 280 characters in the prompt', async () => {
+    const long = 'p'.repeat(2000);
+    const sent = await seenPrompt({ ...bundle(), priorFindings: [long, 'short'] } as never);
+    const prompt = JSON.parse(sent.prompt) as { priorFindings: string[] };
+    expect(prompt.priorFindings).toEqual(['p'.repeat(280), 'short']);
+  });
+
   it('refuses malformed priorFindings in the bundle with a named reason and makes no call', async () => {
     let called = false;
     const a = adapter(async () => {
