@@ -208,11 +208,19 @@ describe('work-order held (PT1ca)', () => {
     expect(listed.out).not.toContain('packages/');
 
     const heldJson = readFileSync(path.join(stateDir, 'held-work-orders.json'), 'utf8');
-    expect(heldJson).toContain('packages/example-held');
-    expect(heldJson).toContain('"taskId"');
-    expect(heldJson).toContain('"laneId"');
-    expect(heldJson).toContain('"ownedPaths"');
-    expect(heldJson).toContain('"policyRevision"');
+    const heldRecords = JSON.parse(heldJson) as Array<{
+      workOrderId: string;
+      request?: { taskId?: string; laneId?: string; ownedPaths?: string[]; policyRevision?: string; repository?: string };
+    }>;
+    expect(heldRecords).toHaveLength(1);
+    expect(heldRecords[0].workOrderId).toBe('wo-held-1');
+    expect(heldRecords[0].request).toMatchObject({
+      taskId: 'task-1',
+      laneId: 'lane-1',
+      ownedPaths: ['packages/example-held'],
+      policyRevision: 'pol-1',
+      repository: 'acme/fleet',
+    });
     expect(listed.out).not.toContain('packages/');
     expect(again.out).not.toContain('packages/');
     expect(again.err).not.toContain('packages/');
