@@ -152,86 +152,102 @@ function carriedMinorLines(minors: readonly LaneRunCarriedMinor[]): string[] {
   return lines;
 }
 
-export function renderPrBody(input: RenderPrBodyInput): RenderPrBodyResult {
-  const hardToUndo = typeof input.frozen?.hardToUndo === 'string' ? input.frozen.hardToUndo : '';
-  const assumptions = typeof input.frozen?.assumptions === 'string' ? input.frozen.assumptions : '';
-  const challengeThis = typeof input.frozen?.challengeThis === 'string' ? input.frozen.challengeThis : '';
-
-  // D7: the brief package's frozen sections are mandatory; an empty one refuses.
+function readFrozenSections(frozen: RenderPrBodyInput['frozen']): LaneRunPrBodyFrozen | null {
+  const hardToUndo = typeof frozen?.hardToUndo === 'string' ? frozen.hardToUndo : '';
+  const assumptions = typeof frozen?.assumptions === 'string' ? frozen.assumptions : '';
+  const challengeThis = typeof frozen?.challengeThis === 'string' ? frozen.challengeThis : '';
   if (hardToUndo.trim().length === 0 || assumptions.trim().length === 0 || challengeThis.trim().length === 0) {
-    return { ok: false, reason: 'missing-pr-notes' };
+    return null;
   }
+  return { hardToUndo, assumptions, challengeThis };
+}
 
-  if (!isCount(input.rounds) || !input.reviews.every(isRenderableReview)) {
-    return { ok: false, reason: 'invalid-review' };
-  }
+/** GB1: the carried minors are optional; when present every entry must be in shape. */
+function hasInvalidReviewInputs(input: RenderPrBodyInput): boolean {
+  return (
+    !isCount(input.rounds) ||
+    !input.reviews.every(isRenderableReview) ||
+    (input.carriedMinors !== undefined && !input.carriedMinors.every(isCarriedMinor))
+  );
+}
 
-  // GB1: every carried minor must be in shape; an invalid entry refuses.
-  if (input.carriedMinors !== undefined && !input.carriedMinors.every(isCarriedMinor)) {
-    return { ok: false, reason: 'invalid-review' };
-  }
-
-  // Every string the caller declares is checked for secret shape (§5: records only).
-  const declared: string[] = [
-    input.workOrderId, input.title, input.runId,
-    hardToUndo, assumptions, challengeThis,
+/** Every string the caller declares, including the carried minors' paths (§5: records only). */
+function collectDeclaredStrings(input: RenderPrBodyInput, frozen: LaneRunPrBodyFrozen): string[] {
+  const declared = [
+    input.workOrderId,
+    input.title,
+    input.runId,
+    frozen.hardToUndo,
+    frozen.assumptions,
+    frozen.challengeThis,
   ];
+  // Sparse arrays (holes) are dereferenced here, throwing like the pre-extraction loops did.
   for (const review of input.reviews) {
     declared.push(review.reviewerModel);
   }
-  // GB1: a carried path is reviewer-shaped data and is secret-scanned too.
   for (const minor of input.carriedMinors ?? []) {
     if (typeof minor.filePath === 'string') {
       declared.push(minor.filePath);
     }
   }
-  for (const value of declared) {
-    if (typeof value === 'string' && containsSecretShape(value)) {
-      return { ok: false, reason: 'secret-shaped' };
-    }
+  return declared;
+}
+
+function hasSecretShapedValue(values: readonly string[]): boolean {
+  return values.some((value) => typeof value === 'string' && containsSecretShape(value));
+}
+
+function buildProofLines(input: RenderPrBodyInput): string[] {
+  return [
+    '## Proof',
+    '',
+    `Tier ${input.tier}; gate passed; rounds ${input.rounds}.`,
+    ...input.reviews.map(
+      (review) =>
+        `- ${review.kind} round ${review.round}: ${review.verdict} (${findingCountsLine(review.findingCounts)}) — ${review.reviewerModel}`,
+    ),
+  ];
+}
+
+export function renderPrBody(input: RenderPrBodyInput): RenderPrBodyResult {
+  // D7: the brief package's frozen sections are mandatory; an empty one refuses.
+  const frozen = readFrozenSections(input.frozen);
+  if (frozen === null) {
+    return { ok: false, reason: 'missing-pr-notes' };
   }
 
-  const whatLines: string[] = [
+  if (hasInvalidReviewInputs(input)) {
+    return { ok: false, reason: 'invalid-review' };
+  }
+
+  if (hasSecretShapedValue(collectDeclaredStrings(input, frozen))) {
+    return { ok: false, reason: 'secret-shaped' };
+  }
+
+  // GB1: the carried minors join the Challenge section after its paragraph;
+  // without them the body is byte-identical to the pre-GB1 rendering.
+  const body = [
     '## What',
     '',
     input.title,
     '',
     `Work order: ${input.workOrderId}`,
     `Run: ${input.runId}`,
-  ];
-
-  const proofLines: string[] = [
-    '## Proof',
     '',
-    `Tier ${input.tier}; gate passed; rounds ${input.rounds}.`,
-  ];
-  for (const review of input.reviews) {
-    proofLines.push(
-      `- ${review.kind} round ${review.round}: ${review.verdict} (${findingCountsLine(review.findingCounts)}) — ${review.reviewerModel}`,
-    );
-  }
-
-  // GB1: the carried minors join the Challenge section after its paragraph;
-  // without them the body is byte-identical to the pre-GB1 rendering.
-  const challengeTail: string[] = carriedMinorLines(input.carriedMinors ?? []);
-
-  const body = [
-    ...whatLines,
-    '',
-    ...proofLines,
+    ...buildProofLines(input),
     '',
     '## Hard to undo',
     '',
-    hardToUndo,
+    frozen.hardToUndo,
     '',
     '## Assumptions',
     '',
-    assumptions,
+    frozen.assumptions,
     '',
     '## Challenge this',
     '',
-    challengeThis,
-    ...challengeTail,
+    frozen.challengeThis,
+    ...carriedMinorLines(input.carriedMinors ?? []),
     '',
   ].join('\n');
 
