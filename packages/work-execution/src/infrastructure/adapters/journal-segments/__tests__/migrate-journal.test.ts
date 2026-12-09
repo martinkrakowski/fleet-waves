@@ -424,6 +424,42 @@ describe('rollbackJournalSegments', () => {
     }
   });
 
+  it('never leaves a short journal.json when a resume crashes, and refuses a line-cut sealed segment', async () => {
+    const entries = [entry('a1', 'att-1'), entry('a2', 'att-1'), entry('b1', 'att-2')];
+    writeLegacyJournal(entries);
+    await expect(
+      migrateJournalToSegments(dir, { nowIso: NOW_ISO, hooks: hooksLogging({ steps: [] } as never, '5') }),
+    ).rejects.toThrow();
+    const sealedPath = join(dir, 'journal', 'sealed-1.jsonl');
+    const sealedBefore = readFileSync(sealedPath);
+
+    // A resume that crashes after step 2 leaves the verified sealed segment byte-identical.
+    await expect(
+      migrateJournalToSegments(dir, { nowIso: NOW_ISO, hooks: hooksLogging({ steps: [] } as never, '2') }),
+    ).rejects.toThrow();
+    expect(readFileSync(sealedPath).equals(sealedBefore)).toBe(true);
+
+    // A sealed segment cut at a line boundary is refused, never rolled back short.
+    const lines = sealedBefore.toString('utf8').split('\n').filter((line) => line.length > 0);
+    writeFileSync(sealedPath, `${lines.slice(0, 2).join('\n')}\n`, 'utf8');
+    const before = await snapshot(dir);
+    expect(await rollbackJournalSegments(dir, { nowIso: NOW_ISO })).toEqual({
+      status: 'refused',
+      reason: 'segment-unreadable',
+    });
+    expect(await migrateJournalToSegments(dir, { nowIso: NOW_ISO })).toEqual({
+      status: 'refused',
+      reason: 'legacy-unreadable',
+    });
+    expect(await snapshot(dir)).toEqual(before);
+
+    // Restoring the intact segment lets the resume finish and rollback restore every entry.
+    writeFileSync(sealedPath, sealedBefore);
+    expect((await migrateJournalToSegments(dir, { nowIso: NOW_ISO })).status).toBe('migrated');
+    expect((await rollbackJournalSegments(dir, { nowIso: NOW_ISO })).status).toBe('rolled-back');
+    expect(JSON.parse(readFileSync(join(dir, 'journal.json'), 'utf8'))).toHaveLength(3);
+  });
+
   it('unlinks MANIFEST.json before the journal.json rename and preserves order', async () => {
     writeLegacyJournal(legacyFixture());
     expectMigrated(await migrateJournalToSegments(dir, { nowIso: NOW_ISO }), 1, 1);

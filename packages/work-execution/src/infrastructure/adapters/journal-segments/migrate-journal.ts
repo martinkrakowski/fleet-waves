@@ -169,13 +169,21 @@ async function renameDurably(directory: string, targetName: string, payload: str
 
 /** Create (or truncate) an empty file and make it durable. */
 async function createEmptyFileDurably(directory: string, name: string): Promise<void> {
-  const path = join(directory, name);
-  const handle = await fs.open(path, 'w');
+  await replaceFileDurably(directory, name, Buffer.alloc(0));
+}
+
+/** Temp file + fsync + rename + fsync parent: a crash leaves the old or the new file, never a short one. */
+async function replaceFileDurably(directory: string, name: string, payload: Buffer): Promise<void> {
+  const tempPath = join(directory, `.${name}.${randomUUID()}.tmp`);
+  const handle = await fs.open(tempPath, 'wx');
   try {
+    await handle.writeFile(payload);
     await handle.datasync();
   } finally {
     await handle.close();
   }
+  await fs.rename(tempPath, join(directory, name));
+  await fsyncDirectory(directory);
 }
 
 /** Write every entry as one compact JSON line each in a single fsynced write. */
@@ -191,13 +199,7 @@ async function writeSegmentFile(directory: string, name: string, entries: readon
     }
     chunks.push(payload);
   }
-  const handle = await fs.open(join(directory, name), 'w');
-  try {
-    await handle.writeFile(Buffer.concat(chunks));
-    await handle.datasync();
-  } finally {
-    await handle.close();
-  }
+  await replaceFileDurably(directory, name, Buffer.concat(chunks));
 }
 
 /**
@@ -225,7 +227,13 @@ function parseSegmentRecord(raw: unknown): ActionJournalEntryRecord | null {
 }
 
 interface SegmentRebuild {
+  /** Sealed entries followed by active entries. */
   readonly entries: ActionJournalEntryRecord[];
+  /** Entries that belong in the sealed segment (the first `sealedCount` of `entries`). */
+  readonly sealedCount: number;
+  /** True when a verified `sealed-1.jsonl` already exists and must be reused, not rewritten. */
+  readonly sealedPresent: boolean;
+  readonly activePresent: boolean;
 }
 
 /**
@@ -268,10 +276,13 @@ async function rebuildEntriesWithoutManifest(stateDir: string, journalDir: strin
     }
     entries.push(...restored);
   }
+  const sealedCount = entries.length;
   const activePath = join(journalDir, ACTIVE_SEGMENT_NAME);
+  let activePresent = false;
   try {
     // A missing active segment contributes nothing; a present one that is unreadable or torn refuses.
-    if (await pathExists(activePath)) {
+    activePresent = await pathExists(activePath);
+    if (activePresent) {
       const read = await readSegment(activePath);
       if (read.tornTailBytes > 0) {
         return null;
@@ -287,7 +298,28 @@ async function rebuildEntriesWithoutManifest(stateDir: string, journalDir: strin
   } catch {
     return null;
   }
-  return { entries };
+  // Cross-check against the pre-migration backup: a short sealed segment (cut at a line
+  // boundary) must never be accepted as the whole journal.
+  try {
+    const backups = (await fs.readdir(stateDir)).filter((name) => name.startsWith(BACKUP_PREFIX));
+    if (backups.length > 0) {
+      const backup = await readEntriesFromBackup(stateDir);
+      if (backup === null || backup.length > entries.length) {
+        return null;
+      }
+      for (let index = 0; index < backup.length; index += 1) {
+        if (
+          JSON.stringify(storageShape(backup[index] as ActionJournalEntryRecord)) !==
+          JSON.stringify(storageShape(entries[index] as ActionJournalEntryRecord))
+        ) {
+          return null;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return { entries, sealedCount, sealedPresent: hasSealed, activePresent };
 }
 
 /** Read the pre-migration hardlink backup as the legacy array. Returns `null` when unreadable. */
@@ -504,6 +536,7 @@ async function runMigration(
   // Step 1: classify and read the legacy journal.
   let entries: ActionJournalEntryRecord[];
   let resumed = false;
+  let rebuild: SegmentRebuild | null = null;
   try {
     const detected = await detectJournalMode(stateDir);
     if (detected.kind === 'segmented') {
@@ -531,6 +564,7 @@ async function runMigration(
       return { status: 'refused', reason: 'legacy-unreadable' };
     }
     entries = rebuilt.entries;
+    rebuild = rebuilt;
     resumed = true;
   }
   await runHook(hooks, '1');
@@ -539,24 +573,38 @@ async function runMigration(
   // every file fsynced and the directory fsynced — without any manifest yet.
   await fs.mkdir(journalDir, { recursive: true });
   await fsyncDirectory(stateDir);
-  await writeSegmentFile(journalDir, SEALED_SEGMENT_NAME, entries);
+  // On resume an already-present sealed segment was verified by the rebuild and is reused as is;
+  // it is never rewritten in place, and the active segment is never truncated. Any file written
+  // here goes through temp + fsync + rename + fsync of the parent.
+  const reuseSealed = rebuild?.sealedPresent === true;
+  const sealedSource = rebuild === null ? entries : entries.slice(0, rebuild.sealedCount);
+  const activeEntries = rebuild === null ? [] : entries.slice(rebuild.sealedCount);
+  if (!reuseSealed) {
+    await writeSegmentFile(journalDir, SEALED_SEGMENT_NAME, sealedSource);
+  }
   const sealedRead = await readSegment(join(journalDir, SEALED_SEGMENT_NAME));
   if (sealedRead.tornTailBytes > 0) {
-    await removeCreatedSegmentFiles(journalDir);
+    if (!resumed) {
+      await removeCreatedSegmentFiles(journalDir);
+    }
     return { status: 'refused', reason: 'verify-mismatch' };
   }
   const parsedSealed: ActionJournalEntryRecord[] = [];
   for (const raw of sealedRead.entries) {
     const parsed = parseSegmentedJournalEntryStateRecord(raw);
     if (parsed.status !== 'ok') {
-      await removeCreatedSegmentFiles(journalDir);
+      if (!resumed) {
+        await removeCreatedSegmentFiles(journalDir);
+      }
       return { status: 'refused', reason: 'verify-mismatch' };
     }
     parsedSealed.push(parsed.record);
   }
   const sealed = buildSealedIndex(parsedSealed, sealedRead.lineByteLengths);
   await writeSealedIndex(join(journalDir, SEALED_INDEX_NAME), sealed.index);
-  await createEmptyFileDurably(journalDir, ACTIVE_SEGMENT_NAME);
+  if (rebuild === null || !rebuild.activePresent) {
+    await createEmptyFileDurably(journalDir, ACTIVE_SEGMENT_NAME);
+  }
   await fsyncDirectory(journalDir);
   await runHook(hooks, '2');
 
@@ -565,8 +613,10 @@ async function runMigration(
     hooks.verifyDropEntryIndex !== undefined
       ? parsedSealed.filter((_, index) => index !== hooks.verifyDropEntryIndex)
       : parsedSealed;
-  if (!entriesMatch(verifyTarget, entries)) {
-    await removeCreatedSegmentFiles(journalDir);
+  if (!entriesMatch([...verifyTarget, ...activeEntries], entries)) {
+    if (!resumed) {
+      await removeCreatedSegmentFiles(journalDir);
+    }
     return { status: 'refused', reason: 'verify-mismatch' };
   }
   await runHook(hooks, '3');
@@ -578,6 +628,19 @@ async function runMigration(
     // A backup from an aborted earlier attempt is kept as-is: it hardlinks the same legacy bytes.
     if (!(await pathExists(backupPath))) {
       await fs.link(journalJsonPath, backupPath);
+    } else {
+      // Trust an existing same-stamp backup only if it is the same file or holds identical bytes.
+      const [backupStat, legacyStat] = await Promise.all([fs.stat(backupPath), fs.stat(journalJsonPath)]);
+      const sameInode = backupStat.ino === legacyStat.ino && backupStat.dev === legacyStat.dev;
+      if (!sameInode) {
+        const [backupBytes, legacyBytes] = await Promise.all([fs.readFile(backupPath), fs.readFile(journalJsonPath)]);
+        if (!backupBytes.equals(legacyBytes)) {
+          if (!resumed) {
+            await removeCreatedSegmentFiles(journalDir);
+          }
+          return { status: 'refused', reason: 'verify-mismatch' };
+        }
+      }
     }
     backupName = stamp;
     await fsyncDirectory(stateDir);
@@ -694,6 +757,9 @@ async function runRollback(
       return { status: 'refused', reason: 'not-segmented' };
     }
   } catch (error: unknown) {
+    if (error instanceof StepHookAborted) {
+      throw error;
+    }
     if (!(error instanceof JournalModeError)) {
       return { status: 'refused', reason: 'io-error' };
     }
