@@ -133,8 +133,23 @@ function storageShape(entry: ActionJournalEntryRecord): Record<string, unknown> 
 async function isDirectory(path: string): Promise<boolean> {
   try {
     return (await fs.stat(path)).isDirectory();
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await fs.access(path);
+    return true;
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
   }
 }
 
@@ -222,21 +237,31 @@ interface SegmentRebuild {
 async function rebuildEntriesWithoutManifest(stateDir: string, journalDir: string): Promise<SegmentRebuild | null> {
   const entries: ActionJournalEntryRecord[] = [];
   const sealedPath = join(journalDir, SEALED_SEGMENT_NAME);
-  let hasSealed = false;
+  // A present sealed segment that is unreadable, torn or malformed refuses: it is never
+  // silently replaced by the backup. Only an absent sealed segment falls back to the backup.
+  let hasSealed: boolean;
   try {
-    const read = await readSegment(sealedPath);
-    for (const raw of read.entries) {
-      const record = parseSegmentRecord(raw);
-      if (record === null) {
+    hasSealed = await pathExists(sealedPath);
+  } catch {
+    return null;
+  }
+  if (hasSealed) {
+    try {
+      const read = await readSegment(sealedPath);
+      if (read.tornTailBytes > 0) {
         return null;
       }
-      entries.push(record);
+      for (const raw of read.entries) {
+        const record = parseSegmentRecord(raw);
+        if (record === null) {
+          return null;
+        }
+        entries.push(record);
+      }
+    } catch {
+      return null;
     }
-    hasSealed = true;
-  } catch {
-    hasSealed = false;
-  }
-  if (!hasSealed) {
+  } else {
     const restored = await readEntriesFromBackup(stateDir);
     if (restored === null) {
       return null;
@@ -245,25 +270,22 @@ async function rebuildEntriesWithoutManifest(stateDir: string, journalDir: strin
   }
   const activePath = join(journalDir, ACTIVE_SEGMENT_NAME);
   try {
-    const read = await readSegment(activePath);
-    for (const raw of read.entries) {
-      const record = parseSegmentRecord(raw);
-      if (record === null) {
+    // A missing active segment contributes nothing; a present one that is unreadable or torn refuses.
+    if (await pathExists(activePath)) {
+      const read = await readSegment(activePath);
+      if (read.tornTailBytes > 0) {
         return null;
       }
-      entries.push(record);
+      for (const raw of read.entries) {
+        const record = parseSegmentRecord(raw);
+        if (record === null) {
+          return null;
+        }
+        entries.push(record);
+      }
     }
   } catch {
-    // A missing active segment contributes nothing; an unreadable present one refuses.
-    let present = true;
-    try {
-      await fs.access(activePath);
-    } catch {
-      present = false;
-    }
-    if (present) {
-      return null;
-    }
+    return null;
   }
   return { entries };
 }
@@ -324,29 +346,23 @@ async function readSegmentedEntries(
     }
   }
   try {
-    const read = await readSegment(join(journalDir, manifest.active));
-    if (read.tornTailBytes > 0) {
-      return null;
-    }
-    for (const raw of read.entries) {
-      const record = parseSegmentRecord(raw);
-      if (record === null) {
+    const activePath = join(journalDir, manifest.active);
+    // A missing active segment contributes nothing; a present one that is unreadable or torn refuses.
+    if (await pathExists(activePath)) {
+      const read = await readSegment(activePath);
+      if (read.tornTailBytes > 0) {
         return null;
       }
-      entries.push(record);
+      for (const raw of read.entries) {
+        const record = parseSegmentRecord(raw);
+        if (record === null) {
+          return null;
+        }
+        entries.push(record);
+      }
     }
   } catch {
-    // A missing active segment contributes nothing; an unreadable present one refuses.
-    const activePath = join(journalDir, manifest.active);
-    let present = true;
-    try {
-      await fs.access(activePath);
-    } catch {
-      present = false;
-    }
-    if (present) {
-      return null;
-    }
+    return null;
   }
   return entries;
 }
@@ -502,7 +518,10 @@ async function runMigration(
     }
     entries = legacy;
   } catch (error: unknown) {
-    if (!(error instanceof JournalModeError) || error.code !== 'sentinel-without-manifest') {
+    if (!(error instanceof JournalModeError)) {
+      return { status: 'refused', reason: 'io-error' };
+    }
+    if (error.code !== 'sentinel-without-manifest') {
       return { status: 'refused', reason: 'mode-conflict' };
     }
     // Half-migrated state (crash after the sentinel rename, before the manifest): resume by
@@ -519,10 +538,12 @@ async function runMigration(
   // Step 2: create journal/ with the sealed segment, its index and an empty active segment,
   // every file fsynced and the directory fsynced — without any manifest yet.
   await fs.mkdir(journalDir, { recursive: true });
+  await fsyncDirectory(stateDir);
   await writeSegmentFile(journalDir, SEALED_SEGMENT_NAME, entries);
   const sealedRead = await readSegment(join(journalDir, SEALED_SEGMENT_NAME));
   if (sealedRead.tornTailBytes > 0) {
-    return { status: 'refused', reason: 'io-error' };
+    await removeCreatedSegmentFiles(journalDir);
+    return { status: 'refused', reason: 'verify-mismatch' };
   }
   const parsedSealed: ActionJournalEntryRecord[] = [];
   for (const raw of sealedRead.entries) {
@@ -555,13 +576,7 @@ async function runMigration(
   let backupName: string | undefined;
   if (!resumed) {
     // A backup from an aborted earlier attempt is kept as-is: it hardlinks the same legacy bytes.
-    let backupExists = true;
-    try {
-      await fs.access(backupPath);
-    } catch {
-      backupExists = false;
-    }
-    if (!backupExists) {
+    if (!(await pathExists(backupPath))) {
       await fs.link(journalJsonPath, backupPath);
     }
     backupName = stamp;
@@ -704,12 +719,17 @@ async function runRollback(
   const tempName = `.journal.json.rollback-${randomUUID()}.tmp`;
   const tempPath = join(stateDir, tempName);
   const payload = `${JSON.stringify(entries.map(storageShape))}\n`;
-  const tempHandle = await fs.open(tempPath, 'wx');
   try {
-    await tempHandle.writeFile(payload, 'utf8');
-    await tempHandle.datasync();
-  } finally {
-    await tempHandle.close();
+    const tempHandle = await fs.open(tempPath, 'wx');
+    try {
+      await tempHandle.writeFile(payload, 'utf8');
+      await tempHandle.datasync();
+    } finally {
+      await tempHandle.close();
+    }
+  } catch {
+    await fs.unlink(tempPath).catch(() => undefined);
+    return { status: 'refused', reason: 'io-error' };
   }
   try {
     const readBack = await readLegacyTempEntries(tempPath);

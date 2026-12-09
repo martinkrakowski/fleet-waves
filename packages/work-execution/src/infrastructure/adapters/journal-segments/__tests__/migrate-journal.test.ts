@@ -402,6 +402,28 @@ describe('rollbackJournalSegments', () => {
     }
   });
 
+  it('refuses sentinel-without-manifest rollback on a torn or unreadable present segment', async () => {
+    for (const damage of ['torn-sealed', 'garbage-active', 'torn-active'] as const) {
+      const dir3 = realpathSync(mkdtempSync(join(tmpdir(), 'migrate-journal-3-')));
+      try {
+        writeLegacyJournal(legacyFixture(), dir3);
+        expectMigrated(await migrateJournalToSegments(dir3, { nowIso: NOW_ISO }), 1, 1);
+        await fsPromises.unlink(join(dir3, 'journal', 'MANIFEST.json'));
+        const target = damage === 'torn-sealed' ? 'sealed-1.jsonl' : 'active-1.jsonl';
+        const bytes = damage === 'garbage-active' ? '{"id":"broken",\n' : '{"id":"torn';
+        await fsPromises.appendFile(join(dir3, 'journal', target), bytes, 'utf8');
+        const before = await snapshot(dir3);
+        expect(await rollbackJournalSegments(dir3, { nowIso: NOW_ISO })).toEqual({
+          status: 'refused',
+          reason: 'segment-unreadable',
+        });
+        expect(await snapshot(dir3)).toEqual(before);
+      } finally {
+        rmSync(dir3, { recursive: true, force: true });
+      }
+    }
+  });
+
   it('unlinks MANIFEST.json before the journal.json rename and preserves order', async () => {
     writeLegacyJournal(legacyFixture());
     expectMigrated(await migrateJournalToSegments(dir, { nowIso: NOW_ISO }), 1, 1);
