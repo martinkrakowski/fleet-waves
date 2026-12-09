@@ -32,7 +32,8 @@ import {
   parseVersionedJournalEntryStateRecord,
 } from '../ExecutionJournalAdapter.adapter.js';
 import { JournalSegmentError, MAX_RECORD_BYTES, readSegment, fsyncDirectory } from './jsonl-segment.js';
-import { MANIFEST_FILE_NAME, writeManifest } from './manifest.js';
+import { readSealedIndex, verifySealedSegmentIndex } from './segment-index.js';
+import { MANIFEST_FILE_NAME, writeManifest, type JournalManifest } from './manifest.js';
 import { writeSealedIndex, type SealedSegmentIndex } from './segment-index.js';
 import {
   detectJournalMode,
@@ -296,31 +297,56 @@ async function readEntriesFromBackup(stateDir: string): Promise<ActionJournalEnt
  */
 async function readSegmentedEntries(
   journalDir: string,
-  manifest: { readonly active: string; readonly sealed: readonly { readonly file: string }[] },
+  manifest: JournalManifest,
 ): Promise<ActionJournalEntryRecord[] | null> {
   const entries: ActionJournalEntryRecord[] = [];
-  const readOne = async (name: string): Promise<boolean> => {
+  for (const ref of manifest.sealed) {
     try {
-      const read = await readSegment(join(journalDir, name));
+      const sealedPath = join(journalDir, ref.file);
+      const read = await readSegment(sealedPath);
+      // A sealed segment must hold no torn tail and exactly the manifest's byte length and entry
+      // count; a truncated or torn segment is unreadable, never an incomplete-but-accepted journal.
+      if (read.tornTailBytes > 0 || read.scannedBytes !== ref.byteLength || read.entries.length !== ref.entryCount) {
+        return null;
+      }
       for (const raw of read.entries) {
         const record = parseSegmentRecord(raw);
         if (record === null) {
-          return false;
+          return null;
         }
         entries.push(record);
       }
-      return true;
+      // The sealed index must match the manifest reference and the segment's own lines.
+      const index = await readSealedIndex(join(journalDir, ref.idxFile));
+      await verifySealedSegmentIndex(sealedPath, index, ref);
     } catch {
-      return false;
-    }
-  };
-  for (const ref of manifest.sealed) {
-    if (!(await readOne(ref.file))) {
       return null;
     }
   }
-  if (!(await readOne(manifest.active))) {
-    return null;
+  try {
+    const read = await readSegment(join(journalDir, manifest.active));
+    if (read.tornTailBytes > 0) {
+      return null;
+    }
+    for (const raw of read.entries) {
+      const record = parseSegmentRecord(raw);
+      if (record === null) {
+        return null;
+      }
+      entries.push(record);
+    }
+  } catch {
+    // A missing active segment contributes nothing; an unreadable present one refuses.
+    const activePath = join(journalDir, manifest.active);
+    let present = true;
+    try {
+      await fs.access(activePath);
+    } catch {
+      present = false;
+    }
+    if (present) {
+      return null;
+    }
   }
   return entries;
 }
@@ -426,8 +452,10 @@ export async function migrateJournalToSegments(stateDir: string, options: Journa
         try {
           return await runMigration(stateDir, journalDir, options, hooks);
         } catch (error: unknown) {
+          // Keep the marker: only the outer catch may unwrap a hook failure (it must propagate
+          // raw, simulating a crash); every other unexpected error is a typed io-error refusal.
           if (error instanceof StepHookAborted) {
-            throw error.hookError;
+            throw error;
           }
           return { status: 'refused', reason: 'io-error' } as const;
         }
@@ -441,7 +469,9 @@ export async function migrateJournalToSegments(stateDir: string, options: Journa
     if (error instanceof FileLockTimeoutError) {
       return { status: 'refused', reason: 'lock-timeout' };
     }
-    throw error;
+    // An unexpected error from acquiring or releasing the lock itself (for example a filesystem
+    // error raised by withFileLock) is a typed refusal, never a rethrow.
+    return { status: 'refused', reason: 'io-error' };
   }
 }
 
@@ -592,8 +622,10 @@ export async function rollbackJournalSegments(stateDir: string, options: Journal
         try {
           return await runRollback(stateDir, journalDir, options, hooks);
         } catch (error: unknown) {
+          // Keep the marker: only the outer catch may unwrap a hook failure (it must propagate
+          // raw, simulating a crash); every other unexpected error is a typed io-error refusal.
           if (error instanceof StepHookAborted) {
-            throw error.hookError;
+            throw error;
           }
           return { status: 'refused', reason: 'io-error' } as const;
         }
@@ -607,7 +639,9 @@ export async function rollbackJournalSegments(stateDir: string, options: Journal
     if (error instanceof FileLockTimeoutError) {
       return { status: 'refused', reason: 'lock-timeout' };
     }
-    throw error;
+    // An unexpected error from acquiring or releasing the lock itself (for example a filesystem
+    // error raised by withFileLock) is a typed refusal, never a rethrow.
+    return { status: 'refused', reason: 'io-error' };
   }
 }
 
