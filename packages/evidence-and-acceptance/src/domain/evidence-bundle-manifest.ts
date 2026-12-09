@@ -248,6 +248,47 @@ type ReadEntriesResult =
   | { readonly ok: true; readonly entries: readonly ReadEntry[] }
   | { readonly ok: false; readonly reason: EntriesRefusal };
 
+type ReadEntryResult =
+  | { readonly ok: true; readonly entry: ReadEntry }
+  | { readonly ok: false; readonly reason: EntriesRefusal };
+
+/**
+ * Validate one untrusted entry: a plain object with an own data `path` and
+ * `content`, a path not already `seen` (which is updated on success), and
+ * `content` within the UTF-8 byte cap. Refusal reasons follow the documented
+ * precedence. O(1) reads, O(1 MiB) scan, no hasher calls.
+ */
+function readSingleEntry(
+  entries: readonly unknown[],
+  index: number,
+  seen: Set<string>,
+): ReadEntryResult {
+  const item = ownData(entries, index);
+  if (item === UNREADABLE || !isPlainObject(item)) {
+    return { ok: false, reason: 'invalid-entries' };
+  }
+  const path = ownData(item, 'path');
+  if (!isValidBundlePath(path)) {
+    return { ok: false, reason: 'invalid-path' };
+  }
+  if (seen.has(path)) {
+    return { ok: false, reason: 'duplicate-path' };
+  }
+  seen.add(path);
+  const content = ownData(item, 'content');
+  if (typeof content !== 'string') {
+    return { ok: false, reason: 'content-invalid' };
+  }
+  const measured = measureUtf8(content);
+  if (measured.kind === 'too-large') {
+    return { ok: false, reason: 'content-too-large' };
+  }
+  if (measured.kind === 'malformed') {
+    return { ok: false, reason: 'content-invalid' };
+  }
+  return { ok: true, entry: { path, content, bytes: measured.bytes } };
+}
+
 /**
  * Validate an untrusted entry list without hashing it: a real array, no more than
  * `MAX_BUNDLE_ENTRIES` (checked on `length` before any element is read), every
@@ -269,30 +310,11 @@ function readEntries(entries: unknown): ReadEntriesResult {
   const seen = new Set<string>();
   const read: ReadEntry[] = [];
   for (let i = 0; i < length; i += 1) {
-    const item = ownData(entries, i);
-    if (item === UNREADABLE || !isPlainObject(item)) {
-      return { ok: false, reason: 'invalid-entries' };
+    const result = readSingleEntry(entries, i, seen);
+    if (!result.ok) {
+      return result;
     }
-    const path = ownData(item, 'path');
-    if (!isValidBundlePath(path)) {
-      return { ok: false, reason: 'invalid-path' };
-    }
-    if (seen.has(path)) {
-      return { ok: false, reason: 'duplicate-path' };
-    }
-    seen.add(path);
-    const content = ownData(item, 'content');
-    if (typeof content !== 'string') {
-      return { ok: false, reason: 'content-invalid' };
-    }
-    const measured = measureUtf8(content);
-    if (measured.kind === 'too-large') {
-      return { ok: false, reason: 'content-too-large' };
-    }
-    if (measured.kind === 'malformed') {
-      return { ok: false, reason: 'content-invalid' };
-    }
-    read.push({ path, content, bytes: measured.bytes });
+    read.push(result.entry);
   }
   return { ok: true, entries: read };
 }
@@ -392,6 +414,74 @@ function compareProblems(a: BundleVerifyProblem, b: BundleVerifyProblem): number
   return a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0;
 }
 
+type SchemaVersionCheck = 'ok' | 'unknown' | 'invalid';
+
+/**
+ * Judge the optional own `schemaVersion` of an untrusted manifest. An absent
+ * descriptor reads as `1`; a descriptor without an own data `value` or with a
+ * value other than `1` is an unknown version. Never runs an accessor.
+ */
+function checkSchemaVersion(manifest: Record<string, unknown>): SchemaVersionCheck {
+  let versionDescriptor: PropertyDescriptor | undefined;
+  try {
+    versionDescriptor = Object.getOwnPropertyDescriptor(manifest, 'schemaVersion');
+  } catch {
+    return 'invalid';
+  }
+  if (versionDescriptor === undefined) {
+    return 'ok';
+  }
+  if (!('value' in versionDescriptor) || versionDescriptor.value !== BUNDLE_MANIFEST_SCHEMA_VERSION) {
+    return 'unknown';
+  }
+  return 'ok';
+}
+
+/**
+ * Index the bundle's actual entries by path, recording an `extra` problem for
+ * each path the manifest does not list. O(N).
+ */
+function indexActualEntries(
+  listed: ReadonlySet<string>,
+  actualEntries: readonly ReadEntry[],
+  problems: BundleVerifyProblem[],
+): Map<string, ReadEntry> {
+  const present = new Map<string, ReadEntry>();
+  for (const actual of actualEntries) {
+    present.set(actual.path, actual);
+    if (!listed.has(actual.path)) {
+      problems.push({ kind: 'extra', path: actual.path });
+    }
+  }
+  return present;
+}
+
+/**
+ * Compare each manifest entry against its actual counterpart, recording a
+ * `missing`, `hasher-failed` or `changed` problem in that order of precedence.
+ * O(N) hasher calls.
+ */
+function compareManifestEntries(
+  expectedEntries: readonly BundleManifestEntry[],
+  present: ReadonlyMap<string, ReadEntry>,
+  sha256Hex: Sha256HexFn,
+  problems: BundleVerifyProblem[],
+): void {
+  for (const expected of expectedEntries) {
+    const actual = present.get(expected.path);
+    if (actual === undefined) {
+      problems.push({ kind: 'missing', path: expected.path });
+      continue;
+    }
+    const sha256 = runSha256Hex(sha256Hex, actual.content);
+    if (sha256 === null) {
+      problems.push({ kind: 'hasher-failed', path: expected.path });
+    } else if (actual.bytes !== expected.bytes || sha256 !== expected.sha256) {
+      problems.push({ kind: 'changed', path: expected.path });
+    }
+  }
+}
+
 /**
  * Verify `entries` against `manifest`. Never throws. An unknown `schemaVersion`
  * (an own non-`1` value, or an accessor) is reported alone, before anything else
@@ -408,17 +498,11 @@ export function verifyBundleManifest(
   if (!isPlainObject(manifest)) {
     return manifestInvalid();
   }
-  let versionDescriptor: PropertyDescriptor | undefined;
-  try {
-    versionDescriptor = Object.getOwnPropertyDescriptor(manifest, 'schemaVersion');
-  } catch {
+  const version = checkSchemaVersion(manifest);
+  if (version === 'invalid') {
     return manifestInvalid();
   }
-  if (
-    versionDescriptor !== undefined &&
-    (!('value' in versionDescriptor) ||
-      versionDescriptor.value !== BUNDLE_MANIFEST_SCHEMA_VERSION)
-  ) {
+  if (version === 'unknown') {
     return { ok: false, problems: [{ kind: 'unknown-schema-version', path: null }] };
   }
   const parsed = readManifest(manifest);
@@ -438,26 +522,8 @@ export function verifyBundleManifest(
   for (const expected of parsed.entries) {
     listed.add(expected.path);
   }
-  const present = new Map<string, ReadEntry>();
-  for (const actual of read.entries) {
-    present.set(actual.path, actual);
-    if (!listed.has(actual.path)) {
-      problems.push({ kind: 'extra', path: actual.path });
-    }
-  }
-  for (const expected of parsed.entries) {
-    const actual = present.get(expected.path);
-    if (actual === undefined) {
-      problems.push({ kind: 'missing', path: expected.path });
-      continue;
-    }
-    const sha256 = runSha256Hex(sha256Hex, actual.content);
-    if (sha256 === null) {
-      problems.push({ kind: 'hasher-failed', path: expected.path });
-    } else if (actual.bytes !== expected.bytes || sha256 !== expected.sha256) {
-      problems.push({ kind: 'changed', path: expected.path });
-    }
-  }
+  const present = indexActualEntries(listed, read.entries, problems);
+  compareManifestEntries(parsed.entries, present, sha256Hex, problems);
   if (problems.length === 0) {
     return { ok: true };
   }

@@ -272,6 +272,67 @@ function readPlainRecord(root: unknown): Record<string, unknown> | null {
   return root as Record<string, unknown>;
 }
 
+/**
+ * Whether the raw line carries a secret shape within the capped scan prefix.
+ * Secret-shape detection runs before, and independently of, the length check
+ * in `parseLine`: every secret-shaped raw line is counted in
+ * `secretShapedLines`, whether or not it is ALSO over the length cap.
+ * The scan itself is bounded to the first `SHELL_EVENT_SECRET_SCAN_MAX_LENGTH`
+ * characters (not the full raw string, and NOT the much smaller
+ * `SHELL_EVENT_MAX_LINE_LENGTH`, which governs ordinary line-length validity
+ * and is a separate concern from the secret-shape scan's cost bound): a line
+ * that is over the ordinary length cap but still within the secret-scan bound
+ * is correctly detected as secret-shaped here, before the length check reports
+ * it as unknown for its own, independent reason — while the regex cost of
+ * getting there never grows past `SHELL_EVENT_SECRET_SCAN_MAX_LENGTH`, however
+ * long the actual raw line is.
+ */
+function hasSecretShapeWithinBound(raw: string): boolean {
+  const scanInput =
+    raw.length > SHELL_EVENT_SECRET_SCAN_MAX_LENGTH
+      ? raw.slice(0, SHELL_EVENT_SECRET_SCAN_MAX_LENGTH)
+      : raw;
+  return isSecretShaped(scanInput);
+}
+
+/** One event read out of a raw line, or null when the line is not an event. */
+function parseEventLine(index: number, raw: string): ShellTrainEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const root = readPlainRecord(parsed);
+  return root === null ? null : readEvent(index, root);
+}
+
+type ParsedLine =
+  | { readonly kind: 'event'; readonly event: ShellTrainEvent }
+  | { readonly kind: 'unknown'; readonly secretShaped: boolean };
+
+/**
+ * Classify one raw line: an event, or an unknown line (with whether it matched
+ * the secret-shape registry) for any non-string, secret-shaped, oversized,
+ * unparsable or malformed line.
+ */
+function parseLine(index: number, raw: unknown): ParsedLine {
+  if (typeof raw !== 'string') {
+    return { kind: 'unknown', secretShaped: false };
+  }
+  if (hasSecretShapeWithinBound(raw)) {
+    return { kind: 'unknown', secretShaped: true };
+  }
+  if (raw.length > SHELL_EVENT_MAX_LINE_LENGTH) {
+    return { kind: 'unknown', secretShaped: false };
+  }
+  const event = parseEventLine(index, raw);
+  if (event === null) {
+    return { kind: 'unknown', secretShaped: false };
+  }
+  return { kind: 'event', event };
+}
+
 export function parseShellTrainEvents(input: unknown): ShellTrainEventsParse {
   try {
     const lengthResult = realArrayLength(input);
@@ -286,52 +347,15 @@ export function parseShellTrainEvents(input: unknown): ShellTrainEventsParse {
     const list = input as readonly unknown[];
 
     for (let index = 0; index < length; index += 1) {
-      const raw = ownElement(list, index);
-      if (typeof raw !== 'string') {
-        unknownLines.push(index);
+      const parsedLine = parseLine(index, ownElement(list, index));
+      if (parsedLine.kind === 'event') {
+        events.push(parsedLine.event);
         continue;
       }
-      // Secret-shape detection runs before, and independently of, the length
-      // check below: every secret-shaped raw line is counted in
-      // `secretShapedLines`, whether or not it is ALSO over the length cap.
-      // The scan itself is bounded to the first
-      // SHELL_EVENT_SECRET_SCAN_MAX_LENGTH characters (not the full raw
-      // string, and NOT the much smaller SHELL_EVENT_MAX_LINE_LENGTH, which
-      // governs ordinary line-length validity in the check right after this
-      // one and is a separate concern from the secret-shape scan's cost
-      // bound): a line that is over the ordinary length cap but still
-      // within the secret-scan bound is correctly detected as secret-shaped
-      // here, before the length check reports it as unknown for its own,
-      // independent reason — while the regex cost of getting there never
-      // grows past SHELL_EVENT_SECRET_SCAN_MAX_LENGTH, however long the
-      // actual raw line is.
-      const secretShapeScanInput =
-        raw.length > SHELL_EVENT_SECRET_SCAN_MAX_LENGTH
-          ? raw.slice(0, SHELL_EVENT_SECRET_SCAN_MAX_LENGTH)
-          : raw;
-      if (isSecretShaped(secretShapeScanInput)) {
-        unknownLines.push(index);
+      unknownLines.push(index);
+      if (parsedLine.secretShaped) {
         secretShapedLines += 1;
-        continue;
       }
-      if (raw.length > SHELL_EVENT_MAX_LINE_LENGTH) {
-        unknownLines.push(index);
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        unknownLines.push(index);
-        continue;
-      }
-      const root = readPlainRecord(parsed);
-      const event = root === null ? null : readEvent(index, root);
-      if (event === null) {
-        unknownLines.push(index);
-        continue;
-      }
-      events.push(event);
     }
 
     return Object.freeze({
