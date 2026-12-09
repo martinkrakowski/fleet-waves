@@ -68,6 +68,35 @@ function isAcceptableId(s: unknown): s is string {
   return typeof s === 'string' && isTrimmed(s) && !isPollutingKey(s);
 }
 
+function isNonArrayObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isRequiredKey(key: string | symbol): boolean {
+  return typeof key === 'string' && REQUIRED_KEYS.includes(key) && !isPollutingKey(key);
+}
+
+/** Exactly the 3 required keys, no extras, no polluting key, in one enumeration. */
+function hasOnlyRequiredKeys(value: object): boolean {
+  const keys = Reflect.ownKeys(value);
+  return keys.length === REQUIRED_KEYS.length && keys.every(isRequiredKey);
+}
+
+/** The keyed allow-list as a set, or null when the array or any entry is invalid. */
+function collectKeyedSeats(rawKeyedSeats: unknown): ReadonlySet<string> | null {
+  if (!Array.isArray(rawKeyedSeats)) {
+    return null;
+  }
+  const keyedSet = new Set<string>();
+  for (const entry of rawKeyedSeats) {
+    if (!isAcceptableId(entry)) {
+      return null;
+    }
+    keyedSet.add(entry);
+  }
+  return keyedSet;
+}
+
 /**
  * Whether a seat may run under the declared key mode. `isProxy` is a required,
  * trusted detector (production: `types.isProxy`); every failure path returns a
@@ -82,21 +111,8 @@ export function assertSeatAllowedForKeyMode(input: unknown, isProxy: IsProxy): S
     return malformed();
   }
   const value = snap.value;
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+  if (!isNonArrayObject(value) || !hasOnlyRequiredKeys(value)) {
     return malformed();
-  }
-  // One enumeration: exactly the 3 required keys, no extras, no polluting key.
-  const keys = Reflect.ownKeys(value);
-  if (keys.length !== REQUIRED_KEYS.length) {
-    return malformed();
-  }
-  for (const key of keys) {
-    if (typeof key !== 'string' || !REQUIRED_KEYS.includes(key)) {
-      return malformed();
-    }
-    if (isPollutingKey(key)) {
-      return malformed();
-    }
   }
   const record = value as Record<string, unknown>;
   if (!isAcceptableId(record['seatId'])) {
@@ -109,16 +125,9 @@ export function assertSeatAllowedForKeyMode(input: unknown, isProxy: IsProxy): S
   if (!KEY_MODES.includes(rawKeyMode as KeyMode)) {
     return { ok: false, reason: 'unknown-key-mode' };
   }
-  const rawKeyedSeats = record['keyedSeats'];
-  if (!Array.isArray(rawKeyedSeats)) {
+  const keyedSet = collectKeyedSeats(record['keyedSeats']);
+  if (keyedSet === null) {
     return malformed();
-  }
-  const keyedSet = new Set<string>();
-  for (const entry of rawKeyedSeats) {
-    if (!isAcceptableId(entry)) {
-      return malformed();
-    }
-    keyedSet.add(entry);
   }
   // Fail closed: only the self-host mode admits every seat; every other mode
   // admits only an explicitly listed seat.
