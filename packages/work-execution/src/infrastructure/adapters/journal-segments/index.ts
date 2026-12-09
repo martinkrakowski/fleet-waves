@@ -2,5 +2,6 @@
 
 export * from "./jsonl-segment.js";
 export * from "./manifest.js";
+export * from "./migrate-journal.js";
 export * from "./segment-index.js";
 export * from "./segmented-journal.js";
