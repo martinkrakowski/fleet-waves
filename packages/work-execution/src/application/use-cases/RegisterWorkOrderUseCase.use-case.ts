@@ -51,6 +51,11 @@ import type {
 } from '../../domain/held-work-order.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
+import {
+  parseBriefDepends,
+  resolveBriefDependsWorkOrderIds,
+} from '../../domain/brief-answer.js';
+import type { IsProxy } from '@fleet/shared';
 import type {
   HeldWorkOrderIdSuggestion,
   RegisterWorkOrderPort,
@@ -108,6 +113,12 @@ export interface RegisterWorkOrderDependencies {
   readonly recordAttentionCode?: (code: string) => Promise<void> | void;
   readonly recordAttention?: (code: string) => Promise<void> | void;
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
+  /**
+   * Trusted, side-effect-free Proxy detector (production: `types.isProxy`)
+   * used by `parseBriefDepends` to refuse a Proxy `depends` value without
+   * running a trap. Absent, a never-proxy default keeps unit tests simple.
+   */
+  readonly isProxy?: IsProxy;
 }
 
 const DEFAULT_OVERLAP_CHECK_BUDGET_MS = 30_000;
@@ -136,6 +147,7 @@ const REQUEST_KEYS: readonly string[] = [
   'briefRequestRef',
   'intentId',
   'pullRequestTitle',
+  'depends',
 ];
 
 const REQUIRED_STRING_FIELDS = [
@@ -312,7 +324,11 @@ function isCleanIdToken(value: unknown): boolean {
  * reference or intent id. Empty strings and absent fields pass through: the
  * required-field rejections below keep deciding those. Never throws.
  */
-function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null {
+function readRegisterRequest(request: unknown, isProxy: IsProxy): RegisterWorkOrderRequest | null {
+  // A Proxy request is refused by identity before any reflection touches it.
+  if (isProxy(request)) {
+    return null;
+  }
   const snapshot = snapshotPlainDataRecord(request);
   if (snapshot === null || Object.keys(snapshot).some((key) => !REQUEST_KEYS.includes(key))) {
     return null;
@@ -369,6 +385,12 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
     }
     prerequisites = read;
   }
+  // A brief `DEPENDS` line must be a string when present; every other shape is
+  // untrustworthy and refused before the domain parse ever runs. Only the
+  // snapshot copy is read — never `rawRequest.depends` again.
+  if (snapshot.depends !== undefined && typeof snapshot.depends !== 'string') {
+    return null;
+  }
   return {
     ...snapshot,
     ...(ownedPaths !== undefined ? { ownedPaths } : {}),
@@ -402,7 +424,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const deps = this.deps;
 
-    const request = readRegisterRequest(rawRequest);
+    const request = readRegisterRequest(rawRequest, deps.isProxy ?? (() => false));
     if (request === null) {
       return INVALID_REQUEST;
     }
@@ -417,6 +439,18 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         return { outcome: 'refused', reason: 'invalid-pull-request-title' };
       }
       pullRequestTitle = parsedTitle.title;
+    }
+
+    // DEP1b: an optional brief `DEPENDS` line is decided before the
+    // missing-field check and before any store call, the same as the
+    // pull-request title: a present value must parse, or the whole request is
+    // refused `invalid-depends` and nothing is written.
+    let parsedDepends: ReturnType<typeof parseBriefDepends> | undefined;
+    if (Object.hasOwn(request, 'depends') && request.depends !== undefined) {
+      parsedDepends = parseBriefDepends(request.depends, deps.isProxy ?? (() => false));
+      if (!parsedDepends.ok) {
+        return { outcome: 'refused', reason: 'invalid-depends' };
+      }
     }
 
     const requiredFields: readonly (keyof RegisterWorkOrderRequest)[] = [
@@ -534,6 +568,24 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
 
     const existing = await deps.workOrderRepo.listWorkOrdersByProject(projectId);
 
+    // DEP1b: named brief dependencies are resolved against the same-project
+    // work orders before anything is written; a unit with no resolvable work
+    // order (missing, all stopped, or this very work order) is
+    // `dependency-unresolvable` and several live matches are
+    // `ambiguous-dependency`. Either refusal writes nothing.
+    let resolvedDepends: readonly string[] = [];
+    if (parsedDepends !== undefined && parsedDepends.ok && parsedDepends.units.length > 0) {
+      const resolution = resolveBriefDependsWorkOrderIds(
+        parsedDepends.units,
+        existing,
+        request.workOrderId,
+      );
+      if (!resolution.ok) {
+        return { outcome: 'refused', reason: resolution.reason };
+      }
+      resolvedDepends = resolution.prerequisiteWorkOrderIds;
+    }
+
     // Lineage (WO-1): a new work order may name the terminal work order it supersedes. Validated
     // after the duplicate-id check and the project listing, before the path-overlap loop; the
     // listing above is the full candidate set for the "already superseded" scan because a
@@ -582,7 +634,14 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       }
     }
 
-    const prerequisites = request.prerequisiteWorkOrderIds ?? [];
+    // DEP1b: explicit prerequisites and brief-resolved units merge into one
+    // deduplicated, order-preserving list recorded on the snapshot and record.
+    const prerequisites: string[] = [];
+    for (const id of [...(request.prerequisiteWorkOrderIds ?? []), ...resolvedDepends]) {
+      if (!prerequisites.includes(id)) {
+        prerequisites.push(id);
+      }
+    }
     const digestFn = deps.computeDigest ?? pureSha256Hex;
     const briefRequestRef = request.briefRequestRef ?? null;
     const snapshot: HeldWorkOrderRequestSnapshot = {

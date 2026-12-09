@@ -6,7 +6,10 @@
  * on a violation the result is a typed refusal and nothing else.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
+
+import type { WorkOrderRecord } from './execution-records.js';
 
 const NOTES_MARKER = '===NOTES===';
 const DISPATCH_MARKER = '===DISPATCH===';
@@ -257,4 +260,121 @@ export function lintBrief(brief: unknown): BriefLintResult {
   }
 
   return { ok: findings.length === 0, findings };
+}
+
+/** A brief `DEPENDS` line parsed into lowercase unit names, or one typed refusal. */
+export type ParseBriefDependsResult =
+  | { readonly ok: true; readonly units: readonly string[] }
+  | { readonly ok: false; readonly reason: 'invalid-depends' };
+
+/** The characters a single `DEPENDS` unit token may carry (case-insensitive match). */
+const DEPENDS_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+/** Cost bound: at most this many characters of `DEPENDS` text and at most this many unique units. */
+const MAX_DEPENDS_LENGTH = 4096;
+export const MAX_DEPENDS_UNITS = 128;
+
+/**
+ * Parse one untrusted brief `DEPENDS` line into lowercase unit names. Pure:
+ * the raw value is read once through `snapshotPlainData` (maxStringLength
+ * 4096), no Proxy trap or getter ever runs, and every refusal — a non-string,
+ * a secret-shaped, an over-long or a syntactically malformed value — is the
+ * typed `invalid-depends`, never a throw and never a silent drop.
+ * `DEPENDS: none` and an absent value map to an empty unit list.
+ */
+export function parseBriefDepends(raw: unknown, isProxy: IsProxy): ParseBriefDependsResult {
+  const INVALID: ParseBriefDependsResult = { ok: false, reason: 'invalid-depends' };
+  // An absent `DEPENDS` field is an empty list; the snapshot refuses `undefined`
+  // itself, so absence is decided before the one snapshot read.
+  if (raw === undefined) {
+    return { ok: true, units: [] };
+  }
+  const snap = snapshotPlainData(raw, isProxy, { maxStringLength: MAX_DEPENDS_LENGTH });
+  if (!snap.ok) {
+    return INVALID;
+  }
+  if (typeof snap.value !== 'string') {
+    return INVALID;
+  }
+  const text = snap.value;
+  if (textContainsSecretShape(text)) {
+    return INVALID;
+  }
+  const stripped = text.replace(/^DEPENDS:\s*/i, '').trim();
+  if (stripped === '' || /^none$/i.test(stripped)) {
+    return { ok: true, units: [] };
+  }
+  const units: string[] = [];
+  for (const token of stripped.split(',')) {
+    const trimmed = token.trim();
+    if (trimmed === '' || /^none$/i.test(trimmed) || !DEPENDS_TOKEN_PATTERN.test(trimmed)) {
+      return INVALID;
+    }
+    const unit = trimmed.toLowerCase();
+    if (!units.includes(unit)) {
+      units.push(unit);
+    }
+  }
+  if (units.length > MAX_DEPENDS_UNITS) {
+    return INVALID;
+  }
+  return { ok: true, units };
+}
+
+/** One named unit resolved to a registered work-order id, or one typed refusal. */
+export type ResolveBriefDependsResult =
+  | { readonly ok: true; readonly prerequisiteWorkOrderIds: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly reason: 'dependency-unresolvable' | 'ambiguous-dependency';
+      readonly unresolvedUnit: string;
+    };
+
+/**
+ * Resolve lowercase unit names to prerequisite work-order ids against the
+ * same-project work orders (`laneId === 'lane-' + name`), state-aware: the
+ * most recently updated `merged` order wins; otherwise exactly one live order
+ * must match (`ambiguous-dependency` for several); a missing unit, an
+ * all-`stopped` unit (a stopped id is never returned — admission would block
+ * forever) or a self-dependency is `dependency-unresolvable`. Resolved ids are
+ * deduplicated in order. Pure and total: never throws.
+ */
+export function resolveBriefDependsWorkOrderIds(
+  units: readonly string[],
+  existingOrders: readonly WorkOrderRecord[],
+  selfWorkOrderId: string,
+): ResolveBriefDependsResult {
+  const resolved: string[] = [];
+  for (const unit of units) {
+    const name = unit.trim().toLowerCase();
+    const matching = existingOrders.filter((order) => order.laneId === `lane-${name}`);
+    const merged = matching.filter((order) => order.state === 'merged');
+    let selected: WorkOrderRecord | undefined;
+    if (merged.length > 0) {
+      // Most recently updated merged order; ties broken deterministically by id descending.
+      selected = merged.reduce((best, order) =>
+        order.updatedAtIso > best.updatedAtIso ||
+        (order.updatedAtIso === best.updatedAtIso && order.id > best.id)
+          ? order
+          : best,
+      );
+    } else {
+      const live = matching.filter(
+        (order) => order.state !== 'merged' && order.state !== 'stopped',
+      );
+      if (live.length > 1) {
+        return { ok: false, reason: 'ambiguous-dependency', unresolvedUnit: name };
+      }
+      if (live.length === 1) {
+        selected = live[0];
+      }
+    }
+    if (selected === undefined || selected.id === selfWorkOrderId) {
+      return { ok: false, reason: 'dependency-unresolvable', unresolvedUnit: name };
+    }
+    if (!resolved.includes(selected.id)) {
+      resolved.push(selected.id);
+    }
+  }
+  return { ok: true, prerequisiteWorkOrderIds: resolved };
 }

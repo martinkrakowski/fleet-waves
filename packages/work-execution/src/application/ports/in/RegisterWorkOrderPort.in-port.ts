@@ -58,6 +58,14 @@ export interface RegisterWorkOrderRequest {
    * refused `intent-digest-mismatch`.
    */
   readonly intentId?: string;
+  /**
+   * Optional brief `DEPENDS` line (`--depends`). Absent means no brief
+   * dependencies; a present value is parsed in the domain (`parseBriefDepends`)
+   * and each named unit is resolved against same-project work orders, or
+   * registration is refused `invalid-depends`, `dependency-unresolvable` or
+   * `ambiguous-dependency`.
+   */
+  readonly depends?: string;
 }
 
 /**
@@ -101,6 +109,9 @@ export type RegisterWorkOrderResult =
       readonly reason:
         | 'overlap-unknown'
         | 'invalid-request'
+        | 'invalid-depends'
+        | 'dependency-unresolvable'
+        | 'ambiguous-dependency'
         | 'invalid-pull-request-title'
         | 'intent-digest-mismatch'
         | 'store-unavailable'

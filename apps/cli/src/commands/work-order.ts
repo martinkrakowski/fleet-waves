@@ -47,6 +47,12 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       if (Object.hasOwn(p, 'intentId') && (typeof p.intentId !== 'string' || p.intentId.trim() === '')) {
         throw new CliUsageError('work-order register --intent-id needs an intent id');
       }
+      // A given --depends must carry a value the same way; a bad DEPENDS line
+      // (over-long, secret-shaped or malformed) is the use case's refusal,
+      // not a usage error.
+      if (Object.hasOwn(p, 'depends') && (typeof p.depends !== 'string' || p.depends.trim() === '')) {
+        throw new CliUsageError('work-order register --depends needs a DEPENDS value');
+      }
       const pullRequestTitle =
         Object.hasOwn(p, 'pullRequestTitle') && typeof p.pullRequestTitle === 'string'
           ? p.pullRequestTitle
@@ -69,6 +75,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         supersedesWorkOrderId: optStr(p, 'supersedesWorkOrderId'),
         briefRequestRef: optStr(p, 'briefRequestRef'),
         intentId: optStr(p, 'intentId'),
+        depends: optStr(p, 'depends'),
         pullRequestTitle,
         nowIso: optStr(p, 'nowIso'),
       });
