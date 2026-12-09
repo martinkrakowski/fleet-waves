@@ -109,35 +109,17 @@ export class OrchestratorRequest {
    * store another.
    */
   private static createUnchecked(input: unknown): OrchestratorRequestResult {
-    if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-      return invalid('OrchestratorRequest requires a record');
+    const recordInputResult = readRecordInput(input);
+    if (!recordInputResult.ok) {
+      return invalid(recordInputResult.message);
     }
-    const inputPrototype = Object.getPrototypeOf(input);
-    if (inputPrototype !== Object.prototype && inputPrototype !== null) {
-      return invalid('OrchestratorRequest requires a record');
-    }
-    const recordInput = readPlainObject(input, RECORD_KEYS);
-    if (recordInput === null) {
-      return invalid('OrchestratorRequest has an unknown key');
-    }
+    const recordInput = recordInputResult.value;
 
-    if (typeof recordInput.requestId !== 'string' || !ORCHESTRATOR_REQUEST_ID_PATTERN.test(recordInput.requestId)) {
-      return invalid('OrchestratorRequest requestId must be a ULID');
-    }
-    if (!Number.isSafeInteger(recordInput.revision) || (recordInput.revision as number) < 1) {
-      return invalid('OrchestratorRequest revision must be a positive integer');
-    }
-    if (!ORCHESTRATOR_REQUEST_KINDS.includes(recordInput.kind as OrchestratorRequestKind)) {
-      return invalid(
-        'OrchestratorRequest kind is not one of dispatch-attempt, start-lane-run, prepare-fix, request-review, resume-run',
-      );
+    const coreError = coreRecordFieldsError(recordInput);
+    if (coreError !== null) {
+      return invalid(coreError);
     }
     const kind = recordInput.kind as OrchestratorRequestKind;
-
-    const projectIdError = idFieldError('projectId', recordInput.projectId);
-    if (projectIdError !== null) {
-      return invalid(projectIdError);
-    }
 
     const target = readPlainObject(recordInput.target, [ORCHESTRATOR_REQUEST_TARGET_KEY[kind]]);
     if (target === null) {
@@ -157,24 +139,7 @@ export class OrchestratorRequest {
       return invalid(requestedByError);
     }
 
-    const createdAtError = timestampFieldError('createdAtIso', recordInput.createdAtIso, false);
-    if (createdAtError !== null) {
-      return invalid(createdAtError);
-    }
-    const expiresAtError = timestampFieldError('expiresAtIso', recordInput.expiresAtIso, false);
-    if (expiresAtError !== null) {
-      return invalid(expiresAtError);
-    }
-    const updatedAtError = timestampFieldError('updatedAtIso', recordInput.updatedAtIso, false);
-    if (updatedAtError !== null) {
-      return invalid(updatedAtError);
-    }
-    const deferredError = timestampFieldError('deferredUntilIso', recordInput.deferredUntilIso, true);
-    if (deferredError !== null) {
-      return invalid(deferredError);
-    }
-
-    const timesError = timesOrderError(recordInput);
+    const timesError = timestampsError(recordInput);
     if (timesError !== null) {
       return invalid(timesError);
     }
@@ -189,90 +154,34 @@ export class OrchestratorRequest {
       return invalid(fenceError);
     }
 
-    let claim: Record<string, unknown> | null = null;
-    if (recordInput.claim !== null) {
-      const claimSnapshot = readPlainObject(recordInput.claim, ['orchestratorId', 'fence', 'leaseUntilIso']);
-      if (claimSnapshot === null) {
-        return invalid('OrchestratorRequest claim must be null or { orchestratorId, fence, leaseUntilIso }');
-      }
-      const claimError = claimSnapshotError(claimSnapshot);
-      if (claimError !== null) {
-        return invalid(claimError);
-      }
-      claim = claimSnapshot;
+    const claim = readOptionalClaim(recordInput.claim);
+    if (claim.error !== null) {
+      return invalid(claim.error);
+    }
+    const reason = readOptionalReason(recordInput.reason);
+    if (reason.error !== null) {
+      return invalid(reason.error);
+    }
+    const linked = readOptionalLinked(recordInput.linked, kind, recordInput.requestId as string);
+    if (linked.error !== null) {
+      return invalid(linked.error);
     }
 
-    let reason: Record<string, unknown> | null = null;
-    if (recordInput.reason !== null) {
-      const reasonSnapshot = readPlainObject(recordInput.reason, ['reasonKind', 'detail']);
-      if (reasonSnapshot === null) {
-        return invalid('OrchestratorRequest reason must be null or { reasonKind, detail }');
-      }
-      const reasonError = reasonSnapshotError(reasonSnapshot);
-      if (reasonError !== null) {
-        return invalid(reasonError);
-      }
-      reason = reasonSnapshot;
-    }
-
-    let linked: Record<string, unknown> | null = null;
-    if (recordInput.linked !== null) {
-      const linkKey = ORCHESTRATOR_REQUEST_LINK_KEY[kind];
-      const linkedSnapshot = readPlainObject(recordInput.linked, [linkKey, 'journalKey']);
-      if (linkedSnapshot === null) {
-        return invalid(
-          `OrchestratorRequest linked must be null or { ${linkKey}, journalKey: request/${recordInput.requestId as string} }`,
-        );
-      }
-      const linkedError = linkedSnapshotError(kind, recordInput.requestId as string, linkedSnapshot);
-      if (linkedError !== null) {
-        return invalid(linkedError);
-      }
-      linked = linkedSnapshot;
-    }
-
-    const shapeError = stateShapeError(recordInput, claim, reason, linked);
+    const shapeError = stateShapeError(recordInput, claim.snapshot, reason.snapshot, linked.snapshot);
     if (shapeError !== null) {
       return invalid(shapeError);
     }
 
-    const record: OrchestratorRequestRecord = {
-      requestId: recordInput.requestId as string,
-      revision: recordInput.revision as number,
+    const record = buildFrozenRequestRecord(
+      recordInput,
       kind,
-      projectId: recordInput.projectId as string,
-      target: buildTargetRecord(kind, target),
-      requestedBy: Object.freeze({
-        via: requestedBy.via as OrchestratorRequestVia,
-        sessionId: requestedBy.sessionId as string,
-      }),
-      createdAtIso: new Date(recordInput.createdAtIso as string).toISOString(),
-      expiresAtIso: new Date(recordInput.expiresAtIso as string).toISOString(),
-      updatedAtIso: new Date(recordInput.updatedAtIso as string).toISOString(),
+      target,
+      requestedBy,
       state,
-      fence: recordInput.fence as number,
-      claimCount: recordInput.claimCount as number,
-      claim:
-        claim === null
-          ? null
-          : Object.freeze({
-              orchestratorId: claim.orchestratorId as string,
-              fence: claim.fence as number,
-              leaseUntilIso: new Date(claim.leaseUntilIso as string).toISOString(),
-            }),
-      deferredUntilIso:
-        recordInput.deferredUntilIso === null
-          ? null
-          : new Date(recordInput.deferredUntilIso as string).toISOString(),
-      reason:
-        reason === null
-          ? null
-          : Object.freeze({
-              reasonKind: reason.reasonKind as OrchestratorRequestReasonKind,
-              detail: reason.detail as string | null,
-            }),
-      linked: linked === null ? null : buildLinkedRecord(kind, linked),
-    };
+      claim.snapshot,
+      reason.snapshot,
+      linked.snapshot,
+    );
     return { success: true, value: new OrchestratorRequest(Object.freeze(record)) };
   }
 
@@ -582,18 +491,9 @@ export class OrchestratorRequest {
     if (!allowedStates.includes(this.record.state)) {
       return refusal('OrchestratorRequest cannot apply recorded result from its current state', 'state');
     }
-    if (typeof journalEntry !== 'object' || journalEntry === null || Array.isArray(journalEntry)) {
-      return invalid('OrchestratorRequest journal entry must be { requestId, fence, digest }');
-    }
-    const entryObj = journalEntry as Record<string, unknown>;
-    if (typeof entryObj.requestId !== 'string' || entryObj.requestId !== this.record.requestId) {
-      return refusal('OrchestratorRequest caller does not hold the current claim', 'holder');
-    }
-    if (typeof entryObj.fence !== 'number' || !Number.isInteger(entryObj.fence) || entryObj.fence !== this.record.fence) {
-      return refusal('OrchestratorRequest caller does not hold the current claim', 'holder');
-    }
-    if (typeof entryObj.digest !== 'string' || !/^[0-9a-f]{64}$/.test(entryObj.digest)) {
-      return invalid('OrchestratorRequest journal entry digest must be 64 lowercase hex characters');
+    const journalEntryError = recordedJournalEntryError(journalEntry, this.record.requestId, this.record.fence);
+    if (journalEntryError !== null) {
+      return journalEntryError;
     }
     if (typeof result !== 'object' || result === null || Array.isArray(result)) {
       return invalid('OrchestratorRequest recorded result must be an object');
@@ -601,45 +501,55 @@ export class OrchestratorRequest {
     const resultObj = result as Record<string, unknown>;
     const outcome = resultObj.outcome;
     if (outcome === 'completed') {
-      const linkKey = ORCHESTRATOR_REQUEST_LINK_KEY[this.record.kind];
-      let linkedSnapshot: Record<string, unknown> | null = null;
-      if (resultObj.linked !== undefined) {
-        linkedSnapshot = readPlainObject(resultObj.linked, [linkKey, 'journalKey']);
-      } else if (typeof resultObj.linkedId === 'string') {
-        linkedSnapshot = {
-          [linkKey]: resultObj.linkedId,
-          journalKey: `request/${this.record.requestId}`,
-        };
-      }
-      if (linkedSnapshot === null) {
-        return invalid(`OrchestratorRequest linked must be null or { ${linkKey}, journalKey: request/<requestId> }`);
-      }
-      const linkedError = completeLinkedSnapshotError(this.record.kind, this.record.requestId, linkedSnapshot);
-      if (linkedError !== null) {
-        return invalid(linkedError);
-      }
-      return this.recreate(nowIso, { state: 'dispatched', linked: linkedSnapshot });
+      return this.applyCompletedOutcome(resultObj, nowIso);
     }
     if (outcome === 'refused') {
-      let reasonSnapshot: Record<string, unknown> | null = null;
-      if (resultObj.reason !== undefined) {
-        reasonSnapshot = readPlainObject(resultObj.reason, ['reasonKind', 'detail']);
-      } else if (typeof resultObj.reasonKind === 'string') {
-        reasonSnapshot = {
-          reasonKind: resultObj.reasonKind,
-          detail: typeof resultObj.detail === 'string' ? resultObj.detail : null,
-        };
-      }
-      if (reasonSnapshot === null) {
-        return invalid('OrchestratorRequest reason must be null or { reasonKind, detail }');
-      }
-      const reasonError = reasonSnapshotError(reasonSnapshot);
-      if (reasonError !== null) {
-        return invalid(reasonError);
-      }
-      return this.recreate(nowIso, { state: 'refused', reason: reasonSnapshot });
+      return this.applyRefusedOutcome(resultObj, nowIso);
     }
     return invalid('OrchestratorRequest recorded outcome must be completed or refused');
+  }
+
+  /** Body of the `completed` outcome branch of applyRecordedResultUnchecked. */
+  private applyCompletedOutcome(resultObj: Record<string, unknown>, nowIso: string): OrchestratorRequestResult {
+    const linkKey = ORCHESTRATOR_REQUEST_LINK_KEY[this.record.kind];
+    let linkedSnapshot: Record<string, unknown> | null = null;
+    if (resultObj.linked !== undefined) {
+      linkedSnapshot = readPlainObject(resultObj.linked, [linkKey, 'journalKey']);
+    } else if (typeof resultObj.linkedId === 'string') {
+      linkedSnapshot = {
+        [linkKey]: resultObj.linkedId,
+        journalKey: `request/${this.record.requestId}`,
+      };
+    }
+    if (linkedSnapshot === null) {
+      return invalid(`OrchestratorRequest linked must be null or { ${linkKey}, journalKey: request/<requestId> }`);
+    }
+    const linkedError = completeLinkedSnapshotError(this.record.kind, this.record.requestId, linkedSnapshot);
+    if (linkedError !== null) {
+      return invalid(linkedError);
+    }
+    return this.recreate(nowIso, { state: 'dispatched', linked: linkedSnapshot });
+  }
+
+  /** Body of the `refused` outcome branch of applyRecordedResultUnchecked. */
+  private applyRefusedOutcome(resultObj: Record<string, unknown>, nowIso: string): OrchestratorRequestResult {
+    let reasonSnapshot: Record<string, unknown> | null = null;
+    if (resultObj.reason !== undefined) {
+      reasonSnapshot = readPlainObject(resultObj.reason, ['reasonKind', 'detail']);
+    } else if (typeof resultObj.reasonKind === 'string') {
+      reasonSnapshot = {
+        reasonKind: resultObj.reasonKind,
+        detail: typeof resultObj.detail === 'string' ? resultObj.detail : null,
+      };
+    }
+    if (reasonSnapshot === null) {
+      return invalid('OrchestratorRequest reason must be null or { reasonKind, detail }');
+    }
+    const reasonError = reasonSnapshotError(reasonSnapshot);
+    if (reasonError !== null) {
+      return invalid(reasonError);
+    }
+    return this.recreate(nowIso, { state: 'refused', reason: reasonSnapshot });
   }
 
   /**
@@ -1065,6 +975,17 @@ function linkedSnapshotError(
   return null;
 }
 
+/** Field expectations shared by every lifecycle state's shape check. */
+interface OrchestratorRequestShapeFields {
+  readonly claim: Record<string, unknown> | null;
+  readonly reason: Record<string, unknown> | null;
+  readonly linked: Record<string, unknown> | null;
+  readonly deferredUntilIso: unknown;
+  readonly claimCount: number;
+  readonly fence: number;
+  readonly expiresAtIso: string;
+}
+
 /** The lifecycle states' field expectations, checked against the snapshots. */
 function stateShapeError(
   input: Record<string, unknown>,
@@ -1072,60 +993,106 @@ function stateShapeError(
   reason: Record<string, unknown> | null,
   linked: Record<string, unknown> | null,
 ): string | null {
-  const state = input.state as OrchestratorRequestState;
-  const deferredUntilIso = input.deferredUntilIso;
-  const claimCount = input.claimCount as number;
-  const fence = input.fence as number;
+  const fields: OrchestratorRequestShapeFields = {
+    claim,
+    reason,
+    linked,
+    deferredUntilIso: input.deferredUntilIso,
+    claimCount: input.claimCount as number,
+    fence: input.fence as number,
+    expiresAtIso: input.expiresAtIso as string,
+  };
+  const shapePredicates: Partial<Record<OrchestratorRequestState, () => boolean>> = {
+    queued: () => isSimpleUnclaimedShape(fields),
+    expired: () => isSimpleUnclaimedShape(fields),
+    cancelled: () => isSimpleUnclaimedShape(fields),
+    claimed: () => isClaimedShape(fields),
+    'cancel-requested': () => isClaimedShape(fields),
+    deferred: () => isDeferredShape(fields),
+    dispatched: () => isDispatchedShape(fields),
+    refused: () => isRefusedShape(fields),
+    stalled: () => isStalledShape(fields),
+  };
+  const matchesState = shapePredicates[input.state as OrchestratorRequestState];
+  if (matchesState === undefined) {
+    // Unreachable from createUnchecked, which validated the state already;
+    // kept so an unknown state can never be treated as a shape mismatch.
+    return null;
+  }
+  return matchesState() ? null : 'OrchestratorRequest fields do not match its state';
+}
 
-  if (state === 'queued' || state === 'expired' || state === 'cancelled') {
-    if (claim !== null || reason !== null || linked !== null || deferredUntilIso !== null || claimCount > 1) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  if (state === 'claimed' || state === 'cancel-requested') {
-    if (claim === null || reason !== null || linked !== null || deferredUntilIso !== null || claimCount > 1) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    if ((claim.fence as number) !== fence) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  if (state === 'deferred') {
-    if (claim !== null || reason === null || linked !== null || deferredUntilIso === null || claimCount > 1) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    if (Date.parse(deferredUntilIso as string) > Date.parse(input.expiresAtIso as string)) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  if (state === 'dispatched') {
-    if (reason !== null || linked === null || deferredUntilIso !== null || claimCount > 2) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    if (claim !== null && (claim.fence as number) !== fence) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  if (state === 'refused') {
-    if (reason === null || linked !== null || deferredUntilIso !== null || claimCount > 2) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    if (claim !== null && (claim.fence as number) !== fence) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  if (state === 'stalled') {
-    if (claim !== null || reason !== null || linked !== null || deferredUntilIso !== null || claimCount !== 2) {
-      return 'OrchestratorRequest fields do not match its state';
-    }
-    return null;
-  }
-  return null;
+/** A live claim whose fence matches the request's current fence. */
+function hasMatchingClaimFence(claim: Record<string, unknown> | null, fence: number): boolean {
+  return claim !== null && (claim.fence as number) === fence;
+}
+
+/** queued, expired and cancelled: nothing claimed, no reason, no link, no deferral. */
+function isSimpleUnclaimedShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.claim === null &&
+    fields.reason === null &&
+    fields.linked === null &&
+    fields.deferredUntilIso === null &&
+    fields.claimCount <= 1
+  );
+}
+
+/** claimed and cancel-requested: a claim whose fence matches, nothing else set. */
+function isClaimedShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.claim !== null &&
+    fields.reason === null &&
+    fields.linked === null &&
+    fields.deferredUntilIso === null &&
+    fields.claimCount <= 1 &&
+    hasMatchingClaimFence(fields.claim, fields.fence)
+  );
+}
+
+/** deferred: no claim, a reason, and a deferral no later than expiry. */
+function isDeferredShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.claim === null &&
+    fields.reason !== null &&
+    fields.linked === null &&
+    fields.deferredUntilIso !== null &&
+    fields.claimCount <= 1 &&
+    Date.parse(fields.deferredUntilIso as string) <= Date.parse(fields.expiresAtIso)
+  );
+}
+
+/** dispatched: a link, no reason, no deferral, and at most a matching leftover claim. */
+function isDispatchedShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.reason === null &&
+    fields.linked !== null &&
+    fields.deferredUntilIso === null &&
+    fields.claimCount <= 2 &&
+    (fields.claim === null || hasMatchingClaimFence(fields.claim, fields.fence))
+  );
+}
+
+/** refused: a reason, no link, no deferral, and at most a matching leftover claim. */
+function isRefusedShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.reason !== null &&
+    fields.linked === null &&
+    fields.deferredUntilIso === null &&
+    fields.claimCount <= 2 &&
+    (fields.claim === null || hasMatchingClaimFence(fields.claim, fields.fence))
+  );
+}
+
+/** stalled: twice swept, nothing claimed, no reason, no link, no deferral. */
+function isStalledShape(fields: OrchestratorRequestShapeFields): boolean {
+  return (
+    fields.claim === null &&
+    fields.reason === null &&
+    fields.linked === null &&
+    fields.deferredUntilIso === null &&
+    fields.claimCount === 2
+  );
 }
 
 function buildTargetRecord(kind: OrchestratorRequestKind, snapshot: Record<string, unknown>): OrchestratorRequestTargetRecord {
@@ -1144,4 +1111,188 @@ function buildLinkedRecord(kind: OrchestratorRequestKind, snapshot: Record<strin
     return Object.freeze({ attemptId: snapshot.attemptId as string, journalKey });
   }
   return Object.freeze({ runId: snapshot.runId as string, journalKey });
+}
+
+/** The record-input gate of create: shape, prototype and allowed keys. */
+function readRecordInput(
+  input: unknown,
+): { ok: true; value: Record<string, unknown> } | { ok: false; message: string } {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, message: 'OrchestratorRequest requires a record' };
+  }
+  const inputPrototype = Object.getPrototypeOf(input);
+  if (inputPrototype !== Object.prototype && inputPrototype !== null) {
+    return { ok: false, message: 'OrchestratorRequest requires a record' };
+  }
+  const recordInput = readPlainObject(input, RECORD_KEYS);
+  if (recordInput === null) {
+    return { ok: false, message: 'OrchestratorRequest has an unknown key' };
+  }
+  return { ok: true, value: recordInput };
+}
+
+/** requestId, revision, kind and projectId, in create's validation order. */
+function coreRecordFieldsError(recordInput: Record<string, unknown>): string | null {
+  if (typeof recordInput.requestId !== 'string' || !ORCHESTRATOR_REQUEST_ID_PATTERN.test(recordInput.requestId)) {
+    return 'OrchestratorRequest requestId must be a ULID';
+  }
+  if (!Number.isSafeInteger(recordInput.revision) || (recordInput.revision as number) < 1) {
+    return 'OrchestratorRequest revision must be a positive integer';
+  }
+  if (!ORCHESTRATOR_REQUEST_KINDS.includes(recordInput.kind as OrchestratorRequestKind)) {
+    return 'OrchestratorRequest kind is not one of dispatch-attempt, start-lane-run, prepare-fix, request-review, resume-run';
+  }
+  return idFieldError('projectId', recordInput.projectId);
+}
+
+/** The four timestamp fields and their ordering, in create's validation order. */
+function timestampsError(recordInput: Record<string, unknown>): string | null {
+  const createdAtError = timestampFieldError('createdAtIso', recordInput.createdAtIso, false);
+  if (createdAtError !== null) {
+    return createdAtError;
+  }
+  const expiresAtError = timestampFieldError('expiresAtIso', recordInput.expiresAtIso, false);
+  if (expiresAtError !== null) {
+    return expiresAtError;
+  }
+  const updatedAtError = timestampFieldError('updatedAtIso', recordInput.updatedAtIso, false);
+  if (updatedAtError !== null) {
+    return updatedAtError;
+  }
+  const deferredError = timestampFieldError('deferredUntilIso', recordInput.deferredUntilIso, true);
+  if (deferredError !== null) {
+    return deferredError;
+  }
+  return timesOrderError(recordInput);
+}
+
+/** Snapshot and validate an optional claim; null input yields a null snapshot. */
+function readOptionalClaim(raw: unknown): { snapshot: Record<string, unknown> | null; error: string | null } {
+  if (raw === null) {
+    return { snapshot: null, error: null };
+  }
+  const snapshot = readPlainObject(raw, ['orchestratorId', 'fence', 'leaseUntilIso']);
+  if (snapshot === null) {
+    return { snapshot: null, error: 'OrchestratorRequest claim must be null or { orchestratorId, fence, leaseUntilIso }' };
+  }
+  const error = claimSnapshotError(snapshot);
+  if (error !== null) {
+    return { snapshot: null, error };
+  }
+  return { snapshot, error: null };
+}
+
+/** Snapshot and validate an optional reason; null input yields a null snapshot. */
+function readOptionalReason(raw: unknown): { snapshot: Record<string, unknown> | null; error: string | null } {
+  if (raw === null) {
+    return { snapshot: null, error: null };
+  }
+  const snapshot = readPlainObject(raw, ['reasonKind', 'detail']);
+  if (snapshot === null) {
+    return { snapshot: null, error: 'OrchestratorRequest reason must be null or { reasonKind, detail }' };
+  }
+  const error = reasonSnapshotError(snapshot);
+  if (error !== null) {
+    return { snapshot: null, error };
+  }
+  return { snapshot, error: null };
+}
+
+/** Snapshot and validate an optional link for the kind; null input yields null. */
+function readOptionalLinked(
+  raw: unknown,
+  kind: OrchestratorRequestKind,
+  requestId: string,
+): { snapshot: Record<string, unknown> | null; error: string | null } {
+  if (raw === null) {
+    return { snapshot: null, error: null };
+  }
+  const linkKey = ORCHESTRATOR_REQUEST_LINK_KEY[kind];
+  const snapshot = readPlainObject(raw, [linkKey, 'journalKey']);
+  if (snapshot === null) {
+    return {
+      snapshot: null,
+      error: `OrchestratorRequest linked must be null or { ${linkKey}, journalKey: request/${requestId} }`,
+    };
+  }
+  const error = linkedSnapshotError(kind, requestId, snapshot);
+  if (error !== null) {
+    return { snapshot: null, error };
+  }
+  return { snapshot, error: null };
+}
+
+/**
+ * Build the frozen stored record from the already validated snapshots; the
+ * nested ternaries keep each optional field either null or a frozen snapshot.
+ */
+function buildFrozenRequestRecord(
+  recordInput: Record<string, unknown>,
+  kind: OrchestratorRequestKind,
+  target: Record<string, unknown>,
+  requestedBy: Record<string, unknown>,
+  state: OrchestratorRequestState,
+  claim: Record<string, unknown> | null,
+  reason: Record<string, unknown> | null,
+  linked: Record<string, unknown> | null,
+): OrchestratorRequestRecord {
+  return {
+    requestId: recordInput.requestId as string,
+    revision: recordInput.revision as number,
+    kind,
+    projectId: recordInput.projectId as string,
+    target: buildTargetRecord(kind, target),
+    requestedBy: Object.freeze({
+      via: requestedBy.via as OrchestratorRequestVia,
+      sessionId: requestedBy.sessionId as string,
+    }),
+    createdAtIso: new Date(recordInput.createdAtIso as string).toISOString(),
+    expiresAtIso: new Date(recordInput.expiresAtIso as string).toISOString(),
+    updatedAtIso: new Date(recordInput.updatedAtIso as string).toISOString(),
+    state,
+    fence: recordInput.fence as number,
+    claimCount: recordInput.claimCount as number,
+    claim:
+      claim === null
+        ? null
+        : Object.freeze({
+            orchestratorId: claim.orchestratorId as string,
+            fence: claim.fence as number,
+            leaseUntilIso: new Date(claim.leaseUntilIso as string).toISOString(),
+          }),
+    deferredUntilIso:
+      recordInput.deferredUntilIso === null
+        ? null
+        : new Date(recordInput.deferredUntilIso as string).toISOString(),
+    reason:
+      reason === null
+        ? null
+        : Object.freeze({
+            reasonKind: reason.reasonKind as OrchestratorRequestReasonKind,
+            detail: reason.detail as string | null,
+          }),
+    linked: linked === null ? null : buildLinkedRecord(kind, linked),
+  };
+}
+
+/** The journal-entry shape, requestId, fence and digest checks, in order. */
+function recordedJournalEntryError(
+  journalEntry: unknown,
+  requestId: string,
+  fence: number,
+): OrchestratorRequestResult | null {
+  if (typeof journalEntry !== 'object' || journalEntry === null || Array.isArray(journalEntry)) {
+    return invalid('OrchestratorRequest journal entry must be { requestId, fence, digest }');
+  }
+  const entryObj = journalEntry as Record<string, unknown>;
+  if (typeof entryObj.requestId !== 'string' || entryObj.requestId !== requestId) {
+    return refusal('OrchestratorRequest caller does not hold the current claim', 'holder');
+  }
+  if (typeof entryObj.fence !== 'number' || !Number.isInteger(entryObj.fence) || entryObj.fence !== fence) {
+    return refusal('OrchestratorRequest caller does not hold the current claim', 'holder');
+  }
+  if (typeof entryObj.digest !== 'string' || !/^[0-9a-f]{64}$/.test(entryObj.digest)) {
+    return invalid('OrchestratorRequest journal entry digest must be 64 lowercase hex characters');
+  }
+  return null;
 }

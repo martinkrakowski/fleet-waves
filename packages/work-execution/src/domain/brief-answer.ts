@@ -6,7 +6,10 @@
  * on a violation the result is a typed refusal and nothing else.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
+import { MAX_PREREQUISITE_WORK_ORDER_IDS } from './held-work-order.js';
+import type { WorkOrderRecord } from './execution-records.js';
 
 const NOTES_MARKER = '===NOTES===';
 const DISPATCH_MARKER = '===DISPATCH===';
@@ -128,6 +131,118 @@ function stripOuterBlank(blockLines: readonly string[]): string {
  */
 function textContainsSecretShape(text: string): boolean {
   return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((entry) => entry.regex.test(text));
+}
+
+const DEPENDS_MAX_LENGTH = 4096;
+const DEPENDS_PREFIX = /^depends:/i;
+const DEPENDS_UNIT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+export type BriefDependsResult =
+  | { readonly ok: true; readonly units: readonly string[] }
+  | { readonly ok: false; readonly reason: 'invalid-depends' };
+
+export type BriefDependsResolution =
+  | { readonly ok: true; readonly prerequisiteWorkOrderIds: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly reason: 'dependency-unresolvable' | 'ambiguous-dependency';
+      readonly unresolvedUnit: string;
+    };
+
+/**
+ * Parses the untrusted `DEPENDS` text of a brief into lowercase unit names.
+ * The input is read once through `snapshotPlainData`; absent input and
+ * `DEPENDS: none` are the empty list, and every malformed, secret-shaped or
+ * over-bound value is refused as `invalid-depends` before it is split.
+ */
+export function parseBriefDepends(raw: unknown, isProxy: IsProxy): BriefDependsResult {
+  if (raw === undefined) {
+    return { ok: true, units: [] };
+  }
+  const snap = snapshotPlainData(raw, isProxy, { maxStringLength: DEPENDS_MAX_LENGTH });
+  if (!snap.ok) {
+    return { ok: false, reason: 'invalid-depends' };
+  }
+  const value = snap.value;
+  if (typeof value !== 'string' || textContainsSecretShape(value)) {
+    return { ok: false, reason: 'invalid-depends' };
+  }
+  const text = value.trim().replace(DEPENDS_PREFIX, '').trim();
+  if (text === '' || text.toLowerCase() === 'none') {
+    return { ok: true, units: [] };
+  }
+  let commas = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === ',') {
+      commas += 1;
+    }
+  }
+  if (commas + 1 > MAX_PREREQUISITE_WORK_ORDER_IDS) {
+    return { ok: false, reason: 'invalid-depends' };
+  }
+  const units: string[] = [];
+  for (const part of text.split(',')) {
+    const token = part.trim();
+    if (token.toLowerCase() === 'none' || !DEPENDS_UNIT_PATTERN.test(token)) {
+      return { ok: false, reason: 'invalid-depends' };
+    }
+    const unit = token.toLowerCase();
+    if (!units.includes(unit)) {
+      units.push(unit);
+    }
+  }
+  if (units.length > MAX_PREREQUISITE_WORK_ORDER_IDS) {
+    return { ok: false, reason: 'invalid-depends' };
+  }
+  return { ok: true, units };
+}
+
+/**
+ * Resolves each named unit to one work order of the same project whose
+ * `laneId` is `lane-<unit>`: the most recently updated merged order when one
+ * exists, else the single live order; a unit with no usable order, or only
+ * stopped ones, is unresolvable, and several live orders are ambiguous.
+ */
+export function resolveBriefDependsWorkOrderIds(
+  units: readonly string[],
+  existingOrders: readonly WorkOrderRecord[],
+  selfWorkOrderId: string,
+): BriefDependsResolution {
+  const ids: string[] = [];
+  for (const unit of units) {
+    const name = unit.trim().toLowerCase();
+    const matching = existingOrders.filter((order) => order.laneId === `lane-${name}`);
+    const selected = selectDependencyOrder(matching);
+    if (selected === 'ambiguous') {
+      return { ok: false, reason: 'ambiguous-dependency', unresolvedUnit: name };
+    }
+    if (selected === null || selected.id === selfWorkOrderId) {
+      return { ok: false, reason: 'dependency-unresolvable', unresolvedUnit: name };
+    }
+    if (!ids.includes(selected.id)) {
+      ids.push(selected.id);
+    }
+  }
+  return { ok: true, prerequisiteWorkOrderIds: ids };
+}
+
+function selectDependencyOrder(
+  matching: readonly WorkOrderRecord[],
+): WorkOrderRecord | 'ambiguous' | null {
+  const merged = matching.filter((order) => order.state === 'merged');
+  if (merged.length > 0) {
+    return merged.reduce((best, order) =>
+      order.updatedAtIso > best.updatedAtIso ||
+      (order.updatedAtIso === best.updatedAtIso && order.id > best.id)
+        ? order
+        : best,
+    );
+  }
+  const live = matching.filter((order) => order.state !== 'stopped');
+  if (live.length > 1) {
+    return 'ambiguous';
+  }
+  return live[0] ?? null;
 }
 
 export interface BriefLintFinding {

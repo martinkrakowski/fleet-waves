@@ -44,6 +44,9 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       ) {
         throw new CliUsageError('work-order register --brief-request-ref needs a brief request reference');
       }
+      if (Object.hasOwn(p, 'depends') && (typeof p.depends !== 'string' || p.depends.trim() === '')) {
+        throw new CliUsageError('work-order register --depends needs a DEPENDS value');
+      }
       if (Object.hasOwn(p, 'intentId') && (typeof p.intentId !== 'string' || p.intentId.trim() === '')) {
         throw new CliUsageError('work-order register --intent-id needs an intent id');
       }
@@ -61,6 +64,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         ownedPaths: strArr(p, 'ownedPaths'),
         policyRevision: str(p, 'policyRevision'),
         prerequisiteWorkOrderIds: strArr(p, 'prerequisiteWorkOrderIds'),
+        depends: optStr(p, 'depends'),
         baseBranch: optStr(p, 'baseBranch'),
         risk:
           p.risk === undefined
