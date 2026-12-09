@@ -89,13 +89,19 @@ export function shadowSkipHit(
   }
 }
 
-/** One pass over the prefix listing. A record that cannot be read is ignored. */
+/**
+ * One pass over the prefix listing, bounded by an index counter capped at
+ * SHADOW_SKIP_MAX_RECORDS: the array's own iterator is never consulted, so an
+ * array with a hostile `Symbol.iterator` cannot extend the scan. A record that
+ * cannot be read is ignored.
+ */
 export function shadowSkipIndexFromRecords(records: readonly unknown[], repoDigest: string): ShadowSkipIndex {
   const alreadyMergedKeys = new Set<string>();
   const alreadyMergedPullRequests = new Set<number>();
   const supersededKeys = new Set<string>();
-  for (const record of records) {
-    const hit = shadowSkipHit(record, repoDigest);
+  const length = Math.min(records.length, SHADOW_SKIP_MAX_RECORDS);
+  for (let position = 0; position < length; position += 1) {
+    const hit = shadowSkipHit(records[position], repoDigest);
     if (hit === null) {
       continue;
     }

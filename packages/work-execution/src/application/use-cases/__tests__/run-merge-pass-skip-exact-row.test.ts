@@ -723,16 +723,17 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
 
   it('refusal: a Proxy listing whose iterator trap throws fails open: the entry is forge-read, never pass-failed', async () => {
     // Asserts: the length check passes on a readable Proxy, so the failure to
-    // prove is in the scan itself — a throwing Symbol.iterator trap fails open
-    // to empty sets instead of escaping the read as `pass-failed`; the entry
-    // stays live and is forge-read. Cost bound: O(1) trap calls, one entry,
-    // one pass.
+    // prove is in the scan itself — a throwing Symbol.iterator trap, or a
+    // throwing read of the indexed row the bounded scan takes instead, fails
+    // open to empty sets instead of escaping the read as `pass-failed`; the
+    // entry stays live and is forge-read. Cost bound: O(1) trap calls, one
+    // entry, one pass.
     const entry = makeEntry({ pullRequest: 1 });
     const hostileIterator = new Proxy(
       [dryRun(keyFor(1, HEAD12, 'would-already-merged'), 'would-already-merged')],
       {
         get(target, property, receiver) {
-          if (property === Symbol.iterator) {
+          if (property === Symbol.iterator || property === '0') {
             throw new Error('hostile iterator trap');
           }
           return Reflect.get(target, property, receiver);
@@ -782,6 +783,34 @@ describe('RunMergePassUseCase shadow skip exact-row matching', () => {
     expect(enormousResult.outcome).toBe('completed');
     expect(enormousHarness.forge.calls).toBe(1);
     expect(enormousResult.entries.map((row) => row.entryId)).toEqual([enormous.entryId]);
+  });
+
+  it('refusal: a length-1 listing with a hostile Symbol.iterator is never iterated and the entry stays live', async () => {
+    // Asserts: the scan is bounded by an index counter, so the array's own
+    // iterator is never consulted. The iterator here would yield a row that
+    // excludes the entry and never finishes; it is capped at 10_000 yields so a
+    // regression fails instead of hanging. Cost bound: at most 10_000 iterator
+    // steps, and zero steps when the scan is bounded correctly.
+    const entry = makeEntry({ pullRequest: 1 });
+    const listing: unknown[] = [];
+    listing.length = 1;
+    let iterations = 0;
+    Object.defineProperty(listing, Symbol.iterator, {
+      value: function* (): Generator<unknown> {
+        while (iterations < 10_000) {
+          iterations += 1;
+          yield dryRun(keyFor(1, HEAD12, 'would-already-merged'), 'would-already-merged');
+        }
+      },
+    });
+    const harness = makeHarness({ records: [entry], list: () => listing });
+
+    const result = await harness.useCase.runMergePass(harness.request);
+
+    expect(iterations).toBe(0);
+    expect(result.outcome).toBe('completed');
+    expect(harness.forge.calls).toBe(1);
+    expect(result.entries.map((row) => row.entryId)).toEqual([entry.entryId]);
   });
 
   it('a prototype-polluting pull-request segment (__proto__) never matches an entry and does not throw: forge-read once', async () => {
