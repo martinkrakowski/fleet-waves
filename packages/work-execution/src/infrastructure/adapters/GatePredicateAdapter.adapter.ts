@@ -73,7 +73,6 @@ import { isAbsolute, join } from 'node:path';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
 import type { PlainRecordSchema } from '@fleet/shared';
 import { encodeDiffCheckPath } from '../../domain/lane-diff-check.js';
-import { classifyQuarantinedGateFailure } from '../../domain/gate-flake-quarantine.js';
 import { GATE_RECEIPT_TOOLCHAIN_NAMES, buildGateReceiptKey } from '../../domain/gate-receipt-key.js';
 import type { GateReceiptKey, GateReceiptToolchainVersions } from '../../domain/gate-receipt-key.js';
 import type { GateReceiptReusePort } from '../../application/ports/out/GateReceiptReusePort.out-port.js';
@@ -95,10 +94,7 @@ import {
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
-import type {
-  GateFlakeQuarantineMarking,
-  GateJobRecord,
-} from '../../application/ports/out/GatePredicatePort.out-port.js';
+import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
 export interface GatePredicateAdapterOptions {
   /** The composition root passes ExecutorForHost.executorForRecordedHost. */
@@ -679,40 +675,6 @@ function detailForCommand(
   }
   const reason = coverage !== undefined ? coverage.reason : 'coverage reader returned a malformed value';
   return exit + ', coverage not read (' + reason + ')';
-}
-
-/**
- * GT3: the UTC calendar date (`YYYY-MM-DD`) of a millisecond wall-clock
- * reading. The domain classifier is pure, so the clock crosses as a plain
- * date string and stays out of the domain.
- */
-function utcDateIsoOf(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-/**
- * GT3: the flake quarantine marking of one screened failing file, or null
- * when the file is not on the versioned quarantine list. The classifier
- * fails safe: an unreadable clock or a malformed date reads as expired, never
- * as an indefinitely renewed quarantine.
- */
-function quarantineMarkingOf(failingFile: string, nowMs: number): GateFlakeQuarantineMarking | null {
-  const classified = classifyQuarantinedGateFailure(failingFile, utcDateIsoOf(nowMs));
-  if (classified === null) {
-    return null;
-  }
-  return { path: classified.path, expiresOn: classified.expiresOn, expired: classified.outcome === 'expired' };
-}
-
-/**
- * GT3: an expired quarantine entry can never be silently rerun or silently
- * fail: the detail names the file and the day its quarantine lapsed, so the
- * failure is loud in the journal, the receipts and the assessment.
- */
-function quarantineLoudDetail(detail: string, marking: GateFlakeQuarantineMarking | null): string {
-  return marking !== null && marking.expired
-    ? detail + '; flake quarantine for ' + marking.path + ' expired on ' + marking.expiresOn
-    : detail;
 }
 
 /** A detail that is cut to the bound and withheld whole when it looks like a secret. Never throws. */
@@ -2355,15 +2317,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const verdict = mapVerdict(raw);
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
-    const failingFile = verdict === 'fail'
-      ? extractFailingFile(run.stdout, run.stderr, worktreePath, command.argv)
-      : null;
-    const failing = verdict === 'fail' ? { failingFile } : {};
-    // GT3: a failing file on the versioned flake quarantine list is marked
-    // for the targeted-rerun path; an expired entry is never marked and
-    // instead names its lapse loudly in the detail. The verdict stays `fail`
-    // either way: a quarantined failure is never a pass.
-    const quarantine = failingFile === null ? null : quarantineMarkingOf(failingFile, this.nowMs());
+    const failing = verdict === 'fail'
+      ? { failingFile: extractFailingFile(run.stdout, run.stderr, worktreePath, command.argv) }
+      : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
     if (command.coverage === undefined) {
@@ -2373,9 +2329,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
         verdict,
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: quarantineLoudDetail(detailForCommand(run, command, undefined), quarantine),
+        detail: detailForCommand(run, command, undefined),
         ...failing,
-        ...(quarantine === null ? {} : { flakeQuarantine: quarantine }),
         ...(tail === undefined ? {} : { outputTail: tail }),
       };
     }
@@ -2391,24 +2346,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
     });
     const coverageVerdict = mapVerdict(verdictWithCoverage);
     const coverageTail = coverageVerdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
-    // The coverage path extracts its own failing file: `applyCoverage` can
-    // fail a command whose own verdict passed, so the coverage verdict, not
-    // the raw one, decides what carries the file and its quarantine marking.
-    const coverageFailingFile = coverageVerdict === 'fail'
-      ? extractFailingFile(run.stdout, run.stderr, worktreePath, command.argv)
-      : null;
-    const coverageQuarantine =
-      coverageFailingFile === null ? null : quarantineMarkingOf(coverageFailingFile, this.nowMs());
     return {
       name,
       kind: 'command',
       verdict: coverageVerdict,
       exitCode: run.exitCode,
       durationMs: this.nowMs() - started,
-      detail: quarantineLoudDetail(detailForCommand(run, command, coverage), coverageQuarantine),
+      detail: detailForCommand(run, command, coverage),
       coverage,
-      ...(coverageVerdict === 'fail' ? { failingFile: coverageFailingFile } : {}),
-      ...(coverageQuarantine === null ? {} : { flakeQuarantine: coverageQuarantine }),
+      ...(coverageVerdict === 'fail'
+        ? { failingFile: extractFailingFile(run.stdout, run.stderr, worktreePath, command.argv) }
+        : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };
   }

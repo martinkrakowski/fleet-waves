@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { extractFailingFile } from '../GateFailingFile.helper.js';
-import { GATE_FLAKE_QUARANTINE_MANIFEST } from '../../../domain/gate-flake-quarantine.js';
 import type { EvaluateGatePredicatesRequest } from '../../../application/ports/out/GatePredicatePort.out-port.js';
 import type {
   CommandExecutorPort,
@@ -158,101 +157,5 @@ describe('GatePredicateAdapter failingFile (PT1a)', () => {
     const command = outcome.results.find((result) => result.kind === 'command');
     expect(command?.verdict).toBe('pass');
     expect(command !== undefined && 'failingFile' in command).toBe(false);
-  });
-});
-
-describe('GatePredicateAdapter flake quarantine consumer (GT3)', () => {
-  const HEAD = 'a'.repeat(40);
-  const BASE = 'b'.repeat(40);
-  /** A quarantined file from the versioned manifest (F231), as vitest names it workspace-relative. */
-  const QUARANTINED_FILE = 'packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts';
-  const QUARANTINED_FAILURE = ` FAIL  src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts > relaunch plan > keeps its key`;
-  const UNRELATED_FAILURE = ' FAIL  src/application/use-cases/__tests__/advance-lane-run-fix-round.test.ts > f1b)';
-
-  function request(): EvaluateGatePredicatesRequest {
-    return {
-      attemptId: 'attempt-01M64PT1PX2MAZVQDYAYMZ7WNB',
-      worktreePath: '/lanes/w1',
-      runner: null,
-      baseCommit: BASE,
-      candidateHeadSha: HEAD,
-      allowedPathPrefixes: ['packages'],
-      spec: {
-        commitRequired: true,
-        diffCheck: true,
-        commands: [{ argv: ['yarn', 'workspace', '@fleet/work-execution', 'test'] }],
-      },
-    };
-  }
-
-  function adapterFor(result: Partial<CommandRunResult>, nowMs: () => number): GatePredicateAdapter {
-    const executor: CommandExecutorPort = {
-      run: async (argv) => {
-        if (argv[0] === 'test') {
-          return { exitCode: 0, signal: null, stdout: '', stderr: '' };
-        }
-        const git = ['rev-parse', 'merge-base', 'rev-list', 'status'].find((sub) => argv.includes(sub));
-        if (git === 'rev-parse') {
-          return { exitCode: 0, signal: null, stdout: HEAD + '\n', stderr: '' };
-        }
-        if (git === 'rev-list') {
-          return { exitCode: 0, signal: null, stdout: '2\n', stderr: '' };
-        }
-        if (git !== undefined) {
-          return { exitCode: 0, signal: null, stdout: '', stderr: '' };
-        }
-        return { exitCode: 0, signal: null, stdout: '', stderr: '', ...result };
-      },
-    };
-    const diff: LaneDiffCheckPort = { checkLaneDiff: async () => ({ outcome: 'clean' }) };
-    return new GatePredicateAdapter({
-      executorForRecordedHost: () => ({ ok: true, executor }),
-      laneDiffCheckFor: () => diff,
-      nowMs,
-    });
-  }
-
-  async function commandOf(result: Partial<CommandRunResult>, nowMs: () => number) {
-    const outcome = await adapterFor(result, nowMs).evaluateGatePredicates(request());
-    if (outcome.outcome !== 'evaluated') {
-      throw new Error('expected an evaluation');
-    }
-    const command = outcome.results.find((r) => r.kind === 'command');
-    if (command === undefined || command.kind !== 'command') {
-      throw new Error('expected a command result');
-    }
-    return command;
-  }
-
-  it('marks a failing quarantined file for the rerun path while its entry is in force, and never passes it', async () => {
-    const expiresOn = GATE_FLAKE_QUARANTINE_MANIFEST.entries[1]!.expiresOn;
-    const before = Date.parse(expiresOn + 'T00:00:00Z') - 86_400_000;
-    const command = await commandOf({ exitCode: 1, stdout: QUARANTINED_FAILURE }, () => before);
-    expect(command.verdict).toBe('fail');
-    expect(command.failingFile).toBe(QUARANTINED_FILE);
-    expect(command.flakeQuarantine).toEqual({ path: QUARANTINED_FILE, expiresOn, expired: false });
-  });
-
-  it('fails an expired quarantine loudly: the verdict stays fail and the detail names the lapse', async () => {
-    const expiresOn = GATE_FLAKE_QUARANTINE_MANIFEST.entries[1]!.expiresOn;
-    const after = Date.parse(expiresOn + 'T00:00:00Z') + 86_400_000;
-    const command = await commandOf({ exitCode: 1, stdout: QUARANTINED_FAILURE }, () => after);
-    expect(command.verdict).toBe('fail');
-    expect(command.flakeQuarantine).toEqual({ path: QUARANTINED_FILE, expiresOn, expired: true });
-    expect(command.detail).toContain('flake quarantine for ' + QUARANTINED_FILE + ' expired on ' + expiresOn);
-  });
-
-  it('a failing file that is not on the list carries no quarantine marking', async () => {
-    const command = await commandOf({ exitCode: 1, stdout: UNRELATED_FAILURE }, () => 0);
-    expect(command.verdict).toBe('fail');
-    expect(command.flakeQuarantine).toBeUndefined();
-    expect(command.detail).not.toContain('quarantine');
-  });
-
-  it('a passing command carries no quarantine marking whatever its output names', async () => {
-    const command = await commandOf({ exitCode: 0, stdout: QUARANTINED_FAILURE }, () => 0);
-    expect(command.verdict).toBe('pass');
-    expect('flakeQuarantine' in command).toBe(false);
-    expect('failingFile' in command).toBe(false);
   });
 });
