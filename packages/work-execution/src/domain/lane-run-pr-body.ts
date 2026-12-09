@@ -173,16 +173,24 @@ function hasInvalidReviewInputs(input: RenderPrBodyInput): boolean {
 
 /** Every string the caller declares, including the carried minors' paths (§5: records only). */
 function collectDeclaredStrings(input: RenderPrBodyInput, frozen: LaneRunPrBodyFrozen): string[] {
-  return [
+  const declared = [
     input.workOrderId,
     input.title,
     input.runId,
     frozen.hardToUndo,
     frozen.assumptions,
     frozen.challengeThis,
-    ...input.reviews.map((review) => review.reviewerModel),
-    ...(input.carriedMinors ?? []).flatMap((minor) => (typeof minor.filePath === 'string' ? [minor.filePath] : [])),
   ];
+  // Sparse arrays (holes) are dereferenced here, throwing like the pre-extraction loops did.
+  for (const review of input.reviews) {
+    declared.push(review.reviewerModel);
+  }
+  for (const minor of input.carriedMinors ?? []) {
+    if (typeof minor.filePath === 'string') {
+      declared.push(minor.filePath);
+    }
+  }
+  return declared;
 }
 
 function hasSecretShapedValue(values: readonly string[]): boolean {
