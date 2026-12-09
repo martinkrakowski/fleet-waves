@@ -15,7 +15,7 @@
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
-import { deriveWorkBoard } from '../../domain/work-board.js';
+import { deriveWorkBoard, type WorkBoard } from '../../domain/work-board.js';
 import { DEFAULT_BOARD_POLICY, type BoardPolicy } from '../../domain/work-board-facts.js';
 import type { ReadWorkBoardPort, ReadWorkBoardRefusalCode, ReadWorkBoardRequest, ReadWorkBoardResult } from '../ports/in/ReadWorkBoardPort.in-port.js';
 import { gatherBoardFacts, type GatherBoardFactsDependencies } from './gather-board-facts.js';
@@ -26,7 +26,7 @@ export interface ReadWorkBoardDependencies extends GatherBoardFactsDependencies 
 }
 
 /** The request's own optional keys; anything else is refused. */
-const REQUEST_KEYS = ['nowIso', 'sinceIso', 'policy', 'slotBudget'] as const;
+const REQUEST_KEYS = ['nowIso', 'sinceIso', 'policy', 'slotBudget', 'projectId'] as const;
 const POLICY_KEYS = ['forgeStaleMinutes', 'declarationTtlMinutes', 'doneWindowDays'] as const;
 
 function refused(code: ReadWorkBoardRefusalCode, reason: string): ReadWorkBoardResult {
@@ -39,6 +39,48 @@ function isPositiveFiniteInteger(value: unknown): value is number {
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Narrows a derived board to one project. It runs after derivation, so wait
+ * guards, `sources`, `complete` and every `notRead` stay installation-wide and
+ * honest. `columns.done.hiddenByWindow` also stays installation-wide: it counts
+ * other projects' hidden merges and cannot be recomputed from the board.
+ * Nothing that cannot be attributed is hidden: owner entries and unlinked
+ * merges with a null `projectId` are kept, so a project board can show
+ * questions from other projects (a deliberate over-inclusion). An owner entry
+ * of another project is kept when it gates a kept lane and dropped when it
+ * only names a filtered lane. `gatesLanes` / `namesLanes` are not rewritten
+ * and may name filtered lane keys.
+ */
+function filterBoardByProject(board: WorkBoard, projectId: string): WorkBoard {
+  const lanes = board.lanes.filter((lane) => lane.projectId === projectId);
+  const keptKeys = new Set(lanes.map((lane) => lane.key));
+  const ownerItems = board.ownerItems.filter(
+    (entry) => entry.projectId === projectId || entry.projectId === null || entry.gatesLanes.some((key) => keptKeys.has(key)),
+  );
+  const keptOwnerIds = new Set(ownerItems.map((entry) => `${entry.origin}:${entry.id}`));
+  return {
+    ...board,
+    lanes,
+    ownerItems,
+    columns: {
+      done: {
+        ...board.columns.done,
+        entries: board.columns.done.entries.filter((entry) =>
+          entry.kind === 'lane' ? keptKeys.has(entry.key) : entry.projectId === projectId || entry.projectId === null,
+        ),
+      },
+      waiting: {
+        ...board.columns.waiting,
+        entries: board.columns.waiting.entries.filter((entry) =>
+          entry.kind === 'lane' ? keptKeys.has(entry.key) : keptOwnerIds.has(`${entry.origin}:${entry.id}`),
+        ),
+      },
+      inFlight: { ...board.columns.inFlight, keys: board.columns.inFlight.keys.filter((key) => keptKeys.has(key)) },
+      queued: { ...board.columns.queued, keys: board.columns.queued.keys.filter((key) => keptKeys.has(key)) },
+    },
+  };
 }
 
 export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
@@ -57,6 +99,7 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
     let sinceIso: string | null = null;
     let policy: BoardPolicy | null = null;
     let slotBudget: number | null = null;
+    let projectId: string | null = null;
 
     if (request !== undefined) {
       // One snapshot read: no property on the request is ever read again, so
@@ -104,6 +147,15 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
           slotBudget = snapshot.slotBudget;
         }
       }
+      if (Object.hasOwn(snapshot, 'projectId')) {
+        if (snapshot.projectId === undefined) {
+          return refused('invalid-request', 'the request is not a plain record with only board-read keys');
+        }
+        if (typeof snapshot.projectId !== 'string' || snapshot.projectId.trim().length === 0) {
+          return refused('invalid-request', 'projectId is not a non-empty string');
+        }
+        projectId = snapshot.projectId;
+      }
     }
 
     if (nowIso === null) {
@@ -128,7 +180,7 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
           return refused('unreadable-facts', 'work board facts could not be derived');
       }
     }
-    return { outcome: 'read', board: derived.board };
+    return { outcome: 'read', board: projectId === null ? derived.board : filterBoardByProject(derived.board, projectId) };
   }
 
   /** The injected clock; a throwing or invalid clock is the caller's `clock` refusal. */
