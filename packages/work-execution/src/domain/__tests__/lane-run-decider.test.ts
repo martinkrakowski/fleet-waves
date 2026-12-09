@@ -623,10 +623,46 @@ describe('global rules', () => {
       });
     });
 
-    it('round 0 parks step-refused collect', () => {
+    it('round 0 with a clean worktree enters fixing', () => {
       const rec = record({});
       const facts = collectRefused({ attempt: attemptFact({ round: 0, phase: 'ended' }) });
+      assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'fixing' });
+    });
+
+    it('round-0 non-normalized collect refusal still parks step-refused collect', () => {
+      const rec = record({});
+      const facts = collectRefused({
+        attempt: attemptFact({ round: 0, phase: 'ended' }),
+        collectRefusalNormalized: false,
+      });
       assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+    });
+
+    it('round-0 normalized collect refusal with dirty worktree parks step-refused collect', () => {
+      const rec = record({});
+      for (const worktreeCleanForCollectRetry of [false, undefined]) {
+        const facts = collectRefused({
+          attempt: attemptFact({ round: 0, phase: 'ended' }),
+          worktreeCleanForCollectRetry,
+        });
+        assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+      }
+    });
+
+    it('round >= 1 normalized collect refusal behaviour unchanged', () => {
+      const rec = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
+      const facts = collectRefused({ collectRefusalNormalized: false });
+      assertDecision(facts, rec, decide(rec, facts), parkedCollect);
+      const normalized = collectRefused();
+      assertDecision(normalized, rec, decide(rec, normalized), { kind: 'enter', to: 'fixing' });
+    });
+
+    it('normalized collect refusal at round 2 still parks blocker-after-round-2', () => {
+      const rec = record({ round: 2, attemptIds: ['a1', 'a2', 'a3'] });
+      const facts = collectRefused({ attempt: attemptFact({ round: 2, phase: 'ended' }) });
+      assertDecision(facts, rec, decide(rec, facts), {
+        kind: 'park', reason: 'blocker-after-round-2', qualifier: null, parkedFrom: 'collecting',
+      });
     });
 
     it('a non-normalized refusal parks step-refused collect', () => {
@@ -1707,7 +1743,7 @@ describe('fixing state', () => {
     });
   });
 
-  it('an ended prior attempt still waits prior-not-ended without a normalized refusal, at round 0, or at another round', () => {
+  it('an ended prior attempt waits prior-not-ended without a normalized refusal or at another round, and prepares round 1 from a normalized round-0 refusal', () => {
     const round1 = record({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'] });
     const ended = attemptFact({ attemptId: 'attempt-example-2', round: 1, phase: 'ended' });
     for (const collectRefusalNormalized of [false, undefined]) {
@@ -1717,7 +1753,7 @@ describe('fixing state', () => {
     const round0 = baseFacts({
       state: 'fixing', attempt: attemptFact({ phase: 'ended' }), collectRefusalNormalized: true,
     });
-    expect(decide(record({}), round0)).toEqual({ kind: 'wait', reason: 'prior-not-ended' });
+    expect(decide(record({}), round0)).toMatchObject({ kind: 'act', step: 'prepare', round: 1 });
     const otherRound = baseFacts({
       state: 'fixing', attempt: attemptFact({ round: 0, phase: 'ended' }), collectRefusalNormalized: true,
     });

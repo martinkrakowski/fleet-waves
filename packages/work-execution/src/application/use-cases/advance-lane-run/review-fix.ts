@@ -1464,10 +1464,14 @@ type FixPrepareStepOutcome<T> =
 /** The prior as the fix-prepare steps read it: its artifacts are proven present. */
 type ArtifactBearingAttempt = AttemptRecord & { readonly artifacts: NonNullable<AttemptRecord['artifacts']> };
 
+function isArtifactBearing(attempt: AttemptRecord): attempt is ArtifactBearingAttempt {
+  return attempt.artifacts !== null;
+}
+
 /** The values the early steps establish before any brief material is read. */
 interface FixPrepareContext {
   readonly round: 1 | 2;
-  readonly prior: ArtifactBearingAttempt;
+  readonly prior: AttemptRecord;
   readonly head: string;
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly failure: FixingSource;
@@ -1554,13 +1558,13 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
       break;
     }
   }
-  if (prior === null || prior.artifacts === null) {
+  if (prior === null) {
+    prior = await normalizedRoundZeroPriorOf(shared);
+  }
+  if (prior === null) {
     return { status: 'refused', result: await shared.refuse('no-frozen-brief') };
   }
-  // The checks above proved the artifacts present; the cast carries that
-  // proof into the step values.
-  const established = prior as ArtifactBearingAttempt;
-  const head = head12Of(established.artifacts.headCommit);
+  const head = head12Of(prior.artifacts !== null ? prior.artifacts.headCommit : prior.baseCommit);
   if (head === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-head') };
   }
@@ -1577,7 +1581,42 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
   if (failure === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
   }
-  return { status: 'ok', value: { round, prior: established, head, entries, failure } };
+  return { status: 'ok', value: { round, prior, head, entries, failure } };
+}
+
+/**
+ * The round-0 prior of a normalized first-pass collect refusal: its attempt has no artifacts, but its worktree
+ * was normalized, so the refusal is the handover source. Null unless the run's failure is such a refusal.
+ */
+async function normalizedRoundZeroPriorOf(shared: FixPrepareWired): Promise<AttemptRecord | null> {
+  let failure: FixingSource | null = null;
+  let entries: Awaited<ReturnType<typeof shared.ctx.deps.runJournal.listForRun>> = [];
+  try {
+    entries = await shared.ctx.deps.runJournal.listForRun(shared.record.runId);
+    failure = fixingFailureSourceOf(entries, shared.record.runId);
+  } catch {
+    return null;
+  }
+  if (
+    failure === null ||
+    failure.source !== 'gate' ||
+    typeof failure.reasonCode !== 'string' ||
+    !NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(failure.reasonCode)
+  ) {
+    return null;
+  }
+  for (let index = shared.gathered.attemptRecords.length - 1; index >= 0; index -= 1) {
+    const candidate = shared.gathered.attemptRecords[index];
+    if (
+      candidate !== null &&
+      candidate.kind === 'initial' &&
+      candidate.state === 'ended' &&
+      hasNormalizedCollectRefusal(entries, shared.record.runId, index + 1)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 /**
@@ -1589,7 +1628,7 @@ async function fixPrepareReviewFindingsStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
 ): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
-  if (context.failure.source !== 'review') {
+  if (context.failure.source !== 'review' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
   const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
@@ -1833,10 +1872,10 @@ async function fixVerifyManifestStep(
  */
 async function fixPrepareGatePredicatesStep(
   shared: FixPrepareWired,
-  prior: ArtifactBearingAttempt,
+  prior: AttemptRecord,
   failure: FixingSource,
 ): Promise<FixPrepareStepOutcome<readonly FixGatePredicate[]>> {
-  if (failure.source !== 'gate') {
+  if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
     return { status: 'ok', value: [] };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
@@ -1887,7 +1926,7 @@ async function fixPrepareGateReviewFindingsStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
 ): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
-  if (context.failure.source !== 'gate') {
+  if (context.failure.source !== 'gate' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
   const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
