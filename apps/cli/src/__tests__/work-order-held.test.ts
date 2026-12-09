@@ -208,11 +208,14 @@ describe('work-order held (PT1ca)', () => {
     expect(listed.out).not.toContain('packages/');
 
     const heldJson = readFileSync(path.join(stateDir, 'held-work-orders.json'), 'utf8');
-    expect(heldJson).not.toContain('packages/');
-    expect(heldJson).not.toContain('taskId');
-    expect(heldJson).not.toContain('laneId');
-    expect(heldJson).not.toContain('ownedPaths');
-    expect(heldJson).not.toContain('policyRevision');
+    expect(heldJson).toContain('packages/example-held');
+    expect(heldJson).toContain('"taskId"');
+    expect(heldJson).toContain('"laneId"');
+    expect(heldJson).toContain('"ownedPaths"');
+    expect(heldJson).toContain('"policyRevision"');
+    expect(listed.out).not.toContain('packages/');
+    expect(again.out).not.toContain('packages/');
+    expect(again.err).not.toContain('packages/');
 
     const byProject = await cli(runtime, ['work-order', 'held', '--project-id', 'example-project', '--now-iso', T2]);
     expect(byProject.code).toBe(2);
