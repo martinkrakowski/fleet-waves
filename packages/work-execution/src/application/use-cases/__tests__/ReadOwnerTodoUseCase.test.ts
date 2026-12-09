@@ -1,16 +1,20 @@
 /**
- * Tests for ReadOwnerTodoUseCase (lane TD2): every Refusals row of the brief
- * is pinned by a named test whose body builds the hostile input for real and
- * asserts the typed result — and, for hostile requests, that the port was
- * never called and no getter ever ran. The symbols are imported by relative
- * path (self-importing the package would need a built dist), and the tests
- * inject `types.isProxy` from node:util as the brief requires.
+ * Tests for ReadOwnerTodoUseCase (lanes TD2 and TD6): every Refusals row of
+ * the brief is pinned by a named test whose body builds the hostile input for
+ * real and asserts the typed result — and, for hostile requests, that the
+ * port was never called and no getter ever ran. The symbols are imported by
+ * relative path (and, once the package is built, also from the package root
+ * to prove the export), and the tests inject `types.isProxy` from node:util
+ * as the brief requires.
  */
 
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { ReadOwnerTodoUseCase as PackageRootUseCase } from '@fleet/work-execution';
+
 import type { ReadOwnerTodoResult } from '../../ports/in/ReadOwnerTodoPort.in-port.js';
+import type { ReadWorkBoardPort, ReadWorkBoardResult } from '../../ports/in/ReadWorkBoardPort.in-port.js';
 import type {
   OwnerItemsReadPort,
 } from '../../ports/out/OwnerItemsReadPort.out-port.js';
@@ -66,14 +70,14 @@ function notReadOutcome(reason: string = 'not-configured'): Record<string, unkno
 
 interface Harness {
   readonly useCase: ReadOwnerTodoUseCase;
-  readonly calls: { readonly items: number; readonly questions: number };
+  readonly calls: { readonly items: number; readonly questions: number; readonly board: number };
 }
 
 function harness(
   read: { items: () => unknown; questions: () => unknown },
   overrides: Partial<ReadOwnerTodoDependencies> = {},
 ): Harness {
-  const calls = { items: 0, questions: 0 };
+  const calls = { items: 0, questions: 0, board: 0 };
   const port = {
     readOwnerItems: (): Promise<unknown> => {
       calls.items += 1;
@@ -84,12 +88,27 @@ function harness(
       return Promise.resolve(read.questions());
     },
   };
-  const useCase = new ReadOwnerTodoUseCase({
+  const deps: {
+    -readonly [K in keyof ReadOwnerTodoDependencies]: ReadOwnerTodoDependencies[K];
+  } = {
     ownerItemsRead: port as unknown as OwnerItemsReadPort,
     nowIso: () => NOW,
     isProxy: types.isProxy,
     ...overrides,
-  });
+  };
+  // Any wired board port is wrapped so the tests can assert it was (or was
+  // never) called, without changing what it answers.
+  const provided = overrides.readWorkBoard;
+  if (provided !== undefined) {
+    const inner = provided.readWorkBoard.bind(provided);
+    deps.readWorkBoard = {
+      readWorkBoard: (request?: never): Promise<ReadWorkBoardResult> => {
+        calls.board += 1;
+        return inner(request);
+      },
+    };
+  }
+  const useCase = new ReadOwnerTodoUseCase(deps);
   return { useCase, calls };
 }
 
@@ -110,10 +129,11 @@ function withCountingGetter(target: Record<string, unknown>, key: string, counte
   });
 }
 
-/** Asserts the port was never called for the refused requests above. */
+/** Asserts no port was called at all (neither the board port nor the owner-item store). */
 async function expectPortNeverCalled(calls: Harness['calls']): Promise<void> {
   expect(calls.items).toBe(0);
   expect(calls.questions).toBe(0);
+  expect(calls.board).toBe(0);
 }
 
 describe('ReadOwnerTodoUseCase happy paths', () => {
@@ -191,14 +211,26 @@ describe('ReadOwnerTodoUseCase happy paths', () => {
 });
 
 describe('ReadOwnerTodoUseCase refusals', () => {
-  it('throws when unconfigured', async () => {
+  it('throws Not implemented when dependencies are omitted', async () => {
     const useCase = new ReadOwnerTodoUseCase();
     await expect(useCase.readOwnerTodo()).rejects.toThrow('Not implemented: ReadOwnerTodoUseCase');
     await expect(useCase.execute({})).rejects.toThrow('Not implemented: ReadOwnerTodoUseCase');
   });
 
-  it('refuses null, array, non-plain object, extra key, or non-canonical nowIso on request', async () => {
-    const { useCase, calls } = harness({ items: () => itemsOutcome(), questions: () => questionsOutcome() });
+  it('refuses null, array, extra-key, throwing-getter, and invalid-nowIso requests', async () => {
+    const boardStub = { readWorkBoard: (): Promise<never> => Promise.reject(new Error('board read')) };
+    const { useCase, calls } = harness(
+      { items: () => itemsOutcome(), questions: () => questionsOutcome() },
+      { readWorkBoard: boardStub as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'> },
+    );
+    const throwingGetter: Record<string, unknown> = {};
+    Reflect.defineProperty(throwingGetter, 'nowIso', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error('getter exploded');
+      },
+    });
     const requests: unknown[] = [
       null,
       ['nowIso'],
@@ -208,6 +240,7 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       { nowIso: '2026-11-28T12:00:00Z' },
       { nowIso: 'not-a-time' },
       { nowIso: 42 },
+      throwingGetter,
     ];
     for (const request of requests) {
       expect(await useCase.readOwnerTodo(request as never)).toEqual(INVALID_REQUEST);
@@ -496,4 +529,555 @@ describe('ReadOwnerTodoUseCase refusals', () => {
     }
   });
 });
+
+/**
+ * The board-backed path (TD6): a stubbed ReadWorkBoardPort answers a plain
+ * `WorkBoard`-shaped record and the list must come from it. The fixtures are
+ * plain data — the same shapes the board's own derivation emits — so the
+ * stubs exercise the use case's validation, not the board's.
+ */
+
+const BOARD_READ_AT = '2026-11-28T11:58:00.000Z';
+const LANE_KEY = 'example-project/plan-1/lane-1';
+const OTHER_LANE_KEY = 'example-project/plan-1/lane-2';
+
+function sourceReading(source: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { source, repository: null, readAtIso: BOARD_READ_AT, status: 'read', ...overrides };
+}
+
+/** The four readings the to-do list consumes, all read. */
+function boardSources(): Record<string, unknown>[] {
+  return [
+    sourceReading('plans'),
+    sourceReading('work-orders'),
+    sourceReading('runs'),
+    sourceReading('owner-items'),
+  ];
+}
+
+function runBadge(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    kind: 'run',
+    runId: 'run-1',
+    state: 'parked',
+    round: 1,
+    parkReason: 'one-way-door',
+    baseBranch: 'main',
+    ...overrides,
+  };
+}
+
+function ownerItemNotRecordedBadge(): Record<string, unknown> {
+  return { kind: 'owner-item-not-recorded', runId: 'run-1' };
+}
+
+/** A lane card as the board emits it; only `key` and `badges` are consumed. */
+function laneCard(key: string, badges: unknown[], overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    key,
+    ref: { kind: 'plan', projectId: 'example-project', planId: 'plan-1', laneId: key },
+    label: key,
+    projectId: 'example-project',
+    planId: 'plan-1',
+    planStatus: 'planned',
+    tier: 1,
+    scope: null,
+    packages: [],
+    workOrderIds: [],
+    started: true,
+    // The parked-run evidence lives on `card.badges` on every placement:
+    // `card.step` is null off In flight and is never the only source.
+    placement: 'queued',
+    done: null,
+    waitingOn: [],
+    notRead: [],
+    step: null,
+    stepText: null,
+    seat: null,
+    round: null,
+    pullRequests: [],
+    reviewCounts: null,
+    badges,
+    waitsOn: [],
+    waitCounts: { blocked: 0, unknown: 0, clear: 0 },
+    firstBlocker: null,
+    summary: 'queued',
+    ...overrides,
+  };
+}
+
+/** One owner entry as the board's `ownerItems` carries it (open entries only). */
+function boardEntry(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    origin: 'owner-item',
+    id: 'oi-board-1',
+    projectId: 'example-project',
+    kind: 'merge',
+    subject: 'merge the lane',
+    sinceIso: CREATED_AT,
+    gating: true,
+    gatesLanes: [],
+    namesLanes: [],
+    placement: 'own-card',
+    questionIds: [],
+    ...overrides,
+  };
+}
+
+function board(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schemaVersion: 2,
+    readAtIso: BOARD_READ_AT,
+    policy: { forgeStaleMinutes: 30, declarationTtlMinutes: 60, doneWindowDays: 7 },
+    doneCutoffIso: BOARD_READ_AT,
+    sources: boardSources(),
+    complete: true,
+    lanes: [],
+    columns: {
+      done: { entries: [], hiddenByWindow: 0, notRead: [] },
+      waiting: { entries: [], notRead: [] },
+      inFlight: { keys: [], notRead: [] },
+      queued: { keys: [], notRead: [] },
+    },
+    ownerItems: [],
+    ...overrides,
+  };
+}
+
+interface BoardHarness {
+  readonly useCase: ReadOwnerTodoUseCase;
+  readonly calls: { readonly board: number; readonly questions: number; readonly items: number };
+  readonly requests: unknown[];
+}
+
+/** A harness whose `readWorkBoard` stub answers `{ outcome: 'read', board: answer() }` and records its requests. */
+function boardHarness(
+  answer: () => unknown,
+  overrides: Partial<ReadOwnerTodoDependencies> = {},
+  questions: () => unknown = () => questionsOutcome(),
+): BoardHarness {
+  const calls = { board: 0, questions: 0, items: 0 };
+  const requests: unknown[] = [];
+  const port = {
+    readOwnerItems: (): Promise<unknown> => {
+      calls.items += 1;
+      return Promise.resolve(itemsOutcome());
+    },
+    readQuestions: (): Promise<unknown> => {
+      calls.questions += 1;
+      return Promise.resolve(questions());
+    },
+  };
+  const useCase = new ReadOwnerTodoUseCase({
+    ownerItemsRead: port as unknown as OwnerItemsReadPort,
+    nowIso: () => NOW,
+    isProxy: types.isProxy,
+    readWorkBoard: {
+      readWorkBoard: (request?: never): Promise<unknown> => {
+        calls.board += 1;
+        requests.push(request);
+        return Promise.resolve({ outcome: 'read', board: answer() });
+      },
+    } as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'>,
+    ...overrides,
+  });
+  return { useCase, calls, requests };
+}
+
+describe('ReadOwnerTodoUseCase board path (TD6)', () => {
+  it('is the package root export', () => {
+    expect(typeof PackageRootUseCase).toBe('function');
+  });
+
+  it('populates gatesLanes from board.ownerItems and preserves the OwnerTodoList wire shape', async () => {
+    const entry = boardEntry({
+      id: 'oi-gate-1',
+      kind: 'secret',
+      subject: 'rotate the example deploy token',
+      gatesLanes: [LANE_KEY],
+      namesLanes: [LANE_KEY],
+    });
+    const questionEntry = boardEntry({
+      origin: 'question',
+      id: 'q-1',
+      projectId: null,
+      kind: 'decision',
+      subject: 'Which base?',
+      sinceIso: ASKED_AT,
+      gatesLanes: [OTHER_LANE_KEY],
+      namesLanes: [OTHER_LANE_KEY],
+    });
+    const { useCase, calls } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, []), laneCard(OTHER_LANE_KEY, [])],
+      ownerItems: [entry, questionEntry],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    const todo = result.todo;
+    expect(todo.schemaVersion).toBe(1);
+    expect(todo.readAtIso).toBe(NOW);
+    expect(todo.complete).toBe(true);
+    expect(todo.parksWithoutItem).toBe(0);
+    expect(Object.keys(todo).sort()).toEqual(
+      ['complete', 'counts', 'entries', 'parksWithoutItem', 'readAtIso', 'schemaVersion', 'sources'],
+    );
+    expect(todo.entries.map((row) => ({ id: row.id, gatesLanes: row.gatesLanes }))).toEqual([
+      { id: 'oi-gate-1', gatesLanes: [LANE_KEY] },
+      { id: 'q-1', gatesLanes: [OTHER_LANE_KEY] },
+    ]);
+    expect(todo.counts).toEqual({ total: 2, gating: 2, yours: 1, clearsItself: 1 });
+    expect(todo.sources).toEqual([
+      { source: 'owner-items', repository: null, readAtIso: BOARD_READ_AT, status: 'read' },
+      { source: 'questions', repository: null, readAtIso: READ_AT, status: 'read' },
+      { source: 'plans', repository: null, readAtIso: BOARD_READ_AT, status: 'read' },
+      { source: 'work-orders', repository: null, readAtIso: BOARD_READ_AT, status: 'read' },
+      { source: 'runs', repository: null, readAtIso: BOARD_READ_AT, status: 'read' },
+    ]);
+    // The board, not the owner-item store, supplies the entries.
+    expect(calls.board).toBe(1);
+    expect(calls.items).toBe(0);
+    expect(calls.questions).toBe(1);
+  });
+
+  it('uses deps.nowIso() when the request omits nowIso and passes the resolved value to readWorkBoard', async () => {
+    const { useCase, requests } = boardHarness(() => board());
+    const omitted = await useCase.readOwnerTodo();
+    if (omitted.outcome !== 'read') {
+      throw new Error('unreachable: an omitted request must read');
+    }
+    expect(omitted.todo.readAtIso).toBe(NOW);
+    expect(requests).toEqual([{ nowIso: NOW }]);
+
+    const overridden = '2026-12-01T00:00:00.000Z';
+    const result = await useCase.readOwnerTodo({ nowIso: overridden });
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a canonical nowIso must be accepted');
+    }
+    expect(result.todo.readAtIso).toBe(overridden);
+    expect(requests[1]).toEqual({ nowIso: overridden });
+  });
+
+  it('counts a parked owner-merge lane with the owner-item-not-recorded badge and produces no to-do row', async () => {
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [ownerItemNotRecordedBadge()])],
+      ownerItems: [boardEntry({ kind: 'other', id: 'oi-1', subject: 'an unrelated item' })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+    // The parked run with no owner item is counted, not shown: only the
+    // unrelated item has a row.
+    expect(result.todo.entries.map((row) => row.id)).toEqual(['oi-1']);
+  });
+
+  it('counts a parked one-way-door lane with no recorded decision item and produces no to-do row', async () => {
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()])],
+      ownerItems: [boardEntry({ kind: 'decision', id: 'd-1', subject: 'decide D1', namesLanes: [OTHER_LANE_KEY] })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+    expect(result.todo.entries.map((row) => row.id)).toEqual(['d-1']);
+  });
+
+  it('counts a parked one-way-door run on a non-In-flight card (card.step null, badges only)', async () => {
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()], { placement: 'waiting', step: null, stepText: null })],
+      ownerItems: [],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+    expect(result.todo.entries).toEqual([]);
+  });
+
+  it('counts a one-way-door park carried only by card.step on an In flight card', async () => {
+    const step = { kind: 'run', runId: 'run-1', state: 'parked', round: 1, parkReason: 'one-way-door', baseBranch: 'main' };
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [], { placement: 'in-flight', step })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+    const dropped = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [], { placement: 'in-flight', step: { kind: 'dropped-after-start', underlying: step } })],
+    }));
+    const droppedResult = await dropped.useCase.readOwnerTodo();
+    if (droppedResult.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(droppedResult.todo.parksWithoutItem).toBe(1);
+  });
+
+  it('counts a park once when both card.step and a run badge carry it', async () => {
+    const step = { kind: 'run', runId: 'run-1', state: 'parked', round: 1, parkReason: 'one-way-door', baseBranch: 'main' };
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()], { placement: 'in-flight', step })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+  });
+
+  it('does not let a dropped question-origin decision entry suppress the park count', async () => {
+    const { useCase } = boardHarness(
+      () => board({
+        lanes: [laneCard(LANE_KEY, [runBadge()])],
+        ownerItems: [boardEntry({ origin: 'question', kind: 'decision', id: 'q-gone', namesLanes: [LANE_KEY] })],
+      }),
+      {},
+      () => ({ outcome: 'not-read', reason: 'unavailable' }),
+    );
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.entries).toEqual([]);
+    expect(result.todo.parksWithoutItem).toBe(1);
+  });
+
+  it('adds 0 for a parked lane with a recorded merge or decision owner item and shows that row once', async () => {
+    // A recorded merge item: the real board emits no not-recorded badge, and
+    // the merge item's own row is the record of the park.
+    const mergeCase = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [])],
+      ownerItems: [boardEntry({ kind: 'merge', namesLanes: [LANE_KEY], gatesLanes: [LANE_KEY] })],
+    }));
+    const merged = await mergeCase.useCase.readOwnerTodo();
+    if (merged.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(merged.todo.parksWithoutItem).toBe(0);
+    expect(merged.todo.entries.map((row) => row.id)).toEqual(['oi-board-1']);
+
+    // A recorded decision item names the one-way-door parked lane.
+    const decisionCase = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()])],
+      ownerItems: [boardEntry({ kind: 'decision', id: 'd-1', subject: 'decide D1', namesLanes: [LANE_KEY] })],
+    }));
+    const decided = await decisionCase.useCase.readOwnerTodo();
+    if (decided.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(decided.todo.parksWithoutItem).toBe(0);
+    expect(decided.todo.entries.map((row) => row.id)).toEqual(['d-1']);
+
+    // An open question naming the lane counts as a recorded item too.
+    const questionCase = boardHarness(
+      () => board({
+        lanes: [laneCard(LANE_KEY, [runBadge()])],
+        ownerItems: [boardEntry({
+          origin: 'question',
+          id: 'q-1',
+          projectId: null,
+          kind: 'decision',
+          subject: 'Which base?',
+          sinceIso: ASKED_AT,
+          namesLanes: [LANE_KEY],
+        })],
+      }),
+      {},
+    );
+    const questioned = await questionCase.useCase.readOwnerTodo();
+    if (questioned.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(questioned.todo.parksWithoutItem).toBe(0);
+    expect(questioned.todo.entries.map((row) => row.id)).toEqual(['q-1']);
+  });
+
+  it('returns parksWithoutItem null and complete false when runs source is not-read', async () => {
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()])],
+      sources: [
+        sourceReading('plans'),
+        sourceReading('work-orders'),
+        sourceReading('runs', { readAtIso: null, status: 'not-read', reason: 'quarantined' }),
+        sourceReading('owner-items'),
+      ],
+      complete: false,
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: one unread source must still answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBeNull();
+    expect(result.todo.complete).toBe(false);
+    expect(result.todo.sources[4]).toEqual({
+      source: 'runs',
+      repository: null,
+      readAtIso: null,
+      status: 'not-read',
+      reason: 'quarantined',
+    });
+  });
+
+  it('treats duplicate board readings of a source as not-read rather than trusting the first', async () => {
+    // The earlier run's finding: `runs` read followed by `runs` not-read must
+    // never yield a complete list that claims `parksWithoutItem: 0`.
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()])],
+      sources: [
+        sourceReading('plans'),
+        sourceReading('work-orders'),
+        sourceReading('runs'),
+        sourceReading('runs', { readAtIso: null, status: 'not-read', reason: 'unavailable' }),
+        sourceReading('owner-items'),
+      ],
+      complete: true,
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: an ambiguous source must still answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBeNull();
+    expect(result.todo.complete).toBe(false);
+    expect(result.todo.sources[4]).toEqual({
+      source: 'runs',
+      repository: null,
+      readAtIso: null,
+      status: 'not-read',
+      reason: 'unavailable',
+    });
+  });
+
+  it('marks complete false when owner questions cannot be read', async () => {
+    const { useCase } = boardHarness(
+      () => board({
+        lanes: [],
+        ownerItems: [
+          boardEntry({ id: 'oi-1', kind: 'other', subject: 'check the thing' }),
+          boardEntry({ origin: 'question', id: 'q-1', projectId: null, kind: 'decision', subject: 'Which base?', sinceIso: ASKED_AT }),
+        ],
+      }),
+      {},
+      () => notReadOutcome('not-configured'),
+    );
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: one unread source must still answer read');
+    }
+    expect(result.todo.complete).toBe(false);
+    expect(result.todo.sources[1]).toEqual({
+      source: 'questions',
+      repository: null,
+      readAtIso: null,
+      status: 'not-read',
+      reason: 'not-configured',
+    });
+    // No question facts means no open-question ids, so the question entry is
+    // off the list — never presented as "0 open questions, complete".
+    expect(result.todo.entries.map((row) => row.id)).toEqual(['oi-1']);
+  });
+});
+
+describe('ReadOwnerTodoUseCase board refusals (TD6)', () => {
+  it('falls back to lanes not-read when readWorkBoard returns refused', async () => {
+    const refusedOutcome: ReadWorkBoardResult = {
+      outcome: 'refused',
+      code: 'unreadable-facts',
+      reason: 'the fixture refuses',
+    };
+    const { useCase, calls } = harness(
+      { items: () => itemsOutcome(), questions: () => questionsOutcome() },
+      { readWorkBoard: { readWorkBoard: () => Promise.resolve(refusedOutcome) } as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'> },
+    );
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a refused board must still answer read');
+    }
+    expect(calls.board).toBe(1);
+    expect(result.todo.complete).toBe(false);
+    expect(result.todo.parksWithoutItem).toBeNull();
+    expect(result.todo.sources).toEqual([
+      { source: 'owner-items', repository: null, readAtIso: READ_AT, status: 'read' },
+      { source: 'questions', repository: null, readAtIso: READ_AT, status: 'read' },
+      { source: 'plans', repository: null, readAtIso: null, status: 'not-read', reason: 'unavailable' },
+      { source: 'work-orders', repository: null, readAtIso: null, status: 'not-read', reason: 'unavailable' },
+      { source: 'runs', repository: null, readAtIso: null, status: 'not-read', reason: 'unavailable' },
+    ]);
+    // The owner-item path still supplies the entries.
+    expect(result.todo.entries.map((row) => row.id)).toEqual(['q-1', 'oi-1']);
+  });
+
+  it('falls back to lanes not-read when readWorkBoard rejects', async () => {
+    const boom = new Error('board port exploded');
+    for (const readWorkBoard of [
+      (): Promise<never> => Promise.reject(boom),
+      (): never => {
+        throw boom;
+      },
+    ]) {
+      const { useCase, calls } = harness(
+        { items: () => itemsOutcome(), questions: () => questionsOutcome() },
+        { readWorkBoard: { readWorkBoard } as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'> },
+      );
+      const result = await useCase.readOwnerTodo();
+      if (result.outcome !== 'read') {
+        throw new Error('unreachable: a failing board port must still answer read');
+      }
+      expect(calls.board).toBe(1);
+      expect(result.todo.complete).toBe(false);
+      expect(result.todo.parksWithoutItem).toBeNull();
+      for (const reading of result.todo.sources.slice(2)) {
+        expect(reading).toEqual({
+          source: reading.source,
+          repository: null,
+          readAtIso: null,
+          status: 'not-read',
+          reason: 'unavailable',
+        });
+      }
+    }
+  });
+
+  it('falls back to lanes not-read when the board outcome is a Proxy or a malformed record', async () => {
+    for (const answer of [
+      (): unknown => new Proxy(board(), {}),
+      (): unknown => revokedProxy(board()),
+      (): unknown => ({ outcome: 'nonsense' }),
+      (): unknown => ({ outcome: 'read', board: board(), extra: 1 }),
+      (): unknown => ({ outcome: 'read', readAtIso: BOARD_READ_AT }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), complete: 'yes' } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), sources: 'nope' } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), lanes: [{ key: LANE_KEY }] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), lanes: [laneCard(LANE_KEY, [{ kind: 'nonsense' }])] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), lanes: [laneCard(LANE_KEY, [runBadge({ state: 'nonsense' })])] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), lanes: [laneCard(LANE_KEY, [runBadge({ parkReason: 'nonsense' })])] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), ownerItems: [{ ...boardEntry(), surprise: 1 }] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), ownerItems: [boardEntry({ sinceIso: 'not-a-time' })] } }),
+      (): unknown => ({ outcome: 'read', board: { ...board(), sources: [sourceReading('nonsense')] } }),
+    ]) {
+      const { useCase, calls } = harness(
+        { items: () => itemsOutcome(), questions: () => questionsOutcome() },
+        { readWorkBoard: { readWorkBoard: () => Promise.resolve(answer()) } as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'> },
+      );
+      const result = await useCase.readOwnerTodo();
+      if (result.outcome !== 'read') {
+        throw new Error('unreachable: a hostile board must still answer read');
+      }
+      expect(calls.board).toBe(1);
+      expect(result.todo.complete).toBe(false);
+      expect(result.todo.parksWithoutItem).toBeNull();
+      for (const reading of result.todo.sources.slice(2)) {
+        expect(reading.status).toBe('not-read');
+        expect(reading.reason).toBe('unavailable');
+      }
+    }
+  });
+});
+
 
