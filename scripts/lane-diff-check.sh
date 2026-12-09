@@ -48,6 +48,13 @@
 #
 #   lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief]
 #                      [--allow-protected <extended regex>] [--quiet]
+#                      [--owned-paths <file> [--expected-artifacts <file>]]
+# --owned-paths / --expected-artifacts name files with one literal entry per line (never globs).
+# With --owned-paths, a reviewed path that is not under an owned entry (segment-safe, case-sensitive),
+# not exactly an expected artifact and not a generated barrel of an owned path is reported as
+# outside-owned-paths; an unreadable or malformed list (blank or whitespace-only line, carriage
+# return, __proto__, constructor, prototype) refuses every reviewed path. Same semantics as the
+# TypeScript domain's decodeOwnedList and normalizePrefix. Omitted: the rule is inactive.
 # --base defaults to origin/main when it exists, else the working tree is compared with HEAD only.
 # Pass the recorded base commit sha: only a sha enables the base-line allowance.
 # Exit: 0 clean; 1 at least one finding; 2 usage or not a git worktree.
@@ -71,6 +78,7 @@ strict=0
 allow=''
 quiet=0
 rules=''
+owned_file=''; owned_set=0; expected_file=''; expected_set=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base) [ "$#" -ge 2 ] || { echo "lane-diff-check: --base needs a value" >&2; exit 2; }; base=$2; shift ;;
@@ -78,6 +86,8 @@ while [ "$#" -gt 0 ]; do
     --strict-brief) strict=1 ;;
     --allow-protected) [ "$#" -ge 2 ] || { echo "lane-diff-check: --allow-protected needs a value" >&2; exit 2; }; allow=$2; shift ;;
     --quiet) quiet=1 ;;
+    --owned-paths) [ "$#" -ge 2 ] || { echo "lane-diff-check: --owned-paths needs a value" >&2; exit 2; }; owned_file=$2; owned_set=1; shift ;;
+    --expected-artifacts) [ "$#" -ge 2 ] || { echo "lane-diff-check: --expected-artifacts needs a value" >&2; exit 2; }; expected_file=$2; expected_set=1; shift ;;
     --rules) [ "$#" -ge 2 ] || { echo "lane-diff-check: --rules needs a value" >&2; exit 2; }; rules=$2; shift ;;
     -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
     -*) echo "lane-diff-check: unknown option $1" >&2; exit 2 ;;
@@ -85,6 +95,13 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ "$expected_set" = 1 ] && [ "$owned_set" = 0 ]; then
+  echo "lane-diff-check: --expected-artifacts needs --owned-paths" >&2
+  exit 2
+fi
+# List files are read after the cd into the worktree: make them absolute now.
+case "$owned_file" in /*) ;; *) [ "$owned_set" = 0 ] || owned_file=$PWD/$owned_file ;; esac
+case "$expected_file" in /*) ;; *) [ "$expected_set" = 0 ] || expected_file=$PWD/$expected_file ;; esac
 self_dir=$(CDPATH= cd -P "$(dirname "$0")" 2>/dev/null && pwd) || exit 2
 # --rules names the table explicitly: the trusted copy, when this script is piped (sh -s) or run
 # from a trusted checkout against a lane worktree (Fable review of #149).
@@ -128,7 +145,7 @@ for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI"; do
   printf 'x\n' | grep -Eiq -- "$re"
   [ "$?" -ne 2 ] || { echo "lane-diff-check: a rule in $RULE_FILE is not a valid pattern" >&2; exit 2; }
 done
-[ -n "$wt" ] || { echo "usage: lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief] [--allow-protected <regex>] [--quiet] [--rules <table>]" >&2; exit 2; }
+[ -n "$wt" ] || { echo "usage: lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief] [--allow-protected <regex>] [--quiet] [--rules <table>] [--owned-paths <file> [--expected-artifacts <file>]]" >&2; exit 2; }
 [ -d "$wt" ] || { echo "lane-diff-check: $wt is not a directory" >&2; exit 2; }
 # A lane can write refs/replace/* or a grafts file in the shared clone. Every git call below reads
 # only the real objects, so neither the diff nor the base-line allowance can be redirected.
@@ -579,6 +596,101 @@ while IFS= read -r f; do
     findings=$((findings + 1))
   done < "$T/patterns"
 done < "$T/files"
+
+# outside-owned-paths (OWN2): the shell twin of the TypeScript owned-scope rule. Each list is read once;
+# every comparison is a literal string comparison in awk or a quoted case pattern, so * ? [ ] in an
+# entry or a path never act as a glob, and nothing is evaluated.
+owned_malformed=0
+# $1 list file, $2 owned|expected, $3 output file. Malformed (any of: not a readable regular file,
+# a NUL byte, a blank or whitespace-only line, a carriage return, __proto__, constructor, prototype)
+# returns 1. Owned entries are trimmed and lose trailing slashes (never down to nothing), as in
+# normalizePrefix; expected entries are kept exactly.
+read_owned_list() {
+  : > "$3"
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  [ "$(tr -cd '\000' < "$1" | wc -c | tr -d ' ')" = 0 ] || return 1
+  awk -v mode="$2" '
+    {
+      if (index($0, "\r") > 0 || $0 ~ /^[[:space:]]*$/ || $0 == "__proto__" || $0 == "constructor" || $0 == "prototype") bad = 1
+      e = $0
+      if (mode == "owned") {
+        sub(/^[[:space:]]+/, "", e); sub(/[[:space:]]+$/, "", e)
+        while (length(e) > 1 && substr(e, length(e), 1) == "/") e = substr(e, 1, length(e) - 1)
+      }
+      print e
+    }
+    END { exit bad ? 3 : 0 }
+  ' "$1" > "$3" 2>/dev/null
+}
+# True when $1 is a generated barrel as in isGeneratedBarrel: a regular, non-symlink index.ts whose first
+# line is the marker and whose other lines are blank or export * from "./<specifier>.js"; with no
+# // and no .. segment in the specifier.
+is_generated_barrel() {
+  case "$1" in index.ts | */index.ts) ;; *) return 1 ;; esac
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(tr -cd '\000' < "$1" | wc -c | tr -d ' ')" = 0 ] || return 1
+  awk '
+    NR == 1 { if ($0 != "// @generated by @hexagen/sync") bad = 1; next }
+    $0 ~ /^[[:space:]]*$/ { next }
+    $0 ~ /^export \* from "\.\/[A-Za-z0-9._\/-]+\.js";$/ {
+      spec = substr($0, 18, length($0) - 17 - 5)
+      if (index(spec, "//") > 0) bad = 1
+      n = split(spec, seg, "/")
+      for (i = 1; i <= n; i++) if (seg[i] == "..") bad = 1
+      next
+    }
+    { bad = 1 }
+    END { exit (NR < 1 || bad) ? 1 : 0 }
+  ' "./$1" 2>/dev/null
+}
+if [ "$owned_set" = 1 ]; then
+  read_owned_list "$owned_file" owned "$T/owned.list" || owned_malformed=1
+  if [ "$expected_set" = 1 ]; then
+    read_owned_list "$expected_file" expected "$T/expected.list" || owned_malformed=1
+  else
+    : > "$T/expected.list"
+  fi
+  if [ "$owned_malformed" = 1 ]; then
+    if [ -s "$T/files" ]; then
+      while IFS= read -r f; do
+        say "outside-owned-paths: $f"
+        findings=$((findings + 1))
+      done < "$T/files"
+    else
+      say "outside-owned-paths: "
+      findings=$((findings + 1))
+    fi
+  else
+    awk '
+      FILENAME == ARGV[1] { o[++n] = $0; next }
+      FILENAME == ARGV[2] { e[$0] = 1; next }
+      {
+        ok = 0
+        for (i = 1; i <= n && !ok; i++) {
+          p = o[i]
+          if (p != "" && (($0 "") == (p "") || substr($0, 1, length(p) + 1) == (p "/"))) ok = 1
+        }
+        if (!ok && ($0 in e)) ok = 1
+        if (!ok) print
+      }
+    ' "$T/owned.list" "$T/expected.list" "$T/files" > "$T/unowned" || { echo "lane-diff-check: the owned paths could not be matched" >&2; exit 2; }
+    while IFS= read -r f; do
+      if is_generated_barrel "$f"; then
+        case "$f" in */*) bdir=${f%/*} ;; *) bdir='' ;; esac
+        belongs=0
+        while IFS= read -r p; do
+          case "$p" in '' | /*) continue ;; esac
+          case "$p" in */*) pdir=${p%/*} ;; *) pdir='' ;; esac
+          if [ "$pdir" = "$bdir" ] || [ "$bdir" = "$p" ]; then belongs=1; break; fi
+          case "$bdir" in "$p"/*) belongs=1; break ;; esac
+        done < "$T/owned.list"
+        [ "$belongs" = 1 ] && continue
+      fi
+      say "outside-owned-paths: $f"
+      findings=$((findings + 1))
+    done < "$T/unowned"
+  fi
+fi
 
 if [ -n "$brief" ]; then
   {

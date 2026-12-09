@@ -1730,23 +1730,53 @@ async function fixReadPriorBriefStep(
 }
 
 /**
+ * Whether the latest final collect result of the given attempt ordinal is a
+ * normalized refusal. Pure; never throws.
+ */
+function hasNormalizedCollectRefusal(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  attemptOrdinal: number,
+): boolean {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry.kind !== 'result' || entry.outcome === 'ambiguous' || entry.outcome === 'uncertain' || entry.runId !== runId) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'collect' || parsed.attemptOrdinal !== attemptOrdinal) {
+      continue;
+    }
+    return entry.outcome === 'refused' &&
+      typeof entry.reasonCode === 'string' &&
+      NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(entry.reasonCode);
+  }
+  return false;
+}
+
+/**
  * A cancelled fix attempt whose `priorAttemptId` names the prior and whose
  * `briefDigest` matches the on-disk digest: the handover that attempt
- * placed over the prior's brief (KF-28). Null when there is none.
+ * placed over the prior's brief (KF-28). A fix attempt whose collect was
+ * normalized-refused keeps its handover on disk too, so it is trusted the
+ * same way. Null when there is none.
  */
 function cancelledHandoverOf(
   attemptRecords: readonly (AttemptRecord | null)[],
   priorId: string,
   onDiskDigest: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
 ): AttemptRecord | null {
   for (let index = attemptRecords.length - 1; index >= 0; index -= 1) {
     const candidate = attemptRecords[index];
     if (
       candidate !== null &&
       candidate.kind === 'fix' &&
-      candidate.state === 'cancelled' &&
       candidate.priorAttemptId === priorId &&
-      onDiskDigest === candidate.briefDigest
+      onDiskDigest === candidate.briefDigest &&
+      (candidate.state === 'cancelled' ||
+        (candidate.state === 'ended' && candidate.artifacts === null && hasNormalizedCollectRefusal(entries, runId, index + 1)))
     ) {
       return candidate;
     }
@@ -1767,12 +1797,13 @@ async function fixVerifyManifestStep(
   prior: AttemptRecord,
   prose: string,
   manifestRaw: string,
+  entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<FixPrepareStepOutcome<FixVerifiedManifest>> {
   const compute = shared.ctx.deps.computeDigest ?? simpleDeterministicHexDigest;
   let trustedHandover: AttemptRecord | null = null;
   const onDiskDigest = compute(prose + '\n' + manifestRaw);
   if (onDiskDigest !== prior.briefDigest) {
-    trustedHandover = cancelledHandoverOf(gathered.attemptRecords, prior.id, onDiskDigest);
+    trustedHandover = cancelledHandoverOf(gathered.attemptRecords, prior.id, onDiskDigest, entries, shared.record.runId);
     if (trustedHandover === null) {
       return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-brief-digest-mismatch') };
     }
@@ -2182,7 +2213,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (briefRead.status === 'refused') {
     return briefRead.result;
   }
-  const verified = await fixVerifyManifestStep(wired, gathered, context.prior, briefRead.value.prose, briefRead.value.manifestRaw);
+  const verified = await fixVerifyManifestStep(wired, gathered, context.prior, briefRead.value.prose, briefRead.value.manifestRaw, context.entries);
   if (verified.status === 'refused') {
     return verified.result;
   }

@@ -313,7 +313,7 @@ function acceptKeyAt(head12: string): string {
   return built.key;
 }
 
-function attemptStepKey(step: 'prepare' | 'dispatch', round: number, seatIndex: number, attemptOrdinal: number): string {
+function attemptStepKey(step: 'prepare' | 'dispatch' | 'collect', round: number, seatIndex: number, attemptOrdinal: number): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
     round,
@@ -2256,7 +2256,91 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.briefRequests).toHaveLength(0);
   });
+
+  it('o5) a fix attempt whose collect was normalized-refused keeps its handover trusted for the next prepare', async () => {
+    const harness = await refusedFixHarness('edit-only-diff-findings');
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'prepare', key: prepareKey(2, 1, 3), result: 'completed', reasonCode: 'prepared',
+    });
+    expect(harness.fixRequests).toHaveLength(1);
+    expect(harness.fixRequests[0]?.priorAttemptId).toBe('attempt-example-1');
+    const prose = harness.briefRequests[0]!.proseMarkdown!;
+    expect(originalBriefOf(prose)).toBe(DEFAULT_PROSE);
+    expect(prose).toContain('[gate] edit-only-diff-findings');
+  });
+
+  it('o6) a fix attempt whose collect was not normalized-refused, or left no collect result, is not prepared over (KF-28)', async () => {
+    for (const collectReason of ['collect-refused', null] as const) {
+      const harness = await refusedFixHarness(collectReason);
+
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'prior-not-ended' });
+      expect(harness.fixRequests).toHaveLength(0);
+      expect(harness.briefRequests).toHaveLength(0);
+    }
+  });
+
+  it('o6b) a normalized-refused fix attempt whose on-disk handover is not its own still refuses the digest (KF-28)', async () => {
+    const harness = await refusedFixHarness('edit-only-diff-findings');
+    harness.setProse('# prose matching neither digest\n');
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'prepare', key: prepareKey(2, 1, 3), result: 'refused', reasonCode: 'prepare-refused',
+      detail: 'prepare-brief-digest-mismatch',
+    });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.briefRequests).toHaveLength(0);
+  });
+
+  it('o7) a cancelled fix attempt naming the prior with a matching digest is still trusted (KF-28)', async () => {
+    const cancelled: AttemptRecord = {
+      ...buildFixAttempt({ fixAttemptId: 'attempt-fix-cancelled', workOrderId: 'wo-example-1', priorAttemptId: 'attempt-example-1', numberedFixes: [] }, 0),
+      state: 'cancelled',
+      outcome: 'stopped',
+      briefDigest: simpleDeterministicHexDigest(NORMALIZED_HANDOVER + '\n' + FULL_MANIFEST_JSON),
+    };
+    const harness = await makeHarness(runRecord({ attemptIds: ['attempt-example-1', 'attempt-fix-cancelled'] }), [collectedAttempt(), cancelled]);
+    harness.setProse(NORMALIZED_HANDOVER);
+    await seedReviewFailure(harness, [blockerFinding()]);
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'prepare', key: prepareKey(1, 1, 3), result: 'completed', reasonCode: 'prepared',
+    });
+    expect(originalBriefOf(harness.briefRequests[0]!.proseMarkdown!)).toBe(DEFAULT_PROSE);
+  });
 });
+
+const NORMALIZED_HANDOVER =
+  '# a handover over the prior brief\n\n<!-- fleet:original-brief -->\n\n' +
+  '## Original brief (task reference; the numbered items above take priority)\n\n' + DEFAULT_PROSE;
+
+/**
+ * A round-1 fix attempt that wrote `NORMALIZED_HANDOVER` over the brief, then ended with no artifacts. Its
+ * collect journal result is `collectReason` (null: no collect result). The run is `fixing`, so the next
+ * advance prepares round 2.
+ */
+async function refusedFixHarness(collectReason: LaneRunResultReasonCode | null): Promise<Harness> {
+  const refused: AttemptRecord = {
+    ...buildFixAttempt({ fixAttemptId: 'attempt-fix-refused', workOrderId: 'wo-example-1', priorAttemptId: 'attempt-example-1', numberedFixes: [] }, 0),
+    state: 'ended',
+    briefDigest: simpleDeterministicHexDigest(NORMALIZED_HANDOVER + '\n' + FULL_MANIFEST_JSON),
+  };
+  const harness = await makeHarness(
+    runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fix-refused'] }),
+    [collectedAttempt(), refused],
+  );
+  harness.setProse(NORMALIZED_HANDOVER);
+  await conduct(harness, 'fixing', NOW);
+  const dispatch = attemptStepKey('dispatch', 1, 0, 2);
+  await appendIntent(harness, dispatch, 'attempt-fix-refused', NOW);
+  await appendResult(harness, dispatch, 'completed', 'dispatch-started', NOW);
+  if (collectReason !== null) {
+    const collect = attemptStepKey('collect', 1, 0, 2);
+    await appendIntent(harness, collect, null, NOW);
+    await appendResult(harness, collect, 'refused', collectReason, NOW);
+  }
+  return harness;
+}
 
 /** A second, later attempt with its own base and head (the run's prior with artifacts). */
 function laterCollectedAttempt(): AttemptRecord {
