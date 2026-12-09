@@ -616,7 +616,43 @@ function validatedLane(value: unknown, isProxy: ProxyDetector): { key: string; b
     }
     views.push(view);
   }
+  const stepView = validatedStepRun(snapped.step, isProxy);
+  if (stepView === false) {
+    return null;
+  }
+  if (stepView !== null) {
+    views.push(stepView);
+  }
   return { key: snapped.key, badges: views };
+}
+
+/**
+ * The run a card's `step` carries, as the same view a run badge gives. The
+ * board omits the run badge when `card.step` is that run (In flight), so the
+ * step is the park's only evidence there; a `dropped-after-start` step wraps
+ * its run in `underlying`. Null when the step is absent or not a run; false
+ * when the step cannot be trusted. A lane with both a step and a badge still
+ * counts once: the count asks whether the lane has a park, not how many views.
+ */
+function validatedStepRun(value: unknown, isProxy: ProxyDetector): LaneBadgeView | null | false {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  let step = snap(value, isProxy);
+  if (step === null) {
+    return false;
+  }
+  if (step.kind === 'dropped-after-start') {
+    step = snap(step.underlying, isProxy);
+    if (step === null) {
+      return false;
+    }
+  }
+  if (step.kind !== 'run') {
+    return null;
+  }
+  const view = validatedLaneBadge(step, isProxy);
+  return view === null ? false : view;
 }
 
 /** A bounded list of card keys (a lane entry's `gatesLanes`, `namesLanes` or `questionIds`). */
@@ -767,8 +803,9 @@ function isOneWayDoorPark(badge: LaneBadgeView): boolean {
  * The lanes whose parked run no owner item records: the board's own
  * `owner-item-not-recorded` marker (an `owner-merge` park without a `merge`
  * item), or a `one-way-door` park with no `decision` entry naming the card.
- * The run badge is the only source of the park — `card.step` is null off In
- * flight — so every placement is checked through `card.badges`.
+ * The park is read from `card.badges` and, because the board omits the run
+ * badge when `card.step` is that run (In flight), from the step too; both are
+ * folded into the lane's badge views.
  */
 function countParksWithoutItem(
   lanes: readonly { readonly key: string; readonly badges: readonly LaneBadgeView[] }[],
@@ -896,9 +933,15 @@ export class ReadOwnerTodoUseCase implements ReadOwnerTodoPort {
       questionsOutcome.outcome === 'read';
     let parksWithoutItem: number | null = null;
     if (runsReading.status === 'read') {
+      const openQuestionIds = new Set(
+        (questionsOutcome.outcome === 'read' ? questionsOutcome.questions : [])
+          .filter((q) => q.state === 'open')
+          .map((q) => q.questionId),
+      );
       const decisionLaneKeys = new Set(
         board.ownerEntries
           .filter((entry) => entry.kind === 'decision')
+          .filter((entry) => entry.origin !== 'question' || openQuestionIds.has(entry.id))
           .flatMap((entry) => entry.namesLanes),
       );
       parksWithoutItem = countParksWithoutItem(board.lanes, decisionLaneKeys);

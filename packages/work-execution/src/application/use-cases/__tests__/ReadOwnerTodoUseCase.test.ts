@@ -800,6 +800,55 @@ describe('ReadOwnerTodoUseCase board path (TD6)', () => {
     expect(result.todo.entries).toEqual([]);
   });
 
+  it('counts a one-way-door park carried only by card.step on an In flight card', async () => {
+    const step = { kind: 'run', runId: 'run-1', state: 'parked', round: 1, parkReason: 'one-way-door', baseBranch: 'main' };
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [], { placement: 'in-flight', step })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+    const dropped = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [], { placement: 'in-flight', step: { kind: 'dropped-after-start', underlying: step } })],
+    }));
+    const droppedResult = await dropped.useCase.readOwnerTodo();
+    if (droppedResult.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(droppedResult.todo.parksWithoutItem).toBe(1);
+  });
+
+  it('counts a park once when both card.step and a run badge carry it', async () => {
+    const step = { kind: 'run', runId: 'run-1', state: 'parked', round: 1, parkReason: 'one-way-door', baseBranch: 'main' };
+    const { useCase } = boardHarness(() => board({
+      lanes: [laneCard(LANE_KEY, [runBadge()], { placement: 'in-flight', step })],
+    }));
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.parksWithoutItem).toBe(1);
+  });
+
+  it('does not let a dropped question-origin decision entry suppress the park count', async () => {
+    const { useCase } = boardHarness(
+      () => board({
+        lanes: [laneCard(LANE_KEY, [runBadge()])],
+        ownerItems: [boardEntry({ origin: 'question', kind: 'decision', id: 'q-gone', namesLanes: [LANE_KEY] })],
+      }),
+      {},
+      () => ({ outcome: 'not-read', reason: 'unavailable' }),
+    );
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: a read board must answer read');
+    }
+    expect(result.todo.entries).toEqual([]);
+    expect(result.todo.parksWithoutItem).toBe(1);
+  });
+
   it('adds 0 for a parked lane with a recorded merge or decision owner item and shows that row once', async () => {
     // A recorded merge item: the real board emits no not-recorded badge, and
     // the merge item's own row is the record of the park.
