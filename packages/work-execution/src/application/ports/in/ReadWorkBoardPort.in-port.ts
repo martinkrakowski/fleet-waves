@@ -19,6 +19,13 @@ export interface ReadWorkBoardRequest {
   readonly policy?: Partial<BoardPolicy>;
   /** The installation's slot budget; null when the installation was not read. */
   readonly slotBudget?: number | null;
+  /**
+   * Narrows the derived board to one project after derivation; `sources`,
+   * `complete` and `columns.done.hiddenByWindow` stay installation-wide. An
+   * entry that cannot be attributed to a project (a question, an unlinked
+   * merge with no project) is kept. A non-empty string.
+   */
+  readonly projectId?: string;
 }
 
 export type ReadWorkBoardRefusalCode =

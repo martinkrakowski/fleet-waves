@@ -1401,6 +1401,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         attempt.phase === 'ended' &&
         facts.collectRefusalNormalized === true;
       if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
+        // An escalation fix attempt that ended without a collected result has no seat left to try.
+        if (facts.seatEscalated === true && attempt.phase === 'ended') {
+          return park('seat-plan-exhausted', null);
+        }
         return wait('prior-not-ended');
       }
       return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);

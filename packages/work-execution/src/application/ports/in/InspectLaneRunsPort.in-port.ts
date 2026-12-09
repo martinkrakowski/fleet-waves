@@ -11,6 +11,7 @@ import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.
 import type { RunStopMode } from '../../../domain/lane-run-transitions.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from '../../../domain/base-branch.js';
+import type { SEAT_ESCALATION_MODE } from '../../../domain/park-escalation.js';
 
 /**
  * The grace, in minutes, before a held reservation is reported as a crashed
@@ -44,6 +45,17 @@ export interface CrashedStartView {
   readonly reservedAtIso: string;
   /** Whole minutes held; null when the recorded time cannot be read. */
   readonly heldMinutes: number | null;
+}
+
+/**
+ * The seat escalation of a run (R7b3): `spent` is false while the escalation
+ * seat is still to be dispatched (the seat is then named) and true once the
+ * escalation has been spent (no seat is named).
+ */
+export interface LaneRunSeatEscalationView {
+  readonly mode: typeof SEAT_ESCALATION_MODE;
+  readonly seat: string | null;
+  readonly spent: boolean;
 }
 
 export interface LaneRunStatusView {
@@ -82,6 +94,8 @@ export interface LaneRunStatusView {
     readonly leaseUntilIso: string;
     readonly lapsed: boolean;
   } | null;
+  /** The run's seat escalation; null when none is recorded or the recorded one is unreadable. */
+  readonly escalation: LaneRunSeatEscalationView | null;
 }
 
 export interface InspectLaneRunsRequest {

@@ -1,0 +1,250 @@
+/**
+ * A pure, versioned list of the test files known to fail in the gate for
+ * reasons unrelated to a lane, and the classifiers that answer whether one
+ * failing file is on it and whether its entry is still in force.
+ *
+ * Every entry carries an explicit expiry (`expiresOn`): a quarantine is a
+ * deferral, not a permanent excuse. While an entry is in force the classifier
+ * marks a failing file for the targeted-rerun path; once the entry has
+ * expired the failure is loud instead — the gate consumer names the file and
+ * the day its quarantine lapsed, so a flake that is still failing after the
+ * horizon can never be silently rerun forever.
+ *
+ * A quarantined failure is NEVER a pass: the classifiers only mark a failing
+ * file; they do not decide the gate result, and an unknown or malformed input
+ * is `null` / `false` (not quarantined), never `true`.
+ *
+ * Pure string handling only: no Node builtins (ADR-0054), no filesystem, and
+ * the current date crosses as a plain `YYYY-MM-DD` string the caller reads
+ * from its own clock.
+ */
+
+import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
+
+export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 1 as const;
+
+/**
+ * An ISO calendar date (`YYYY-MM-DD`, UTC) with fixed width, so two dates
+ * compare correctly as plain strings. The last day an entry is in force is
+ * the date itself (inclusive).
+ */
+const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * The quarantine horizon for this revision of the list: the nine entries were
+ * all put on the list in the same round (2026-12-08), so they lapse on the
+ * same day. Renewing an entry is an explicit edit of this manifest — it never
+ * happens by silence, and a still-failing flake past the horizon fails loudly.
+ */
+const QUARANTINE_HORIZON = '2027-01-07';
+
+export interface GateFlakeQuarantineEntry {
+  readonly path: string;
+  readonly finding: string | null;
+  /** The inclusive last UTC calendar date (`YYYY-MM-DD`) the entry is in force. */
+  readonly expiresOn: string;
+}
+
+export interface GateFlakeQuarantineManifest {
+  readonly schemaVersion: typeof GATE_FLAKE_QUARANTINE_SCHEMA_VERSION;
+  readonly entries: readonly GateFlakeQuarantineEntry[];
+}
+
+function entry(path: string, finding: string | null, expiresOn: string): GateFlakeQuarantineEntry {
+  return Object.freeze({ path, finding, expiresOn });
+}
+
+export const GATE_FLAKE_QUARANTINE_MANIFEST: GateFlakeQuarantineManifest = Object.freeze({
+  schemaVersion: GATE_FLAKE_QUARANTINE_SCHEMA_VERSION,
+  entries: Object.freeze([
+    entry('apps/api/test/setup-routes.test.ts', 'F230', QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts', 'F231', QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts', 'F235', QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/gate-receipt-reuse-adapter.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/WorktreeProbeBatch.test.ts', null, QUARANTINE_HORIZON),
+    entry('apps/cli/src/__tests__/conductor-driver-crash-resume.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/test/LaneDiffCommitRange.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts', null, QUARANTINE_HORIZON),
+    entry('apps/cli/src/__tests__/conductor-reap.test.ts', null, QUARANTINE_HORIZON),
+  ]),
+});
+
+/** The quarantined repo-relative paths, in manifest order. */
+export const GATE_FLAKE_QUARANTINE_FILES: readonly string[] = Object.freeze(
+  GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path),
+);
+
+// The quarantine only fails loudly while its own manifest is well formed: a
+// path that is not already normalized could never be matched, and an expiry
+// that is not a fixed-width ISO calendar date could never lapse. A malformed
+// constant is a programmer error, so it is refused at import, never at read
+// time (function declarations hoist; the constants above are initialized).
+for (const quarantineEntry of GATE_FLAKE_QUARANTINE_MANIFEST.entries) {
+  if (normalizeRelativePosixPath(quarantineEntry.path) !== quarantineEntry.path || !ISO_CALENDAR_DATE.test(quarantineEntry.expiresOn)) {
+    throw new TypeError(`malformed gate flake quarantine entry: ${JSON.stringify(quarantineEntry.path)}`);
+  }
+}
+
+// Module-private: membership goes through this expiry map, so the exported
+// frozen list above is the manifest's only published view of the same paths.
+/** The expiry of each quarantined path, read only through this private map. */
+const QUARANTINE_EXPIRY: ReadonlyMap<string, string> = new Map(
+  GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => [e.path, e.expiresOn]),
+);
+
+const MAX_PATH_LENGTH = 4096;
+
+/**
+ * Snapshot bounds for the one untrusted read. The accepted shape is a single
+ * string, so anything with real structure is refused before normalization.
+ */
+const FAILING_FILE_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 8,
+  maxArrayLength: 8,
+  maxNodes: 32,
+  maxStringLength: MAX_PATH_LENGTH,
+});
+
+/** Bounds for the untrusted current-date read: a single short string at most. */
+const TODAY_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 8,
+  maxArrayLength: 8,
+  maxNodes: 32,
+  maxStringLength: 32,
+});
+
+// Fail closed when no detector is injected: an object cannot be proven not to
+// be a Proxy, so it is treated as one and refused. Strings never reach it. The
+// snapshot also runs the detector on its own limits argument, which is this
+// module's frozen constant and so the one object that is trusted.
+const REFUSE_ALL_OBJECTS: IsProxy = (value) => value !== FAILING_FILE_LIMITS && value !== TODAY_LIMITS;
+
+/**
+ * Normalizes a relative POSIX path in string form: strips leading `./`
+ * segments and collapses duplicate `/`. Returns `null` for anything that is
+ * not a plain relative file path (absolute, backslash, drive prefix, `..`
+ * segment, trailing slash, or nothing left after normalization).
+ */
+function normalizeRelativePosixPath(path: string): string | null {
+  if (path.trim().length === 0 || path.includes('\0') || path.includes('\\')) {
+    return null;
+  }
+  if (path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.endsWith('/')) {
+    return null;
+  }
+  const segments: string[] = [];
+  let leading = true;
+  for (const segment of path.split('/')) {
+    if (segment === '..') {
+      return null;
+    }
+    if (segment === '') {
+      continue;
+    }
+    if (leading && segment === '.') {
+      continue;
+    }
+    leading = false;
+    segments.push(segment);
+  }
+  return segments.length === 0 ? null : segments.join('/');
+}
+
+/** The quarantined entry one failing file names, or null when none does. */
+function quarantineHit(
+  failingFile: unknown,
+  isProxy: IsProxy,
+): { readonly path: string; readonly expiresOn: string } | null {
+  try {
+    const snap = snapshotPlainData(failingFile, isProxy, FAILING_FILE_LIMITS);
+    if (!snap.ok || typeof snap.value !== 'string') {
+      return null;
+    }
+    const normalized = normalizeRelativePosixPath(snap.value);
+    if (normalized === null) {
+      return null;
+    }
+    const expiresOn = QUARANTINE_EXPIRY.get(normalized);
+    return expiresOn === undefined ? null : { path: normalized, expiresOn };
+  } catch {
+    return null;
+  }
+}
+
+/** The current date as a fixed-width ISO calendar string, or null when refused. */
+function readIsoCalendarDate(todayIso: unknown, isProxy: IsProxy): string | null {
+  try {
+    const snap = snapshotPlainData(todayIso, isProxy, TODAY_LIMITS);
+    if (!snap.ok || typeof snap.value !== 'string' || !ISO_CALENDAR_DATE.test(snap.value)) {
+      return null;
+    }
+    const y = Number(snap.value.slice(0, 4));
+    const m = Number(snap.value.slice(5, 7));
+    const d = Number(snap.value.slice(8, 10));
+    const t = new Date(Date.UTC(y, m - 1, d));
+    if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d) {
+      return null;
+    }
+    return snap.value;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether one failing test file is on the quarantine list at all, independent
+ * of expiry. The only effect of a `true` is that
+ * `classifyQuarantinedGateFailure` — the classifier the gate consumes —
+ * refines it with the entry's expiry rule. It is never a pass.
+ *
+ * `failingFile` is untrusted and read once through `snapshotPlainData`
+ * (bounded by `FAILING_FILE_LIMITS`, so cost is O(min(len, 4096))); only a
+ * string is accepted. Every other input (null, undefined, wrong primitive,
+ * Proxy, accessor, sparse array, oversized or polluted structure) returns
+ * `false` and nothing throws. Matching is exact on the normalized path: no
+ * prefix, suffix, basename or case folding. `isProxy` is a trusted detector
+ * (production: `types.isProxy`); omitted, every object is refused.
+ */
+export function isQuarantinedGateFailure(
+  failingFile: unknown,
+  isProxy: IsProxy = REFUSE_ALL_OBJECTS,
+): boolean {
+  return quarantineHit(failingFile, isProxy) !== null;
+}
+
+/** What the gate does with one quarantined failing file: rerun it while the entry is in force, or fail loudly once it lapsed. */
+export type GateFlakeQuarantineClassification =
+  | { readonly outcome: 'active'; readonly path: string; readonly expiresOn: string }
+  | { readonly outcome: 'expired'; readonly path: string; readonly expiresOn: string };
+
+/**
+ * The gate's quarantine rule for one failing test file: `active` while the
+ * entry is in force (the inclusive `expiresOn` day itself counts as in
+ * force), `expired` afterwards. A quarantined failure is never a pass in
+ * either outcome, and `null` means the file is not on the list.
+ *
+ * `failingFile` and `todayIso` are untrusted and each read once through
+ * `snapshotPlainData`; both accept only a single string and refuse everything
+ * else (wrong primitive, Proxy, accessor, sparse array, oversized or polluted
+ * structure) without invoking getters or traps. Dates compare as fixed-width
+ * ISO calendar strings, so the comparison is exact and pure. Fail-safe: an
+ * unreadable or malformed `todayIso` reads as `expired`, never as an
+ * indefinitely renewed quarantine — the loud outcome, not the silent one.
+ */
+export function classifyQuarantinedGateFailure(
+  failingFile: unknown,
+  todayIso: unknown,
+  isProxy: IsProxy = REFUSE_ALL_OBJECTS,
+): GateFlakeQuarantineClassification | null {
+  const hit = quarantineHit(failingFile, isProxy);
+  if (hit === null) {
+    return null;
+  }
+  const today = readIsoCalendarDate(todayIso, isProxy);
+  if (today === null || today > hit.expiresOn) {
+    return { outcome: 'expired', path: hit.path, expiresOn: hit.expiresOn };
+  }
+  return { outcome: 'active', path: hit.path, expiresOn: hit.expiresOn };
+}

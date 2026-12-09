@@ -182,6 +182,7 @@ export interface AdmissionState {
   readonly lastSampledAtMs: number | null;
   readonly fastEwma: Readonly<Record<string, number>> | null;
   readonly slowEwma: Readonly<Record<string, number>> | null;
+  readonly unknownSinceMs: Readonly<Record<string, number>> | null;
 }
 
 /** Advisory output of one step. There is deliberately no kill/stop/cancel field. */
@@ -450,7 +451,7 @@ function readSignals(value: unknown): SignalsRead {
   return { ok: true, signals: r as unknown as AdmissionSignals };
 }
 
-const STATE_KEYS = ['level', 'allowance', 'greenSinceMs', 'lastSampledAtMs', 'fastEwma', 'slowEwma'] as const;
+const STATE_KEYS = ['level', 'allowance', 'greenSinceMs', 'lastSampledAtMs', 'fastEwma', 'slowEwma', 'unknownSinceMs'] as const;
 
 function readEwma(value: unknown): Readonly<Record<string, number>> | null | undefined {
   if (value === null) {
@@ -486,10 +487,11 @@ function readState(value: Rec, policy: AdmissionPolicy): AdmissionState | null {
   }
   const fast = readEwma(r.fastEwma);
   const slow = readEwma(r.slowEwma);
-  if (fast === undefined || slow === undefined) {
+  const unknownSince = readEwma(r.unknownSinceMs);
+  if (fast === undefined || slow === undefined || unknownSince === undefined) {
     return null;
   }
-  return { ...(r as unknown as AdmissionState), fastEwma: fast, slowEwma: slow };
+  return { ...(r as unknown as AdmissionState), fastEwma: fast, slowEwma: slow, unknownSinceMs: unknownSince };
 }
 
 /** The fixed metric names; the order is the evaluation order. */
@@ -609,6 +611,7 @@ export function initialAdmissionState(policy: AdmissionPolicy): AdmissionState {
     lastSampledAtMs: null,
     fastEwma: null,
     slowEwma: null,
+    unknownSinceMs: null,
   };
 }
 
@@ -667,8 +670,10 @@ export function stepAdmission(
   const dtMs = prev.lastSampledAtMs === null ? 0 : s.sampledAtMs - prev.lastSampledAtMs;
   const fastEwma: Record<string, number> = { ...(prev.fastEwma ?? {}) };
   const slowEwma: Record<string, number> = { ...(prev.slowEwma ?? {}) };
+  const unknownSinceMs: Record<string, number> = { ...(prev.unknownSinceMs ?? {}) };
   let worst: AdmissionLevel = 'green';
   let unknownSignal = false;
+  let nonCoreHoldRed = false;
   let growthClear = true;
   // A sampling gap restarts the green window, so one green sample after a
   // gap can never complete a growth window by itself.
@@ -678,9 +683,20 @@ export function stepAdmission(
     if (m.value === null) {
       if (m.core) {
         unknownSignal = true;
+      } else if (prev.fastEwma?.[m.name] !== undefined) {
+        const since = unknownSinceMs[m.name] ?? s.sampledAtMs;
+        unknownSinceMs[m.name] = since;
+        if (s.sampledAtMs - since < pol.slowWindowMs) {
+          nonCoreHoldRed = true;
+        } else {
+          delete fastEwma[m.name];
+          delete slowEwma[m.name];
+          delete unknownSinceMs[m.name];
+        }
       }
       continue;
     }
+    delete unknownSinceMs[m.name];
     const fast = ewmaStep(fastEwma[m.name], m.value, dtMs, pol.fastWindowMs);
     const slow = ewmaStep(slowEwma[m.name], m.value, dtMs, pol.slowWindowMs);
     fastEwma[m.name] = fast;
@@ -704,7 +720,7 @@ export function stepAdmission(
   }
   // A red level never clears on missing data: a metric that turned unknown
   // holds red until known samples clear it.
-  if (unknownSignal && prev.level === 'red') {
+  if ((unknownSignal || nonCoreHoldRed) && prev.level === 'red') {
     level = 'red';
   }
 
@@ -750,6 +766,7 @@ export function stepAdmission(
       lastSampledAtMs: s.sampledAtMs,
       fastEwma,
       slowEwma,
+      unknownSinceMs,
     },
     decision,
   };

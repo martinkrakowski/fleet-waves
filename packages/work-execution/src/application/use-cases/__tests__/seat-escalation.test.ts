@@ -73,7 +73,10 @@ const BASE_RECORD = {
 const SEAT_PLAN = {
   version: 1 as const,
   'first-pass': [{ id: 'fp-1', model: 'model-example-1', tool: 'opencode' }],
-  fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+  fix: [
+    { id: 'fx-1', model: 'model-example-1', tool: 'opencode' },
+    { id: SEAT, model: 'model-example-2', tool: 'opencode' },
+  ],
   review: [],
 };
 
@@ -521,19 +524,23 @@ describe('checkParkEscalation: hostile input is a typed refusal, never a throw',
     expect(check(seatInput({ history: [...atCap, historyEntry(1)] }))).toEqual({ ok: false, reason: 'history-too-long' });
   });
 
-  it('bounds the work: a history past the node, key or depth limit is a typed malformed-history', () => {
-    // 256 entries of 31 keys (32 nodes each) plus the parked record exceed the 8192-node budget.
+  it('bounds the work: an entry past the key limit is a typed malformed-history; wide but legal histories are projected', () => {
+    // Each entry is projected to { reasonCode, mode } before the snapshot, so
+    // 256 wide (31-key) entries stay inside the 8192-node budget: the
+    // snapshot walks 256 x 3 nodes, not the caller's full entries.
     const wide = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, () =>
       Object.fromEntries(Array.from({ length: 31 }, (_unused, index) => [`k${index}`, 'v'])),
     );
-    expect(check(seatInput({ history: wide }))).toEqual({ ok: false, reason: 'malformed-history' });
+    expect(check(seatInput({ history: wide }))).toEqual(ESCALATED);
     const manyKeys = [Object.fromEntries(Array.from({ length: 33 }, (_unused, index) => [`k${index}`, 1]))];
     expect(check(seatInput({ history: manyKeys }))).toEqual({ ok: false, reason: 'malformed-history' });
     let nested: unknown = 1;
     for (let depth = 0; depth < 9; depth += 1) {
       nested = { child: nested };
     }
-    expect(check(seatInput({ history: [nested] }))).toEqual({ ok: false, reason: 'malformed-history' });
+    // A deep entry is also projected away: only its two projected fields are
+    // ever snapshotted, so depth beyond the entry's own shape is invisible.
+    expect(check(seatInput({ history: [nested] }))).toEqual(ESCALATED);
     const withinBudget = Array.from({ length: 200 }, () =>
       Object.fromEntries(Array.from({ length: 31 }, (_unused, index) => [`k${index}`, 'v'])),
     );
@@ -635,7 +642,12 @@ function parkKey(round: number, seatIndex: number): string {
 }
 
 /** A leased run parked at `round` for `reason`, whose journal state matches its park, ready for one advance. */
-async function parkedHarness(options: { readonly round?: number; readonly reason?: LaneRunParkReason } = {}): Promise<Harness> {
+async function parkedHarness(options: {
+  readonly round?: number;
+  readonly reason?: LaneRunParkReason;
+  readonly latestState?: AttemptRecord['state'];
+  readonly firstAttempt?: Partial<AttemptRecord>;
+} = {}): Promise<Harness> {
   const round = options.round ?? 2;
   const ids = Array.from({ length: round + 1 }, (_unused, index) => 'attempt-example-' + String(index + 1));
   const attempts = ids.map((id, index) => attemptFixture({
@@ -645,6 +657,8 @@ async function parkedHarness(options: { readonly round?: number; readonly reason
     priorAttemptId: index === 0 ? null : ids[index - 1] ?? null,
     runner: index === ids.length - 1 ? CONDUCTED_RUNNER : null,
     seatSelection: { ...SEAT_SELECTION, role: index === 0 ? 'first-pass' : 'fix', seatId: index === 0 ? 'fp-1' : 'fx-1' },
+    ...(index === ids.length - 1 && options.latestState !== undefined ? { state: options.latestState } : {}),
+    ...(index === 0 ? options.firstAttempt ?? {} : {}),
   }));
   const record = createdRecord({
     round,
@@ -985,6 +999,45 @@ describe('AdvanceLaneRunUseCase: seat escalation', () => {
     expect(await advance(refusedResult)).toMatchObject({ outcome: 'refused', reason: 'journal-refused' });
     expect((await result.runRepo.get(RUN_ID))?.parked).toBeNull();
     expect(await escalationResults(result)).toEqual([]);
+  });
+
+  it('stays parked when an eligible park has an ended latest attempt', async () => {
+    const harness = await parkedHarness({ round: 2, reason: 'seat-plan-exhausted', latestState: 'ended' });
+    const before = await harness.runRepo.get(RUN_ID);
+    expect(await advance(withSeat(harness))).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(await journalOf(harness)).toHaveLength(1);
+    expect(await escalationResults(harness)).toEqual([]);
+    expect(await fixingConducts(harness)).toEqual([]);
+    expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
+    // Control: the same park whose latest attempt collected escalates.
+    const collected = await parkedHarness({ round: 2, reason: 'seat-plan-exhausted' });
+    expect(await advance(withSeat(collected))).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('stays parked when the frozen seat plan is missing or invalid', async () => {
+    const invalidPlans: unknown[] = [null, { version: 1 }];
+    for (const seatPlan of invalidPlans) {
+      const harness = await parkedHarness({ round: 2, firstAttempt: { seatPlan: seatPlan as AttemptRecord['seatPlan'] } });
+      const before = await harness.runRepo.get(RUN_ID);
+      expect(await advance(withSeat(harness))).toEqual({ outcome: 'waiting', reason: 'parked' });
+      expect(await journalOf(harness)).toHaveLength(1);
+      expect(await escalationResults(harness)).toEqual([]);
+      expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
+    }
+    // Control: the same run with a valid frozen plan escalates.
+    const valid = await parkedHarness({ round: 2 });
+    expect(await advance(withSeat(valid))).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('stays parked when escalationSeat is absent from the frozen plan fix seats', async () => {
+    const harness = await parkedHarness({ round: 2 });
+    const before = await harness.runRepo.get(RUN_ID);
+    expect(await advance(withSeat(harness, { escalationSeat: 'other-seat' }))).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(await journalOf(harness)).toHaveLength(1);
+    expect(await escalationResults(harness)).toEqual([]);
+    expect(await harness.runRepo.get(RUN_ID)).toEqual(before);
+    // Control: the configured seat, which the plan lists as a fix seat, escalates.
+    expect(await advance(withSeat(harness))).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
   it('does not use the seat path below round 2: round 1 keeps the commit-pending dirty-worktree escalation', async () => {
