@@ -49,6 +49,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+import type { HeldWorkOrderRecord, HeldWorkOrderRequestSnapshot } from '../../../domain/held-work-order.js';
 import {
   assertValidSchemaVersionPolicy,
   StateFileUnknownVersionError,
@@ -461,5 +462,108 @@ describe('hostile inputs on the versioned record parsers', () => {
     expect(parseVersionedHeldWorkOrderStateRecord(pollutedHeld)).toStrictEqual({ status: 'invalid' });
     // Nothing was ever assigned onto `Object.prototype`.
     expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+});
+
+describe('held-work-orders.json carrying a request snapshot', () => {
+  const REQUEST: HeldWorkOrderRequestSnapshot = {
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    laneId: 'lane-1',
+    repository: 'acme/fleet',
+    baseCommit: '1111111111111111111111111111111111111111',
+    ownedPaths: ['packages/a/src'],
+    policyRevision: 'rev-1',
+    risk: 'high',
+    baseBranch: 'main',
+    prerequisiteWorkOrderIds: [],
+  };
+  const INTENT: HeldWorkOrderRecord = {
+    version: 1,
+    stage: 'intent',
+    intentId: 'intent-request-1',
+    workOrderId: 'wo-request-1',
+    requestDigest: 'c'.repeat(64),
+    briefRequestRef: null,
+    blockerKind: 'active-work-order',
+    blockerId: 'wo-example-0',
+    pathCode: 'path-abababababab',
+    heldAtIso: '2026-01-01T00:00:00.000Z',
+    request: REQUEST,
+  };
+  const SECRET = 'ghp_' + 'a'.repeat(36);
+  const HOSTILE_FIELDS: readonly Record<string, unknown>[] = [
+    { ownedPaths: ['../escape'] },
+    { ownedPaths: 'packages/a/src' },
+    { risk: 'critical' },
+    { taskId: `task ${SECRET}` },
+    { pullRequestTitle: `ship ${SECRET}` },
+    { extra: 'field' },
+  ];
+
+  it('round-trips a request through recordHoldIntent, completeHoldIntent and listHeldWorkOrders, and the stored bytes parse back with it', async () => {
+    const dir = await makeTempStateDir('fleet-compat-held-request-');
+    try {
+      const adapter = new HeldWorkOrderRepositoryAdapter({ stateDir: dir });
+      expect(await adapter.recordHoldIntent(INTENT)).toStrictEqual({ outcome: 'recorded', record: INTENT });
+      const held = { ...INTENT, stage: 'held' as const };
+      expect(
+        await adapter.completeHoldIntent({
+          intentId: INTENT.intentId,
+          workOrderId: INTENT.workOrderId,
+          requestDigest: INTENT.requestDigest,
+        }),
+      ).toStrictEqual({ outcome: 'held', record: held });
+      expect(await adapter.listHeldWorkOrders()).toStrictEqual({ outcome: 'ok', records: [held] });
+      const onDisk = parseFixtureRecords(await fs.readFile(stateFilePath(dir, 'held-work-orders.json')));
+      expect(parseVersionedHeldWorkOrderStateRecord(onDisk[0])).toStrictEqual({
+        status: 'ok',
+        record: held,
+        schemaVersion: 1,
+      });
+    } finally {
+      await removeTempStateDir(dir);
+    }
+  });
+
+  it('keeps the legacy fixture without request passing with no request key, and parses a stored record carrying request', async () => {
+    const legacy = parseVersionedHeldWorkOrderStateRecord(
+      parseFixtureRecords(await readFixtureBytes('held-work-orders.legacy.json'))[0],
+    );
+    expect(legacy.status).toBe('ok');
+    if (legacy.status === 'ok') {
+      expect(Object.hasOwn(legacy.record as object, 'request')).toBe(false);
+    }
+    expect(parseVersionedHeldWorkOrderStateRecord({ ...INTENT, schemaVersion: 1 })).toStrictEqual({
+      status: 'ok',
+      record: INTENT,
+      schemaVersion: 1,
+    });
+  });
+
+  it('answers invalid for hostile request payloads and never overwrites the store', async () => {
+    for (const fields of HOSTILE_FIELDS) {
+      const hostileRecord = { ...INTENT, request: { ...REQUEST, ...fields } };
+      expect(parseVersionedHeldWorkOrderStateRecord({ ...hostileRecord, schemaVersion: 1 })).toStrictEqual({
+        status: 'invalid',
+      });
+      const bytes = Buffer.from(JSON.stringify([hostileRecord]), 'utf8');
+      const dir = await seedStateFile('fleet-compat-held-request-hostile-', 'held-work-orders.json', bytes);
+      try {
+        const adapter = new HeldWorkOrderRepositoryAdapter({ stateDir: dir });
+        expect(await adapter.listHeldWorkOrders()).toStrictEqual({ outcome: 'unreadable' });
+        expect(await adapter.recordHoldIntent(INTENT)).toStrictEqual({
+          outcome: 'refused',
+          reason: 'store-unavailable',
+        });
+        expect(
+          await adapter.recordHoldIntent(hostileRecord as unknown as HeldWorkOrderRecord),
+        ).toStrictEqual({ outcome: 'refused', reason: 'invalid-record' });
+        await assertBytesUnchanged(stateFilePath(dir, 'held-work-orders.json'), bytes);
+        await assertNothingQuarantined(dir);
+      } finally {
+        await removeTempStateDir(dir);
+      }
+    }
   });
 });
