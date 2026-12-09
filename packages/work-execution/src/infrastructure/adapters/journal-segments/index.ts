@@ -3,3 +3,4 @@
 export * from "./jsonl-segment.js";
 export * from "./manifest.js";
 export * from "./segment-index.js";
+export * from "./segmented-journal.js";
