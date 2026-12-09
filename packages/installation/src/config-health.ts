@@ -202,35 +202,40 @@ export function assessReaper(policy: unknown): ReaperState {
 
 /** One policy-ordering health issue per problem: `unreadable` for a bad block or entry, `unknown-mode` for a mode none of `off`, `shadow`, `live` (WO3). Ids and codes only. */
 export function assessOrdering(policy: unknown): readonly OrderingHealthIssue[] {
-  if (!isPlainRecord(policy)) {
-    return [];
-  }
-  const ordering = readOwnDataProperty(policy, 'ordering');
-  if (ordering === undefined) {
-    return [];
-  }
-  if (!isPlainRecord(ordering)) {
+  try {
+    if (!isPlainRecord(policy)) {
+      return [];
+    }
+    // An own `ordering` property that is present but undefined (or an accessor) is unreadable, not absent.
+    if (!Object.hasOwn(policy, 'ordering')) {
+      return [];
+    }
+    const ordering = readOwnDataProperty(policy, 'ordering');
+    if (ordering === undefined || !isPlainRecord(ordering)) {
+      return [{ projectId: '*', reason: 'unreadable' }];
+    }
+    const projectIds = Object.keys(ordering);
+    if (projectIds.length > ORDERING_MAX_PROJECTS) {
+      return [{ projectId: '*', reason: 'unreadable' }];
+    }
+    const issues: OrderingHealthIssue[] = [];
+    for (const projectId of projectIds) {
+      const entry = readOwnDataProperty(ordering, projectId);
+      // An own entry that is present but undefined (or an accessor) is unreadable, not absent.
+      if (entry === undefined || !isPlainRecord(entry)) {
+        issues.push({ projectId, reason: 'unreadable' });
+        continue;
+      }
+      const mode = readOwnDataProperty(entry, 'mode');
+      if (mode !== undefined && !(typeof mode === 'string' && ORDERING_MODES.includes(mode as OrderingMode))) {
+        issues.push({ projectId, reason: 'unknown-mode' });
+      }
+    }
+    return issues;
+  } catch {
+    // A Proxy whose prototype or ownKeys trap throws is unreadable, never an escape to healthy.
     return [{ projectId: '*', reason: 'unreadable' }];
   }
-  const projectIds = Object.keys(ordering).filter(
-    (projectId) => readOwnDataProperty(ordering, projectId) !== undefined,
-  );
-  if (projectIds.length > ORDERING_MAX_PROJECTS) {
-    return [{ projectId: '*', reason: 'unreadable' }];
-  }
-  const issues: OrderingHealthIssue[] = [];
-  for (const projectId of projectIds) {
-    const entry = readOwnDataProperty(ordering, projectId);
-    if (!isPlainRecord(entry)) {
-      issues.push({ projectId, reason: 'unreadable' });
-      continue;
-    }
-    const mode = readOwnDataProperty(entry, 'mode');
-    if (mode !== undefined && !(typeof mode === 'string' && ORDERING_MODES.includes(mode as OrderingMode))) {
-      issues.push({ projectId, reason: 'unknown-mode' });
-    }
-  }
-  return issues;
 }
 
 /** Assesses a parsed installation model. An undefined or non-record model yields no chains and an `absent` reaper. */

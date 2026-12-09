@@ -284,22 +284,33 @@ function copyBoundedSubBlock(
  * frozen map; each present project resolves through `resolveProjectOrderingPolicy`.
  */
 export function resolveOrderingPolicy(policy: unknown): ResolvedOrderingPolicySection {
-  if (!isPlainRecord(policy)) {
-    return Object.freeze({});
-  }
-  const ordering = readOwnDataProperty(policy, 'ordering');
-  const read = readOrderingPolicyBlock(ordering);
-  if (!read.ok) {
-    return Object.freeze({});
-  }
-  const out: Record<string, ResolvedProjectOrderingPolicy> = {};
-  for (const projectId of Object.keys(read.policy)) {
-    const resolved = resolveProjectEntry(readOwnDataProperty(ordering as Record<string, unknown>, projectId));
-    if (resolved !== undefined) {
-      out[projectId] = resolved;
+  try {
+    if (!isPlainRecord(policy)) {
+      return Object.freeze({});
     }
+    const ordering = readOwnDataProperty(policy, 'ordering');
+    const read = readOrderingPolicyBlock(ordering);
+    if (!read.ok) {
+      return Object.freeze({});
+    }
+    const out: Record<string, ResolvedProjectOrderingPolicy> = {};
+    if (isPlainRecord(ordering)) {
+      for (const projectId of Object.keys(read.policy)) {
+        try {
+          const resolved = resolveProjectEntry(readOwnDataProperty(ordering, projectId));
+          if (resolved !== undefined) {
+            out[projectId] = resolved;
+          }
+        } catch {
+          // One hostile entry drops itself, not the whole section.
+        }
+      }
+    }
+    return Object.freeze(out);
+  } catch {
+    // A Proxy whose prototype or ownKeys trap throws still resolves, never throws.
+    return Object.freeze({});
   }
-  return Object.freeze(out);
 }
 
 /** Reads one bounded field for the resolver, falling back to the default when absent or invalid. */
@@ -320,6 +331,14 @@ function resolveSubField(parent: unknown, field: string, bounds: Readonly<{ min:
 function resolveProjectEntry(entry: unknown): ResolvedProjectOrderingPolicy | undefined {
   if (!isPlainRecord(entry)) {
     return entry === undefined ? undefined : freshDefaultProjectOrderingPolicy();
+  }
+  // An unknown key or an invalid `staleAfterMinutes` makes the whole entry malformed: fail closed.
+  if (hasUnknownKeys(entry, PROJECT_ORDERING_KEYS)) {
+    return freshDefaultProjectOrderingPolicy();
+  }
+  const staleAfterMinutes = readOwnDataProperty(entry, 'staleAfterMinutes');
+  if (staleAfterMinutes !== undefined && readBoundedCount(staleAfterMinutes, ORDERING_BOUNDS.staleAfterMinutes) === undefined) {
+    return freshDefaultProjectOrderingPolicy();
   }
   const hasInvalidSubBlock =
     isInvalidSubBlock(entry, 'weights', ORDERING_WEIGHTS_KEYS, WEIGHT_BOUNDS) ||
@@ -392,13 +411,24 @@ function isInvalidSubBlock(
  * `DEFAULT_PROJECT_ORDERING_POLICY` (`mode: 'off'`).
  */
 export function resolveProjectOrderingPolicy(policy: unknown, projectId: string): ResolvedProjectOrderingPolicy {
-  if (!isPlainRecord(policy)) {
+  try {
+    if (!isPlainRecord(policy)) {
+      return freshDefaultProjectOrderingPolicy();
+    }
+    const ordering = readOwnDataProperty(policy, 'ordering');
+    if (!isPlainRecord(ordering)) {
+      return freshDefaultProjectOrderingPolicy();
+    }
+    // The whole block must be valid, not just the requested entry: a malformed block or one over
+    // `ORDERING_MAX_PROJECTS` fails closed to the default, even when the target entry looks valid.
+    const read = readOrderingPolicyBlock(ordering);
+    if (!read.ok) {
+      return freshDefaultProjectOrderingPolicy();
+    }
+    const resolved = resolveProjectEntry(readOwnDataProperty(ordering, projectId));
+    return resolved === undefined ? freshDefaultProjectOrderingPolicy() : resolved;
+  } catch {
+    // A Proxy whose prototype or ownKeys trap throws still resolves, never throws.
     return freshDefaultProjectOrderingPolicy();
   }
-  const ordering = readOwnDataProperty(policy, 'ordering');
-  if (!isPlainRecord(ordering)) {
-    return freshDefaultProjectOrderingPolicy();
-  }
-  const resolved = resolveProjectEntry(readOwnDataProperty(ordering, projectId));
-  return resolved === undefined ? freshDefaultProjectOrderingPolicy() : resolved;
 }

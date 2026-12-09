@@ -147,6 +147,32 @@ describe('assessOrdering', () => {
     ]);
   });
 
+  it('reports unreadable for an own ordering property or entry whose value is undefined', () => {
+    expect(assessOrdering({ ordering: undefined })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+    expect(assessOrdering({ ordering: { p: undefined } })).toEqual([{ projectId: 'p', reason: 'unreadable' }]);
+  });
+
+  it('reports unreadable, never throws, when a proxy prototype or ownKeys trap throws', () => {
+    const hostile = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('prototype trap ran');
+        },
+      },
+    );
+    expect(assessOrdering({ ordering: hostile })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+    const hostileKeys = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error('ownKeys trap ran');
+        },
+      },
+    );
+    expect(assessOrdering({ ordering: hostileKeys })).toEqual([{ projectId: '*', reason: 'unreadable' }]);
+  });
+
   it('emits one warning per issue in the messages, ids and codes only', () => {
     const messages = configHealthMessages({
       chains: [],

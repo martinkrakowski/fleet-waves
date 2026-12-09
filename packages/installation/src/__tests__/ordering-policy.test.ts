@@ -193,6 +193,38 @@ describe('resolveProjectOrderingPolicy', () => {
     expect(resolveProjectOrderingPolicy(poisoned, 'p').mode).toBe('off');
   });
 
+  it('never throws when a proxy prototype trap throws', () => {
+    const hostile = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('prototype trap ran');
+        },
+      },
+    );
+    expect(() => resolveOrderingPolicy({ ordering: hostile })).not.toThrow();
+    expect(resolveOrderingPolicy({ ordering: hostile })).toEqual({});
+    expect(() => resolveProjectOrderingPolicy({ ordering: hostile }, 'p')).not.toThrow();
+    expect(resolveProjectOrderingPolicy({ ordering: hostile }, 'p').mode).toBe('off');
+    expect(() => resolveProjectOrderingPolicy(hostile, 'p')).not.toThrow();
+    expect(resolveProjectOrderingPolicy(hostile, 'p').mode).toBe('off');
+  });
+
+  it('fails closed when an entry carries an unknown key or an invalid staleAfterMinutes', () => {
+    const fallback = resolveProjectOrderingPolicy({}, 'p');
+    expect(resolveProjectOrderingPolicy({ ordering: { p: { ...VALID_ENTRY, extra: 1 } } }, 'p')).toEqual(fallback);
+    expect(resolveProjectOrderingPolicy({ ordering: { p: { mode: 'live', staleAfterMinutes: 0 } } }, 'p')).toEqual(fallback);
+    expect(resolveProjectOrderingPolicy({ ordering: { p: { mode: 'live', staleAfterMinutes: Number.POSITIVE_INFINITY } } }, 'p')).toEqual(fallback);
+  });
+
+  it('fails closed when the block holds more than ORDERING_MAX_PROJECTS entries, even for a valid target', () => {
+    const many: Record<string, unknown> = { p: { mode: 'live' } };
+    for (let index = 0; index < ORDERING_MAX_PROJECTS + 1; index += 1) {
+      many[`q${index}`] = { mode: 'off' };
+    }
+    expect(resolveProjectOrderingPolicy({ ordering: many }, 'p').mode).toBe('off');
+  });
+
   it('returns a fresh object each call, never the shared default instance', () => {
     const first = resolveProjectOrderingPolicy({}, 'p');
     const second = resolveProjectOrderingPolicy({}, 'p');
