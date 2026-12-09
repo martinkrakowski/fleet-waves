@@ -543,17 +543,18 @@ function exactSnapshotObject(
 function screenedStringList(
   value: unknown,
   max: number,
-  accept: (item: unknown) => item is string,
+  screen: (item: unknown) => string | null,
 ): string[] | null {
   if (!Array.isArray(value) || value.length > max) {
     return null;
   }
   const items: string[] = [];
   for (const item of value) {
-    if (!accept(item)) {
+    const screened = screen(item);
+    if (screened === null) {
       return null;
     }
-    items.push(item);
+    items.push(screened);
   }
   return items;
 }
@@ -594,15 +595,9 @@ function validateHeldWorkOrderRequestSnapshot(value: unknown): HeldWorkOrderRequ
   if (screenedRisk === undefined) {
     return null;
   }
-  const paths = screenedStringList(
-    ownedPaths,
-    MAX_OWNED_PATHS,
-    (item): item is string => screenRepoRelativePath(item) !== null,
-  );
-  const prerequisites = screenedStringList(
-    prerequisiteWorkOrderIds,
-    MAX_PREREQUISITE_WORK_ORDER_IDS,
-    (item): item is string => isBoundedPlainString(item, MAX_HELD_ID_LENGTH) && ID_TOKEN_PATTERN.test(item),
+  const paths = screenedStringList(ownedPaths, MAX_OWNED_PATHS, screenRepoRelativePath);
+  const prerequisites = screenedStringList(prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS, (item) =>
+    isBoundedPlainString(item, MAX_HELD_ID_LENGTH) && ID_TOKEN_PATTERN.test(item) ? item : null,
   );
   if (paths === null || prerequisites === null) {
     return null;

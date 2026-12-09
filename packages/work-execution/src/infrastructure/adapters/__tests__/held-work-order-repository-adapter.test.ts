@@ -257,6 +257,14 @@ describe('validateHeldWorkOrderRecord', () => {
     expect(validateHeldWorkOrderRecord(withRequestFields({ pullRequestTitle: 'Fleet pull request' }), types.isProxy)).not.toBeNull();
   });
 
+  it('persists owned paths in the normalized form screenRepoRelativePath returns, so re-registration keeps the request digest', () => {
+    const restored = validateHeldWorkOrderRecord(
+      withRequestFields({ ownedPaths: ['packages/a/src/', ' packages/b//'] }),
+      types.isProxy,
+    );
+    expect(restored?.request?.ownedPaths).toStrictEqual(['packages/a/src', 'packages/b']);
+  });
+
   it('accepts the full owned-path bound and refuses one path past it', () => {
     const full = Array.from({ length: MAX_OWNED_PATHS }, (_, index) => `packages/p${index}`);
     expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: full }), types.isProxy)?.request?.ownedPaths).toStrictEqual(full);
