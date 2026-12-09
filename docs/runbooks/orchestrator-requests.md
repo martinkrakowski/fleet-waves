@@ -139,8 +139,10 @@ treated as success.
 - **Timeout**: `apps/mcp/src/client.ts` enforces `REQUEST_TIMEOUT_MS = 10_000`;
   on a heartbeat timeout `heartbeatTick()` returns `{ status: "failed",
   reason }` and keeps the 30 s timer for the next tick. The timer is cleared
-  only when the API answers `NOT_FOUND`, `FORBIDDEN` or `REFUSED`, which
-  returns `{ status: "inactive" }`.
+  when the API answers `NOT_FOUND`, `FORBIDDEN` or `REFUSED` (each returning
+  `{ status: "inactive" }`), and also when the heartbeat response has an
+  unexpected shape, which clears the timer and returns
+  `{ status: "inactive", reason: "unexpected-heartbeat-response" }`.
   `attach --max <dur>` stops cleanly on the deadline (`detached`, exit `0`, or
   exit `1` if any poll failure was remembered).
 - **Exhausted budget**: more than 64 `--project` flags are refused by
