@@ -140,6 +140,8 @@ export const MAX_CATEGORY_LENGTH = 64;
 export const MAX_SUMMARY_LENGTH = 280;
 /** At most this many recent findings are read by the debounce rule. */
 export const MAX_RECENT_FINDINGS = 64;
+/** At most this many prior finding summaries of the same check are shown to the diagnosis seat. */
+export const MAX_PRIOR_FINDINGS = 3;
 
 export type DoctorRefusalReason =
   | 'invalid-input'
@@ -163,6 +165,8 @@ export interface DoctorEvidenceBundle {
   readonly evidenceDigest: string;
   /** The check's recent verdicts, oldest first, codes only; absent when none were read. */
   readonly verdictHistory?: readonly DoctorVerdictCode[];
+  /** Summaries of the check's most recent earlier diagnoses, newest first, redacted; absent when none. */
+  readonly priorFindings?: readonly string[];
 }
 
 export type DoctorVerdictCode = 'ok' | 'fail' | 'unknown';
@@ -324,11 +328,32 @@ function fnv1a32(text: string, basis: number): number {
 }
 
 /**
+ * The magnitude bucket of one run of digits: `#0`, `#1-4`, `#5-19`, `#20-99` or `#100+`. A small count shift
+ * stays in its bucket, so it does not defeat the debounce, while an order-of-magnitude change does.
+ */
+export function bucketDigitRun(digits: string): string {
+  const value = Number(digits);
+  if (value === 0) {
+    return '#0';
+  }
+  if (value <= 4) {
+    return '#1-4';
+  }
+  if (value <= 19) {
+    return '#5-19';
+  }
+  if (value <= 99) {
+    return '#20-99';
+  }
+  return '#100+';
+}
+
+/**
  * A deterministic 16-hex digest of the invariant id and the redacted excerpts. Digit runs are
- * normalised so a changing time or count does not defeat the debounce.
+ * bucketed by magnitude so a changing time or a small count does not defeat the debounce.
  */
 export function computeEvidenceDigest(invariantId: string, excerpts: readonly string[]): string {
-  const material = [invariantId, ...excerpts.map((excerpt) => excerpt.replace(/[0-9]+/g, '#'))].join('\u0000');
+  const material = [invariantId, ...excerpts.map((excerpt) => excerpt.replace(/[0-9]+/g, bucketDigitRun))].join('\u0000');
   const high = fnv1a32(material, 0x811c9dc5).toString(16).padStart(8, '0');
   const low = fnv1a32(material, 0x9e3779b9).toString(16).padStart(8, '0');
   return `${high}${low}`;
@@ -342,7 +367,7 @@ export function computeEvidenceDigest(invariantId: string, excerpts: readonly st
  */
 export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): DoctorEvidenceBundleResult {
   try {
-    const read = readRecord(input, isProxy, BUNDLE_LIMITS, ['id', 'observedAt', 'evidence'], ['verdictHistory']);
+    const read = readRecord(input, isProxy, BUNDLE_LIMITS, ['id', 'observedAt', 'evidence'], ['verdictHistory', 'priorFindings']);
     if (!read.ok) {
       return read;
     }
@@ -353,6 +378,15 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
       (!Array.isArray(history) ||
         history.length > MAX_VERDICT_HISTORY ||
         !history.every((verdict) => typeof verdict === 'string' && VERDICT_CODES.includes(verdict)))
+    ) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    const priors = Object.hasOwn(read.record, 'priorFindings') ? read.record.priorFindings : undefined;
+    if (
+      priors !== undefined &&
+      (!Array.isArray(priors) ||
+        priors.length > MAX_PRIOR_FINDINGS ||
+        !priors.every((summary) => typeof summary === 'string'))
     ) {
       return { ok: false, reason: 'invalid-input' };
     }
@@ -375,8 +409,9 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
       }
       excerpts.push(redactExcerpt(item));
     }
+    const priorFindings = ((priors ?? []) as readonly string[]).map((summary) => cutToBytes(redactExcerpt(summary), MAX_SUMMARY_LENGTH));
     let total = 0;
-    for (const excerpt of excerpts) {
+    for (const excerpt of [...excerpts, ...priorFindings]) {
       total += byteLength(excerpt);
     }
     if (total > MAX_BUNDLE_BYTES) {
@@ -392,6 +427,7 @@ export function buildDoctorEvidenceBundle(input: unknown, isProxy?: IsProxy): Do
         ...(history === undefined || history.length === 0
           ? {}
           : { verdictHistory: Object.freeze([...(history as readonly DoctorVerdictCode[])]) }),
+        ...(priorFindings.length === 0 ? {} : { priorFindings: Object.freeze(priorFindings) }),
       }),
     };
   } catch {

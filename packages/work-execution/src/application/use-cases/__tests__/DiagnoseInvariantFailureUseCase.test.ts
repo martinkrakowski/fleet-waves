@@ -96,7 +96,7 @@ function harness(options: Options = {}): Harness {
   return { useCase, calls, bundles, attention, appended, notified };
 }
 
-function result(id: string, verdict: string, evidence: readonly string[] = ['3 runs gating'], observedAt = NOW) {
+function result(id: string, verdict: string, evidence: readonly string[] = ['6 runs gating'], observedAt = NOW) {
   return { id, verdict, evidence, observedAt };
 }
 
@@ -137,7 +137,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
   });
 
   it('skips a failure recorded with the same evidence inside the window and counts it debounced', async () => {
-    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
     const h = harness({
       list: {
         outcome: 'listed',
@@ -164,7 +164,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
   });
 
   it('treats a pending claim older than the lease as a crashed pass and diagnoses again, but honours a fresh one', async () => {
-    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
     const claim = (recordedAtIso: string) => ({
       invariantId: 'INV1' as const,
       evidenceDigest: digest,
@@ -187,7 +187,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
   });
 
   it('diagnoses again when the recorded finding is outside the window', async () => {
-    const digest = computeEvidenceDigest('INV1', ['3 runs gating']);
+    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
     const h = harness({
       list: {
         outcome: 'listed',
@@ -379,7 +379,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
 describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and provenance', () => {
   const finding = (over: Record<string, unknown>) => ({
     invariantId: 'INV1' as const,
-    evidenceDigest: computeEvidenceDigest('INV1', ['3 runs gating']),
+    evidenceDigest: computeEvidenceDigest('INV1', ['6 runs gating']),
     recordedAtIso: '2026-12-02T11:00:00.000Z',
     category: 'c',
     confidence: 1,
@@ -505,6 +505,54 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     const h = harness();
     await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
     expect(h.appended.at(-1)).toMatchObject({ model: null, promptVersion: null });
+  });
+
+  it('forwards the three most recent prior summaries of this invariant, newest first, without other invariants or pending claims', async () => {
+    const other = '0000000000000000';
+    const row = (invariantId: 'INV1' | 'INV2', summary: string, recordedAtIso: string, reasonCode: string | null = null) =>
+      finding({ invariantId, evidenceDigest: other, summary, recordedAtIso, reasonCode, action: 'DA-resume' });
+    const h = harness({
+      list: {
+        outcome: 'listed',
+        findings: [
+          row('INV1', 'older', '2026-12-02T01:00:00.000Z'),
+          row('INV1', 'second', '2026-12-02T03:00:00.000Z'),
+          row('INV2', 'other invariant', '2026-12-02T10:00:00.000Z'),
+          row('INV1', 'pending claim', '2026-12-02T10:30:00.000Z', 'diagnosis-pending'),
+          row('INV1', 'newest', '2026-12-02T09:00:00.000Z'),
+          row('INV1', 'third', '2026-12-02T02:00:00.000Z'),
+        ],
+      },
+    });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.bundles[0]).toMatchObject({ priorFindings: ['newest', 'second', 'third'] });
+  });
+
+  it('sends no second notice for an unchanged none repeat, but notifies a changed bucket, a non-none action or a prior non-none', async () => {
+    const old = '2026-12-02T04:00:00.000Z';
+    const unknownNone = { category: 'unknown', confidence: 0.5, action: 'none', summary: 'Nothing to act on.' };
+    const priorNone = [finding({ recordedAtIso: old })];
+    const repeat = harness({ notifier: 'ok', answer: { outcome: 'answered', answer: unknownNone }, list: { outcome: 'listed', findings: priorNone } });
+    await repeat.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
+    expect(repeat.appended.at(-1)).toMatchObject({ action: 'none', escalated: false });
+    expect(repeat.calls).not.toContain('notify');
+    expect(repeat.calls).toContain('attention');
+
+    const changedBucket = harness({ notifier: 'ok', answer: { outcome: 'answered', answer: unknownNone }, list: { outcome: 'listed', findings: priorNone } });
+    await changedBucket.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['767 runs gating'])]));
+    expect(changedBucket.calls).toContain('notify');
+
+    const nonNone = harness({ notifier: 'ok', list: { outcome: 'listed', findings: priorNone } });
+    await nonNone.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
+    expect(nonNone.calls).toContain('notify');
+
+    const priorAction = harness({
+      notifier: 'ok',
+      answer: { outcome: 'answered', answer: unknownNone },
+      list: { outcome: 'listed', findings: [finding({ recordedAtIso: old, action: 'DA-resume' })] },
+    });
+    await priorAction.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
+    expect(priorAction.calls).toContain('notify');
   });
 });
 
