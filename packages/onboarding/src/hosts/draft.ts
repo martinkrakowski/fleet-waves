@@ -289,6 +289,84 @@ function copyCapabilityDeclaration(
   } as RunnerCapabilityDeclaration;
 }
 
+/** Tunnel-offset range a runner may declare; the loader enforces the same bounds. */
+function isValidTunnelOffset(value: unknown): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_TUNNEL_OFFSET
+  );
+}
+
+/**
+ * Validate the runner's `optional` field through the own-accessor guard: an
+ * accessor is refused as a plain-data error, a non-boolean as a type error,
+ * and a valid boolean is returned for the `common` block.
+ */
+function validateRunnerOptional(
+  input: unknown,
+  optional: unknown,
+  path: string,
+  errors: string[],
+): boolean | undefined {
+  if (isOwnAccessor(input as object, 'optional')) {
+    errors.push(`${path}.optional: must be a plain data property`);
+    return undefined;
+  }
+  if (optional !== undefined && typeof optional !== 'boolean') {
+    errors.push(`${path}.optional: must be a boolean`);
+    return undefined;
+  }
+  return typeof optional === 'boolean' ? optional : undefined;
+}
+
+/**
+ * Accept only an absolute auth-file path; anything else supplied is recorded
+ * and read as absent.
+ */
+function readAbsoluteAuthFile(
+  rawAuthFile: unknown,
+  path: string,
+  errors: string[],
+): string | undefined {
+  const authFile =
+    typeof rawAuthFile === 'string' && isAbsolute(rawAuthFile)
+      ? rawAuthFile
+      : undefined;
+  if (rawAuthFile !== undefined && authFile === undefined) {
+    errors.push(`${path}.authFile: must be an absolute path`);
+  }
+  return authFile;
+}
+
+/**
+ * The runner fields both kinds share, assembled in the exact key order the
+ * v2 writer emits; a field absent from the draft is absent from the block.
+ */
+function buildCommonRunnerFields(
+  fields: Record<string, unknown>,
+  port: unknown,
+  tunnelOffset: unknown,
+  authFile: string | undefined,
+  capabilities: RunnerCapabilityDeclaration | undefined,
+  optional: boolean | undefined,
+) {
+  return {
+    port: port as number,
+    ...(tunnelOffset !== undefined ? { tunnelOffset: tunnelOffset as number } : {}),
+    ...(authFile !== undefined ? { authFile } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(fields.maxLanes !== undefined
+      ? { maxLanes: fields.maxLanes as number }
+      : {}),
+    ...(fields.gateSlot !== undefined
+      ? { gateSlot: fields.gateSlot as GateSlotSection }
+      : {}),
+    ...(optional !== undefined ? { optional } : {}),
+  };
+}
+
 /**
  * Build the `runner` block in the key order the v2 writer emits, or record
  * why it cannot be built. The `agy` fields appear only on an agy runner, so
@@ -310,31 +388,13 @@ function buildHostRunner(
     errors.push(`${path}.port: must be an integer 1..65535`);
   }
   const tunnelOffset = fields.tunnelOffset;
-  if (
-    tunnelOffset !== undefined &&
-    (typeof tunnelOffset !== 'number' ||
-      !Number.isInteger(tunnelOffset) ||
-      tunnelOffset < 0 ||
-      tunnelOffset > MAX_TUNNEL_OFFSET)
-  ) {
+  if (tunnelOffset !== undefined && !isValidTunnelOffset(tunnelOffset)) {
     errors.push(
       `${path}.tunnelOffset: must be an integer from 0 to ${MAX_TUNNEL_OFFSET}`,
     );
   }
-  const optional = fields.optional;
-  if (isOwnAccessor(input as object, 'optional')) {
-    errors.push(`${path}.optional: must be a plain data property`);
-  } else if (optional !== undefined && typeof optional !== 'boolean') {
-    errors.push(`${path}.optional: must be a boolean`);
-  }
-  const rawAuthFile = fields.authFile;
-  const authFile =
-    typeof rawAuthFile === 'string' && isAbsolute(rawAuthFile)
-      ? rawAuthFile
-      : undefined;
-  if (rawAuthFile !== undefined && authFile === undefined) {
-    errors.push(`${path}.authFile: must be an absolute path`);
-  }
+  const optional = validateRunnerOptional(input, fields.optional, path, errors);
+  const authFile = readAbsoluteAuthFile(fields.authFile, path, errors);
   const capabilities =
     fields.capabilities === undefined
       ? undefined
@@ -343,19 +403,14 @@ function buildHostRunner(
           `${path}.capabilities`,
           errors,
         );
-  const common = {
-    port: port as number,
-    ...(tunnelOffset !== undefined ? { tunnelOffset: tunnelOffset as number } : {}),
-    ...(authFile !== undefined ? { authFile } : {}),
-    ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(fields.maxLanes !== undefined
-      ? { maxLanes: fields.maxLanes as number }
-      : {}),
-    ...(fields.gateSlot !== undefined
-      ? { gateSlot: fields.gateSlot as GateSlotSection }
-      : {}),
-    ...(typeof optional === 'boolean' ? { optional } : {}),
-  };
+  const common = buildCommonRunnerFields(
+    fields,
+    port,
+    tunnelOffset,
+    authFile,
+    capabilities,
+    optional,
+  );
   if (fields.kind === 'agy') {
     return {
       kind: 'agy',
@@ -472,6 +527,186 @@ export function screenHostName(name: string): string {
 }
 
 /**
+ * True when `value` is an alias the loader's safe-host rule accepts within the
+ * draft's own length bound.
+ */
+function isValidSshAlias(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    isSafeSshHost(value) &&
+    value.length <= MAX_ALIAS_LENGTH
+  );
+}
+
+/**
+ * The transport and its alias coherence: `ssh` requires a safe alias, `local`
+ * forbids one. The alias value never appears in a message.
+ */
+function validateTransportAndAlias(
+  fields: Record<string, unknown>,
+  path: string,
+  errors: string[],
+): void {
+  const transport = fields.transport;
+  if (transport !== 'ssh' && transport !== 'local') {
+    errors.push(`${path}.transport: must be "local" or "ssh"`);
+  }
+  const sshAlias = fields.sshAlias;
+  if (transport === 'ssh') {
+    if (sshAlias === undefined) {
+      errors.push(`${path}.sshAlias: required when transport is "ssh"`);
+    } else if (!isValidSshAlias(sshAlias)) {
+      errors.push(
+        `${path}.sshAlias: must match ^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$ and must not start with "-", so it can never be read as an ssh option`,
+      );
+    }
+  } else if (sshAlias !== undefined) {
+    errors.push(`${path}.sshAlias: must be absent when transport is "local"`);
+  }
+}
+
+/**
+ * One absolute-path field: `worktreeRoot` is required, `tmpDir` optional, and
+ * an accepted value is at most `MAX_PATH_LENGTH` characters.
+ */
+function validateHostPath(
+  value: unknown,
+  fieldPath: string,
+  required: boolean,
+  errors: string[],
+): void {
+  if (!required && value === undefined) {
+    return;
+  }
+  if (typeof value !== 'string' || !isAbsolute(value)) {
+    errors.push(`${fieldPath}: must be an absolute path`);
+  } else if (value.length > MAX_PATH_LENGTH) {
+    errors.push(`${fieldPath}: must be at most ${MAX_PATH_LENGTH} characters`);
+  }
+}
+
+/**
+ * The roles array: dense, bounded, and every element a known host role read
+ * through the own-data guard. The roles that pass are returned in order.
+ */
+function validateHostRoles(
+  rolesField: unknown,
+  path: string,
+  errors: string[],
+): HostRole[] {
+  const validRoles: HostRole[] = [];
+  if (!Array.isArray(rolesField)) {
+    errors.push(`${path}.roles: must be an array of host roles`);
+    return validRoles;
+  }
+  if (rolesField.length === 0) {
+    errors.push(`${path}.roles: at least one role is required`);
+  }
+  if (rolesField.length > MAX_ROLES) {
+    errors.push(`${path}.roles: must hold at most ${MAX_ROLES} roles`);
+  }
+  for (let index = 0; index < rolesField.length; index += 1) {
+    if (!Object.hasOwn(rolesField, index)) {
+      // A sparse array is refused: a hole would draft a silent undefined role.
+      errors.push(
+        `${path}.roles[${index}]: must be a dense array of known host roles`,
+      );
+      continue;
+    }
+    const role = ownDataValue(rolesField, String(index));
+    if (typeof role !== 'string' || !HOST_ROLES.includes(role as HostRole)) {
+      errors.push(`${path}.roles[${index}]: must be a known host role`);
+      continue;
+    }
+    validRoles.push(role as HostRole);
+  }
+  return validRoles;
+}
+
+/**
+ * The optional container name: non-empty, untrimmed-free, length-bounded and
+ * lowercase by the container pattern. Absent means nothing to check.
+ */
+function validateContainerName(
+  container: unknown,
+  path: string,
+  errors: string[],
+): void {
+  if (container === undefined) {
+    return;
+  }
+  if (
+    typeof container !== 'string' ||
+    container === '' ||
+    container !== container.trim()
+  ) {
+    errors.push(
+      `${path}.container: must be a non-empty lowercase container name without leading or trailing whitespace`,
+    );
+  } else if (container.length > MAX_CONTAINER_NAME_LENGTH) {
+    errors.push(
+      `${path}.container: must be at most ${MAX_CONTAINER_NAME_LENGTH} characters`,
+    );
+  } else if (!CONTAINER_NAME_PATTERN.test(container)) {
+    errors.push(
+      `${path}.container: must be a lowercase container name matching ^[a-z0-9][a-z0-9-]*$`,
+    );
+  }
+}
+
+/**
+ * The optional role-alias map: plain data, `ssh`-only, bounded in count, with
+ * every key a held role and every value a safe ssh host. The guarded map is
+ * returned for the drafted host, or `undefined` when it is absent or refused.
+ */
+function validateRoleAliases(
+  roleAliasesField: unknown,
+  transport: unknown,
+  validRoles: readonly HostRole[],
+  path: string,
+  errors: string[],
+): Record<string, unknown> | undefined {
+  const aliases = copyOwnData(roleAliasesField);
+  if (roleAliasesField !== undefined && aliases === undefined) {
+    errors.push(
+      `${path}.roleAliases: must be an object mapping held roles to safe ssh hosts`,
+    );
+    return undefined;
+  }
+  if (aliases === undefined) {
+    return undefined;
+  }
+  if (transport !== 'ssh') {
+    errors.push(
+      `${path}.roleAliases: must be absent when transport is "local"`,
+    );
+  }
+  const aliasKeys = Object.keys(aliases);
+  if (aliasKeys.length > MAX_ROLE_ALIASES) {
+    errors.push(
+      `${path}.roleAliases: must hold at most ${MAX_ROLE_ALIASES} role aliases`,
+    );
+  }
+  for (const key of aliasKeys) {
+    if (!HOST_ROLES.includes(key as HostRole)) {
+      errors.push(`${path}.roleAliases: every key must be a known host role`);
+      continue;
+    }
+    if (!validRoles.includes(key as HostRole)) {
+      errors.push(`${path}.roleAliases.${key}: the host does not hold that role`);
+      continue;
+    }
+    const alias = aliases[key];
+    if (typeof alias !== 'string' || !isSafeSshHost(alias)) {
+      errors.push(
+        `${path}.roleAliases: every value must match the loader's safe ssh host rule`,
+      );
+    }
+  }
+  return aliases;
+}
+
+/**
  * The one field validator: `draftHost` runs it on the operator's input and
  * `applyHostDraft` runs it again on the candidate host before `ok: true`, so
  * a hand-built draft cannot carry a field the loader would refuse.
@@ -483,132 +718,22 @@ function validateHostFields(
   const path = hostPath(name);
   const errors: string[] = [];
 
-  const transport = fields.transport;
-  if (transport !== 'ssh' && transport !== 'local') {
-    errors.push(`${path}.transport: must be "local" or "ssh"`);
-  }
+  validateTransportAndAlias(fields, path, errors);
 
-  const sshAlias = fields.sshAlias;
-  if (transport === 'ssh') {
-    if (sshAlias === undefined) {
-      errors.push(`${path}.sshAlias: required when transport is "ssh"`);
-    } else if (
-      typeof sshAlias !== 'string' ||
-      !isSafeSshHost(sshAlias) ||
-      sshAlias.length > MAX_ALIAS_LENGTH
-    ) {
-      // The value never appears in the message: an alias is operator input.
-      errors.push(
-        `${path}.sshAlias: must match ^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$ and must not start with "-", so it can never be read as an ssh option`,
-      );
-    }
-  } else if (sshAlias !== undefined) {
-    errors.push(`${path}.sshAlias: must be absent when transport is "local"`);
-  }
+  validateHostPath(fields.worktreeRoot, `${path}.worktreeRoot`, true, errors);
+  validateHostPath(fields.tmpDir, `${path}.tmpDir`, false, errors);
 
-  const worktreeRoot = fields.worktreeRoot;
-  if (typeof worktreeRoot !== 'string' || !isAbsolute(worktreeRoot)) {
-    errors.push(`${path}.worktreeRoot: must be an absolute path`);
-  } else if (worktreeRoot.length > MAX_PATH_LENGTH) {
-    errors.push(
-      `${path}.worktreeRoot: must be at most ${MAX_PATH_LENGTH} characters`,
-    );
-  }
-  const tmpDir = fields.tmpDir;
-  if (tmpDir !== undefined) {
-    if (typeof tmpDir !== 'string' || !isAbsolute(tmpDir)) {
-      errors.push(`${path}.tmpDir: must be an absolute path`);
-    } else if (tmpDir.length > MAX_PATH_LENGTH) {
-      errors.push(
-        `${path}.tmpDir: must be at most ${MAX_PATH_LENGTH} characters`,
-      );
-    }
-  }
+  const validRoles = validateHostRoles(fields.roles, path, errors);
 
-  const rolesField = fields.roles;
-  const validRoles: HostRole[] = [];
-  if (!Array.isArray(rolesField)) {
-    errors.push(`${path}.roles: must be an array of host roles`);
-  } else {
-    if (rolesField.length === 0) {
-      errors.push(`${path}.roles: at least one role is required`);
-    }
-    if (rolesField.length > MAX_ROLES) {
-      errors.push(`${path}.roles: must hold at most ${MAX_ROLES} roles`);
-    }
-    for (let index = 0; index < rolesField.length; index += 1) {
-      if (!Object.hasOwn(rolesField, index)) {
-        // A sparse array is refused: a hole would draft a silent undefined role.
-        errors.push(
-          `${path}.roles[${index}]: must be a dense array of known host roles`,
-        );
-        continue;
-      }
-      const role = ownDataValue(rolesField, String(index));
-      if (typeof role !== 'string' || !HOST_ROLES.includes(role as HostRole)) {
-        errors.push(`${path}.roles[${index}]: must be a known host role`);
-        continue;
-      }
-      validRoles.push(role as HostRole);
-    }
-  }
+  validateContainerName(fields.container, path, errors);
 
-  const container = fields.container;
-  if (container !== undefined) {
-    if (
-      typeof container !== 'string' ||
-      container === '' ||
-      container !== container.trim()
-    ) {
-      errors.push(
-        `${path}.container: must be a non-empty lowercase container name without leading or trailing whitespace`,
-      );
-    } else if (container.length > MAX_CONTAINER_NAME_LENGTH) {
-      errors.push(
-        `${path}.container: must be at most ${MAX_CONTAINER_NAME_LENGTH} characters`,
-      );
-    } else if (!CONTAINER_NAME_PATTERN.test(container)) {
-      errors.push(
-        `${path}.container: must be a lowercase container name matching ^[a-z0-9][a-z0-9-]*$`,
-      );
-    }
-  }
-
-  const roleAliasesField = fields.roleAliases;
-  const aliases = copyOwnData(roleAliasesField);
-  if (roleAliasesField !== undefined && aliases === undefined) {
-    errors.push(
-      `${path}.roleAliases: must be an object mapping held roles to safe ssh hosts`,
-    );
-  } else if (aliases !== undefined) {
-    if (transport !== 'ssh') {
-      errors.push(
-        `${path}.roleAliases: must be absent when transport is "local"`,
-      );
-    }
-    const aliasKeys = Object.keys(aliases);
-    if (aliasKeys.length > MAX_ROLE_ALIASES) {
-      errors.push(
-        `${path}.roleAliases: must hold at most ${MAX_ROLE_ALIASES} role aliases`,
-      );
-    }
-    for (const key of aliasKeys) {
-      if (!HOST_ROLES.includes(key as HostRole)) {
-        errors.push(`${path}.roleAliases: every key must be a known host role`);
-        continue;
-      }
-      if (!validRoles.includes(key as HostRole)) {
-        errors.push(`${path}.roleAliases.${key}: the host does not hold that role`);
-        continue;
-      }
-      const alias = aliases[key];
-      if (typeof alias !== 'string' || !isSafeSshHost(alias)) {
-        errors.push(
-          `${path}.roleAliases: every value must match the loader's safe ssh host rule`,
-        );
-      }
-    }
-  }
+  const aliases = validateRoleAliases(
+    fields.roleAliases,
+    fields.transport,
+    validRoles,
+    path,
+    errors,
+  );
 
   const runner =
     fields.runner === undefined
@@ -620,14 +745,18 @@ function validateHostFields(
   }
 
   const host: HostSection = {
-    transport: transport as HostTransport,
-    ...(transport === 'ssh' ? { sshAlias: sshAlias as string } : {}),
-    ...(container !== undefined ? { container: container as string } : {}),
+    transport: fields.transport as HostTransport,
+    ...(fields.transport === 'ssh'
+      ? { sshAlias: fields.sshAlias as string }
+      : {}),
+    ...(fields.container !== undefined
+      ? { container: fields.container as string }
+      : {}),
     ...(aliases !== undefined
       ? { roleAliases: aliases as Partial<Record<HostRole, string>> }
       : {}),
-    worktreeRoot: worktreeRoot as string,
-    ...(tmpDir !== undefined ? { tmpDir: tmpDir as string } : {}),
+    worktreeRoot: fields.worktreeRoot as string,
+    ...(fields.tmpDir !== undefined ? { tmpDir: fields.tmpDir as string } : {}),
     roles: [...validRoles],
     ...(runner !== undefined ? { runner } : {}),
   };
@@ -712,6 +841,85 @@ export type ApplyHostDraftMode = 'add' | 'edit';
  * `roleAliases: null`, arrays, primitives, non-plain prototypes or throwing
  * getters yields `undefined` and never throws.
  */
+/**
+ * The alias map the merged host carries when the draft omits one: the draft's
+ * own map wins as supplied; otherwise the inherited map survives only while
+ * the drafted host is an ssh host, pruned to the roles the draft still holds.
+ */
+function pruneInheritedRoleAliases(
+  guardedAliases: Record<string, unknown> | undefined,
+  drafted: HostSection,
+): Partial<Record<HostRole, string>> | undefined {
+  if (drafted.roleAliases !== undefined) {
+    // The draft's own alias map wins as supplied.
+    return drafted.roleAliases;
+  }
+  if (guardedAliases === undefined || drafted.transport !== 'ssh') {
+    return undefined;
+  }
+  const pruned: Partial<Record<HostRole, string>> = {};
+  const draftedRoles = drafted.roles;
+  const draftedRolesLength =
+    Array.isArray(draftedRoles)
+      ? (ownDataValue(draftedRoles, 'length') as number | undefined)
+      : undefined;
+  if (typeof draftedRolesLength !== 'number') {
+    return undefined;
+  }
+  for (let index = 0; index < draftedRolesLength; index += 1) {
+    const role = ownDataValue(draftedRoles as unknown as object, String(index));
+    if (typeof role !== 'string') {
+      continue;
+    }
+    const alias = guardedAliases[role];
+    if (typeof alias === 'string') {
+      copyOwnDataProperty(pruned as Record<string, unknown>, role, alias);
+    }
+  }
+  return Object.keys(pruned).length > 0 ? pruned : undefined;
+}
+
+/**
+ * The runner the merged host carries: the draft's runner wins, with
+ * drafted-precedence on `tunnelOffset` and `optional` — a field the draft
+ * omits keeps the existing runner's value. `undefined` when the draft has no
+ * runner or no override applies, so the merged host carries none.
+ */
+function mergeRunnerSection(
+  draftedRunner: HostSection['runner'],
+  guardedDraftedRunner: Record<string, unknown> | undefined,
+  guardedExistingRunner: Record<string, unknown> | undefined,
+): HostSection['runner'] | undefined {
+  if (draftedRunner === undefined) {
+    return undefined;
+  }
+  const tunnelOffset =
+    guardedDraftedRunner === undefined
+      ? undefined
+      : readGuardedNumber(ownDataValue(guardedDraftedRunner, 'tunnelOffset')) ??
+        (guardedExistingRunner === undefined
+          ? undefined
+          : readGuardedNumber(
+              ownDataValue(guardedExistingRunner, 'tunnelOffset'),
+            ));
+  // A drafted runner that omits `optional` keeps the existing boolean.
+  const optional =
+    (guardedDraftedRunner === undefined
+      ? undefined
+      : readGuardedBoolean(ownDataValue(guardedDraftedRunner, 'optional'))) ??
+    (guardedExistingRunner === undefined
+      ? undefined
+      : readGuardedBoolean(ownDataValue(guardedExistingRunner, 'optional')));
+  if (tunnelOffset === undefined && optional === undefined) {
+    return undefined;
+  }
+  return {
+    ...(guardedDraftedRunner ?? {}),
+    ...(tunnelOffset !== undefined ? { tunnelOffset } : {}),
+    ...(optional !== undefined ? { optional } : {}),
+  } as HostSection['runner'];
+}
+
 function mergeDraftedHost(
   existing: HostSection,
   drafted: HostSection,
@@ -725,10 +933,6 @@ function mergeDraftedHost(
     guardedExisting === undefined
       ? undefined
       : copyOwnData(ownDataValue(guardedExisting, 'runner'));
-  const guardedTunnelOffset =
-    guardedRunner === undefined
-      ? undefined
-      : ownDataValue(guardedRunner, 'tunnelOffset');
   const guardedAliases =
     guardedExisting === undefined
       ? undefined
@@ -741,65 +945,20 @@ function mergeDraftedHost(
     drafted.runner === undefined
       ? undefined
       : copyOwnData(drafted.runner);
-  const draftedTunnelOffset =
-    guardedDraftedRunner === undefined
-      ? undefined
-      : ownDataValue(guardedDraftedRunner, 'tunnelOffset');
 
   const container = drafted.container ?? readGuardedString(guardedContainer);
-  const tunnelOffset = draftedTunnelOffset ?? readGuardedNumber(guardedTunnelOffset);
-  // A drafted runner that omits `optional` keeps the existing boolean.
-  const draftedOptional =
-    guardedDraftedRunner === undefined
-      ? undefined
-      : readGuardedBoolean(ownDataValue(guardedDraftedRunner, 'optional'));
-  const optional =
-    draftedOptional ??
-    (guardedRunner === undefined
-      ? undefined
-      : readGuardedBoolean(ownDataValue(guardedRunner, 'optional')));
-
-  let roleAliases: Partial<Record<HostRole, string>> | undefined;
-  if (drafted.roleAliases !== undefined) {
-    // The draft's own alias map wins as supplied.
-    roleAliases = drafted.roleAliases;
-  } else if (guardedAliases !== undefined && drafted.transport === 'ssh') {
-    const pruned: Partial<Record<HostRole, string>> = {};
-    const draftedRoles = drafted.roles;
-    const draftedRolesLength =
-      Array.isArray(draftedRoles)
-        ? (ownDataValue(draftedRoles, 'length') as number | undefined)
-        : undefined;
-    if (typeof draftedRolesLength === 'number') {
-      for (let index = 0; index < draftedRolesLength; index += 1) {
-        const role = ownDataValue(draftedRoles as unknown as object, String(index));
-        if (typeof role !== 'string') {
-          continue;
-        }
-        const alias = guardedAliases[role];
-        if (typeof alias === 'string') {
-          copyOwnDataProperty(pruned as Record<string, unknown>, role, alias);
-        }
-      }
-    }
-    if (Object.keys(pruned).length > 0) {
-      roleAliases = pruned;
-    }
-  }
+  const roleAliases = pruneInheritedRoleAliases(guardedAliases, drafted);
+  const runner = mergeRunnerSection(
+    drafted.runner,
+    guardedDraftedRunner,
+    guardedRunner,
+  );
 
   return {
     ...drafted,
     ...(container !== undefined ? { container } : {}),
     ...(roleAliases !== undefined ? { roleAliases } : {}),
-    ...(drafted.runner !== undefined && (tunnelOffset !== undefined || optional !== undefined)
-      ? {
-          runner: {
-            ...(guardedDraftedRunner ?? {}),
-            ...(tunnelOffset !== undefined ? { tunnelOffset } : {}),
-            ...(optional !== undefined ? { optional } : {}),
-          } as HostSection['runner'],
-        }
-      : {}),
+    ...(runner !== undefined ? { runner } : {}),
   };
 }
 
@@ -922,6 +1081,84 @@ export type PlanHostRenameResult =
   | { readonly ok: false; readonly reason: PlanHostRenameReason };
 
 /**
+ * The argument-only refusals of a rename, in their exact precedence: wrong
+ * types, an over-long name, the same name, a secret-shaped new name, and a
+ * new name the host-name rule refuses. `undefined` means the arguments are
+ * checkable further.
+ */
+function validateRenameArguments(
+  oldName: string,
+  newName: string,
+): PlanHostRenameReason | undefined {
+  if (typeof oldName !== 'string' || typeof newName !== 'string') {
+    return 'not-object';
+  }
+  if (
+    oldName.length > MAX_HOST_NAME_ARGUMENT_LENGTH ||
+    newName.length > MAX_HOST_NAME_ARGUMENT_LENGTH
+  ) {
+    return 'name-too-long';
+  }
+  if (oldName === newName) {
+    return 'same-name';
+  }
+  if (hostNameHasSecretShape(newName)) {
+    return 'secret-new-name';
+  }
+  if (!isValidHostName(newName)) {
+    return 'invalid-new-name';
+  }
+  return undefined;
+}
+
+/**
+ * True when any own property of `record` is an accessor. The getter is never
+ * run; a descriptor that cannot be read counts as unreadable for the caller.
+ */
+function hasOwnAccessorProperty(record: Record<string, unknown>): boolean {
+  for (const key of Object.keys(record)) {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (
+      descriptor !== undefined &&
+      (descriptor.get !== undefined || descriptor.set !== undefined)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A null-prototype copy of every own data property of `source` except
+ * `excludedKey`, copied by descriptor. `undefined` when any property is
+ * missing its descriptor or carries an accessor, so the caller refuses the
+ * record instead of copying it partially.
+ */
+function copyOwnDataExcluding(
+  source: Record<string, unknown>,
+  excludedKey: string,
+): Record<string, unknown> | undefined {
+  const target: Record<string, unknown> = Object.create(
+    null,
+  ) as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (key === excludedKey) {
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (
+      descriptor === undefined ||
+      descriptor.get !== undefined ||
+      descriptor.set !== undefined
+    ) {
+      return undefined;
+    }
+    copyOwnDataProperty(target, key, descriptor.value);
+  }
+  return target;
+}
+
+/**
  * Plan one host-key rename: a new v2 root with the old entry moved to the new
  * key, unchanged, and every other own data property copied by descriptor. It
  * never mutates the input and never walks a host entry. Accessors on the root
@@ -932,36 +1169,16 @@ export function planHostRename(
   oldName: string,
   newName: string,
 ): PlanHostRenameResult {
-  if (typeof oldName !== 'string' || typeof newName !== 'string') {
-    return { ok: false, reason: 'not-object' };
-  }
-  if (
-    oldName.length > MAX_HOST_NAME_ARGUMENT_LENGTH ||
-    newName.length > MAX_HOST_NAME_ARGUMENT_LENGTH
-  ) {
-    return { ok: false, reason: 'name-too-long' };
-  }
-  if (oldName === newName) {
-    return { ok: false, reason: 'same-name' };
-  }
-  if (hostNameHasSecretShape(newName)) {
-    return { ok: false, reason: 'secret-new-name' };
-  }
-  if (!isValidHostName(newName)) {
-    return { ok: false, reason: 'invalid-new-name' };
+  const argumentReason = validateRenameArguments(oldName, newName);
+  if (argumentReason !== undefined) {
+    return { ok: false, reason: argumentReason };
   }
   if (!isPlainRecord(value)) {
     return { ok: false, reason: 'not-object' };
   }
   const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-    if (
-      descriptor !== undefined &&
-      (descriptor.get !== undefined || descriptor.set !== undefined)
-    ) {
-      return { ok: false, reason: 'unreadable' };
-    }
+  if (hasOwnAccessorProperty(record)) {
+    return { ok: false, reason: 'unreadable' };
   }
   if (record.schemaVersion !== 2) {
     return { ok: false, reason: 'not-v2' };
@@ -988,39 +1205,14 @@ export function planHostRename(
   ) {
     return { ok: false, reason: 'unreadable' };
   }
-  const newHosts: Record<string, unknown> = Object.create(
-    null,
-  ) as Record<string, unknown>;
-  for (const key of Object.keys(hostsRecord)) {
-    const descriptor = Object.getOwnPropertyDescriptor(hostsRecord, key);
-    if (
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined
-    ) {
-      return { ok: false, reason: 'unreadable' };
-    }
-    if (key !== oldName) {
-      copyOwnDataProperty(newHosts, key, descriptor.value);
-    }
+  const newHosts = copyOwnDataExcluding(hostsRecord, oldName);
+  if (newHosts === undefined) {
+    return { ok: false, reason: 'unreadable' };
   }
   copyOwnDataProperty(newHosts, newName, oldEntryDescriptor.value);
-  const newRoot: Record<string, unknown> = Object.create(
-    null,
-  ) as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (key === 'hosts') {
-      continue;
-    }
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-    if (
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined
-    ) {
-      return { ok: false, reason: 'unreadable' };
-    }
-    copyOwnDataProperty(newRoot, key, descriptor.value);
+  const newRoot = copyOwnDataExcluding(record, 'hosts');
+  if (newRoot === undefined) {
+    return { ok: false, reason: 'unreadable' };
   }
   newRoot.hosts = newHosts;
   return { ok: true, candidate: newRoot as HostDraftCandidate };
