@@ -412,15 +412,16 @@ describe('file store faults', () => {
   });
 
   it('lets a record that is already publishing finish and report its own result', async () => {
-    // The deadline must outlast the work before publishing (mkdir, temp write) even on a loaded CI runner, and the
-    // publish delay must outlast the deadline by a wide margin; 20 ms before publish refused intermittently (F131).
-    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, deadlineMs: 250 });
+    // The deadline is 2000 ms so the work before publishing (mkdir, temp write) survives event-loop stalls during full
+    // parallel gate runs; the publish delay is 2500 ms so the deadline still fires well before link completes. A 250 ms
+    // deadline refused intermittently under load (F131).
+    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, deadlineMs: 2000 });
     const fsMod = await import('node:fs');
     const original = fsMod.promises.link;
     let publishing = false;
     const spy = vi.spyOn(fsMod.promises, 'link').mockImplementation(async (a, b) => {
       publishing = true;
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => setTimeout(resolve, 2500));
       return original(a, b);
     });
     try {
