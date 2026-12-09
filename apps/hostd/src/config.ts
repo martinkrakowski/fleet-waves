@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 const MAX_WORKTREE_ROOTS = 64;
@@ -38,7 +38,43 @@ function readWorktreeRoots(value: unknown): readonly string[] | undefined {
   return roots;
 }
 
-function parseConfig(value: unknown, stateDir: string): ConfigLoadResult {
+async function realPathOfExistingAncestor(target: string): Promise<string> {
+  let current = target;
+  const suffix: string[] = [];
+  for (;;) {
+    try {
+      const resolved = await realpath(current);
+      return suffix.length === 0 ? resolved : path.join(resolved, ...suffix.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return current;
+      suffix.push(path.relative(parent, current));
+      current = parent;
+    }
+  }
+}
+
+async function containmentAllows(stateDir: string, auditLogPath: string, worktreeRoots: readonly string[]): Promise<boolean> {
+  let realStateDir: string;
+  let realAuditLogPath: string;
+  let realRoots: readonly string[];
+  try {
+    [realStateDir, realAuditLogPath, realRoots] = await Promise.all([
+      realPathOfExistingAncestor(stateDir),
+      realPathOfExistingAncestor(auditLogPath),
+      Promise.all(worktreeRoots.map((root) => realPathOfExistingAncestor(root))),
+    ]);
+  } catch {
+    return false;
+  }
+  return (
+    isWithin(realStateDir, realAuditLogPath) &&
+    realAuditLogPath !== realStateDir &&
+    !realRoots.some((root) => isWithin(root, realAuditLogPath))
+  );
+}
+
+async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoadResult> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return MALFORMED;
   const record = value as Record<string, unknown>;
   const worktreeRoots = readWorktreeRoots(record['worktreeRoots']);
@@ -53,6 +89,12 @@ function parseConfig(value: unknown, stateDir: string): ConfigLoadResult {
 
   if (!isWithin(stateDir, auditLogPath) || auditLogPath === stateDir) return MALFORMED;
   if (worktreeRoots.some((root) => isWithin(path.resolve(root), auditLogPath))) return MALFORMED;
+
+  // Lexical containment is not enough: a symlinked path component (for
+  // example `<stateDir>/logs` pointing outside the state directory) must not
+  // let the audit sink escape. Re-check containment against the real paths
+  // after resolving symlinks in the existing ancestors.
+  if (!(await containmentAllows(stateDir, auditLogPath, worktreeRoots))) return MALFORMED;
 
   return { ok: true, config: { worktreeRoots, auditLogPath } };
 }
@@ -71,5 +113,5 @@ export async function loadConfig(configPath: string, stateDir: string): Promise<
   } catch {
     return MALFORMED;
   }
-  return parseConfig(parsed, resolvedStateDir);
+  return await parseConfig(parsed, resolvedStateDir);
 }

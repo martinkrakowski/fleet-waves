@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { encodeFrame, MAX_FRAME_BYTES, type JsonObject } from '@fleet/hostd-protocol';
@@ -258,6 +258,18 @@ describe('hostd stdio session', () => {
     await h.done;
   });
 
+  it('deeply nested invalid verb arguments are audited and answered invalid-args without overflowing', async () => {
+    let args: JsonObject = { unexpected: 1 };
+    for (let i = 0; i < 2_000; i += 1) args = { nested: args };
+    const h = harness();
+    h.send(request('deep', 'host.probe', args));
+    await h.until(() => h.responsesFor('deep').length === 1);
+    expect(h.responsesFor('deep')[0]).toEqual({ v: 1, id: 'deep', ok: false, error: { code: 'invalid-args' } });
+    expect(h.auditLines).toHaveLength(1);
+    h.input.end();
+    await h.done;
+  });
+
   it('a duplicate in-flight request id is refused without disturbing the active request', async () => {
     const { handler, calls } = blockingHandler();
     const h = harness({ handlers: new Map([['host.probe', handler]]) });
@@ -339,6 +351,19 @@ describe('hostd stdio session', () => {
       }
     }
     expect(await loadConfig(path.join(dir, 'absent.json'), stateDir)).toEqual({ ok: false, reason: 'missing' });
+  });
+
+  it('config refuses an audit log whose path escapes stateDir through a symlink', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-symlink-'));
+    const stateDir = path.join(dir, 'state');
+    await mkdir(path.join(stateDir, 'logs'), { recursive: true });
+    const outsideDir = path.join(dir, 'outside');
+    await mkdir(outsideDir, { recursive: true });
+    await symlink(outsideDir, path.join(stateDir, 'logs', 'escape'));
+    const configPath = path.join(dir, 'symlinked.json');
+    await writeFile(configPath, JSON.stringify({ worktreeRoots: ['/srv/wt'], auditLogPath: 'logs/escape/audit.jsonl' }));
+    expect(await loadConfig(configPath, stateDir)).toEqual({ ok: false, reason: 'malformed' });
   });
 
   it('an audit log write failure fails closed and refuses the request with internal', async () => {

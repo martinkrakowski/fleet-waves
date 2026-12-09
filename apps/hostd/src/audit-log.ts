@@ -20,13 +20,20 @@ export interface AuditLog {
   record(entry: AuditEntry): Promise<AuditWriteResult>;
 }
 
-function canonicalJson(value: JsonValue): string {
+const MAX_CANONICAL_DEPTH = 64;
+const DEPTH_LIMIT_MARKER = '"[depth-limit]"';
+
+function canonicalJson(value: JsonValue, depth: number = 0): string {
+  if (depth > MAX_CANONICAL_DEPTH) return DEPTH_LIMIT_MARKER;
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item: JsonValue) => canonicalJson(item)).join(',')}]`;
+  if (Array.isArray(value)) {
+    const items = value.map((item: JsonValue) => canonicalJson(item, depth + 1));
+    return `[${items.join(',')}]`;
+  }
   const record = value as JsonObject;
   const members = Object.keys(record)
     .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key] as JsonValue)}`);
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key] as JsonValue, depth + 1)}`);
   return `{${members.join(',')}}`;
 }
 
