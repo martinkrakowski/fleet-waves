@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
-import { extractFailingFile } from '../GateFailingFile.helper.js';
+import { extractFailingFile, extractFailingFiles } from '../GateFailingFile.helper.js';
 import type { EvaluateGatePredicatesRequest } from '../../../application/ports/out/GatePredicatePort.out-port.js';
 import type {
   CommandExecutorPort,
@@ -70,6 +70,108 @@ describe('extractFailingFile (PT1a)', () => {
   it('never throws on malformed inputs', () => {
     expect(extractFailingFile(undefined, null, 42, 'not-an-array')).toBeNull();
     expect(extractFailingFile({}, [], undefined)).toBeNull();
+  });
+
+  it('refuses malformed inputs even when the remaining output looks valid', () => {
+    const valid = ' FAIL  src/a.test.ts > suite > first';
+    expect(extractFailingFile(valid, undefined, WORKTREE, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, 5, WORKTREE, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, '', undefined, WORK_EXECUTION_TEST)).toBeNull();
+    expect(extractFailingFile(valid, '', WORKTREE, 'not-an-array')).toBeNull();
+    expect(extractFailingFile(valid, '', WORKTREE, null)).toBeNull();
+  });
+});
+
+describe('extractFailingFiles (GT2a)', () => {
+  it('returns every distinct screened file in first-seen order for a multi-file vitest failure', () => {
+    const output = [
+      ' FAIL  src/a.test.ts > suite > first',
+      ' FAIL  src/b.test.ts > suite > second',
+      ' ❯ src/a.test.ts:10:3',
+      ' FAIL  src/a.test.ts > suite > third',
+      ' FAIL  src/c.test.ts > suite > fourth',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, WORK_EXECUTION_TEST)).toEqual([
+      'packages/work-execution/src/a.test.ts',
+      'packages/work-execution/src/b.test.ts',
+      'packages/work-execution/src/c.test.ts',
+    ]);
+  });
+
+  it('keeps output order across pattern kinds so the first file is the first one named', () => {
+    const output = [
+      ' ❯ src/frame.test.ts:4:2',
+      ' FAIL  src/later.test.ts > suite > second',
+      ' ❯ src/frame.test.ts:9:1',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, WORK_EXECUTION_TEST)).toEqual([
+      'packages/work-execution/src/frame.test.ts',
+      'packages/work-execution/src/later.test.ts',
+    ]);
+    expect(extractFailingFile(output, '', WORKTREE, WORK_EXECUTION_TEST)).toBe(
+      'packages/work-execution/src/frame.test.ts',
+    );
+  });
+
+  it('returns every distinct screened file for a multi-file tsc failure', () => {
+    const output = [
+      'apps/cli/src/x.ts(1,2): error TS2322: first',
+      'apps/cli/src/y.ts(3,4): error TS2345: second',
+      'apps/cli/src/x.ts(5,6): error TS2322: repeated',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, ['yarn', 'typecheck'])).toEqual([
+      'apps/cli/src/x.ts',
+      'apps/cli/src/y.ts',
+    ]);
+  });
+
+  it('returns every distinct screened file for a multi-file eslint failure', () => {
+    const output = [
+      `${WORKTREE}/packages/shared/src/index.ts`,
+      '  12:3  error  Unexpected any  @typescript-eslint/no-explicit-any',
+      'packages/shared/src/other.ts',
+      '  4:1  error  Missing semicolon  semi',
+      'packages/shared/src/index.ts',
+      '  30:9  warning  Unused variable  no-unused-vars',
+    ].join('\n');
+    expect(extractFailingFiles('', output, WORKTREE, ['yarn', 'lint'])).toEqual([
+      'packages/shared/src/index.ts',
+      'packages/shared/src/other.ts',
+    ]);
+  });
+
+  it('returns an empty array without throwing on malformed inputs', () => {
+    expect(extractFailingFiles(undefined, null, 42, 'not-an-array')).toEqual([]);
+    expect(extractFailingFiles({}, [], undefined)).toEqual([]);
+    const hostileArgv = new Proxy([], {
+      get() {
+        throw new Error('hostile argv must be ignored, never thrown');
+      },
+    });
+    expect(extractFailingFiles(' FAIL  src/a.test.ts > a', '', WORKTREE, hostileArgv)).toEqual([]);
+  });
+
+  it('refuses malformed inputs even when the remaining output looks valid', () => {
+    const valid = ' FAIL  src/a.test.ts > suite > first';
+    expect(extractFailingFiles(valid, undefined, WORKTREE, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, 5, WORKTREE, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, '', undefined, WORK_EXECUTION_TEST)).toEqual([]);
+    expect(extractFailingFiles(valid, '', WORKTREE, 'not-an-array')).toEqual([]);
+    expect(extractFailingFiles(valid, '', WORKTREE, null)).toEqual([]);
+  });
+
+  it('skips refused and secret-shaped candidates and returns empty when none pass', () => {
+    const secretShaped = 'ghp' + '_' + 'a'.repeat(36) + '.test.ts';
+    const refused = [
+      ` FAIL  /home/someone/elsewhere.test.ts > a`,
+      ' FAIL  ../../outside/src/x.test.ts > a',
+      ` FAIL  packages/shared/src/${secretShaped} > b`,
+    ].join('\n');
+    expect(extractFailingFiles(refused, '', WORKTREE, ['yarn', 'test'])).toEqual([]);
+    expect(extractFailingFile(refused, '', WORKTREE, ['yarn', 'test'])).toBeNull();
+
+    const mixed = [` FAIL  packages/shared/src/${secretShaped} > b`, ' FAIL  packages/shared/src/ok.test.ts > c'].join('\n');
+    expect(extractFailingFiles(mixed, '', WORKTREE, ['yarn', 'test'])).toEqual(['packages/shared/src/ok.test.ts']);
   });
 });
 
@@ -147,9 +249,10 @@ describe('GatePredicateAdapter failingFile (PT1a)', () => {
     const command = outcome.results.find((result) => result.kind === 'command');
     expect(command?.verdict).toBe('fail');
     expect(command?.failingFile).toBeNull();
+    expect(command?.failingFiles).toEqual([]);
   });
 
-  it('a passing command carries no failingFile field', async () => {
+  it('a passing command carries no failingFile or failingFiles field', async () => {
     const outcome = await adapterFor({ exitCode: 0, stdout: VITEST_FAILURE }).evaluateGatePredicates(request(WORK_EXECUTION_TEST));
     if (outcome.outcome !== 'evaluated') {
       throw new Error('expected an evaluation');
@@ -157,5 +260,56 @@ describe('GatePredicateAdapter failingFile (PT1a)', () => {
     const command = outcome.results.find((result) => result.kind === 'command');
     expect(command?.verdict).toBe('pass');
     expect(command !== undefined && 'failingFile' in command).toBe(false);
+    expect(command !== undefined && 'failingFiles' in command).toBe(false);
+    expect(command !== undefined && 'failingFilesTruncated' in command).toBe(false);
+  });
+
+  it('a multi-file failure reports every file in failingFiles and the first in failingFile', async () => {
+    const output = [
+      ' FAIL  src/a.test.ts > suite > first',
+      ' FAIL  src/b.test.ts > suite > second',
+      ' FAIL  src/a.test.ts > suite > repeat',
+    ].join('\n');
+    const outcome = await adapterFor({ exitCode: 1, stdout: output }).evaluateGatePredicates(request(WORK_EXECUTION_TEST));
+    if (outcome.outcome !== 'evaluated') {
+      throw new Error('expected an evaluation');
+    }
+    const command = outcome.results.find((result) => result.kind === 'command');
+    expect(command?.verdict).toBe('fail');
+    expect(command?.failingFiles).toEqual([
+      'packages/work-execution/src/a.test.ts',
+      'packages/work-execution/src/b.test.ts',
+    ]);
+    expect(command?.failingFile).toBe('packages/work-execution/src/a.test.ts');
+  });
+
+  it('a multi-file failure on a coverage command reports every file the same way', async () => {
+    const output = [
+      ' FAIL  src/a.test.ts > suite > first',
+      ' FAIL  src/b.test.ts > suite > second',
+      ' Test Files  1 failed | 1 passed (2)',
+      '      Tests  2 failed | 36 passed (38)',
+    ].join('\n');
+    const coverageRequest: EvaluateGatePredicatesRequest = {
+      ...request(WORK_EXECUTION_TEST),
+      spec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [
+          { argv: [...WORK_EXECUTION_TEST], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1 } },
+        ],
+      },
+    };
+    const outcome = await adapterFor({ exitCode: 1, stdout: output }).evaluateGatePredicates(coverageRequest);
+    if (outcome.outcome !== 'evaluated') {
+      throw new Error('expected an evaluation');
+    }
+    const command = outcome.results.find((result) => result.kind === 'command');
+    expect(command?.verdict).toBe('fail');
+    expect(command?.failingFiles).toEqual([
+      'packages/work-execution/src/a.test.ts',
+      'packages/work-execution/src/b.test.ts',
+    ]);
+    expect(command?.failingFile).toBe('packages/work-execution/src/a.test.ts');
   });
 });

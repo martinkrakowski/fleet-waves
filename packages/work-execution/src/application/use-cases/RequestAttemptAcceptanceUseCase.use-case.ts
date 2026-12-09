@@ -327,6 +327,9 @@ function isGatePredicateCause(value: unknown): value is GatePredicateCause {
   );
 }
 
+/** GT2a: the most failing files one gate command journals; a longer list is capped and flagged `truncated`. */
+export const MAX_JOURNAL_FAILING_FILES = 20;
+
 export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
   // PT1a hostile-record guard: a null/undefined record, a non-object or a
   // record whose `detail` accessor throws is ignored as null — a stored
@@ -375,6 +378,13 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
   // PT1a: a stored failing file is screened again; an unusable one reads as null, never echoed.
   const failingFile =
     record.failingFile === undefined ? undefined : screenFailingFile(record.failingFile);
+  // GT2a: every stored failing file is screened again and kept distinct; a non-array list is ignored.
+  const failingFiles = Array.isArray(record.failingFiles)
+    ? storedFailingFiles(record.failingFiles)
+    : undefined;
+  const failingFilesTruncated =
+    Array.isArray(record.failingFiles) &&
+    (record.failingFiles.length > MAX_JOURNAL_FAILING_FILES || record.truncated === true);
   // GD2: an archived tail reference is kept only when well formed; anything
   // else reads as absent, never a throw.
   const outputEvidenceRef =
@@ -392,8 +402,24 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
     detail: record.detail,
     ...(cause === undefined ? {} : { cause }),
     ...(failingFile === undefined ? {} : { failingFile }),
+    ...(failingFiles === undefined ? {} : { failingFiles }),
+    ...(failingFilesTruncated ? { failingFilesTruncated: true } : {}),
     ...(outputEvidenceRef === undefined ? {} : { outputEvidenceRef }),
   };
+}
+
+function storedFailingFiles(entries: readonly unknown[]): string[] {
+  const files: string[] = [];
+  for (const entry of entries) {
+    if (files.length >= MAX_JOURNAL_FAILING_FILES) {
+      break;
+    }
+    const screened = screenFailingFile(entry);
+    if (screened !== null && !files.includes(screened)) {
+      files.push(screened);
+    }
+  }
+  return files;
 }
 
 /**
@@ -1638,6 +1664,12 @@ export class RequestAttemptAcceptanceUseCase
     }
     if (result.failingFile !== undefined) {
       detailObject.failingFile = result.failingFile;
+    }
+    if (result.failingFiles !== undefined) {
+      detailObject.failingFiles = result.failingFiles.slice(0, MAX_JOURNAL_FAILING_FILES);
+      if (result.failingFiles.length > MAX_JOURNAL_FAILING_FILES || result.failingFilesTruncated === true) {
+        detailObject.truncated = true;
+      }
     }
     if (outputEvidenceRef !== undefined) {
       detailObject.outputEvidenceRef = outputEvidenceRef;
