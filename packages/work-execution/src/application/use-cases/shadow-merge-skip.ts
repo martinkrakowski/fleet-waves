@@ -5,6 +5,7 @@
  * No I/O beyond the journal port passed by the caller.
  */
 
+import type { IsProxy } from '@fleet/shared';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
@@ -25,6 +26,16 @@ export type AlreadyMergedIndex =
   | ({ readonly outcome: 'indexed' } & ShadowSkipIndex)
   | { readonly outcome: 'budget-exhausted' };
 
+/**
+ * The largest `listForKeyPrefix` answer the skip index is willing to scan. The
+ * merge queue itself is capped (the pass refuses more than 5000 records), so a
+ * `merge/<repoDigest>/` listing beyond this bound is a hostile or corrupted
+ * answer: the read fails open to empty sets instead of scanning an enormous
+ * listing. Exceeding the bound is never a pass refusal — every entry stays
+ * live and is forge-read.
+ */
+export const SHADOW_SKIP_MAX_RECORDS = 50_000;
+
 export function openShadowSkipIndex(): Extract<AlreadyMergedIndex, { outcome: 'indexed' }> {
   return {
     outcome: 'indexed',
@@ -44,8 +55,13 @@ export function openShadowSkipIndex(): Extract<AlreadyMergedIndex, { outcome: 'i
 export function shadowSkipHit(
   record: unknown,
   repoDigest: string,
+  isProxy?: IsProxy,
 ): { readonly key: string; readonly action: ShadowSkipAction; readonly pullRequest: number } | null {
   try {
+    // A transparent Proxy row is refused before any field read (O(1)).
+    if (isProxy !== undefined && isProxy(record)) {
+      return null;
+    }
     const view = record as {
       kind: unknown;
       outcome: unknown;
@@ -79,13 +95,19 @@ export function shadowSkipHit(
   }
 }
 
-/** One pass over the prefix listing. A record that cannot be read is ignored. */
-export function shadowSkipIndexFromRecords(records: readonly unknown[], repoDigest: string): ShadowSkipIndex {
+/**
+ * One pass over the prefix listing, bounded by an index counter capped at
+ * SHADOW_SKIP_MAX_RECORDS: the array's own iterator is never consulted, so an
+ * array with a hostile `Symbol.iterator` cannot extend the scan. A record that
+ * cannot be read is ignored.
+ */
+export function shadowSkipIndexFromRecords(records: readonly unknown[], repoDigest: string, isProxy?: IsProxy): ShadowSkipIndex {
   const alreadyMergedKeys = new Set<string>();
   const alreadyMergedPullRequests = new Set<number>();
   const supersededKeys = new Set<string>();
-  for (const record of records) {
-    const hit = shadowSkipHit(record, repoDigest);
+  const length = Math.min(records.length, SHADOW_SKIP_MAX_RECORDS);
+  for (let position = 0; position < length; position += 1) {
+    const hit = shadowSkipHit(records[position], repoDigest, isProxy);
     if (hit === null) {
       continue;
     }
@@ -162,13 +184,16 @@ export interface ReadJournaledWouldAlreadyMergedInput {
   readonly shadow: boolean;
   readonly nowIso: string;
   readonly deadlineIso: string;
+  /** Trusted Proxy detector; a Proxy row is never a skip hit. */
+  readonly isProxy?: IsProxy;
 }
 
 /**
  * Journaled shadow dry-runs for this repository, from one `listForKeyPrefix`
  * of `merge/<repoDigest>/`. Live passes do not read. A missing method, a
- * throw, or a non-array answer fails open to empty sets. A spent budget
- * does not call the port. A record counts only when it is a `dry-run`
+ * throw while reading that method, a throw, a non-array answer, an oversized listing, or a hostile iterable
+ * (a Proxy whose iterator trap throws) fails open to empty sets. A spent
+ * budget does not call the port. A record counts only when it is a `dry-run`
  * result whose reasonCode is the parsed merge action.
  */
 export async function readJournaledWouldAlreadyMerged(
@@ -181,7 +206,15 @@ export async function readJournaledWouldAlreadyMerged(
     return { outcome: 'budget-exhausted' };
   }
   const journal = input.journal;
-  const listForKeyPrefix = journal?.listForKeyPrefix;
+  // The optional-method read is itself hostile input: a throwing getter or a
+  // Proxy get trap must fail open here, never escape this read as
+  // `pass-failed`. Cost bound: one O(1) property read inside the guard.
+  let listForKeyPrefix: unknown;
+  try {
+    listForKeyPrefix = (journal as { listForKeyPrefix?: unknown } | null | undefined)?.listForKeyPrefix;
+  } catch {
+    return openShadowSkipIndex();
+  }
   if (journal === null || journal === undefined || typeof listForKeyPrefix !== 'function') {
     return openShadowSkipIndex();
   }
@@ -191,10 +224,26 @@ export async function readJournaledWouldAlreadyMerged(
   } catch {
     return openShadowSkipIndex();
   }
-  if (!Array.isArray(records)) {
+  // Array.isArray throws on a revoked Proxy, so it sits inside the guard with
+  // the O(1) length read. An enormous claimed length is never iterated, and a
+  // lying length getter fails open too.
+  let usable: boolean;
+  try {
+    usable = Array.isArray(records) && records.length <= SHADOW_SKIP_MAX_RECORDS;
+  } catch {
     return openShadowSkipIndex();
   }
-  const index = shadowSkipIndexFromRecords(records, input.repoDigest);
+  if (!usable) {
+    return openShadowSkipIndex();
+  }
+  let index: ShadowSkipIndex;
+  try {
+    index = shadowSkipIndexFromRecords(records as readonly unknown[], input.repoDigest, input.isProxy);
+  } catch {
+    // A hostile iterable (a Proxy whose iterator trap throws, for example)
+    // fails open to empty sets; it never escapes this read as `pass-failed`.
+    return openShadowSkipIndex();
+  }
   return {
     outcome: 'indexed',
     alreadyMergedKeys: index.alreadyMergedKeys,
