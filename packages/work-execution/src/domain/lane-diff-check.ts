@@ -627,15 +627,80 @@ function decodeOwnedScope(ownedPaths: unknown, expectedArtifacts: unknown, isPro
   return { ownedPaths: owned, expectedArtifacts: expected };
 }
 
+/** The `packages/<pkg>` or `apps/<app>` root of a path, `null` when it has none or is unsafe. */
+function packageRootOf(path: string): string | null {
+  if (path === "" || path.startsWith("/")) return null;
+  const segments = path.split("/");
+  if (segments.some((segment) => segment === ".." || segment === "")) return null;
+  return (segments[0] === "packages" || segments[0] === "apps") && segments.length >= 3
+    ? `${segments[0]}/${segments[1]}`
+    : null;
+}
+
+/** True when the basename of a path is a `.test.ts` or `.spec.ts` file (case-sensitive). */
+function isColocatedTestPath(path: string): boolean {
+  const base = path.slice(dirnameOf(path).length + 1);
+  return base.endsWith(".test.ts") || base.endsWith(".spec.ts");
+}
+
+/**
+ * A single `.ts` or `.tsx` file entry as its directory and stem. Null for a
+ * directory, a glob, a non-TypeScript name, an empty stem or an unsafe path.
+ */
+function ownedSingleTsFile(entry: string): { dir: string; stem: string } | null {
+  const trimmed = entry.trim();
+  if (trimmed.endsWith("/") || /[*?[\]{}]/.test(trimmed)) return null;
+  const extension = trimmed.endsWith(".tsx") ? ".tsx" : trimmed.endsWith(".ts") ? ".ts" : null;
+  if (extension === null || packageRootOf(trimmed) === null) return null;
+  const dir = dirnameOf(trimmed);
+  const base = trimmed.slice(dir.length + 1);
+  const stem = base.slice(0, base.length - extension.length);
+  return stem === "" ? null : { dir, stem };
+}
+
+/**
+ * True when a colocated test file belongs to an owned single `.ts`/`.tsx`
+ * file: the sibling `<stem>.test.ts|.spec.ts`, or a depth-one
+ * `<dir>/__tests__/<name>.test.ts|.spec.ts`, inside the same package and an
+ * allowed prefix. Every other shape is `false`.
+ */
+function colocatedTestBelongsToOwned(
+  changedPath: string,
+  ownedPaths: readonly string[],
+  allowedPrefixes: readonly string[],
+): boolean {
+  if (!isColocatedTestPath(changedPath)) return false;
+  if (!allowedPrefixes.some((prefix) => pathUnderPrefix(changedPath, prefix))) return false;
+  const changedPkg = packageRootOf(changedPath);
+  if (changedPkg === null) return false;
+  const changedDir = dirnameOf(changedPath);
+  const changedBase = changedPath.slice(changedDir.length + 1);
+  return ownedPaths.some((entry) => {
+    const owned = ownedSingleTsFile(entry);
+    if (owned === null || packageRootOf(entry.trim()) !== changedPkg) return false;
+    if (changedDir === owned.dir) {
+      return changedBase === `${owned.stem}.test.ts` || changedBase === `${owned.stem}.spec.ts`;
+    }
+    return changedDir === `${owned.dir}/__tests__`;
+  });
+}
+
 /**
  * True when a valid changed path is owned: under an owned path, exactly an
- * expected artifact, or a generated barrel that belongs to an owned path.
- * `snapshotValue` is the frozen snapshot the barrel check reads.
+ * expected artifact, a colocated test of an owned single file, or a generated
+ * barrel that belongs to an owned path. `snapshotValue` is the frozen snapshot
+ * the barrel check reads.
  */
-function ownedByScope(scope: OwnedScopeLists, path: string, snapshotValue: unknown): boolean {
+function ownedByScope(
+  scope: OwnedScopeLists,
+  path: string,
+  snapshotValue: unknown,
+  allowedPrefixes: readonly string[],
+): boolean {
   return (
     scope.ownedPaths.some((entry) => pathUnderPrefix(path, entry)) ||
     scope.expectedArtifacts.some((entry) => path === entry) ||
+    colocatedTestBelongsToOwned(path, scope.ownedPaths, allowedPrefixes) ||
     (isGeneratedBarrel(snapshotValue as LaneDiffChangedPath) &&
       barrelBelongsToPrefix(path, scope.ownedPaths))
   );
@@ -702,7 +767,7 @@ export function checkLaneDiff(input: CheckLaneDiffInput): LaneDiffVerdict {
     // expected or a barrel of an owned path. A malformed scope refuses all.
     if (
       ownedScope === "refused" ||
-      (ownedScope !== null && !ownedByScope(ownedScope, changedData.path, frozen))
+      (ownedScope !== null && !ownedByScope(ownedScope, changedData.path, frozen, prefixes))
     ) {
       findings.push({ path: changedData.path, rule: "outside-owned-paths" });
     }

@@ -505,6 +505,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       shadow: request.policy.shadow === true,
       nowIso: this.deps.nowIso(),
       deadlineIso: request.deadlineIso,
+      isProxy: this.deps.isProxy,
     });
     if (indexed.outcome === 'budget-exhausted') {
       return { outcome: 'budget-exhausted', reasonCode: null, entries };
