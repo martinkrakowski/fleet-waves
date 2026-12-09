@@ -264,6 +264,11 @@ describe('authorityEventForMembershipChange', () => {
       ok: false,
       reason: 'invalid-at-iso',
     });
+    // A zoned, well-shaped but non-calendar date: February 30 does not exist.
+    expect(authorityEventForMembershipChange(inputWith({ atIso: '2026-02-30T08:30:00Z' }))).toEqual({
+      ok: false,
+      reason: 'invalid-at-iso',
+    });
     expect(authorityEventForMembershipChange(inputWith({ atIso: 7 }))).toEqual({
       ok: false,
       reason: 'invalid-at-iso',
@@ -315,6 +320,9 @@ describe('authorityEventForKeyChange', () => {
     }
     expect(result.event.kind).toBe('key-change');
     expect(result.event.eventId).toBe(`ev:${ulid(2)}`);
+    expect(result.event.actor).toBe(actor('lane'));
+    expect(result.event.organizationId).toBeNull();
+    expect(result.event.atIso).toBe(atIso(3));
     expect(result.event.beforeRevision).toBe('rev-before-1');
     expect(result.event.afterRevision).toBe('rev-after-1');
     expect(Object.keys(result.event).sort()).toEqual(SEVEN_KEYS);
@@ -322,6 +330,29 @@ describe('authorityEventForKeyChange', () => {
     expect(JSON.stringify(result.event)).not.toContain('secret');
     expect(JSON.stringify(result.event)).not.toContain('wrappedKey');
     expect(JSON.stringify(result.event)).not.toContain('keyMaterial');
+  });
+
+  it('maps a second, different input field for field, so no output field can be constant', () => {
+    const second = inputWith({
+      eventId: `ev2:${ulid(9)}`,
+      actor: actor('r2'),
+      organizationId: 'org-second',
+      atIso: atIso(11),
+      beforeRevision: 'rev-before-2',
+      afterRevision: 'rev-after-2',
+    });
+    const result = authorityEventForKeyChange(second);
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.event.eventId).toBe(`ev2:${ulid(9)}`);
+    expect(result.event.kind).toBe('key-change');
+    expect(result.event.actor).toBe(actor('r2'));
+    expect(result.event.organizationId).toBe('org-second');
+    expect(result.event.atIso).toBe(atIso(11));
+    expect(result.event.beforeRevision).toBe('rev-before-2');
+    expect(result.event.afterRevision).toBe('rev-after-2');
   });
 
   it('refuses an input carrying key-material fields as extra keys', () => {
@@ -355,10 +386,35 @@ describe('authorityEventForBreakGlass', () => {
     expect(result.event.kind).toBe('operator-access');
     expect(result.event.eventId).toBe(`ev:${ulid(2)}`);
     expect(result.event.actor).toBe(actor('lane'));
+    expect(result.event.organizationId).toBeNull();
+    expect(result.event.atIso).toBe(atIso(3));
     expect(result.event.beforeRevision).toBe('rev-before-1');
     expect(result.event.afterRevision).toBe('rev-after-1');
     expect(Object.keys(result.event).sort()).toEqual(SEVEN_KEYS);
     expect(Object.isFrozen(result.event)).toBe(true);
+  });
+
+  it('maps a second, different input field for field, so no output field can be constant', () => {
+    const second = inputWith({
+      eventId: `bg:${ulid(4)}`,
+      actor: actor('bg2'),
+      organizationId: 'org-break',
+      atIso: atIso(17),
+      beforeRevision: null,
+      afterRevision: 'rev-after-9',
+    });
+    const result = authorityEventForBreakGlass({ ...second, reasonDigest: digest(3) });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.event.eventId).toBe(`bg:${ulid(4)}`);
+    expect(result.event.kind).toBe('operator-access');
+    expect(result.event.actor).toBe(actor('bg2'));
+    expect(result.event.organizationId).toBe('org-break');
+    expect(result.event.atIso).toBe(atIso(17));
+    expect(result.event.beforeRevision).toBeNull();
+    expect(result.event.afterRevision).toBe('rev-after-9');
   });
 
   it('never emits reasonDigest or raw reason text in any form', () => {

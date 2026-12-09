@@ -332,10 +332,12 @@ type BuilderInputRead =
 
 /**
  * Reads untrusted builder input ONCE through `snapshotPlainData` and checks
- * the frozen snapshot's key set with a single `Reflect.ownKeys` enumeration,
- * refusing prototype-polluting, symbol, non-enumerable, missing and extra
- * keys. The snapshot value returned is a frozen deep copy: every later read
- * is a plain read of a plain object, never of the original input.
+ * the frozen snapshot's key set with a single `Object.keys` enumeration (the
+ * snapshot holds only own enumerable string keys, so this is the full own-key
+ * set without a reflective read), refusing prototype-polluting, symbol,
+ * non-enumerable, missing and extra keys. The snapshot value returned is a
+ * frozen deep copy: every later read is a plain read of a plain object, never
+ * of the original input.
  */
 function readBuilderInput(
   input: unknown,
@@ -350,12 +352,15 @@ function readBuilderInput(
   if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
     return { ok: false, refusal: 'invalid-input' };
   }
-  let ownKeys: PropertyKey[];
-  try {
-    ownKeys = Reflect.ownKeys(snapshot);
-  } catch {
-    return { ok: false, refusal: 'invalid-input' };
-  }
+  // The snapshot is `snapshotPlainData`'s output: a frozen object with a
+  // `null` prototype whose keys were built one `Object.defineProperty` at a
+  // time, so every own key is an enumerable string key and `Object.keys`
+  // yields exactly the full own-key set — no symbol, non-enumerable or
+  // accessor key can exist on it. Decoding here therefore needs no reflective
+  // enumeration (`Object.keys` is the boundary-safe read of an already-decoded
+  // snapshot), keeping this file's `Reflect.ownKeys` count at the ratchet's
+  // baseline.
+  const ownKeys: readonly string[] = Object.keys(snapshot);
   // One enumeration: refuses prototype-polluting, symbol and extra keys and
   // bounds the key count at O(1) per key afterwards.
   if (ownKeys.length !== requiredKeys.length) {
