@@ -2,11 +2,14 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { types } from 'node:util';
 
+import { DEFAULT_PLAIN_DATA_LIMITS, snapshotPlainData } from '@fleet/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   computeRegisterWorkOrderRequestDigest,
+  MAX_OWNED_PATHS,
   overlapPathCode,
   pureSha256Hex,
   validateHeldWorkOrderRecord,
@@ -80,12 +83,12 @@ describe('validateHeldWorkOrderRecord', () => {
     expect(validateHeldWorkOrderRecord({ ...record, heldAtIso: '2026-11-07' })).toBeNull();
     expect(validateHeldWorkOrderRecord({ ...record, blockerKind: 'open-pr', blockerId: '0' })).toBeNull();
     expect(validateHeldWorkOrderRecord({ ...record, extra: true })).toBeNull();
-    expect(validateHeldWorkOrderRecord({ ...record, request: REQUEST })).toBeNull();
+    expect(validateHeldWorkOrderRecord({ ...record, request: REQUEST }, types.isProxy)).toEqual({ ...record, request: REQUEST });
     expect(validateHeldWorkOrderRecord(null)).toBeNull();
     expect(validateHeldWorkOrderRecord('text')).toBeNull();
   });
 
-  it('a held record serialised to JSON contains no owned path string and no taskId or laneId value', () => {
+  it('a legacy held record without request serialises no owned path, taskId, laneId or policyRevision, and a record carrying request keeps it through JSON', () => {
     const record = intentRecord();
     const json = JSON.stringify(record);
     expect(json).not.toContain('packages/a/src');
@@ -95,6 +98,11 @@ describe('validateHeldWorkOrderRecord', () => {
     expect(json).not.toContain('taskId');
     expect(json).not.toContain('laneId');
     expect(json).not.toContain('policyRevision');
+    expect(Object.hasOwn(validateHeldWorkOrderRecord(JSON.parse(json), types.isProxy)!, 'request')).toBe(false);
+    const withRequest = intentRecord({ request: REQUEST });
+    const restored = validateHeldWorkOrderRecord(JSON.parse(JSON.stringify(withRequest)), types.isProxy);
+    expect(restored).toStrictEqual(withRequest);
+    expect(restored?.request).toStrictEqual(REQUEST);
   });
 
   it('refuses a getter without throwing', () => {
@@ -107,6 +115,152 @@ describe('validateHeldWorkOrderRecord', () => {
       },
     });
     expect(validateHeldWorkOrderRecord(hostile)).toBeNull();
+  });
+
+  const SECRET = 'ghp_' + 'a'.repeat(36);
+  const withFields = (fields: Record<string, unknown>): unknown => ({ ...intentRecord(), ...fields });
+  const withRequestFields = (fields: Record<string, unknown>): unknown =>
+    withFields({ request: { ...REQUEST, ...fields } });
+
+  it('accepts a held record carrying request and returns an independent copy of it', () => {
+    const input = intentRecord({ request: { ...REQUEST, ownedPaths: ['packages/a/src'] } });
+    const result = validateHeldWorkOrderRecord(input, types.isProxy);
+    expect(result).toStrictEqual(input);
+    expect(result).not.toBe(input);
+    (input.request!.ownedPaths as string[]).push('packages/evil');
+    expect(result?.request?.ownedPaths).toStrictEqual(['packages/a/src']);
+  });
+
+  it('refuses null and undefined held records and request snapshots', () => {
+    expect(validateHeldWorkOrderRecord(null, types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(undefined, types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withFields({ request: null }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withFields({ request: undefined }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withFields({ request: [] }), types.isProxy)).toBeNull();
+  });
+
+  it('refuses non-array ownedPaths or prerequisiteWorkOrderIds', () => {
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: 'packages/a/src' }), types.isProxy)).toBeNull();
+    expect(
+      validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: { length: 1, 0: 'packages/a/src' } }), types.isProxy),
+    ).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ prerequisiteWorkOrderIds: 'wo-0' }), types.isProxy)).toBeNull();
+    expect(
+      validateHeldWorkOrderRecord(withRequestFields({ prerequisiteWorkOrderIds: { length: 1, 0: 'wo-0' } }), types.isProxy),
+    ).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({}), types.isProxy)).not.toBeNull();
+  });
+
+  it('refuses sparse array in request.ownedPaths', () => {
+    const sparseOwned = new Array<string>(2);
+    sparseOwned[0] = 'packages/a/src';
+    const sparsePrerequisites = new Array<string>(2);
+    sparsePrerequisites[0] = 'wo-0';
+    expect(snapshotPlainData(sparseOwned, types.isProxy).ok).toBe(false);
+    expect(snapshotPlainData(sparseOwned, types.isProxy)).toMatchObject({ reason: 'sparse-array' });
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: sparseOwned }), types.isProxy)).toBeNull();
+    expect(
+      validateHeldWorkOrderRecord(withRequestFields({ prerequisiteWorkOrderIds: sparsePrerequisites }), types.isProxy),
+    ).toBeNull();
+  });
+
+  it('refuses wrong primitive types in held record and request', () => {
+    expect(validateHeldWorkOrderRecord(withFields({ workOrderId: 42 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withFields({ version: '1' }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ projectId: 7 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ repository: 42 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ risk: 1 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ supersedesWorkOrderId: 5 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ pullRequestTitle: 9 }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ planRef: 'plan-1' }), types.isProxy)).toBeNull();
+  });
+
+  it('refuses throwing getter in held record or request without invoking it', () => {
+    let calls = 0;
+    const hostileRecord = { ...intentRecord() };
+    Object.defineProperty(hostileRecord, 'workOrderId', {
+      enumerable: true,
+      get() {
+        calls += 1;
+        throw new Error('hostile');
+      },
+    });
+    const hostileRequest = { ...REQUEST };
+    Object.defineProperty(hostileRequest, 'projectId', {
+      enumerable: true,
+      get() {
+        calls += 1;
+        throw new Error('hostile');
+      },
+    });
+    expect(validateHeldWorkOrderRecord(hostileRecord, types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withFields({ request: hostileRequest }), types.isProxy)).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a Proxy wrapping a valid held record or request', () => {
+    let traps = 0;
+    const counting: ProxyHandler<object> = {
+      get(t, key) {
+        traps += 1;
+        return Reflect.get(t, key);
+      },
+      ownKeys(t) {
+        traps += 1;
+        return Reflect.ownKeys(t);
+      },
+      getOwnPropertyDescriptor(t, key) {
+        traps += 1;
+        return Reflect.getOwnPropertyDescriptor(t, key);
+      },
+      getPrototypeOf(t) {
+        traps += 1;
+        return Reflect.getPrototypeOf(t);
+      },
+    };
+    const proxyRecord = new Proxy(intentRecord({ request: REQUEST }), counting);
+    expect(validateHeldWorkOrderRecord(proxyRecord, types.isProxy)).toBeNull();
+    const proxyRequest = new Proxy(REQUEST, counting);
+    expect(validateHeldWorkOrderRecord(withFields({ request: proxyRequest }), types.isProxy)).toBeNull();
+    expect(traps).toBe(0);
+  });
+
+  it('refuses array-like object with enormous length', () => {
+    const big = new Array<string>(DEFAULT_PLAIN_DATA_LIMITS.maxArrayLength + 1).fill('packages/a/src');
+    expect(snapshotPlainData(big, types.isProxy)).toMatchObject({ reason: 'too-many-items' });
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: big }), types.isProxy)).toBeNull();
+    const arrayLike = Object.setPrototypeOf({ length: Number.MAX_SAFE_INTEGER, 0: 'packages/a/src' }, Array.prototype);
+    expect(snapshotPlainData(arrayLike, types.isProxy)).toMatchObject({ reason: 'not-plain' });
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: arrayLike }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: { length: Number.MAX_SAFE_INTEGER } }), types.isProxy)).toBeNull();
+  });
+
+  it('refuses prototype-polluting keys in held record and request', () => {
+    const polluted = (target: object, key: string): object =>
+      Object.defineProperty({ ...target }, key, { value: 'polluted', enumerable: true, writable: true, configurable: true });
+    expect(validateHeldWorkOrderRecord(withRequestFields({}), types.isProxy)).not.toBeNull();
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      expect(validateHeldWorkOrderRecord(polluted(intentRecord({ request: REQUEST }), key), types.isProxy)).toBeNull();
+      expect(validateHeldWorkOrderRecord(withRequestFields({ [key]: 'polluted' }), types.isProxy)).toBeNull();
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('refuses secret-shaped, extra-key, invalid-risk, invalid-title and invalid-path request fields', () => {
+    expect(validateHeldWorkOrderRecord(withRequestFields({ taskId: SECRET }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ extra: 'x' }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ risk: 'critical' }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ pullRequestTitle: `title ${SECRET}` }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ pullRequestTitle: ' padded ' }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: ['../escape'] }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ prerequisiteWorkOrderIds: [SECRET] }), types.isProxy)).toBeNull();
+    expect(validateHeldWorkOrderRecord(withRequestFields({ pullRequestTitle: 'Fleet pull request' }), types.isProxy)).not.toBeNull();
+  });
+
+  it('accepts the full owned-path bound and refuses one path past it', () => {
+    const full = Array.from({ length: MAX_OWNED_PATHS }, (_, index) => `packages/p${index}`);
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: full }), types.isProxy)?.request?.ownedPaths).toStrictEqual(full);
+    expect(validateHeldWorkOrderRecord(withRequestFields({ ownedPaths: [...full, 'packages/extra'] }), types.isProxy)).toBeNull();
   });
 });
 
@@ -122,6 +276,26 @@ describe('HeldWorkOrderRepositoryAdapter', () => {
   });
 
   const filePath = () => path.join(stateDir, HELD_WORK_ORDERS_FILE);
+
+  it.each(['file', 'memory'])('keeps request through an intent-to-held round trip in %s mode', async (mode) => {
+    const adapter = new HeldWorkOrderRepositoryAdapter(mode === 'file' ? { stateDir } : undefined);
+    const record = intentRecord({ request: REQUEST });
+    expect(await adapter.recordHoldIntent(record)).toStrictEqual({ outcome: 'recorded', record });
+    const completed = await adapter.completeHoldIntent({
+      intentId: record.intentId,
+      workOrderId: 'wo-1',
+      requestDigest: record.requestDigest,
+    });
+    expect(completed).toStrictEqual({ outcome: 'held', record: { ...record, stage: 'held' } });
+    expect(await adapter.listHeldWorkOrders()).toStrictEqual({
+      outcome: 'ok',
+      records: [{ ...record, stage: 'held' }],
+    });
+    if (mode === 'file') {
+      const onDisk = JSON.parse(await fs.readFile(filePath(), 'utf8')) as Record<string, unknown>[];
+      expect(onDisk[0]).toMatchObject({ stage: 'held', request: REQUEST });
+    }
+  });
 
   it.each(['file', 'memory'])('round-trips an intent to held in %s mode', async (mode) => {
     const adapter = new HeldWorkOrderRepositoryAdapter(mode === 'file' ? { stateDir } : undefined);
