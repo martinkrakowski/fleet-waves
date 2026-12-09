@@ -29,8 +29,14 @@
  * I/O here goes through the injected `CliIo`.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { copyFile as fsCopyFile, rm as fsRm } from 'node:fs/promises';
+import { mkdtempSync, readFileSync, rmSync, type Dirent } from 'node:fs';
+import {
+  copyFile as fsCopyFile,
+  lstat as fsLstat,
+  mkdir as fsMkdir,
+  readdir as fsReaddir,
+  rm as fsRm,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -2271,6 +2277,48 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+/**
+ * Copy the regular files of `<stateDir>/journal/` into `<scratch>/journal/`. A missing `journal/` is a
+ * legacy state directory and copies nothing. Returns false (refuse) for a symlinked or non-directory
+ * `journal/`, a symlink or non-regular entry inside it, or any read, create or copy error other than
+ * ENOENT.
+ */
+async function copyDryRunJournalDirectory(
+  stateDir: string,
+  scratch: string,
+  copyFile: (source: string, destination: string) => Promise<void>,
+): Promise<boolean> {
+  const source = join(stateDir, 'journal');
+  let entries: Dirent[];
+  try {
+    const stat = await fsLstat(source);
+    if (!stat.isDirectory()) {
+      return false;
+    }
+    entries = await fsReaddir(source, { withFileTypes: true });
+  } catch (error: unknown) {
+    return isEnoent(error);
+  }
+  if (entries.some((entry) => !entry.isFile())) {
+    return false;
+  }
+  try {
+    await fsMkdir(join(scratch, 'journal'));
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    try {
+      await copyFile(join(source, entry.name), join(scratch, 'journal', entry.name));
+    } catch (error: unknown) {
+      if (!isEnoent(error)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** The scratch adapters of a dry-run: on `scratchDir`, or in-memory without one. */
 export function storesForScratch(scratchDir: string | null): DryRunStores {
   const stateDir = scratchDir ?? undefined;
@@ -2447,6 +2495,10 @@ async function dryRunCommand(
           io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
           return 1;
         }
+      }
+      if (!(await copyDryRunJournalDirectory(options.stateDir, scratch, copyFile))) {
+        io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
+        return 1;
       }
     }
     const stores = storesForScratch(scratchDir);
