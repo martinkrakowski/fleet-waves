@@ -12,6 +12,7 @@
 
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { types } from 'node:util';
 
 import type {
   ActionJournalEntryRecord,
@@ -51,8 +52,14 @@ import {
   type VersionedRecordParseResult,
 } from './file-store.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import { INITIAL_RECORD_SCHEMA_VERSION } from '../../domain/record-schema-version.js';
+import {
+  appendSegmentedEntry,
+  detectJournalMode,
+  listSegmentedEntriesForAttempt,
+  SegmentIndex,
+} from './journal-segments/index.js';
 import {
   ATTEMPT_ID_PATTERN,
   readStartIncompleteFact,
@@ -228,6 +235,52 @@ export function parseJournalEntryStateRecord(raw: unknown): ActionJournalEntryRe
   return parsed.status === 'ok' ? parsed.record : undefined;
 }
 
+/**
+ * The segmented journal's record parser, used for segment reads and appends. The input is read once
+ * through `snapshotPlainData` under the default limits: a Proxy, a throwing or accessor property, a
+ * sparse array, a non-plain object or an over-limit value is `invalid` without a getter or trap ever
+ * running. Every later check reads the snapshot. Never throws.
+ */
+export function parseSegmentedJournalEntryStateRecord(raw: unknown): VersionedRecordParseResult<ActionJournalEntryRecord> {
+  const snap = snapshotPlainData(raw, types.isProxy);
+  if (!snap.ok) {
+    return { status: 'invalid' };
+  }
+  const versionCheck = readStoreRecordSchemaVersion(snap.value, JOURNAL_STORE_VERSION_POLICY);
+  if (versionCheck.status !== 'ok') {
+    return versionCheck;
+  }
+  const value = snap.value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { status: 'invalid' };
+  }
+  for (const key of ['__proto__', 'constructor', 'prototype']) {
+    if (Object.hasOwn(value, key)) {
+      return { status: 'invalid' };
+    }
+  }
+  if (!isActionJournalEntryRecord(value)) {
+    return { status: 'invalid' };
+  }
+  const observedSessionIds = (value as { observedSessionIds?: unknown }).observedSessionIds;
+  if (observedSessionIds !== undefined
+    && !(Array.isArray(observedSessionIds) && observedSessionIds.every((id) => typeof id === 'string'))) {
+    return { status: 'invalid' };
+  }
+  return { status: 'ok', record: normalizeJournalEntry(value as ActionJournalEntryRecord), schemaVersion: versionCheck.schemaVersion };
+}
+
+/** Drops own keys whose value is `undefined`, matching the `JSON.stringify` of a legacy write. */
+function stripUndefinedKeys(entry: ActionJournalEntryRecord): ActionJournalEntryRecord {
+  const stripped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entry)) {
+    if (value !== undefined) {
+      stripped[key] = value;
+    }
+  }
+  return stripped as unknown as ActionJournalEntryRecord;
+}
+
 /** A reservation in canonical stored shape: `schemaVersion` plus the host fields' null-normalizations. */
 function normalizeReservationRecord(item: CapacityReservationRecord): CapacityReservationRecord {
   return {
@@ -364,6 +417,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
   private readonly inMemoryStartIncomplete: StartIncompleteFact[] = [];
   private readonly inMemoryReservationsById = new Map<string, CapacityReservationRecord>();
   private readonly fencedReleaseChainsByAttemptId = new Map<string, Promise<unknown>>();
+  private readonly segmentIndex = new SegmentIndex();
   private readonly changeSignal: ChangeSignalPort;
   private signalEmitFailuresCount = 0;
 
@@ -402,6 +456,20 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     const lockPath = path.join(stateDir, 'journal.json.lock');
 
     await withFileLock(lockPath, async () => {
+      const mode = await detectJournalMode(stateDir);
+      if (mode.kind === 'segmented') {
+        const result = await appendSegmentedEntry({
+          journalDir: mode.journalDir,
+          manifest: mode.manifest,
+          index: this.segmentIndex,
+          entry: stripUndefinedKeys(normalizeJournalEntry(entry)),
+          parseRecord: parseSegmentedJournalEntryStateRecord,
+        });
+        if (result.outcome === 'duplicate') {
+          throw new DuplicateJournalEntryError(entry.id);
+        }
+        return;
+      }
       const entries = await this.readJournalFromDisk(target);
       const duplicate = entries.some((existing) => existing.id === entry.id);
       if (duplicate) {
@@ -422,6 +490,16 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       return this.inMemoryJournalEntries
         .filter((entry) => entry.attemptId === attemptId)
         .map(normalizeJournalEntry);
+    }
+    const mode = await detectJournalMode(stateDir);
+    if (mode.kind === 'segmented') {
+      return listSegmentedEntriesForAttempt({
+        journalDir: mode.journalDir,
+        manifest: mode.manifest,
+        index: this.segmentIndex,
+        attemptId,
+        parseRecord: parseSegmentedJournalEntryStateRecord,
+      });
     }
     const target = path.join(stateDir, 'journal.json');
     const entries = await this.readJournalFromDisk(target);
