@@ -1850,4 +1850,247 @@ describe("checkLaneDiff (owned paths, OWN1)", () => {
       findings: [{ path: "packages/x/a/b.ts", rule: "outside-owned-paths" }],
     });
   });
+
+  it("allows a depth-one __tests__ test file with any stem in an owned file's directory", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/__tests__/anything.test.ts", status: "added" },
+        { path: "packages/x/src/__tests__/other.spec.ts", status: "added" },
+        { path: "packages/x/src/__tests__/c.spec.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/a.ts", "packages/x/src/c.tsx"] },
+    );
+    expect(verdict).toEqual({ ok: true, findings: [] });
+  });
+
+  it("allows a sibling <stem>.test.ts or <stem>.spec.ts next to an owned <stem>.ts file", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/a.test.ts", status: "added" },
+        { path: "packages/x/src/a.spec.ts", status: "modified" },
+      ],
+      { ownedPaths: ["packages/x/src/a.ts"] },
+    );
+    expect(verdict).toEqual({ ok: true, findings: [] });
+  });
+
+  it("refuses a colocated test path with .. traversal or missing package root", () => {
+    expect(
+      check([{ path: "packages/x/../x/a.test.ts", status: "added" }], { ownedPaths: ["packages/x/a.ts"] }),
+    ).toEqual({
+      ok: false,
+      findings: [{ path: "packages/x/../x/a.test.ts", rule: "outside-owned-paths" }],
+    });
+    expect(check([{ path: "packages/x/a.test.ts", status: "added" }], { ownedPaths: ["packages/x/a.ts"] })).toEqual({
+      ok: true,
+      findings: [],
+    });
+    expect(
+      check([{ path: "src/a.test.ts", status: "added" }], {
+        allowedPathPrefixes: ["src"],
+        ownedPaths: ["src/a.ts"],
+      }),
+    ).toEqual({
+      ok: false,
+      findings: [{ path: "src/a.test.ts", rule: "outside-owned-paths" }],
+    });
+  });
+
+  it("refuses a test file under an unrelated directory", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/sub/a.test.ts", status: "added" },
+        { path: "packages/x/other/a.test.ts", status: "added" },
+        { path: "packages/x/src/b.test.ts", status: "added" },
+        { path: "packages/x/src2/__tests__/z.test.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/a.ts"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/src/sub/a.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/other/a.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/b.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src2/__tests__/z.test.ts", rule: "outside-owned-paths" },
+      ],
+    });
+  });
+
+  it("refuses a nested test file inside __tests__ subdirectories", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/__tests__/sub/x.test.ts", status: "added" },
+        { path: "packages/x/src/__tests__/sub/a.spec.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/a.ts"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/src/__tests__/sub/x.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/__tests__/sub/a.spec.ts", rule: "outside-owned-paths" },
+      ],
+    });
+  });
+
+  it("refuses colocated test files when the owned entry is a directory", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/__tests__/a.test.ts", status: "added" },
+        { path: "packages/x/src2/__tests__/b.test.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/__tests__/a.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src2/__tests__/b.test.ts", rule: "outside-owned-paths" },
+      ],
+    });
+    expect(
+      check([{ path: "packages/x/__tests__/a.test.ts", status: "added" }], { ownedPaths: ["packages/x/src"] }),
+    ).toEqual({
+      ok: false,
+      findings: [{ path: "packages/x/__tests__/a.test.ts", rule: "outside-owned-paths" }],
+    });
+    expect(
+      check([{ path: "packages/x/src/a.test.ts", status: "added" }], { ownedPaths: ["packages/x/src/a.ts"] }),
+    ).toEqual({ ok: true, findings: [] });
+  });
+
+  it("refuses colocated test files when the owned entry is a glob", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/a.test.ts", status: "added" },
+        { path: "packages/x/src/__tests__/a.test.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/*.ts"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/src/a.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/__tests__/a.test.ts", rule: "outside-owned-paths" },
+      ],
+    });
+    expect(
+      check([{ path: "packages/x/src/__tests__/a.test.ts", status: "added" }], {
+        ownedPaths: ["packages/x/src/**/*.ts"],
+      }),
+    ).toEqual({
+      ok: false,
+      findings: [{ path: "packages/x/src/__tests__/a.test.ts", rule: "outside-owned-paths" }],
+    });
+    expect(
+      check([{ path: "packages/x/src/__tests__/a.test.ts", status: "added" }], {
+        ownedPaths: ["packages/x/src/a.ts"],
+      }),
+    ).toEqual({ ok: true, findings: [] });
+  });
+
+  it("refuses a colocated test file outside allowedPathPrefixes", () => {
+    const changed = [{ path: "packages/y/src/a.test.ts", status: "added" as const }];
+    expect(check(changed, { ownedPaths: ["packages/y/src/a.ts"], allowedPathPrefixes: ["packages/y"] })).toEqual({
+      ok: true,
+      findings: [],
+    });
+    expect(check(changed, { ownedPaths: ["packages/y/src/a.ts"], allowedPathPrefixes: ["packages/x"] })).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/y/src/a.test.ts", rule: "outside-allowed-paths" },
+        { path: "packages/y/src/a.test.ts", rule: "outside-owned-paths" },
+      ],
+    });
+  });
+
+  it("refuses a non-test file next to an owned file or inside __tests__", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/b.ts", status: "added" },
+        { path: "packages/x/src/__tests__/helper.ts", status: "added" },
+        { path: "packages/x/src/a.test.tsx", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/a.ts"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/src/b.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/__tests__/helper.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/a.test.tsx", rule: "outside-owned-paths" },
+      ],
+    });
+  });
+
+  it("enforces case-sensitive matching for colocated test files", () => {
+    const verdict = check(
+      [
+        { path: "packages/x/src/Foo.test.ts", status: "added" },
+        { path: "packages/x/src/__TESTS__/foo.test.ts", status: "added" },
+      ],
+      { ownedPaths: ["packages/x/src/foo.ts"] },
+    );
+    expect(verdict).toEqual({
+      ok: false,
+      findings: [
+        { path: "packages/x/src/Foo.test.ts", rule: "outside-owned-paths" },
+        { path: "packages/x/src/__TESTS__/foo.test.ts", rule: "outside-owned-paths" },
+      ],
+    });
+    expect(check([{ path: "packages/x/src/__tests__/A.test.ts", status: "added" }], { ownedPaths: ["packages/x/src/foo.ts"] })).toEqual({
+      ok: true,
+      findings: [],
+    });
+  });
+
+  it("refuses hostile changedPaths entries with a typed verdict and leaves Object.prototype clean", () => {
+    let getterRuns = 0;
+    const getterPath: Record<string, unknown> = { status: "added" };
+    Object.defineProperty(getterPath, "path", {
+      enumerable: true,
+      get(): string {
+        getterRuns += 1;
+        throw new Error("hostile getter");
+      },
+    });
+    const ownProto: Record<string, unknown> = { path: "packages/x/a.ts", status: "added" };
+    Object.defineProperty(ownProto, "__proto__", { value: "x", enumerable: true });
+    const ownCtor = { path: "packages/x/a.ts", status: "added", constructor: 1 };
+    const sparse: unknown[] = new Array(2);
+    sparse[0] = { line: 1, text: "x" };
+    const hostiles: [string, unknown, string][] = [
+      ["null", null, ""],
+      ["undefined", undefined, ""],
+      ["a number", 7, ""],
+      ["a string", "packages/x/a.ts", ""],
+      ["a Proxy over a valid record", new Proxy({ path: "packages/x/a.ts", status: "added" }, {}), ""],
+      ["a throwing getter", getterPath, ""],
+      ["a sparse addedLines", { path: "packages/x/a.ts", status: "added", addedLines: sparse }, ""],
+      ["a number addedLines", { path: "packages/x/a.ts", status: "added", addedLines: 5 }, "packages/x/a.ts"],
+      ["a number path", { path: 5, status: "added" }, ""],
+      ["an own __proto__ key", ownProto, "packages/x/a.ts"],
+      ["an own constructor key", ownCtor, "packages/x/a.ts"],
+    ];
+    for (const [label, value, path] of hostiles) {
+      const verdict = checkLaneDiff({
+        changedPaths: [value as never],
+        allowedPathPrefixes: PREFIXES,
+        secretPatterns: SCRIPT_PATTERNS,
+        ownedPaths: ["packages/x/a.ts"],
+        isProxy,
+      });
+      expect(verdict, label).toEqual({
+        ok: false,
+        findings: [
+          { path, rule: "outside-allowed-paths" },
+          { path, rule: "outside-owned-paths" },
+        ],
+      });
+    }
+    expect(getterRuns).toBe(0);
+    expect(Object.keys(Object.prototype)).toEqual([]);
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+  });
 });
