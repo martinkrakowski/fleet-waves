@@ -11,6 +11,7 @@ import type {
   InspectLaneRunsPort,
   InspectLaneRunsRequest,
   InspectLaneRunsResult,
+  LaneRunSeatEscalationView,
   LaneRunStatusView,
 } from '../ports/in/InspectLaneRunsPort.in-port.js';
 import { CRASHED_START_GRACE_MINUTES } from '../ports/in/InspectLaneRunsPort.in-port.js';
@@ -29,9 +30,11 @@ import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
+import { laneRunSeatEscalated } from '../../domain/lane-run-step-facts.js';
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import { isLeaseLapsed } from '../../domain/lane-run-lease.js';
+import { SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 
 /** Code-unit string order (a deterministic sort for ids). */
 const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
@@ -230,6 +233,29 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   return latestHeadRefusalDetail(qualifierResultEntries(entries, record.runId, parked.qualifier));
 }
 
+/**
+ * The run's seat escalation (R7b3). Null when the journal holds no
+ * escalation-seat marker for this run, or when the recorded seat is not a
+ * non-empty string. A marker with no recorded escalation is spent; an
+ * unspent one names the trimmed seat. The attempt store is never read.
+ */
+function seatEscalationViewOf(
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+): LaneRunSeatEscalationView | null {
+  if (!laneRunSeatEscalated(entries, record.runId)) {
+    return null;
+  }
+  if (record.seatEscalation === null || record.seatEscalation === undefined) {
+    return { mode: SEAT_ESCALATION_MODE, seat: null, spent: true };
+  }
+  const seat = record.seatEscalation.seat;
+  if (typeof seat !== 'string' || seat.trim().length === 0) {
+    return null;
+  }
+  return { mode: SEAT_ESCALATION_MODE, seat: seat.trim(), spent: false };
+}
+
 /** The status view of one run from its record and journal. */
 async function statusViewOf(
   deps: InspectLaneRunsDependencies,
@@ -261,6 +287,7 @@ async function statusViewOf(
     attemptCount: record.attemptIds.length,
     prNumber: record.prNumber,
     lease: leaseView(record.lease, nowIso),
+    escalation: seatEscalationViewOf(record, entries),
   };
 }
 
