@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { encodeFrame, MAX_FRAME_BYTES, type JsonObject } from '@fleet/hostd-protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { main, parseArgs } from '../bin.js';
 import { createAuditLog, type AuditSink } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createHostProbeHandler } from '../handlers/host-probe.js';
@@ -406,6 +407,41 @@ describe('hostd stdio session', () => {
     for (const chunk of h.written) {
       expect(chunk.endsWith('\n')).toBe(true);
       expect(() => JSON.parse(chunk)).not.toThrow();
+    }
+  });
+
+  it('exits 2 on unknown or missing cli arguments and writes nothing to stdout', async () => {
+    const bad: string[][] = [
+      [],
+      ['--bogus'],
+      ['--version', '--stdio'],
+      ['--stdio'],
+      ['--stdio', '--config', '/c.json'],
+      ['--stdio', '--state-dir', '/s'],
+      ['--stdio', '--config', '', '--state-dir', '/s'],
+      ['--stdio', '--config', '/c.json', '--state-dir'],
+      ['--stdio', '--config', '/a', '--config', '/b', '--state-dir', '/s'],
+      ['--stdio', '--config', '/c.json', '--state-dir', '/s', '--state-dir', '/t'],
+      ['--stdio', '--config', '/c.json', '--state-dir', '/s', 'extra'],
+    ];
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      for (const argv of bad) {
+        expect(parseArgs(argv), argv.join(' ')).toBeUndefined();
+        expect(await main(argv), argv.join(' ')).toBe(2);
+      }
+      expect(stdout).not.toHaveBeenCalled();
+      expect(parseArgs(['--stdio', '--state-dir', '/s', '--config', '/c.json'])).toEqual({
+        mode: 'stdio',
+        configPath: '/c.json',
+        stateDir: '/s',
+      });
+      expect(await main(['--version'])).toBe(0);
+      expect(stdout).toHaveBeenCalledTimes(1);
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
     }
   });
 });

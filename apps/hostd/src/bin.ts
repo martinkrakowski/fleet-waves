@@ -1,5 +1,7 @@
+import { realpathSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createAuditLog, createFileAuditSink } from './audit-log.js';
 import { loadConfig } from './config.js';
 import { createHostProbeHandler } from './handlers/host-probe.js';
@@ -46,7 +48,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs | undefined {
   return { mode: 'stdio', configPath, stateDir };
 }
 
-async function main(argv: readonly string[]): Promise<number> {
+export async function main(argv: readonly string[]): Promise<number> {
   const args = parseArgs(argv);
   if (args === undefined) {
     process.stderr.write(USAGE);
@@ -73,12 +75,24 @@ async function main(argv: readonly string[]): Promise<number> {
   });
 }
 
-main(process.argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code;
-  },
-  () => {
-    process.stderr.write('fleet-hostd: failed to start\n');
-    process.exitCode = 1;
-  },
-);
+function isEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    () => {
+      process.stderr.write('fleet-hostd: failed to start\n');
+      process.exitCode = 1;
+    },
+  );
+}
