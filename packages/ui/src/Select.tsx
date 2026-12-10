@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { ReactNode, SelectHTMLAttributes } from 'react';
 import classes from './Select.module.css';
 
@@ -17,7 +18,8 @@ export function Select({
   children,
   ...rest
 }: SelectProps) {
-  const selectId = id;
+  const generatedId = useId();
+  const selectId = id ?? generatedId;
   return (
     <span
       className={[

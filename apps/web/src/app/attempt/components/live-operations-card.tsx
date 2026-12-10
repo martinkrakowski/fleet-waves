@@ -231,6 +231,12 @@ export function LiveOperationsCard({
         title: "Acceptance rejected.",
         detail: result.reason,
       });
+    } else if (!result.ok && result.kind === "timeout") {
+      setBanner({
+        tone: "warn",
+        title: "Acceptance outcome unknown.",
+        detail: result.reason,
+      });
     } else {
       setBanner({
         tone: "danger",
@@ -283,6 +289,7 @@ export function LiveOperationsCard({
                 title={`${spec.label} attempt ${data.attemptId}?`}
                 confirmLabel={spec.label}
                 confirmDisabled={inFlightOp !== null}
+                busy={inFlightOp === op}
                 onConfirm={() => void confirmAction(op)}
                 onCancel={() => setPendingOp(null)}
               >
@@ -332,6 +339,7 @@ export function LiveOperationsCard({
                   acceptanceRequest === null ||
                   !acceptanceRequest.ok
                 }
+                busy={acceptancePending}
                 onConfirm={() => void confirmAcceptance()}
                 onCancel={() => setAcceptanceOpen(false)}
               >
