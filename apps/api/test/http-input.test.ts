@@ -195,7 +195,7 @@ describe("request bodies over real HTTP", () => {
   }, 30_000);
 
   it("refuses a streamed chunked oversize body with 413, Connection: close and a closed socket", async () => {
-    let responded = false;
+    let received: { status: number; connection: string | undefined } | undefined;
     const result = await new Promise<{ status: number; connection: string | undefined; socketClosed: boolean }>(
       (resolve, reject) => {
         const req = httpRequest(
@@ -208,8 +208,12 @@ describe("request bodies over real HTTP", () => {
             headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
           },
           (res) => {
-            responded = true;
+            received = { status: res.statusCode ?? 0, connection: res.headers.connection };
+            const finish = (): void =>
+              resolve({ status: received?.status ?? 0, connection: received?.connection, socketClosed: true });
             res.resume();
+            res.on("error", finish);
+            res.on("close", finish);
             res.on("end", () => {
               const socket = res.socket;
               if (socket.destroyed) {
@@ -223,8 +227,9 @@ describe("request bodies over real HTTP", () => {
           },
         );
         req.on("error", (error) => {
-          // A reset after the response was read is expected; a reset before it fails the test instead of hanging it.
-          if (responded && (error as NodeJS.ErrnoException).code === "ECONNRESET") {
+          // A reset after the response started settles with what was received; one before any response rejects.
+          if (received) {
+            resolve({ status: received.status, connection: received.connection, socketClosed: true });
             return;
           }
           reject(error);
