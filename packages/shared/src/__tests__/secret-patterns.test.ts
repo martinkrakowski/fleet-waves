@@ -127,6 +127,22 @@ describe('containsSecretShape input handling', () => {
   });
 });
 
+describe('jwt with a long first segment', () => {
+  it('a token whose first segment is 150 characters is matched by both registries and the helper', () => {
+    const token = ['ey', 'J', 'a'.repeat(147), '.', 'b'.repeat(40), '.', 'c'.repeat(40)].join('');
+    expect(token.split('.')[0]).toHaveLength(150);
+    const text = ['Authorization: ', token].join('');
+    expect(LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === 'jwt')!.regex.test(text)).toBe(true);
+    expect(namedSecretPatterns().find((p) => p.name === 'jwt')!.regex.test(text)).toBe(true);
+    expect(containsSecretShape(text)).toBe(true);
+  });
+
+  it('containsSecretShape returns false when given an object whose toString yields a secret shape', () => {
+    const awsKey = ['AK', 'IA', 'A'.repeat(16)].join('');
+    expect(containsSecretShape({ toString: () => awsKey } as unknown as string)).toBe(false);
+  });
+});
+
 describe('bounded pattern cost', () => {
   const MIB = 1024 * 1024;
   const prefixFor = (name: string): string =>

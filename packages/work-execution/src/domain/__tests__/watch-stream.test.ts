@@ -846,6 +846,11 @@ describe("private key block single-line and mixed-content lines", () => {
     expect(out).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", FOOT, "after"]);
   });
 
+  it("a line with END before BEGIN leaves the block open so following lines are redacted", () => {
+    const out = readAll([FOOT + HEAD, SECRET, "after"]);
+    expect(out).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", "[REDACTED:private-key-body]"]);
+  });
+
   it("ordinary multi-line blocks render as before", () => {
     expect(readAll([HEAD, SECRET, FOOT, "after"])).toEqual([
       CANON_HEADER,
