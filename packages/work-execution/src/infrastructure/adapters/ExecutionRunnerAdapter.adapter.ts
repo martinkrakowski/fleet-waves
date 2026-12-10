@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify, types } from 'node:util';
 
-import { isValidHostName, snapshotPlainData } from '@fleet/shared';
+import { isSafeSshHost, isValidHostName, snapshotPlainData } from '@fleet/shared';
 
 import type { IsProxy } from '@fleet/shared';
 
@@ -643,9 +643,9 @@ function startAbortsConfirmed(stdout: string, stderr: string): boolean {
   return [...scan.tokens].every((token) => confirmedAborted.has(token));
 }
 
-/** An ssh destination that could inject options or split words never spawns. */
-function isSafeSshHost(host: string): boolean {
-  return host.length > 0 && !host.startsWith('-') && !/\s/.test(host);
+/** A TCP port the runner can be dialled on: an integer in 1..65535. */
+function isValidPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
 /** Fail-closed status: nothing observed, nothing concluded. */
@@ -682,17 +682,15 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
     const host = this.host();
     if (host !== undefined) {
       // v2: the installation host's port, and nothing else, ever.
-      return typeof host.remotePort === 'number' && Number.isFinite(host.remotePort)
-        ? host.remotePort
-        : undefined;
+      return isValidPort(host.remotePort) ? host.remotePort : undefined;
     }
-    if (this.options?.remotePort !== undefined) return this.options.remotePort;
-    const envPort = process.env.OCM_REMOTE_PORT;
-    if (envPort !== undefined && envPort.trim() !== '') {
-      const parsed = Number(envPort);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-    return undefined;
+    // A configured port that is not valid never falls back to the environment.
+    const configured = this.options?.remotePort;
+    if (configured !== undefined) return isValidPort(configured) ? configured : undefined;
+    const envPort = process.env.OCM_REMOTE_PORT?.trim() ?? '';
+    if (!/^[0-9]+$/.test(envPort)) return undefined;
+    const parsed = Number(envPort);
+    return isValidPort(parsed) ? parsed : undefined;
   }
 
   configuredRemoteHost(): string | null {
