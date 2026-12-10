@@ -1,18 +1,21 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { JsonObject } from '@fleet/hostd-protocol';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
 import { createWorktreeInspectHandler } from '../handlers/worktree-inspect.js';
 import { probeWorktreePath, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
 
-const TMP_ROOT = '/tmp/opencode';
+const created: string[] = [];
 
 function tempDir(prefix: string): string {
-  return mkdtempSync(path.join(TMP_ROOT, prefix));
+  const dir = mkdtempSync(path.join(tmpdir(), `hostd-read-${prefix}`));
+  created.push(dir);
+  return dir;
 }
 
 function initRepo(dir: string, fileName: string): string {
@@ -47,7 +50,7 @@ function pollArgs(jobRef: string): JsonObject {
 const HEX = 'abcdef0123456789abcdef0123456789abcdef01'.slice(0, 24);
 
 afterAll(() => {
-  // Temp dirs live under /tmp/opencode, which is wiped between runs.
+  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 describe('worktree.inspect handler', () => {
@@ -200,10 +203,16 @@ describe('path confinement', () => {
 });
 
 describe('gate.poll handler', () => {
-  const stateRoot = tempDir('gate-state-');
-  const handler = createGatePollHandler({ config: configFor([], stateRoot) });
+  let stateRoot = '';
+  let handler: ReturnType<typeof createGatePollHandler>;
   const jobRef = `${HEX}-c1`;
-  const jobDir = path.join(stateRoot, jobRef);
+  let jobDir = '';
+
+  beforeAll(() => {
+    stateRoot = tempDir('gate-state-');
+    handler = createGatePollHandler({ config: configFor([], stateRoot) });
+    jobDir = path.join(stateRoot, jobRef);
+  });
 
   it('reads LOST when the job directory does not exist', async () => {
     const outcome = await handler.handle(pollArgs(`${HEX}-c9`));
@@ -328,8 +337,13 @@ describe('gate.poll handler', () => {
 });
 
 describe('gate.list handler', () => {
-  const stateRoot = tempDir('gate-list-');
-  const handler = createGateListHandler({ config: configFor([], stateRoot) });
+  let stateRoot = '';
+  let handler: ReturnType<typeof createGateListHandler>;
+
+  beforeAll(() => {
+    stateRoot = tempDir('gate-list-');
+    handler = createGateListHandler({ config: configFor([], stateRoot) });
+  });
 
   function job(name: string, files: Record<string, string>): void {
     mkdirSync(path.join(stateRoot, name), { recursive: true });
@@ -371,6 +385,37 @@ describe('gate.list handler', () => {
     expect(entries.length).toBeLessThan(515);
   });
 
+  it('skips job directories whose files are refused or whose runId is too long, without failing the list', async () => {
+    const p = '9876543210fedcba9876543210fedcba'.slice(0, 24);
+    job(`${p}-c1`, { meta: '1 2 run-ok\n' });
+    job(`${p}-c2`, { meta: '' });
+    rmSync(path.join(stateRoot, `${p}-c2`, 'meta'));
+    const target = path.join(tempDir('gate-meta-target-'), 'meta');
+    writeFileSync(target, '1 2\n');
+    symlinkSync(target, path.join(stateRoot, `${p}-c2`, 'meta'));
+    job(`${p}-c3`, { meta: `1 2 ${'x'.repeat(70000)}\n` });
+    job(`${p}-c4`, { meta: `1 2 ${'r'.repeat(129)}\n` });
+    const realJob = tempDir('gate-real-job-');
+    writeFileSync(path.join(realJob, 'meta'), '1 2\n');
+    symlinkSync(realJob, path.join(stateRoot, `${p}-c5`));
+    const outcome = await handler.handle({ prefixes: [p] });
+    fail(outcome);
+    const refs = (outcome.result['entries'] as Array<{ jobRef: string }>).map((entry) => entry.jobRef);
+    expect(refs).toEqual([`${p}-c1`]);
+  });
+
+  it('skips a FIFO meta and refuses it on poll without blocking', async (ctx) => {
+    const p = '13579bdf02468ace13579bdf'.slice(0, 24);
+    job(`${p}-c6`, {});
+    const made = spawnSync('mkfifo', [path.join(stateRoot, `${p}-c6`, 'meta')]);
+    if (made.status !== 0) ctx.skip();
+    const outcome = await handler.handle({ prefixes: [p] });
+    fail(outcome);
+    expect(outcome.result['entries']).toEqual([]);
+    const poll = createGatePollHandler({ config: configFor([], stateRoot) });
+    expect(await poll.handle(pollArgs(`${p}-c6`))).toEqual({ ok: false, code: 'internal' });
+  });
+
   it('returns no entries when the state root does not exist', async () => {
     const missing = createGateListHandler({ config: configFor([], path.join(stateRoot, 'nope')) });
     const outcome = await missing.handle({ prefixes: [] });
@@ -392,7 +437,11 @@ describe('gate.list handler', () => {
 });
 
 describe('config gateStateDir', () => {
-  const configRoot = tempDir('gate-config-');
+  let configRoot = '';
+
+  beforeAll(() => {
+    configRoot = tempDir('gate-config-');
+  });
 
   function writeConfig(value: Record<string, unknown>): string {
     const configPath = path.join(configRoot, `config-${Math.random().toString(36).slice(2)}.json`);

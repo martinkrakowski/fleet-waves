@@ -1,4 +1,4 @@
-import { lstatSync, opendirSync, readFileSync, statSync, type Dir } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, type Dir } from 'node:fs';
 import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
@@ -6,6 +6,8 @@ import type { VerbHandlerOutcome } from '../session.js';
 
 const MAX_PID = 2 ** 22;
 const MAX_EXIT_CODE = 255;
+const MAX_STATE_FILE_BYTES = 64 * 1024;
+const MAX_RUN_ID_LENGTH = 128;
 
 export interface GateReadOptions {
   readonly config: ConfigLoadResult;
@@ -17,11 +19,34 @@ function isEnoent(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT';
 }
 
-function readTextFile(filePath: string): { ok: true; text: string } | { ok: false; missing: boolean } {
+type TextRead = { ok: true; text: string } | { ok: false; missing: boolean; refused: boolean };
+
+/**
+ * Reads a small regular file without following a link or blocking: the path
+ * must be a regular file by lstat, is opened non-blocking with no-follow, is
+ * re-checked by fstat and is size-capped. Anything else is refused.
+ */
+function readTextFile(filePath: string): TextRead {
+  let fd: number | null = null;
   try {
-    return { ok: true, text: readFileSync(filePath, 'utf8') };
+    const before = lstatSync(filePath);
+    if (!before.isFile() || before.size > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const after = fstatSync(fd);
+    if (!after.isFile() || after.size > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    const buffer = Buffer.alloc(MAX_STATE_FILE_BYTES + 1);
+    let total = 0;
+    for (;;) {
+      const count = readSync(fd, buffer, total, buffer.length - total, null);
+      if (count === 0) break;
+      total += count;
+      if (total > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    }
+    return { ok: true, text: buffer.subarray(0, total).toString('utf8') };
   } catch (error) {
-    return { ok: false, missing: isEnoent(error) };
+    return { ok: false, missing: isEnoent(error), refused: false };
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 }
 
@@ -46,15 +71,16 @@ interface GateMeta {
   readonly runId: string | null;
 }
 
-function readGateMeta(jobDir: string): { ok: true; meta: GateMeta } | { ok: false; missing: boolean } {
+function readGateMeta(jobDir: string): { ok: true; meta: GateMeta } | { ok: false; missing: boolean; refused: boolean } {
   const read = readTextFile(`${jobDir}/meta`);
-  if (!read.ok) return { ok: false, missing: read.missing };
+  if (!read.ok) return { ok: false, missing: read.missing, refused: read.refused };
   const tokens = read.text.trim().split(/\s+/);
-  if (tokens.length < 2 || tokens.length > 3) return { ok: false, missing: false };
+  if (tokens.length < 2 || tokens.length > 3) return { ok: false, missing: false, refused: false };
   const start = parseCount(tokens[0]);
   const deadline = parseCount(tokens[1]);
-  if (start === null || deadline === null) return { ok: false, missing: false };
+  if (start === null || deadline === null) return { ok: false, missing: false, refused: false };
   const runToken = tokens.length === 3 ? tokens[2] : undefined;
+  if (runToken !== undefined && runToken.length > MAX_RUN_ID_LENGTH) return { ok: false, missing: false, refused: true };
   const runId = runToken === undefined || runToken === '-' ? null : runToken;
   return { ok: true, meta: { start, deadline, runId } };
 }
@@ -78,11 +104,11 @@ function readGateExit(jobDir: string): { ok: true; exit: GateExit } | { ok: fals
   return { ok: true, exit: { code, ended, mac } };
 }
 
-function parsePid(jobDir: string): { ok: true; pid: number | null } | { ok: false } {
+function parsePid(jobDir: string): { ok: true; pid: number | null } | { ok: false; refused: boolean } {
   const read = readTextFile(`${jobDir}/pid`);
-  if (!read.ok) return read.missing ? { ok: true, pid: null } : { ok: false };
+  if (!read.ok) return read.missing ? { ok: true, pid: null } : { ok: false, refused: read.refused };
   const pid = parseCount(read.text.trim());
-  if (pid === null || pid === 0 || pid > MAX_PID) return { ok: false };
+  if (pid === null || pid === 0 || pid > MAX_PID) return { ok: false, refused: false };
   return { ok: true, pid };
 }
 
@@ -174,7 +200,8 @@ interface ListJob {
   readonly runId: string | null;
 }
 
-function listState(jobDir: string): string {
+/** The listed state, or `null` when a state file is refused (the entry is skipped). */
+function listState(jobDir: string): string | null {
   const timed = presence(`${jobDir}/timed-out`);
   if (timed === 'error') return 'lost';
   if (timed === 'present') return 'timed-out';
@@ -182,7 +209,7 @@ function listState(jobDir: string): string {
   if (exit === 'error') return 'lost';
   if (exit === 'present') return 'finished';
   const pidRead = parsePid(jobDir);
-  if (!pidRead.ok) return 'lost';
+  if (!pidRead.ok) return pidRead.refused ? null : 'lost';
   if (pidRead.pid !== null && isAlive(pidRead.pid, jobDir)) return 'running';
   return 'died';
 }
@@ -233,10 +260,13 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
           if (!isDirectory) continue;
           const meta = readGateMeta(jobDir);
           if (!meta.ok) {
+            if (meta.refused) continue;
             jobs.push({ jobRef: name, state: 'lost', start: 0, deadline: 0, runId: null });
             continue;
           }
-          jobs.push({ jobRef: name, state: listState(jobDir), start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId });
+          const state = listState(jobDir);
+          if (state === null) continue;
+          jobs.push({ jobRef: name, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId });
         }
       } catch {
         return refuseInternal();
