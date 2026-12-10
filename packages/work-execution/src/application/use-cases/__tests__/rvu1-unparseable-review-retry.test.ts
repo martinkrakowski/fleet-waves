@@ -4,7 +4,9 @@
  * through the real park-notice adapter, and resuming it re-requests the review.
  */
 
+import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { snapshotPlainData } from '@fleet/shared';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -25,7 +27,7 @@ import type {
 } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
-import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { LaneRunRepositoryAdapter, parseLaneRunStateRecord } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
@@ -769,5 +771,48 @@ describe('RVU1 resume of an ambiguous pre-merge park', () => {
     const after = await run(AFTER_RESUME);
     expect(after).toMatchObject({ outcome: 'acted', step: 'pre-merge' });
     expect(requests.length).toBe(requestsAtPark + 1);
+  });
+
+  it('an unreadable (unavailable) receipt with a review seat is re-requested once, then parks ambiguous with a question id', async () => {
+    const { harness, requests, asked, run } = await setup();
+    harness.setReceiptAnswer({ outcome: 'unavailable', reason: 'unreadable' });
+    let parked = await run();
+    for (let guard = 0; guard < 6 && parked.outcome !== 'parked'; guard += 1) {
+      parked = await run();
+    }
+    expect(parked).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'pre-merge' });
+    expect(requests.length).toBeGreaterThanOrEqual(1);
+    expect(asked).toHaveLength(1);
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toMatchObject({ reason: 'ambiguous', qualifier: 'pre-merge', questionId: 'q-review-1' });
+  });
+
+  it('a resume stamped at the same instant as the earlier review intent still starts a new generation', async () => {
+    const { requests, run, resume } = await setup();
+    let parked = await run();
+    for (let guard = 0; guard < 4 && parked.outcome !== 'parked'; guard += 1) {
+      parked = await run();
+    }
+    expect(parked).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    const requestsAtPark = requests.length;
+    // Every review intent so far is stamped LATER; resume at exactly LATER.
+    expect(await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000098', nowIso: LATER }))
+      .toMatchObject({ outcome: 'resume-recorded' });
+    expect(await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER }))
+      .toMatchObject({ outcome: 'resumed' });
+    const after = await run(LATER);
+    expect(after).toMatchObject({ outcome: 'acted', step: 'pre-merge' });
+    expect(requests.length).toBe(requestsAtPark + 1);
+  });
+});
+
+describe('RVU1 hostile input at the stored-record boundary', () => {
+  it('a Proxy-wrapped stored lane run record leaves the repository parser as a plain copy, never as the Proxy', () => {
+    const stored = JSON.parse(JSON.stringify(runRecord())) as object;
+    const wrapped = new Proxy(stored, {});
+    const parsed = parseLaneRunStateRecord(wrapped);
+    expect(parsed).toBeDefined();
+    expect(types.isProxy(parsed)).toBe(false);
+    expect(snapshotPlainData(parsed, types.isProxy).ok).toBe(true);
   });
 });

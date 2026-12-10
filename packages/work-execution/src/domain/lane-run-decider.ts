@@ -852,6 +852,8 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   };
 }
 
+// Inputs are not raw stored objects: `record` is the repository parser's plain copy and `facts` are built by
+// `gatherFacts` through descriptor-only reads (RVU1 boundary test pins the parser side).
 export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, nowIso: string): LaneRunDecision {
   try {
     const now = Date.parse(nowIso);
