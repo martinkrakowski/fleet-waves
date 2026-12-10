@@ -68,6 +68,10 @@ export interface ExecuteAuthorizedForgeActionRequest {
   };
 }
 
+/** Refusal reason when the attempt belongs to a different work order than the request names. */
+export const ATTEMPT_WORK_ORDER_MISMATCH_REASON =
+  'attempt-work-order-mismatch' as const;
+
 export type ExecuteAuthorizedForgeActionResult =
   | { readonly outcome: 'executed'; readonly pullRequestNumber?: number; readonly headSha: string }
   | {

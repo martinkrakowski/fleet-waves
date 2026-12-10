@@ -16,6 +16,7 @@ import type {
   ExecuteAuthorizedForgeActionRequest,
   ExecuteAuthorizedForgeActionResult,
 } from "../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js";
+import { ATTEMPT_WORK_ORDER_MISMATCH_REASON } from "../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js";
 import type { AcceptanceEvidencePort } from "../ports/out/AcceptanceEvidencePort.out-port.js";
 import type { OwnerDecisionPort } from "../ports/out/OwnerDecisionPort.out-port.js";
 import type { AttemptOwnerDecisionPort } from "../ports/out/AttemptOwnerDecisionPort.out-port.js";
@@ -595,6 +596,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
     );
     if (attempt === null || workOrder === null) {
       return { outcome: "refused", reason: "Attempt or work order not found" };
+    }
+
+    if (attempt.workOrderId !== request.workOrderId) {
+      return { outcome: "refused", reason: ATTEMPT_WORK_ORDER_MISMATCH_REASON };
     }
 
     // A moved head invalidates the readiness the action was authorised on.

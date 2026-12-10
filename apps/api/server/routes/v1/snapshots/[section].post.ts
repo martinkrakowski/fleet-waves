@@ -1,6 +1,6 @@
 // POST /v1/snapshots/:section: a publisher pushes a token-only snapshot of one
 // section (plan §5.3). Authentication and Content-Type are the security
-// middleware's; the narrow snapshot-push scope is checked here. The projection
+// middleware's; the orchestrate scope is checked here. The projection
 // store comes from runtime wiring, never a module global.
 import { defineEventHandler, setResponseStatus } from "h3";
 import {
@@ -17,7 +17,7 @@ import {
 } from "../../../wiring/runtime.js";
 import type { SnapshotSection } from "@fleet/work-execution";
 
-const SNAPSHOT_PUSH_SCOPE = "snapshot-push";
+const REQUIRED_SCOPE = "orchestrate";
 const SCOPE_REASON = "scope-required";
 const NOT_IMPLEMENTED = { code: "NOT_IMPLEMENTED", result: null };
 
@@ -29,7 +29,7 @@ export default defineEventHandler(async (event) => {
       return { operationId, ...NOT_IMPLEMENTED };
     }
     const token = presentedToken(event);
-    if (!holdsScope(token, SNAPSHOT_PUSH_SCOPE)) {
+    if (!holdsScope(token, REQUIRED_SCOPE)) {
       const failure = forbiddenEnvelope(operationId, SCOPE_REASON);
       setResponseStatus(event, failure.statusCode);
       return failure.body;
