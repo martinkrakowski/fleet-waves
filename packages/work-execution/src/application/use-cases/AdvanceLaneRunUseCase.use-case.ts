@@ -100,7 +100,7 @@ import {
   performDispatch,
   performPrepare,
 } from './advance-lane-run/prepare-dispatch.js';
-import { abandonAmbiguousIntentForStop, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
+import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
 import { performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
 import { performReview, reconcileReview } from './advance-lane-run/review-fix.js';
@@ -556,6 +556,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         return reconcileReview(this.ctx, record, gathered, decision, request);
       }
       return performReconcile(this.ctx, record, gathered, decision, request);
+    }
+    if (decision.kind === 'abandon-gate') {
+      return performAbandonGate(this.ctx, decision, request);
     }
     if (decision.kind === 'cancel') {
       return performCancel(this.ctx, decision, request);
