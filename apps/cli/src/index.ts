@@ -71,7 +71,7 @@ import { killallCommand, type KillallCliOptions } from './commands/killall.js';
 import { reportCommand, type ReportCliOptions } from './report.js';
 import {
   CliUsageError,
-  NON_ZERO_OUTCOMES,
+  SUCCESS_OUTCOMES,
   QUESTIONS_POSITIONAL_SUBCOMMANDS,
   type Payload,
   type CommandHandler,
@@ -407,34 +407,46 @@ function scorecardExitCode(result: Record<string, unknown>, outcome: string, sub
   return 1;
 }
 
+/** Read and list subcommands whose result is a plain object with no `outcome`. */
+const OUTCOME_LESS_COMMANDS: ReadonlySet<string> = new Set([
+  'coordination attention-items',
+  'coordination outstanding',
+  'questions list',
+  'merge list',
+]);
+
 /**
- * The process exit code for one command result: an outcome in
- * NON_ZERO_OUTCOMES is a refusal-family exit (1), anything else completes
- * (0). Exported for the CLI's exit-code tests, like the helpers around it.
+ * The process exit code for one command result: only an outcome in
+ * SUCCESS_OUTCOMES completes (0). A missing or non-string outcome and any
+ * unrecognised outcome exit 1; the four outcome-less read/list subcommands
+ * complete (0) when they return a plain object. Exported for the CLI's
+ * exit-code tests, like the helpers around it.
  */
 export function exitCodeForResult(result: unknown, group?: string, subcommand?: string): number {
-  if (typeof result === 'object' && result !== null && 'outcome' in result) {
-    const outcome = (result as { outcome: unknown }).outcome;
-    if (typeof outcome === 'string') {
-      if (group === 'scorecard') {
-        return scorecardExitCode(result as Record<string, unknown>, outcome, subcommand);
-      }
-      // `questions wait` reports the settled lifecycle state itself: answered
-      // and acknowledged complete the wait, while rejected, expired and
-      // timeout are refusal-family exits with the state named in the body.
-      if (group === 'questions' && subcommand === 'wait') {
-        return outcome === 'answered' || outcome === 'acknowledged' ? 0 : 1;
-      }
-      // `merge decide` journals a shadow decision: only a journalled (or
-      // already-journalled) decision completes; every refusal-family and
-      // not-ready/budget-exhausted outcome is exit 1.
-      if (group === 'merge' && subcommand === 'decide') {
-        return outcome === 'journalled' || outcome === 'already-journalled' ? 0 : 1;
-      }
-      if (NON_ZERO_OUTCOMES.has(outcome)) return 1;
-    }
+  if (typeof result !== 'object' || result === null) return 1;
+  const outcome = 'outcome' in result ? (result as { outcome: unknown }).outcome : undefined;
+  if (typeof outcome !== 'string') {
+    return !Array.isArray(result) && group !== undefined && subcommand !== undefined &&
+      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`)
+      ? 0
+      : 1;
   }
-  return 0;
+  if (group === 'scorecard') {
+    return scorecardExitCode(result as Record<string, unknown>, outcome, subcommand);
+  }
+  // `questions wait` reports the settled lifecycle state itself: answered
+  // and acknowledged complete the wait, while rejected, expired and
+  // timeout are refusal-family exits with the state named in the body.
+  if (group === 'questions' && subcommand === 'wait') {
+    return outcome === 'answered' || outcome === 'acknowledged' ? 0 : 1;
+  }
+  // `merge decide` journals a shadow decision: only a journalled (or
+  // already-journalled) decision completes; every refusal-family and
+  // not-ready/budget-exhausted outcome is exit 1.
+  if (group === 'merge' && subcommand === 'decide') {
+    return outcome === 'journalled' || outcome === 'already-journalled' ? 0 : 1;
+  }
+  return SUCCESS_OUTCOMES.has(outcome) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,19 +1480,33 @@ export async function runCli(
   }
 }
 
+/** How long a settled command may linger before the process is ended. */
+export const EXIT_FORCE_DELAY_MS = 50;
+
 /**
  * Process entry point. Runs the CLI against the real argument vector and
- * process streams and carries the exit code through `process.exitCode`.
+ * process streams and carries the exit code through `process.exitCode`. For a
+ * generic command group a short unref'd timer then ends the process once output has flushed, so a
+ * stray open handle cannot keep it alive.
  */
-export function main(): void {
-  void runCli(process.argv.slice(2)).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (error: unknown) => {
-      process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
-      process.exitCode = 1;
-    },
-  );
+export function main(run: (argv: readonly string[]) => Promise<number> = runCli): void {
+  const argv = process.argv.slice(2);
+  const group = groupTokenOf(argv);
+  const bounded = group !== undefined && Object.prototype.hasOwnProperty.call(COMMANDS, group);
+  const finish = (code: number): void => {
+    process.exitCode = code;
+    if (bounded) {
+      // Exit only once queued stdout and stderr writes have been handed to the
+      // OS, so a large result piped to a slow reader is never truncated.
+      setTimeout(() => {
+        process.stdout.write('', () => {
+          process.stderr.write('', () => process.exit(code));
+        });
+      }, EXIT_FORCE_DELAY_MS).unref();
+    }
+  };
+  void run(argv).then(finish, (error: unknown) => {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    finish(1);
+  });
 }
-

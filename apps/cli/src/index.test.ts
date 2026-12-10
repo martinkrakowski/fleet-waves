@@ -627,6 +627,47 @@ describe('CLI installation wiring', () => {
       expect(help.stdout.join('')).not.toContain('the shell never writes');
     });
   });
+  describe('exit codes through runCli', () => {
+    it('usage errors still exit 2', async () => {
+      const runtime = createFleetCliRuntime({ stateDir: tempDir });
+      const unknownGroup = createMockIo();
+      expect(await runCli(['no-such-group'], unknownGroup.io, runtime)).toBe(2);
+      const unknownSub = createMockIo();
+      expect(await runCli(['attempt', 'no-such-subcommand'], unknownSub.io, runtime)).toBe(2);
+      expect(unknownSub.stderr.join('')).not.toBe('');
+    });
+
+    it('exits 1 when attempt dispatch answers runner-unavailable', async () => {
+      const base = createFleetCliRuntime({ stateDir: tempDir });
+      const runtime = {
+        ...base,
+        execution: {
+          ...base.execution,
+          dispatchAttempt: {
+            dispatchAttempt: async () => ({ outcome: 'runner-unavailable', reason: 'no runner configured' }),
+          },
+        },
+      } as unknown as typeof base;
+      const { io, stdout } = createMockIo();
+      const code = await runCli(['attempt', 'dispatch', '--attemptId', 'att-1', '--worktreePath', tempDir], io, runtime);
+      expect(code).toBe(1);
+      expect(JSON.parse(stdout.join('')).outcome).toBe('runner-unavailable');
+    });
+
+    it.each([
+      [['questions', 'list']],
+      [['merge', 'list']],
+      [['coordination', 'attention-items', '--projectId', 'proj-1']],
+      [['coordination', 'outstanding', '--projectId', 'proj-1']],
+    ])('exits 0 for the outcome-less read command %j', async (argv) => {
+      const runtime = createFleetCliRuntime({ stateDir: tempDir });
+      const { io, stdout, stderr } = createMockIo();
+      const code = await runCli(argv, io, runtime);
+      expect({ code, stderr: stderr.join('') }).toEqual({ code: 0, stderr: '' });
+      expect(typeof JSON.parse(stdout.join(''))).toBe('object');
+    });
+  });
+
   describe('orchestrator group', () => {
     it('prints the orchestrator help with exit 0 before loading any installation, and lists the group in the main help', async () => {
       const invalidFilePath = join(tempDir, 'invalid-fleet.json');
