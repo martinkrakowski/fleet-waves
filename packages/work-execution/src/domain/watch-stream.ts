@@ -273,22 +273,33 @@ export function redactWatchLine(line: unknown): RedactWatchLineResult {
   });
 }
 
-const PEM_BEGIN = /BEGIN [A-Z ]{0,40}PRIVATE KEY/g;
-const PEM_END = /END [A-Z ]{0,40}PRIVATE KEY/g;
-const PEM_STANDALONE_HEADER = /^\s*-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----\s*$/;
-const PEM_STANDALONE_FOOTER = /^\s*-----END [A-Z ]{0,40}PRIVATE KEY-----\s*$/;
+const KEY_ANCHOR = 'PRIVATE KEY';
+const MARKER_REACH = 64;
+const PEM_STANDALONE_HEADER = /^\s*-----BEGIN [A-Z0-9 ]{0,58}PRIVATE KEY-----\s*$/;
+const PEM_STANDALONE_FOOTER = /^\s*-----END [A-Z0-9 ]{0,60}PRIVATE KEY-----\s*$/;
 const PEM_CANONICAL_HEADER = '-----[REDACTED:private-key-block]-----';
 const PEM_CANONICAL_FOOTER = '-----END PRIVATE KEY-----';
-
-function lastMatchIndex(pattern: RegExp, text: string): number {
-  let last = -1;
-  for (const match of text.matchAll(pattern)) {
-    last = match.index;
-  }
-  return last;
-}
 const PEM_HEADER_MARKER = '[REDACTED:private-key-block]';
 const PEM_BODY_MARKER = '[REDACTED:private-key-body]';
+
+function isMarkerChar(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39) || code === 0x20;
+}
+
+/** The marker word ending an occurrence of the anchor at `anchor`, or null. Cost: `O(MARKER_REACH)`. */
+function markerBefore(line: string, anchor: number): 'begin' | 'end' | null {
+  let from = anchor;
+  while (from > 0 && anchor - from < MARKER_REACH && isMarkerChar(line.charCodeAt(from - 1))) {
+    from -= 1;
+  }
+  const run = line.slice(from, anchor);
+  const begin = run.lastIndexOf('BEGIN ');
+  const end = run.lastIndexOf('END ');
+  if (begin < 0 && end < 0) {
+    return null;
+  }
+  return begin > end ? 'begin' : 'end';
+}
 
 /**
  * Redacts one line in the context of the lines before it. The registry rule for a private key
@@ -298,7 +309,8 @@ const PEM_BODY_MARKER = '[REDACTED:private-key-body]';
  * block therefore redacts the rest of the stream (fail closed). The context is recomputed from
  * every entry of the input buffer on each call, aged-out ones included; a body marker also opens
  * the context, so a header evicted by the line or byte caps still leaves the retained body markers
- * that carry it. Cost: `O(1)` regex tests on top of `redactWatchLine`.
+ * that carry it. Cost: linear in the line length, each anchor a look-back of at most 64
+ * characters, on top of `redactWatchLine`.
  */
 function redactInPemContext(
   line: unknown,
@@ -309,8 +321,16 @@ function redactInPemContext(
   }
   const subject =
     line.length > WATCH_BUFFER_LIMITS.maxLineChars ? line.slice(0, WATCH_BUFFER_LIMITS.maxLineChars) : line;
-  const lastBegin = Math.max(lastMatchIndex(PEM_BEGIN, subject), subject.lastIndexOf(PEM_HEADER_MARKER));
-  const lastEnd = lastMatchIndex(PEM_END, subject);
+  let lastBegin = subject.lastIndexOf(PEM_HEADER_MARKER);
+  let lastEnd = -1;
+  for (let anchor = subject.indexOf(KEY_ANCHOR); anchor >= 0; anchor = subject.indexOf(KEY_ANCHOR, anchor + 1)) {
+    const marker = markerBefore(subject, anchor);
+    if (marker === 'begin') {
+      lastBegin = Math.max(lastBegin, anchor);
+    } else if (marker === 'end') {
+      lastEnd = anchor;
+    }
+  }
   if (lastBegin < 0 && lastEnd < 0) {
     if (inPem) {
       return { ok: true, line: PEM_BODY_MARKER, inPem: true };
