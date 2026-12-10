@@ -597,6 +597,33 @@ describe("orchestrator lifecycle registration recovery", () => {
     await lifecycle.stop();
   });
 
+  it("restarts the retry delay from the base after a successful registration", async () => {
+    let attempts = 0;
+    const { lifecycle, calls } = lifecycleWith(
+      {
+        heartbeat: errorEnvelope("NOT_FOUND"),
+        register: () => {
+          attempts += 1;
+          return attempts === 3
+            ? envelope({ outcome: "registered" })
+            : errorEnvelope("transport-error");
+        },
+      },
+      { randomFn: () => 1 },
+    );
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(1_000 + 2_000);
+    expect(lifecycle.status()).toBe("registered");
+    // Heartbeat NOT_FOUND re-registers at once, and that attempt fails.
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(registerCalls(calls)).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(registerCalls(calls)).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(registerCalls(calls)).toHaveLength(5);
+    await lifecycle.stop();
+  });
+
   it("starts heartbeating once a retried registration succeeds", async () => {
     let attempts = 0;
     const { lifecycle, calls } = lifecycleWith(
@@ -758,7 +785,7 @@ describe("orchestrator lifecycle registration recovery", () => {
     await lifecycle.stop();
   });
 
-  it("shares one in-flight registration between a re-registration and a due retry", async () => {
+  it("sends no second registration from a heartbeat tick while a re-registration is open", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;

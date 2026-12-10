@@ -398,7 +398,9 @@ describe("handler scope parity", () => {
   it("rejects a handler scope outside FROZEN_SCOPES", () => {
     const scopes = extractHandlerScopes('const S = "snapshot-push"; holdsScope(token, S)');
     expect(scopes).toEqual(["snapshot-push"]);
-    expect(handlerScopeProblems("POST", "/v1/snapshots/:section", scopes)).not.toEqual([]);
+    expect(handlerScopeProblems("POST", "/v1/snapshots/:section", scopes)).toContain(
+      'POST /v1/snapshots/:section: handler scope "snapshot-push" is not a frozen scope',
+    );
     expect(handlerScopeProblems("POST", "/v1/snapshots/:section", ["operate"])).not.toEqual([]);
     expect(handlerScopeProblems("POST", "/v1/snapshots/:section", ["orchestrate"])).toEqual([]);
   });

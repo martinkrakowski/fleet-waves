@@ -12,7 +12,10 @@ import type {
   CapacityReservationRecord,
   WorkOrderRecord,
 } from '../domain/execution-records.js';
-import type { AttemptRepositoryPort } from '../application/ports/out/AttemptRepositoryPort.out-port.js';
+import {
+  AttemptRevisionConflictError,
+  type AttemptRepositoryPort,
+} from '../application/ports/out/AttemptRepositoryPort.out-port.js';
 import type {
   ExecutionJournalPort,
   ReserveCapacityAtomicallyRequest,
@@ -321,11 +324,36 @@ describe('DispatchAttemptUseCase keeps a recoverable record around the runner st
     const result = await setup.useCase.dispatchAttempt(validDispatchRequest());
 
     expect(setup.runner.startCalls).toHaveLength(1);
-    expect(result).toMatchObject({ outcome: 'started', sessionId: 'session-1' });
+    expect(result).toMatchObject({
+      outcome: 'started',
+      sessionId: 'session-1',
+      attempt: { state: 'running', sessionId: 'session-1' },
+    });
     expect(setup.attemptRepo.attempts.get('attempt-1')).toMatchObject({
       state: 'running',
       sessionId: 'session-1',
     });
+    expectReservationHeld(setup);
+  });
+
+  it('returns unknown when the running save conflicts after the completed journal append throws', async () => {
+    const setup = makeDispatchSetup({ failingStatuses: ['completed'] });
+    const save = setup.attemptRepo.saveAttempt.bind(setup.attemptRepo);
+    setup.attemptRepo.saveAttempt = async (record) => {
+      if (record.state === 'running') {
+        throw new AttemptRevisionConflictError(record.id, 1, 1);
+      }
+      await save(record);
+    };
+
+    const result = await setup.useCase.dispatchAttempt(validDispatchRequest());
+
+    expect(setup.runner.startCalls).toHaveLength(1);
+    expect(result).toMatchObject({
+      outcome: 'unknown',
+      reason: 'second revision conflict; started session session-1 stopped (still-running)',
+    });
+    expect(setup.journal.entries.at(-1)).toMatchObject({ status: 'uncertain', sessionId: 'session-1' });
     expectReservationHeld(setup);
   });
 
