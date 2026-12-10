@@ -11,17 +11,20 @@
  * rename over the target stays atomic. The lock is released in a `finally`,
  * on every outcome.
  *
- * The candidate is validated by the real `parseInstallation` again here, at
- * the moment of writing, so a caller cannot bypass the loader by calling this
- * directly. The file is written to a temporary name in the same directory and
- * renamed over the target, with mode 600 from creation, so a reader never
- * sees a half-written installation file.
+ * The candidate is validated by the real `parseInstallation` and
+ * `checkInstallationModel` again here, at the moment of writing, so a caller
+ * cannot bypass the loader by calling this directly. The file is written to a
+ * temporary name in the same directory and renamed over the target, with mode
+ * 600 from creation, so a reader never sees a half-written installation file.
+ * After the rename the parent directory is synced on a best-effort basis.
  */
 
 import { createHash, randomBytes } from "node:crypto";
 import { open, readFile, rename, rm, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 
 import {
+  checkInstallationModel,
   isFleetInstallationV2,
   parseInstallation,
   writeInstallationV2,
@@ -101,12 +104,13 @@ export type WriteInstallationResult =
  *
  * Refused, never repaired: a file whose current hash is not `expectedHash`
  * (including a file that appeared or disappeared since it was read); a
- * candidate the real `parseInstallation` rejects, with its errors unchanged;
- * a file that cannot be read; a write whose lock another writer already
- * holds (`locked`, reported at once without waiting); a write whose temp
- * file or rename fails (`write-failed`). On acceptance the bytes are written
+ * candidate the real `parseInstallation` or `checkInstallationModel` rejects,
+ * with its errors unchanged; a file that cannot be read; a write whose lock
+ * another writer already holds (`locked`, reported at once without waiting); a
+ * write whose temp file or rename fails (`write-failed`). On acceptance the bytes are written
  * to a temporary name in the same directory with mode 600 from creation,
- * fsynced and renamed over the target, and the new hash is returned.
+ * fsynced and renamed over the target, the parent directory is synced where
+ * possible, and the new hash is returned.
  */
 export async function writeInstallation(
   request: WriteInstallationRequest,
@@ -190,6 +194,17 @@ export async function writeInstallation(
       };
     }
 
+    const checked = checkInstallationModel(parsed.installation);
+    if (checked.errors.length > 0) {
+      return {
+        status: "refused",
+        file,
+        currentHash,
+        reason: "invalid",
+        errors: checked.errors,
+      };
+    }
+
     // Already loader-accepted and narrowed to v2 above, so these are the exact
     // bytes the file will hold and the hash the caller gets back.
     const bytes = Buffer.from(writeInstallationV2(parsed.installation), "utf8");
@@ -213,6 +228,7 @@ export async function writeInstallation(
         errors: [`${file}: could not be written (${(error as Error).message})`],
       };
     }
+    await syncDirectory(dirname(file));
     return { status: "written", file, hash: sha256Of(bytes) };
   } finally {
     // Remove the lock first, so a failing close can never leave it behind,
@@ -260,6 +276,23 @@ async function describeHeldLock(lockFile: string): Promise<string> {
     return `${lockFile}: stale lock held by ${holder}, which is no longer running; if no fleet write is in progress, remove ${lockFile} and retry. Nothing was read or changed.`;
   }
   return `${lockFile}: held by ${holder}; another write is in progress. If no fleet write is running, remove ${lockFile} and retry. Nothing was read or changed.`;
+}
+
+/**
+ * Sync a directory so a rename inside it is durable. Best-effort: the file has
+ * already been replaced, so no error here changes the outcome of the write.
+ */
+async function syncDirectory(directory: string): Promise<void> {
+  try {
+    const handle = await open(directory, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Not every filesystem can open or sync a directory.
+  }
 }
 
 function isProcessAlive(pid: number): boolean {
