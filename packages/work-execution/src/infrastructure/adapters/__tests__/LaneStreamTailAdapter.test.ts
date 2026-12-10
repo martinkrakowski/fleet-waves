@@ -575,3 +575,49 @@ describe('LaneStreamTailAdapter handle identity', () => {
     expect(open).not.toHaveBeenCalled();
   });
 });
+
+describe('LaneStreamTailAdapter marker scan', () => {
+  it('handles a 256 KiB line of repeated BEGIN words in the window within two seconds', async () => {
+    const root = await makeRoot();
+    await writeLog(root, `${'BEGIN '.repeat(Math.ceil(LOOKBACK_BYTES / 6))}\nafter\n`);
+    const started = Date.now();
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
+    expect(result).toMatchObject({ outcome: 'ok' });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('handles a 256 KiB line of repeated BEGIN words in the lookback region within two seconds', async () => {
+    const root = await makeRoot();
+    const huge = `${'BEGIN '.repeat(Math.ceil(LOOKBACK_BYTES / 6))}\n`;
+    await writeLog(root, `${huge}tail-one\ntail-two\n`);
+    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 30, maxLines: 5 });
+    const started = Date.now();
+    const result = await adapter.tailLaneStream({ runId: RUN_ID });
+    expect(result).toMatchObject({ outcome: 'ok', lines: ['tail-one', 'tail-two'] });
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('bounds the marker reach to 64 characters and accepts the known forms', async () => {
+    const root = await makeRoot();
+    const far = `BEGIN ${'1'.repeat(100)} PRIVATE KEY`;
+    const forms = [
+      'BEGIN OPENSSH PRIVATE KEY',
+      '---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----',
+      `2026-12-10T00:00Z ${BEGIN}`,
+    ];
+    await writeLog(root, `${far}\n${BODY}\n`);
+    const adapter = new LaneStreamTailAdapter({ rootDir: root });
+    expect(await adapter.tailLaneStream({ runId: RUN_ID })).toMatchObject({ lines: [far, BODY] });
+    for (const form of forms) {
+      await writeLog(root, `${form}\n${BODY}\n`);
+      const result = await adapter.tailLaneStream({ runId: RUN_ID });
+      expect(result).toMatchObject({ outcome: 'ok' });
+      expect(JSON.stringify(result)).not.toContain(BODY);
+    }
+  });
+
+  it('replaces the whole window when the block began in the lookback and has no END in the window', async () => {
+    const lines = await tailWindow(`${BEGIN}\nplain-partial-line\n`, `  ${BODY}\nshort\n\n${BODY}\n`);
+    expect(lines).toEqual([MARK, MARK, MARK, MARK]);
+  });
+});

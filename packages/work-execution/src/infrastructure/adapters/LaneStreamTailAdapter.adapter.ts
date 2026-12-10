@@ -66,8 +66,43 @@ const DEFAULT_READ_TIMEOUT_MS = 2000;
 const PRIVATE_KEY_BODY_PLACEHOLDER = '[REDACTED:private-key-body]';
 /** How far before a window start the adapter looks for the last key-block marker. */
 export const LOOKBACK_BYTES = 256 * 1024;
-const KEY_BLOCK_BEGIN = /BEGIN [A-Z0-9 ]*PRIVATE KEY/;
-const KEY_BLOCK_END = /END [A-Z0-9 ]*PRIVATE KEY/;
+const KEY_ANCHOR = 'PRIVATE KEY';
+const MARKER_REACH = 64;
+
+type BlockMarker = 'begin' | 'end' | null;
+
+function isMarkerChar(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39) || code === 0x20;
+}
+
+/** The marker word ending an occurrence of the anchor at `anchor`, or null. Cost: O(MARKER_REACH). */
+function markerBefore(line: string, anchor: number): BlockMarker {
+  let from = anchor;
+  while (from > 0 && anchor - from < MARKER_REACH && isMarkerChar(line.charCodeAt(from - 1))) {
+    from -= 1;
+  }
+  const run = line.slice(from, anchor);
+  const begin = run.lastIndexOf('BEGIN ');
+  const end = run.lastIndexOf('END ');
+  if (begin < 0 && end < 0) {
+    return null;
+  }
+  return begin > end ? 'begin' : 'end';
+}
+
+/**
+ * Classifies a line by the last key-block marker on it. Linear in the line
+ * length: each literal anchor occurrence costs a bounded look-back.
+ */
+function lineMarker(line: string): BlockMarker {
+  let result: BlockMarker = null;
+  let anchor = line.indexOf(KEY_ANCHOR);
+  while (anchor >= 0) {
+    result = markerBefore(line, anchor) ?? result;
+    anchor = line.indexOf(KEY_ANCHOR, anchor + 1);
+  }
+  return result;
+}
 
 function isBoundedPositiveInteger(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= max;
@@ -119,12 +154,13 @@ function trimLineRange(bytes: Buffer, start: number, end: number): LineRange {
 /** True when the last block marker in `text` is a BEGIN marker (the block is still open). */
 function endsInsideKeyBlock(text: string): boolean {
   let inside = false;
-  for (const line of text.split('\n')) {
-    if (KEY_BLOCK_END.test(line)) {
-      inside = false;
-    } else if (KEY_BLOCK_BEGIN.test(line)) {
-      inside = true;
-    }
+  let position = 0;
+  while (position <= text.length) {
+    const newline = text.indexOf('\n', position);
+    const lineEnd = newline < 0 ? text.length : newline;
+    const marker = lineMarker(text.slice(position, lineEnd));
+    inside = marker === null ? inside : marker === 'begin';
+    position = lineEnd + 1;
   }
   return inside;
 }
@@ -167,7 +203,8 @@ function redactPrivateKeyBlocks(lines: readonly string[], startsInside: boolean)
   let inside = startsInside;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
-    const isEnd = KEY_BLOCK_END.test(line);
+    const marker = lineMarker(line);
+    const isEnd = marker === 'end';
     if (isEnd && !inside) {
       out.fill(PRIVATE_KEY_BODY_PLACEHOLDER, 0, index);
     } else if (inside && !isEnd) {
@@ -175,7 +212,7 @@ function redactPrivateKeyBlocks(lines: readonly string[], startsInside: boolean)
     }
     if (isEnd) {
       inside = false;
-    } else if (!inside && KEY_BLOCK_BEGIN.test(line)) {
+    } else if (!inside && marker === 'begin') {
       inside = true;
     }
   }
