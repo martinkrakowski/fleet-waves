@@ -434,15 +434,16 @@ describe('listSegmentedEntriesForAttempt', () => {
 
     // The writer is single-writer by contract (one caller at a time, under the journal lock), so the
     // appends run as one sequential writer while the lock-free listings run concurrently with it.
-    const writer = (async () => {
-      const outcomes: Array<{ readonly outcome: string }> = [];
-      for (let n = 0; n < 12; n += 1) {
-        outcomes.push(await appendSegmentedEntry({ ...appendOptions(journalDir, [], index), entry: entry(`id-${n}`, 'x') }));
-      }
-      return outcomes;
-    })();
-    const lists = Array.from({ length: 8 }, () => listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [], index)));
-    const [outcomes, ...listings] = await Promise.all([writer, ...lists]) as unknown as [Array<{ readonly outcome: string }>, ...TestRecord[][]];
+    // Listings are started (not awaited) after every append, so they overlap later appends and
+    // observe histories of many different lengths.
+    const pending: Array<Promise<TestRecord[]>> = [];
+    const outcomes: Array<{ readonly outcome: string }> = [];
+    for (let n = 0; n < 12; n += 1) {
+      outcomes.push(await appendSegmentedEntry({ ...appendOptions(journalDir, [], index), entry: entry(`id-${n}`, 'x') }));
+      pending.push(listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [], index)) as Promise<TestRecord[]>);
+      pending.push(listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [], index)) as Promise<TestRecord[]>);
+    }
+    const listings = await Promise.all(pending);
 
     expect(outcomes.every((result) => result.outcome === 'appended')).toBe(true);
     const listedIds = listings.map((records) => records.map((record) => record.id));
@@ -453,6 +454,9 @@ describe('listSegmentedEntriesForAttempt', () => {
       // Every concurrent listing is a journal-ordered prefix of the full history.
       expect(ids).toEqual(full.slice(0, ids.length));
     }
+    // The listings really overlapped the writer: several were multi-entry, with distinct lengths.
+    expect(listedIds.some((ids) => ids.length > 1)).toBe(true);
+    expect(new Set(listedIds.map((ids) => ids.length)).size).toBeGreaterThanOrEqual(3);
     expect(readFileSync(active, 'utf8')).toBe(Array.from({ length: 12 }, (_, n) => line(entry(`id-${n}`, 'x'))).join(''));
   });
 
