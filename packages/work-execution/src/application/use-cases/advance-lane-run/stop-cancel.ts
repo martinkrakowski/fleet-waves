@@ -274,6 +274,22 @@ export async function finishForceStop(ctx: AdvanceStepContext,
 }
 
 /**
+ * STOP1: the `abandon-gate` decision. A force stop closes an unread gate intent with one final
+ * `overtaken` `gate-abandoned-on-stop` result and calls no port: the detached gate job is not
+ * killed, it runs to its own deadline. A later gate result for the key is refused by the journal.
+ */
+export async function performAbandonGate(ctx: AdvanceStepContext,
+  decision: Extract<LaneRunDecision, { kind: 'abandon-gate' }>,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult> {
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'overtaken', 'gate-abandoned-on-stop');
+  if (resultRefusal !== null) {
+    return refusedResult(resultRefusal);
+  }
+  return { outcome: 'acted', step: 'gate', key: decision.key, result: 'overtaken', reasonCode: 'gate-abandoned-on-stop' };
+}
+
+/**
  * The G4e `cancel` decision (K4-5): the record-only cancel of a prepared,
  * never-dispatched attempt, journalled under its stop step key.
  */

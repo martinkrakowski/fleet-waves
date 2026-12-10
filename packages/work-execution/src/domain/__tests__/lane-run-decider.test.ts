@@ -703,10 +703,10 @@ describe('global rules', () => {
   });
 
   it('a pending unread intent wins over a stop request in either mode', () => {
-    const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'unread' as const };
+    const intent = { key: `${RUN_ID}/r0/collect/0/a1`, step: 'collect' as const, reconciliation: 'unread' as const };
     for (const stopMode of ['force', 'graceful'] as const) {
       const facts = baseFacts({ state: 'running', stopMode, attempt: attemptFact(), pendingIntent: intent });
-      expect(decide(record({}), facts)).toEqual({ kind: 'reconcile', step: 'gate', key: intent.key });
+      expect(decide(record({}), facts)).toEqual({ kind: 'reconcile', step: 'collect', key: intent.key });
     }
   });
 
