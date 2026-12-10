@@ -102,7 +102,9 @@ export async function checkFixPriorSettled(
   if (!prior || prior.workOrderId !== fix.workOrderId) {
     return { prior: null, refusal: 'Prior attempt not found for work order' };
   }
-  if (!FIX_READY_PRIOR_STATES.includes(prior.state)) {
+  const settledNormalized =
+    prior.state === 'ended' && (await isEndedSiblingNormalized(prior.id, fix.workOrderId, laneRun));
+  if (!FIX_READY_PRIOR_STATES.includes(prior.state) && !settledNormalized) {
     const label = attemptStateLabel(prior.state);
     return {
       prior,

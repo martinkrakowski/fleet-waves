@@ -309,7 +309,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   // is best effort), so the retry fact is a live read made only for a normalized fix-round collect refusal.
   const collectRefusalNormalized = laneRunCollectRefusalNormalized(entries, record.runId, record.round);
   const worktreeCleanForCollectRetry =
-    state === 'collecting' && record.round >= 1 && collectRefusalNormalized && latest !== null
+    state === 'collecting' && collectRefusalNormalized && latest !== null
       ? await worktreeCleanOf(ctx, latest)
       : false;
 

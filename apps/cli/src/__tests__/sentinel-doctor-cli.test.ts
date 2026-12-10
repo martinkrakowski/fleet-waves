@@ -384,7 +384,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(readFileSync(findings, 'utf8')).toContain('"action":"DA-resume"');
     expect(readFileSync(findings, 'utf8')).not.toContain(FAKE_KEY);
     for (const line of readFileSync(findings, 'utf8').trim().split('\n')) {
-      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' });
+      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v3' });
     }
     expect(readdirSync(dir).some((name) => /attention/i.test(name))).toBe(true);
   });

@@ -52,7 +52,15 @@ describe('LunaDoctorDiagnosisAdapter', () => {
     }).diagnose(bundle(), DEADLINE);
     expect(out).toEqual({ outcome: 'answered', answer: ANSWER });
     const prompt = JSON.parse(seen[0].prompt) as Record<string, unknown>;
-    expect(Object.keys(prompt).sort()).toEqual(['allowedActions', 'blindDriven', 'excerpts', 'invariantId', 'observedAt', 'recentVerdicts']);
+    expect(Object.keys(prompt).sort()).toEqual([
+      'allowedActions',
+      'blindDriven',
+      'excerpts',
+      'invariantId',
+      'observedAt',
+      'priorFindings',
+      'recentVerdicts',
+    ]);
     expect(seen[0].system).toContain('DA-resume');
   });
 
@@ -357,6 +365,52 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
   it('refuses a bundle whose history holds anything but verdict codes', async () => {
     const out = await adapter(async () => ({ object: ANSWER })).diagnose({ ...bundle(), verdictHistory: ['ok', 'sk-secret'] } as never, DEADLINE);
     expect(out).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-input' });
+  });
+
+  it('serializes prior finding summaries into the prompt and sends an empty list when there are none', async () => {
+    const built = buildDoctorEvidenceBundle(
+      { id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: ['x'], priorFindings: ['Runs gating with no job.', 'Retried once.'] },
+      types.isProxy,
+    );
+    if (!built.ok) throw new Error('fixture');
+    expect((JSON.parse((await seenPrompt(built.bundle)).prompt) as { priorFindings: string[] }).priorFindings).toEqual([
+      'Runs gating with no job.',
+      'Retried once.',
+    ]);
+    expect((JSON.parse((await seenPrompt(bundle())).prompt) as { priorFindings: string[] }).priorFindings).toEqual([]);
+  });
+
+  it('bounds each direct prior finding summary to 280 characters in the prompt', async () => {
+    const long = 'p'.repeat(2000);
+    const sent = await seenPrompt({ ...bundle(), priorFindings: [long, 'short'] } as never);
+    const prompt = JSON.parse(sent.prompt) as { priorFindings: string[] };
+    expect(prompt.priorFindings).toEqual(['p'.repeat(280), 'short']);
+  });
+
+  it('redacts a secret-shaped direct prior finding summary before it reaches the prompt', async () => {
+    const fakeKey = `sk-${'a1B2c3D4'.repeat(4)}`;
+    const sent = await seenPrompt({ ...bundle(), priorFindings: [`token ${fakeKey} seen`, 'clean note'] } as never);
+    const prompt = JSON.parse(sent.prompt) as { priorFindings: string[] };
+    expect(prompt.priorFindings[0]).not.toContain(fakeKey);
+    expect(prompt.priorFindings[0]).toContain('secret-shaped');
+    expect(prompt.priorFindings[1]).toBe('clean note');
+  });
+
+  it('refuses malformed priorFindings in the bundle with a named reason and makes no call', async () => {
+    let called = false;
+    const a = adapter(async () => {
+      called = true;
+      return { object: ANSWER };
+    });
+    for (const bad of ['one note', 7, ['a', 'b', 'c', 'd'], ['ok', 7]]) {
+      expect(await a.diagnose({ ...bundle(), priorFindings: bad } as never, DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'invalid-input' });
+    }
+    const proxied = new Proxy(['note'], {});
+    expect(await a.diagnose({ ...bundle(), priorFindings: proxied } as never, DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'hostile-input' });
+    const getter: Record<string, unknown> = {};
+    Object.defineProperty(getter, 'x', { enumerable: true, get() { throw new Error('boom'); } });
+    expect(await a.diagnose({ ...bundle(), priorFindings: getter } as never, DEADLINE)).toEqual({ outcome: 'unavailable', reasonCode: 'hostile-input' });
+    expect(called).toBe(false);
   });
 
   it('exposes its model and a prompt version for the findings row, and constrains the category in the schema', () => {
