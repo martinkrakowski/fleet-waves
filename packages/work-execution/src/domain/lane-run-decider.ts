@@ -1829,16 +1829,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       };
     }
 
-    // G4f / G4g: a graceful stop lets a started prepared attempt finish (or waits when parked).
+    // G4f / G4g: outside a park, a graceful stop parks a started prepared attempt as an
+    // ambiguous dispatch. A parked run reconciles it under G4j.
+    const parkedGraceful = facts.state === 'parked' && facts.stopMode === 'graceful';
     if (
+      facts.state !== 'parked' &&
       facts.stopMode === 'graceful' &&
       facts.attempt !== null &&
       facts.attempt.phase === 'prepared' &&
       facts.attempt.dispatchResult === 'started'
     ) {
-      if (facts.state === 'parked') {
-        return wait('parked');
-      }
       return park('ambiguous', 'dispatch');
     }
 
@@ -1850,9 +1850,10 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       return park('halted', null);
     }
 
-    // G4j: a force stop reconciles a started prepared attempt before it can be stopped.
+    // G4j: a force stop, or a graceful stop on a parked run, reconciles a started prepared
+    // attempt first.
     if (
-      facts.stopMode === 'force' &&
+      (facts.stopMode === 'force' || parkedGraceful) &&
       facts.attempt !== null &&
       facts.attempt.phase === 'prepared' &&
       facts.attempt.dispatchResult === 'started'
