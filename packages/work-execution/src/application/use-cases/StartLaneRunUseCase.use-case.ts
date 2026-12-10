@@ -122,6 +122,7 @@ const WORKTREE_REFUSAL_REASONS: Record<string, StartLaneRunIncompleteReason> = {
   'branch-exists-other': 'worktree-branch-exists-other',
   'git-refused': 'worktree-git-refused',
   'invalid-request': 'worktree-unknown',
+  'clone-config-untrusted': 'worktree-clone-config-untrusted',
 };
 
 /**
@@ -850,6 +851,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return {
         outcome: 'refused',
         result: { outcome: 'refused', reason: 'base-branch-missing' },
+      };
+    }
+    if (resolved.outcome === 'refused' && resolved.reason === 'clone-config-untrusted') {
+      return {
+        outcome: 'refused',
+        result: await this.recordIncomplete(request, 'worktree', 'worktree-clone-config-untrusted'),
       };
     }
     return {

@@ -47,6 +47,11 @@ import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
+import {
+  checkCloneConfigTrusted,
+  pinnedLocalGitArgv,
+  pinnedRemoteGitArgv,
+} from './GitClonePinning.helper.js';
 import { isValidAgyModel } from './AgyRunnerAdapter.adapter.js';
 import type {
   CommitLaneOutputRequest,
@@ -2031,6 +2036,16 @@ export class WorkspaceAdapter implements WorkspacePort {
     const { clonePath, worktreePath, branch, baseCommit } = request;
 
     try {
+      // 2b. The clone's own configuration is read (names only) before any
+      //     other command; an untrusted key refuses, an unanswered read is unknown.
+      const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'unknown' };
+      }
+
       // 3. Already there? A path that exists must be exactly what a prior
       //    start of this run would have made; anything else is refused.
       if (await this.pathExists(worktreePath, worktreePath, executor)) {
@@ -2039,7 +2054,7 @@ export class WorkspaceAdapter implements WorkspacePort {
 
       // 4. Branch taken elsewhere? (`--verify --quiet`: exit 1 means free.)
       const branchRun = await executor.run(
-        ['git', '-C', clonePath, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`],
+        pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (branchRun.exitCode === null || branchRun.error !== undefined) {
@@ -2058,7 +2073,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       //    caller-supplied ref — and check again. A null exit or an error
       //    on either command is `unknown`, as in step 6.
       const catFileRun = await executor.run(
-        ['git', '-C', clonePath, 'cat-file', '-e', `${baseCommit}^{commit}`],
+        pinnedLocalGitArgv(clonePath, ['cat-file', '-e', `${baseCommit}^{commit}`]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (catFileRun.exitCode === null || catFileRun.error !== undefined) {
@@ -2066,17 +2081,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
       if (catFileRun.exitCode !== 0) {
         const fetchRun = await executor.run(
-          [
-            'git', '-C', clonePath, '-c', 'core.hooksPath=/dev/null',
-            'fetch', '--quiet', 'origin',
-          ],
+          pinnedRemoteGitArgv(clonePath, 'fetch', ['--quiet', 'origin']),
           { timeoutMs: GIT_FETCH_TIMEOUT_MS },
         );
         if (fetchRun.exitCode === null || fetchRun.error !== undefined) {
           return { outcome: 'unknown' };
         }
         const catFileAfterFetchRun = await executor.run(
-          ['git', '-C', clonePath, 'cat-file', '-e', `${baseCommit}^{commit}`],
+          pinnedLocalGitArgv(clonePath, ['cat-file', '-e', `${baseCommit}^{commit}`]),
           { timeoutMs: GIT_TIMEOUT_MS },
         );
         if (catFileAfterFetchRun.exitCode === null || catFileAfterFetchRun.error !== undefined) {
@@ -2090,10 +2102,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       // 6. Create: one call, no `--force`. A non-zero exit refuses; a thrown
       //    or unanswered command is `unknown` — the worktree may or may not exist.
       const addRun = await executor.run(
-        [
-          'git', '-C', clonePath, '-c', 'core.hooksPath=/dev/null',
-          'worktree', 'add', '-b', branch, worktreePath, baseCommit,
-        ],
+        pinnedLocalGitArgv(clonePath, ['worktree', 'add', '-b', branch, worktreePath, baseCommit]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (addRun.exitCode === null || addRun.error !== undefined) {
@@ -2135,11 +2144,15 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     const ref = `refs/heads/${request.baseBranch}`;
     try {
+      const configCheck = await checkCloneConfigTrusted(executor, request.clonePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'unknown' };
+      }
       const run = await executor.run(
-        [
-          'git', '-C', request.clonePath, '-c', 'core.hooksPath=/dev/null',
-          'ls-remote', '--exit-code', 'origin', ref,
-        ],
+        pinnedRemoteGitArgv(request.clonePath, 'ls-remote', ['--exit-code', 'origin', ref]),
         { timeoutMs: GIT_FETCH_TIMEOUT_MS },
       );
       if (run.exitCode === null || run.error !== undefined) {
@@ -3437,14 +3450,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       executor.run(
         // --abbrev-ref applies to every later argument, so the commit is asked for before it:
         // stdout is the toplevel, the full HEAD commit, then the branch name.
-        ['git', '-C', worktreePath, 'rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD'],
+        pinnedLocalGitArgv(worktreePath, ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD']),
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
       executor.run(
-        ['git', '-C', worktreePath, 'status', '--porcelain', '--untracked-files=all'],
+        pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all']),
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
-      executor.run(['git', '-C', clonePath, 'worktree', 'list', '--porcelain'], {
+      executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']), {
         timeoutMs: GIT_TIMEOUT_MS,
       }),
     ]);

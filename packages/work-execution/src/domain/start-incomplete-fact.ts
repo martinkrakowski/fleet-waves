@@ -17,6 +17,7 @@ export type StartIncompleteReasonCode =
   | 'worktree-branch-exists-other'
   | 'worktree-git-refused'
   | 'worktree-unknown'
+  | 'worktree-clone-config-untrusted'
   | 'base-tip-unknown'
   | 'no-clone-on-host'
   | 'brief-rejected'
@@ -32,6 +33,7 @@ const REASON_CODES: readonly StartIncompleteReasonCode[] = [
   'worktree-branch-exists-other',
   'worktree-git-refused',
   'worktree-unknown',
+  'worktree-clone-config-untrusted',
   'base-tip-unknown',
   'no-clone-on-host',
   'brief-rejected',

@@ -1923,6 +1923,51 @@ describe('StartLaneRunUseCase', () => {
     }
   });
 
+  it('records worktree-clone-config-untrusted in the ledger and keeps the reservation held', async () => {
+    const answers: Array<{ readonly name: string; readonly prepare?: PrepareLaneWorktreeResult; readonly tip?: ResolveBaseTipResult }> = [
+      {
+        name: 'prepare',
+        prepare: { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['remote.<sub>.promisor'] },
+      },
+      {
+        name: 'base tip',
+        tip: { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['http.<sub>.proxy'] },
+      },
+    ];
+    for (const answer of answers) {
+      const harness = makeHarness();
+      if (answer.prepare !== undefined) {
+        harness.setWorktreeAnswers([answer.prepare]);
+      }
+      if (answer.tip !== undefined) {
+        harness.setResolveTipAnswer(answer.tip);
+      }
+      const result = await harness.useCase.startLaneRun(requestFixture());
+      expect(result, answer.name).toEqual({
+        outcome: 'incomplete',
+        runId: RUN_ID,
+        attemptId: ATTEMPT_ID,
+        step: 'worktree',
+        reason: 'worktree-clone-config-untrusted',
+      });
+      expect(await heldFor(harness.executionJournal, ATTEMPT_ID), answer.name).toBe(true);
+      expect(harness.briefCalls).toHaveLength(0);
+      const listed = await harness.executionJournal.listStartIncompleteForAttempt(ATTEMPT_ID);
+      expect(listed, answer.name).toEqual({
+        outcome: 'listed',
+        facts: [
+          {
+            attemptId: ATTEMPT_ID,
+            runId: RUN_ID,
+            step: 'worktree',
+            reasonCode: 'worktree-clone-config-untrusted',
+            recordedAtIso: NOW,
+          },
+        ],
+      });
+    }
+  });
+
   it('test 8d: a pre-seeded intent-recorded attempt reuses its base tip without resolving the forge tip', async () => {
     const harness = makeHarness();
     const OTHER_TIP = 'c'.repeat(40);
