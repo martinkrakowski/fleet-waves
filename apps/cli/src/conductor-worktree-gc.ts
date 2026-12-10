@@ -153,6 +153,8 @@ export interface WorktreeGcInput {
   readonly deadlineAtMs?: number;
   /** Resume the terminal-run scan after this run id (the previous sweep's `nextCursor`); absent starts from the beginning. */
   readonly cursor?: string | null;
+  /** Read just before the first removal: anything but `clear` removes nothing. Absent: no halt check (operator commands). */
+  readonly checkHalt?: () => Promise<'clear' | 'halted' | 'halt-unreadable'>;
 }
 
 /** The share of a bounded sweep's remaining time held back for the idle-worktree pass. */
@@ -257,6 +259,26 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   let refusedRunIds: readonly string[] = [];
   if (input.renew !== undefined && !(await input.renew())) {
     return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, orphanWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] };
+  }
+  if (input.checkHalt !== undefined) {
+    const checkHalt = input.checkHalt;
+    let status: 'clear' | 'halted' | 'halt-unreadable';
+    try {
+      status = await withTimeout(checkHalt(), WORKTREE_GC_CALL_TIMEOUT_MS, input.hold);
+    } catch {
+      status = 'halt-unreadable';
+    }
+    if (status !== 'clear') {
+      return {
+        dryRun,
+        runWorktrees: { outcome: status === 'halted' ? 'refused' : 'unknown', reason: status },
+        idleWorktrees: null,
+        orphanWorktrees: null,
+        gateJobs: null,
+        retrySoon: status === 'halt-unreadable',
+        refusedRunIds: [],
+      };
+    }
   }
   // The idle pass gets its own share of a bounded sweep, so a long run backlog
   // can never leave it with no time at all.
@@ -895,7 +917,7 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
 
 /** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
 export type WorktreeGcDecision =
-  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' | 'state-unreadable' }
+  | { readonly decision: 'skipped'; readonly reason: 'not-due' | 'lock' | 'dry-run' | 'disabled' | 'state-unwritable' | 'state-unreadable' | 'halted' | 'halt-unreadable' }
   | { readonly decision: 'deadline' }
   | { readonly decision: 'failed' }
   | {
@@ -937,6 +959,15 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
       : g.outcome === 'unknown'
         ? { unknown: g.reason }
         : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
+  if (
+    r.outcome !== 'reaped' &&
+    (r.reason === 'halted' || r.reason === 'halt-unreadable') &&
+    summary.idleWorktrees === null &&
+    (summary.orphanWorktrees ?? null) === null &&
+    (summary.gateJobs ?? null) === null
+  ) {
+    return { decision: 'skipped', reason: r.reason };
+  }
   if (r.outcome !== 'reaped') {
     return { decision: 'ran', removed: 0, skipped: 0, refused: 0, capped: false, idle, gateJobs, problem: r.reason, ...orphans };
   }
