@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
+import { hostname } from 'node:os';
 import * as path from 'node:path';
 
 import type { DaemonEventLineRead } from '../../domain/daemon-events.js';
@@ -9,6 +10,14 @@ export interface FileLockOptions {
   readonly timeoutMs?: number;
   /** Stale lock threshold in milliseconds (unused, retained for compatibility). */
   readonly staleThresholdMs?: number;
+  /** Called after the lock of a gone holder has been removed. A throw is ignored. */
+  readonly onTakeover?: (info: { readonly deadPid: number; readonly lockAgeMs: number }) => void;
+  /** Probe override: whether a process with this pid exists on this host. */
+  readonly isPidAlive?: (pid: number) => boolean;
+  /** Probe override: the boot id. `null` or `''` disables takeover. */
+  readonly readBootId?: () => Promise<string | null> | string | null;
+  /** Probe override: the host tag recorded in, and matched against, lock files. */
+  readonly hostTag?: string;
 }
 
 export class FileLockTimeoutError extends Error {
@@ -76,13 +85,131 @@ async function readLockHolderInfo(
   }
 }
 
+function lockHostTag(): string {
+  return hostname().replace(/[^A-Za-z0-9.]/g, '_').slice(0, 64) || 'host';
+}
+
+/** The Linux boot id; `null` on other platforms or when it cannot be read. */
+async function readLinuxBootId(): Promise<string | null> {
+  if (process.platform !== 'linux') return null;
+  try {
+    return (await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** `false` only when the system reports that no such process exists. */
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as { code?: unknown } | null)?.code !== 'ESRCH';
+  }
+}
+
+interface LockRecord {
+  readonly pid: number;
+  readonly host: string;
+  readonly bootId: string;
+  readonly time?: number;
+}
+
+/** Parse a lock file that names its holder completely; anything else is `null`. */
+function parseLockRecord(raw: string): LockRecord | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
+  const { pid, host, bootId, time } = data as Record<string, unknown>;
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (typeof host !== 'string' || host === '') return null;
+  if (typeof bootId !== 'string' || bootId === '') return null;
+  return { pid, host, bootId, ...(typeof time === 'number' ? { time } : {}) };
+}
+
+interface TakeoverContext {
+  readonly hostTag: string;
+  readonly bootId: string;
+  readonly isPidAlive: (pid: number) => boolean;
+  readonly onTakeover: FileLockOptions['onTakeover'];
+}
+
+/**
+ * Remove the lock at `lockPath` if its holder is gone: same host, and either an
+ * earlier boot or no process with that pid. The removal happens under an
+ * exclusive `${lockPath}.takeover` guard and only while the lock file still
+ * holds the bytes that were judged. A guard that already exists is left alone.
+ * Returns true when the lock was removed.
+ */
+async function takeOverDeadLock(lockPath: string, context: TakeoverContext): Promise<boolean> {
+  let originalRaw: string;
+  let mtimeMs: number;
+  try {
+    originalRaw = await fs.readFile(lockPath, 'utf8');
+    mtimeMs = (await fs.stat(lockPath)).mtimeMs;
+  } catch {
+    return false;
+  }
+  const recorded = parseLockRecord(originalRaw);
+  if (recorded === null || recorded.host !== context.hostTag) return false;
+  if (recorded.bootId === context.bootId && context.isPidAlive(recorded.pid)) return false;
+
+  const guardPath = `${lockPath}.takeover`;
+  const guardToken = `${process.pid}-${randomBytes(8).toString('hex')}`;
+  let guard: fs.FileHandle;
+  try {
+    guard = await fs.open(guardPath, 'wx', 0o600);
+  } catch {
+    return false;
+  }
+  try {
+    try {
+      await guard.writeFile(guardToken, 'utf8');
+    } catch {
+      // The guard was created here, so it is removed even when half written.
+      await fs.unlink(guardPath).catch(() => undefined);
+      return false;
+    } finally {
+      await guard.close();
+    }
+    if ((await fs.readFile(lockPath, 'utf8')) !== originalRaw) return false;
+    await fs.unlink(lockPath);
+    try {
+      context.onTakeover?.({
+        deadPid: recorded.pid,
+        lockAgeMs: Math.max(0, Date.now() - (recorded.time ?? mtimeMs)),
+      });
+    } catch {
+      // A failing observer must not stop the acquisition.
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      if ((await fs.readFile(guardPath, 'utf8')) === guardToken) {
+        await fs.unlink(guardPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Acquire an exclusive lock on `lockPath` using `fs.open(path, 'wx')` holding
- * a unique acquisition token (pid + random 16 hex + time). Fails closed on
- * contention: retries until timeoutMs, then throws FileLockTimeoutError.
- * Never takes over or unlinks a lock held by another process.
- * The lock is released in `finally` only if the lock file still contains
- * this acquisition's token.
+ * a unique JSON acquisition token (pid, random nonce, time, host tag and, on
+ * Linux, boot id). On contention the lock is taken over only when its holder is
+ * gone: same host tag, and either an earlier boot or no process with that pid.
+ * Without a boot id, or with a token that does not name all of these, nothing
+ * is taken over. Otherwise retries until timeoutMs, then throws
+ * FileLockTimeoutError. The lock is released in `finally` only if the lock file
+ * still contains this acquisition's token.
  */
 export async function withFileLock<T>(
   lockPath: string,
@@ -92,7 +219,24 @@ export async function withFileLock<T>(
   const timeoutMs = options?.timeoutMs ?? 10_000;
   const pollIntervalMs = 25;
   const startTime = Date.now();
-  const token = `${process.pid}-${randomBytes(8).toString('hex')}-${Date.now()}`;
+  const host = options?.hostTag ?? lockHostTag();
+  const bootId =
+    options?.readBootId !== undefined ? await options.readBootId() : await readLinuxBootId();
+  const takeover: TakeoverContext | null = bootId
+    ? {
+        hostTag: host,
+        bootId,
+        isPidAlive: options?.isPidAlive ?? processExists,
+        onTakeover: options?.onTakeover,
+      }
+    : null;
+  const token = JSON.stringify({
+    pid: process.pid,
+    nonce: randomBytes(8).toString('hex'),
+    time: startTime,
+    host,
+    ...(bootId ? { bootId } : {}),
+  });
 
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
 
@@ -126,6 +270,10 @@ export async function withFileLock<T>(
 
       if (!isEexist) {
         throw error;
+      }
+
+      if (takeover !== null && (await takeOverDeadLock(lockPath, takeover))) {
+        continue;
       }
 
       if (Date.now() - startTime >= timeoutMs) {
