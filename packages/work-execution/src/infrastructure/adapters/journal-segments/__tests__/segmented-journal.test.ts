@@ -432,19 +432,26 @@ describe('listSegmentedEntriesForAttempt', () => {
     const index = new SegmentIndex();
     const active = join(journalDir, 'active-1.jsonl');
 
-    const appends = Array.from({ length: 12 }, (_, n) =>
-      appendSegmentedEntry({ ...appendOptions(journalDir, [], index), entry: entry(`id-${n}`, 'x') }),
-    );
+    // The writer is single-writer by contract (one caller at a time, under the journal lock), so the
+    // appends run as one sequential writer while the lock-free listings run concurrently with it.
+    const writer = (async () => {
+      const outcomes: Array<{ readonly outcome: string }> = [];
+      for (let n = 0; n < 12; n += 1) {
+        outcomes.push(await appendSegmentedEntry({ ...appendOptions(journalDir, [], index), entry: entry(`id-${n}`, 'x') }));
+      }
+      return outcomes;
+    })();
     const lists = Array.from({ length: 8 }, () => listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [], index)));
-    const results = await Promise.all([...appends, ...lists]) as unknown as Array<{ readonly outcome: string } | TestRecord[]>;
+    const [outcomes, ...listings] = await Promise.all([writer, ...lists]) as unknown as [Array<{ readonly outcome: string }>, ...TestRecord[][]];
 
-    expect((results.slice(0, 12) as Array<{ readonly outcome: string }>).every((result) => result.outcome === 'appended')).toBe(true);
-    const listedIds = (results.slice(12) as TestRecord[][]).map((records) => records.map((record) => record.id));
-    const full = listedIds.find((ids) => ids.length === 12);
+    expect(outcomes.every((result) => result.outcome === 'appended')).toBe(true);
+    const listedIds = listings.map((records) => records.map((record) => record.id));
+    // A listing after the writer finishes sees the whole history, in append order.
+    const full = (await listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [], index))).map((record) => record.id);
     expect(full).toEqual(Array.from({ length: 12 }, (_, n) => `id-${n}`));
     for (const ids of listedIds) {
       // Every concurrent listing is a journal-ordered prefix of the full history.
-      expect(ids).toEqual(full?.slice(0, ids.length));
+      expect(ids).toEqual(full.slice(0, ids.length));
     }
     expect(readFileSync(active, 'utf8')).toBe(Array.from({ length: 12 }, (_, n) => line(entry(`id-${n}`, 'x'))).join(''));
   });
