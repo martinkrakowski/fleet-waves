@@ -1005,6 +1005,10 @@ function usableRequestLists(request: unknown): OptionalPathLists | null {
   if (request === null || typeof request !== 'object') {
     return null;
   }
+  // A Proxy can hide a key from the own-key probe, so refuse it before any property is read.
+  if (types.isProxy(request)) {
+    return null;
+  }
   const worktreePath = stringField(request, 'worktreePath');
   if (worktreePath === undefined || worktreePath.length === 0 || !isAbsolute(worktreePath)) {
     return null;

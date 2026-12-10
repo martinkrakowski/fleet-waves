@@ -1769,6 +1769,22 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     }
   });
 
+  it('refuses a request Proxy that hides ownedPaths or expectedArtifacts, and runs no scan', async () => {
+    for (const hidden of ['ownedPaths', 'expectedArtifacts'] as const) {
+      const { adapter, executor, fakeDiff } = makeAdapter(happyGit);
+      const target = { ...REQUEST, [hidden]: ['src/'] };
+      const hiding = new Proxy(target, {
+        getOwnPropertyDescriptor: (t, key) => (key === hidden ? undefined : Reflect.getOwnPropertyDescriptor(t, key)),
+      });
+      expect(await adapter.evaluateGatePredicates(hiding as unknown as EvaluateGatePredicatesRequest), hidden).toEqual({
+        outcome: 'unavailable',
+        reason: 'gate predicate request is malformed',
+      });
+      expect(fakeDiff.requests, hidden).toHaveLength(0);
+      expect(executor.argvRecords.filter((argv) => argv.includes('rev-list')), hidden).toHaveLength(0);
+    }
+  });
+
   it('refuses a Proxy-controlled ownedPaths as malformed without running any of its traps', async () => {
     let trapRuns = 0;
     const counted = (): void => {
