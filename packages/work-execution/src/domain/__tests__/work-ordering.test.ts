@@ -581,6 +581,27 @@ describe('buildWorkOrderingGraph', () => {
       expect(a).toMatchObject({ readyKnown: false, ready: false });
     });
 
+    it('marks dependents and same-repository overlap unknown when a source is not read', () => {
+      const result = buildWorkOrderingGraph(facts([
+        unit({
+          id: 'base',
+          state: 'merged',
+          sources: [{ source: 'forge-observation', status: 'not-read', reason: 'unavailable' }],
+        }),
+        unit({ id: 'next', after: ['base'] }),
+        unit({ id: 'other', repository: 'repo-b' }),
+      ]), isProxy);
+      if (!result.ok) {
+        throw new Error('expected ok');
+      }
+      const byName = (name: string) => result.graph.units.find((n) => n.id === name);
+      expect(byName('next')).toMatchObject({ ready: false, readyKnown: false });
+      expect(byName('other')).toMatchObject({ ready: true, readyKnown: true });
+      expect(result.graph.unknownTerms).toContain('overlap-unknown:next');
+      expect(result.graph.unknownTerms).toContain('overlap-unknown:base');
+      expect(result.graph.unknownTerms).not.toContain('overlap-unknown:other');
+    });
+
     it('keeps readiness known and ready when every source reads', () => {
       const result = buildWorkOrderingGraph(facts([
         unit({

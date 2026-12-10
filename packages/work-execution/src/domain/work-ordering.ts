@@ -2,7 +2,7 @@
  * WO1: pure domain module for automatic work ordering (work-board plan,
  * ordering section). It validates untrusted ordering facts once through
  * `snapshotPlainData`, builds the dependency and overlap graph over work-order
- * units (queued, held, and every other `WorkOrderStateValue`) and over planned
+ * units (every `WorkOrderStateValue`) and over planned
  * lanes (the plan sidecar's own records, `status: 'planned' | 'deferred' |
  * 'dropped'`), evaluates the hard constraints and refuses cycles.
  *
@@ -1179,6 +1179,54 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
       unknownTerms.add(`overlap-unknown:${node.id}`);
     }
   }
+  // A not-read source leaves every evaluation that could depend on it unknown:
+  // overlap for every unit sharing its repository, readiness for the unit
+  // itself and for every unit that waits on it, directly or transitively.
+  const notReadIds = new Set<string>();
+  const notReadRepos = new Set<string>();
+  for (const node of nodes) {
+    if (node.sources.some((reading) => reading.status === 'not-read')) {
+      notReadIds.add(node.id);
+      notReadRepos.add(node.repository);
+    }
+  }
+  const dependentsOf = new Map<string, string[]>();
+  const addDependent = (target: string, waiter: string): void => {
+    const list = dependentsOf.get(target);
+    if (list === undefined) {
+      dependentsOf.set(target, [waiter]);
+    } else {
+      list.push(waiter);
+    }
+  };
+  for (const node of nodes) {
+    for (const target of node.after) {
+      addDependent(target, node.id);
+    }
+    for (const target of node.prerequisite) {
+      addDependent(target, node.id);
+    }
+    for (const edge of collector.bySource.get(node.id) ?? []) {
+      addDependent(edge.to, node.id);
+    }
+  }
+  const unknownReadiness = new Set<string>(notReadIds);
+  const pending = [...notReadIds];
+  while (pending.length > 0) {
+    const current = pending.pop() as string;
+    for (const waiter of dependentsOf.get(current) ?? []) {
+      if (!unknownReadiness.has(waiter)) {
+        unknownReadiness.add(waiter);
+        pending.push(waiter);
+      }
+    }
+  }
+  for (const id of idsSorted) {
+    const node = byId.get(id) as OrderingNode;
+    if (notReadRepos.has(node.repository)) {
+      unknownTerms.add(`overlap-unknown:${node.id}`);
+    }
+  }
   const mergedIds = new Set<string>();
   for (const node of nodes) {
     if (node.state === 'merged') {
@@ -1247,7 +1295,7 @@ function buildGraph(facts: WorkOrderingFacts): WorkOrderingGraphResult {
         unknownTerms.add(`source-not-read:${reading.source}`);
       }
     }
-    const readyKnown = !node.sources.some((reading) => reading.status === 'not-read');
+    const readyKnown = !unknownReadiness.has(id);
     nodesOut.push({
       id,
       repository: node.repository,
