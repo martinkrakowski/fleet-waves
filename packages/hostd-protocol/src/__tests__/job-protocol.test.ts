@@ -101,6 +101,29 @@ describe('job protocol frames', () => {
     }
   });
 
+  it('accepts a valid id and the 512-character token boundary', () => {
+    expect(decodeJobFrame({ ...job(), jobId: 'a.b-c_d:1'.replace('_', '.') }).ok).toBe(true);
+    expect(decodeLeaseGrantFrame({ ...grant(), jobToken: 'a'.repeat(512) }).ok).toBe(true);
+    expect(decodeLeaseGrantFrame({ ...grant(), jobToken: '!~' }).ok).toBe(true);
+  });
+
+  it('refuses an oversize base64 string before decoding it', () => {
+    const b64 = 'A'.repeat(Math.ceil(MAX_LOG_CHUNK_BYTES / 3) * 4 + 4);
+    refused(decodeLogChunkFrame({ ...log(), data: { bytes: 0, b64 } }), 'invalid-field');
+  });
+
+  it('never invokes Proxy traps and refuses a getter nested in data', () => {
+    let trapped = 0;
+    const handler = new Proxy({}, { get: () => () => { trapped += 1; } });
+    const proxy = new Proxy({}, handler as ProxyHandler<object>);
+    for (const [, , decode] of cases) refused(decode(proxy), 'not-an-object');
+    refused(decodeJobProtocolFrame(proxy), 'not-an-object');
+    const nested = { bytes: 5 } as Record<string, unknown>;
+    Object.defineProperty(nested, 'b64', { enumerable: true, get: () => { trapped += 1; return 'aGVsbG8='; } });
+    expect(decodeLogChunkFrame({ ...log(), data: nested }).ok).toBe(false);
+    expect(trapped).toBe(0);
+  });
+
   it('refuses non-1 protocol version with unsupported-version even with extra keys', () => {
     for (const v of [0, 2, Number.NaN]) {
       for (const [, make, decode] of cases) refused(decode({ ...make(), v, extra: 1 }), 'unsupported-version');
@@ -138,6 +161,11 @@ describe('job protocol frames', () => {
       ['job', job, { jobId: '' }],
       ['job', job, { jobId: 'a'.repeat(129) }],
       ['job', job, { jobId: 'a/b' }],
+      ['job', job, { jobId: '.' }],
+      ['job', job, { jobId: '..' }],
+      ['job', job, { jobId: '-rf' }],
+      ['job', job, { leaseId: '..' }],
+      ['job', job, { leaseId: '-x' }],
       ['job', job, { leaseId: 'a b' }],
       ['job', job, { verb: 'Bad' }],
       ['job', job, { verb: 'a'.repeat(129) }],
@@ -149,6 +177,11 @@ describe('job protocol frames', () => {
       ['job', job, { args: 'x' }],
       ['lease.grant', grant, { jobToken: '' }],
       ['lease.grant', grant, { jobToken: 'a'.repeat(513) }],
+      ['lease.grant', grant, { jobToken: 'a\r\nb' }],
+      ['lease.grant', grant, { jobToken: 'a b' }],
+      ['lease.grant', grant, { jobToken: 'a\u0001b' }],
+      ['lease.grant', grant, { jobToken: 'a\u007fb' }],
+      ['lease.renew', renew, { jobToken: 'a\nb' }],
       ['lease.grant', grant, { expiresAt: '1' }],
       ['lease.renew', renew, { requestedTtlMs: 0 }],
       ['lease.renew', renew, { requestedTtlMs: MAX_TTL_MS + 1 }],

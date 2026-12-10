@@ -29,8 +29,11 @@ export type CancelReason = (typeof CANCEL_REASONS)[number];
 export const LOG_STREAMS = ['stdout', 'stderr'] as const;
 export type LogStream = (typeof LOG_STREAMS)[number];
 
-const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
-const VERB_PATTERN = /^[a-z][a-z0-9.-]{0,127}$/;
+// An identifier starts alphanumeric, so '.', '..' and a leading '-' are refused.
+const ID_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,${MAX_JOB_ID_LENGTH - 1}}$`);
+const LEASE_ID_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,${MAX_LEASE_ID_LENGTH - 1}}$`);
+const VERB_PATTERN = new RegExp(`^[a-z][a-z0-9.-]{0,${MAX_VERB_LENGTH - 1}}$`);
+const TOKEN_PATTERN = new RegExp(`^[\\x21-\\x7e]{1,${MAX_JOB_TOKEN_LENGTH}}$`);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -135,8 +138,12 @@ function idField(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value);
 }
 
+function leaseIdField(value: unknown): value is string {
+  return typeof value === 'string' && LEASE_ID_PATTERN.test(value);
+}
+
 function tokenField(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 1 && value.length <= MAX_JOB_TOKEN_LENGTH;
+  return typeof value === 'string' && TOKEN_PATTERN.test(value);
 }
 
 function validName(value: unknown): value is string {
@@ -163,7 +170,7 @@ function common(fields: Fields): { jobId: string; leaseId: string; epoch: number
   const jobId = fields.get('jobId');
   const leaseId = fields.get('leaseId');
   const epoch = fields.get('epoch');
-  if (!idField(jobId) || !idField(leaseId) || !nonNegativeInteger(epoch)) return undefined;
+  if (!idField(jobId) || !leaseIdField(leaseId) || !nonNegativeInteger(epoch)) return undefined;
   return { jobId, leaseId, epoch };
 }
 
@@ -204,6 +211,11 @@ export const decodeCancelFrame = reader<CancelFrame>(CANCEL_KEYS, 'cancel', (fie
 });
 
 function decodeChunk(raw: unknown, limit: number): DecodeResult<Uint8Array> {
+  const shape = readShape(raw, ['bytes', 'b64']);
+  if (shape.ok) {
+    const b64 = shape.value.get('b64');
+    if (typeof b64 === 'string' && b64.length > Math.ceil(limit / 3) * 4) return fail('invalid-field');
+  }
   const bytes = decodeBytes(raw);
   if (!bytes.ok) return fail(asNestedFailure(bytes.code));
   if (bytes.value.byteLength > limit) return fail('invalid-field');
