@@ -634,6 +634,7 @@ export type LaneRunDecision =
   | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
       readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain' }
+  | { readonly kind: 'abandon-gate'; readonly key: string }
   | { readonly kind: 'wait'; readonly reason: LaneRunWaitReason }
   | { readonly kind: 'done' };
 
@@ -1644,6 +1645,21 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     const mergedPr = laneRunMergedPrDecision(record, facts);
     if (mergedPr !== null) {
       return mergedPr;
+    }
+
+    // STOP1: a force stop abandons an unread gate intent in any state, halted or not: the
+    // detached gate job is not waited for. Only a gate step key of this run is abandoned.
+    if (
+      facts.stopMode === 'force' &&
+      facts.pendingIntent !== null &&
+      facts.pendingIntent.step === 'gate' &&
+      facts.pendingIntent.reconciliation === 'unread'
+    ) {
+      const parsedGate = parseLaneRunKey(facts.pendingIntent.key);
+      if (parsedGate === null || parsedGate.kind !== 'step' || parsedGate.step !== 'gate' || parsedGate.runId !== record.runId) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      return { kind: 'abandon-gate', key: facts.pendingIntent.key };
     }
 
     // G3a: an unread intent without a result is reconciled first, in any state —
