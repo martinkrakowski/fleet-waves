@@ -1319,13 +1319,13 @@ describe('RunDaemonTickUseCase deadlines', () => {
     vi.useRealTimers();
   });
 
-  it('times out a hung job pass at the tick deadline, releases its lease, and records job-timed-out', async () => {
+  it('times out a hung job pass shortly after the tick deadline, releases its lease, and records job-timed-out', async () => {
     vi.useFakeTimers();
     const h = makeHarness();
     h.mergePass.runMergePass = () => never<RunMergePassResult>();
 
     const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(44_999);
+    await vi.advanceTimersByTimeAsync(46_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 
@@ -1346,7 +1346,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.lease.release = () => never<DaemonLeaseResult>();
 
     const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(46_999);
+    await vi.advanceTimersByTimeAsync(48_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 

@@ -97,6 +97,8 @@ const TICK_MIN_RUN_MS = 1_000;
 const TICK_DEADLINE_GRACE_MS = 5_000;
 /** How long one lease release may take before it counts as not released. */
 const LEASE_RELEASE_TIMEOUT_MS = 2_000;
+/** How long a job may run past the tick deadline so its own budget outcome is reported first. */
+const JOB_DEADLINE_GRACE_MS = 2_000;
 const MAX_INTERVAL_SECONDS = 3_600;
 const MAX_SETTLE_SECONDS = 600;
 
@@ -1138,7 +1140,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
 
     let outcome: DaemonJobOutcome;
     try {
-      const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock()));
+      const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock())) + JOB_DEADLINE_GRACE_MS;
       outcome = await withTimeout<DaemonJobOutcome>(
         job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }).then(normalizeJobOutcome),
         remainingMs,
