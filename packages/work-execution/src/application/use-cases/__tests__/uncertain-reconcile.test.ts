@@ -635,7 +635,7 @@ describe('UN2 interrupted-intent reconcile', () => {
     journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, pushKey(), null, NOW));
     const forgeRead = forgeReadReading({
       outcome: 'found',
-      pullRequest: { number: 7, state: 'open', headSha: COMMIT },
+      pullRequest: { number: 7, state: 'open', headSha: COMMIT, isCrossRepository: false },
     });
     const ctx = ctxWith(journal, { forgeRead });
     const record = runRecord();
@@ -656,7 +656,7 @@ describe('UN2 interrupted-intent reconcile', () => {
     journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, pushKey(), null, NOW));
     const forgeRead = forgeReadReading({
       outcome: 'found',
-      pullRequest: { number: 7, state: 'open', headSha: OTHER_COMMIT },
+      pullRequest: { number: 7, state: 'open', headSha: OTHER_COMMIT, isCrossRepository: false },
     });
     const ctx = ctxWith(journal, { forgeRead });
     const outcome = await reconcileInterruptedForgeIntent(
@@ -786,7 +786,7 @@ describe('UN2 interrupted-intent reconcile', () => {
     journal.refuseAppends = true;
     const forgeRead = forgeReadReading({
       outcome: 'found',
-      pullRequest: { number: 7, state: 'open', headSha: COMMIT },
+      pullRequest: { number: 7, state: 'open', headSha: COMMIT, isCrossRepository: false },
     });
     const ctx = ctxWith(journal, { forgeRead });
     const outcome = await reconcileInterruptedForgeIntent(

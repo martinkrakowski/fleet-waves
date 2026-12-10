@@ -212,8 +212,76 @@ export function safeJsonParse(text: string): unknown {
     return undefined;
   }
 }
-/** Result outcomes that report a refusal, gap or unknown and exit non-zero. */
-export const NON_ZERO_OUTCOMES: ReadonlySet<string> = new Set([
+/** Result outcomes that complete a generic command (exit 0). Any other outcome,
+ * a missing outcome or a non-string outcome exits 1. `cancelled` and `waiting`
+ * keep today's exit 0. */
+export const SUCCESS_OUTCOMES: ReadonlySet<string> = new Set([
+  'reported',
+  'registered',
+  'listed',
+  'found',
+  'closed',
+  'prepared',
+  'authored',
+  'reserved',
+  'started',
+  'active',
+  'ended',
+  'terminated',
+  'collected',
+  'read',
+  'selected',
+  'accepted',
+  'off',
+  'merged',
+  'explained',
+  'executed',
+  'ok',
+  'completed',
+  'recorded',
+  'reviewed',
+  'captured',
+  'checked',
+  'decided',
+  'published',
+  'proposed',
+  'superseded',
+  'inspected',
+  'requested',
+  'authorized',
+  'consumed',
+  'cleared',
+  'unchanged',
+  'delivered',
+  'acknowledged',
+  'revoked',
+  'preview',
+  'signed',
+  'asked',
+  'exists',
+  'answered',
+  'synced',
+  'expired',
+  'resolved',
+  'created',
+  'duplicate',
+  'supersedes',
+  'dropped',
+  'retried',
+  'dry-run',
+  'applied',
+  'skipped',
+  'exported',
+  'ready',
+  'inventoried',
+  'planned',
+  'attested',
+  'cancelled',
+  'waiting',
+]);
+
+/** Result outcomes that report a refusal, gap or unknown and exit 1. */
+export const KNOWN_NON_ZERO_OUTCOMES: ReadonlySet<string> = new Set([
   'rejected',
   'refused',
   'blocked',
@@ -230,6 +298,8 @@ export const NON_ZERO_OUTCOMES: ReadonlySet<string> = new Set([
   'still-waiting',
   'not-merged',
   'unknown',
+  'runner-unavailable',
+  'not-started',
 ]);
 
 /** A latency figure as the report prints it: ms when measured, the port's

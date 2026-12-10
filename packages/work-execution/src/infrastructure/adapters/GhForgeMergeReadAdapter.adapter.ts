@@ -16,6 +16,7 @@
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { parseMergeStateStatus } from './ForgeReadAdapter.adapter.js';
+import { isValidRepositorySegment } from './gh-repository-ref.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type {
   ForgeMergeReadPort,
@@ -41,7 +42,6 @@ const BUDGET_MIN_REMAINING_MS = 2_000;
 const GRAPHQL_TIMED_OUT = 'gh api graphql timed out';
 const PAGE_SIZE = 100;
 const HEX_40 = /^[0-9a-f]{40}$/;
-const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
 
 /** A base ref name as the forge reports it: 1-255 of letters, digits, `.`, `_`, `/`, `-`, never a leading dash. */
 const BASE_REF_PATTERN = /^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,254}$/;
@@ -132,12 +132,7 @@ interface MergePrMetaPayload {
 }
 
 function isValidRepository(repository: { readonly owner?: unknown; readonly repo?: unknown }): boolean {
-  return (
-    typeof repository.owner === 'string' &&
-    typeof repository.repo === 'string' &&
-    REPOSITORY_PATTERN.test(repository.owner) &&
-    REPOSITORY_PATTERN.test(repository.repo)
-  );
+  return isValidRepositorySegment(repository.owner) && isValidRepositorySegment(repository.repo);
 }
 
 function isPullRequestNotFound(gh: GhInvocationResult): boolean {

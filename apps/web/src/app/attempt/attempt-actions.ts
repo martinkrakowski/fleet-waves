@@ -203,6 +203,14 @@ export function parseActionResponse(
   const spec = ACTION_SPECS[op];
   const action = spec.label.toLowerCase();
   if (status === null || !Number.isFinite(status)) {
+    const transportError =
+      isPlainRecord(payload) && typeof payload.error === "string" && payload.error.length > 0
+        ? payload.error
+        : null;
+    if (transportError !== null && isTimeoutError(transportError)) {
+      // The write may have reached the server before the request gave up.
+      return { status: "unknown", reason: transportError };
+    }
     return {
       status: "error",
       reason: `The ${action} did not reach the API boundary.`,

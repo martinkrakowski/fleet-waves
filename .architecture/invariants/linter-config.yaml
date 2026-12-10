@@ -4,6 +4,8 @@
 global_whitelist:
   - "@fleet/shared"
   - "@fleet/shared/**"
+  - "@fleet/hostd-protocol"
+  - "@fleet/hostd-protocol/**"
 
 # Domain layers may not import npm packages (ADR-0054). Nothing is exempt by
 # default — list an exception here only when the library IS the domain artifact,

@@ -56,36 +56,91 @@ function hasAttachedBody(event: H3Event): boolean {
   );
 }
 
-function collectAtMost(stream: NodeJS.ReadableStream, limit: number): Promise<Buffer | undefined> {
+function bodyIncomplete(): Error {
+  return createError({ statusCode: 400, statusMessage: "BODY_INCOMPLETE" });
+}
+
+/** The declared content-length as a non-negative integer, or undefined when absent or not one. */
+function declaredLength(event: H3Event): number | undefined {
+  const value = getRequestHeader(event, "content-length");
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+/** Close the connection once the refusal is written: set `Connection: close` and destroy the request after `finish`. */
+function closeAfterResponse(event: H3Event): void {
+  const res = event.node.res as unknown as {
+    headersSent?: unknown;
+    setHeader?: unknown;
+    once?: unknown;
+  };
+  const req = event.node.req as unknown as { destroy?: unknown };
+  if (res.headersSent !== true && typeof res.setHeader === "function") {
+    res.setHeader("Connection", "close");
+  }
+  if (typeof res.once === "function") {
+    res.once("finish", () => {
+      if (typeof req.destroy === "function") {
+        req.destroy();
+      }
+    });
+  }
+}
+
+function collectAtMost(
+  event: H3Event,
+  stream: NodeJS.ReadableStream,
+  limit: number,
+  declared: number | undefined,
+): Promise<Buffer | undefined> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let total = 0;
     const chunks: Buffer[] = [];
-    const onData = (chunk: unknown) => {
+    const detach = () => {
+      stream.removeListener("data", onData);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("error", onStop);
+      stream.removeListener("close", onStop);
+    };
+    function onData(chunk: unknown) {
       if (settled) {
         return;
       }
       total += Buffer.byteLength(chunk as Buffer);
       if (total > limit) {
         settled = true;
+        if (typeof (stream as { pause?: unknown }).pause === "function") {
+          stream.pause();
+        }
+        detach();
         chunks.length = 0;
+        closeAfterResponse(event);
         reject(bodyTooLarge());
         return;
       }
       chunks.push(Buffer.from(chunk as Buffer));
-    };
-    const onEnd = () => {
+    }
+    function onEnd() {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (declared !== undefined && total < declared) {
+        reject(bodyIncomplete());
+        return;
+      }
+      resolve(Buffer.concat(chunks));
+    }
+    function onStop() {
       if (!settled) {
         settled = true;
-        resolve(Buffer.concat(chunks));
+        reject(bodyIncomplete());
       }
-    };
-    const onStop = () => {
-      if (!settled) {
-        settled = true;
-        resolve(undefined);
-      }
-    };
+    }
     stream.on("data", onData);
     stream.on("end", onEnd);
     stream.on("error", onStop);
@@ -109,6 +164,7 @@ export async function readBoundedRawBody(event: H3Event, limit: number): Promise
     return undefined;
   }
   if (declaredLengthExceeds(event, limit)) {
+    closeAfterResponse(event);
     throw bodyTooLarge();
   }
   if (hasAttachedBody(event)) {
@@ -121,7 +177,7 @@ export async function readBoundedRawBody(event: H3Event, limit: number): Promise
   if (!announcesBody(event)) {
     return undefined;
   }
-  const bytes = await collectAtMost(event.node.req, limit);
+  const bytes = await collectAtMost(event, event.node.req, limit, declaredLength(event));
   if (bytes instanceof Buffer) {
     (event.node.req as unknown as Record<symbol, unknown>)[H3_RAW_BODY] = Promise.resolve(bytes);
   }
