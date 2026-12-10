@@ -90,18 +90,30 @@ function markerBefore(line: string, anchor: number): BlockMarker {
   return begin > end ? 'begin' : 'end';
 }
 
+interface LineMarkers {
+  readonly first: BlockMarker;
+  readonly last: BlockMarker;
+}
+
+const NO_MARKERS: LineMarkers = { first: null, last: null };
+const CANONICAL_BEGIN = '-----BEGIN PRIVATE KEY-----';
+const CANONICAL_END = '-----END PRIVATE KEY-----';
+
 /**
- * Classifies a line by the last key-block marker on it. Linear in the line
- * length: each literal anchor occurrence costs a bounded look-back.
+ * The first and last key-block marker on a line. Linear in the line length:
+ * each literal anchor occurrence costs a bounded look-back.
  */
-function lineMarker(line: string): BlockMarker {
-  let result: BlockMarker = null;
+function lineMarkers(line: string): LineMarkers {
+  let first: BlockMarker = null;
+  let last: BlockMarker = null;
   let anchor = line.indexOf(KEY_ANCHOR);
   while (anchor >= 0) {
-    result = markerBefore(line, anchor) ?? result;
+    const marker = markerBefore(line, anchor);
+    first = first ?? marker;
+    last = marker ?? last;
     anchor = line.indexOf(KEY_ANCHOR, anchor + 1);
   }
-  return result;
+  return first === null ? NO_MARKERS : { first, last };
 }
 
 function isBoundedPositiveInteger(value: unknown, max: number): value is number {
@@ -158,8 +170,8 @@ function endsInsideKeyBlock(text: string): boolean {
   while (position <= text.length) {
     const newline = text.indexOf('\n', position);
     const lineEnd = newline < 0 ? text.length : newline;
-    const marker = lineMarker(text.slice(position, lineEnd));
-    inside = marker === null ? inside : marker === 'begin';
+    const { last } = lineMarkers(text.slice(position, lineEnd));
+    inside = last === null ? inside : last === 'begin';
     position = lineEnd + 1;
   }
   return inside;
@@ -192,29 +204,28 @@ function windowStartsInsideKeyBlock(
 }
 
 /**
- * One pass with explicit block state. Inside a block every line is replaced,
- * whatever it looks like, up to and excluding the END marker line. A BEGIN
- * marker line opens a block. An END marker met outside a block means its
- * BEGIN lies before the window and the lookback, so every earlier line of the
- * window is replaced. A block still open at the end runs to the window end.
+ * One pass with explicit block state. A line that carries a block marker is
+ * replaced by a canonical marker line (BEGIN or END by its last marker) with
+ * no other content, and the state follows that last marker. Inside a block
+ * every other line is replaced by the body placeholder. An END as the first
+ * marker met outside a block means its BEGIN lies before the window and the
+ * lookback, so every earlier line of the window is replaced. A block still
+ * open at the end runs to the window end.
  */
 function redactPrivateKeyBlocks(lines: readonly string[], startsInside: boolean): string[] {
   const out = [...lines];
   let inside = startsInside;
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? '';
-    const marker = lineMarker(line);
-    const isEnd = marker === 'end';
-    if (isEnd && !inside) {
+    const { first, last } = lineMarkers(lines[index] ?? '');
+    if (last === null) {
+      out[index] = inside ? PRIVATE_KEY_BODY_PLACEHOLDER : (lines[index] ?? '');
+      continue;
+    }
+    if (first === 'end' && !inside) {
       out.fill(PRIVATE_KEY_BODY_PLACEHOLDER, 0, index);
-    } else if (inside && !isEnd) {
-      out[index] = PRIVATE_KEY_BODY_PLACEHOLDER;
     }
-    if (isEnd) {
-      inside = false;
-    } else if (!inside && marker === 'begin') {
-      inside = true;
-    }
+    out[index] = last === 'begin' ? CANONICAL_BEGIN : CANONICAL_END;
+    inside = last === 'begin';
   }
   return out;
 }

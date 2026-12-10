@@ -144,7 +144,7 @@ describe('LaneStreamTailAdapter', () => {
     expect(result.lines.slice(2)).toEqual([
       '[REDACTED:private-key-body]',
       '[REDACTED:private-key-body]',
-      end,
+      '-----END PRIVATE KEY-----',
       'after',
     ]);
     expect(JSON.stringify(result)).not.toContain(body);
@@ -384,6 +384,7 @@ const BEGIN = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
 const END = '-----END ' + 'RSA PRIVATE KEY-----';
 const BODY = 'QUJD'.repeat(16);
 const MARK = '[REDACTED:private-key-body]';
+const END_OUT = '-----END PRIVATE KEY-----';
 const BEGIN_OUT = '-----[REDACTED:private-key-block]-----';
 
 /**
@@ -412,7 +413,7 @@ function expectNoBody(lines: readonly string[]): void {
 describe('LaneStreamTailAdapter key-block state', () => {
   it('replaces indented body lines of a window cut inside a block, closed by END', async () => {
     const lines = await tailWindow('drop\n', `  ${BODY}\n  ${BODY}\n${END}\nafter\n`);
-    expect(lines).toEqual([MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, END_OUT, 'after']);
   });
 
   it('replaces log-prefixed body lines of a window cut inside a block, closed by END', async () => {
@@ -431,7 +432,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
       prefix,
       `Proc-Type: 4,ENCRYPTED\nDEK-Info: X\n \n${BODY}\n${BODY}\n${END}\nafter\n`,
     );
-    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END_OUT, 'after']);
   });
 
   it('replaces every line after a separator ending in a doubled carriage return', async () => {
@@ -440,7 +441,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
       prefix,
       `Proc-Type: 4,ENCRYPTED\nDEK-Info: X\n\r\r\n${BODY}\n${BODY}\n${END}\nafter\n`,
     );
-    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END_OUT, 'after']);
   });
 
   it('replaces indented and prefixed header lines and the body after them', async () => {
@@ -449,7 +450,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
       prefix,
       `  Proc-Type: 4,ENCRYPTED\nts DEK-Info: X\n\n${BODY}\n${END}\nafter\n`,
     );
-    expect(lines).toEqual([MARK, MARK, MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, END_OUT, 'after']);
   });
 
   it('opens a block on a BEGIN marker that is not the first token, in an untruncated window', async () => {
@@ -458,7 +459,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
     const end = '---- END SSH2 ENCRYPTED PRIVATE KEY ----';
     await writeLog(root, `start\n${begin}\n${BODY}\n${BODY}\n${end}\nafter\n`);
     const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
-    expect(result).toMatchObject({ outcome: 'ok', lines: ['start', begin, MARK, MARK, end, 'after'] });
+    expect(result).toMatchObject({ outcome: 'ok', lines: ['start', BEGIN_OUT, MARK, MARK, END_OUT, 'after'] });
   });
 
   it('replaces every line up to END when the block begins before the window but inside the lookback', async () => {
@@ -467,7 +468,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
       prefix,
       `    ${BODY}\nts: ${BODY}\n \n${BODY}\r\nabc\nQQ\n${END}\nafter\n`,
     );
-    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, MARK, END_OUT, 'after']);
   });
 
   it('replaces nothing in a window after a block that closed before it, even base64-looking lines', async () => {
@@ -480,7 +481,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
     const filler = `${'x'.repeat(100)}\n`.repeat(Math.ceil(LOOKBACK_BYTES / 101) + 50);
     const prefix = `${BEGIN}\n${BODY}\n${filler}`;
     const lines = await tailWindow(prefix, `${BODY}\nplain-looking\n  ${BODY}\n${END}\nafter\n`);
-    expect(lines).toEqual([MARK, MARK, MARK, END, 'after']);
+    expect(lines).toEqual([MARK, MARK, MARK, END_OUT, 'after']);
   });
 
   it('handles two blocks in one window and keeps the text between them', async () => {
@@ -492,7 +493,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
     const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
     expect(result).toMatchObject({
       outcome: 'ok',
-      lines: ['a', BEGIN_OUT, MARK, END, 'between', BEGIN_OUT, MARK, END, 'z'],
+      lines: ['a', BEGIN_OUT, MARK, END_OUT, 'between', BEGIN_OUT, MARK, END_OUT, 'z'],
     });
   });
 
@@ -504,7 +505,7 @@ describe('LaneStreamTailAdapter key-block state', () => {
       runId: RUN_ID,
       cursor: Buffer.byteLength(head),
     });
-    expect(result).toMatchObject({ outcome: 'ok', lines: [MARK, MARK, END, 'after'] });
+    expect(result).toMatchObject({ outcome: 'ok', lines: [MARK, MARK, END_OUT, 'after'] });
   });
 
   it('replaces everything after a BEGIN with no END to the end of the window', async () => {
@@ -619,5 +620,51 @@ describe('LaneStreamTailAdapter marker scan', () => {
   it('replaces the whole window when the block began in the lookback and has no END in the window', async () => {
     const lines = await tailWindow(`${BEGIN}\nplain-partial-line\n`, `  ${BODY}\nshort\n\n${BODY}\n`);
     expect(lines).toEqual([MARK, MARK, MARK, MARK]);
+  });
+});
+
+describe('LaneStreamTailAdapter canonical marker lines', () => {
+  const SECRET = 'MIIE' + 'QUJD'.repeat(40);
+
+  async function tailText(text: string): Promise<string[]> {
+    const root = await makeRoot();
+    await writeLog(root, text);
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
+    if (result.outcome !== 'ok') {
+      throw new Error('expected ok');
+    }
+    expect(JSON.stringify(result.lines)).not.toContain(SECRET);
+    return [...result.lines];
+  }
+
+  it('removes the body of a key printed on one line and leaves the neighbours alone', async () => {
+    const json = `{"k":"-----BEGIN PRIVATE KEY-----\\n${SECRET}\\n-----END PRIVATE KEY-----\\n"}`;
+    const lines = await tailText(`${BODY}\n${json}\nafter ${BODY}\n`);
+    expect(lines).toEqual([BODY, END_OUT, `after ${BODY}`]);
+  });
+
+  it('replaces a header-plus-body line without END and every following line up to END', async () => {
+    const lines = await tailText(`before\n${BEGIN} ${SECRET}\nnext\n${SECRET}\n${END}\nafter\n`);
+    expect(lines).toEqual(['before', BEGIN_OUT, MARK, MARK, END_OUT, 'after']);
+  });
+
+  it('replaces a body-plus-END line inside a block and returns the lines after it', async () => {
+    const lines = await tailText(`${BEGIN}\nx\n${SECRET} ${END}\nafter\n`);
+    expect(lines).toEqual([BEGIN_OUT, MARK, END_OUT, 'after']);
+  });
+
+  it('stays inside after a line with END then BEGIN', async () => {
+    const lines = await tailText(`${BEGIN}\nx\n${END} ${BEGIN}\n${SECRET}\nmore\n`);
+    expect(lines).toEqual([BEGIN_OUT, MARK, BEGIN_OUT, MARK, MARK]);
+  });
+
+  it('renders log-prefixed header and footer as canonical lines', async () => {
+    const lines = await tailText(`ts ${BEGIN}\n${SECRET}\nts2 ${END} trailing\n`);
+    expect(lines).toEqual([BEGIN_OUT, MARK, END_OUT]);
+  });
+
+  it('renders an ordinary multi-line block as header marker, body placeholders and footer', async () => {
+    const lines = await tailText(`${BEGIN}\n${SECRET}\n${SECRET}\n${END}\n`);
+    expect(lines).toEqual([BEGIN_OUT, MARK, MARK, END_OUT]);
   });
 });
