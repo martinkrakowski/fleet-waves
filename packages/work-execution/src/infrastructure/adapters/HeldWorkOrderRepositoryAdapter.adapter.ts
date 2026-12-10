@@ -31,6 +31,7 @@ import {
   inspectVersionedRecordListBytes,
   readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
+  STORE_FILE_MAX_BYTES,
   withFileLock,
   writeJsonAtomically,
   type VersionedRecordParseResult,
@@ -104,6 +105,15 @@ type Mutation<T> = { readonly result: T; readonly next?: readonly HeldWorkOrderR
 
 const UNAVAILABLE = Symbol('held-work-order-store-unavailable');
 
+function storedRows(records: readonly HeldWorkOrderRecord[]): Record<string, unknown>[] {
+  return records.map((record) => ({ ...record, schemaVersion: HELD_WORK_ORDER_STORE_VERSION_POLICY.writerVersion }));
+}
+
+/** The bytes `writeJsonAtomically` puts on disk for these records; the reader refuses any file above `STORE_FILE_MAX_BYTES`. */
+function storedFileBytes(records: readonly HeldWorkOrderRecord[]): number {
+  return Buffer.byteLength(`${JSON.stringify(storedRows(records), null, 2)}\n`, 'utf8');
+}
+
 function recordIntent(
   records: readonly HeldWorkOrderRecord[],
   record: HeldWorkOrderRecord,
@@ -129,7 +139,7 @@ function recordIntent(
     }
     return { result: { outcome: 'already-held', record: byWorkOrder } };
   }
-  if (records.length >= MAX_HELD_WORK_ORDERS) {
+  if (records.length >= MAX_HELD_WORK_ORDERS || storedFileBytes([...records, record]) > STORE_FILE_MAX_BYTES) {
     return { result: { outcome: 'refused', reason: 'store-full' } };
   }
   return { result: { outcome: 'recorded', record }, next: [...records, record] };
@@ -288,13 +298,7 @@ export class HeldWorkOrderRepositoryAdapter implements HeldWorkOrderRepositoryPo
         }
         const outcome = apply(records);
         if (outcome.next !== undefined) {
-          await writeJsonAtomically(
-            target,
-            outcome.next.map((record) => ({
-              ...record,
-              schemaVersion: HELD_WORK_ORDER_STORE_VERSION_POLICY.writerVersion,
-            })),
-          );
+          await writeJsonAtomically(target, storedRows(outcome.next));
         }
         return outcome.result;
       });
