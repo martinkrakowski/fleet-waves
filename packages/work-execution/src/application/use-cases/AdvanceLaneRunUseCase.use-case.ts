@@ -255,6 +255,7 @@ export interface AdvanceLaneRunDependencies {
   /**
    * GT2b: rerun only the unrelated failing test files of a conducted gate once
    * per gate key; absent → a failing gate keeps today's `gate-failed` path.
+   * Wiring this into the `apps/cli` composition is a later unit (GT4), not this one.
    */
   readonly targetedGateRerun?: TargetedGateRerunPort;
   /**
