@@ -1047,7 +1047,6 @@ describe('optional root stateDir', () => {
   it.each([
     ['explicit', '/srv/fleet/state', '/srv/fleet/state'],
     ['trimmed', '  /srv/fleet/state  ', '/srv/fleet/state'],
-    ['dotdot kept', '/srv/fleet/../state', '/srv/fleet/../state'],
     ['trailing slash kept', '/srv/fleet/state/', '/srv/fleet/state/'],
     ['max length', '/' + 'a'.repeat(4095), '/' + 'a'.repeat(4095)],
   ])(
@@ -1062,6 +1061,12 @@ describe('optional root stateDir', () => {
       expect(model.model.stateDir).toBe(expected);
     },
   );
+
+  it('refuses an absolute stateDir with a parent segment', () => {
+    expect(
+      refusalErrors({ ...minimalV2File, stateDir: '/srv/fleet/../state' }),
+    ).toStrictEqual(['stateDir: must be an absolute path']);
+  });
 
   it('stores a root stateDir separately from daemon.stateDir', () => {
     const file = {
