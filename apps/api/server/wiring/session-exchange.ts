@@ -6,6 +6,7 @@ import {
   setResponseHeader,
   setResponseStatus,
 } from "h3";
+import { reissueWebLoginCode } from "./web-login.js";
 
 /**
  * T3b: the session exchange mints in-memory, scope-bound tokens for a
@@ -22,6 +23,16 @@ import {
 
 export const SESSION_EXCHANGE_PATH = "/sessions/exchange";
 export const SESSION_EXCHANGE_HEADER = "x-fleet-session-exchange";
+export const SESSION_LOGOUT_PATH = "/sessions/logout";
+
+/** An interactive session is absent from this long after it was established. */
+export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+/**
+ * A minted token is absent from this long after it was minted. The web app
+ * caches a minted token without an expiry and does not re-mint on a 401, so the
+ * token lifetime equals the session lifetime until it does; change them together.
+ */
+export const SESSION_TOKEN_TTL_MS = SESSION_TTL_MS;
 
 /** Everything mintable except `orchestrate` (D-R10; orchestrator-interaction-plan.md:206-207). */
 export const MINTABLE_SESSION_SCOPES = [
@@ -58,6 +69,8 @@ export interface InteractiveSession {
   readonly actor: string;
   readonly secret: string;
   readonly scopes: readonly string[];
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
 }
 
 interface MintedToken {
@@ -65,6 +78,8 @@ interface MintedToken {
   readonly sessionId: string;
   readonly actor: string;
   readonly scopes: readonly string[];
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
 }
 
 const liveSessions = new Map<string, InteractiveSession>(); // sessionId -> session, memory only
@@ -82,6 +97,29 @@ export function configureSessionExchange(): void {
 }
 
 /**
+ * Delete every expired session (with its tokens) and every expired token. A
+ * record is expired when `nowMs >= expiresAtMs`. Removing a session asks the web
+ * login for a fresh code, so the owner can log in again without a restart.
+ */
+function purgeExpiredSessions(nowMs: number): void {
+  let removedSession = false;
+  for (const session of liveSessions.values()) {
+    if (nowMs >= session.expiresAtMs) {
+      dropInteractiveSession(session.sessionId);
+      removedSession = true;
+    }
+  }
+  for (const [token, record] of liveTokens.entries()) {
+    if (nowMs >= record.expiresAtMs) {
+      liveTokens.delete(token);
+    }
+  }
+  if (removedSession) {
+    reissueWebLoginCode();
+  }
+}
+
+/**
  * Establish a server-side interactive session for a verified actor. Called by
  * the login lanes (TUI/web logins) after they authenticate the owner; the actor
  * and permitted scopes are facts of that login, never proof a caller presents to
@@ -96,6 +134,8 @@ export function registerInteractiveSession(input: {
   actor: string;
   scopes: readonly string[];
 }): { sessionId: string; secret: string; scopes: readonly string[]; actor: string } | null {
+  const nowMs = Date.now();
+  purgeExpiredSessions(nowMs);
   if (liveSessions.size >= LIVE_SESSION_LIMIT) {
     return null;
   }
@@ -124,7 +164,14 @@ export function registerInteractiveSession(input: {
   }
   const sessionId = randomBytes(16).toString("hex");
   const secret = randomBytes(32).toString("base64url");
-  const session: InteractiveSession = { sessionId, actor, secret, scopes };
+  const session: InteractiveSession = {
+    sessionId,
+    actor,
+    secret,
+    scopes,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + SESSION_TTL_MS,
+  };
   liveSessions.set(sessionId, session);
   return { sessionId, secret, scopes, actor };
 }
@@ -145,6 +192,7 @@ export function dropInteractiveSession(sessionId: string): boolean {
 }
 
 export function getInteractiveSession(sessionId: string): InteractiveSession | null {
+  purgeExpiredSessions(Date.now());
   const session = liveSessions.get(sessionId);
   if (!session) {
     return null;
@@ -154,6 +202,8 @@ export function getInteractiveSession(sessionId: string): InteractiveSession | n
     actor: session.actor,
     secret: session.secret,
     scopes: [...session.scopes],
+    createdAtMs: session.createdAtMs,
+    expiresAtMs: session.expiresAtMs,
   };
 }
 
@@ -171,6 +221,7 @@ function exchangeForbidden(event: H3Event): { error: string } {
 }
 
 function sessionBySecret(secret: string): InteractiveSession | null {
+  purgeExpiredSessions(Date.now());
   for (const session of liveSessions.values()) {
     if (constantTimeMatch(session.secret, secret)) {
       return session;
@@ -238,6 +289,12 @@ export function mintSessionToken(
   session: InteractiveSession,
   requestedScopes: unknown,
 ): { tokenId: string; token: string; scopes: string[]; actor: string; sessionId: string } | null {
+  const nowMs = Date.now();
+  purgeExpiredSessions(nowMs);
+  // The session may have expired or been dropped since it was authenticated.
+  if (!liveSessions.has(session.sessionId) || nowMs >= session.expiresAtMs) {
+    return null;
+  }
   if (!Array.isArray(requestedScopes) || requestedScopes.length === 0) {
     return null;
   }
@@ -261,7 +318,14 @@ export function mintSessionToken(
   }
   const token = randomBytes(32).toString("base64url");
   const tokenId = randomBytes(16).toString("hex");
-  liveTokens.set(token, { tokenId, sessionId: session.sessionId, actor: session.actor, scopes });
+  liveTokens.set(token, {
+    tokenId,
+    sessionId: session.sessionId,
+    actor: session.actor,
+    scopes,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + SESSION_TOKEN_TTL_MS,
+  });
   return { tokenId, token, scopes, actor: session.actor, sessionId: session.sessionId };
 }
 
@@ -277,6 +341,8 @@ export function resolveSessionToken(
     return null;
   }
   const candidate = authHeader.slice("Bearer ".length).trim();
+  // The purge removes an expired token, and every token of an expired session.
+  purgeExpiredSessions(Date.now());
   const record = liveTokens.get(candidate);
   if (!record) {
     return null;
@@ -301,4 +367,8 @@ function readAuthorizationHeader(event: H3Event): string | null {
 
 export function isSessionExchangePath(path: string): boolean {
   return path === SESSION_EXCHANGE_PATH;
+}
+
+export function isSessionLogoutPath(path: string): boolean {
+  return path === SESSION_LOGOUT_PATH;
 }
