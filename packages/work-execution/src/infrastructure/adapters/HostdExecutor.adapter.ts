@@ -17,7 +17,7 @@ import type {
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { HostdSession, type HostdSessionOptions } from './HostdSession.helper.js';
 import type { HostVerbResult, HostVerbs } from './HostVerbs.helper.js';
-import { noteRemoteCall } from './PassPhaseRecorder.adapter.js';
+import { noteVerbCall } from './PassPhaseRecorder.adapter.js';
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { isSafeSshHost } from './WorkspaceAdapter.adapter.js';
 
@@ -61,17 +61,13 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
 
   private async attempt(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
     const session = (this.session ??= new HostdSession(this.options));
-    const finishRemoteCall = noteRemoteCall();
-    try {
-      const result = await session.verb(name, args);
-      if (!result.ok && result.kind === 'transport') {
-        // Another verb may already have started a newer session; leave that one.
-        if (this.session === session) this.session = undefined;
-        await session.close();
-      }
-      return result;
-    } finally {
-      finishRemoteCall();
+    noteVerbCall();
+    const result = await session.verb(name, args);
+    if (!result.ok && result.kind === 'transport') {
+      // Another verb may already have started a newer session; leave that one.
+      if (this.session === session) this.session = undefined;
+      await session.close();
     }
+    return result;
   }
 }
