@@ -51,7 +51,7 @@ const BATCH_LIMITS = {
   maxStringLength: 1024,
 } as const;
 const RUN_ID_SOURCE = LANE_RUN_ID_PATTERN.source.slice(1, -1);
-const PRUNABLE_NAME = new RegExp(`^${RUN_ID_SOURCE}\\.jsonl(\\.[0-9]+-[0-9]+-[0-9]+\\.tmp)?$`);
+const PRUNABLE_NAME = new RegExp(`^${RUN_ID_SOURCE}\\.jsonl(\\.[0-9]+-([0-9]+-[0-9]+|[0-9a-f]{16})\\.tmp)?$`);
 
 export interface RunHealthLogOptions {
   /** The installation state directory; omitted or blank means an in-memory log for the process. */

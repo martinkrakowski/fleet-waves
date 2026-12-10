@@ -455,6 +455,38 @@ describe('ForgeReadAdapter.readPullRequest', () => {
     });
   });
 
+  it('is unavailable when a branch read answers with a cross-repository PR', async () => {
+    const payload = JSON.stringify({
+      ...JSON.parse(OPEN_FIXTURE),
+      headRefName: 'feat/example-chain',
+      isCrossRepository: true,
+      headRepositoryOwner: { login: 'fork-owner' },
+    });
+    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+
+    const result = await makeAdapter({ runGh }).readPullRequest({
+      ref: { kind: 'branch', branchName: 'feat/example-chain' },
+    });
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view answered for a different pull request',
+    });
+  });
+
+  it.each([['false'], [null], [undefined]])('is unavailable when isCrossRepository is not a boolean (%s)', (flag) => {
+    const payload = JSON.stringify({
+      ...JSON.parse(OPEN_FIXTURE),
+      headRefName: 'feat/example-chain',
+      isCrossRepository: flag,
+    });
+
+    expect(parsePullRequestView(payload, { kind: 'branch', branchName: 'feat/example-chain' })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
   it('is unavailable with a fixed reason when the read outlives the deadline', async () => {
     const never = () => new Promise<GhInvocationResult>(() => undefined);
     const adapter = makeAdapter({ runGh: never, timeoutMs: 20 });

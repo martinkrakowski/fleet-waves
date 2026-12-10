@@ -12,11 +12,23 @@
  * over bounded input bytes; no check iterates unbounded data.
  */
 
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
+
+import { parseInstallation } from "@fleet/installation";
 
 /**
  * A controlled test double on `rename`, so the temp-write path can be made
@@ -25,10 +37,27 @@ import { describe, expect, it, vi } from "vitest";
  * so every other test in this file uses the real `node:fs/promises`.
  */
 const renameDouble = vi.hoisted(() => ({ fail: false }));
+/** Records every open with flag "r" and whether its handle was synced. */
+const readOpens = vi.hoisted(
+  () => [] as { path: string; synced: boolean }[],
+);
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      if (args[1] === "r") {
+        const record = { path: String(args[0]), synced: false };
+        readOpens.push(record);
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          record.synced = true;
+        };
+      }
+      return handle;
+    },
     rename: async (...args: Parameters<typeof actual.rename>) => {
       if (renameDouble.fail) {
         throw Object.assign(
@@ -548,6 +577,89 @@ describe("writeInstallation refusals", () => {
       await expect(writeInstallation(undefined as any)).rejects.toThrow(
         TypeError,
       );
+    } finally {
+      await remove(dir);
+    }
+  });
+});
+
+describe("writeInstallation acceptance and model check", () => {
+  // O(1): one small fixture, nothing written.
+  it("refuses with invalid when checkInstallationModel rejects the candidate", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    const candidate = {
+      ...candidateFile(),
+      seats: [
+        {
+          id: "free-impl",
+          tool: "opencode",
+          model: "provider-b/free-model",
+          roles: ["implementer"],
+          costClass: "free",
+        },
+      ],
+      chains: { implementer: [{ seatId: "free-impl" }] },
+    } as unknown as HostDraftCandidate;
+    try {
+      expect(parseInstallation(candidate).ok).toBe(true);
+      const result = await writeInstallation({
+        file,
+        candidate,
+        expectedHash: "absent",
+      });
+      expect(result.status).toBe("refused");
+      if (result.status === "refused") {
+        expect(result.reason).toBe("invalid");
+        expect(result.currentHash).toBe("absent");
+        expect(result.errors).toContain(
+          'chains.implementer: the free seat "free-impl" must not be the only seat of the role',
+        );
+      }
+      await expect(readdir(dir)).resolves.toEqual([]);
+    } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small file behind one link.
+  it("replaces a symlinked target with a regular mode 0600 file", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    const elsewhere = join(dir, "elsewhere.json");
+    const original = `${JSON.stringify(baseFile)}\n`;
+    try {
+      await writeFile(elsewhere, original);
+      await symlink(elsewhere, file);
+      const result = await writeInstallation({
+        file,
+        candidate: candidateFile(),
+        expectedHash: sha256Of(original),
+      });
+      expect(result.status).toBe("written");
+      const entry = await lstat(file);
+      expect(entry.isFile()).toBe(true);
+      expect(entry.mode & 0o777).toBe(0o600);
+      await expect(readFile(elsewhere, "utf8")).resolves.toBe(original);
+    } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small write.
+  it("syncs the parent directory after the rename", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      readOpens.length = 0;
+      const result = await writeInstallation({
+        file,
+        candidate: candidateFile(),
+        expectedHash: "absent",
+      });
+      expect(result.status).toBe("written");
+      expect(readOpens).toContainEqual({ path: dirname(file), synced: true });
+      await expect(readdir(dir)).resolves.toEqual(["fleet.json"]);
     } finally {
       await remove(dir);
     }

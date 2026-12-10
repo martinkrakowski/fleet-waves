@@ -8,11 +8,13 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_WEB_SESSION_TTL_MS,
   MAX_WEB_SESSIONS,
   WebSessionStore,
   exchangeLoginCode,
   getDefaultWebSessionStore,
   hasJsonContentType,
+  logoutWebSessionOnServer,
   proxyWriteOperation,
   readBoundedJsonBody,
   resetWebSessionStoreForTests,
@@ -559,6 +561,162 @@ describe("exchangeLoginCode", () => {
     const result = await exchangeLoginCode({ body: { code: "code-overflow" }, apiBaseUrl: API_BASE, fetchImpl, store });
     expect(result.status).toBe(503);
     expect(calls).toHaveLength(0);
+  });
+});
+
+function loginAt(
+  store: WebSessionStore,
+  nowMs: number,
+  fetchImpl: typeof fetch,
+): ReturnType<typeof exchangeLoginCode> {
+  return exchangeLoginCode({ body: { code: "login-code" }, apiBaseUrl: API_BASE, fetchImpl, store, nowMs });
+}
+
+function loginSuccess(): Response {
+  return jsonResponse(200, {
+    sessionId: "api-session-1",
+    secret: "api-secret-1",
+    scopes: SESSION_SCOPES,
+    actor: "owner",
+  });
+}
+
+async function webSessionIdAt(store: WebSessionStore, nowMs: number): Promise<string> {
+  const result = await loginAt(store, nowMs, makeFetch(loginSuccess).fetchImpl);
+  expect(result.status).toBe(200);
+  return (result.body as { webSessionId: string }).webSessionId;
+}
+
+describe("web session expiry", () => {
+  it("evicts an expired web session on lookup and refuses writes with 401", async () => {
+    const store = new WebSessionStore(1_000);
+    const first = await webSessionIdAt(store, 5_000);
+    expect(store.get(first, 5_999)).not.toBeNull();
+    expect(store.get(first, 6_000)).toBeNull();
+    expect(store.size).toBe(0);
+
+    const second = await webSessionIdAt(store, 5_000);
+    const { fetchImpl, calls } = mintingFetch();
+    const write = (nowMs: number) =>
+      proxyWriteOperation({
+        request: writeRequest(second, { operationId: "append-evidence", params: { attemptId: "a1" } }),
+        body: { operationId: "append-evidence", params: { attemptId: "a1" } },
+        apiBaseUrl: API_BASE,
+        fetchImpl,
+        store,
+        registry: TEST_REGISTRY,
+        nowMs,
+      });
+    expect((await write(5_999)).status).toBe(200);
+    const callsBeforeExpiry = calls.length;
+    expect(await write(6_000)).toEqual({
+      status: 401,
+      body: { error: "Unauthorized: the web session is not established" },
+    });
+    expect(calls).toHaveLength(callsBeforeExpiry);
+    expect(store.size).toBe(0);
+  });
+
+  it("uses the default lifetime for a non-finite or non-positive ttl", async () => {
+    for (const ttlMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const store = new WebSessionStore(ttlMs);
+      const id = await webSessionIdAt(store, 0);
+      expect(store.get(id, DEFAULT_WEB_SESSION_TTL_MS - 1)).not.toBeNull();
+      expect(store.get(id, DEFAULT_WEB_SESSION_TTL_MS)).toBeNull();
+    }
+  });
+
+  it("reclaims an expired session's slot on the next login", async () => {
+    const store = new WebSessionStore(1_000);
+    for (let index = 0; index < MAX_WEB_SESSIONS; index += 1) {
+      await webSessionIdAt(store, 0);
+    }
+    expect((await loginAt(store, 999, makeFetch(loginSuccess).fetchImpl)).status).toBe(503);
+
+    await webSessionIdAt(store, 1_000);
+    expect(store.size).toBe(1);
+  });
+});
+
+describe("login slot reservation", () => {
+  it("reserves login slots before calling /sessions/login so concurrent overflow does not spend codes", async () => {
+    const store = new WebSessionStore();
+    let answer!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const { fetchImpl, calls } = makeFetch(async () => {
+      await gate;
+      return loginSuccess();
+    });
+
+    const logins = Array.from({ length: MAX_WEB_SESSIONS + 1 }, () => loginAt(store, 0, fetchImpl));
+    expect(calls).toHaveLength(MAX_WEB_SESSIONS);
+    answer();
+    const statuses = (await Promise.all(logins)).map((result) => result.status);
+
+    expect(statuses.filter((status) => status === 200)).toHaveLength(MAX_WEB_SESSIONS);
+    expect(statuses[MAX_WEB_SESSIONS]).toBe(503);
+    expect(store.size).toBe(MAX_WEB_SESSIONS);
+  });
+
+  it("releases the reserved slot after a refused, failed or thrown login", async () => {
+    const store = new WebSessionStore();
+    const outcomes: Array<() => Response> = [
+      () => jsonResponse(403, {}),
+      () => jsonResponse(502, {}),
+      () => {
+        throw new Error("fetch failed");
+      },
+    ];
+    for (let index = 0; index < MAX_WEB_SESSIONS; index += 1) {
+      const { fetchImpl, calls } = makeFetch(outcomes[index % outcomes.length]);
+      expect((await loginAt(store, 0, fetchImpl)).status).not.toBe(200);
+      expect(calls).toHaveLength(1);
+    }
+
+    await webSessionIdAt(store, 0);
+    expect(store.size).toBe(1);
+  });
+
+  it("holds one slot per stored session after successful logins", async () => {
+    const store = new WebSessionStore();
+    for (let index = 0; index < MAX_WEB_SESSIONS; index += 1) {
+      await webSessionIdAt(store, 0);
+    }
+    expect(store.size).toBe(MAX_WEB_SESSIONS);
+  });
+});
+
+describe("logoutWebSessionOnServer", () => {
+  it("removes the web session and reports removed", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const request = writeRequest(webSessionId, {});
+
+    expect(logoutWebSessionOnServer({ request, store })).toEqual({
+      status: 200,
+      body: { ok: true, removed: true },
+    });
+    expect(store.get(webSessionId)).toBeNull();
+    expect(logoutWebSessionOnServer({ request, store })).toEqual({
+      status: 200,
+      body: { ok: true, removed: false },
+    });
+  });
+
+  it("answers 401 when the web session header is empty or cannot be read", () => {
+    const store = new WebSessionStore();
+    const unreadable = {
+      headers: {
+        get(): string {
+          throw new Error("unreadable");
+        },
+      },
+    } as unknown as Request;
+    for (const request of [writeRequest("", {}), unreadable]) {
+      expect(logoutWebSessionOnServer({ request, store }).status).toBe(401);
+    }
   });
 });
 

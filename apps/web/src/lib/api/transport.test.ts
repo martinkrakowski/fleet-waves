@@ -102,4 +102,106 @@ describe("createEndpointReader", () => {
 
     expect(requestedInits[0]?.cache).toBe("no-store");
   });
+
+  it.each([
+    ["dot-dot", "/v1/attempts/../secret"],
+    ["dot", "/v1/attempts/./x"],
+    ["empty segment", "/v1/attempts//x"],
+    ["encoded control character", "/v1/attempts/a%00b"],
+    ["encoded dot-dot", "/v1/attempts/%2E%2E"],
+    ["overlong segment", `/v1/attempts/${"a".repeat(129)}`],
+  ])("answers 404 fallback without a request for an unsafe path (%s)", async (_name, path) => {
+    const read = readerWith();
+
+    const result = await read(path, { id: "fixture" });
+
+    expect(result).toMatchObject({
+      source: "fixture-fallback",
+      status: 404,
+      data: { id: "fixture" },
+    });
+    expect(requestedUrls).toEqual([]);
+  });
+
+  it("still requests encoded ids and query strings", async () => {
+    const read = readerWith();
+
+    await read("/v1/attempts/chain%3Aproj-1%3Amain", {});
+    await read("/v1/attempts/a%2Fb", {});
+    await read("/v1/projects?limit=5", {});
+
+    expect(requestedUrls).toHaveLength(3);
+  });
+
+  const INVALID = "api boundary URL is invalid";
+
+  async function expectFallback(baseUrl: string, fallbackReason: string) {
+    const read = readerWith({ baseUrl });
+
+    const result = await read("/v1/projects", { id: "fixture" });
+
+    expect(result).toEqual({
+      source: "fixture-fallback",
+      status: null,
+      data: { id: "fixture" },
+      fallbackReason,
+    });
+    expect(requestedUrls).toEqual([]);
+  }
+
+  it("falls back without requesting when baseUrl is whitespace only", async () => {
+    await expectFallback("   ", "api boundary is not configured");
+  });
+
+  it.each(["not-a-url", "://bad"])(
+    "falls back without requesting when baseUrl is malformed: %s",
+    async (baseUrl) => {
+      await expectFallback(baseUrl, INVALID);
+    },
+  );
+
+  it.each([
+    "file:///etc/passwd",
+    "ftp://localhost:3001",
+    "javascript:alert(1)",
+    "localhost:3001",
+  ])(
+    "falls back without requesting when baseUrl uses a non-http scheme: %s",
+    async (baseUrl) => {
+      await expectFallback(baseUrl, INVALID);
+    },
+  );
+
+  it.each([
+    ["user", "pass"],
+    ["user", ""],
+    ["", "pass"],
+  ])(
+    "falls back without requesting when baseUrl contains credentials (%s, %s)",
+    async (username, password) => {
+      const url = new URL(BASE_URL);
+      url.username = username;
+      url.password = password;
+
+      await expectFallback(url.href, INVALID);
+    },
+  );
+
+  it.each([`${BASE_URL}?x=1`, `${BASE_URL}#frag`, `${BASE_URL}/prefix`])(
+    "falls back without requesting when baseUrl contains a query, fragment, or path: %s",
+    async (baseUrl) => {
+      await expectFallback(baseUrl, INVALID);
+    },
+  );
+
+  it.each([`${BASE_URL}/`, `${BASE_URL}?`, "HTTP://LOCALHOST:3001"])(
+    "requests the normalised origin for %s",
+    async (baseUrl) => {
+      const read = readerWith({ baseUrl });
+
+      await read("/v1/projects", {});
+
+      expect(requestedUrls).toEqual([`${BASE_URL}/v1/projects`]);
+    },
+  );
 });

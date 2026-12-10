@@ -121,6 +121,25 @@ describe("per-tool rate limiter (D13)", () => {
     expect(client.calls.length).toBe(READ_RATE_PER_MINUTE);
   });
 
+  it("refuses a burst of resource reads over the rate limit with rate-limited payload", async () => {
+    const client = fakeClient({ "/v1/coordination": OK_ENVELOPE });
+    const registry = buildRegistry(client);
+    const resource = registry.resources.find((entry) => entry.uri === "fleet://coordination");
+    if (!resource) {
+      throw new Error("registry is missing fleet://coordination");
+    }
+    for (let i = 0; i < READ_RATE_PER_MINUTE; i += 1) {
+      const result = await resource.handler();
+      expect(JSON.parse(result.contents[0]?.text ?? "")).toMatchObject({ code: "OK" });
+    }
+    const refused = await resource.handler();
+    expect(JSON.parse(refused.contents[0]?.text ?? "")).toEqual({
+      code: "rate-limited",
+      message: "Resource fleet_coordination is over its rate limit.",
+    });
+    expect(client.calls.length).toBe(READ_RATE_PER_MINUTE);
+  });
+
   it("a clock that steps backwards does not re-credit elapsed time", () => {
     let now = 60_000;
     const limiter = createToolRateLimiter({ now: () => now });

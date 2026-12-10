@@ -1,12 +1,14 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createServer, ServerResponse, type IncomingMessage, type Server } from "node:http";
+import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as h3 from "h3";
-import { createApp, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
+import { createApp, createEvent, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import securityMiddleware from "../server/middleware/security.js";
+import { MAX_JSON_BODY_BYTES, readObjectBody } from "../server/wiring/http-input.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { setActiveApiToken } from "../server/wiring/token.js";
 import {
@@ -20,13 +22,28 @@ import {
   getInteractiveSession,
   isValidActor,
   LIVE_SESSION_LIMIT,
+  mintSessionToken,
   registerInteractiveSession,
   SESSION_EXCHANGE_HEADER,
   SESSION_EXCHANGE_PATH,
+  SESSION_LOGOUT_PATH,
+  SESSION_TOKEN_TTL_MS,
+  SESSION_TTL_MS,
   TOKENS_PER_SESSION_LIMIT,
   validateActor,
 } from "../server/wiring/session-exchange.js";
-import { WEB_LOGIN_SCOPES } from "../server/wiring/web-login.js";
+import {
+  issueWebLoginCode,
+  resetWebLogin,
+  WEB_LOGIN_CODE_FILE,
+  WEB_LOGIN_CODE_MAX_LENGTH,
+  WEB_LOGIN_CODE_TTL_MS,
+  WEB_LOGIN_HEADER,
+  WEB_LOGIN_LOCKOUT_MS,
+  WEB_LOGIN_MAX_FAILURES,
+  WEB_LOGIN_PATH,
+  WEB_LOGIN_SCOPES,
+} from "../server/wiring/web-login.js";
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
 // vitest does not, so stub them globally before loading route modules.
@@ -57,6 +74,8 @@ describe("T3b session exchange", () => {
   let stopHandlerInvoked: boolean;
   let exchangePostHandler: EventHandler;
   let healthGetHandler: EventHandler;
+  let loginPostHandler: EventHandler;
+  let logoutPostHandler: EventHandler;
 
   beforeAll(async () => {
     for (const [key, value] of Object.entries(h3)) {
@@ -79,6 +98,8 @@ describe("T3b session exchange", () => {
 
     exchangePostHandler = (await import("../server/routes/sessions/exchange.post.js")).default;
     healthGetHandler = (await import("../server/routes/health.get.js")).default;
+    loginPostHandler = (await import("../server/routes/sessions/login.post.js")).default;
+    logoutPostHandler = (await import("../server/routes/sessions/logout.post.js")).default;
   });
 
   beforeEach(async () => {
@@ -88,6 +109,7 @@ describe("T3b session exchange", () => {
     setActiveApiToken(null);
     configurePresentedTokenResolver(null);
     configureSessionExchange();
+    resetWebLogin();
     delete process.env.FLEET_STATE_DIR;
     delete process.env.FLEET_API_TOKEN_FILE;
     delete process.env.FLEET_API_ALLOWED_ORIGINS;
@@ -96,6 +118,8 @@ describe("T3b session exchange", () => {
     app.use(securityMiddleware);
     const router = createRouter();
     router.post(SESSION_EXCHANGE_PATH, exchangePostHandler);
+    router.post(SESSION_LOGOUT_PATH, logoutPostHandler);
+    router.post(WEB_LOGIN_PATH, loginPostHandler);
     router.post("/v1/decisions", eventHandler((event) => ({ presented: presentedToken(event) })));
     router.get("/v1/questions", eventHandler((event) => ({ presented: presentedToken(event) })));
     router.post(
@@ -118,6 +142,8 @@ describe("T3b session exchange", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    resetWebLogin();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tempDir, { recursive: true, force: true });
     configureFleetApiRuntime(null);
@@ -746,5 +772,332 @@ describe("T3b session exchange", () => {
     });
     expect(res.status).toBe(403);
     expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  function advanceClockTo(nowMs: number): void {
+    vi.spyOn(Date, "now").mockReturnValue(nowMs);
+  }
+
+  function captureStderr(): () => string {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    return () => spy.mock.calls.map((call) => String(call[0])).join("");
+  }
+
+  function codeOnDisk(): string {
+    return (JSON.parse(readFileSync(join(tempDir, WEB_LOGIN_CODE_FILE), "utf8")) as { code: string }).code;
+  }
+
+  function exchangeWith(secret: string): Promise<Response> {
+    return fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"] }),
+    });
+  }
+
+  function logoutWith(headers: Record<string, string>, method = "POST"): Promise<Response> {
+    return fetch(`${baseUrl}${SESSION_LOGOUT_PATH}`, { method, headers });
+  }
+
+  function logout(secret: string): Promise<Response> {
+    return logoutWith({ [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" });
+  }
+
+  function login(code: string | null): Promise<Response> {
+    return fetch(`${baseUrl}${WEB_LOGIN_PATH}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(code === null ? {} : { [WEB_LOGIN_HEADER]: code }),
+      },
+      body: "{}",
+    });
+  }
+
+  async function questionsStatus(token: string): Promise<number> {
+    const res = await fetch(`${baseUrl}/v1/questions`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    return res.status;
+  }
+
+  it("refuses an expired interactive session on exchange, logout, and minted tokens", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const session = registerInteractiveSession({ actor: "owner", scopes: ["read"] })!;
+    const snapshot = getInteractiveSession(session.sessionId)!;
+    expect(snapshot.createdAtMs).toBe(start);
+    expect(snapshot.expiresAtMs).toBe(start + SESSION_TTL_MS);
+
+    // Minted just before the session ends, so the token's own TTL has not run out.
+    advanceClockTo(start + SESSION_TTL_MS - 1);
+    const minted = await mint(session.secret, ["read"]);
+    expect(await questionsStatus(minted.token)).toBe(200);
+
+    advanceClockTo(start + SESSION_TTL_MS);
+    expect(await questionsStatus(minted.token)).toBe(401);
+    for (const res of [await exchangeWith(session.secret), await logout(session.secret)]) {
+      expect(res.status).toBe(403);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+    expect(getInteractiveSession(session.sessionId)).toBeNull();
+    expect(mintSessionToken(snapshot, ["read"])).toBeNull();
+  });
+
+  it("accepts a minted token past one hour and refuses it once the session lifetime has passed", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const secret = sessionSecret(["read"]);
+    const minted = await mint(secret, ["read"]);
+    expect(SESSION_TOKEN_TTL_MS).toBe(SESSION_TTL_MS);
+
+    advanceClockTo(start + 61 * 60 * 1000);
+    expect(await questionsStatus(minted.token)).toBe(200);
+
+    advanceClockTo(start + SESSION_TTL_MS - 1);
+    expect(await questionsStatus(minted.token)).toBe(200);
+
+    advanceClockTo(start + SESSION_TTL_MS);
+    expect(await questionsStatus(minted.token)).toBe(401);
+  });
+
+  it("evicts expired sessions before enforcing LIVE_SESSION_LIMIT", async () => {
+    configuredApi();
+    captureStderr();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    for (let i = 0; i < LIVE_SESSION_LIMIT; i++) {
+      sessionSecret(["read"]);
+    }
+    const code = issueWebLoginCode(tempDir)!;
+
+    const full = await login(code);
+    expect(full.status).toBe(403);
+    expect(codeOnDisk()).toBe(code);
+
+    // Past the session TTL; a code is issued again so that it is still in date.
+    advanceClockTo(start + SESSION_TTL_MS);
+    const later = issueWebLoginCode(tempDir)!;
+    expect((await login(later)).status).toBe(200);
+    // The login spent the code it presented; the eviction did not replace it first.
+    expect(existsSync(join(tempDir, WEB_LOGIN_CODE_FILE))).toBe(false);
+  });
+
+  it("revokes an interactive session and its minted tokens via POST /sessions/logout", async () => {
+    configuredApi();
+    process.env.FLEET_API_ALLOWED_ORIGINS = "http://allowed.example";
+    const session = registerInteractiveSession({ actor: "owner", scopes: ["read"] })!;
+    const other = sessionSecret(["read"], "other");
+    const minted = await mint(session.secret, ["read"]);
+    const snapshot = getInteractiveSession(session.sessionId)!;
+
+    const missing = await logoutWith({ "content-type": "application/json" });
+    const wrong = await logout("x".repeat(40));
+    const get = await logoutWith({ [SESSION_EXCHANGE_HEADER]: session.secret }, "GET");
+    for (const res of [missing, wrong, get]) {
+      expect(res.status).toBe(403);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+    const origin = await logoutWith({
+      [SESSION_EXCHANGE_HEADER]: session.secret,
+      "content-type": "application/json",
+      origin: "http://evil.example",
+    });
+    expect(origin.status).toBe(403);
+    expect(origin.headers.get("cache-control")).toBe("no-store");
+    expect(await origin.json()).toEqual({ error: "Forbidden origin" });
+    const plain = await logoutWith({
+      [SESSION_EXCHANGE_HEADER]: session.secret,
+      "content-type": "text/plain",
+    });
+    expect(plain.status).toBe(415);
+    expect(await questionsStatus(minted.token)).toBe(200);
+
+    const done = await logout(session.secret);
+    expect(done.status).toBe(200);
+    expect(done.headers.get("cache-control")).toBe("no-store");
+    expect(await done.json()).toEqual({ ok: true, sessionId: session.sessionId });
+
+    expect((await logout(session.secret)).status).toBe(403);
+    expect((await exchangeWith(session.secret)).status).toBe(403);
+    expect(await questionsStatus(minted.token)).toBe(401);
+    // A copy of the session taken before the logout can no longer mint.
+    expect(mintSessionToken(snapshot, ["read"])).toBeNull();
+    expect((await exchangeWith(other)).status).toBe(200);
+  });
+
+  it("issues a fresh login code after logout and after code expiry", async () => {
+    configuredApi();
+    captureStderr();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const first = issueWebLoginCode(tempDir)!;
+    const established = (await (await login(first)).json()) as { secret: string };
+    expect(existsSync(join(tempDir, WEB_LOGIN_CODE_FILE))).toBe(false);
+
+    expect((await logout(established.secret)).status).toBe(200);
+    const second = codeOnDisk();
+    expect(second).not.toBe(first);
+
+    const later = start + WEB_LOGIN_CODE_TTL_MS + 1;
+    advanceClockTo(later);
+    expect((await login(second)).status).toBe(403);
+    const third = codeOnDisk();
+    expect(third).not.toBe(second);
+    expect((await login(third)).status).toBe(200);
+
+    // A session that simply times out also leaves a code to log in with.
+    expect(existsSync(join(tempDir, WEB_LOGIN_CODE_FILE))).toBe(false);
+    advanceClockTo(later + SESSION_TTL_MS);
+    await exchangeWith("x".repeat(40));
+    expect((await login(codeOnDisk())).status).toBe(200);
+  });
+
+  it("refuses an expired web login code, removes the code file, and logs without echoing the code", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const code = issueWebLoginCode(tempDir)!;
+    const stderr = captureStderr();
+
+    advanceClockTo(start + WEB_LOGIN_CODE_TTL_MS + 1);
+    const res = await login(code);
+    expect(res.status).toBe(403);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.text()).not.toContain(code);
+    expect(readFileSync(join(tempDir, WEB_LOGIN_CODE_FILE), "utf8")).not.toContain(code);
+    expect(stderr()).toContain("web login refused: web login code expired");
+    expect(stderr()).not.toContain(code);
+    expect(stderr()).not.toContain(codeOnDisk());
+  });
+
+  it("throttles POST /sessions/login with 429 after consecutive failed attempts", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const code = issueWebLoginCode(tempDir)!;
+    const stderr = captureStderr();
+    const wrong = "wrong-code-value";
+
+    // Refusals that compare nothing never count towards the throttle.
+    for (let i = 0; i < WEB_LOGIN_MAX_FAILURES; i++) {
+      expect((await login(null)).status).toBe(403);
+      expect((await login("x".repeat(WEB_LOGIN_CODE_MAX_LENGTH + 1))).status).toBe(403);
+    }
+    for (let i = 0; i < WEB_LOGIN_MAX_FAILURES; i++) {
+      expect((await login(wrong)).status).toBe(403);
+    }
+
+    advanceClockTo(start + 1_500);
+    const throttled = await login(code);
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get("retry-after")).toBe(
+      String(Math.ceil((WEB_LOGIN_LOCKOUT_MS - 1_500) / 1000)),
+    );
+    expect(throttled.headers.get("cache-control")).toBe("no-store");
+    expect(await throttled.json()).toEqual({
+      error: "Too Many Requests: web login temporarily throttled",
+    });
+    expect(stderr()).toContain("web login refused: throttled");
+    expect(stderr()).not.toContain(wrong);
+    expect(stderr()).not.toContain(code);
+
+    advanceClockTo(start + WEB_LOGIN_LOCKOUT_MS);
+    expect((await login(code)).status).toBe(200);
+  });
+
+  it("does not re-lock after an elapsed lockout on a single wrong code", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const code = issueWebLoginCode(tempDir)!;
+    for (let i = 0; i < WEB_LOGIN_MAX_FAILURES; i++) {
+      expect((await login("wrong-code-value")).status).toBe(403);
+    }
+    expect((await login(code)).status).toBe(429);
+
+    advanceClockTo(start + WEB_LOGIN_LOCKOUT_MS);
+    expect((await login("wrong-code-value")).status).toBe(403);
+    expect((await login(code)).status).toBe(200);
+  });
+
+  it("refuses oversized or non-string web login codes with 403 and never echoes them", async () => {
+    configuredApi();
+    issueWebLoginCode(tempDir);
+    const stderr = captureStderr();
+    const oversized = "y".repeat(WEB_LOGIN_CODE_MAX_LENGTH + 1);
+
+    const res = await login(oversized);
+    expect(res.status).toBe(403);
+    expect(await res.text()).not.toContain(oversized);
+
+    const event = {
+      node: {
+        req: { headers: { [WEB_LOGIN_HEADER]: 8675309 } },
+        res: { statusCode: 200, setHeader: () => undefined },
+      },
+    };
+    const result = (loginPostHandler as (input: unknown) => unknown)(event);
+    expect(event.node.res.statusCode).toBe(403);
+    expect(JSON.stringify(result)).not.toContain("8675309");
+    expect(stderr()).toContain("web login refused: web login code invalid");
+    expect(stderr()).toContain("web login refused: web login code missing");
+    expect(stderr()).not.toContain(oversized);
+    expect(stderr()).not.toContain("8675309");
+  });
+
+  it("refuses an oversize exchange body with 413 and closes the connection", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read"]);
+    const res = await fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"], pad: "x".repeat(MAX_JSON_BODY_BYTES) }),
+    });
+    expect(res.status).toBe(413);
+    expect(res.headers.get("connection")).toBe("close");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("answers 400 for a non-object exchange body and mints nothing", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read"]);
+    const res = await fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body: JSON.stringify(["read"]),
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("rejects readObjectBody with BODY_INCOMPLETE when fewer bytes than content-length arrive", async () => {
+    const source = new EventEmitter();
+    const req = Object.assign(source, {
+      method: "POST",
+      url: SESSION_EXCHANGE_PATH,
+      headers: { "content-type": "application/json", "content-length": "10" },
+    }) as unknown as IncomingMessage;
+    const pending = readObjectBody(createEvent(req, new ServerResponse(req)));
+    source.emit("data", Buffer.from("abc"));
+    source.emit("end");
+    await expect(pending).rejects.toMatchObject({ statusCode: 400, statusMessage: "BODY_INCOMPLETE" });
+  });
+
+  it("rejects readObjectBody with BODY_INCOMPLETE when the stream closes or errors before end", async () => {
+    for (const stop of ["close", "error"] as const) {
+      const source = new EventEmitter();
+      const req = Object.assign(source, {
+        method: "POST",
+        url: SESSION_EXCHANGE_PATH,
+        headers: { "transfer-encoding": "chunked" },
+      }) as unknown as IncomingMessage;
+      const pending = readObjectBody(createEvent(req, new ServerResponse(req)));
+      source.emit("data", Buffer.from("{"));
+      source.emit(stop, stop === "error" ? new Error("aborted") : undefined);
+      await expect(pending).rejects.toMatchObject({ statusCode: 400, statusMessage: "BODY_INCOMPLETE" });
+    }
   });
 });

@@ -344,6 +344,25 @@ describe("parseActionResponse", () => {
     }
   });
 
+  it("treats a null-status timeout payload as unknown, never error or completed", () => {
+    const reason = "The operation was aborted due to timeout";
+    expect(parseActionResponse("stop", null, { error: reason })).toEqual({
+      status: "unknown",
+      reason,
+    });
+  });
+
+  it("keeps a null-status non-timeout payload as an error", () => {
+    for (const payload of [{ error: "fetch failed (ENOTFOUND)" }, null]) {
+      const outcome = parseActionResponse("stop", null, payload);
+      expect(outcome.status).toBe("error");
+      if (outcome.status !== "error") {
+        throw new Error("expected an error outcome");
+      }
+      expect(outcome.reason).toContain("did not reach the API boundary");
+    }
+  });
+
   it("keeps a proxy error body as an error with its reason", () => {
     const outcome = parseActionResponse("stop", 502, {
       error: "the api boundary refused the token exchange",

@@ -298,4 +298,21 @@ describe("createFleetApiClient", () => {
     }
     expect(calls).toBe(0);
   });
+
+  it("passes redirect: \"error\" to fetch and returns transport-error without re-sending the token on redirect", async () => {
+    const inits: RequestInit[] = [];
+    const fetchLike: FetchLike = async (_url, init) => {
+      inits.push(init as RequestInit);
+      throw new TypeError("redirect mode is set to error");
+    };
+    const api = client({ tokenPath: writeTokenFile(0o600), fetch: fetchLike });
+    const result = await api.get("/v1/coordination");
+    expect(result).toEqual({
+      ok: false,
+      code: "transport-error",
+      message: "API unreachable.",
+    });
+    expect(inits).toHaveLength(1);
+    expect(inits[0]?.redirect).toBe("error");
+  });
 });

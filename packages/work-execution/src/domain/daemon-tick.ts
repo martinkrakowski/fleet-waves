@@ -1070,7 +1070,8 @@ function healthReasons(
   }
   const reasons: DaemonStatusHealthReason[] = [];
   const gapMs = Date.parse(nowIso) - Date.parse(status.finishedAtIso);
-  if (gapMs > DAEMON_STALE_INTERVAL_MULTIPLIER * intervalSeconds * 1_000) {
+  // A finish stamp ahead of the clock, or one that does not parse, is no proof of a recent tick.
+  if (!Number.isFinite(gapMs) || gapMs < 0 || gapMs > DAEMON_STALE_INTERVAL_MULTIPLIER * intervalSeconds * 1_000) {
     reasons.push('stale');
   }
   if (refusedJobIds.length > 0) {

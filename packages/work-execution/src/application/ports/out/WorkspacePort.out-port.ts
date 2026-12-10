@@ -118,6 +118,12 @@ export type PrepareLaneWorktreeResult =
       readonly outcome: 'refused';
       readonly reason: 'invalid-request' | 'path-exists-other' | 'branch-exists-other' | 'git-refused';
     }
+  /** The clone's own configuration carries a key that is not trusted (masked names, at most 16, never values). */
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'clone-config-untrusted';
+      readonly keys: readonly string[];
+    }
   /** The executor did not answer (timeout, transport): the worktree may or may not exist. */
   | { readonly outcome: 'unknown' };
 
@@ -142,7 +148,12 @@ export type ResolveBaseTipResult =
   | { readonly outcome: 'missing' }
   /** The executor did not answer (timeout, transport): nothing is known. */
   | { readonly outcome: 'unknown' }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' };
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'clone-config-untrusted';
+      readonly keys: readonly string[];
+    };
 
 /**
  * EX-2a (D17): the request to remove one finished lane run's worktree. The

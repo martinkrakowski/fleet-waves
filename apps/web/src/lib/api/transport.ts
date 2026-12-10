@@ -39,6 +39,42 @@ function endpointUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
 
+export type ApiBaseUrlCheck =
+  | { readonly status: "unconfigured" }
+  | { readonly status: "invalid"; readonly reason: string }
+  | { readonly status: "valid"; readonly origin: string };
+
+/** Fixed reason: it never carries the configured value. */
+const INVALID_BASE_URL: ApiBaseUrlCheck = {
+  status: "invalid",
+  reason: "api boundary URL is invalid",
+};
+
+/** Accepts only a bare HTTP(S) origin: no credentials, query, fragment or path. */
+export function parseApiBaseUrl(raw: string): ApiBaseUrlCheck {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { status: "unconfigured" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return INVALID_BASE_URL;
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    parsed.pathname !== "/"
+  ) {
+    return INVALID_BASE_URL;
+  }
+  return { status: "valid", origin: parsed.origin };
+}
+
 function isAbortError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) {
     return false;
@@ -89,7 +125,10 @@ export type EndpointRead = <T>(
 ) => Promise<LiveEndpointResult<T>>;
 
 export interface EndpointReaderSettings {
-  /** Trimmed origin; "" means unconfigured (fixture fallback, no request). */
+  /**
+   * API origin, validated by `parseApiBaseUrl`. A blank or invalid value
+   * yields the fixture fallback with no request.
+   */
   readonly baseUrl: string;
   readonly fetchImpl: typeof fetch;
   readonly timeoutMs: number;
@@ -97,10 +136,43 @@ export interface EndpointReaderSettings {
   readonly token: string | null;
 }
 
+const MAX_PATH_SEGMENT_LENGTH = 128;
+
+/** A read path is safe when it sits under /v1/ and every segment is a plain name once decoded (an encoded slash is one name). */
+function isSafeReadPath(pathname: string): boolean {
+  if (!pathname.startsWith("/v1/")) {
+    return false;
+  }
+  for (const raw of pathname.slice("/v1/".length).split("/")) {
+    let segment: string;
+    try {
+      segment = decodeURIComponent(raw);
+    } catch {
+      return false;
+    }
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      segment.length > MAX_PATH_SEGMENT_LENGTH ||
+      segment.includes("\\")
+    ) {
+      return false;
+    }
+    for (let index = 0; index < segment.length; index += 1) {
+      if (segment.charCodeAt(index) < 0x20) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function createEndpointReader(
   settings: EndpointReaderSettings,
 ): EndpointRead {
   const { baseUrl, fetchImpl, timeoutMs, token } = settings;
+  const check = parseApiBaseUrl(baseUrl);
 
   /**
    * Reads one endpoint and degrades to `fallback` on every failure mode. The
@@ -111,11 +183,24 @@ export function createEndpointReader(
     path: string,
     fallback: T,
   ): Promise<LiveEndpointResult<T>> {
-    if (baseUrl.length === 0) {
+    if (check.status === "unconfigured") {
       return fixtureFallback(null, fallback, "api boundary is not configured");
     }
+    if (check.status === "invalid") {
+      return fixtureFallback(null, fallback, check.reason);
+    }
 
-    const url = endpointUrl(baseUrl, path);
+    const queryStart = path.indexOf("?");
+    const pathname = queryStart < 0 ? path : path.slice(0, queryStart);
+    if (!isSafeReadPath(pathname)) {
+      return fixtureFallback(
+        404,
+        fallback,
+        `invalid path parameter in ${pathname}`,
+      );
+    }
+
+    const url = endpointUrl(check.origin, path);
 
     const headers: Record<string, string> = { accept: "application/json" };
     if (token) {
