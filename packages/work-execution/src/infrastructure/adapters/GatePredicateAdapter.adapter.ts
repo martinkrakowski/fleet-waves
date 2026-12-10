@@ -1063,22 +1063,24 @@ const PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructo
  * are `null` (malformed). A reflection that throws is `null` too.
  */
 function readOptionalPathList(request: object, key: string): readonly string[] | undefined | null {
-  let descriptor: PropertyDescriptor | undefined;
+  let owned: boolean;
   try {
-    descriptor = Object.getOwnPropertyDescriptor(request, key);
+    owned = Object.hasOwn(request, key);
   } catch {
     return null;
   }
-  if (descriptor === undefined) {
+  if (!owned) {
     return undefined;
   }
-  if (descriptor.get !== undefined || descriptor.set !== undefined) {
+  // An own key the shared reader will not read (a getter or setter) is malformed, never omitted.
+  const field = ownDataProperty(request, key);
+  if (!field.present) {
     return null;
   }
-  if (descriptor.value === undefined) {
+  if (field.value === undefined) {
     return undefined;
   }
-  const snap = snapshotPlainData(descriptor.value, types.isProxy, { maxArrayLength: MAX_ALLOWED_PATH_PREFIXES });
+  const snap = snapshotPlainData(field.value, types.isProxy, { maxArrayLength: MAX_ALLOWED_PATH_PREFIXES });
   if (!snap.ok || !Array.isArray(snap.value)) {
     return null;
   }

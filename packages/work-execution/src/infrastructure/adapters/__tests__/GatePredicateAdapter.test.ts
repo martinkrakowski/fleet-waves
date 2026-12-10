@@ -1657,11 +1657,16 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
   });
 
   it('omits ownedPaths and expectedArtifacts from laneDiffCheck when they are undefined or absent', async () => {
-    const { adapter, fakeDiff } = makeAdapter(happyGit);
+    const { adapter, executor, fakeDiff } = makeAdapter(happyGit);
 
     await adapter.evaluateGatePredicates({ ...REQUEST, ownedPaths: undefined, expectedArtifacts: undefined });
+    const afterUndefined = executor.argvRecords.filter((argv) => argv.includes('rev-list')).length;
     await adapter.evaluateGatePredicates(REQUEST);
+    const afterAbsent = executor.argvRecords.filter((argv) => argv.includes('rev-list')).length;
 
+    // The range scan still ran for each omitted-list request.
+    expect(afterUndefined).toBeGreaterThan(0);
+    expect(afterAbsent).toBe(afterUndefined * 2);
     expect(fakeDiff.requests).toHaveLength(2);
     for (const request of fakeDiff.requests) {
       expect(request).not.toHaveProperty('ownedPaths');
@@ -1709,6 +1714,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
       ['a non-string entry', [7]],
       ['a blank entry', ['']],
       ['a prototype-polluting entry', ['constructor']],
+      ['a __proto__ entry', ['__proto__']],
       ['a proxy whose reflection throws', revokedElement],
     ];
 
@@ -1740,6 +1746,27 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     }
 
     expect(getterRuns).toBe(0);
+  });
+
+  it('accepts a 1024-entry owned or expected list and refuses 1025 entries', async () => {
+    for (const field of ['ownedPaths', 'expectedArtifacts'] as const) {
+      const ok = makeAdapter(happyGit);
+      const accepted = await ok.adapter.evaluateGatePredicates({
+        ...REQUEST,
+        [field]: Array.from({ length: 1024 }, () => 'src/'),
+      } as unknown as EvaluateGatePredicatesRequest);
+      expect(accepted.outcome, `${field} at the cap`).toBe('evaluated');
+      expect(ok.fakeDiff.requests, `${field} at the cap`).toHaveLength(1);
+
+      const over = makeAdapter(happyGit);
+      expect(
+        await over.adapter.evaluateGatePredicates({
+          ...REQUEST,
+          [field]: Array.from({ length: 1025 }, () => 'src/'),
+        } as unknown as EvaluateGatePredicatesRequest),
+        `${field} over the cap`,
+      ).toEqual({ outcome: 'unavailable', reason: 'gate predicate request is malformed' });
+    }
   });
 
   it('refuses a Proxy-controlled ownedPaths as malformed without running any of its traps', async () => {
