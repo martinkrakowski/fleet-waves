@@ -37,6 +37,7 @@ import type {
   GitShelfSection,
   GithubForgeSection,
   HostRole,
+  HostdSection,
   HostSection,
   JevDecisionsSection,
   LiveTailPolicy,
@@ -174,7 +175,11 @@ export const HOST_KEYS: readonly string[] = freezeKeys<HostSection>()([
   'roles',
   'ciRunnerSlots',
   'runner',
+  'hostd',
 ]);
+
+/** `hosts.<name>.hostd` keys in the writer's stable order. */
+export const HOSTD_KEYS: readonly string[] = freezeKeys<HostdSection>()(['mode', 'sshAlias']);
 
 /** One `hosts.<name>.ciRunnerSlots` entry's keys in the writer's order (OG-28a). */
 export const CI_RUNNER_SLOT_KEYS: readonly string[] = freezeKeys<CiRunnerSlotSection>()([

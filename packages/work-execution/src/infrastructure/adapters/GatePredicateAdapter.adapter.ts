@@ -49,7 +49,7 @@ import type {
   LaneDiffCheckPort,
   LaneDiffCheckResult,
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
-import { SshExecutor } from './SshExecutor.adapter.js';
+import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
 import {
@@ -104,7 +104,7 @@ export interface GatePredicateAdapterOptions {
   readonly laneDiffCheckFor?: (executor: CommandExecutorPort) => LaneDiffCheckPort;
   /** Per-command wall-clock budget; default 30 minutes. */
   readonly commandTimeoutMs?: number;
-  /** Whether exit 255 is the transport's failure; default `executor instanceof SshExecutor`. */
+  /** Whether exit 255 is the transport's failure; default `executor is an ssh or host agent executor`. */
   readonly isRemote?: (executor: CommandExecutorPort) => boolean;
   /** Millisecond clock for durations; default Date.now. */
   readonly nowMs?: () => number;
@@ -1144,7 +1144,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     this.laneDiffCheckFor =
       options.laneDiffCheckFor ?? ((executor) => new LaneDiffCheckAdapter(executor));
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    this.isRemote = options.isRemote ?? ((executor) => executor instanceof SshExecutor);
+    this.isRemote = options.isRemote ?? ((executor) => sshHostOf(executor) !== undefined);
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.maxConcurrentPredicates =
       options.maxConcurrentPredicates === undefined

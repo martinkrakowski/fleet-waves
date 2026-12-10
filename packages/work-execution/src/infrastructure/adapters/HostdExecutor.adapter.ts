@@ -21,7 +21,13 @@ import { noteRemoteCall } from './PassPhaseRecorder.adapter.js';
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { isSafeSshHost } from './WorkspaceAdapter.adapter.js';
 
-export type HostdExecutorOptions = HostdSessionOptions;
+export interface HostdExecutorOptions extends HostdSessionOptions {
+  /**
+   * Ssh destination used only by the host agent session; `run()` keeps using
+   * `host`. Absent means the session uses `host` too.
+   */
+  readonly sessionHost?: string;
+}
 
 export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private readonly ssh: SshExecutor;
@@ -33,12 +39,17 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     this.ssh = new SshExecutor({ host: options.host });
   }
 
+  /** The ssh destination `run()` reaches, as `SshExecutor.sshHost` reports it. */
+  get sshHost(): string {
+    return this.ssh.sshHost;
+  }
+
   run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     return this.ssh.run(argv, options);
   }
 
   async verb(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
-    const { host } = this.options;
+    const host = this.options.sessionHost ?? this.options.host;
     if (!isSafeSshHost(host)) {
       return { ok: false, kind: 'transport', reason: `Refusing to execute on unsafe SSH host: ${host}` };
     }
@@ -47,9 +58,11 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     if (replacing) this.session = undefined;
     const closeCount = this.closeCount;
     const first = await this.attempt(name, args);
-    if (first.ok || first.kind === 'refusal') return first;
-    if (replacing || closeCount !== this.closeCount || lookupVerb(name)?.verbClass !== 'read') return first;
-    return this.attempt(name, args);
+    if (first.result.ok || first.result.kind === 'refusal') return first.result;
+    // A request that only failed to encode leaves its session open and is not retried.
+    if (!first.discarded) return first.result;
+    if (replacing || closeCount !== this.closeCount || lookupVerb(name)?.verbClass !== 'read') return first.result;
+    return (await this.attempt(name, args)).result;
   }
 
   async close(): Promise<void> {
@@ -59,19 +72,41 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     await session?.close();
   }
 
-  private async attempt(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
-    const session = (this.session ??= new HostdSession(this.options));
+  private async attempt(
+    name: VerbName,
+    args: JsonObject,
+  ): Promise<{ readonly result: HostVerbResult; readonly discarded: boolean }> {
+    const { sessionHost, ...sessionOptions } = this.options;
+    const session = (this.session ??= new HostdSession({
+      ...sessionOptions,
+      host: sessionHost ?? this.options.host,
+    }));
     const finishRemoteCall = noteRemoteCall();
     try {
       const result = await session.verb(name, args);
-      if (!result.ok && result.kind === 'transport') {
+      let discarded = false;
+      if (!result.ok && result.kind === 'transport' && session.closed) {
         // Another verb may already have started a newer session; leave that one.
         if (this.session === session) this.session = undefined;
         await session.close();
+        discarded = true;
       }
-      return result;
+      return { result, discarded };
     } finally {
       finishRemoteCall();
     }
   }
+}
+
+/**
+ * The ssh destination an executor reaches, or `undefined` for one that is not
+ * remote. A `HostdExecutor` wraps an `SshExecutor`, so it counts as remote too.
+ */
+export function sshHostOf(executor: unknown): string | undefined {
+  try {
+    if (executor instanceof SshExecutor || executor instanceof HostdExecutor) return executor.sshHost;
+  } catch {
+    // A hostile prototype chain is never remote.
+  }
+  return undefined;
 }

@@ -15,6 +15,7 @@
  */
 
 import { LocalExecutor } from './LocalExecutor.adapter.js';
+import { HostdExecutor } from './HostdExecutor.adapter.js';
 import { SshExecutor } from './SshExecutor.adapter.js';
 import type { ExecutionRunnerHost } from './ExecutionRunnerAdapter.adapter.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -26,6 +27,26 @@ export interface ExecutorHostSpec {
   readonly sshAlias?: string;
   readonly worktreeRoot?: string;
   readonly roles?: readonly string[];
+  /** Host agent setting: `shadow` and `on` wrap the ssh executor; `off` or absent keep plain ssh. */
+  readonly hostd?: HostdHostSpec;
+}
+
+/** The host agent setting of one host, as the selector reads it. */
+export interface HostdHostSpec {
+  readonly mode?: 'off' | 'shadow' | 'on';
+  readonly sshAlias?: string;
+}
+
+/** True when the setting asks for the host agent. */
+export function hostdEnabled(hostd: HostdHostSpec | undefined): hostd is HostdHostSpec {
+  return hostd?.mode === 'shadow' || hostd?.mode === 'on';
+}
+
+/** The ssh executor for `host`, wrapped in the host agent executor when the setting asks. */
+export function sshOrHostdExecutor(host: string, hostd: HostdHostSpec | undefined): CommandExecutorPort {
+  return hostdEnabled(hostd)
+    ? new HostdExecutor({ host, ...(hostd.sshAlias?.trim() ? { sessionHost: hostd.sshAlias.trim() } : {}) })
+    : new SshExecutor({ host });
 }
 
 /** The installation shape the selector reads (v1 sections or v2 hosts). */
@@ -56,7 +77,7 @@ export function executorForHost(spec?: ExecutorHostSpec): CommandExecutorPort {
         `Host${spec.roles?.length ? ` (roles: ${spec.roles.join(', ')})` : ''} declares transport 'ssh' without an sshAlias; refusing to fall back to a local executor`,
       );
     }
-    return new SshExecutor({ host: spec.sshAlias });
+    return sshOrHostdExecutor(spec.sshAlias, spec.hostd);
   }
   return new LocalExecutor();
 }

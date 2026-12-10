@@ -114,7 +114,7 @@ export class HostdSession {
   private attach(child: ChildProcess): void {
     this.child = child;
     child.on('error', this.onChildError);
-    child.on('exit', this.onExit);
+    child.on('close', this.onClose);
     child.stdin?.on('error', this.onPipeError);
     child.stdout?.on('error', this.onPipeError);
     child.stderr?.on('error', this.onPipeError);
@@ -137,12 +137,20 @@ export class HostdSession {
     return new Promise((resolve) => {
       this.requestCount += 1;
       const id = String(this.requestCount);
+      // Encode first: a request that cannot be encoded refuses only itself.
+      let frame: Uint8Array;
+      try {
+        frame = encodeFrame({ v: 1, id, epoch: 0, verb: definition.name, args });
+      } catch {
+        resolve({ ok: false, kind: 'transport', reason: `the ${definition.name} request could not be encoded` });
+        return;
+      }
       const timer = setTimeout(() => {
         this.fail(`the ${definition.name} request timed out`);
       }, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       this.pending.set(id, { definition, resolve, timer });
       try {
-        this.child?.stdin?.write(encodeFrame({ v: 1, id, epoch: 0, verb: definition.name, args }));
+        this.child?.stdin?.write(frame);
       } catch {
         this.fail(`the ${definition.name} request could not be sent`);
       }
@@ -153,7 +161,7 @@ export class HostdSession {
     this.fail('the host agent process failed');
   };
 
-  private readonly onExit = (code: number | null, signal: string | null): void => {
+  private readonly onClose = (code: number | null, signal: string | null): void => {
     this.fail(`the host agent exited (${signal ?? String(code)})`);
   };
 
@@ -217,7 +225,8 @@ export class HostdSession {
 
   private fail(reason: string): void {
     if (this.failure !== undefined) return;
-    const stderr = this.stderrTail.toString('utf8').trim();
+    // eslint-disable-next-line no-control-regex
+    const stderr = this.stderrTail.toString('utf8').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
     const failure: HostVerbTransportFailure = {
       ok: false,
       kind: 'transport',
@@ -240,7 +249,7 @@ export class HostdSession {
     if (child === undefined) return;
     this.child = undefined;
     child.removeListener('error', this.onChildError);
-    child.removeListener('exit', this.onExit);
+    child.removeListener('close', this.onClose);
     child.stdout?.removeListener('data', this.onStdout);
     child.stderr?.removeListener('data', this.onStderr);
     child.on('error', ignoreLateError);

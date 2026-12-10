@@ -128,7 +128,7 @@ import {
   ReviewRequestAdapter,
   ReserveExecutionCapacityUseCase,
   RunnerForAttemptAdapter,
-  SshExecutor,
+  sshHostOf,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
   WorktreeExistenceAdapter,
@@ -972,9 +972,8 @@ export type RecordedHeadRoute =
  * decision.
  */
 export function headRouteForExecutor(executor: CommandExecutorPort): RecordedHeadRoute {
-  return executor instanceof SshExecutor
-    ? { route: 'ssh', alias: executor.sshHost }
-    : { route: 'local' };
+  const alias = sshHostOf(executor);
+  return alias !== undefined ? { route: 'ssh', alias } : { route: 'local' };
 }
 
 /** Run one local git command, resolving with stdout or rejecting on failure. */
