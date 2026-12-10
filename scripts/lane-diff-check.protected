@@ -68,3 +68,18 @@ pnpm-workspace\.yaml	0	1
 \.pnpmfile\.cjs	1	1
 # Turbo task configuration (lane speed plan D27/D29): a lane must not weaken cache inputs or env declarations.
 turbo\.json	1	1
+# Toolchain configuration at any depth (never applied under dependency or build trees).
+vitest\.config\.*	1	1
+vitest\.workspace\.*	1	1
+vitest\.timeout\.ts	1	1
+vitest\.workers\.ts	1	1
+vitest\.global-tmp\.ts	1	1
+eslint\.config\.*	1	1
+\.eslintrc*	1	1
+tsconfig[^/]*\.json	1	1
+\.env*	1	1
+\.nvmrc	1	1
+\.node-version	1	1
+lefthook\.yml	1	1
+jest\.config\.*	1	1
+playwright\.config\.*	1	1

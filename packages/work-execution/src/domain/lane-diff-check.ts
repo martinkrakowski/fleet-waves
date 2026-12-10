@@ -191,7 +191,40 @@ export const PROTECTED_PATH_RULES: readonly LaneDiffProtectedRule[] = [
   { pattern: "\\.pnpmfile\\.cjs", anyDepth: true, caseInsensitive: true },
   // Turbo task configuration (lane speed plan D27/D29): cache inputs and env declarations.
   { pattern: String.raw`turbo\.json`, anyDepth: true, caseInsensitive: true },
+  // Toolchain configuration at any depth; exempt under dependency and build trees.
+  { pattern: String.raw`vitest\.config\.*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`vitest\.workspace\.*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`vitest\.timeout\.ts`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`vitest\.workers\.ts`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`vitest\.global-tmp\.ts`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`eslint\.config\.*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`\.eslintrc*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`tsconfig[^/]*\.json`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`\.env*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`\.nvmrc`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`\.node-version`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`lefthook\.yml`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`jest\.config\.*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`playwright\.config\.*`, anyDepth: true, caseInsensitive: true },
 ];
+
+/** The toolchain rules that never apply under a dependency or build-output tree. */
+const BUILD_EXEMPT_PATTERNS: ReadonlySet<string> = new Set([
+  String.raw`vitest\.config\.*`,
+  String.raw`vitest\.workspace\.*`,
+  String.raw`vitest\.timeout\.ts`,
+  String.raw`vitest\.workers\.ts`,
+  String.raw`vitest\.global-tmp\.ts`,
+  String.raw`eslint\.config\.*`,
+  String.raw`\.eslintrc*`,
+  String.raw`tsconfig[^/]*\.json`,
+  String.raw`\.env*`,
+  String.raw`\.nvmrc`,
+  String.raw`\.node-version`,
+  String.raw`lefthook\.yml`,
+  String.raw`jest\.config\.*`,
+  String.raw`playwright\.config\.*`,
+]);
 
 type LaneDiffProtectedRuleKind = "dir" | "prefix" | "file";
 
@@ -252,11 +285,24 @@ function isUnderNodeModules(path: string): boolean {
   return /(^|\/)node_modules\//.test(asciiLower(path));
 }
 
-/** Every rule that protects `path` (only `package.json` is exempted under `node_modules/`). */
+/** True when some ancestor directory is a dependency or build-output tree. */
+function isUnderBuildTree(path: string): boolean {
+  return /(^|\/)(node_modules|dist|\.next|\.nitro|\.turbo|\.output|coverage)\//.test(
+    asciiLower(path),
+  );
+}
+
+/**
+ * Every rule that protects `path` (`package.json` is exempted under `node_modules/`; the
+ * toolchain rules are exempted under dependency and build-output trees).
+ */
 function protectingMatchers(path: string): readonly ProtectedRuleMatcher[] {
   return PROTECTED_MATCHERS.filter(({ rule, regex }) => {
     if (!regex.test(asciiLower(path))) return false;
     if (rule.pattern === "package\\.json" && isUnderNodeModules(path)) {
+      return false;
+    }
+    if (BUILD_EXEMPT_PATTERNS.has(rule.pattern) && isUnderBuildTree(path)) {
       return false;
     }
     return true;
