@@ -437,7 +437,9 @@ export class WorkOrderingJournalAdapter implements WorkOrderingJournalPort {
               throw error;
             }
           } finally {
-            await handle.close();
+            // The row is already written and synced; a failed close cannot undo it, and reporting a
+            // refusal would invite a retry that appends the same row twice.
+            await handle.close().catch(() => undefined);
           }
           return { outcome: 'appended' };
         },

@@ -447,6 +447,27 @@ describe('WorkOrderingJournalAdapter', () => {
     expect(restoreOpens).toBe(1);
   });
 
+  it('reports appended and leaves one row when closing the handle fails after a synced write', async () => {
+    const realOpen = fsPromises.open;
+    const log = new WorkOrderingJournalAdapter({ stateDir: dir });
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      const [, flags] = args as [string, number | undefined];
+      const handle = await realOpen(...args);
+      if (flags !== undefined && (flags & fsConstants.O_APPEND) !== 0) {
+        const realClose = handle.close.bind(handle);
+        handle.close = (async () => {
+          await realClose();
+          throw new Error('close failed');
+        }) as typeof handle.close;
+      }
+      return handle;
+    });
+    expect(await log.append(modeChange({ recordId: 'close-fail' }))).toEqual({ outcome: 'appended' });
+    vi.restoreAllMocks();
+    const listed = await log.listRecent({ projectId: 'proj-a' });
+    expect(listed.outcome === 'listed' && listed.entries.map((entry) => entry.recordId)).toEqual(['close-fail']);
+  });
+
   it('returns journal-restore-failed when a rotation rollback rename fails', async () => {
     const realRename = fsPromises.rename;
     const log = new WorkOrderingJournalAdapter({ stateDir: dir, maxLines: 1 });
