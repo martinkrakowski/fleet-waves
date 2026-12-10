@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { WorkOrderRecord } from '../../domain/execution-records.js';
 import { WorkOrderRepositoryAdapter } from './WorkOrderRepositoryAdapter.adapter.js';
+import { StaleWorkOrderRevisionError } from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
 import {
   ReadOnlyStateStoreError,
   StateFileUnreadableError,
@@ -104,6 +105,44 @@ describe('WorkOrderRepositoryAdapter cross-process safe persistence', () => {
     await expect(adapterA.saveWorkOrder({ ...wo1, revision: 1 })).rejects.toThrow(
       'Stale work order revision for wo-1: expected > 2, got 1',
     );
+  });
+
+  it('WorkOrderRepositoryAdapter throws StaleWorkOrderRevisionError with typed fields on stale revision in memory and on disk', async () => {
+    const record: WorkOrderRecord = {
+      id: 'wo-1',
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      laneId: 'lane-1',
+      repository: 'repo-1',
+      baseCommit: 'commit-1',
+      ownedPaths: ['src/a'],
+      policyRevision: 'pol-1',
+      prerequisiteWorkOrderIds: [],
+      state: 'approved',
+      revision: 2,
+      createdAtIso: '2026-10-15T10:00:00.000Z',
+      updatedAtIso: '2026-10-15T10:00:00.000Z',
+    };
+
+    for (const adapter of [
+      new WorkOrderRepositoryAdapter(),
+      new WorkOrderRepositoryAdapter({ stateDir: tempDir }),
+    ]) {
+      await adapter.saveWorkOrder(record);
+      const error: unknown = await adapter
+        .saveWorkOrder({ ...record, revision: 1 })
+        .then(() => undefined)
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(StaleWorkOrderRevisionError);
+      expect(error).toMatchObject({
+        name: 'StaleWorkOrderRevisionError',
+        workOrderId: 'wo-1',
+        existingRevision: 2,
+        actualRevision: 1,
+        message: 'Stale work order revision for wo-1: expected > 2, got 1',
+      });
+    }
   });
 
   it('throws and preserves file content when saving to a corrupt file', async () => {
