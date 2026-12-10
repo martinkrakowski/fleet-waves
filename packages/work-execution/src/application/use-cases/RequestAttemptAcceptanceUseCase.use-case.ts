@@ -1206,6 +1206,7 @@ export class RequestAttemptAcceptanceUseCase
     if (manifest.baseCommit !== attempt.baseCommit) {
       return gateUnknown('Frozen brief base commit does not match the attempt base commit');
     }
+    // `manifest` is fresh JSON.parse output of the stored manifest text: plain data, never a getter or Proxy.
     const ownedPathsField = manifest['ownedPaths'];
     const ownedPaths =
       ownedPathsField === undefined ? undefined : readManifestPathList(ownedPathsField, true);

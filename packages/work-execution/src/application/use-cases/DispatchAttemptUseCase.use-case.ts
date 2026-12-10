@@ -1268,6 +1268,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           "Frozen brief manifest 'allowedPathPrefixes' must be a non-empty bounded array of non-empty strings when a strict-descendant head is adopted",
       };
     }
+    // `parsedManifest` is fresh JSON.parse output of the manifest file text: plain data, never a getter or Proxy.
     const ownedPathsField = parsedManifest['ownedPaths'];
     const ownedPaths = ownedPathsField === undefined ? undefined : readAdoptionPathList(ownedPathsField, true);
     if (ownedPaths === null) {
