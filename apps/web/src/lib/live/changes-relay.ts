@@ -66,6 +66,10 @@ export interface ChangeRelayOptions {
   readonly heartbeatIntervalMs?: number;
   /** Upstream silence after which the relay ends (default 300 000 ms). */
   readonly idleTimeoutMs?: number;
+  /** Longest wait for the upstream to answer before the open is abandoned (default 15 000 ms). */
+  readonly openTimeoutMs?: number;
+  /** When it aborts, an open in progress is abandoned and an open relay is closed. */
+  readonly signal?: AbortSignal;
 }
 
 export type ChangeRelay =
@@ -82,6 +86,8 @@ export async function createChangeRelay(
     maxLineBufferBytes = 65_536,
     heartbeatIntervalMs = 15_000,
     idleTimeoutMs = 300_000,
+    openTimeoutMs = 15_000,
+    signal: callerSignal,
   } = options;
 
   const headers: Record<string, string> = {
@@ -92,6 +98,14 @@ export async function createChangeRelay(
     headers.authorization = `Bearer ${token}`;
   }
   const abort = new AbortController();
+  const onCallerAbort = (): void => abort.abort();
+  if (callerSignal !== undefined) {
+    if (callerSignal.aborted) {
+      return { status: "unavailable", reason: "the request was abandoned" };
+    }
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  const openTimer = setTimeout(() => abort.abort(), openTimeoutMs);
 
   let upstream: Response;
   try {
@@ -101,13 +115,18 @@ export async function createChangeRelay(
       signal: abort.signal,
     });
   } catch (error) {
+    clearTimeout(openTimer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
     return {
       status: "unavailable",
       reason: `api boundary is unreachable: ${describeFailure(error)}`,
     };
   }
+  clearTimeout(openTimer);
 
-  if (upstream.status !== 200 || upstream.body === null) {
+  const abandoned = abort.signal.aborted;
+  if (abandoned || upstream.status !== 200 || upstream.body === null) {
+    callerSignal?.removeEventListener("abort", onCallerAbort);
     abort.abort();
     try {
       await upstream.body?.cancel();
@@ -116,7 +135,9 @@ export async function createChangeRelay(
     }
     return {
       status: "unavailable",
-      reason: `the api boundary answered ${upstream.status} for /v1/changes`,
+      reason: abandoned
+        ? "the request was abandoned"
+        : `the api boundary answered ${upstream.status} for /v1/changes`,
     };
   }
 

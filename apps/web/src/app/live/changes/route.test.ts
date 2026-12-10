@@ -37,6 +37,18 @@ function foreignRequest(): Request {
   });
 }
 
+function crossSiteLoopbackRequest(): Request {
+  return new Request("http://127.0.0.1:3000/live/changes", {
+    headers: { host: "127.0.0.1:3000", "sec-fetch-site": "cross-site" },
+  });
+}
+
+function foreignHostSameOriginRequest(): Request {
+  return new Request("http://example.test/live/changes", {
+    headers: { host: "example.test", "sec-fetch-site": "same-origin" },
+  });
+}
+
 function openStream(): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start() {} });
 }
@@ -104,6 +116,7 @@ describe("GET /live/changes", () => {
     expect(mockCreateChangeRelay).toHaveBeenCalledWith({
       url: "http://env-api-1",
       token: null,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -118,6 +131,7 @@ describe("GET /live/changes", () => {
     expect(mockCreateChangeRelay).toHaveBeenCalledWith({
       url: "http://env-api-2",
       token: "test-token-value",
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -193,15 +207,16 @@ describe("GET /live/changes", () => {
 
   it("releases the relay slot when the stream is cancelled, once", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";
+    (globalThis as Record<symbol, unknown>)[RELAYS_KEY] = 1;
     mockCreateChangeRelay.mockResolvedValue({ status: "streaming", body: openStream() });
 
     const res = await GET(sameOriginRequest());
-    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(2);
 
     await res.body!.cancel();
     await res.body!.cancel().catch(() => undefined);
 
-    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
   });
 
   it("releases the relay slot when the stream ends and when the relay is unavailable", async () => {
@@ -218,5 +233,104 @@ describe("GET /live/changes", () => {
     mockCreateChangeRelay.mockResolvedValueOnce({ status: "unavailable", reason: "down" });
     await GET(sameOriginRequest());
     expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("refuses a loopback request marked cross-site and a foreign host marked same-origin", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+
+    for (const request of [crossSiteLoopbackRequest(), foreignHostSameOriginRequest()]) {
+      const res = await GET(request);
+      expect(res.status).toBe(403);
+    }
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+  });
+
+  it("releases the slot when opening the relay throws", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    mockCreateChangeRelay.mockRejectedValue(new Error("boom"));
+
+    await expect(GET(sameOriginRequest())).rejects.toThrow("boom");
+
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("releases the slot and closes the relay when the client disconnects while the upstream is still opening", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    const controller = new AbortController();
+    const request = new Request("http://127.0.0.1:3000/live/changes", {
+      headers: { host: "127.0.0.1:3000", "sec-fetch-site": "same-origin" },
+      signal: controller.signal,
+    });
+    let resolveRelay: (value: unknown) => void = () => undefined;
+    mockCreateChangeRelay.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRelay = resolve;
+      }),
+    );
+    let upstreamCancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        upstreamCancelled = true;
+      },
+    });
+
+    const pending = GET(request);
+    await Promise.resolve();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+
+    controller.abort();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+
+    resolveRelay({ status: "streaming", body });
+    await pending;
+
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it("releases the slot and cancels the relay when the client disconnects after the stream started", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    const controller = new AbortController();
+    const request = new Request("http://127.0.0.1:3000/live/changes", {
+      headers: { host: "127.0.0.1:3000", "sec-fetch-site": "same-origin" },
+      signal: controller.signal,
+    });
+    let upstreamCancelled = false;
+    mockCreateChangeRelay.mockResolvedValue({
+      status: "streaming",
+      body: new ReadableStream<Uint8Array>({
+        start() {},
+        cancel() {
+          upstreamCancelled = true;
+        },
+      }),
+    });
+
+    await GET(request);
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+
+    controller.abort();
+    await Promise.resolve();
+
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    expect(upstreamCancelled).toBe(true);
+  });
+
+  it("releases the slot after the maximum relay lifetime", async () => {
+    vi.useFakeTimers();
+    try {
+      process.env.FLEET_API_URL = "http://env-api-1";
+      mockCreateChangeRelay.mockResolvedValue({ status: "streaming", body: openStream() });
+
+      await GET(sameOriginRequest());
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1);
+
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

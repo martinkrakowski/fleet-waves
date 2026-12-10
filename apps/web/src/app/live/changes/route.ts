@@ -40,13 +40,28 @@ function jsonRefusal(status: number, payload: unknown): Response {
   });
 }
 
+const MAX_RELAY_LIFETIME_MS = 30 * 60 * 1000;
+
+interface SlotBody {
+  readonly stream: ReadableStream<Uint8Array>;
+  /** Releases the slot and cancels the upstream relay; safe to call repeatedly. */
+  readonly shutdown: () => void;
+}
+
 /** Passes the relay body through and releases the slot exactly once when it ends. */
 function withSlotRelease(
   body: ReadableStream<Uint8Array>,
   release: () => void,
-): ReadableStream<Uint8Array> {
+): SlotBody {
   const reader = body.getReader();
-  return new ReadableStream<Uint8Array>({
+  const cancelUpstream = async (reason?: unknown): Promise<void> => {
+    try {
+      await reader.cancel(reason);
+    } catch {
+      // The relay is going away either way.
+    }
+  };
+  const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
@@ -63,13 +78,16 @@ function withSlotRelease(
     },
     async cancel(reason) {
       release();
-      try {
-        await reader.cancel(reason);
-      } catch {
-        // The relay is going away either way.
-      }
+      await cancelUpstream(reason);
     },
   });
+  return {
+    stream,
+    shutdown: () => {
+      release();
+      void cancelUpstream();
+    },
+  };
 }
 
 export async function GET(request: Request): Promise<Response> {
@@ -97,23 +115,44 @@ export async function GET(request: Request): Promise<Response> {
     }
   };
 
+  // A hard bound on how long one relay may hold a slot, whatever else happens.
+  let shutdown: () => void = release;
+  const lifetime = setTimeout(() => shutdown(), MAX_RELAY_LIFETIME_MS);
+  lifetime.unref?.();
+  const onAbort = (): void => shutdown();
+  const releaseAll = (): void => {
+    clearTimeout(lifetime);
+    request.signal.removeEventListener("abort", onAbort);
+    release();
+  };
+  shutdown = releaseAll;
+  request.signal.addEventListener("abort", onAbort, { once: true });
+
   let relay: Awaited<ReturnType<typeof createChangeRelay>>;
   try {
     relay = await createChangeRelay({
       url: origin,
       token: readWebClientApiToken(),
+      signal: request.signal,
     });
   } catch (error) {
-    release();
+    releaseAll();
     throw error;
   }
 
   if (relay.status === "unavailable") {
-    release();
+    releaseAll();
     return jsonRefusal(503, { reason: relay.reason });
   }
 
-  return new Response(withSlotRelease(relay.body, release), {
+  const slot = withSlotRelease(relay.body, releaseAll);
+  shutdown = slot.shutdown;
+  if (request.signal.aborted) {
+    slot.shutdown();
+    return jsonRefusal(499, { reason: "the request was abandoned" });
+  }
+
+  return new Response(slot.stream, {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",

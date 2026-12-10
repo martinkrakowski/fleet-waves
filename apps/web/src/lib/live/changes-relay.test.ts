@@ -360,3 +360,87 @@ describe("createChangeRelay bounds", () => {
     expect(upstream.wasCancelled()).toBe(true);
   });
 });
+
+describe("createChangeRelay open bounds", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function hangingFetch(calls: FetchCall[]): typeof fetch {
+    return ((input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }) as typeof fetch;
+  }
+
+  it("abandons an open in progress when the caller signal aborts", async () => {
+    const calls: FetchCall[] = [];
+    const caller = new AbortController();
+    const pending = createChangeRelay({
+      url: "http://127.0.0.1:3001",
+      token: null,
+      fetchImpl: hangingFetch(calls),
+      signal: caller.signal,
+    });
+    caller.abort();
+    const relay = await pending;
+    expect(relay.status).toBe("unavailable");
+    expect(calls[0]?.init?.signal?.aborted).toBe(true);
+  });
+
+  it("answers unavailable without fetching when the caller signal is already aborted", async () => {
+    const calls: FetchCall[] = [];
+    const caller = new AbortController();
+    caller.abort();
+    const relay = await createChangeRelay({
+      url: "http://127.0.0.1:3001",
+      token: null,
+      fetchImpl: hangingFetch(calls),
+      signal: caller.signal,
+    });
+    expect(relay.status).toBe("unavailable");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("abandons an open that the upstream never answers after openTimeoutMs", async () => {
+    vi.useFakeTimers();
+    const calls: FetchCall[] = [];
+    const pending = createChangeRelay({
+      url: "http://127.0.0.1:3001",
+      token: null,
+      fetchImpl: hangingFetch(calls),
+      openTimeoutMs: 2000,
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    const relay = await pending;
+    expect(relay.status).toBe("unavailable");
+    expect(calls[0]?.init?.signal?.aborted).toBe(true);
+  });
+
+  it("cancels the upstream body when the caller aborts as the open completes", async () => {
+    let cancelled = false;
+    const caller = new AbortController();
+    const fetchImpl = (async () => {
+      caller.abort();
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start() {},
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const relay = await createChangeRelay({
+      url: "http://127.0.0.1:3001",
+      token: null,
+      fetchImpl,
+      signal: caller.signal,
+    });
+    expect(relay.status).toBe("unavailable");
+    expect(cancelled).toBe(true);
+  });
+});
