@@ -66,6 +66,8 @@ describe("Conductor source wiring", () => {
   const live = read("live.ts");
   const client = read("conductor-client.tsx");
   const board = read("components", "schedule-board.tsx");
+  const halt = read("components", "halt-control.tsx");
+  const runStop = read("components", "run-stop-control.tsx");
   const gauge = read("components", "cap-gauge.tsx");
   const strip = read("components", "session-strip.tsx");
   const strip2 = read("components", "concurrency-strip.tsx");
@@ -85,14 +87,43 @@ describe("Conductor source wiring", () => {
   });
 
   it("keeps the read-only view free of actions and links", () => {
-    const all = [page, live, client, board, gauge, strip, strip2, passes].join(
-      "\n",
-    );
-    expect(all).not.toContain("AlertBox");
-    expect(all).not.toContain("onConfirm");
-    expect(all).not.toContain("fetch(");
-    expect(all).not.toContain("dangerouslySetInnerHTML");
-    expect(all).not.toContain("href=");
+    const readOnly = [page, live, gauge, strip, strip2, passes].join("\n");
+    expect(readOnly).not.toContain("AlertBox");
+    expect(readOnly).not.toContain("onConfirm");
+    expect(readOnly).not.toContain("fetch(");
+  });
+
+  it("keeps the control surfaces free of raw links and reads", () => {
+    const controls = [client, board, halt, runStop].join("\n");
+    expect(controls).not.toContain("fetch(");
+    expect(controls).not.toContain("dangerouslySetInnerHTML");
+    expect(controls).not.toContain("href=");
+  });
+
+  it("confirms every action through an AlertBox that states its scope", () => {
+    const controls = [halt, runStop].join("\n");
+    expect(controls).toContain("AlertBox");
+    expect(controls).toContain("onConfirm");
+    expect(controls).toContain("onCancel");
+    // What the action does, what it does not do, and the live route.
+    expect(halt).toContain("Does not stop a running lane, merge, push, or delete anything");
+    expect(halt).toContain("POST /v1/runs/halt");
+    expect(runStop).toContain("Does not ");
+    expect(runStop).toContain("a stopped run cannot be resumed");
+    expect(runStop).toContain("POST /v1/runs/:id/stop");
+    expect(runStop).toContain("expectedRevision");
+  });
+
+  it("wires the typed outcomes and server refresh into the controls", () => {
+    expect(halt).toContain("submitConductorHalt");
+    expect(runStop).toContain("submitRunStop");
+    expect(runStop).toContain("already-requested");
+    expect(runStop).toContain("not found");
+    expect(runStop).toContain("Busy: ");
+    expect(runStop).toContain("stopStatusText");
+    expect(client).toContain("router.refresh()");
+    expect(client).toContain("HaltControl");
+    expect(board).toContain("RunStopControl");
   });
 
   it("keeps the run board components free of actions", () => {
@@ -218,8 +249,8 @@ describe("Conductor source wiring", () => {
     expect(css).toContain("@media (prefers-reduced-motion: reduce)");
   });
 
-  it("spans the expanded detail across the six table columns", () => {
-    expect(board).toContain("colSpan={6}");
+  it("spans the expanded detail across the seven table columns", () => {
+    expect(board).toContain("colSpan={7}");
   });
 
   it("stacks the board rows as block-level boxes under 720px", () => {

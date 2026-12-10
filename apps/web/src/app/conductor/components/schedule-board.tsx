@@ -8,6 +8,7 @@ import {
   placementText,
   slotText,
 } from "../schedule-view";
+import { RunStopControl } from "./run-stop-control";
 import styles from "../conductor.module.css";
 
 function overlapChips(row: ScheduleRowView) {
@@ -64,9 +65,11 @@ function SlotList({ host }: { host: ScheduleHostView }) {
 export function ScheduleBoard({
   visibleRows,
   hosts,
+  onCompleted,
 }: {
   visibleRows: readonly ScheduleRowView[];
   hosts: readonly ScheduleHostView[];
+  onCompleted: () => void;
 }) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const caption = "Live runs in creation order";
@@ -84,6 +87,7 @@ export function ScheduleBoard({
               <Th>Placement</Th>
               <Th>Slot</Th>
               <Th>Packages</Th>
+              <Th>Controls</Th>
             </Tr>
           </Thead>
           <Tbody>
@@ -112,10 +116,13 @@ export function ScheduleBoard({
                     <Td data-label="Placement">{placementText(row)}</Td>
                     <Td mono data-label="Slot">{slotText(row)}</Td>
                     <Td mono data-label="Packages">{packagesText(row)}</Td>
+                    <Td data-label="Controls">
+                      <RunStopControl row={row} onCompleted={onCompleted} />
+                    </Td>
                   </Tr>
                   {selected ? (
                     <Tr>
-                      <Td className={styles.detailRow} colSpan={6}>
+                      <Td className={styles.detailRow} colSpan={7}>
                         {detail === ""
                           ? "No pending step, park record, lease lapse or overlap recorded."
                           : detail}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
 import { Banner, EmptyState, PageHeader, RouteChip, Select } from "@fleet/ui";
 import type { ConductorData } from "./live";
 import type { ScheduleRowView, ScheduleView } from "./map-schedule";
@@ -13,6 +14,7 @@ import {
 import { useAutoRefresh } from "../lanes/use-auto-refresh";
 import { CapGauge } from "./components/cap-gauge";
 import { ConcurrencyStrip } from "./components/concurrency-strip";
+import { HaltControl } from "./components/halt-control";
 import { PassList } from "./components/pass-list";
 import { RunBoard } from "./components/run-board";
 import { ScheduleBoard } from "./components/schedule-board";
@@ -71,6 +73,7 @@ function unreadBanner(data: ConductorData): ReactNode {
 function scheduleList(
   schedule: ScheduleView,
   rows: readonly ScheduleRowView[],
+  onCompleted: () => void,
 ): ReactNode {
   if (schedule.rows.length === 0) {
     return <EmptyState title="No live runs." />;
@@ -82,10 +85,18 @@ function scheduleList(
       />
     );
   }
-  return <ScheduleBoard visibleRows={rows} hosts={schedule.hosts} />;
+  return (
+    <ScheduleBoard
+      visibleRows={rows}
+      hosts={schedule.hosts}
+      onCompleted={onCompleted}
+    />
+  );
 }
 
 export function ConductorClient({ data }: { data: ConductorData }) {
+  const router = useRouter();
+  const refresh = () => router.refresh();
   useAutoRefresh(data.source, data.fallbackReason);
   const [placementFilter, setPlacementFilter] = useState<PlacementFilter>("all");
 
@@ -128,8 +139,9 @@ export function ConductorClient({ data }: { data: ConductorData }) {
               </option>
             ))}
           </Select>
+          <HaltControl halt={schedule.halt} onCompleted={refresh} />
         </div>
-        {scheduleList(schedule, rows)}
+        {scheduleList(schedule, rows, refresh)}
         <RunBoard runs={data.runs} runsTruncated={data.runsTruncated} />
         <SessionStrip
           marks={schedule.sessionStarts}
@@ -161,7 +173,7 @@ export function ConductorClient({ data }: { data: ConductorData }) {
     <div className={styles.page}>
       <PageHeader
         title="Conductor"
-        description="Read-only picture of the conductor's live runs: who holds a host slot, which package keys they own and how full admission is. Nothing here starts, stops, halts, resumes or reorders a run."
+        description="Live picture of the conductor's runs: who holds a host slot, which package keys they own and how full admission is. Halting the conductor and stopping a run are offered here and each requires an explicit confirmation before it writes anything."
         actions={actions(data, liveCount)}
       />
       <p className={styles.meta} aria-live="polite">
