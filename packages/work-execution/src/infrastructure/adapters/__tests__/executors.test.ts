@@ -96,6 +96,10 @@ describe('SshExecutor argv construction', () => {
       'BatchMode=yes',
       '-o',
       'ConnectTimeout=15',
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ServerAliveCountMax=3',
       'lanehost',
       '--',
       'sh',
@@ -151,6 +155,10 @@ describe('SshExecutor argv construction', () => {
         'BatchMode=yes',
         '-o',
         'ConnectTimeout=15',
+        '-o',
+        'ServerAliveInterval=15',
+        '-o',
+        'ServerAliveCountMax=3',
         'lanehost',
         '--',
         'sh',
@@ -1264,5 +1272,229 @@ describe('ExecutionRunnerAdapter: executor timeout on the start path', () => {
     // The status lookup still ran after the killed start.
     expect(calls).toHaveLength(2);
     expect(calls[1].argv.slice(1, 3)).toEqual(['--status', '--dir']);
+  });
+});
+
+describe('bounded settlement of killed runs (spawn-run)', () => {
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it('settles at the timeout when a new-session grandchild holds the pipes open', async () => {
+    const started = Date.now();
+    let grandchild: number | undefined;
+    try {
+      const result = await runSpawnOutcome(
+        '/bin/sh',
+        ['-c', 'echo $$; setsid sleep 20 & echo $!; exec sleep 30'],
+        { timeoutMs: 300 },
+      );
+      const [first, second] = result.stdout.trim().split('\n').map(Number);
+      grandchild = second;
+      expect(result.errorCode).toBe('timeout');
+      expect(result.exitCode).toBeNull();
+      expect(Date.now() - started).toBeLessThan(4000);
+      for (let waited = 0; waited < 2000 && isAlive(first); waited += 50) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(isAlive(first)).toBe(false);
+      expect(isAlive(second)).toBe(true);
+    } finally {
+      if (grandchild !== undefined && Number.isFinite(grandchild)) {
+        try {
+          process.kill(grandchild, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 10_000);
+
+  it('leaves a normal fast command unchanged', async () => {
+    const result = await runSpawnOutcome('/bin/sh', ['-c', 'echo fast; echo err >&2; exit 4']);
+    expect(result).toEqual({ exitCode: 4, signal: null, stdout: 'fast\n', stderr: 'err\n' });
+  });
+
+  /** A mock child that records stream destruction and kill signals. */
+  function mockChild(exitCode: number | null) {
+    const child = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode,
+      signalCode: null,
+      stdin: { write: () => true, end: () => {}, on: () => child },
+      stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+      kill: vi.fn(() => true),
+    });
+    return child;
+  }
+
+  async function withMockedSpawn<T>(
+    child: unknown,
+    body: (run: typeof runSpawnOutcome) => Promise<T>,
+  ): Promise<{ value: T; spawnMock: ReturnType<typeof vi.fn> }> {
+    vi.resetModules();
+    const spawnMock = vi.fn(() => child);
+    vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
+    vi.useFakeTimers();
+    try {
+      const fresh = await import('../spawn-run.js');
+      return { value: await body(fresh.runSpawnOutcome), spawnMock };
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
+  }
+
+  it('settles 500 ms after the timeout when the child exited but its pipes never close', async () => {
+    const child = mockChild(0);
+    const { value } = await withMockedSpawn(child, async (run) => {
+      let done = false;
+      const pending = run('x', [], { timeoutMs: 1000 }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      child.emit('exit', 0, null);
+      await vi.advanceTimersByTimeAsync(1000 + 499);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      return pending;
+    });
+    expect(value.errorCode).toBe('timeout');
+    expect(value.exitCode).toBeNull();
+    expect(value.error).not.toContain('had not exited');
+    expect(child.stdout.destroy).toHaveBeenCalled();
+    expect(child.stderr.destroy).toHaveBeenCalled();
+  });
+
+  it('settles 1000 ms after the timeout when the child never exits and ignores its signals', async () => {
+    const child = mockChild(null);
+    const { value } = await withMockedSpawn(child, async (run) => {
+      let done = false;
+      const pending = run('x', [], { timeoutMs: 1000 }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      await vi.advanceTimersByTimeAsync(1000 + 999);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      return pending;
+    });
+    expect(value.errorCode).toBe('timeout');
+    expect(value.signal).toBe('SIGTERM');
+    expect(value.error).toContain('; the child had not exited');
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(child.stdout.destroy).toHaveBeenCalled();
+  });
+
+  it('settles 500 ms after an output overrun when the child never exits', async () => {
+    const child = mockChild(null);
+    const { value } = await withMockedSpawn(child, async (run) => {
+      let done = false;
+      const pending = run('x', [], { timeoutMs: 60_000, maxBufferBytes: 8 }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      child.stdout.emit('data', 'this chunk is far larger than eight bytes');
+      await vi.advanceTimersByTimeAsync(499);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      return pending;
+    });
+    expect(value.errorCode).toBe('max-buffer');
+    expect(value.signal).toBe('SIGKILL');
+    expect(child.stderr.destroy).toHaveBeenCalled();
+  });
+
+  it('settles 500 ms after a killed child exits without a tree kill when its pipes never close', async () => {
+    const child = mockChild(null);
+    const { value } = await withMockedSpawn(child, async (run) => {
+      let done = false;
+      const pending = run('x', [], { timeoutMs: 100, killProcessTree: false }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      Object.assign(child, { exitCode: null, signalCode: 'SIGTERM' });
+      child.emit('exit', null, 'SIGTERM');
+      await vi.advanceTimersByTimeAsync(499);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+      return pending;
+    });
+    expect(value.errorCode).toBe('timeout');
+    expect(value.signal).toBe('SIGTERM');
+  });
+
+  it('refuses a NUL byte in the command, an argument, the cwd or the env without spawning', async () => {
+    const child = mockChild(0);
+    const nul = String.fromCharCode(0);
+    const cases: Array<{ argv: string[]; cwd?: string; env?: Record<string, string> }> = [
+      { argv: [`/bin/ec${nul}ho`] },
+      { argv: ['/bin/echo', `a${nul}b`] },
+      { argv: ['/bin/echo'], cwd: `/tmp${nul}x` },
+      { argv: ['/bin/echo'], env: { [`K${nul}`]: 'v' } },
+      { argv: ['/bin/echo'], env: { K: `v${nul}` } },
+    ];
+    const { spawnMock } = await withMockedSpawn(child, async () => {
+      vi.useRealTimers();
+      const { LocalExecutor: FreshLocalExecutor } = await import('../LocalExecutor.adapter.js');
+      for (const { argv, cwd, env } of cases) {
+        const result = await new FreshLocalExecutor().run(argv, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(env !== undefined ? { env } : {}),
+        });
+        expect(result.exitCode).toBeNull();
+        expect(result.signal).toBeNull();
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toBe('');
+        expect(result.errorCode).toBe('spawn-error');
+        expect(result.error).toContain('NUL byte');
+        expect(result.error).not.toContain(nul);
+      }
+    });
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves a synchronous spawn throw as a spawn error instead of rejecting', async () => {
+    vi.resetModules();
+    vi.doMock('node:child_process', () => ({
+      spawn: () => {
+        throw new TypeError('spawn exploded');
+      },
+    }));
+    try {
+      const { LocalExecutor: FreshLocalExecutor } = await import('../LocalExecutor.adapter.js');
+      const result = await new FreshLocalExecutor().run(['/bin/echo', 'x']);
+      expect(result.exitCode).toBeNull();
+      expect(result.errorCode).toBe('spawn-error');
+      expect(result.error).toBe('spawn exploded');
+    } finally {
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
+  });
+
+  it('places the ssh keepalive options right after the connect timeout', () => {
+    const argv = sshArgvFor('lanehost', ['true']);
+    const at = argv.indexOf('ConnectTimeout=15');
+    expect(argv.slice(at, at + 5)).toEqual([
+      'ConnectTimeout=15',
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ServerAliveCountMax=3',
+    ]);
+    expect(argv[at + 5]).toBe('lanehost');
   });
 });
