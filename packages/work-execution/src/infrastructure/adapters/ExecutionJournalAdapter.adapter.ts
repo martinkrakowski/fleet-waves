@@ -657,6 +657,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
      */
     const selectUnderLock = async (
       held: readonly CapacityReservationRecord[],
+      allReservations: readonly CapacityReservationRecord[],
     ): Promise<SelectRecordUnderLockVerdict> => {
       if (request.selectRecord === undefined) {
         if (request.record === undefined || request.maxSlots === undefined) {
@@ -666,7 +667,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
         }
         return { outcome: 'selected', record: request.record, maxSlots: request.maxSlots };
       }
-      return await request.selectRecord(held);
+      return await request.selectRecord(held, allReservations);
     };
 
     const stateDir = this.options?.stateDir;
@@ -680,7 +681,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
         const held = [...this.inMemoryReservationsById.values()].filter(
           (reservation) => reservation.held === true,
         );
-        const chosen = await selectUnderLock(held);
+        const chosen = await selectUnderLock(held, [...this.inMemoryReservationsById.values()]);
         if (chosen.outcome !== 'selected') {
           return chosen;
         }
@@ -735,7 +736,7 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
       const held = [...reservations.values()].filter(
         (reservation) => reservation.held === true,
       );
-      const chosen = await selectUnderLock(held);
+      const chosen = await selectUnderLock(held, [...reservations.values()]);
       if (chosen.outcome !== 'selected') {
         return chosen;
       }
