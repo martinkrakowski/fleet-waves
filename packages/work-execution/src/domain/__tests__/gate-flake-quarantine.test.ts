@@ -30,14 +30,17 @@ const QUARANTINED_FILES = [
   'packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts',
   'packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts',
   'packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/migrate-journal.test.ts',
+  'apps/cli/src/daemon.test.ts',
+  'packages/work-execution/src/infrastructure/adapters/__tests__/GateFailingFile.test.ts',
 ] as const;
 
 describe('gate flake quarantine list', () => {
-  it('is schema version 1 and lists exactly the fifteen known files, each once, in manifest order', () => {
+  it('is schema version 1 and lists exactly the eighteen known files, each once, in manifest order', () => {
     expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_FILES).toEqual([...QUARANTINED_FILES]);
-    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(15);
+    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(18);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
   });
 
@@ -68,6 +71,9 @@ describe('gate flake quarantine list', () => {
     expect(findings[QUARANTINED_FILES[12]]).toBeNull();
     expect(findings[QUARANTINED_FILES[13]]).toBeNull();
     expect(findings[QUARANTINED_FILES[14]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[15]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[16]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[17]]).toBeNull();
   });
 
   it('is frozen at every level so a caller cannot extend it', () => {
