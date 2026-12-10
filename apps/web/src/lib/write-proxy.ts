@@ -29,6 +29,9 @@ export const WEB_LOGIN_CODE_MAX_LENGTH = 128;
 /** Mirrors `LIVE_SESSION_LIMIT` in the API boundary. */
 export const MAX_WEB_SESSIONS = 16;
 
+/** How long a web session stays usable, counted from the moment it was created. */
+export const DEFAULT_WEB_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+
 const MAX_JSON_BODY_BYTES = 65_536;
 const MAX_JSON_DEPTH = 8;
 
@@ -51,17 +54,69 @@ export interface WebSessionEntry {
 
 /**
  * The in-memory web session store. Live sessions are never evicted to admit a
- * new login: a login when the store is full is refused instead.
+ * new login: a login when the store is full is refused instead. A session
+ * expires `ttlMs` after it was created and is dropped when next looked up or
+ * pruned. A login in progress holds a reserved slot that counts toward the
+ * capacity.
  */
 export class WebSessionStore {
   private readonly sessions = new Map<string, WebSessionEntry>();
+  private readonly ttlMs: number;
+  private pendingSlots = 0;
+
+  constructor(ttlMs: number = DEFAULT_WEB_SESSION_TTL_MS) {
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_WEB_SESSION_TTL_MS;
+  }
 
   get size(): number {
     return this.sessions.size;
   }
 
-  get(webSessionId: string): WebSessionEntry | null {
-    return this.sessions.get(webSessionId) ?? null;
+  get(webSessionId: string, nowMs: number = Date.now()): WebSessionEntry | null {
+    const entry = this.sessions.get(webSessionId);
+    if (entry === undefined) {
+      return null;
+    }
+    if (this.isExpired(entry, nowMs)) {
+      this.delete(webSessionId);
+      return null;
+    }
+    return entry;
+  }
+
+  /** Drop every expired session and return how many were dropped. */
+  pruneExpired(nowMs: number = Date.now()): number {
+    let pruned = 0;
+    for (const [webSessionId, entry] of [...this.sessions]) {
+      if (this.isExpired(entry, nowMs)) {
+        this.delete(webSessionId);
+        pruned += 1;
+      }
+    }
+    return pruned;
+  }
+
+  /**
+   * Claim room for one more session before spending a login code. Every `true`
+   * answer must be paired with one `releaseSlot` call.
+   */
+  tryReserveSlot(maxSessions: number = MAX_WEB_SESSIONS, nowMs: number = Date.now()): boolean {
+    this.pruneExpired(nowMs);
+    if (this.sessions.size + this.pendingSlots >= maxSessions) {
+      return false;
+    }
+    this.pendingSlots += 1;
+    return true;
+  }
+
+  releaseSlot(): void {
+    if (this.pendingSlots > 0) {
+      this.pendingSlots -= 1;
+    }
+  }
+
+  private isExpired(entry: WebSessionEntry, nowMs: number): boolean {
+    return nowMs >= entry.createdAtMs + this.ttlMs;
   }
 
   set(entry: WebSessionEntry): void {
@@ -312,6 +367,7 @@ export interface ExchangeLoginCodeInput {
   readonly apiBaseUrl: string;
   readonly fetchImpl?: typeof fetch;
   readonly store?: WebSessionStore;
+  readonly nowMs?: number;
 }
 
 interface WebLoginSuccessBody {
@@ -349,18 +405,32 @@ function isWebLoginSuccessBody(value: unknown): value is WebLoginSuccessBody {
 export async function exchangeLoginCode(input: ExchangeLoginCodeInput): Promise<ProxyResult> {
   const store = input.store ?? getDefaultWebSessionStore();
   const fetchImpl = input.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const nowMs = input.nowMs ?? Date.now();
 
   const code = input.body.code;
   if (typeof code !== "string" || code.length === 0 || code.length > WEB_LOGIN_CODE_MAX_LENGTH) {
     return { status: 400, body: { error: "Bad Request: the login code is missing or malformed" } };
   }
-  if (store.size >= MAX_WEB_SESSIONS) {
+  if (!store.tryReserveSlot(MAX_WEB_SESSIONS, nowMs)) {
     return { status: 503, body: { error: "Service Unavailable: the web session store is full" } };
   }
+  try {
+    return await loginIntoReservedSlot(code, input.apiBaseUrl, fetchImpl, store, nowMs);
+  } finally {
+    store.releaseSlot();
+  }
+}
 
+async function loginIntoReservedSlot(
+  code: string,
+  apiBaseUrl: string,
+  fetchImpl: typeof fetch,
+  store: WebSessionStore,
+  nowMs: number,
+): Promise<ProxyResult> {
   let response: Response;
   try {
-    response = await fetchImpl(`${input.apiBaseUrl}${SESSION_LOGIN_PATH}`, {
+    response = await fetchImpl(`${apiBaseUrl}${SESSION_LOGIN_PATH}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -389,10 +459,6 @@ export async function exchangeLoginCode(input: ExchangeLoginCodeInput): Promise<
   if (!isWebLoginSuccessBody(parsed)) {
     return { status: 502, body: { error: "the api boundary web login answer was unreadable" } };
   }
-  if (store.size >= MAX_WEB_SESSIONS) {
-    return { status: 503, body: { error: "Service Unavailable: the web session store is full" } };
-  }
-
   const webSessionId = randomBytes(32).toString("base64url");
   store.set({
     webSessionId,
@@ -400,7 +466,7 @@ export async function exchangeLoginCode(input: ExchangeLoginCodeInput): Promise<
     apiSecret: parsed.secret,
     scopes: parsed.scopes,
     actor: parsed.actor,
-    createdAtMs: Date.now(),
+    createdAtMs: nowMs,
     mintedTokens: new Map<WriteOperationScope, string>(),
     inFlightMints: new Map<WriteOperationScope, Promise<MintOutcome>>(),
   });
@@ -415,6 +481,7 @@ export interface ProxyWriteInput {
   readonly fetchImpl?: typeof fetch;
   readonly registry?: Readonly<Record<string, WriteOperationSpec>>;
   readonly store?: WebSessionStore;
+  readonly nowMs?: number;
 }
 
 type MintOutcome =
@@ -530,6 +597,33 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return true;
 }
 
+/** The web session id from the request, or null when absent, empty or unreadable. */
+function readWebSessionHeader(request: Request): string | null {
+  try {
+    const header = request.headers.get(WEB_SESSION_HEADER);
+    return typeof header === "string" && header.length > 0 ? header : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Forget the web session named by the request header, with its cached tokens.
+ * `removed` is false when the store held no such session.
+ */
+export function logoutWebSessionOnServer(input: {
+  readonly request: Request;
+  readonly store?: WebSessionStore;
+}): ProxyResult {
+  const webSessionId = readWebSessionHeader(input.request);
+  if (webSessionId === null) {
+    return { status: 401, body: { error: "Unauthorized: the web session header is missing" } };
+  }
+  const store = input.store ?? getDefaultWebSessionStore();
+  const removed = store.delete(webSessionId);
+  return { status: 200, body: { ok: true, removed } };
+}
+
 /**
  * Forward one write operation to the API boundary on behalf of a web session.
  * The registry is injectable for tests and defaults to the (empty) production
@@ -542,17 +636,11 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
   const fetchImpl = input.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const registry = input.registry ?? WRITE_OPERATIONS;
 
-  let webSessionId: string | null;
-  try {
-    const header = input.request.headers.get(WEB_SESSION_HEADER);
-    webSessionId = typeof header === "string" && header.length > 0 ? header : null;
-  } catch {
-    webSessionId = null;
-  }
+  const webSessionId = readWebSessionHeader(input.request);
   if (webSessionId === null) {
     return { status: 401, body: { error: "Unauthorized: the web session header is missing" } };
   }
-  const session = store.get(webSessionId);
+  const session = store.get(webSessionId, input.nowMs ?? Date.now());
   if (session === null) {
     return { status: 401, body: { error: "Unauthorized: the web session is not established" } };
   }

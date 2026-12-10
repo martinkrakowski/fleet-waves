@@ -24,7 +24,42 @@ env:
 # The ruleset on main requires the check named `gate`. It is the aggregate job at the bottom,
 # which passes only when every job it needs succeeded. Renaming or dropping it blocks every PR.
 jobs:
+  # Documents-only pull requests (owner decision 2026-12-10): when every changed path of a pull
+  # request is a Markdown file, build-test, shell and e2e are skipped and `gate` accepts the skip.
+  # sync always runs, because AGENTS.md and some documents are generated. Pushes to main, merge
+  # groups and manual runs always run everything. Markdown read by a test or by the agent rules
+  # (AGENTS.md, CLAUDE.md, the permission-hook runbook) never counts as documents-only.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: classify changed paths
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          docs_only=false
+          if [ "$EVENT" = pull_request ]; then
+            if files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
+              if ! printf '%s\n' "$files" | grep -v -E '\.md$' | grep -q . \
+                && ! printf '%s\n' "$files" | grep -q -x -E 'AGENTS\.md|CLAUDE\.md|docs/runbooks/claude-code-permission-hook\.md'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "documents only: $docs_only"
+
   build-test:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -94,6 +129,8 @@ jobs:
         run: yarn sync:check
 
   shell:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -127,6 +164,8 @@ jobs:
   # scripted review verdicts; every PR runs it (plan D1). The suite is skipped
   # everywhere else unless FLEET_E2E_SSH=1 (tests/e2e/ssh-fixture.sh).
   e2e:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -193,9 +232,10 @@ jobs:
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [build-test, sync, shell, e2e]
+    needs: [changes, build-test, sync, shell, e2e]
     # Runs whatever the needed jobs did, and fails unless every one succeeded: a failed,
-    # cancelled or skipped job (or matrix shard) is never a pass.
+    # cancelled or skipped job (or matrix shard) is never a pass. The one exception: on a
+    # documents-only pull request, build-test, shell and e2e may be skipped (see `changes`).
     if: ${{ always() }}
     steps:
       - name: every needed job succeeded
@@ -204,12 +244,17 @@ jobs:
           SYNC: ${{ needs.sync.result }}
           SHELL_SHARDS: ${{ needs.shell.result }}
           E2E: ${{ needs.e2e.result }}
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
         run: |
           status=0
-          for pair in "build-test=$BUILD_TEST" "sync=$SYNC" "shell=$SHELL_SHARDS" "e2e=$E2E"; do
+          for pair in "changes=$CHANGES" "build-test=$BUILD_TEST" "sync=$SYNC" "shell=$SHELL_SHARDS" "e2e=$E2E"; do
             job=${pair%%=*}
             result=${pair#*=}
             echo "$job: $result"
+            if [ "$result" = "skipped" ] && [ "$DOCS_ONLY" = "true" ] && [ "$CHANGES" = "success" ]; then
+              case "$job" in build-test|shell|e2e) echo "  skipped: documents-only change"; continue ;; esac
+            fi
             if [ "$result" != "success" ]; then
               status=1
             fi

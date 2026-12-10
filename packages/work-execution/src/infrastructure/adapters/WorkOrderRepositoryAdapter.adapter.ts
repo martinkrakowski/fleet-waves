@@ -14,7 +14,10 @@ import * as path from 'node:path';
 
 import type { WorkOrderRecord } from '../../domain/execution-records.js';
 import { isSafeWorkOrderBranchName } from '../../domain/base-branch.js';
-import type { WorkOrderRepositoryPort } from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
+import {
+  StaleWorkOrderRevisionError,
+  type WorkOrderRepositoryPort,
+} from '../../application/ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
@@ -81,9 +84,7 @@ export class WorkOrderRepositoryAdapter implements WorkOrderRepositoryPort {
     if (stateDir === undefined) {
       const existing = this.inMemoryRecords.get(record.id);
       if (existing !== undefined && existing.revision >= record.revision) {
-        throw new Error(
-          `Stale work order revision for ${record.id}: expected > ${existing.revision}, got ${record.revision}`,
-        );
+        throw new StaleWorkOrderRevisionError(record.id, existing.revision, record.revision);
       }
       this.inMemoryRecords.set(record.id, record);
       this.signal({ kind: 'work-order', id: record.id, stateFile: null, before: null, written: null });
@@ -106,9 +107,7 @@ export class WorkOrderRepositoryAdapter implements WorkOrderRepositoryPort {
       const records = await this.readRecordsFromDisk(target);
       const existing = records.get(record.id);
       if (existing !== undefined && existing.revision >= record.revision) {
-        throw new Error(
-          `Stale work order revision for ${record.id}: expected > ${existing.revision}, got ${record.revision}`,
-        );
+        throw new StaleWorkOrderRevisionError(record.id, existing.revision, record.revision);
       }
       records.set(record.id, record);
       await writeJsonAtomically(target, [...records.values()]);

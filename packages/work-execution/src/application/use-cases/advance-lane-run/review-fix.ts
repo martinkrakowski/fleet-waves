@@ -13,7 +13,9 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
-import { originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
   isLaneRunReviewUnreachableDetail,
@@ -1857,6 +1859,56 @@ async function fixVerifyManifestStep(
   }
 }
 
+/** The most unowned failing files one handover names, so the list stays well inside the brief's size cap. */
+const MAX_HANDOVER_UNOWNED_FILES = 100;
+
+/** What the gate's stored results contribute to the handover. */
+interface FixGateFacts {
+  readonly predicates: readonly FixGatePredicate[];
+  readonly unownedFailingFiles: readonly string[];
+  readonly diffRefusalPaths: readonly string[];
+}
+
+type NonPassingGatePredicates = ReturnType<typeof nonPassingGatePredicatesOf>;
+
+/**
+ * The failing files outside the manifest's owned paths. An absent, empty or
+ * malformed owned list fails closed: every file is unowned. A file the brief
+ * cannot name is left out rather than refusing the prepare.
+ */
+function unownedFailingFilesOf(
+  predicates: NonPassingGatePredicates,
+  manifest: Record<string, unknown>,
+): readonly string[] {
+  const declared: unknown = manifest.ownedPaths;
+  const ownedPaths =
+    Array.isArray(declared) && declared.every((path): path is string => typeof path === 'string') ? declared : [];
+  const files = new Set<string>();
+  for (const predicate of predicates) {
+    for (const file of predicate.failingFiles ?? []) {
+      if (!isOwnedPath(file, ownedPaths) && isRenderableHandoverPath(file)) {
+        files.add(file);
+      }
+    }
+  }
+  return [...files].slice(0, MAX_HANDOVER_UNOWNED_FILES);
+}
+
+/** The paths the stored diff check refused; none without a Proxy detector or a parseable refusal. */
+function diffRefusalPathsOf(
+  predicates: NonPassingGatePredicates,
+  isProxy: AdvanceStepContext['deps']['isProxy'],
+): readonly string[] {
+  if (isProxy === undefined) {
+    return [];
+  }
+  const diffChecks = predicates
+    .filter((predicate) => predicate.kind === 'diff-check')
+    .map(({ name, kind, verdict, detail }) => ({ name, kind, verdict, detail: detail ?? '' }));
+  const refusal = diffCheckRefusalOf(diffChecks, isProxy);
+  return (refusal?.findings ?? []).map((finding) => finding.path).filter(isRenderableHandoverPath);
+}
+
 /**
  * Step 13: the prior's failed gate checks, in their recorded order, verdict
  * and exit code only — never their `detail`. A `gate-failed` with no usable
@@ -1873,9 +1925,10 @@ async function fixPrepareGatePredicatesStep(
   shared: FixPrepareWired,
   prior: AttemptRecord,
   failure: FixingSource,
-): Promise<FixPrepareStepOutcome<readonly FixGatePredicate[]>> {
+  manifest: Record<string, unknown>,
+): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    return { status: 'ok', value: [] };
+    return { status: 'ok', value: { predicates: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
@@ -1884,7 +1937,8 @@ async function fixPrepareGatePredicatesStep(
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-gate-journal-unreadable') };
   }
   const archive = shared.ctx.deps.evidenceArchive;
-  const gatePredicates = nonPassingGatePredicatesOf(journalEntries, prior.id, prior.artifacts.headCommit).map(
+  const nonPassing = nonPassingGatePredicatesOf(journalEntries, prior.id, prior.artifacts.headCommit);
+  const gatePredicates = nonPassing.map(
     async ({ name, verdict, exitCode, outputEvidenceRef }) => {
       if (archive === undefined || typeof outputEvidenceRef !== 'string') {
         return { name, verdict, exitCode } satisfies FixGatePredicate;
@@ -1907,7 +1961,14 @@ async function fixPrepareGatePredicatesStep(
   if (failure.reasonCode === 'gate-failed' && resolved.length === 0) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-gate-checks') };
   }
-  return { status: 'ok', value: resolved };
+  return {
+    status: 'ok',
+    value: {
+      predicates: resolved,
+      unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
+      diffRefusalPaths: diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy),
+    },
+  };
 }
 
 /**
@@ -1985,7 +2046,7 @@ interface FixRenderInput {
   readonly head: string;
   readonly failure: FixingSource;
   readonly findings: readonly HandoverFinding[];
-  readonly gatePredicates: readonly FixGatePredicate[];
+  readonly gate: FixGateFacts;
   readonly proofCommands: readonly (readonly string[])[];
   readonly originalBrief: string;
 }
@@ -2043,7 +2104,10 @@ async function fixRenderHandoverStep(
     source: input.failure.source === 'review' ? 'review' : 'gate',
     findings: relativeWorktreeFindingsOf(input.findings, input.prior.worktreePath),
     gateReasonCodes: input.failure.source === 'review' ? [] : [input.failure.reasonCode],
-    gatePredicates: input.gatePredicates,
+    gatePredicates: input.gate.predicates,
+    unownedFailingFiles: input.gate.unownedFailingFiles,
+    diffRefusalPaths: input.gate.diffRefusalPaths,
+    isProxy: shared.ctx.deps.isProxy,
     proofCommands: input.proofCommands,
     originalBrief: input.originalBrief,
     ...(handover ? { uncommittedHandover: true } : {}),
@@ -2255,7 +2319,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (verified.status === 'refused') {
     return verified.result;
   }
-  const gate = await fixPrepareGatePredicatesStep(wired, context.prior, context.failure);
+  const gate = await fixPrepareGatePredicatesStep(wired, context.prior, context.failure, verified.value.manifest);
   if (gate.status === 'refused') {
     return gate.result;
   }
@@ -2281,7 +2345,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     head: context.head,
     failure: context.failure,
     findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value]),
-    gatePredicates: gate.value,
+    gate: gate.value,
     proofCommands: proof.value,
     originalBrief: original.value,
   });

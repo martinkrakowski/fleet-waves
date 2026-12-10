@@ -39,6 +39,7 @@ import {
 import {
   ExecutionJournalAdapter,
   JOURNAL_STORE_VERSION_POLICY,
+  parseVersionedJournalEntryStateRecord,
   RESERVATION_STORE_VERSION_POLICY,
 } from '../ExecutionJournalAdapter.adapter.js';
 
@@ -141,6 +142,20 @@ async function assertNothingQuarantined(stateDir: string): Promise<void> {
   const entries = await fs.readdir(stateDir);
   expect(entries).toHaveLength(1);
 }
+
+describe('journal record parser and release-held entries (pin)', () => {
+  it('pin: accepts release-held with a synthetic attemptId and returns invalid when it carries pullRequest', () => {
+    const entry = { id: 'journal-example-1', attemptId: 'hold:hwo-1', action: 'release-held' };
+    expect(parseVersionedJournalEntryStateRecord(entry)).toEqual({
+      status: 'ok',
+      schemaVersion: 1,
+      record: { ...entry, schemaVersion: 1 },
+    });
+    expect(
+      parseVersionedJournalEntryStateRecord({ ...entry, pullRequest: { repository: 'acme/app', number: 42 } }),
+    ).toEqual({ status: 'invalid' });
+  });
+});
 
 describe('compat corpus fixtures', () => {
   it('every legacy fixture is a JSON array whose records carry no schemaVersion key', async () => {
