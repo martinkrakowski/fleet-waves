@@ -1345,6 +1345,19 @@ describe('AdvanceLaneRunUseCase targeted gate rerun for unrelated test failures 
     }
   });
 
+  it('journals gate-unknown when the rerun answer breaks the port contract shape', async () => {
+    for (const bad of [{}, { verdict: 'bogus' }, { verdict: 'passed' }, { verdict: 'passed', results: 'x' }, { verdict: 'failed', results: 7 }]) {
+      const { harness } = await gateFlow({ rerun: async () => bad as never, rawAnswer: true });
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'gate',
+        key: gateKey(HEAD12_A),
+        result: 'ambiguous',
+        reasonCode: 'gate-unknown',
+      });
+    }
+  });
+
   it('journals gate-unknown when the rerun answer is a Proxy that throws on a later read', async () => {
     const hostile = new Proxy(
       { verdict: 'failed' },

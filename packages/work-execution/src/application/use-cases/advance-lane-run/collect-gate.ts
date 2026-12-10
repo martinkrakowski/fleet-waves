@@ -694,7 +694,26 @@ function screenRerunAnswer(raw: unknown, isProxy: IsProxy | undefined): Targeted
   if (snapshot === null || !snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
     return null;
   }
-  return snapshot.value as TargetedGateRerunResult;
+  return hasRerunAnswerShape(snapshot.value) ? snapshot.value : null;
+}
+
+/**
+ * GT4a: the port contract on the snapshotted answer: a known verdict, and a
+ * `results` field that is an array when the verdict is `passed` and either
+ * absent or an array when it is `failed`. Anything else is not an answer.
+ */
+function hasRerunAnswerShape(value: object): value is TargetedGateRerunResult {
+  const candidate = value as { readonly verdict?: unknown; readonly results?: unknown };
+  switch (candidate.verdict) {
+    case 'unknown':
+      return true;
+    case 'passed':
+      return Array.isArray(candidate.results);
+    case 'failed':
+      return candidate.results === undefined || Array.isArray(candidate.results);
+    default:
+      return false;
+  }
 }
 
 /**
