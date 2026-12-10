@@ -8,6 +8,7 @@ export * from "./evidence-bundle.js";
 export * from "./evidence-bundle-manifest.js";
 export * from "./evidence-records.js";
 export * from "./failing-file.js";
+export * from "./finding-causes.js";
 export * from "./finding-citations.js";
 export * from "./json-duplicate-keys.js";
 export * from "./placeholder-evidence.js";
