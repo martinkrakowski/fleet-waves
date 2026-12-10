@@ -311,7 +311,7 @@ describe('migrateJournalToSegments', () => {
       }
     }
   });
-}, 120_000);
+});
 
 describe('rollbackJournalSegments', () => {
   it('restores the legacy journal deep-equal in the same order immediately after migration', async () => {
@@ -537,7 +537,7 @@ describe('rollbackJournalSegments', () => {
       }
     }
   });
-}, 120_000);
+});
 
 describe('lock contention', () => {
   it('makes a legacy append wait for the migration holding the lock from step 1 to the end', async () => {
@@ -607,4 +607,4 @@ describe('withFileLock interplay', () => {
     });
     expectMigrated(await migrateJournalToSegments(dir, { nowIso: NOW_ISO }), 1, 1);
   });
-}, 120_000);
+});

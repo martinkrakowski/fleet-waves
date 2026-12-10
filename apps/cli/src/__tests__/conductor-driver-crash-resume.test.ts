@@ -454,7 +454,7 @@ describe('conductor driver crash and resume at every step boundary', () => {
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 
   it('T2: every boundary crash then lapsed-lease resume reaches the baseline drive with the one-way tally intact', async () => {
     const baseline = await runBaseline();
@@ -507,7 +507,7 @@ describe('conductor driver crash and resume at every step boundary', () => {
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 
   it('T5: after a crash at the final boundary the terminal-state filter skips the run', async () => {
     const baseline = await runBaseline();
@@ -525,7 +525,7 @@ describe('conductor driver crash and resume at every step boundary', () => {
     } finally {
       rmSync(scenario.dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 
   it('T6: crash inside dispatch step records started attempt, reconciles on resume, and dispatches once', async () => {
     let dispatchCallCount = 0;
