@@ -234,6 +234,67 @@ describe('parseInstallation', () => {
     });
   });
 
+  it('refuses .. segments, NUL bytes, and newlines in absolute path fields', () => {
+    const refused = [
+      '/home/operator/../etc/passwd',
+      '/srv/fleet/..',
+      '/srv/fl\u0000eet',
+      '/srv/fl\neet',
+      '/srv/fl\reet',
+    ];
+    for (const path of refused) {
+      const result = parseInstallation({
+        schemaVersion: 2,
+        hosts: {
+          here: {
+            transport: 'local',
+            worktreeRoot: path,
+            roles: ['orchestrator', 'lane-runner'],
+            runner: { kind: 'opencode', port: 46000 },
+          },
+        },
+        forge: { mode: 'none' },
+        waves: { baseUrl: 'https://waves.example', tokenFile: path },
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toContain('hosts.here.worktreeRoot: must be an absolute path');
+        expect(result.errors).toContain('waves.tokenFile: must be an absolute path');
+        expect(result.errors.join(' ').includes(path)).toBe(false);
+      }
+    }
+  });
+
+  it('accepts surrounding whitespace and two dots inside a segment name', () => {
+    const result = parseInstallation({
+      schemaVersion: 1,
+      waves: { baseUrl: 'https://waves.example', tokenFile: ' /srv/..fleet/to..ken\n' },
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.installation.waves?.tokenFile).toBe('/srv/..fleet/to..ken');
+    }
+  });
+
+  it('refuses a .. segment in stateDir', () => {
+    for (const stateDir of ['/srv/fleet/../state', '/srv/fleet/..']) {
+      const result = parseInstallation({
+        schemaVersion: 2,
+        stateDir,
+        hosts: {
+          here: {
+            transport: 'local',
+            worktreeRoot: '/srv/fleet/worktrees',
+            roles: ['orchestrator', 'lane-runner'],
+            runner: { kind: 'opencode', port: 46000 },
+          },
+        },
+        forge: { mode: 'none' },
+      });
+      expect(result).toEqual({ ok: false, errors: ['stateDir: must be an absolute path'] });
+    }
+  });
+
   it('never echoes an offending value in an error', () => {
     const sentinel = 'SENTINEL-never-echo-me';
     const result = parseInstallation({

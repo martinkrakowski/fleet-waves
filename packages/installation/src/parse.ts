@@ -396,11 +396,21 @@ function readOptionalAbsolutePath(
     return undefined;
   }
   const value = record[key];
-  if (!isNonEmptyString(value) || !isAbsolute(value.trim())) {
+  const trimmed = isNonEmptyString(value) ? value.trim() : '';
+  if (
+    !isAbsolute(trimmed) ||
+    trimmed.includes('\u0000') ||
+    /[\n\r]/.test(trimmed) ||
+    hasParentSegment(trimmed)
+  ) {
     errors.push(`${fieldPath}: must be an absolute path`);
     return undefined;
   }
-  return value.trim();
+  return trimmed;
+}
+
+function hasParentSegment(path: string): boolean {
+  return path.split(/[\\/]/).includes('..');
 }
 
 /**
@@ -461,7 +471,7 @@ function readOptionalInstallationStateDir(
     return undefined;
   }
   const trimmed = raw.trim();
-  if (trimmed === '' || !isAbsolute(trimmed)) {
+  if (trimmed === '' || !isAbsolute(trimmed) || hasParentSegment(trimmed)) {
     errors.push('stateDir: must be an absolute path');
     return undefined;
   }

@@ -9,11 +9,13 @@
 import { describe, expect, it } from "vitest";
 import {
   LOGIN_CODE_MAX_LENGTH,
+  WEB_LOGOUT_PATH,
   WEB_SESSION_HEADER,
   WEB_SESSION_STORAGE_KEY,
   bootstrapWebSession,
   clearStoredWebSessionId,
   extractFragmentLoginCode,
+  logoutWebSession,
   postWriteOperation,
   readStoredWebSessionId,
   stripUrlFragment,
@@ -373,5 +375,89 @@ describe("postWriteOperation", () => {
     });
 
     expect(result).toEqual({ ok: false, status: null, error: "request failed" });
+  });
+
+  async function writeAnswering(status: number): Promise<FakeStorage> {
+    const storage = new FakeStorage();
+    writeStoredWebSessionId("web-session-1", storage);
+    const result = await postWriteOperation({
+      operationId: "append-evidence",
+      storage,
+      fetchImpl: (async () => jsonResponse(status, { error: "refused" })) as typeof fetch,
+    });
+    expect(result).toEqual({ ok: false, status, error: "refused", body: { error: "refused" } });
+    return storage;
+  }
+
+  it("clears stored web session id when postWriteOperation receives 401", async () => {
+    expect(readStoredWebSessionId(await writeAnswering(401))).toBeNull();
+  });
+
+  it("keeps the stored web session id on 403", async () => {
+    expect(readStoredWebSessionId(await writeAnswering(403))).toBe("web-session-1");
+  });
+});
+
+describe("logoutWebSession", () => {
+  function storedSession(): FakeStorage {
+    const storage = new FakeStorage();
+    writeStoredWebSessionId("web-session-1", storage);
+    return storage;
+  }
+
+  it("posts the session header to the logout route and clears the stored id on 200", async () => {
+    const storage = storedSession();
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse(200, { ok: true, removed: true });
+    }) as typeof fetch;
+
+    expect(await logoutWebSession({ storage, fetchImpl })).toEqual({ ok: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(WEB_LOGOUT_PATH);
+    expect(calls[0]?.init).toEqual(expect.objectContaining({ method: "POST", body: "{}" }));
+    expect(calls[0]?.init?.headers).toEqual(
+      expect.objectContaining({ [WEB_SESSION_HEADER]: "web-session-1" }),
+    );
+    expect(readStoredWebSessionId(storage)).toBeNull();
+  });
+
+  it("clears stored web session id even when logout fetch fails", async () => {
+    const storage = storedSession();
+    const result = await logoutWebSession({
+      storage,
+      fetchImpl: (async () => {
+        throw new Error("fetch failed: https://secret-api-host.internal/api/logout");
+      }) as unknown as typeof fetch,
+    });
+
+    expect(result).toEqual({ ok: false, error: "request failed" });
+    expect(readStoredWebSessionId(storage)).toBeNull();
+  });
+
+  it("reports a refusal status and clears the stored id", async () => {
+    const storage = storedSession();
+    const result = await logoutWebSession({
+      storage,
+      fetchImpl: (async () => jsonResponse(403, {})) as typeof fetch,
+    });
+
+    expect(result).toEqual({ ok: false, error: "the logout route answered 403" });
+    expect(readStoredWebSessionId(storage)).toBeNull();
+  });
+
+  it("answers ok without a request when no session is stored", async () => {
+    let called = 0;
+    const result = await logoutWebSession({
+      storage: new FakeStorage(),
+      fetchImpl: (async () => {
+        called += 1;
+        return jsonResponse(200, {});
+      }) as typeof fetch,
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(called).toBe(0);
   });
 });

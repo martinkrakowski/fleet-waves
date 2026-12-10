@@ -809,3 +809,60 @@ describe("private key block context survives eviction", () => {
     expect(second.buffer.entries.map((entry) => entry.text)).toEqual(["[REDACTED:private-key-body]"]);
   });
 });
+
+describe("private key block single-line and mixed-content lines", () => {
+  const HEAD = "-----" + "BEGIN RSA PRIVATE KEY" + "-----";
+  const FOOT = "-----" + "END RSA PRIVATE KEY" + "-----";
+  const SECRET = "MIIEowIBAAKCAQEAx7" + "Q".repeat(40);
+  const CANON_HEADER = "-----[REDACTED:private-key-block]-----";
+  const CANON_FOOTER = "-----END PRIVATE KEY-----";
+
+  function readAll(lines: string[]): string[] {
+    const appended = appendWatchLines(emptyWatchBuffer(), lines, 1000, DETECTOR);
+    expect(appended.ok).toBe(true);
+    if (!appended.ok) return [];
+    const read = readWatchLinesAfter(appended.buffer, 0, 1000, DETECTOR);
+    expect(read.ok).toBe(true);
+    return read.ok ? [...read.lines] : [];
+  }
+
+  it("a one-line key with escaped newlines shows no body, emits the canonical footer and leaves later lines alone", () => {
+    const out = readAll([HEAD + "\\n" + SECRET + "\\n" + FOOT, "after"]);
+    expect(out).toEqual([CANON_FOOTER, "after"]);
+  });
+
+  it("a header with body and no END on one line becomes the canonical header and redacts following lines until an END", () => {
+    const out = readAll([HEAD + SECRET, SECRET, FOOT, "after"]);
+    expect(out).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", FOOT, "after"]);
+  });
+
+  it("a body with END on one line inside a block becomes the canonical footer and closes the block", () => {
+    const out = readAll([HEAD, SECRET + FOOT, "after"]);
+    expect(out).toEqual([CANON_HEADER, CANON_FOOTER, "after"]);
+  });
+
+  it("a header with padding around it on its own line renders as the canonical header", () => {
+    const out = readAll(["  " + HEAD + "  ", SECRET, FOOT, "after"]);
+    expect(out).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", FOOT, "after"]);
+  });
+
+  it("a line with END before BEGIN leaves the block open so following lines are redacted", () => {
+    const out = readAll([FOOT + HEAD, SECRET, "after"]);
+    expect(out).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", "[REDACTED:private-key-body]"]);
+  });
+
+  it("ordinary multi-line blocks render as before", () => {
+    expect(readAll([HEAD, SECRET, FOOT, "after"])).toEqual([
+      CANON_HEADER,
+      "[REDACTED:private-key-body]",
+      FOOT,
+      "after",
+    ]);
+  });
+
+  it("a maximum-length line of repeated BEGIN words is accepted", () => {
+    const line = "BEGIN ".repeat(Math.ceil(WATCH_BUFFER_LIMITS.maxLineChars / 6)).slice(0, WATCH_BUFFER_LIMITS.maxLineChars);
+    const appended = appendWatchLines(emptyWatchBuffer(), [line], 1000, DETECTOR);
+    expect(appended.ok).toBe(true);
+  });
+});

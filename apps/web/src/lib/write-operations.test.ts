@@ -25,6 +25,7 @@ describe("WRITE_OPERATIONS", () => {
       "acceptance",
       "conductorHalt",
       "runStop",
+      "resolveOwnerItem",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
     for (const spec of Object.values(WRITE_OPERATIONS)) {
@@ -67,6 +68,18 @@ describe("WRITE_OPERATIONS", () => {
     expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: ".." })).toBe(null);
     expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "../escape" })).toBe(null);
     expect(WRITE_OPERATIONS["runStop"].buildPath({ runId: "a/b" })).toBe(null);
+  });
+
+  it("maps the resolveOwnerItem entry to its fixed /v1/owner-items/:id/resolution path", () => {
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "item-1" })).toBe(
+      "/v1/owner-items/item-1/resolution",
+    );
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({})).toBe(null);
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "" })).toBe(null);
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "." })).toBe(null);
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: ".." })).toBe(null);
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "../escape" })).toBe(null);
+    expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "a/b" })).toBe(null);
   });
 });
 

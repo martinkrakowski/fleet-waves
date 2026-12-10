@@ -275,6 +275,37 @@ describe('DetachedGateJobs', () => {
     expect(readdirSync(base)).not.toContain('ran');
   });
 
+  it('refuses malformed jobRef values in start and read modes without calling the executor', async () => {
+    const calls: unknown[][] = [];
+    const guarded = new DetachedGateJobs(
+      {
+        run: async (...a) => {
+          calls.push(a);
+          throw new Error('unexpected');
+        },
+      },
+      { root, ptraceScopeFile: ptrace },
+    );
+    const refs = ['../escape', 'a/b', '.', '..', '', `${'a'.repeat(24)}-c0\n`, `${'a'.repeat(24)}-other`];
+    for (const jobRef of refs) {
+      for (const mode of ['start', 'read'] as const) {
+        expect(await guarded.poll(request(['true'], { mode, jobRef }))).toEqual({
+          state: 'done',
+          run: {
+            exitCode: null,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            error: 'invalid gate job reference',
+            errorCode: 'spawn-error',
+          },
+          elapsedMs: 0,
+        });
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it('the MAC check is the wrapper contract: HMAC-SHA256 over jobRef|code|ended', () => {
     const mac = createHmac('sha256', key).update(`${REF}|0|100`).digest('hex');
     expect(gateResultMacValid(key, REF, 0, 100, mac)).toBe(true);

@@ -12,7 +12,6 @@
  * retried as a different fact, and no token is exposed to agents through this adapter.
  */
 
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { ObservationEnvelopeProps } from '../../domain/value-objects/ObservationEnvelope.vo.js';
@@ -23,6 +22,8 @@ import type {
 } from '../../application/ports/out/ObservationPublicationPort.out-port.js';
 import type { WavesHttpClient } from './WavesHttpClient.adapter.js';
 import { scrubAndTruncate } from './WavesHttpClient.adapter.js';
+import { writeJsonAtomically } from './file-store.js';
+import { safeOutboxFileName } from './RelayTransportAdapter.adapter.js';
 
 export type ObservationPublisher = (
   envelope: ObservationEnvelopeProps,
@@ -36,8 +37,6 @@ export interface ObservationPublicationAdapterOptions {
   /** Waves HTTP client boundary for live observation publication. */
   readonly client?: WavesHttpClient;
 }
-
-const UNSAFE_ID = /[^A-Za-z0-9._-]/g;
 
 /** A gap always carries a reason, even when the boundary omits one. */
 function readReason(receipt: unknown, fallback: string): string {
@@ -53,7 +52,17 @@ export class ObservationPublicationAdapter implements ObservationPublicationPort
   async publishObservationSnapshot(
     envelope: ObservationEnvelopeProps,
   ): Promise<ObservationPublicationOutcome> {
-    const created = ObservationEnvelope.create(envelope);
+    let created: ReturnType<typeof ObservationEnvelope.create>;
+    try {
+      created = ObservationEnvelope.create(envelope);
+    } catch (error) {
+      return {
+        outcome: 'delivery-gap',
+        reason: `observation envelope could not be read: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
+    }
     if (!created.success || created.value === undefined) {
       return {
         outcome: 'delivery-gap',
@@ -186,12 +195,9 @@ export class ObservationPublicationAdapter implements ObservationPublicationPort
     outboxDir: string,
     envelope: ObservationEnvelopeProps,
   ): Promise<void> {
-    await mkdir(outboxDir, { recursive: true });
-    const name = `${envelope.observationId.replace(UNSAFE_ID, '-')}.json`;
-    await writeFile(
-      join(outboxDir, name),
-      `${JSON.stringify(envelope, null, 2)}\n`,
-      'utf8',
+    await writeJsonAtomically(
+      join(outboxDir, safeOutboxFileName(envelope.observationId)),
+      envelope,
     );
   }
 }

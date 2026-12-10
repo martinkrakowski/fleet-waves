@@ -39,7 +39,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -47,6 +47,13 @@ import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
+import {
+  checkCloneConfigTrusted,
+  pinnedLocalGitArgv,
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+  pinnedRemoteGitArgv,
+} from './GitClonePinning.helper.js';
 import { isValidAgyModel } from './AgyRunnerAdapter.adapter.js';
 import type {
   CommitLaneOutputRequest,
@@ -258,7 +265,7 @@ const BASE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
  * `..` or `.` segments, no doubled or trailing slash, no NUL, not the
  * filesystem root. Fixed refusal reasons only; the path is never echoed.
  */
-function isAbsoluteNormalisedPath(value: string): boolean {
+export function isAbsoluteNormalisedPath(value: string): boolean {
   if (typeof value !== 'string' || !value.startsWith('/') || value === '/' || value.includes('\0')) {
     return false;
   }
@@ -565,8 +572,9 @@ function snapshotRecordedHost(value: unknown): AttemptRunnerRecord | null | unde
 /**
  * SN2: the hardened git prefix of the ancestry probe, the same replace-ref
  * and grafts override the lane diff check uses (`env GIT_NO_REPLACE_OBJECTS=1
- * GIT_GRAFT_FILE=<never-existing path> git --no-replace-objects`). The
- * overrides travel in the argv so they reach a remote git over ssh too.
+ * GIT_GRAFT_FILE=<never-existing path> git --no-replace-objects`), plus the
+ * clone pins of `GitClonePinning.helper.ts`. The overrides travel in the argv
+ * so they reach a remote git over ssh too.
  */
 const ANCESTRY_GIT_PREFIX = [
   'env',
@@ -578,13 +586,21 @@ const ANCESTRY_GIT_PREFIX = [
   'GIT_CONFIG_PARAMETERS',
   'GIT_NO_REPLACE_OBJECTS=1',
   'GIT_GRAFT_FILE=/nonexistent/fleet-v2-ancestry-probe-no-grafts',
+  ...CLONE_LOCAL_GIT_ENV_VARS,
   'git',
   '--no-replace-objects',
 ] as const;
 
 /** The full hardened argv of one ancestry-probe git command. */
 function ancestryGitArgv(worktreePath: string, argv: readonly string[]): string[] {
-  return [...ANCESTRY_GIT_PREFIX, '-C', worktreePath, ...GIT_CONFIG_ARGS, ...argv];
+  return [
+    ...ANCESTRY_GIT_PREFIX,
+    '-C',
+    worktreePath,
+    ...GIT_CONFIG_ARGS,
+    ...CLONE_GIT_CONFIG_PINS,
+    ...argv,
+  ];
 }
 
 /**
@@ -620,21 +636,17 @@ function snapshotStrictDescendantRequest(request: unknown): IsStrictDescendantRe
 
 /**
  * C2': the hardened prefix every git read inside `removeWorktree` runs under:
- * no protocol transport, no lazy fetch, no terminal prompt, no optional
- * locks, no hooks, no fsmonitor. Reads only — the removal itself stays the
- * plain five-argv `git worktree remove`.
+ * the clone pins of `GitClonePinning.helper.ts` (no protocol transport, no
+ * lazy fetch, no terminal prompt, no hooks, no fsmonitor, a fixed ssh
+ * command), no optional locks and `protocol.allow=never`. Reads only — the
+ * removal itself is `git worktree remove` with the clone pins.
  */
 const REMOVAL_GIT_READ_PREFIX = [
   'env',
-  'GIT_ALLOW_PROTOCOL=none',
-  'GIT_NO_LAZY_FETCH=1',
-  'GIT_TERMINAL_PROMPT=0',
+  ...CLONE_LOCAL_GIT_ENV_VARS,
   'git',
   '--no-optional-locks',
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'core.fsmonitor=false',
+  ...CLONE_GIT_CONFIG_PINS,
   '-c',
   'protocol.allow=never',
 ] as const;
@@ -669,7 +681,7 @@ async function runRemovalGitRead(
  * C2': the executor the activity and size reads run through: every `git -C`
  * argv is rewritten onto the hardened read prefix, and every other subprocess
  * call is bounded. `inspectWorktreeForRemoval` and `removeWorktree` run
- * through it; `removeLaneWorktree` keeps its legacy argv.
+ * through it; `removeLaneWorktree` issues its own calls with the clone pins.
  */
 function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutorPort {
   return {
@@ -813,7 +825,7 @@ async function listedLaneWorktree(
   worktreePath: string,
 ): Promise<ListedLaneWorktree> {
   const listRun = await executor.run(
-    ['git', '-C', clonePath, 'worktree', 'list', '--porcelain'],
+    pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (listRun.exitCode === null || listRun.error !== undefined) {
@@ -859,7 +871,7 @@ async function removeCleanListedWorktree(
   branchTip: string,
 ): Promise<RemoveLaneWorktreeResult> {
   const statusRun = await executor.run(
-    ['git', '-C', worktreePath, 'status', '--porcelain', '--untracked-files=all'],
+    pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all']),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (statusRun.exitCode === null || statusRun.error !== undefined) {
@@ -872,7 +884,7 @@ async function removeCleanListedWorktree(
     return { outcome: 'refused', reason: 'dirty' };
   }
   const removeRun = await executor.run(
-    ['git', '-C', clonePath, 'worktree', 'remove', worktreePath],
+    pinnedLocalGitArgv(clonePath, ['worktree', 'remove', worktreePath]),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (removeRun.exitCode === null || removeRun.error !== undefined) {
@@ -896,22 +908,7 @@ export function editOnlyCommitMessage(attemptId: string, implementerModel: strin
     'Fleet-Attempt: ' + attemptId + '\n';
 }
 
-/**
- * Validate that an SSH host string is safe to pass to subprocess commands.
- * Matches `^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$` and does not start with `-`.
- */
-export function isSafeSshHost(host: string): boolean {
-  if (typeof host !== 'string' || host.startsWith('-')) {
-    return false;
-  }
-  const atIndex = host.indexOf('@');
-  if (atIndex !== -1 && host.slice(atIndex + 1).startsWith('-')) {
-    return false;
-  }
-  return SAFE_SSH_HOST_PATTERN.test(host);
-}
-
-const SAFE_SSH_HOST_PATTERN = /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$/;
+export { isSafeSshHost };
 
 /** Strip porcelain v1 quoting around paths with special characters. */
 function unquotePorcelainPath(porcelainPath: string): string {
@@ -2031,6 +2028,16 @@ export class WorkspaceAdapter implements WorkspacePort {
     const { clonePath, worktreePath, branch, baseCommit } = request;
 
     try {
+      // 2b. The clone's own configuration is read (names only) before any
+      //     other command; an untrusted key refuses, an unanswered read is unknown.
+      const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'unknown' };
+      }
+
       // 3. Already there? A path that exists must be exactly what a prior
       //    start of this run would have made; anything else is refused.
       if (await this.pathExists(worktreePath, worktreePath, executor)) {
@@ -2039,7 +2046,7 @@ export class WorkspaceAdapter implements WorkspacePort {
 
       // 4. Branch taken elsewhere? (`--verify --quiet`: exit 1 means free.)
       const branchRun = await executor.run(
-        ['git', '-C', clonePath, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`],
+        pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (branchRun.exitCode === null || branchRun.error !== undefined) {
@@ -2058,7 +2065,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       //    caller-supplied ref — and check again. A null exit or an error
       //    on either command is `unknown`, as in step 6.
       const catFileRun = await executor.run(
-        ['git', '-C', clonePath, 'cat-file', '-e', `${baseCommit}^{commit}`],
+        pinnedLocalGitArgv(clonePath, ['cat-file', '-e', `${baseCommit}^{commit}`]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (catFileRun.exitCode === null || catFileRun.error !== undefined) {
@@ -2066,17 +2073,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
       if (catFileRun.exitCode !== 0) {
         const fetchRun = await executor.run(
-          [
-            'git', '-C', clonePath, '-c', 'core.hooksPath=/dev/null',
-            'fetch', '--quiet', 'origin',
-          ],
+          pinnedRemoteGitArgv(clonePath, 'fetch', ['--quiet', 'origin']),
           { timeoutMs: GIT_FETCH_TIMEOUT_MS },
         );
         if (fetchRun.exitCode === null || fetchRun.error !== undefined) {
           return { outcome: 'unknown' };
         }
         const catFileAfterFetchRun = await executor.run(
-          ['git', '-C', clonePath, 'cat-file', '-e', `${baseCommit}^{commit}`],
+          pinnedLocalGitArgv(clonePath, ['cat-file', '-e', `${baseCommit}^{commit}`]),
           { timeoutMs: GIT_TIMEOUT_MS },
         );
         if (catFileAfterFetchRun.exitCode === null || catFileAfterFetchRun.error !== undefined) {
@@ -2090,10 +2094,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       // 6. Create: one call, no `--force`. A non-zero exit refuses; a thrown
       //    or unanswered command is `unknown` — the worktree may or may not exist.
       const addRun = await executor.run(
-        [
-          'git', '-C', clonePath, '-c', 'core.hooksPath=/dev/null',
-          'worktree', 'add', '-b', branch, worktreePath, baseCommit,
-        ],
+        pinnedLocalGitArgv(clonePath, ['worktree', 'add', '-b', branch, worktreePath, baseCommit]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (addRun.exitCode === null || addRun.error !== undefined) {
@@ -2135,11 +2136,15 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     const ref = `refs/heads/${request.baseBranch}`;
     try {
+      const configCheck = await checkCloneConfigTrusted(executor, request.clonePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'unknown' };
+      }
       const run = await executor.run(
-        [
-          'git', '-C', request.clonePath, '-c', 'core.hooksPath=/dev/null',
-          'ls-remote', '--exit-code', 'origin', ref,
-        ],
+        pinnedRemoteGitArgv(request.clonePath, 'ls-remote', ['--exit-code', 'origin', ref]),
         { timeoutMs: GIT_FETCH_TIMEOUT_MS },
       );
       if (run.exitCode === null || run.error !== undefined) {
@@ -2795,9 +2800,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
     }
 
-    // 5. Remove: exactly these five argv entries, no flags at all.
+    // 5. Remove: the clone pins, and no flags on `worktree remove` itself.
     const removeRun = await executor.run(
-      ['git', '-C', repositoryRoot, 'worktree', 'remove', worktreePath],
+      pinnedLocalGitArgv(repositoryRoot, ['worktree', 'remove', worktreePath]),
       { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
     );
     if (removeRun.exitCode === null || removeRun.error !== undefined) {
@@ -3241,17 +3246,12 @@ export class WorkspaceAdapter implements WorkspacePort {
     const statusRun = hardened
       ? await runRemovalGitRead(executor, worktreePath, ['status', '--porcelain', '--untracked-files=all'])
       : await executor.run(
-          [
-            'git',
+          pinnedLocalGitArgv(worktreePath, [
             '--no-optional-locks',
-            '-c',
-            'core.fsmonitor=false',
-            '-C',
-            worktreePath,
             'status',
             '--porcelain',
             '--untracked-files=all',
-          ],
+          ]),
           { timeoutMs: GIT_TIMEOUT_MS },
         );
     if (statusRun.exitCode === null || statusRun.error !== undefined) {
@@ -3270,7 +3270,7 @@ export class WorkspaceAdapter implements WorkspacePort {
   ): Promise<{ outcome: 'read'; operations: string[] } | { outcome: 'unknown'; reason: string }> {
     const gitDirRun = hardened
       ? await runRemovalGitRead(executor, worktreePath, ['rev-parse', '--git-dir'])
-      : await executor.run(['git', '-C', worktreePath, 'rev-parse', '--git-dir'], {
+      : await executor.run(pinnedLocalGitArgv(worktreePath, ['rev-parse', '--git-dir']), {
           timeoutMs: GIT_TIMEOUT_MS,
         });
     if (gitDirRun.exitCode === null || gitDirRun.error !== undefined) {
@@ -3437,14 +3437,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       executor.run(
         // --abbrev-ref applies to every later argument, so the commit is asked for before it:
         // stdout is the toplevel, the full HEAD commit, then the branch name.
-        ['git', '-C', worktreePath, 'rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD'],
+        pinnedLocalGitArgv(worktreePath, ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD']),
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
       executor.run(
-        ['git', '-C', worktreePath, 'status', '--porcelain', '--untracked-files=all'],
+        pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all']),
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
-      executor.run(['git', '-C', clonePath, 'worktree', 'list', '--porcelain'], {
+      executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']), {
         timeoutMs: GIT_TIMEOUT_MS,
       }),
     ]);

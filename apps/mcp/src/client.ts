@@ -178,6 +178,7 @@ export function createFleetApiClient(config: {
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: controller.signal,
+        redirect: "error",
       });
       const declaredLength = Number(response.headers.get("content-length"));
       if (
