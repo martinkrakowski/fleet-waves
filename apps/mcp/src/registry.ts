@@ -17,7 +17,11 @@ import {
   type McpResourceResult,
   type McpToolResult,
 } from "./envelope.js";
-import { createToolRateLimiter, rateLimitedResult } from "./rate-limit.js";
+import {
+  createToolRateLimiter,
+  RATE_LIMITED_CODE,
+  rateLimitedResult,
+} from "./rate-limit.js";
 import {
   DRY_RUN_DEFAULT,
   digestMatches,
@@ -960,6 +964,21 @@ export function buildRegistry(
         return tool.handler(input);
       },
     })),
-    resources,
+    resources: resources.map((resource) => ({
+      ...resource,
+      handler: async (): Promise<McpResourceResult> => {
+        if (!limiter.allow(resource.uri, "read")) {
+          return toResourceResult(
+            {
+              ok: false,
+              code: RATE_LIMITED_CODE,
+              message: `Resource ${resource.name} is over its rate limit.`,
+            },
+            resource.uri,
+          );
+        }
+        return resource.handler();
+      },
+    })),
   };
 }

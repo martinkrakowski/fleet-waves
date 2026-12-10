@@ -149,6 +149,25 @@ export type SetIntervalFn = (
   timeoutMs: number,
 ) => LifecycleTimer;
 export type ClearIntervalFn = (timer: LifecycleTimer) => void;
+export type SetTimeoutFn = (
+  handler: () => void,
+  timeoutMs: number,
+) => LifecycleTimer;
+export type ClearTimeoutFn = (timer: LifecycleTimer) => void;
+export type RandomFn = () => number;
+
+export type OrchestratorLifecycleStatus =
+  | "idle"
+  | "registering"
+  | "registered"
+  | "retrying"
+  | "forbidden"
+  | "inactive"
+  | "retired";
+
+export const REGISTRATION_BACKOFF_BASE_MS = 1_000;
+export const REGISTRATION_BACKOFF_MULTIPLIER = 2;
+export const REGISTRATION_BACKOFF_CAP_MS = 60_000;
 
 export interface OrchestratorLifecycleDependencies {
   readonly client: FleetApiClient;
@@ -156,6 +175,9 @@ export interface OrchestratorLifecycleDependencies {
   readonly orchestratorId?: string;
   readonly setIntervalFn?: SetIntervalFn;
   readonly clearIntervalFn?: ClearIntervalFn;
+  readonly setTimeoutFn?: SetTimeoutFn;
+  readonly clearTimeoutFn?: ClearTimeoutFn;
+  readonly randomFn?: RandomFn;
 }
 
 export interface OrchestratorLifecycle {
@@ -163,6 +185,7 @@ export interface OrchestratorLifecycle {
   start(): Promise<StartLifecycleResult>;
   heartbeatTick(): Promise<HeartbeatTickResult>;
   stop(): Promise<void>;
+  status(): OrchestratorLifecycleStatus;
 }
 
 const REGISTER_PATH = "/v1/orchestrators";
@@ -175,18 +198,15 @@ function envelopeOutcome(result: ApiClientResult): string | null {
   return typeof outcome === "string" ? outcome : null;
 }
 
-const INACTIVE_ENVELOPE_CODES: ReadonlySet<string> = new Set([
-  "NOT_FOUND",
-  "FORBIDDEN",
-  "REFUSED",
-]);
-
 /**
  * Build the lifecycle carrier. `start()` registers the session with the exact
  * closed six-key body; a registered session heartbeats every 30 s with an
- * in-flight guard so slow responses never stack; `stop()` retires at most
- * once and never throws. Nothing here keeps the process alive: the timer is
- * unref'd when the runtime supports it.
+ * in-flight guard so slow responses never stack; a failed registration is
+ * retried with bounded, jittered exponential backoff through a single-flight
+ * guard; a heartbeat that finds the session unknown registers it again;
+ * `stop()` cancels every timer and retires at most once and never throws.
+ * Nothing here keeps the process alive: timers are unref'd when the runtime
+ * supports it.
  */
 export function createOrchestratorLifecycle(
   deps: OrchestratorLifecycleDependencies,
@@ -203,14 +223,39 @@ export function createOrchestratorLifecycle(
     ((timer) => {
       clearInterval(timer as ReturnType<typeof setInterval>);
     });
+  const setTimeoutFn: SetTimeoutFn =
+    deps.setTimeoutFn ??
+    ((handler, timeoutMs) => {
+      const timer = setTimeout(handler, timeoutMs);
+      timer.unref?.();
+      return timer;
+    });
+  const clearTimeoutFn: ClearTimeoutFn =
+    deps.clearTimeoutFn ??
+    ((timer) => {
+      clearTimeout(timer as ReturnType<typeof setTimeout>);
+    });
+  const randomFn: RandomFn = deps.randomFn ?? Math.random;
 
   let registered = false;
   let retired = false;
   let stopRequested = false;
+  let lifecycleStatus: OrchestratorLifecycleStatus = "idle";
   let timer: LifecycleTimer | null = null;
+  let retryTimer: LifecycleTimer | null = null;
+  let retryAttempt = 0;
   let inFlight = false;
+  let registerInFlight: Promise<StartLifecycleResult> | null = null;
   let registerPromise: Promise<StartLifecycleResult> | null = null;
+  let retirePromise: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
+
+  function setStatus(next: OrchestratorLifecycleStatus): void {
+    // A forbidden session stays forbidden, including after stop().
+    if (lifecycleStatus !== "forbidden") {
+      lifecycleStatus = next;
+    }
+  }
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -219,7 +264,22 @@ export function createOrchestratorLifecycle(
     }
   }
 
+  function clearRetryTimer(): void {
+    if (retryTimer !== null) {
+      clearTimeoutFn(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function clearAllTimers(): void {
+    clearTimer();
+    clearRetryTimer();
+  }
+
   function retireOnce(): Promise<void> {
+    if (retirePromise !== null) {
+      return retirePromise;
+    }
     if (retired || !registered) {
       // Not registered (yet): nothing to retire. If registration is still
       // pending, the `stopRequested` branch in register() retires it when it
@@ -227,15 +287,52 @@ export function createOrchestratorLifecycle(
       return Promise.resolve();
     }
     retired = true;
-    return deps.client
+    retirePromise = deps.client
       .post(`/v1/orchestrators/${encodeURIComponent(orchestratorId)}/retire`, {})
       .then(
         () => undefined,
         () => undefined,
       );
+    return retirePromise;
   }
 
-  async function register(): Promise<StartLifecycleResult> {
+  function nextBackoffDelay(): number {
+    const raw = Math.min(
+      REGISTRATION_BACKOFF_CAP_MS,
+      REGISTRATION_BACKOFF_BASE_MS *
+        REGISTRATION_BACKOFF_MULTIPLIER ** retryAttempt,
+    );
+    retryAttempt += 1;
+    return Math.round(raw * (0.5 + 0.5 * randomFn()));
+  }
+
+  function scheduleRetry(): void {
+    if (stopRequested || lifecycleStatus === "forbidden") {
+      return;
+    }
+    clearRetryTimer();
+    setStatus("retrying");
+    retryTimer = setTimeoutFn(() => {
+      retryTimer = null;
+      void register();
+    }, nextBackoffDelay());
+  }
+
+  function register(): Promise<StartLifecycleResult> {
+    if (registerInFlight !== null) {
+      return registerInFlight;
+    }
+    const attempt = performRegistration().finally(() => {
+      if (registerInFlight === attempt) {
+        registerInFlight = null;
+      }
+    });
+    registerInFlight = attempt;
+    return attempt;
+  }
+
+  async function performRegistration(): Promise<StartLifecycleResult> {
+    setStatus("registering");
     // The registration body is closed: exactly these six keys, never scopes,
     // status or times.
     let response: ApiClientResult;
@@ -251,6 +348,7 @@ export function createOrchestratorLifecycle(
     } catch (error) {
       // A thrown or rejected client.post() must never reject start(): the
       // stdio server stays up and serving regardless of registration.
+      scheduleRetry();
       return {
         status: "failed",
         reason: error instanceof Error ? error.message : "registration threw",
@@ -259,27 +357,42 @@ export function createOrchestratorLifecycle(
     if (!("result" in response)) {
       const code = response.code;
       if (code === "not-configured") {
+        setStatus(stopRequested ? "retired" : "inactive");
         return { status: "skipped", reason: "not-configured" };
       }
-      if (code === "REFUSED" || code === "FORBIDDEN") {
+      if (code === "FORBIDDEN") {
+        clearAllTimers();
+        registered = false;
+        lifecycleStatus = "forbidden";
         return { status: "refused", reason: response.message };
       }
+      if (code === "REFUSED") {
+        setStatus(stopRequested ? "retired" : "inactive");
+        return { status: "refused", reason: response.message };
+      }
+      scheduleRetry();
       return { status: "failed", reason: response.message };
     }
     if (response.result !== null && envelopeOutcome(response) === "registered") {
       registered = true;
+      retryAttempt = 0;
+      clearRetryTimer();
       if (stopRequested) {
         // Shutdown fired while registration was still pending: the session
         // exists server-side, so retire it instead of starting a heartbeat.
+        setStatus("retired");
         void retireOnce();
         return { status: "registered" };
       }
+      clearTimer();
       timer = setIntervalFn(() => {
         void heartbeatTick();
       }, HEARTBEAT_INTERVAL_MS);
       timer.unref?.();
+      setStatus("registered");
       return { status: "registered" };
     }
+    scheduleRetry();
     return { status: "failed", reason: "unexpected registration response" };
   }
 
@@ -301,10 +414,29 @@ export function createOrchestratorLifecycle(
         return { status: "renewed" };
       }
       if (!("result" in response)) {
-        if (INACTIVE_ENVELOPE_CODES.has(response.code)) {
+        if (response.code === "NOT_FOUND") {
           clearTimer();
           registered = false;
-          return { status: "inactive", reason: response.code };
+          setStatus("inactive");
+          if (!stopRequested) {
+            // The server no longer knows this session (for example after an
+            // API restart): register again right away; failures back off.
+            retryAttempt = 0;
+            void register();
+          }
+          return { status: "inactive", reason: "NOT_FOUND" };
+        }
+        if (response.code === "FORBIDDEN") {
+          clearAllTimers();
+          registered = false;
+          lifecycleStatus = "forbidden";
+          return { status: "inactive", reason: "FORBIDDEN" };
+        }
+        if (response.code === "REFUSED") {
+          clearTimer();
+          registered = false;
+          setStatus("inactive");
+          return { status: "inactive", reason: "REFUSED" };
         }
         // transport-error, timeout: keep the timer for the next 30 s tick.
         return { status: "failed", reason: response.message };
@@ -313,6 +445,7 @@ export function createOrchestratorLifecycle(
       // foreign session never keeps beating.
       clearTimer();
       registered = false;
+      setStatus("inactive");
       return { status: "inactive", reason: "unexpected-heartbeat-response" };
     } catch {
       // Never let the timer produce an unhandled rejection.
@@ -322,18 +455,25 @@ export function createOrchestratorLifecycle(
     }
   }
 
-  function doStop(): Promise<void> {
+  async function doStop(): Promise<void> {
     stopRequested = true;
-    clearTimer();
-    if (registerPromise === null) {
-      return retireOnce();
+    clearAllTimers();
+    setStatus("retired");
+    // A registration still in flight (first attempt, retry or
+    // re-registration) is awaited so a session that registers after shutdown
+    // began is still retired exactly once.
+    while (registerInFlight !== null) {
+      const pending: Promise<StartLifecycleResult> = registerInFlight;
+      await pending.then(
+        () => undefined,
+        () => undefined,
+      );
+      if (registerInFlight === pending) {
+        break;
+      }
     }
-    // Registration is still pending: wait for it to settle so a session that
-    // registers after shutdown began is still retired exactly once.
-    return registerPromise.then(
-      () => retireOnce(),
-      () => retireOnce(),
-    );
+    clearAllTimers();
+    await retireOnce();
   }
 
   return {
@@ -350,6 +490,9 @@ export function createOrchestratorLifecycle(
         stopPromise = doStop().catch(() => undefined);
       }
       return stopPromise;
+    },
+    status(): OrchestratorLifecycleStatus {
+      return lifecycleStatus;
     },
   };
 }
