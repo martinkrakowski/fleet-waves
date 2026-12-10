@@ -37,6 +37,7 @@ import {
   open as fsOpen,
   readdir as fsReaddir,
   rm as fsRm,
+  writeFile as fsWriteFile,
   type FileHandle,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -132,6 +133,11 @@ export interface ConductorCliOptions {
   ) => ConductorDriver;
   /** Test seam for the dry-run's scratch copy (production uses fs.promises.copyFile). */
   readonly copyFile?: (source: string, destination: string) => Promise<void>;
+  /**
+   * Test seam for the dry-run's `journal/` copy, awaited after an entry is opened and inspected and
+   * before it is read; a throw refuses the dry-run.
+   */
+  readonly beforeJournalEntryCopy?: (name: string) => Promise<void>;
   /**
    * Test seam for the driver's runner tunnel (KF-35); production uses the
    * runtime's `RunnerTunnelAdapter`.
@@ -2285,19 +2291,18 @@ function isEnoent(error: unknown): boolean {
  * `journal/`, a symlink or non-regular entry inside it, or any read, create or copy error other than
  * ENOENT.
  *
- * The `Dirent` listing and the `lstat` are only a pre-filter: `copyFile`
- * resolves its source path when it runs, so every source is re-verified
- * through a file descriptor at copy time. `journal/` is opened with
- * `O_NOFOLLOW|O_DIRECTORY` and each entry with `O_NOFOLLOW`, `fstat` on the
- * opened descriptor confirms the kind of the file actually opened, and the
- * descriptor-bound directory identity is re-checked after the last copy — a
- * path swapped for a symlink (or another directory) between the inspection
- * and a copy is refused instead of followed.
+ * The `Dirent` listing and the `lstat` are only a pre-filter. `journal/` is
+ * opened with `O_NOFOLLOW|O_DIRECTORY` and each entry with `O_NOFOLLOW`,
+ * `fstat` on the opened descriptor confirms the kind of the file actually
+ * opened, and the scratch copy is written from that same descriptor, never by
+ * path. The descriptor-bound directory identity is re-checked after the last
+ * copy, so a path swapped for a symlink (or another directory) between the
+ * inspection and a copy is refused instead of followed.
  */
 async function copyDryRunJournalDirectory(
   stateDir: string,
   scratch: string,
-  copyFile: (source: string, destination: string) => Promise<void>,
+  beforeEntryCopy: ((name: string) => Promise<void>) | undefined,
 ): Promise<boolean> {
   const source = join(stateDir, 'journal');
   let entries: Dirent[];
@@ -2318,7 +2323,10 @@ async function copyDryRunJournalDirectory(
     // `O_NOFOLLOW` refuses a symlinked `journal/` (ELOOP) and `O_DIRECTORY` a
     // regular file there (ENOTDIR); only a missing `journal/` (ENOENT) is the
     // legacy state directory that copies nothing.
-    directory = await fsOpen(source, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+    directory = await fsOpen(
+      source,
+      fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+    );
   } catch (error: unknown) {
     return isEnoent(error);
   }
@@ -2337,7 +2345,7 @@ async function copyDryRunJournalDirectory(
       let file: FileHandle;
       try {
         // `O_NOFOLLOW` refuses an entry swapped for a symlink after the
-        // listing (ELOOP) instead of letting `copyFile` follow it.
+        // listing (ELOOP) instead of following it.
         file = await fsOpen(join(source, entry.name), fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
       } catch (error: unknown) {
         if (!isEnoent(error)) {
@@ -2347,16 +2355,15 @@ async function copyDryRunJournalDirectory(
       }
       try {
         // `fstat` reads the descriptor, not the path: the kind confirmed here
-        // is the kind of the file `copyFile` is about to open again.
+        // is the kind of the file the bytes are read from.
         const fileStat = await file.stat();
         if (!fileStat.isFile()) {
           return false;
         }
-        await copyFile(join(source, entry.name), join(scratch, 'journal', entry.name));
-      } catch (error: unknown) {
-        if (!isEnoent(error)) {
-          return false;
-        }
+        await beforeEntryCopy?.(entry.name);
+        await fsWriteFile(join(scratch, 'journal', entry.name), await file.readFile(), { flag: 'wx' });
+      } catch {
+        return false;
       } finally {
         await file.close().catch(() => undefined);
       }
@@ -2366,7 +2373,10 @@ async function copyDryRunJournalDirectory(
     // the descriptor-bound identity of a fresh `O_NOFOLLOW|O_DIRECTORY` open.
     let recheck: FileHandle;
     try {
-      recheck = await fsOpen(source, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+      recheck = await fsOpen(
+        source,
+        fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+      );
     } catch {
       return false;
     }
@@ -2561,7 +2571,7 @@ async function dryRunCommand(
           return 1;
         }
       }
-      if (!(await copyDryRunJournalDirectory(options.stateDir, scratch, copyFile))) {
+      if (!(await copyDryRunJournalDirectory(options.stateDir, scratch, options.beforeJournalEntryCopy))) {
         io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
         return 1;
       }

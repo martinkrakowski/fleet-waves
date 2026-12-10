@@ -5,13 +5,11 @@
  */
 
 import { createHash } from 'node:crypto';
-import { promises as fs, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { promises as fs, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-import { copyFile as fsCopyFile } from 'node:fs/promises';
 
 import { migrateJournalToSegments } from '@fleet/work-execution';
 
@@ -45,8 +43,16 @@ function captureIo(): CliIo & { readonly outLines: string[]; readonly errLines: 
 async function runDryRun(
   runtime: FleetCliRuntime,
   cliOptions: Omit<ConductorCliOptions, 'now'>,
+  onStdout?: () => void,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const io = captureIo();
+  const captured = captureIo();
+  const io: CliIo = {
+    stdout: (text: string) => {
+      onStdout?.();
+      captured.stdout(text);
+    },
+    stderr: captured.stderr,
+  };
   const code = await runCli(
     ['conductor', 'run', '--dry-run', '--once'],
     io,
@@ -59,7 +65,7 @@ async function runDryRun(
     undefined,
     { now: () => NOW, ...cliOptions },
   );
-  return { code, stdout: io.outLines.join(''), stderr: io.errLines.join('') };
+  return { code, stdout: captured.outLines.join(''), stderr: captured.errLines.join('') };
 }
 
 const ENTRY = (id: string) => ({
@@ -100,6 +106,16 @@ async function hashTree(root: string): Promise<Map<string, string>> {
   return hashes;
 }
 
+/** Content hash of every file directly inside a journal directory, by name. */
+function journalFiles(directory: string): Map<string, string> {
+  return new Map(
+    readdirSync(directory).map((name) => [
+      name,
+      createHash('sha256').update(readFileSync(path.join(directory, name))).digest('hex'),
+    ]),
+  );
+}
+
 /** Scratch directories of the dry-run currently present under the (private) temp directory. */
 function dryRunScratchDirs(): string[] {
   return readdirSync(tmpdir()).filter((name) => name.startsWith('fleet-v2-conductor-dry-run-'));
@@ -128,22 +144,22 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     await seedSegmentedJournal(dir);
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
     const before = await hashTree(dir);
+    const expected = journalFiles(path.join(dir, 'journal'));
     const scratchBefore = dryRunScratchDirs();
-    const copied: string[] = [];
-    const result = await runDryRun(runtime, {
-      stateDir: dir,
-      sleep: async () => undefined,
-      copyFile: async (source, destination) => {
-        copied.push(destination);
-        await fsCopyFile(source, destination);
-      },
+    let scratchJournal = new Map<string, string>();
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined }, () => {
+      const [scratch] = dryRunScratchDirs();
+      scratchJournal = journalFiles(path.join(tmpdir(), scratch!, 'journal'));
     });
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
-    for (const name of ['MANIFEST.json', 'sealed-1.jsonl', 'sealed-1.idx.json', 'active-1.jsonl']) {
-      expect(copied.some((destination) => destination.endsWith(path.join('journal', name)))).toBe(true);
-    }
-    expect(copied.some((destination) => path.basename(destination) === 'journal.json')).toBe(true);
+    expect([...expected.keys()].sort()).toEqual([
+      'MANIFEST.json',
+      'active-1.jsonl',
+      'sealed-1.idx.json',
+      'sealed-1.jsonl',
+    ]);
+    expect(scratchJournal).toEqual(expected);
     expect(await hashTree(dir)).toEqual(before);
     expect(dryRunScratchDirs()).toEqual(scratchBefore);
   });
@@ -151,18 +167,14 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
   it('exits 0 on a legacy state directory without journal/, copying no journal directory', async () => {
     await fs.writeFile(path.join(dir, 'journal.json'), `${JSON.stringify([ENTRY('e1')])}\n`, 'utf8');
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
-    const copied: string[] = [];
-    const result = await runDryRun(runtime, {
-      stateDir: dir,
-      sleep: async () => undefined,
-      copyFile: async (source, destination) => {
-        copied.push(destination);
-        await fsCopyFile(source, destination);
-      },
+    let scratchEntries: string[] = [];
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined }, () => {
+      const [scratch] = dryRunScratchDirs();
+      scratchEntries = readdirSync(path.join(tmpdir(), scratch!));
     });
     expect(result.code).toBe(0);
-    expect(copied.some((destination) => path.basename(destination) === 'journal.json')).toBe(true);
-    expect(copied.filter((destination) => path.basename(path.dirname(destination)) === 'journal')).toEqual([]);
+    expect(scratchEntries).toContain('journal.json');
+    expect(scratchEntries).not.toContain('journal');
   });
 
   it('refuses a symlinked journal/ with exit 1, a fixed message naming no path, and no scratch directory left', async () => {
@@ -221,15 +233,12 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     const result = await runDryRun(runtime, {
       stateDir: dir,
       sleep: async () => undefined,
-      copyFile: async (source, destination) => {
-        if (path.basename(path.dirname(destination)) === 'journal') {
-          const next = names[names.indexOf(path.basename(source)) + 1];
-          if (next !== undefined) {
-            await fs.rm(path.join(journalDir, next));
-            await fs.symlink(outside, path.join(journalDir, next));
-          }
+      beforeJournalEntryCopy: async (name) => {
+        const next = names[names.indexOf(name) + 1];
+        if (next !== undefined) {
+          await fs.rm(path.join(journalDir, next));
+          await fs.symlink(outside, path.join(journalDir, next));
         }
-        await fsCopyFile(source, destination);
       },
     });
     expect(result.code).toBe(1);
@@ -250,13 +259,12 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     const result = await runDryRun(runtime, {
       stateDir: dir,
       sleep: async () => undefined,
-      copyFile: async (source, destination) => {
-        if (!swapped && path.basename(path.dirname(destination)) === 'journal') {
+      beforeJournalEntryCopy: async () => {
+        if (!swapped) {
           swapped = true;
           await fs.rm(journalDir, { recursive: true });
           await fs.symlink(outside, journalDir);
         }
-        await fsCopyFile(source, destination);
       },
     });
     expect(swapped).toBe(true);
@@ -273,16 +281,69 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     const result = await runDryRun(runtime, {
       stateDir: dir,
       sleep: async () => undefined,
-      copyFile: async (source, destination) => {
-        if (path.basename(path.dirname(destination)) === 'journal') {
-          throw Object.assign(new Error('example journal copy failure'), { code: 'EACCES' });
-        }
-        await fsCopyFile(source, destination);
+      beforeJournalEntryCopy: async () => {
+        throw Object.assign(new Error('example journal copy failure'), { code: 'ENOENT' });
       },
     });
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('conductor run --dry-run could not copy the state stores');
     expect(result.stderr).not.toContain(dir);
     expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('refuses a journal/ replaced by a symlink to the same directory during the copy, with exit 1', async () => {
+    await seedSegmentedJournal(dir);
+    const journalDir = path.join(dir, 'journal');
+    const moved = path.join(privateTmp, 'moved-journal');
+    let swapped = false;
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+    const result = await runDryRun(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+      beforeJournalEntryCopy: async () => {
+        if (!swapped) {
+          swapped = true;
+          await fs.rename(journalDir, moved);
+          await fs.symlink(moved, journalDir);
+        }
+      },
+    });
+    expect(swapped).toBe(true);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('conductor run --dry-run could not copy the state stores');
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('copies the bytes of the opened entry when its path is replaced after inspection', async () => {
+    await seedSegmentedJournal(dir);
+    const journalDir = path.join(dir, 'journal');
+    const original = journalFiles(journalDir);
+    const replacement = path.join(privateTmp, 'replacement');
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    let replaced: string | null = null;
+    let copiedHash: string | undefined;
+    const result = await runDryRun(
+      runtime,
+      {
+        stateDir: dir,
+        sleep: async () => undefined,
+        beforeJournalEntryCopy: async (name) => {
+          if (replaced === null) {
+            replaced = name;
+            await fs.writeFile(replacement, 'different bytes\n', 'utf8');
+            await fs.rename(replacement, path.join(journalDir, name));
+          }
+        },
+      },
+      () => {
+        const [scratch] = dryRunScratchDirs();
+        copiedHash = journalFiles(path.join(tmpdir(), scratch!, 'journal')).get(replaced!);
+      },
+    );
+    expect(result.code).toBe(0);
+    expect(replaced).not.toBeNull();
+    expect(journalFiles(journalDir).get(replaced!)).not.toBe(original.get(replaced!));
+    expect(copiedHash).toBe(original.get(replaced!));
   });
 });
