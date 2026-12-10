@@ -717,6 +717,7 @@ function readStoredGateOutcome(
   // an earlier run's stored outcome.
   const matching = entries.filter(
     (entry) =>
+      typeof entry.id === 'string' &&
       entry.attemptId === attemptId &&
       entry.action === 'accept' &&
       (entry.id.startsWith(prefix) ||
@@ -954,6 +955,9 @@ async function validateReviewerEligibility(
 
 /** The pending reason when a gate job record could not be written; the next pass retries. */
 const GATE_RECORD_NOT_WRITTEN_REASON = 'gate job record could not be written to the journal (the job is not running, or will be re-polled); head ';
+
+/** The failed pass at which an unwritable job record stops answering `pending`. */
+export const GATE_RECORD_FAILURE_LIMIT = 5;
 
 export class RequestAttemptAcceptanceUseCase
   implements RequestAttemptAcceptancePort, EvaluateAttemptGatePort
@@ -1480,7 +1484,7 @@ export class RequestAttemptAcceptanceUseCase
           records.push({ ref: job.jobRef, detail });
         }
         if (recordFailed) {
-          return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+          return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
         }
         const nowMs = deps.nowMs ?? (() => performance.now());
         let lastMs = nowMs();
@@ -1493,7 +1497,7 @@ export class RequestAttemptAcceptanceUseCase
           const remainingMs = GATE_JOB_RECORD_APPEND_BUDGET_MS - elapsedMs;
           if (remainingMs <= 0) {
             // The whole batch shares one budget inside the conductor lease: stop; the next pass re-polls.
-            return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+            return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
           }
           try {
             await journal.appendJournalEntry({
@@ -1512,7 +1516,7 @@ export class RequestAttemptAcceptanceUseCase
             // lock timeout) is not success, and must not end the pass for every run: this gate stays
             // pending, the remaining records are not appended, and the next pass re-polls.
             if (!(error instanceof DuplicateJournalEntryError)) {
-              return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
+              return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
             }
           }
         }
@@ -1647,6 +1651,73 @@ export class RequestAttemptAcceptanceUseCase
         finishInFlight?.();
       }
     }
+  }
+
+  /**
+   * The answer to a pass whose gate job record could not be journalled. Each
+   * such pass leaves a `recfail:<count>:<ordinal>` entry under the run's
+   * prefix, counted since the last journalled job record or limit marker, so
+   * the count survives a restart. The pass that reaches the limit answers
+   * `unknown` with `recordsUnwritable` instead of `pending`.
+   */
+  private async recordNotWritten(
+    journal: Pick<ExecutionJournalPort, 'appendJournalEntry' | 'listJournalEntriesForAttempt'>,
+    attempt: AttemptRecord,
+    candidateHeadSha: string,
+    gateRun: number,
+  ): Promise<GateVerdict> {
+    const prefix = gateRunPrefix(attempt.id, candidateHeadSha, gateRun);
+    let entries: readonly ActionJournalEntryRecord[] = [];
+    try {
+      entries = await journal.listJournalEntriesForAttempt(attempt.id);
+    } catch {
+      // An unreadable journal counts as no earlier failure.
+    }
+    const failurePrefix = prefix + 'recfail:';
+    const markerPrefix = failurePrefix + String(GATE_RECORD_FAILURE_LIMIT) + ':';
+    const taken = new Set<string>();
+    let count = 0;
+    for (const entry of entries) {
+      if (typeof entry.id !== 'string') {
+        continue;
+      }
+      if (entry.id.startsWith(failurePrefix)) {
+        taken.add(entry.id);
+        count += 1;
+      }
+      if (entry.id.startsWith(prefix + 'job:') || entry.id.startsWith(markerPrefix)) {
+        count = 0;
+      }
+    }
+    const atLimit = count >= GATE_RECORD_FAILURE_LIMIT - 1;
+    const stem = atLimit ? markerPrefix : failurePrefix + String(count + 1) + ':';
+    let ordinal = 1;
+    while (taken.has(stem + String(ordinal))) {
+      ordinal += 1;
+    }
+    try {
+      await journal.appendJournalEntry({
+        id: stem + String(ordinal),
+        attemptId: attempt.id,
+        workOrderId: attempt.workOrderId,
+        action: 'accept',
+        baseCommit: attempt.baseCommit,
+        recordedAtIso: this.deps?.now?.() ?? new Date().toISOString(),
+        sessionId: attempt.sessionId,
+        status: 'ambiguous',
+        detail: 'record-not-written',
+      }, { lockTimeoutMs: 2_000 });
+    } catch {
+      // Best effort: an entry that is not written does not advance the count.
+    }
+    if (atLimit) {
+      return {
+        verdict: 'unknown',
+        reason: 'Unknown: gate job records could not be journalled after repeated attempts; head ' + candidateHeadSha,
+        recordsUnwritable: true,
+      };
+    }
+    return { verdict: 'pending', reason: GATE_RECORD_NOT_WRITTEN_REASON + candidateHeadSha };
   }
 
   private async readAfterCollision(

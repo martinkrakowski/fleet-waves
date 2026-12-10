@@ -50,6 +50,11 @@ export type EvaluateAttemptGateResult =
        */
       readonly congested?: true;
       /**
+       * Set when the gate's job records could not be journalled on repeated
+       * passes, so the jobs cannot be tracked.
+       */
+      readonly recordsUnwritable?: true;
+      /**
        * GC2: set when an explicit gate run was refused before anything ran
        * (nothing journalled). `failures-exhausted`: two stored runs already
        * failed; `prior-run-ineligible`: the stored predecessor grants no run.
