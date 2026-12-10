@@ -225,8 +225,8 @@ describe('main bounds process exit', () => {
       ['work-order', 'no-such-subcommand'],
     );
     expect(result.code).toBe(2);
-    expect(result.elapsedMs).toBeLessThan(20_000);
-  });
+    expect(result.elapsedMs).toBeLessThan(5_000);
+  }, 30_000);
 
   it('main exits with code 1 on rejection even with an open timer', async () => {
     const result = await runFixture(
@@ -235,8 +235,8 @@ describe('main bounds process exit', () => {
     );
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('error: boom');
-    expect(result.elapsedMs).toBeLessThan(20_000);
-  });
+    expect(result.elapsedMs).toBeLessThan(5_000);
+  }, 30_000);
 
   it('main flushes a large stdout before the bounded exit', async () => {
     const lines = 60_000;
@@ -252,8 +252,8 @@ main(async () => {
     const out = result.stdout.split('\n');
     expect(out[out.length - 2]).toBe(`line-${lines - 1}`);
     expect(out.length).toBe(lines + 1);
-    expect(result.elapsedMs).toBeLessThan(20_000);
-  });
+    expect(result.elapsedMs).toBeLessThan(5_000);
+  }, 30_000);
 
   it('main leaves a non-generic group to end on its own', async () => {
     const result = await runFixture(
@@ -262,7 +262,21 @@ main(async () => {
     );
     expect(result.code).toBe(0);
     expect(result.elapsedMs).toBeGreaterThanOrEqual(1_300);
-  });
+  }, 30_000);
+
+  it.each([
+    ['conductor', 'status'],
+    ['sentinel', 'invariants'],
+    ['knowledge', 'capture-notes'],
+    ['attempt', 'collect'],
+  ])('main does not arm the bounded exit for %s %s', async (group, sub) => {
+    const result = await runFixture(
+      "setTimeout(() => {}, 1_500);\nmain(async () => 0);",
+      [group, sub],
+    );
+    expect(result.code).toBe(0);
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(1_300);
+  }, 30_000);
 });
 
 function pathToFileUrl(path: string): string {

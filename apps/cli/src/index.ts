@@ -1480,6 +1480,30 @@ export async function runCli(
   }
 }
 
+/**
+ * Commands that must never arm the bounded exit, as `group subcommand` pairs.
+ * Both reach `CaptureCompletedAttemptNotesUseCase`, which starts claim triage
+ * (a network call, then flag writes) un-awaited after the result is returned;
+ * ending the process early would drop those flag writes.
+ */
+export const EXIT_UNBOUNDED_COMMANDS: readonly string[] = [
+  'knowledge capture-notes',
+  'attempt collect',
+];
+
+/** The group and subcommand tokens, skipping the `--state-dir` option and its value. */
+function commandTokensOf(argv: readonly string[]): readonly string[] {
+  const tokens: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === '--state-dir') {
+      index += 1;
+    } else if (!argv[index].startsWith('--state-dir=')) {
+      tokens.push(argv[index]);
+    }
+  }
+  return tokens;
+}
+
 /** How long a settled command may linger before the process is ended. */
 export const EXIT_FORCE_DELAY_MS = 50;
 
@@ -1492,7 +1516,11 @@ export const EXIT_FORCE_DELAY_MS = 50;
 export function main(run: (argv: readonly string[]) => Promise<number> = runCli): void {
   const argv = process.argv.slice(2);
   const group = groupTokenOf(argv);
-  const bounded = group !== undefined && Object.prototype.hasOwnProperty.call(COMMANDS, group);
+  const tokens = commandTokensOf(argv);
+  const bounded =
+    group !== undefined &&
+    Object.prototype.hasOwnProperty.call(COMMANDS, group) &&
+    !EXIT_UNBOUNDED_COMMANDS.includes(`${tokens[0]} ${tokens[1] ?? ''}`);
   const finish = (code: number): void => {
     process.exitCode = code;
     if (bounded) {
