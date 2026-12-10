@@ -70,7 +70,8 @@ import {
 import type { ProbeRecord } from './WorktreeProbeBatch.helper.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord } from '@fleet/shared';
+import { types } from 'node:util';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord, snapshotPlainData } from '@fleet/shared';
 import type { PlainRecordSchema } from '@fleet/shared';
 import { encodeDiffCheckPath } from '../../domain/lane-diff-check.js';
 import { GATE_RECEIPT_TOOLCHAIN_NAMES, buildGateReceiptKey } from '../../domain/gate-receipt-key.js';
@@ -225,8 +226,21 @@ function ciEnvPrefix(command: GateCommand): readonly string[] {
   return [];
 }
 
+/** The owned and expected lists of one request, copied once when the request is validated. */
+export interface OptionalPathLists {
+  readonly ownedPaths: readonly string[] | undefined;
+  readonly expectedArtifacts: readonly string[] | undefined;
+}
+
+/** A list omitted from the request and an empty list are different identities: an empty owned list refuses every path. */
+function pathListKey(list: readonly string[] | undefined): string {
+  return list === undefined
+    ? 'omitted'
+    : 'list:' + list.map((entry) => String(entry.length) + ':' + entry).join(',');
+}
+
 /** H52: the identity a cached commit/diff pass is valid for. */
-function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
+export function predicateCacheKey(request: EvaluateGatePredicatesRequest, lists: OptionalPathLists): string {
   return createHash('sha256')
     .update(
       [
@@ -237,6 +251,8 @@ function predicateCacheKey(request: EvaluateGatePredicatesRequest): string {
         request.candidateHeadSha,
         request.baseCommit,
         (request.allowedPathPrefixes ?? []).map((prefix) => String(prefix.length) + ':' + prefix).join(','),
+        pathListKey(lists.ownedPaths),
+        pathListKey(lists.expectedArtifacts),
       ].join('\u0000'),
     )
     .digest('hex');
@@ -985,31 +1001,40 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   return { jobRef, host, startedAtIso, deadlineIso, key };
 }
 
-function isUsableRequest(request: unknown): boolean {
+function usableRequestLists(request: unknown): OptionalPathLists | null {
   if (request === null || typeof request !== 'object') {
-    return false;
+    return null;
+  }
+  // A Proxy can hide a key from the own-key probe, so refuse it before any property is read.
+  if (types.isProxy(request)) {
+    return null;
   }
   const worktreePath = stringField(request, 'worktreePath');
   if (worktreePath === undefined || worktreePath.length === 0 || !isAbsolute(worktreePath)) {
-    return false;
+    return null;
   }
   const allowedPathPrefixes = ownDataProperty(request, 'allowedPathPrefixes');
   if (!allowedPathPrefixes.present || !isDenseDataArray(allowedPathPrefixes.value, MAX_ALLOWED_PATH_PREFIXES)) {
-    return false;
+    return null;
   }
   const specField = ownDataProperty(request, 'spec');
   if (!specField.present || specField.value === null || typeof specField.value !== 'object') {
-    return false;
+    return null;
   }
   const commandsField = ownDataProperty(specField.value as object, 'commands');
   if (!commandsField.present || !isDenseDataArray(commandsField.value, MAX_GATE_COMMANDS)) {
-    return false;
+    return null;
   }
   const commands = commandsField.value;
   if (commands.length < 1 || commands.length > MAX_GATE_COMMANDS) {
-    return false;
+    return null;
   }
-  return commands.every((command: unknown) => isUsableCommand(command));
+  const ownedPaths = readOptionalPathList(request, 'ownedPaths');
+  const expectedArtifacts = readOptionalPathList(request, 'expectedArtifacts');
+  if (ownedPaths === null || expectedArtifacts === null) {
+    return null;
+  }
+  return commands.every((command: unknown) => isUsableCommand(command)) ? { ownedPaths, expectedArtifacts } : null;
 }
 
 /** One command of an untrusted spec: an object with a dense, bounded, string argv (no hole, no getter, no array-like). */
@@ -1029,6 +1054,46 @@ function isUsableCommand(command: unknown): boolean {
     (entry: unknown) =>
       typeof entry === 'string' && entry.length <= MAX_GATE_ARG_CHARACTERS && !entry.includes('\0'),
   );
+}
+
+/** Entries an owned or expected list may never carry: prototype-polluting names. */
+const PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * One optional path list of an untrusted request, read once through
+ * `snapshotPlainData`. An absent or `undefined` list is omitted. A getter or
+ * setter, a Proxy, a non-array, an array over the cap or with a hole, and any
+ * entry that is not a non-blank string outside the prototype-polluting names
+ * are `null` (malformed). A reflection that throws is `null` too.
+ */
+function readOptionalPathList(request: object, key: string): readonly string[] | undefined | null {
+  let owned: boolean;
+  try {
+    owned = Object.hasOwn(request, key);
+  } catch {
+    return null;
+  }
+  if (!owned) {
+    return undefined;
+  }
+  // An own key the shared reader will not read (a getter or setter) is malformed, never omitted.
+  const field = ownDataProperty(request, key);
+  if (!field.present) {
+    return null;
+  }
+  if (field.value === undefined) {
+    return undefined;
+  }
+  const snap = snapshotPlainData(field.value, types.isProxy, { maxArrayLength: MAX_ALLOWED_PATH_PREFIXES });
+  if (!snap.ok || !Array.isArray(snap.value)) {
+    return null;
+  }
+  const entries: readonly unknown[] = snap.value;
+  const usable = entries.every(
+    (entry: unknown) =>
+      typeof entry === 'string' && entry.trim() !== '' && !PATH_LIST_FORBIDDEN_ENTRIES.includes(entry),
+  );
+  return usable ? (entries as string[]) : null;
 }
 
 /** The receipt key inputs read once per request: unvalidated, the key builder refuses what is unreadable. */
@@ -1128,7 +1193,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private async evaluateGuarded(
     untrustedRequest: unknown,
   ): Promise<EvaluateGatePredicatesResult> {
-    if (!isUsableRequest(untrustedRequest)) {
+    const lists = usableRequestLists(untrustedRequest);
+    if (lists === null) {
       return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
     }
     // Validation confirmed the shapes the adapter reads; the cast carries no
@@ -1192,7 +1258,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // after one cheap HEAD read confirms the key. The call that could decide (every command started)
     // never reuses, and neither does a failing or unknown result: those are always re-run.
     const mayReuse = early !== undefined && request.spec.commands.length > 0 && !allStarted;
-    const cacheKey = predicateCacheKey(request);
+    const cacheKey = predicateCacheKey(request, lists);
     let commit: GatePredicateResult | undefined;
     let diff: GatePredicateResult | undefined;
     let reused = false;
@@ -1218,7 +1284,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ? commitRun.value
         : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
       if (commit.verdict === 'pass') {
-        const diffRun = await budget.run(() => this.diffPredicate(executor, request));
+        const diffRun = await budget.run(() => this.diffPredicate(executor, request, lists));
         diff = diffRun.ok
           ? diffRun.value
           : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
@@ -1282,7 +1348,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ? freshCommit.value
         : unknownResult('commit', 'commit', 'commit predicate did not complete', 0);
       if (finalCommit.verdict === 'pass') {
-        const freshDiff = await budget.run(() => this.diffPredicate(executor, request));
+        const freshDiff = await budget.run(() => this.diffPredicate(executor, request, lists));
         finalDiff = freshDiff.ok
           ? freshDiff.value
           : unknownResult('diff-check', 'diff-check', 'diff check did not complete', 0);
@@ -2084,6 +2150,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private async diffPredicate(
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
+    lists: OptionalPathLists,
   ): Promise<GatePredicateResult> {
     const started = this.nowMs();
     const laneDiffCheck = this.laneDiffCheckFor(executor);
@@ -2094,6 +2161,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
           worktreePath: request.worktreePath,
           baseCommit: request.baseCommit,
           allowedPathPrefixes: request.allowedPathPrefixes,
+          ...(lists.ownedPaths !== undefined ? { ownedPaths: lists.ownedPaths } : {}),
+          ...(lists.expectedArtifacts !== undefined ? { expectedArtifacts: lists.expectedArtifacts } : {}),
         }),
       );
     } catch {
