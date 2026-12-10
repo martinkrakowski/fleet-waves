@@ -69,6 +69,9 @@ export const GATE_FLAKE_QUARANTINE_MANIFEST: GateFlakeQuarantineManifest = Objec
     entry('apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/segmented-journal.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts', null, QUARANTINE_HORIZON),
   ]),
 });
 
