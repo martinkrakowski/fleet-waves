@@ -4,7 +4,7 @@ import {
   classifyFindingCauses,
   FINDING_CAUSE_CODES,
   MAX_FINDING_CAUSE_COUNT,
-  MAX_FINDING_SUMMARY_LENGTH,
+  MAX_FINDING_CAUSE_SUMMARY_LENGTH,
   type FindingCauseInput,
 } from './finding-causes.js';
 
@@ -120,13 +120,13 @@ describe('classifyFindingCauses', () => {
     const atLimit = Array.from({ length: MAX_FINDING_CAUSE_COUNT }, () => finding());
     expect(classifyFindingCauses(atLimit).ok).toBe(true);
 
-    const longSummary = finding({ summary: 'a'.repeat(MAX_FINDING_SUMMARY_LENGTH + 1) });
+    const longSummary = finding({ summary: 'a'.repeat(MAX_FINDING_CAUSE_SUMMARY_LENGTH + 1) });
     expect(classifyFindingCauses([longSummary])).toEqual({
       ok: false,
       reason: 'budget-exhausted',
     });
 
-    const maxSummary = finding({ summary: 'a'.repeat(MAX_FINDING_SUMMARY_LENGTH) });
+    const maxSummary = finding({ summary: 'a'.repeat(MAX_FINDING_CAUSE_SUMMARY_LENGTH) });
     expect(classifyFindingCauses([maxSummary]).ok).toBe(true);
   });
 });
