@@ -48,6 +48,30 @@ function validBreakGlassInput(): Record<string, unknown> {
   return { ...validMembershipInput(), reasonDigest: digest() };
 }
 
+/** An input whose six event fields are all distinct, so a fixed-output builder cannot match it. */
+function distinctMembershipInput(tag: string): {
+  eventId: string;
+  actor: string;
+  organizationId: string;
+  atIso: string;
+  beforeRevision: string;
+  afterRevision: string;
+} {
+  return {
+    eventId: `evt-${tag}-7f3a`,
+    actor: `ops.${tag}-lead`,
+    organizationId: `org-${tag}-42`,
+    atIso: '2026-03-04T05:06:07Z',
+    beforeRevision: `before-${tag}-11`,
+    afterRevision: `after-${tag}-22`,
+  };
+}
+
+/** A 64-character lowercase-hex digest distinct from {@link digest}, built at runtime. */
+function distinctDigest(): string {
+  return '5c'.repeat(32);
+}
+
 function membershipWith(overrides: Record<string, unknown>): Record<string, unknown> {
   return { ...validMembershipInput(), ...overrides };
 }
@@ -79,13 +103,20 @@ describe('authority event builders', () => {
   });
 
   it('builds a frozen seven-key key-change event with no key-material field', () => {
-    const result = authorityEventForKeyChange(validMembershipInput());
+    const input = distinctMembershipInput('key');
+    const result = authorityEventForKeyChange(input);
     expect(result.ok).toBe(true);
     if (!result.ok) {
       return;
     }
     expect(result.event.kind).toBe('key-change');
     expect(Object.keys(result.event).sort()).toEqual(MEMBERSHIP_KEYS);
+    expect(result.event.eventId).toBe(input.eventId);
+    expect(result.event.actor).toBe(input.actor);
+    expect(result.event.organizationId).toBe(input.organizationId);
+    expect(result.event.atIso).toBe(input.atIso);
+    expect(result.event.beforeRevision).toBe(input.beforeRevision);
+    expect(result.event.afterRevision).toBe(input.afterRevision);
     expect(Object.isFrozen(result.event)).toBe(true);
   });
 
@@ -94,17 +125,24 @@ describe('authority event builders', () => {
       ok: false,
       reason: 'invalid-input',
     });
-    const accepted = authorityEventForBreakGlass(validBreakGlassInput());
+    const input = { ...distinctMembershipInput('access'), reasonDigest: distinctDigest() };
+    const accepted = authorityEventForBreakGlass(input);
     expect(accepted.ok).toBe(true);
     if (!accepted.ok) {
       return;
     }
     expect(accepted.event.kind).toBe('operator-access');
     expect(Object.keys(accepted.event).sort()).toEqual(MEMBERSHIP_KEYS);
+    expect(accepted.event.eventId).toBe(input.eventId);
+    expect(accepted.event.actor).toBe(input.actor);
+    expect(accepted.event.organizationId).toBe(input.organizationId);
+    expect(accepted.event.atIso).toBe(input.atIso);
+    expect(accepted.event.beforeRevision).toBe(input.beforeRevision);
+    expect(accepted.event.afterRevision).toBe(input.afterRevision);
     expect(Object.isFrozen(accepted.event)).toBe(true);
     const serialized = JSON.stringify(accepted);
     expect(serialized).not.toContain('reasonDigest');
-    expect(serialized).not.toContain(digest());
+    expect(serialized).not.toContain(input.reasonDigest);
   });
 
   it('preserves beforeRevision and afterRevision, including null on either side', () => {
