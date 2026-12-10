@@ -13,7 +13,7 @@
  * never logs, no I/O of its own.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 import { isZonedIsoDateTime, readConductorHaltRecord } from '../../domain/conductor-halt.js';
 import type { ConductorHaltState } from '../../domain/conductor-halt.js';
@@ -90,6 +90,13 @@ const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 const MAX_REPOSITORIES = 64;
 const MAX_JOB_FILTER_ITEMS = 64;
 const MAX_JOB_ID_LENGTH = 64;
+/** The largest delay a timer holds; a longer one would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+/** The shortest time the outer deadline leaves a tick, and the allowance past it for closing bookkeeping. */
+const TICK_MIN_RUN_MS = 1_000;
+const TICK_DEADLINE_GRACE_MS = 5_000;
+/** How long one lease release may take before it counts as not released. */
+const LEASE_RELEASE_TIMEOUT_MS = 2_000;
 const MAX_INTERVAL_SECONDS = 3_600;
 const MAX_SETTLE_SECONDS = 600;
 
@@ -727,6 +734,27 @@ function isValidJobFilter(value: unknown): value is readonly string[] | undefine
   return true;
 }
 
+/**
+ * `work`, or `onTimeout()` when it has not settled within `ms`. The timer is
+ * always cleared; `work` is not cancelled, and a later rejection is absorbed.
+ */
+async function withTimeout<T>(work: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(onTimeout()), Math.min(ms, MAX_TIMER_MS));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Own keys that name the prototype chain; a request carrying one is refused. */
+const PROTOTYPE_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+
 /** Validates the whole runtime request; the first failing field names the refusal. */
 function checkTickRequest(raw: unknown): TickRequestCheck {
   if (!isRecord(raw)) {
@@ -734,6 +762,9 @@ function checkTickRequest(raw: unknown): TickRequestCheck {
   }
   const tickId = typeof raw.tickId === 'string' ? raw.tickId : '';
   const refuse = (reasonCode: string): TickRequestCheck => ({ ok: false, tickId, reasonCode });
+  if (PROTOTYPE_KEYS.some((key) => Object.hasOwn(raw, key))) {
+    return refuse('invalid-request');
+  }
   if (!DAEMON_TICK_ID_PATTERN.test(tickId)) {
     return refuse('invalid-tick-id');
   }
@@ -808,30 +839,47 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
   constructor(private readonly deps: RunDaemonTickDependencies) {}
 
   /**
-   * The never-throws contract: malformed input and failing ports become typed
-   * refusals inside the steps; this guard is the last resort for anything else.
+   * The never-throws contract: the request is copied once as plain data, so no
+   * accessor or Proxy trap of the caller's object ever runs; malformed input and
+   * failing ports become typed refusals inside the steps; this guard is the last
+   * resort for anything else. The tick itself runs under an outer deadline, so a
+   * port call that never settles cannot stall the caller. A run abandoned that
+   * way is not cancelled.
    */
   async runTick(request: RunDaemonTickRequest): Promise<RunDaemonTickResult> {
+    let tickId = '';
     try {
-      return await this.runTickInner(request);
+      const snapshot = snapshotPlainData(request, this.deps.isProxy);
+      if (!snapshot.ok) {
+        return refused(tickId, 'invalid-request');
+      }
+      const checked = checkTickRequest(snapshot.value);
+      if (!checked.ok) {
+        return refused(checked.tickId, checked.reasonCode);
+      }
+      const valid = checked.request;
+      tickId = valid.tickId;
+      const nowIso = this.readClock();
+      const deadlineIso =
+        nowIso === null ? null : (valid.deadlineIso ?? computeTickDeadlineIso(nowIso, valid.budgetSeconds));
+      if (nowIso === null || deadlineIso === null) {
+        return refused(tickId, 'invalid-clock');
+      }
+      const outerMs =
+        Math.max(TICK_MIN_RUN_MS, Date.parse(deadlineIso) - Date.parse(nowIso)) + TICK_DEADLINE_GRACE_MS;
+      return await withTimeout(this.runTickInner(valid, nowIso, deadlineIso), outerMs, () =>
+        refused(valid.tickId, 'tick-timed-out'),
+      );
     } catch {
-      return refused(safeTickId(request), 'tick-failed');
+      return refused(tickId, 'tick-failed');
     }
   }
 
-  private async runTickInner(raw: RunDaemonTickRequest): Promise<RunDaemonTickResult> {
-    const checked = checkTickRequest(raw);
-    if (!checked.ok) {
-      return refused(checked.tickId, checked.reasonCode);
-    }
-    const request = checked.request;
-    const nowIso = this.readClock();
-    const deadlineIso =
-      nowIso === null ? null : (request.deadlineIso ?? computeTickDeadlineIso(nowIso, request.budgetSeconds));
-    if (nowIso === null || deadlineIso === null) {
-      return refused(request.tickId, 'invalid-clock');
-    }
-
+  private async runTickInner(
+    request: ValidTickRequest,
+    nowIso: string,
+    deadlineIso: string,
+  ): Promise<RunDaemonTickResult> {
     const previous = await this.readPreviousStatus();
     if (previous === 'unreadable') {
       return refused(request.tickId, 'status-unreadable');
@@ -1090,7 +1138,15 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
 
     let outcome: DaemonJobOutcome;
     try {
-      outcome = normalizeJobOutcome(await job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }));
+      const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock()));
+      outcome = await withTimeout<DaemonJobOutcome>(
+        job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }).then(normalizeJobOutcome),
+        remainingMs,
+        () => {
+          ctx.state.budgetSpent = true;
+          return { outcome: 'refused', reasonCode: 'job-timed-out' };
+        },
+      );
     } catch {
       outcome = { outcome: 'refused', reasonCode: 'job-failed' };
     }
@@ -1166,16 +1222,20 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
   /**
    * The release always runs, whatever the budget: it is the tick's own
    * bookkeeping and a lease left behind would block the next tick. False when
-   * the port refuses or fails.
+   * the port refuses, fails or does not answer in time.
    */
   private async releaseLease(ctx: TickContext, scope: string, fence: number): Promise<boolean> {
     try {
-      const released = await this.deps.lease.release({
-        scope,
-        holderId: ctx.request.tickId,
-        fence,
-        nowIso: ctx.clock(),
-      });
+      const released: unknown = await withTimeout<unknown>(
+        this.deps.lease.release({
+          scope,
+          holderId: ctx.request.tickId,
+          fence,
+          nowIso: ctx.clock(),
+        }),
+        LEASE_RELEASE_TIMEOUT_MS,
+        () => null,
+      );
       const lease = isRecord(released) && released.outcome === 'ok' ? released.lease : null;
       return (
         isRecord(lease) && lease.scope === scope && lease.holderId === ctx.request.tickId && lease.fence === fence
@@ -1363,15 +1423,6 @@ function queueNumbers(
     headEntryId: findMergeQueueHead(queue.entries, digest)?.entryId ?? null,
     lastMergedHead12: lastMergedHead12(queue.entries, digest),
   };
-}
-
-/** The request's tick id for a last-resort refusal; '' when it is absent, not a string or its read throws. */
-function safeTickId(request: unknown): string {
-  try {
-    return isRecord(request) && typeof request.tickId === 'string' ? request.tickId : '';
-  } catch {
-    return '';
-  }
 }
 
 function refused(tickId: string, reasonCode: string): RunDaemonTickResult {

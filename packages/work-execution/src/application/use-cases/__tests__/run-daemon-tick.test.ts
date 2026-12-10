@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 // DT10a: the daemon tick — the registry, the merge-pass job adapter and the tick itself.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DaemonJobRegistry, RunDaemonTickUseCase } from '../RunDaemonTickUseCase.use-case.js';
 import type { RunDaemonTickDependencies } from '../RunDaemonTickUseCase.use-case.js';
@@ -596,7 +596,7 @@ describe('RunDaemonTickUseCase (DT10a)', () => {
     await expect(h.useCase.runTick(hostile as unknown as RunDaemonTickRequest)).resolves.toMatchObject({
       outcome: 'refused',
       tickId: '',
-      reasonCode: 'tick-failed',
+      reasonCode: 'invalid-request',
     });
 
     for (const [request, reasonCode] of cases) {
@@ -855,10 +855,10 @@ describe('RunDaemonTickUseCase (DT10a)', () => {
     const key = `merge/${DIGEST_A}/42/0123456789ab/merge-pr`;
     let nowCalls = 0;
     const h = makeHarness({
-      // start, job start, the lease release, job end, queue read, finish, the key's budget check: all inside the budget; then past it
+      // start, job start, the job's timer, the lease release, job end, queue read, finish, the key's budget check: all inside the budget; then past it
       nowFn: () => {
         nowCalls += 1;
-        return nowCalls <= 7 ? NOW : '2026-11-01T12:00:44.000Z';
+        return nowCalls <= 8 ? NOW : '2026-11-01T12:00:44.000Z';
       },
       mergePassResult: {
         outcome: 'completed',
@@ -1095,16 +1095,23 @@ describe('RunDaemonTickUseCase (DT10b): interval, settle and input bounds', () =
   });
 
   it('refuses an invalid interval or settle without calling any port', async () => {
-    for (const bad of [0, 3601, 1.5, Number.NaN, '60' as unknown as number]) {
+    for (const bad of [0, 3601, 1.5, '60' as unknown as number]) {
       const h = makeHarness();
       const result = await h.run({ intervalSeconds: bad });
       expect(result).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-interval' });
       expect(h.status.writes).toHaveLength(0);
     }
-    for (const bad of [-1, 601, 0.5, Number.POSITIVE_INFINITY, '5' as unknown as number]) {
+    for (const bad of [-1, 601, 0.5, '5' as unknown as number]) {
       const h = makeHarness();
       const result = await h.run({ settleSeconds: bad });
       expect(result).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-settle' });
+      expect(h.status.writes).toHaveLength(0);
+    }
+    // A non-finite number is not plain data, so the request is refused as a whole.
+    for (const bad of [{ intervalSeconds: Number.NaN }, { settleSeconds: Number.POSITIVE_INFINITY }]) {
+      const h = makeHarness();
+      const result = await h.run(bad);
+      expect(result).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-request' });
       expect(h.status.writes).toHaveLength(0);
     }
   });
@@ -1113,7 +1120,7 @@ describe('RunDaemonTickUseCase (DT10b): interval, settle and input bounds', () =
     // eslint-disable-next-line no-sparse-arrays
     const sparseRepositories = [repoRef(DIGEST_A), , repoRef(DIGEST_B)] as unknown as DaemonRepositoryRef[];
     const sparse = await makeHarness().run({ repositories: sparseRepositories });
-    expect(sparse).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-repository' });
+    expect(sparse).toMatchObject({ outcome: 'refused', reasonCode: 'invalid-request' });
 
     const many = Array.from({ length: 65 }, (_, index) =>
       repoRef(index.toString(16).padStart(12, '0'), { repo: `repo-${index}` }),
@@ -1125,7 +1132,7 @@ describe('RunDaemonTickUseCase (DT10b): interval, settle and input bounds', () =
     const sparseFilter = [`merge-pass:${DIGEST_A}`, , `merge-pass:${DIGEST_B}`] as unknown as string[];
     expect(await makeHarness().run({ jobFilter: sparseFilter })).toMatchObject({
       outcome: 'refused',
-      reasonCode: 'invalid-job-filter',
+      reasonCode: 'invalid-request',
     });
     const bigFilter = Array.from({ length: 65 }, () => `merge-pass:${DIGEST_A}`);
     expect(await makeHarness().run({ jobFilter: bigFilter })).toMatchObject({
@@ -1290,5 +1297,189 @@ describe('RunDaemonTickUseCase killall halt and train-pause guards (KA3-1)', () 
     const result = await h.run();
 
     expect(result.status?.paused).toBe(true);
+  });
+});
+
+/** A port call that never settles. */
+function never<T>(): Promise<T> {
+  return new Promise<T>(() => {});
+}
+
+/** Records the result once the run settles, so a test can see it is still pending. */
+function watch(run: Promise<RunDaemonTickResult>): { result: RunDaemonTickResult | null } {
+  const seen: { result: RunDaemonTickResult | null } = { result: null };
+  void run.then((result) => {
+    seen.result = result;
+  });
+  return seen;
+}
+
+describe('RunDaemonTickUseCase deadlines', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('times out a hung job pass at the tick deadline, releases its lease, and records job-timed-out', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+
+    const seen = watch(h.run());
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1, tickId: TICK_A });
+    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'job-timed-out'],
+      ['budget-exhausted', null],
+    ]);
+    expect(h.lease.releases.map((release) => release.scope)).toEqual([`merge/${DIGEST_A}`]);
+    expect(h.status.writes).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps job-timed-out and finishes the tick when lease release also hangs', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+    h.lease.release = () => never<DaemonLeaseResult>();
+
+    const seen = watch(h.run());
+    await vi.advanceTimersByTimeAsync(46_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1 });
+    expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'job-timed-out' });
+    expect(h.status.writes).toHaveLength(1);
+  });
+
+  it('records lease-release-failed when a finished job cannot release its lease in time', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.lease.release = () => never<DaemonLeaseResult>();
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'lease-release-failed' });
+  });
+
+  it('refuses with tick-timed-out when a port call hangs past the outer tick deadline', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.status.read = () => never<DaemonStatusFileRead>();
+
+    const seen = watch(h.run());
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(seen.result).toEqual({
+      outcome: 'refused',
+      exitCode: 1,
+      tickId: TICK_A,
+      status: null,
+      jobs: [],
+      reasonCode: 'tick-timed-out',
+    });
+    expect(h.lease.acquires).toHaveLength(0);
+  });
+
+  it('does not time out at once when the deadline is further off than a timer can hold', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.mergePass.runMergePass = () =>
+      new Promise<RunMergePassResult>((resolve) => {
+        setTimeout(() => resolve({ outcome: 'completed', reasonCode: null, entries: [] }), 10);
+      });
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)], deadlineIso: '2027-11-01T12:00:00.000Z' }));
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 0 });
+  });
+
+  it('completes a tick that settles in time, acquiring and releasing each lease and leaving no timer', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+
+    const result = await h.run();
+
+    expect(result).toMatchObject({ outcome: 'completed', exitCode: 0 });
+    expect(h.lease.acquires).toHaveLength(2);
+    expect(h.lease.releases).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('RunDaemonTickUseCase request reading', () => {
+  const valid = () => ({ tickId: TICK_A, repositories: [repoRef(DIGEST_A)], forgeReachable: true });
+
+  it('refuses null, undefined, Proxy, throwing getter, sparse array, undefined-valued key, and __proto__ request inputs without calling ports', async () => {
+    const h = makeHarness();
+    let reads = 0;
+    let traps = 0;
+    let getterRuns = 0;
+    const statusRead = h.status.read.bind(h.status);
+    h.status.read = () => {
+      reads += 1;
+      return statusRead();
+    };
+    const proxy = new Proxy(valid(), {
+      get(target, key, receiver) {
+        traps += 1;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    const getter = Object.defineProperty({ ...valid() }, 'tickId', {
+      enumerable: true,
+      get(): string {
+        getterRuns += 1;
+        throw new Error('getter exploded');
+      },
+    });
+    const sparse = new Array<DaemonRepositoryRef>(2);
+    sparse[1] = repoRef(DIGEST_A);
+    const cases: readonly [unknown, string][] = [
+      [null, ''],
+      [undefined, ''],
+      [proxy, ''],
+      [getter, ''],
+      [{ ...valid(), repositories: sparse }, ''],
+      [{ ...valid(), jobFilter: new Array<string>(1) }, ''],
+      [{ ...valid(), jobFilter: undefined }, ''],
+      [{ ...valid(), repositories: new Array(1_025).fill(null) }, ''],
+      [JSON.parse(`{"__proto__": {}, ${JSON.stringify(valid()).slice(1)}`), TICK_A],
+      [{ ...valid(), constructor: 'x' }, TICK_A],
+      [{ ...valid(), prototype: 'x' }, TICK_A],
+    ];
+
+    for (const [request, tickId] of cases) {
+      await expect(h.useCase.runTick(request as RunDaemonTickRequest)).resolves.toEqual({
+        outcome: 'refused',
+        exitCode: 1,
+        tickId,
+        status: null,
+        jobs: [],
+        reasonCode: 'invalid-request',
+      });
+    }
+    expect({ reads, traps, getterRuns }).toEqual({ reads: 0, traps: 0, getterRuns: 0 });
+    expect(h.status.writes).toHaveLength(0);
+    expect(h.lease.acquires).toHaveLength(0);
+    expect(h.mergePass.requests).toHaveLength(0);
+  });
+
+  it('does not see a change the caller makes to the request after the tick starts', async () => {
+    const h = makeHarness();
+    const request = valid();
+
+    const run = h.useCase.runTick(request);
+    request.repositories.push(repoRef(DIGEST_B));
+    const result = await run;
+
+    expect(result.jobs.map((job) => job.jobId)).toEqual([`merge-pass:${DIGEST_A}`]);
   });
 });
