@@ -22,6 +22,7 @@ import type {
 } from '../../application/ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { ExecutorForHost } from './ExecutorForHost.helper.js';
 import { hasRecordedHostName } from './ConfirmRecordedHost.js';
+import { isAbsoluteNormalisedPath } from './WorkspaceAdapter.adapter.js';
 
 export type {
   TerminateWorktreeProcessesRequest,
@@ -190,11 +191,7 @@ function isDeepEnoughWorktreePath(worktreePath: string): boolean {
   return worktreePath.split('/').filter((segment) => segment !== '').length >= 3;
 }
 
-/** An absolute path with no newline and no NUL character. */
+/** An absolute, normalised path (not `/`, no traversal, no NUL) with no newline. */
 function isAbsoluteWorktreePath(worktreePath: string): boolean {
-  return (
-    worktreePath.startsWith('/') &&
-    !worktreePath.includes('\n') &&
-    !worktreePath.includes('\0')
-  );
+  return isAbsoluteNormalisedPath(worktreePath) && !worktreePath.includes('\n');
 }

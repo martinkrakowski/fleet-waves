@@ -169,8 +169,19 @@ describe('ProcessTreeTerminationAdapter', () => {
     });
   });
 
-  it.each([['relative/path'], [`${WORKTREE}\nescaped`]])(
-    'refuses a non-absolute worktree path (%s) without a run',
+  it.each([
+    ['relative/path'],
+    [`${WORKTREE}\nescaped`],
+    ['/'],
+    ['//'],
+    ['/srv/../..'],
+    ['/srv/fleet/wt/..'],
+    ['/srv/fleet/./wt'],
+    ['/srv//fleet/wt'],
+    ['/srv/fleet/wt/'],
+    ['/srv/fleet/wt\0'],
+  ])(
+    'refuses unnormalised or relative worktree paths without invoking the executor (%j)',
     async (path) => {
       const { adapter, calls } = adapterWith();
       const result = await adapter.terminateWorktreeProcesses(
@@ -194,7 +205,7 @@ describe('ProcessTreeTerminationAdapter', () => {
   );
 
   it('refuses a shallow worktree path (fewer than three segments) without a run (PK-1a Fable)', async () => {
-    for (const shallow of ['/', '/home', '/home/user', '//']) {
+    for (const shallow of ['/home', '/home/user']) {
       const { adapter, calls } = adapterWith();
       const result = await adapter.terminateWorktreeProcesses(request({ worktreePath: shallow }));
       expect(result).toEqual({ outcome: 'refused', reason: 'worktree path is too shallow' });

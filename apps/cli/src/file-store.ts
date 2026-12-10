@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import { hostname } from 'node:os';
 import * as path from 'node:path';
 
@@ -36,8 +36,6 @@ export class FileLockTimeoutError extends Error {
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
-
-let tempFileCounter = 0;
 
 async function readLockHolderInfo(
   lockPath: string,
@@ -160,22 +158,52 @@ export async function withFileLock<T>(
   }
 }
 
+const TEMP_OPEN_ATTEMPTS = 8;
+
 /**
- * Persist JSON data via an atomic write: writes to a process/timestamp-unique
- * temp file first, then renames over the target path.
+ * Write bytes durably and atomically: an exclusively created owner-only temp file with an unpredictable
+ * name is synced, renamed over the target, and the containing directory is synced. A failure before the
+ * rename leaves the prior content and removes the temp file; a directory sync failure fails the write.
  */
-export async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}-${Date.now()}-${tempFileCounter++}.tmp`;
+async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<void> {
+  const dirPath = path.dirname(filePath);
+  await fs.mkdir(dirPath, { recursive: true });
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  let tempPath = '';
+  for (let attempt = 0; handle === undefined; attempt += 1) {
+    tempPath = `${filePath}.${process.pid}-${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      handle = await fs.open(tempPath, 'wx', 0o600);
+    } catch (error: unknown) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== 'EEXIST' || attempt + 1 >= TEMP_OPEN_ATTEMPTS) throw error;
+    }
+  }
   try {
-    await fs.writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await fs.rename(tempPath, filePath);
   } catch (error: unknown) {
-    try {
-      await fs.rm(tempPath, { force: true });
-    } catch {
-      // ignore
-    }
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
+  // The rename is durable only once the directory entry is synced; a failure here is a failed write.
+  const dirHandle = await fs.open(dirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  try {
+    await dirHandle.sync();
+  } finally {
+    await dirHandle.close();
+  }
+}
+
+/**
+ * Persist JSON data via an atomic write: syncs an exclusively created, randomly named
+ * temp file, renames it over the target path, then syncs the directory.
+ */
+export async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
+  await writeBufferAtomically(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, 'utf8'));
 }

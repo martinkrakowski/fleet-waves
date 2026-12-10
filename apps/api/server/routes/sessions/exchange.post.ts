@@ -3,12 +3,13 @@
 // the session credential and enforced Content-Type. The minted token never
 // touches disk, and every response (success or error) is non-cacheable so a
 // proxy or client cache cannot retain a minted token.
-import { defineEventHandler, readBody, setResponseHeader, setResponseStatus } from "h3";
+import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import {
   currentExchangeSession,
   MINTABLE_SESSION_SCOPES,
   mintSessionToken,
 } from "../../wiring/session-exchange.js";
+import { readObjectBody } from "../../wiring/http-input.js";
 
 export default defineEventHandler(async (event) => {
   setResponseHeader(event, "cache-control", "no-store");
@@ -18,8 +19,8 @@ export default defineEventHandler(async (event) => {
     return { error: "Forbidden: session exchange requires the interactive session credential" };
   }
 
-  const body = (await readBody(event)) as { scopes?: unknown } | null;
-  const requested = body?.scopes;
+  const body = await readObjectBody(event);
+  const requested = body.scopes;
   const valid =
     Array.isArray(requested) &&
     requested.length > 0 &&

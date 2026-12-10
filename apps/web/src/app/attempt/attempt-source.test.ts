@@ -68,3 +68,47 @@ describe("AttemptPage live-source wiring", () => {
     expect(refresh).toContain("intervalMs = 30_000");
   });
 });
+
+describe("action dialog and select wiring", () => {
+  const ui = (file: string) =>
+    read("..", "..", "..", "..", "..", "packages", "ui", "src", file);
+  const operations = read("components", "live-operations-card.tsx");
+  const alertBox = ui("AlertBox.tsx");
+  const select = ui("Select.tsx");
+
+  it("passes busy to both confirmation dialogs and warns on an acceptance timeout", () => {
+    expect(operations).toContain("busy={inFlightOp === op}");
+    expect(operations).toContain("busy={acceptancePending}");
+    expect(operations).toMatch(
+      /result\.kind === "timeout"\) \{\s*setBanner\(\{\s*tone: "warn",\s*title: "Acceptance outcome unknown\."/,
+    );
+  });
+
+  it("AlertBox ignores Escape, backdrop and Cancel while busy", () => {
+    expect(alertBox).toContain("busy = false");
+    expect(alertBox).toContain("if (!busy) onCancel();");
+    expect(alertBox).toContain(
+      "if (!busy && event.target === event.currentTarget) onCancel();",
+    );
+    expect(alertBox).toContain("disabled={busy} onClick={onCancel}");
+    expect(alertBox).toContain("disabled={confirmDisabled || busy}");
+    expect(alertBox).toContain("[open, onCancel, busy]");
+  });
+
+  it("AlertBox traps Tab across the dialog's focusable descendants and prevents default when none exist", () => {
+    expect(alertBox).toContain("ref={dialogRef}");
+    expect(alertBox).toContain("dialogRef.current");
+    expect(alertBox).toContain("querySelectorAll<HTMLElement>(");
+    expect(alertBox).toMatch(
+      /focusable\.length === 0\) \{\s*event\.preventDefault\(\);\s*return;/,
+    );
+    expect(alertBox).not.toContain(
+      "[cancelButtonRef.current, confirmButtonRef.current]",
+    );
+  });
+
+  it("Select falls back to a generated id", () => {
+    expect(select).toContain("const generatedId = useId();");
+    expect(select).toContain("const selectId = id ?? generatedId;");
+  });
+});

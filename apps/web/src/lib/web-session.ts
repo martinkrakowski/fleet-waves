@@ -19,6 +19,7 @@ export const WEB_SESSION_STORAGE_KEY = "fleet.web.sessionId";
 export const WEB_SESSION_HEADER = "x-fleet-web-session";
 export const WEB_SESSION_EXCHANGE_PATH = "/api/session";
 export const WEB_WRITE_PROXY_PATH = "/api/write";
+export const WEB_LOGOUT_PATH = "/api/logout";
 export const LOGIN_CODE_MAX_LENGTH = 128;
 
 const LOGIN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -72,6 +73,16 @@ export interface PostWriteOperationOptions {
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
 }
+
+export interface LogoutWebSessionOptions {
+  readonly storage?: WebSessionStorage | null;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+}
+
+export type LogoutWebSessionResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -261,7 +272,7 @@ export async function bootstrapWebSession(
  * Send one write operation through the same-origin `POST /api/write` proxy.
  * The web session id travels in `WEB_SESSION_HEADER`; the browser never talks
  * to the API boundary directly for writes and never sees a bearer token.
- * Never throws.
+ * A 401 answer clears the stored session id. Never throws.
  */
 export async function postWriteOperation(
   options: PostWriteOperationOptions,
@@ -300,11 +311,45 @@ export async function postWriteOperation(
     return { ok: true, status: response.status, body };
   }
 
+  if (response.status === 401) {
+    clearStoredWebSessionId(options.storage);
+  }
+
   const error =
     typeof body === "object" && body !== null && typeof (body as { error?: unknown }).error === "string"
       ? (body as { error: string }).error
       : `the write proxy answered ${response.status}`;
   return { ok: false, status: response.status, error, body };
+}
+
+/**
+ * End this tab's web session. The stored session id is cleared first, whatever
+ * the server answers, then `POST /api/logout` asks the web server to forget it.
+ * With no stored session nothing is sent. Never throws.
+ */
+export async function logoutWebSession(
+  options: LogoutWebSessionOptions = {},
+): Promise<LogoutWebSessionResult> {
+  const webSessionId = readStoredWebSessionId(options.storage);
+  clearStoredWebSessionId(options.storage);
+  if (webSessionId === null) {
+    return { ok: true };
+  }
+
+  try {
+    const response = await fetchWithTimeout(
+      options.fetchImpl ?? globalThis.fetch.bind(globalThis),
+      WEB_LOGOUT_PATH,
+      {},
+      options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      { [WEB_SESSION_HEADER]: webSessionId },
+    );
+    return response.ok
+      ? { ok: true }
+      : { ok: false, error: `the logout route answered ${response.status}` };
+  } catch (error) {
+    return { ok: false, error: describeFailure(error) };
+  }
 }
 
 async function fetchWithTimeout(

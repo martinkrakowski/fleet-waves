@@ -18,6 +18,7 @@ import { normalizePath, requiredScope } from "../wiring/route-scopes.js";
 import {
   authenticateSessionExchange,
   isSessionExchangePath,
+  isSessionLogoutPath,
   resolveSessionToken,
 } from "../wiring/session-exchange.js";
 import { isWebLoginPath } from "../wiring/web-login.js";
@@ -144,7 +145,7 @@ export default defineEventHandler((event) => {
     originHeader.trim().length > 0
   ) {
     if (!isAllowedOrigin(originHeader.trim())) {
-      if (isSessionExchangePath(requestPath)) {
+      if (isSessionExchangePath(requestPath) || isSessionLogoutPath(requestPath)) {
         setResponseHeader(event, "cache-control", "no-store");
       }
       return forbid(event, "Forbidden origin");
@@ -153,9 +154,9 @@ export default defineEventHandler((event) => {
 
   const method = getMethod(event).toUpperCase();
 
-  // T3b: /sessions/exchange is gated by the interactive session credential
-  // (in-memory), not by the bearer token or the /v1 scope mapping.
-  if (isSessionExchangePath(requestPath)) {
+  // T3b: /sessions/exchange and /sessions/logout are gated by the interactive
+  // session credential (in-memory), not by the bearer token or the /v1 scope mapping.
+  if (isSessionExchangePath(requestPath) || isSessionLogoutPath(requestPath)) {
     const exchangeFailure = authenticateSessionExchange(event);
     if (exchangeFailure) {
       return exchangeFailure;

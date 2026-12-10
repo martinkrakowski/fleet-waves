@@ -15,11 +15,16 @@ export interface AlertBoxProps {
   confirmLabel?: string;
   cancelLabel?: string;
   confirmDisabled?: boolean;
+  /** While true the dialog cannot be dismissed or confirmed again. */
+  busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   className?: string;
   style?: CSSProperties;
 }
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 export function AlertBox({
   open,
@@ -30,6 +35,7 @@ export function AlertBox({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   confirmDisabled = false,
+  busy = false,
   onConfirm,
   onCancel,
   className,
@@ -39,32 +45,32 @@ export function AlertBox({
   const bodyId = useId();
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        onCancel();
+        if (!busy) onCancel();
         return;
       }
       if (event.key === 'Tab') {
-        const focusable = [cancelButtonRef.current, confirmButtonRef.current].filter(
-          (el): el is HTMLButtonElement => el !== null && !el.disabled,
-        );
+        const focusable: HTMLElement[] = Array.from(
+          dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? [],
+        ).filter((el) => el.closest('[hidden], [aria-hidden="true"]') === null);
         if (focusable.length === 0) {
           event.preventDefault();
           return;
         }
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
-        const active = document.activeElement as HTMLButtonElement | null;
+        const active = document.activeElement as HTMLElement | null;
         if (event.shiftKey) {
-          if (active === first || !focusable.includes(active as HTMLButtonElement)) {
+          if (active === first || !focusable.includes(active as HTMLElement)) {
             event.preventDefault();
             last.focus();
           }
-        } else if (active === last || !focusable.includes(active as HTMLButtonElement)) {
+        } else if (active === last || !focusable.includes(active as HTMLElement)) {
           event.preventDefault();
           first.focus();
         }
@@ -72,7 +78,7 @@ export function AlertBox({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onCancel]);
+  }, [open, onCancel, busy]);
 
   useEffect(() => {
     if (!open) return;
@@ -96,10 +102,11 @@ export function AlertBox({
       // Click outside the dialog cancels; Escape (window keydown listener) is
       // the keyboard equivalent.
       onClick={(event) => {
-        if (event.target === event.currentTarget) onCancel();
+        if (!busy && event.target === event.currentTarget) onCancel();
       }}
     >
       <div
+        ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -117,15 +124,14 @@ export function AlertBox({
         <div className={classes.footer}>
           {meta != null ? <span className={classes.meta}>{meta}</span> : null}
           <div className={classes.actions}>
-            <Button ref={cancelButtonRef} variant="outline" tone="neutral" size="sm" onClick={onCancel}>
+            <Button ref={cancelButtonRef} variant="outline" tone="neutral" size="sm" disabled={busy} onClick={onCancel}>
               {cancelLabel}
             </Button>
             <Button
-              ref={confirmButtonRef}
               variant="solid"
               tone={tone === 'neutral' ? 'accent' : tone}
               size="sm"
-              disabled={confirmDisabled}
+              disabled={confirmDisabled || busy}
               onClick={onConfirm}
             >
               {confirmLabel}

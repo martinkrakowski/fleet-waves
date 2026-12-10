@@ -26,8 +26,20 @@ function jsonError(event: H3Event, status: number, body: Record<string, unknown>
   return body;
 }
 
+/** True when the raw path (before any query, case-insensitive) is `/setup`, below it, or its encoded-slash form. */
+function targetsSetup(rawPath: string): boolean {
+  const queryAt = rawPath.indexOf("?");
+  const path = (queryAt === -1 ? rawPath : rawPath.slice(0, queryAt)).toLowerCase();
+  return path === "/setup" || path.startsWith("/setup/") || path.startsWith("/setup%2f");
+}
+
 export default defineEventHandler(async (event) => {
-  const validation = validateSetupPath(event.path || "/");
+  const rawPath = event.path || "/";
+  if (!isSetupModeEnabled() && !targetsSetup(rawPath)) {
+    // Normal traffic: routes keep their own parameter validation and the security middleware decides.
+    return undefined;
+  }
+  const validation = validateSetupPath(rawPath);
   if (!validation.ok) {
     return jsonError(event, 400, { error: "Bad Request: invalid path" });
   }

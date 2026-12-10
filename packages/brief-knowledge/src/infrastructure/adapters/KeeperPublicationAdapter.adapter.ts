@@ -13,9 +13,10 @@
  * publication never throws and never rejects otherwise acceptable work.
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SECRET_PATTERNS } from '@fleet/shared';
+import { withFileLock, writeJsonAtomically } from './file-store.js';
 import type { KnowledgeEntryRecord } from '../../domain/knowledge-records.js';
 import type {
   KeeperPublicationPort,
@@ -39,6 +40,8 @@ export interface KeeperPublicationAdapterDependencies {
   readonly stateDir?: string;
   /** When true and publish fails or throws, append the entry to stateDir/keepers-shelf.json for reconciliation. */
   readonly fallbackToShelfFile?: boolean;
+  /** How long a shelf append waits for the shelf lock before failing. */
+  readonly lockTimeoutMs?: number;
 }
 
 export class KeeperPublicationAdapter implements KeeperPublicationPort {
@@ -126,14 +129,24 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
     }
     const shelfPath = join(stateDir, SHELF_FILE);
     try {
-      const keepers = await readShelf(shelfPath);
-      if (typeof keepers === 'string') {
-        return { ok: false, reason: keepers };
-      }
-      keepers.push(entry);
-      await mkdir(stateDir, { recursive: true });
-      await writeFile(shelfPath, `${JSON.stringify(keepers, null, 2)}\n`, 'utf8');
-      return { ok: true };
+      // The lock spans read through rename so concurrent appends cannot drop entries.
+      return await withFileLock(
+        `${shelfPath}.lock`,
+        async (): Promise<{ ok: true } | { ok: false; reason: string }> => {
+          const keepers = await readShelf(shelfPath);
+          if (typeof keepers === 'string') {
+            return { ok: false, reason: keepers };
+          }
+          // A retried publication of the same revision is already on the shelf.
+          if (keepers.some((kept) => kept.id === entry.id && kept.revision === entry.revision)) {
+            return { ok: true };
+          }
+          keepers.push(entry);
+          await writeJsonAtomically(shelfPath, keepers);
+          return { ok: true };
+        },
+        { timeoutMs: this.deps?.lockTimeoutMs },
+      );
     } catch (error) {
       return {
         ok: false,
@@ -210,7 +223,20 @@ async function readShelf(shelfPath: string): Promise<KnowledgeEntryRecord[] | st
   if (!Array.isArray(parsed)) {
     return `Keeper shelf unreadable at ${shelfPath}: expected a JSON array`;
   }
+  const invalid = parsed.findIndex((element) => !isKeeperRecord(element));
+  if (invalid !== -1) {
+    return `Keeper shelf unreadable at ${shelfPath}: element ${invalid} is not a keeper record`;
+  }
   return parsed as KnowledgeEntryRecord[];
+}
+
+function isKeeperRecord(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as { id?: unknown }).id === 'string'
+  );
 }
 
 function isEnoent(error: unknown): boolean {

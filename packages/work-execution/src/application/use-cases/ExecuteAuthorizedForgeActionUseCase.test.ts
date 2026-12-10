@@ -462,6 +462,89 @@ describe("ExecuteAuthorizedForgeActionUseCase", () => {
     });
   });
 
+  describe("attempt and work order pairing", () => {
+    function build(forgeConfigured: boolean) {
+      const journal = new InMemoryJournal();
+      const attemptRepo = new InMemoryAttemptRepo(makeAttemptRecord());
+      const workOrderRepo = new InMemoryWorkOrderRepo(makeWorkOrderRecord());
+      const calls = { consume: 0, forge: 0 };
+      const authorizationPort: ActionAuthorizationPort = {
+        async resolveActionAuthorization() {
+          return { outcome: "granted", authorizationGrantId: "g-1" };
+        },
+        async consumeActionAuthorization(
+          req: ConsumeActionAuthorizationRequest,
+        ): Promise<ConsumeActionAuthorizationResult> {
+          calls.consume++;
+          return { outcome: "consumed", actionId: req.actionId };
+        },
+      };
+      const forgePort: ForgeActionPort = {
+        isConfigured: () => forgeConfigured,
+        boundRepository: () => ({ owner: "org", repo: "repo" }),
+        async performForgeAction(): Promise<ForgeActionResult> {
+          calls.forge++;
+          return {
+            outcome: "executed",
+            headSha: "1111111111111111111111111111111111111111",
+          };
+        },
+      };
+      const useCase = new ExecuteAuthorizedForgeActionUseCase({
+        mergeRecordRepo: new FakeMergeRecordRepo([]),
+        forgeRead: OPEN_READER,
+        attemptRepo,
+        attemptOwnerDecisionPort: attemptDoorsFrom(attemptRepo),
+        workOrderRepo,
+        journal,
+        authorizationPort,
+        forgePort,
+        acceptanceEvidencePort: new InMemoryAcceptanceEvidencePort({
+          outcome: "found",
+          assessment: {
+            candidateHeadSha: "1111111111111111111111111111111111111111",
+            policyRevision: "pol-1",
+            state: "accepted",
+            acceptanceReceiptId: "receipt-001",
+          },
+        }),
+      });
+      return { useCase, journal, calls };
+    }
+    const request = (workOrderId: string) => ({
+      actionId: "act-pair",
+      attemptId: "att-001",
+      workOrderId,
+      kind: "merge-pr" as const,
+      pullRequestNumber: 7,
+      expectedHeadSha: "1111111111111111111111111111111111111111",
+      authorizationGrantId: "grant-001",
+    });
+
+    it("refuses an attempt that belongs to another work order before consuming, journalling or calling the forge", async () => {
+      const { useCase, journal, calls } = build(true);
+      const result = await useCase.executeAuthorizedForgeAction(
+        request("wo-other"),
+      );
+      expect(result).toEqual({
+        outcome: "refused",
+        reason: "attempt-work-order-mismatch",
+      });
+      expect(calls).toEqual({ consume: 0, forge: 0 });
+      expect(journal.entries).toHaveLength(0);
+    });
+
+    it("proceeds past the pairing check when the attempt belongs to the named work order", async () => {
+      const { useCase, journal, calls } = build(false);
+      const result = await useCase.executeAuthorizedForgeAction(
+        request("wo-001"),
+      );
+      expect(result).toEqual({ outcome: "refused", reason: "unavailable" });
+      expect(calls).toEqual({ consume: 0, forge: 0 });
+      expect(journal.entries).toHaveLength(0);
+    });
+  });
+
   describe("M12: acceptance evidence verification before merge-pr", () => {
     const validAssessment = {
       candidateHeadSha: "1111111111111111111111111111111111111111",

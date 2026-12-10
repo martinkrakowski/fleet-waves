@@ -60,6 +60,8 @@ export { isValidHostName } from './host-name.js';
 export { SEAT_BILLINGS, billingOf } from './billing.js';
 export type { SeatBilling } from './billing.js';
 
+export { isSafeSshHost } from './ssh-host.js';
+
 export { readPlainRecord } from './plain-record.js';
 export type {
   PlainFieldSchema,

@@ -122,7 +122,13 @@ const WORKTREE_REFUSAL_REASONS: Record<string, StartLaneRunIncompleteReason> = {
   'branch-exists-other': 'worktree-branch-exists-other',
   'git-refused': 'worktree-git-refused',
   'invalid-request': 'worktree-unknown',
+  'clone-config-untrusted': 'worktree-clone-config-untrusted',
 };
+
+/** A refusal reason with the already-masked key names (at most 16) after the closed code. */
+function withMaskedKeys(code: string, keys: readonly string[]): string {
+  return keys.length === 0 ? code : `${code}: ${keys.slice(0, 16).join(', ')}`;
+}
 
 /**
  * The recorded host of one reservation (KF-8): the ssh alias decides the
@@ -573,7 +579,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     if (prepared.outcome === 'refused') {
       const reason = WORKTREE_REFUSAL_REASONS[prepared.reason] ?? 'worktree-unknown';
-      return await this.recordIncomplete(request, 'worktree', reason);
+      return await this.recordIncomplete(
+        request,
+        'worktree',
+        prepared.reason === 'clone-config-untrusted' ? withMaskedKeys(reason, prepared.keys) : reason,
+      );
     }
 
     // Step 3: brief (a retry prepares and places again; the files are
@@ -850,6 +860,16 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return {
         outcome: 'refused',
         result: { outcome: 'refused', reason: 'base-branch-missing' },
+      };
+    }
+    if (resolved.outcome === 'refused' && resolved.reason === 'clone-config-untrusted') {
+      return {
+        outcome: 'refused',
+        result: await this.recordIncomplete(
+          request,
+          'worktree',
+          withMaskedKeys('worktree-clone-config-untrusted', resolved.keys),
+        ),
       };
     }
     return {

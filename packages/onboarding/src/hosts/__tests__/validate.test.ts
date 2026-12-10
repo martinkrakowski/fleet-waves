@@ -80,6 +80,30 @@ describe('validateHostDraft', () => {
     expect(result.ok).toBe(true);
   });
 
+  it('refuses a draft whose installation fails checkInstallationModel', () => {
+    const current = {
+      ...currentFile,
+      seats: [
+        {
+          id: 'free-impl',
+          tool: 'opencode',
+          model: 'provider-b/free-model',
+          roles: ['implementer'],
+          costClass: 'free',
+        },
+      ],
+      chains: { implementer: [{ seatId: 'free-impl' }] },
+    };
+    const result = validateHostDraft(current, draft(hereRunner), 'edit');
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(parseInstallation(result.candidate).ok).toBe(true);
+      expect(result.errors).toContain(
+        'chains.implementer: the free seat "free-impl" must not be the only seat of the role',
+      );
+    }
+  });
+
   it('reports the derived dial-port collision the loader applies across hosts', () => {
     // The new ssh host's forward is port + 1 = 46000, the local runner's port.
     const colliding = draft({

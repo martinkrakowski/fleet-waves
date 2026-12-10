@@ -24,8 +24,8 @@
  * and ids and codes only ever cross its boundary.
  */
 
-import { containsSecretShape, readPlainRecord } from '@fleet/shared';
-import type { PlainFieldSchema, PlainRecordSchema } from '@fleet/shared';
+import { containsSecretShape, readPlainRecord, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainFieldSchema, PlainRecordSchema } from '@fleet/shared';
 
 import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord, CapacityReservationRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
@@ -174,6 +174,8 @@ export interface ReapZombiesDependencies {
   readonly mergeRecordRepo?: ReaperMergeRecordRead;
   /** Absent: the halt check does not run (no kill switch). */
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
+  /** The Proxy detector behind the halt answer's snapshot; defaults to none. */
+  readonly isProxy?: IsProxy;
   /** The clock behind the pass budget; defaults to `Date.now`. */
   readonly clockMs?: () => number;
   /** One outbound call's wall-clock budget; defaults to 15_000 ms. */
@@ -2239,15 +2241,28 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
   /** The conductor halt state, deadline-guarded; absent halt reads clear. */
   private async readHalt(): Promise<'clear' | 'halted' | 'unreadable'> {
     const halt = this.deps.halt;
-    if (halt === undefined || halt.read === undefined) {
+    if (halt === undefined) {
       return 'clear';
     }
-    const attempted = await this.boundedCall(() => halt.read!());
+    if (halt === null || typeof halt !== 'object' || typeof halt.read !== 'function') {
+      return 'unreadable';
+    }
+    const attempted = await this.boundedCall(() => halt.read());
     if (!attempted.ok) {
       return 'unreadable';
     }
-    const state = attempted.value.state;
-    return state === 'clear' ? 'clear' : state;
+    const snap = snapshotPlainData(attempted.value, this.deps.isProxy ?? (() => false), {
+      maxDepth: 4,
+      maxKeys: 8,
+      maxArrayLength: 0,
+      maxNodes: 32,
+      maxStringLength: 128,
+    });
+    if (!snap.ok || typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
+      return 'unreadable';
+    }
+    const state = (snap.value as Record<string, unknown>)['state'];
+    return state === 'clear' ? 'clear' : state === 'halted' ? 'halted' : 'unreadable';
   }
 
   /** Best-effort release of the `reaper-<findingId>` hold, deadline-guarded. */

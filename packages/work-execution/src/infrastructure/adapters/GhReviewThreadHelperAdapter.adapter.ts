@@ -26,6 +26,7 @@ import type {
   ReviewThreadSummary,
 } from '../../application/ports/out/ReviewThreadHelperPort.out-port.js';
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
+import { isValidRepositorySegment } from './gh-repository-ref.js';
 
 export interface GhReviewThreadHelperAdapterOptions {
   /** Host-side delegate; the composition root binds the reviewed subprocess. */
@@ -44,7 +45,6 @@ const MAX_PAGES = 50;
 const MAX_STDOUT_BYTES = 1_048_576;
 const MAX_SUMMARY_BODY_CHARS = 2_000;
 const MAX_REPLY_BODY_CHARS = 8_000;
-const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
 // The control characters are the point: a reply body carrying them is
 // refused, so the no-control-regex lint rule is disabled on purpose.
 // eslint-disable-next-line no-control-regex
@@ -142,12 +142,7 @@ const INVALID = refused('invalid-input', 'request is not valid');
 function validateRequest(request: unknown, mode: 'list' | 'reply' | 'resolve'): ValidRequest | Refused {
   const owner = ownData(ownData(request, 'repository'), 'owner');
   const repo = ownData(ownData(request, 'repository'), 'repo');
-  if (
-    typeof owner !== 'string' ||
-    typeof repo !== 'string' ||
-    !REPOSITORY_PATTERN.test(owner) ||
-    !REPOSITORY_PATTERN.test(repo)
-  ) {
+  if (!isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
     return INVALID;
   }
   const number = ownData(request, 'pullRequestNumber');
@@ -341,7 +336,7 @@ function parseThreadLocation(stdout: string, requestedThreadId: string): ThreadL
 
 /** The thread is on the requested pull request; owner and repo compare in lower case. */
 function sameRepositoryPullRequest(location: ThreadLocation, valid: ValidRequest): boolean {
-  if (!REPOSITORY_PATTERN.test(location.owner) || !REPOSITORY_PATTERN.test(location.repo)) {
+  if (!isValidRepositorySegment(location.owner) || !isValidRepositorySegment(location.repo)) {
     return false;
   }
   return (
