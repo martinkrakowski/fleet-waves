@@ -111,7 +111,7 @@ RULE_FILE=${rules:-$self_dir/lane-diff-check.protected}
 # The toolchain rules: exempt under dependency and build-output trees (mirrors BUILD_EXEMPT_PATTERNS in the TypeScript domain).
 is_toolchain_rule() {
   case "$1" in
-    'vitest\.config\.*' | 'vitest\.workspace\.*' | 'vitest\.timeout\.ts' | 'vitest\.workers\.ts' | 'vitest\.global-tmp\.ts' | 'eslint\.config\.*' | '\.eslintrc*' | 'tsconfig[^/]*\.json' | '\.env*' | '\.nvmrc' | '\.node-version' | 'lefthook\.yml' | 'jest\.config\.*' | 'playwright\.config\.*') return 0 ;;
+    'vitest\.config\.*' | 'vitest\.workspace\.*' | 'vitest\.timeout\.ts' | 'vitest\.workers\.ts' | 'vitest\.global-tmp\.ts' | 'eslint\.config\.*' | '\.eslintrc*' | 'tsconfig[^/]*\.json' | '\.env*' | '\.nvmrc' | '\.node-version' | 'lefthook\.yml' | 'jest\.config\.*' | 'playwright\.config\.*' | 'vite\.config\.*') return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -206,6 +206,7 @@ export const PROTECTED_PATH_RULES: readonly LaneDiffProtectedRule[] = [
   { pattern: String.raw`lefthook\.yml`, anyDepth: true, caseInsensitive: true },
   { pattern: String.raw`jest\.config\.*`, anyDepth: true, caseInsensitive: true },
   { pattern: String.raw`playwright\.config\.*`, anyDepth: true, caseInsensitive: true },
+  { pattern: String.raw`vite\.config\.*`, anyDepth: true, caseInsensitive: true },
 ];
 
 /** The toolchain rules that never apply under a dependency or build-output tree. */
@@ -224,6 +225,7 @@ const BUILD_EXEMPT_PATTERNS: ReadonlySet<string> = new Set([
   String.raw`lefthook\.yml`,
   String.raw`jest\.config\.*`,
   String.raw`playwright\.config\.*`,
+  String.raw`vite\.config\.*`,
 ]);
 
 type LaneDiffProtectedRuleKind = "dir" | "prefix" | "file";
