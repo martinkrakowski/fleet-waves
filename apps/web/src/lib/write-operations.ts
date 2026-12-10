@@ -99,6 +99,13 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     buildPath: (params) =>
       isSafePathParam(params["runId"]) ? `/v1/runs/${params["runId"]}/stop` : null,
   },
+  resolveOwnerItem: {
+    id: "resolveOwnerItem",
+    method: "POST",
+    scope: "operate",
+    buildPath: (params) =>
+      isSafePathParam(params["id"]) ? `/v1/owner-items/${params["id"]}/resolution` : null,
+  },
 });
 
 /** Keys that must never be looked up on a registry or params record. */
