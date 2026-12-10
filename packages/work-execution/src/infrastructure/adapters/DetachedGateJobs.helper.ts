@@ -361,6 +361,13 @@ const LIST_MAX_BYTES = 256 * 1024;
 /** A batched status line: the job ref is the directory name `<24 hex hash>-<role>` of a gate job only. */
 const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED) (\d{1,12}) (\d{1,12})$/;
 const BATCH_J_FINISHED = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) FINISHED (\d{1,12}) (\d{1,12}) (\d{1,3}) (\d{1,12}) ([0-9a-f]{64})$/;
+/** The same shape the batched status lines carry: `<24 hex hash>-<role>` of a gate job. */
+const JOB_REF_PATTERN = /^[0-9a-f]{24}-(?:c[0-9]{1,6}|install)$/;
+
+function isValidJobRef(value: unknown): value is string {
+  return typeof value === 'string' && JOB_REF_PATTERN.test(value);
+}
+
 const BATCH_END = /^END (\d{1,4})$/;
 const BATCH_MAX_ENTRIES = 1024;
 const BATCH_MAX_HASHES = 128;
@@ -755,6 +762,9 @@ export class DetachedGateJobs {
 
   /** One idempotent step of a job: start it (mode `start`, absent directory only) or read its state. Never throws. */
   async poll(request: DetachedPollRequest): Promise<DetachedPollResult> {
+    if (!isValidJobRef(request.jobRef)) {
+      return { state: 'done', run: failedRun('invalid gate job reference', 'spawn-error'), elapsedMs: 0 };
+    }
     const seconds = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let status: CommandRunResult;
     try {
