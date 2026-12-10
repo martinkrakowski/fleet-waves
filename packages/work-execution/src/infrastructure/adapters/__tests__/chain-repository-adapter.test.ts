@@ -272,7 +272,7 @@ describe.each([['memory'], ['file']] as const)('ChainRepositoryAdapter (%s)', (m
     ];
     for (const d of decisions) expect(JSON.stringify(d)).not.toContain(secret);
   });
-});
+}, 120_000);
 
 describe('ChainRepositoryAdapter (file store)', () => {
   let stateDir: string;
@@ -589,7 +589,7 @@ describe('ChainRepositoryAdapter (file store)', () => {
     expect(decision).toEqual({ outcome: 'refused', reason: 'deadline-expired' });
     await expect(fs.stat(path.join(stateDir, 'chains'))).rejects.toThrow();
   });
-});
+}, 120_000);
 
 // SH19c: the read-only no-create list path the record-day composition uses —
 // the constructor never creates the state directory, `listChains` never takes

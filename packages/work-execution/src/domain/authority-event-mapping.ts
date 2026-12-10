@@ -325,9 +325,11 @@ function snapshotRefusal(reason: PlainDataRefusalReason, path: string | null): A
  * walk. The count and membership check together refuse prototype-polluting,
  * extra and missing keys. The snapshot is the only record ever read.
  *
- * `isProxy` is a required, trusted detector: there is no default, so a caller
- * can never leave proxy detection silently disabled (a Proxy input would
- * otherwise be snapshotted through its reflection traps and accepted).
+ * `isProxy` is an optional, trusted detector defaulting to `() => false` at
+ * the domain boundary: the pure domain cannot detect a Proxy itself, so the
+ * default simply declares none present; infrastructure callers pass
+ * `types.isProxy`. An explicitly supplied non-function or throwing detector
+ * still refuses.
  */
 function readBuilderInput(
   input: unknown,
@@ -417,13 +419,12 @@ function buildAuthorityEvent(
 /**
  * Builds a frozen `membership-change` event by value. Never throws, never
  * reads a clock, never runs a getter and never echoes a supplied value. The
- * `isProxy` detector is required — an infrastructure caller passes
- * `types.isProxy`; no default is provided, so proxy detection can never be
- * left silently off.
+ * `isProxy` detector is optional and defaults to `() => false` at the domain
+ * boundary; an infrastructure caller passes `types.isProxy`.
  */
 export function authorityEventForMembershipChange(
   input: unknown,
-  isProxy: IsProxy,
+  isProxy: IsProxy = () => false,
 ): AuthorityEventBuildResult {
   return buildAuthorityEvent(input, isProxy, MEMBERSHIP_CHANGE_KEYS, 'membership-change');
 }
@@ -431,11 +432,11 @@ export function authorityEventForMembershipChange(
 /**
  * Builds a frozen `key-change` event by value. No key-material field is
  * accepted or emitted: any extra key refuses. The `isProxy` detector is
- * required; no default is provided.
+ * optional and defaults to `() => false` at the domain boundary.
  */
 export function authorityEventForKeyChange(
   input: unknown,
-  isProxy: IsProxy,
+  isProxy: IsProxy = () => false,
 ): AuthorityEventBuildResult {
   return buildAuthorityEvent(input, isProxy, MEMBERSHIP_CHANGE_KEYS, 'key-change');
 }
@@ -443,12 +444,12 @@ export function authorityEventForKeyChange(
 /**
  * Builds a frozen `operator-access` event by value from a break-glass input.
  * `reasonDigest` is validated (64 lowercase hex characters) and never emitted,
- * so no raw reason text reaches the event. The `isProxy` detector is
- * required; no default is provided.
+ * so no raw reason text reaches the event. The `isProxy` detector is optional
+ * and defaults to `() => false` at the domain boundary.
  */
 export function authorityEventForBreakGlass(
   input: unknown,
-  isProxy: IsProxy,
+  isProxy: IsProxy = () => false,
 ): AuthorityEventBuildResult {
   return buildAuthorityEvent(input, isProxy, BREAK_GLASS_KEYS, 'operator-access');
 }

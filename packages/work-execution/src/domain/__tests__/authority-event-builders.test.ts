@@ -270,7 +270,12 @@ describe('authority event builders', () => {
     expect(authorityEventForMembershipChange(validMembershipInput(), detectNothing).ok).toBe(true);
   });
 
-  it('refuses non-function or throwing isProxy detector with invalid-input', () => {
+  it('refuses non-function or throwing isProxy detector with invalid-input and defaults an omitted detector to () => false', () => {
+    // The domain boundary default: omitting the detector behaves as `() => false`.
+    expect(authorityEventForMembershipChange(validMembershipInput()).ok).toBe(true);
+    expect(authorityEventForKeyChange(validMembershipInput()).ok).toBe(true);
+    expect(authorityEventForBreakGlass(validBreakGlassInput()).ok).toBe(true);
+
     const notAFunction = 'detector' as unknown as IsProxy;
     expect(authorityEventForKeyChange(validMembershipInput(), notAFunction)).toEqual({
       ok: false,
