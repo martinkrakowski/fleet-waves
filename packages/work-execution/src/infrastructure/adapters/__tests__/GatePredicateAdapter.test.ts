@@ -8,7 +8,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { GatePredicateAdapter, boundedRedactedOutputTail, fixedNoExitCause } from '../GatePredicateAdapter.adapter.js';
+import {
+  GatePredicateAdapter,
+  boundedRedactedOutputTail,
+  fixedNoExitCause,
+  predicateCacheKey,
+} from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -20,6 +25,7 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
   LaneDiffCheckPort,
+  LaneDiffCheckRequest,
   LaneDiffCheckResult,
   LaneDiffFinding,
 } from '../../../application/ports/out/LaneDiffCheckPort.out-port.js';
@@ -69,11 +75,13 @@ class ScriptedExecutor implements CommandExecutorPort {
 
 class FakeLaneDiffCheck implements LaneDiffCheckPort {
   calls = 0;
+  readonly requests: LaneDiffCheckRequest[] = [];
 
   constructor(private readonly result: LaneDiffCheckResult) {}
 
-  async checkLaneDiff(): Promise<LaneDiffCheckResult> {
+  async checkLaneDiff(request: LaneDiffCheckRequest): Promise<LaneDiffCheckResult> {
     this.calls += 1;
+    this.requests.push(request);
     return this.result;
   }
 }
@@ -1611,6 +1619,156 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(nullRunResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(nullRunResults[2]).not.toHaveProperty('cause');
+  });
+});
+
+describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () => {
+  const OWNED: EvaluateGatePredicatesRequest = {
+    ...REQUEST,
+    ownedPaths: ['src/'],
+    expectedArtifacts: ['docs/out.md'],
+  };
+
+  it('forwards ownedPaths and expectedArtifacts to laneDiffCheck and fails when diff-check reports outside-owned-paths', async () => {
+    const { adapter, executor, fakeDiff } = makeAdapter(
+      happyGit,
+      {},
+      { outcome: 'findings', findings: [{ path: 'src/other.ts', rule: 'outside-owned-paths' }] },
+    );
+
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(OWNED));
+
+    expect(fakeDiff.requests).toEqual([
+      {
+        worktreePath: WORKTREE,
+        baseCommit: BASE,
+        allowedPathPrefixes: ['src'],
+        ownedPaths: ['src/'],
+        expectedArtifacts: ['docs/out.md'],
+      },
+    ]);
+    expect(results[1]).toMatchObject({
+      name: 'diff-check',
+      verdict: 'fail',
+      detail: '1 finding(s): src/other.ts outside-owned-paths',
+    });
+    expect(results[2]).toMatchObject({ kind: 'command', verdict: 'skipped' });
+    expect(executor.argvRecords.some((argv) => argv[0] === 'sh')).toBe(false);
+  });
+
+  it('omits ownedPaths and expectedArtifacts from laneDiffCheck when they are undefined or absent', async () => {
+    const { adapter, fakeDiff } = makeAdapter(happyGit);
+
+    await adapter.evaluateGatePredicates({ ...REQUEST, ownedPaths: undefined, expectedArtifacts: undefined });
+    await adapter.evaluateGatePredicates(REQUEST);
+
+    expect(fakeDiff.requests).toHaveLength(2);
+    for (const request of fakeDiff.requests) {
+      expect(request).not.toHaveProperty('ownedPaths');
+      expect(request).not.toHaveProperty('expectedArtifacts');
+    }
+  });
+
+  it('keys the predicate cache on ownedPaths and expectedArtifacts, telling omitted apart from empty', () => {
+    const key = (ownedPaths: readonly string[] | undefined, expectedArtifacts: readonly string[] | undefined) =>
+      predicateCacheKey(REQUEST, { ownedPaths, expectedArtifacts });
+    const keys = [
+      key(undefined, undefined),
+      key([], undefined),
+      key(['src/'], undefined),
+      key(['src/a.ts'], undefined),
+      key(undefined, ['src/']),
+      key(['src/'], ['src/']),
+      key(['ab'], undefined),
+      key(['a', 'b'], undefined),
+    ];
+
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(key(['src/'], undefined)).toBe(key(['src/'], undefined));
+  });
+
+  it('refuses malformed or getter-backed ownedPaths and expectedArtifacts as unavailable without running commands', async () => {
+    const sparse: string[] = ['src/'];
+    sparse.length = 2;
+    const enormous: string[] = [];
+    enormous.length = 5000;
+    const overCap = Array.from({ length: 1025 }, () => 'src/');
+    let getterRuns = 0;
+    const revokedElement = new Proxy(['src/'], {
+      getOwnPropertyDescriptor() {
+        throw new Error('reflection refused');
+      },
+    });
+    const malformedValues: readonly [string, unknown][] = [
+      ['null', null],
+      ['a string', 'src/'],
+      ['an array-like object', { length: 1, 0: 'src/' }],
+      ['a sparse array', sparse],
+      ['an enormous-length array', enormous],
+      ['an array over the cap', overCap],
+      ['a non-string entry', [7]],
+      ['a blank entry', ['']],
+      ['a prototype-polluting entry', ['constructor']],
+      ['a proxy whose reflection throws', revokedElement],
+    ];
+
+    for (const field of ['ownedPaths', 'expectedArtifacts'] as const) {
+      for (const [label, value] of malformedValues) {
+        const { adapter, executor, fakeDiff } = makeAdapter(happyGit);
+        const result = await adapter.evaluateGatePredicates({ ...REQUEST, [field]: value } as unknown as EvaluateGatePredicatesRequest);
+        expect(result, `${field} as ${label}`).toEqual({
+          outcome: 'unavailable',
+          reason: 'gate predicate request is malformed',
+        });
+        expect(executor.argvRecords, `${field} as ${label}`).toHaveLength(0);
+        expect(fakeDiff.requests, `${field} as ${label}`).toHaveLength(0);
+      }
+
+      const getterRequest = Object.defineProperty({ ...REQUEST }, field, {
+        enumerable: true,
+        get() {
+          getterRuns += 1;
+          return ['src/'];
+        },
+      }) as EvaluateGatePredicatesRequest;
+      const { adapter, executor } = makeAdapter(happyGit);
+      expect(await adapter.evaluateGatePredicates(getterRequest), `${field} as a getter`).toEqual({
+        outcome: 'unavailable',
+        reason: 'gate predicate request is malformed',
+      });
+      expect(executor.argvRecords, `${field} as a getter`).toHaveLength(0);
+    }
+
+    expect(getterRuns).toBe(0);
+  });
+
+  it('refuses a Proxy-controlled ownedPaths as malformed without running any of its traps', async () => {
+    let trapRuns = 0;
+    const counted = (): void => {
+      trapRuns += 1;
+    };
+    const proxied = new Proxy(['src/'], {
+      get(target, property, receiver) {
+        counted();
+        return Reflect.get(target, property, receiver);
+      },
+      getOwnPropertyDescriptor(target, property) {
+        counted();
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+      ownKeys(target) {
+        counted();
+        return Reflect.ownKeys(target);
+      },
+    });
+    const { adapter, executor, fakeDiff } = makeAdapter(happyGit);
+
+    const result = await adapter.evaluateGatePredicates({ ...REQUEST, ownedPaths: proxied } as unknown as EvaluateGatePredicatesRequest);
+
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'gate predicate request is malformed' });
+    expect(trapRuns).toBe(0);
+    expect(executor.argvRecords).toHaveLength(0);
+    expect(fakeDiff.requests).toHaveLength(0);
   });
 });
 

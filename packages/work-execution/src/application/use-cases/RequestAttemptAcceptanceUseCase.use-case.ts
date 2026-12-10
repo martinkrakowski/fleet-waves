@@ -72,9 +72,30 @@ import {
   type ExecutionJournalPort,
 } from '../ports/out/ExecutionJournalPort.out-port.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** The most owned or expected entries the gate reads from a frozen manifest. */
+const GATE_PATH_LIST_CAP = 4096;
+/** Entries an owned or expected list may never carry: prototype-polluting names. */
+const GATE_PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * A present owned or expected list of a frozen manifest: a bounded dense array
+ * of non-empty strings (non-empty itself when `requireNonEmpty`), or null.
+ */
+function readManifestPathList(value: unknown, requireNonEmpty: boolean): readonly string[] | null {
+  const dense = readBoundedDenseArray(value, GATE_PATH_LIST_CAP);
+  if (dense === null || (requireNonEmpty && dense.length === 0)) {
+    return null;
+  }
+  const usable = dense.array.every(
+    (entry) => isNonEmptyString(entry) && !GATE_PATH_LIST_FORBIDDEN_ENTRIES.includes(entry),
+  );
+  return usable ? (dense.array as string[]) : null;
 }
 
 /**
@@ -1185,6 +1206,22 @@ export class RequestAttemptAcceptanceUseCase
     if (manifest.baseCommit !== attempt.baseCommit) {
       return gateUnknown('Frozen brief base commit does not match the attempt base commit');
     }
+    const ownedPathsField = manifest['ownedPaths'];
+    const ownedPaths =
+      ownedPathsField === undefined ? undefined : readManifestPathList(ownedPathsField, true);
+    if (ownedPaths === null) {
+      return gateUnknown(
+        `Frozen brief manifest 'ownedPaths' for attempt ${id} must be a non-empty bounded array of non-empty strings`,
+      );
+    }
+    const expectedArtifactsField = manifest['expectedArtifacts'];
+    const expectedArtifacts =
+      expectedArtifactsField === undefined ? undefined : readManifestPathList(expectedArtifactsField, false);
+    if (expectedArtifacts === null) {
+      return gateUnknown(
+        `Frozen brief manifest 'expectedArtifacts' for attempt ${id} must be a bounded array of non-empty strings`,
+      );
+    }
     const created = AcceptanceSpec.create(manifest.acceptanceSpec);
     if (!created.success || created.value === undefined) {
       return gateUnknown(
@@ -1424,6 +1461,8 @@ export class RequestAttemptAcceptanceUseCase
         baseCommit: attempt.baseCommit,
         candidateHeadSha,
         allowedPathPrefixes,
+        ...(ownedPaths !== undefined ? { ownedPaths } : {}),
+        ...(expectedArtifacts !== undefined ? { expectedArtifacts } : {}),
         spec: spec.toJSON(),
       });
       if (gateResult.outcome === 'pending') {
