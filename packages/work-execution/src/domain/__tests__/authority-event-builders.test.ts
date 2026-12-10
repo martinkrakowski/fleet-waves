@@ -200,6 +200,18 @@ describe('authority event builders', () => {
     expect(authorityEventForMembershipChange(validMembershipInput(), detectNothing).ok).toBe(true);
   });
 
+  it('refuses a sparse array nested inside a field with invalid-input', () => {
+    const nestedSparse: unknown[] = [];
+    nestedSparse[1] = 'op.alice';
+    for (const field of ['actor', 'organizationId', 'beforeRevision']) {
+      const input = { ...validMembershipInput(), [field]: nestedSparse };
+      expect(authorityEventForMembershipChange(input, detectNothing)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(authorityEventForKeyChange(input, detectNothing)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+    const digestInput = { ...validBreakGlassInput(), actor: nestedSparse };
+    expect(authorityEventForBreakGlass(digestInput, detectNothing)).toEqual({ ok: false, reason: 'invalid-input' });
+  });
+
   it('refuses functions, Maps, Sets, Dates and other non-plain objects with invalid-input', () => {
     const inputs: unknown[] = [() => validMembershipInput(), new Map(), new Set(), new Date(0), Object.create(validMembershipInput())];
     for (const input of inputs) {
