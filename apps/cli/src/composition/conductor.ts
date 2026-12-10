@@ -3,6 +3,7 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
+import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 
@@ -547,6 +548,7 @@ export function composeConductor(input: ComposeConductorInput) {
       runJournal: laneRunJournal,
       runRepo: laneRunRepository,
       halt: conductorHalt,
+      isProxy: types.isProxy,
       reconcile: reconcileAttempt,
       mergeRecordRepo: reaperMergeRecordRead,
       runner,

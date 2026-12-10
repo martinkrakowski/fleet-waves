@@ -367,6 +367,28 @@ describe('conductor reap --worktrees (EX-2b)', () => {
     expect(doc.refused[0]!.runId).toBe(RUN_ID);
   });
 
+  it('--yes still runs the removal pass when the conductor halt and the kill-all halt are set', async () => {
+    const runtime = createFleetCliRuntime({ stateDir: tempStateDir() });
+    await seedMergedRun(runtime);
+    expect((await runConductor(runtime, ['halt'])).code).toBe(0);
+    vi.spyOn(runtime.conductor.killallHalt, 'read').mockResolvedValue({ state: 'halted' } as never);
+    const reap = vi.spyOn(runtime.conductor.reapLaneWorktrees, 'reapLaneWorktrees').mockResolvedValue({
+      outcome: 'reaped',
+      dryRun: false,
+      removed: [{ runId: RUN_ID, branchTip: COMMIT }],
+      alreadyRemoved: [],
+      refused: [],
+      skipped: [],
+      journalFailed: [],
+    });
+    const result = await runConductor(runtime, ['reap', '--worktrees', '--yes']);
+    expect(result.code).toBe(0);
+    expect(reap).toHaveBeenCalledTimes(1);
+    const doc = JSON.parse(result.stdout[0]!) as { outcome: string; removed: unknown[] };
+    expect(doc.outcome).toBe('reaped');
+    expect(doc.removed).toHaveLength(1);
+  });
+
   it('prints journalFailed and exits 1 when any journal append failed', async () => {
     const runtime = createFleetCliRuntime({ stateDir: tempStateDir() });
     await seedMergedRun(runtime);

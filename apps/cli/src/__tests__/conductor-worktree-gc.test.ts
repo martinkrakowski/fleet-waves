@@ -11,6 +11,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from '../composition.js';
+import { types } from 'node:util';
+
+import { readSweepHaltStatus } from '@fleet/work-execution';
+
 import { maybeSweepWorktrees } from '../conductor.js';
 import { lockHostTag, withFileLock } from '../file-store.js';
 import {
@@ -72,9 +76,13 @@ function fakeRuntime(opts: {
   reap?: ReturnType<typeof vi.fn>;
   zombies?: ReturnType<typeof vi.fn>;
   gateSweep?: ReturnType<typeof vi.fn>;
+  halt?: unknown;
+  killallHalt?: unknown;
 }): FleetCliRuntime {
   return {
     conductor: {
+      halt: 'halt' in opts ? opts.halt : { read: vi.fn(async () => ({ state: 'clear', record: null })) },
+      killallHalt: 'killallHalt' in opts ? opts.killallHalt : { read: vi.fn(async () => ({ state: 'clear' })) },
       reapLaneWorktrees: { reapLaneWorktrees: opts.reap ?? vi.fn(async () => reaped([])) },
       sweepGateJobs: { sweep: opts.gateSweep ?? vi.fn(async () => swept()) },
       reapZombies: {
@@ -467,6 +475,95 @@ describe('maybeSweepWorktrees driver mode', () => {
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap }), {} as never, { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(reap).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('automatic sweep halt gate', () => {
+  const completed = { outcome: 'completed', halted: false, progressed: true, runs: [{ runId: 'r', outcome: 'advanced', steps: [{ outcome: 'entered', state: 'merged' }] }], attention: [] } as never;
+  const clearHalt = { read: async () => ({ state: 'clear', record: null }) };
+  const clearKillall = { read: async () => ({ state: 'clear' }) };
+
+  async function liveSweep(runtime: FleetCliRuntime): Promise<string[]> {
+    const lines: string[] = [];
+    const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
+    await maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return lines;
+  }
+
+  it('removes nothing and logs halted under a conductor halt', async () => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    const zombies = vi.fn();
+    const gateSweep = vi.fn(async () => swept());
+    const lines = await liveSweep(fakeRuntime({ reap, zombies, gateSweep, halt: { read: async () => ({ state: 'halted', record: null }) } }));
+    expect(reap).not.toHaveBeenCalled();
+    expect(zombies).not.toHaveBeenCalled();
+    expect(gateSweep).not.toHaveBeenCalled();
+    expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } });
+  });
+
+  it('removes nothing and reports halted under a kill-all halt', async () => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    const runtime = fakeRuntime({ reap, halt: clearHalt, killallHalt: { read: async () => ({ state: 'halted' }) } });
+    const summary = await sweepWorktrees({
+      runtime, reaper: REAPER, nowIso: NOW, dryRun: false,
+      checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
+    });
+    expect(reap).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ runWorktrees: { outcome: 'refused', reason: 'halted' }, idleWorktrees: null, orphanWorktrees: null, gateJobs: null, retrySoon: false });
+  });
+
+  it.each([
+    ['a throwing conductor read', { read: async () => { throw new Error('x'); } }, clearKillall],
+    ['an unreadable conductor state', { read: async () => ({ state: 'unreadable' }) }, clearKillall],
+    ['an unreadable kill-all state', clearHalt, { read: async () => ({ state: 'unreadable' }) }],
+    ['an absent conductor port', undefined, clearKillall],
+    ['an absent kill-all port', clearHalt, undefined],
+  ])('removes nothing and logs halt-unreadable for %s', async (_name, halt, killallHalt) => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    const zombies = vi.fn();
+    const lines = await liveSweep(fakeRuntime({ reap, zombies, halt, killallHalt }));
+    expect(reap).not.toHaveBeenCalled();
+    expect(zombies).not.toHaveBeenCalled();
+    expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halt-unreadable' } });
+    const runtime = fakeRuntime({ reap, halt, killallHalt });
+    const summary = await sweepWorktrees({
+      runtime, reaper: REAPER, nowIso: NOW, dryRun: false,
+      checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
+    });
+    expect(summary).toMatchObject({ runWorktrees: { outcome: 'unknown', reason: 'halt-unreadable' }, retrySoon: true });
+  });
+
+  it('maps a throwing halt check to halt-unreadable', async () => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false,
+      checkHalt: async () => { throw new Error('boom'); },
+    });
+    expect(reap).not.toHaveBeenCalled();
+    expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'halt-unreadable' });
+  });
+
+  it('removes nothing when the halt is set after the pass started', async () => {
+    const reap = vi.fn(async () => reaped(['run-a']));
+    let halted = false;
+    const halt = { read: async () => (halted ? { state: 'halted', record: null } : { state: 'clear', record: null }) };
+    const runtime = fakeRuntime({ reap, halt });
+    const lines: string[] = [];
+    const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
+    const maybe = maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
+    halted = true; // set between scheduling and the sweep's own halt read
+    await maybe;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(reap).not.toHaveBeenCalled();
+    expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } });
+  });
+
+  it('sweeps as before when both halts are clear', async () => {
+    const reap = vi.fn(async () => reaped([]));
+    const lines = await liveSweep(fakeRuntime({ reap }));
+    expect(reap).toHaveBeenCalledTimes(1);
+    expect(lines.join('')).not.toContain('halt');
   });
 });
 
