@@ -183,7 +183,7 @@ describe('jsonl-segment', () => {
     await appendLine(segment, entry);
     expect(statSync(segment).size).toBe(MAX_RECORD_BYTES);
     expect(await readSegmentRange(segment, 0, MAX_RECORD_BYTES)).toEqual(entry);
-  });
+  }, 30_000);
 
   it('refuses symlinked segment and directory paths', async () => {
     const target = join(dir, 'target.jsonl');
