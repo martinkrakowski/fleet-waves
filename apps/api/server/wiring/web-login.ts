@@ -12,6 +12,7 @@ import { join } from "node:path";
  * (server-side only), which consumes it, removes the code file from the state
  * directory (the spent credential must never remain on disk), and establishes
  * an interactive session scoped to `read`, `message`, `operate`, and `tail`.
+ * A code expires; a new one is issued on expiry, logout and session expiry.
  */
 
 export const WEB_LOGIN_PATH = "/sessions/login";
@@ -20,10 +21,24 @@ export const WEB_LOGIN_CODE_FILE = "web-login-code.json"; // inside the state di
 export const WEB_LOGIN_ACTOR = "owner"; // the fixed actor; owner identity is a later decision (brief §8)
 export const WEB_LOGIN_SCOPES = ["read", "message", "operate", "tail"] as const;
 export const WEB_LOGIN_CODE_MAX_LENGTH = 128;
+/** A code older than this is refused and replaced. */
+export const WEB_LOGIN_CODE_TTL_MS = 15 * 60 * 1000;
+/** Consecutive mismatched codes before the login is throttled. */
+export const WEB_LOGIN_MAX_FAILURES = 5;
+export const WEB_LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
+
+export type WebLoginCheck =
+  | { ok: true }
+  | { ok: false; reason: string; throttled?: never; retryAfterSeconds?: never }
+  | { ok: false; reason: string; throttled: true; retryAfterSeconds: number };
 
 let storedCode: string | null = null;
 let consumed = false;
 let codeFilePath: string | null = null;
+let codeStateDir: string | null = null;
+let issuedAtMs: number | null = null;
+let consecutiveFailures = 0;
+let lockedUntilMs = 0;
 
 export function isWebLoginPath(path: string): boolean {
   return path === WEB_LOGIN_PATH;
@@ -50,6 +65,10 @@ export function removeWebLoginCodeFile(stateDir: string): void {
 export function issueWebLoginCode(stateDir: string): string | null {
   const filePath = join(stateDir, WEB_LOGIN_CODE_FILE);
   codeFilePath = filePath;
+  codeStateDir = stateDir;
+  issuedAtMs = null;
+  consecutiveFailures = 0;
+  lockedUntilMs = 0;
   let tempPath: string | null = null;
   let code: string;
   try {
@@ -82,7 +101,24 @@ export function issueWebLoginCode(stateDir: string): string | null {
   }
   storedCode = code;
   consumed = false;
+  issuedAtMs = Date.now();
   return code;
+}
+
+function isCodeExpired(nowMs: number): boolean {
+  return storedCode !== null && issuedAtMs !== null && nowMs - issuedAtMs > WEB_LOGIN_CODE_TTL_MS;
+}
+
+/**
+ * Issue a new code into the state directory last used by `issueWebLoginCode`.
+ * A no-op when no state directory is known, or while an unexpired code is still
+ * outstanding (so a login in progress keeps the code it presented).
+ */
+export function reissueWebLoginCode(): void {
+  if (codeStateDir === null || (storedCode !== null && !isCodeExpired(Date.now()))) {
+    return;
+  }
+  issueWebLoginCode(codeStateDir);
 }
 
 /**
@@ -90,8 +126,34 @@ export function issueWebLoginCode(stateDir: string): string | null {
  * stays usable until the caller commits to a login by calling
  * `consumeWebLoginCode`. Every refusal reason is a fixed, short, host-free
  * string; the presented value is never included.
+ *
+ * Two things do change state: an expired code is discarded and replaced, and
+ * mismatched codes count towards a temporary throttle.
  */
-export function verifyWebLoginCode(presented: unknown): { ok: true } | { ok: false; reason: string } {
+export function verifyWebLoginCode(presented: unknown): WebLoginCheck {
+  const nowMs = Date.now();
+  if (nowMs < lockedUntilMs) {
+    return {
+      ok: false,
+      reason: "web login throttled",
+      throttled: true,
+      retryAfterSeconds: Math.max(1, Math.ceil((lockedUntilMs - nowMs) / 1000)),
+    };
+  }
+  if (isCodeExpired(nowMs)) {
+    storedCode = null;
+    issuedAtMs = null;
+    if (codeFilePath !== null) {
+      try {
+        rmSync(codeFilePath, { force: true });
+      } catch {
+        // ignore removal failure; the code is already discarded in memory
+      }
+      codeFilePath = null;
+    }
+    reissueWebLoginCode();
+    return { ok: false, reason: "web login code expired" };
+  }
   if (typeof presented !== "string") {
     return { ok: false, reason: "web login code missing" };
   }
@@ -107,8 +169,14 @@ export function verifyWebLoginCode(presented: unknown): { ok: true } | { ok: fal
   const presentedBuf = Buffer.from(presented, "utf8");
   const storedBuf = Buffer.from(storedCode, "utf8");
   if (presentedBuf.length !== storedBuf.length || !timingSafeEqual(presentedBuf, storedBuf)) {
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= WEB_LOGIN_MAX_FAILURES) {
+      lockedUntilMs = nowMs + WEB_LOGIN_LOCKOUT_MS;
+    }
     return { ok: false, reason: "web login code refused" };
   }
+  consecutiveFailures = 0;
+  lockedUntilMs = 0;
   return { ok: true };
 }
 
@@ -119,12 +187,13 @@ export function verifyWebLoginCode(presented: unknown): { ok: true } | { ok: fal
  * reason is a fixed, short, host-free string; the presented value is never
  * included.
  */
-export function consumeWebLoginCode(presented: unknown): { ok: true } | { ok: false; reason: string } {
+export function consumeWebLoginCode(presented: unknown): WebLoginCheck {
   const check = verifyWebLoginCode(presented);
   if (!check.ok) {
     return check;
   }
   storedCode = null;
+  issuedAtMs = null;
   consumed = true;
   if (codeFilePath !== null) {
     try {
@@ -137,8 +206,13 @@ export function consumeWebLoginCode(presented: unknown): { ok: true } | { ok: fa
   return { ok: true };
 }
 
-/** Tests only: clear the stored code and the consumed flag. */
+/** Tests only: clear all login state, the remembered state directory included. */
 export function resetWebLogin(): void {
   storedCode = null;
   consumed = false;
+  codeFilePath = null;
+  codeStateDir = null;
+  issuedAtMs = null;
+  consecutiveFailures = 0;
+  lockedUntilMs = 0;
 }

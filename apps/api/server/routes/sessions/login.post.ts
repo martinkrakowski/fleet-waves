@@ -34,6 +34,13 @@ export default defineEventHandler((event) => {
   // it is consumed only after the session exists, never before (fix round 2).
   const verified = verifyWebLoginCode(presented);
   if (!verified.ok) {
+    if (verified.throttled) {
+      setResponseStatus(event, 429);
+      setResponseHeader(event, "retry-after", verified.retryAfterSeconds);
+      process.stderr.write("web login refused: throttled\n");
+      return { error: "Too Many Requests: web login temporarily throttled" };
+    }
+    process.stderr.write(`web login refused: ${verified.reason}\n`);
     setResponseStatus(event, 403);
     return { error: "Forbidden: the web login code was refused" };
   }
@@ -43,6 +50,7 @@ export default defineEventHandler((event) => {
     scopes: WEB_LOGIN_SCOPES,
   });
   if (session === null) {
+    process.stderr.write("web login refused: no interactive session could be established\n");
     setResponseStatus(event, 403);
     return { error: "Forbidden: no interactive session could be established" };
   }
