@@ -64,7 +64,12 @@ const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 const DEFAULT_READ_TIMEOUT_MS = 2000;
 const PRIVATE_KEY_BODY_PLACEHOLDER = '[REDACTED:private-key-body]';
-/** How far before a window start the adapter looks for the last key-block marker. */
+/**
+ * How far before a window start the adapter looks for the last key-block
+ * marker. Block state at the window start is decided from this many bytes
+ * before it; a marker further back is not considered, so such a block is
+ * treated as closed. The bound is far larger than any key block.
+ */
 export const LOOKBACK_BYTES = 256 * 1024;
 const KEY_ANCHOR = 'PRIVATE KEY';
 const MARKER_REACH = 64;
@@ -181,6 +186,8 @@ function endsInsideKeyBlock(text: string): boolean {
  * Decides from a bounded lookback whether the window starts inside a key
  * block. The lookback text is only inspected, never returned. The first line
  * of the lookback is dropped unless it is known to start at a line boundary.
+ * Only the LOOKBACK_BYTES before the window start are considered: a marker
+ * further back is not seen, so a block that began there counts as closed.
  */
 function windowStartsInsideKeyBlock(
   before: Buffer,
@@ -263,9 +270,8 @@ async function readFully(handle: FileHandle, position: number, length: number): 
  * the parent must be `rootDir` or inside it. The descriptor is then opened
  * with `O_NOFOLLOW` and `O_NONBLOCK` (so a FIFO cannot block), checked for
  * type, and its (dev, ino) must equal that of a fresh `lstat` of the path.
- * Node has no `openat` with a directory descriptor, so a symlink swapped into
- * an intermediate path segment between the check and the open is a residual
- * race this check does not close.
+ * Confinement is resolved first; then the final path component is opened
+ * without following a link and the opened file's identity is compared.
  */
 export async function readBoundedTailBytes(
   filePath: string,
@@ -369,6 +375,12 @@ export class LaneStreamTailAdapter implements LaneStreamTailPort {
     this.waiter = options.waiter ?? defaultWaiter;
   }
 
+  /**
+   * The cursor is a byte offset into an append-only stream file. A cursor
+   * beyond the file's size, before the retained window, or not on a line
+   * boundary is `cursor-expired`; replacing the file's content is outside
+   * the contract.
+   */
   async tailLaneStream(request: LaneStreamTailRequest): Promise<LaneStreamTailResult> {
     const parsed = parseLaneStreamTailRequest(request, types.isProxy);
     if (!parsed.ok) {

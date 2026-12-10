@@ -668,3 +668,40 @@ describe('LaneStreamTailAdapter canonical marker lines', () => {
     expect(lines).toEqual([BEGIN_OUT, MARK, MARK, END_OUT]);
   });
 });
+
+describe('LaneStreamTailAdapter lookback and cursor contracts', () => {
+  it('treats a block whose BEGIN lies further back than the lookback as closed', async () => {
+    const root = await makeRoot();
+    const filler = `${'f'.repeat(100)}\n`.repeat(Math.ceil(LOOKBACK_BYTES / 101) + 50);
+    await writeLog(root, `${BEGIN}\n${filler}${BODY}\nplain\n`);
+    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 200, maxLines: 2 });
+
+    expect(await adapter.tailLaneStream({ runId: RUN_ID })).toMatchObject({
+      outcome: 'ok',
+      lines: [BODY, 'plain'],
+    });
+  });
+
+  it('returns cursor-expired when the file is shorter than the cursor', async () => {
+    const root = await makeRoot();
+    await writeLog(root, 'one\ntwo\nthree\n');
+    const adapter = new LaneStreamTailAdapter({ rootDir: root });
+    await writeLog(root, 'one\n');
+
+    expect(await adapter.tailLaneStream({ runId: RUN_ID, cursor: 8 })).toEqual({
+      outcome: 'cursor-expired',
+      earliestCursor: 0,
+    });
+  });
+
+  it('returns cursor-expired when the cursor is not on a line boundary after the content changed', async () => {
+    const root = await makeRoot();
+    await writeLog(root, 'abcdefgh\nijkl\n');
+    const adapter = new LaneStreamTailAdapter({ rootDir: root });
+
+    expect(await adapter.tailLaneStream({ runId: RUN_ID, cursor: 4 })).toEqual({
+      outcome: 'cursor-expired',
+      earliestCursor: 0,
+    });
+  });
+});
