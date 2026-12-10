@@ -50,11 +50,14 @@ import {
   type WorktreeExistencePort,
   latestGateJobKey,
   gateJobKeyHash,
+  formatGateHostCensusExcerpt,
+  parseGateHostCensus,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
+  type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
   type BlindCheck,
@@ -106,6 +109,8 @@ export interface SentinelCliOptions {
   readonly creditTransport?: (timeoutMs: number) => Promise<unknown>;
   /** INV10's existence probe (tests only); production resolves each recorded host through the installation. */
   readonly worktreeExistence?: WorktreeExistencePort;
+  /** The gate-host census transport (tests only); production reads FLEET_SENTINEL_GATE_HOST. */
+  readonly gateHostExecutor?: CommandExecutorPort;
 }
 
 function isValidArgv(argv: unknown): argv is readonly string[] {
@@ -749,6 +754,36 @@ function doctorText(summary: DoctorSummary): string {
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
 }
 
+const UNKNOWN_CENSUS = 'census=unknown';
+const GATE_HOST_CENSUS_DELIMITER = '\n---LOADAVG---\n';
+const GATE_HOST_CENSUS_ARGV = ['sh', '-c', "ps -eo etimes=,args= && printf '\\n---LOADAVG---\\n' && cat /proc/loadavg"] as const;
+
+function gateHostExecutorFrom(gateHost: string | undefined): CommandExecutorPort | undefined {
+  if (gateHost === undefined) return undefined;
+  return gateHost === 'local' ? new LocalExecutor() : new SshExecutor({ host: gateHost });
+}
+
+/**
+ * The gate-host census line for a failing INV1 or INV11: one bounded read-only command on the configured gate host.
+ * `census=unknown` on missing configuration, a failed, timed-out or unparseable run. Never throws.
+ */
+async function gateHostCensusExcerpt(options: SentinelCliOptions): Promise<string> {
+  try {
+    const executor = options.gateHostExecutor ?? gateHostExecutorFrom(envValue(options.env ?? process.env, 'FLEET_SENTINEL_GATE_HOST'));
+    if (executor === undefined) return UNKNOWN_CENSUS;
+    const result = await executor.run(GATE_HOST_CENSUS_ARGV, { timeoutMs: 10_000, maxBufferBytes: 512 * 1024 });
+    if (result.exitCode !== 0 || result.signal !== null || result.error !== undefined || result.errorCode !== undefined) return UNKNOWN_CENSUS;
+    const stdout: unknown = result.stdout;
+    if (typeof stdout !== 'string') return UNKNOWN_CENSUS;
+    const at = stdout.indexOf(GATE_HOST_CENSUS_DELIMITER);
+    if (at < 0) return UNKNOWN_CENSUS;
+    const parsed = parseGateHostCensus({ psText: stdout.slice(0, at), loadAvgText: stdout.slice(at + GATE_HOST_CENSUS_DELIMITER.length) }, types.isProxy);
+    return parsed.ok ? formatGateHostCensusExcerpt(parsed.census) : UNKNOWN_CENSUS;
+  } catch {
+    return UNKNOWN_CENSUS;
+  }
+}
+
 /** For each failing check, the ids of the other failing checks in the same pass; unknown checks never count. */
 function coFailureExcerpts(results: RunInvariantChecksResult['results']): Readonly<Record<string, readonly string[]>> {
   const failingIds = (results ?? []).filter((r) => r.verdict === 'fail').map((r) => r.id);
@@ -778,7 +813,12 @@ async function runDoctor(
       if (!composed.ok) return { status: 'skipped', reason: composed.reason };
       run = composed.run;
     }
-    const excerptsByInvariant = coFailureExcerpts(doctorResults);
+    const excerptsByInvariant: Record<string, readonly string[]> = { ...coFailureExcerpts(doctorResults) };
+    const censusChecks = doctorResults.filter((r) => (r.id === 'INV1' || r.id === 'INV11') && r.verdict === 'fail');
+    if (censusChecks.length > 0) {
+      const census = await gateHostCensusExcerpt(options);
+      for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
+    }
     const request: DiagnoseInvariantFailureRequest = {
       projectId: doctorProjectId(options),
       results: doctorResults,
