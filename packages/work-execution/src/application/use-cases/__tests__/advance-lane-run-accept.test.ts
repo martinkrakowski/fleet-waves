@@ -888,7 +888,7 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
     expect(await advance(none)).toEqual({ outcome: 'parked', qualifier: null, reason: 'review-seat-unavailable' });
   });
 
-  it('test 12: an unknown or unavailable pre-merge receipt parks ambiguous pre-merge; a failed one with a blocking finding at round 2 parks blocker-after-round-2 with non-empty findings; a failed one with zero findings parks ambiguous (RV3)', async () => {
+  it('test 12: an unknown or unavailable pre-merge receipt is re-requested once (RVU1), so with no review seat it parks review-seat-unavailable; a failed one with a blocking finding at round 2 parks blocker-after-round-2 with non-empty findings; a failed one with zero findings (an unparseable verdict, RV3) is treated the same way', async () => {
     const unknown = await acceptedHarness('awaiting-premerge');
     unknown.setReceiptAnswer({
       outcome: 'found',
@@ -902,10 +902,11 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
         findings: [],
       },
     });
-    expect(await advance(unknown)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'pre-merge' });
+    // RVU1: an unreadable receipt is re-requested before it parks; this harness wires no review seat.
+    expect(await advance(unknown)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
     const unavailable = await acceptedHarness('awaiting-premerge');
     unavailable.setReceiptAnswer({ outcome: 'unavailable', reason: 'unreadable' });
-    expect(await advance(unavailable)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'pre-merge' });
+    expect(await advance(unavailable)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
     // (i) A failed pre-merge receipt with a blocking finding parks
     // blocker-after-round-2 at round 2 with the causing findings attached.
     const failedBlocking = await acceptedHarness('awaiting-premerge', { round: 2, attemptIds: ['attempt-example-0', 'attempt-example-0a', 'attempt-example-1'] });
@@ -930,7 +931,7 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
       { findingId: 'finding-1', severity: 'major', summary: 'a blocking pre-merge finding', filePath: 'src/ex.ts', line: 4 },
     ]);
     // (ii) A failed pre-merge receipt with zero findings is an unparseable
-    // verdict (RV3 req c): it parks ambiguous pre-merge, never a fix round.
+    // verdict (RV3 req c): re-requested (RVU1), never a fix round; no seat here.
     const failedZero = await acceptedHarness('awaiting-premerge', { round: 2, attemptIds: ['attempt-example-0', 'attempt-example-0a', 'attempt-example-1'] });
     failedZero.setReceiptAnswer({
       outcome: 'found',
@@ -944,7 +945,7 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
         findings: [],
       },
     });
-    expect(await advance(failedZero)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'pre-merge' });
+    expect(await advance(failedZero)).toEqual({ outcome: 'parked', reason: 'review-seat-unavailable', qualifier: null });
   });
 
   it('test 13: CI states pass through at the exact head; a head mismatch reads unknown', async () => {

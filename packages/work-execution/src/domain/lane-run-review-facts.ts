@@ -68,24 +68,39 @@ function finalDetailOf(entries: readonly LaneRunJournalEntryRecord[], key: strin
  * predicate and the review fact so both agree on which generation an intent
  * belongs to. Pure; never throws.
  */
-function latestReviewRetryBoundaryIsoOf(
+function latestReviewRetryBoundaryOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
-): string | null {
-  let latestBoundaryIso: string | null = null;
-  for (const entry of entries) {
+): { readonly iso: string; readonly index: number } | null {
+  let latestIso: string | null = null;
+  let lastIndex = -1;
+  entries.forEach((entry, index) => {
     if (
       entry.kind === 'result' &&
       entry.runId === runId &&
       entry.reasonCode === 'resumed' &&
       entry.detail === 'review-retry'
     ) {
-      if (latestBoundaryIso === null || entry.recordedAtIso > latestBoundaryIso) {
-        latestBoundaryIso = entry.recordedAtIso;
+      if (latestIso === null || entry.recordedAtIso > latestIso) {
+        latestIso = entry.recordedAtIso;
       }
+      lastIndex = index;
     }
-  }
-  return latestBoundaryIso;
+  });
+  return latestIso === null ? null : { iso: latestIso, index: lastIndex };
+}
+
+/**
+ * An intent belongs to an older generation when it is journalled before the
+ * boundary entry (journal order, so equal timestamps cannot hide it) or is
+ * stamped strictly earlier than it.
+ */
+function predatesBoundary(
+  boundary: { readonly iso: string; readonly index: number } | null,
+  intentIndex: number,
+  intentIso: string,
+): boolean {
+  return boundary !== null && (intentIndex < boundary.index || intentIso < boundary.iso);
 }
 
 /**
@@ -104,8 +119,8 @@ export function laneRunReviewIntentIgnored(
   if (finalReason !== undefined && finalReason !== null && SKIPPED_REVIEW_FINAL_REASONS.has(finalReason)) {
     return true;
   }
-  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(entries, runId);
-  return latestBoundaryIso !== null && recordedAtIso < latestBoundaryIso;
+  const intentIndex = entries.findIndex((entry) => entry.kind === 'intent' && entry.key === key);
+  return predatesBoundary(latestReviewRetryBoundaryOf(entries, runId), intentIndex, recordedAtIso);
 }
 
 /**
@@ -172,7 +187,7 @@ export function laneRunReviewSeatAvailability(
   if (journal === null) {
     return ALL_SEATS_AVAILABLE;
   }
-  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(journal, runId);
+  const boundary = latestReviewRetryBoundaryOf(journal, runId);
   const latestFinalByKey = new Map<string, { reasonCode: string | null; detail: unknown }>();
   for (const entry of journal) {
     if (entry.kind === 'result' && entry.key !== null && entry.outcome !== 'ambiguous') {
@@ -181,7 +196,7 @@ export function laneRunReviewSeatAvailability(
   }
   const counts = new Map<number, number>();
   const seatNoneCounts = new Map<number, number>();
-  for (const entry of journal) {
+  for (const [entryIndex, entry] of journal.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
       continue;
     }
@@ -192,7 +207,7 @@ export function laneRunReviewSeatAvailability(
     if (parsed.step !== kind || parsed.head12 !== head12) {
       continue;
     }
-    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+    if (predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
       continue;
     }
     const final = latestFinalByKey.get(entry.key);
@@ -261,13 +276,13 @@ export function laneRunReviewFact(
     return NONE_FACT;
   }
 
-  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(entries, runId);
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
 
   const matching: Array<{ readonly key: string; readonly seatIndex: number }> = [];
   let trailingUnreachable = 0;
   let latestUnreachableSeatIndex: number | null = null;
 
-  for (const entry of entries) {
+  for (const [entryIndex, entry] of entries.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
       continue;
     }
@@ -278,7 +293,7 @@ export function laneRunReviewFact(
     if (parsed.step !== kind || parsed.head12 !== head12) {
       continue;
     }
-    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+    if (predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
       continue;
     }
     const finalReason = finalReasonCodeOf(entries, entry.key);
@@ -363,9 +378,9 @@ export function laneRunReviewLatestIntent(
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || head12 === null) {
     return null;
   }
-  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(entries, runId);
+  const boundary = latestReviewRetryBoundaryOf(entries, runId);
   let latest: LaneRunJournalEntryRecord | null = null;
-  for (const entry of entries) {
+  for (const [entryIndex, entry] of entries.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
       continue;
     }
@@ -376,7 +391,7 @@ export function laneRunReviewLatestIntent(
     if (parsed.step !== kind || parsed.head12 !== head12) {
       continue;
     }
-    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+    if (predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
       continue;
     }
     const finalReason = finalReasonCodeOf(entries, entry.key);
@@ -508,9 +523,9 @@ export function laneRunReviewSeatUsage(
   if (journal === null) {
     return NO_SEAT_USAGE;
   }
-  const latestBoundaryIso = latestReviewRetryBoundaryIsoOf(journal, runId);
+  const boundary = latestReviewRetryBoundaryOf(journal, runId);
   const matching: Array<{ readonly key: string; readonly seatIndex: number }> = [];
-  for (const entry of journal) {
+  for (const [entryIndex, entry] of journal.entries()) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
       continue;
     }
@@ -521,7 +536,7 @@ export function laneRunReviewSeatUsage(
     if (parsed.step !== kind || parsed.head12 !== head12) {
       continue;
     }
-    if (latestBoundaryIso !== null && entry.recordedAtIso < latestBoundaryIso) {
+    if (predatesBoundary(boundary, entryIndex, entry.recordedAtIso)) {
       continue;
     }
     const finalReason = finalReasonCodeOf(journal, entry.key);

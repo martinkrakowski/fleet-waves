@@ -852,6 +852,8 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   };
 }
 
+// Inputs are not raw stored objects: `record` is the repository parser's plain copy and `facts` are built by
+// `gatherFacts` through descriptor-only reads (RVU1 boundary test pins the parser side).
 export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, nowIso: string): LaneRunDecision {
   try {
     const now = Date.parse(nowIso);
@@ -1455,6 +1457,14 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
         return requested ?? wait('premerge-pending');
       }
       if (facts.preMerge === 'unknown') {
+        // RVU1: an unreadable receipt with a review fact present is re-requested
+        // once in a fresh session under the review retry rules before it parks.
+        if (facts.preMergeReview !== undefined) {
+          const retried = requestRules('pre-merge', facts.preMergeReview, 'premerge-pending');
+          if (retried !== null) {
+            return retried;
+          }
+        }
         return park('ambiguous', 'pre-merge');
       }
       if (facts.preMerge === 'passed') {
@@ -1541,7 +1551,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     const mergingPreMergeRequest = (): LaneRunDecision | null => {
       if (
         record.tier !== 2 ||
-        facts.preMerge !== 'none' ||
+        (facts.preMerge !== 'none' &&
+          !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
         facts.premergePost === 'refused' ||
         facts.preMergeReviewWired === false
       ) {
