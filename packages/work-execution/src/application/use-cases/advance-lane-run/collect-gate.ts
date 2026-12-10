@@ -7,7 +7,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
 import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
-import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
@@ -634,15 +634,24 @@ async function runTargetedRerun(
     }
     return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
   };
+  const isProxy = ctx.deps.isProxy;
   let answer: TargetedGateRerunResult;
   try {
-    answer = await rerun.targetedGateRerun({
+    const raw: unknown = await rerun.targetedGateRerun({
       attemptId: latest.id,
       candidateHeadSha: latest.artifacts.headCommit,
       gateKey: key,
       failingFiles: plan.failingFiles,
       skippedCommands: plan.skipped,
     });
+    // The answer is host data: it is snapshotted once, inside the guard, so a
+    // null, a non-object or a Proxy that throws on a later read is `unknown`
+    // and every later read is of a plain copy.
+    const snapshot = isProxy === undefined ? null : snapshotPlainData(raw, isProxy);
+    if (snapshot === null || !snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+      return unknown();
+    }
+    answer = snapshot.value as TargetedGateRerunResult;
   } catch {
     return unknown();
   }
