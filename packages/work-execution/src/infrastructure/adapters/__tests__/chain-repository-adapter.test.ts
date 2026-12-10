@@ -65,7 +65,7 @@ describe.each([['memory'], ['file']] as const)('ChainRepositoryAdapter (%s)', (m
     expect(await adapter.recordChainIntent({ record, deadlineIso: deadline() })).toEqual({ outcome: 'recorded' });
     expect(await adapter.readChain(readCmd())).toEqual({ status: 'ok', record });
     expect(await adapter.recordChainIntent({ record, deadlineIso: deadline() })).toEqual({ outcome: 'already-recorded' });
-  }, 30_000);
+  });
 
   it('refuses a different key over an existing chain and keeps the first record', async () => {
     const first = recordOf('example', 'key-a');

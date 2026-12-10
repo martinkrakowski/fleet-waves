@@ -355,7 +355,7 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
     const huge = await both(new FixtureExecutor(hostEnv()), oversize);
     expect(huge.perCall.declaredEnvironmentDigest).toBeUndefined();
     expect(huge.batched.declaredEnvironmentDigest).toBeUndefined();
-  }, 30_000);
+  });
 
   it('a version that does not parse, or a tool that fails, is undefined in both paths', async () => {
     for (const body of ['echo hexagen unknown', 'echo 1.2.3!', 'exit 3', 'echo 1.0; exit 1']) {

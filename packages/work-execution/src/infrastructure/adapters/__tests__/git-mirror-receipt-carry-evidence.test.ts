@@ -102,7 +102,7 @@ describe('GitMirrorReceiptCarryEvidenceAdapter', () => {
       laneChangedPaths: ['src/a.ts'], ci: 'passed', decidedAtIso: '2026-11-27T12:00:00.000Z',
     });
     expect(verdict.carry).toBe(true);
-  }, 30_000);
+  });
 
   it('reads a hand-edited merge as a different tree and a lane-authored path, so it does not carry', async () => {
     const f = await fixture();

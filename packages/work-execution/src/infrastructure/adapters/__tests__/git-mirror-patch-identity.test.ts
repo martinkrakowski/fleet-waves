@@ -626,7 +626,7 @@ describe('GitMirrorPatchIdentityAdapter lanePatchIdentity', () => {
     );
     expect(overlap).toMatchObject({ ok: true, carry: false });
     expect(overlap).toMatchObject({ overlapWithLaneDiff: ['lane.ts'] });
-  }, 30_000);
+  });
 
   it('returns unknown with no further calls when the bare probe times out or suffers a signal', async () => {
     const probeFailures: Array<Partial<CommandRunResult>> = [

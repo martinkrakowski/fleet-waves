@@ -554,11 +554,15 @@ function forEachLauncherLine(text: string, visit: (line: string) => void): boole
   while (position < text.length) {
     if (lines >= MAX_STATUS_LINES) return false;
     lines += 1;
-    const newline = text.indexOf('\n', position);
-    const end = newline === -1 ? text.length : newline;
-    if (end - position > MAX_LAUNCHER_LINE_LENGTH) return false;
-    visit(text.slice(position, end));
-    position = end + 1;
+    const window = text.slice(position, position + MAX_LAUNCHER_LINE_LENGTH + 1);
+    const newline = window.indexOf('\n');
+    if (newline === -1) {
+      if (window.length > MAX_LAUNCHER_LINE_LENGTH) return false;
+      visit(window);
+      break;
+    }
+    visit(window.slice(0, newline));
+    position += newline + 1;
   }
   return true;
 }
