@@ -45,6 +45,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'merge-off', 'notice-recorded', 'notice-refused', 'no-in-scope-findings',
   'gate-congested', // KF-30c2: a gate run that exhausted the gate-slot wait limit; the conductor may retry it
   'gate-run-refused', // GC2: an explicit gate run was refused before anything ran; not an unknown read, never a retry
+  'gate-abandoned-on-stop', // STOP1: a force stop closed an unread gate intent without waiting for the detached job
   'gate-unknown-retried', // GU1: the final `overtaken` result written on an ambiguous gate key when a retry key starts
   'premerge-success', 'premerge-failure', 'premerge-overtaken', // KS7a-2: the merge hold's `premerge` commit status
   // KS7b: the `merge-enqueue` step's final results. The detail of `merge-dropped` / `merge-held` names the

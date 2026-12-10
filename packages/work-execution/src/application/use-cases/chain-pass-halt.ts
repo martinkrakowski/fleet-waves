@@ -174,6 +174,67 @@ export async function isKillallHalted(
   }
 }
 
+/** The verdict of the automatic worktree sweep's halt read. */
+export type SweepHaltStatus = 'clear' | 'halted' | 'halt-unreadable';
+
+async function readSweepPort(
+  port: object | null | undefined,
+  keys: readonly string[],
+  isProxy: IsProxy,
+): Promise<Record<string, unknown> | null> {
+  if (port === undefined || port === null) {
+    return null;
+  }
+  try {
+    const method = readPortMethod(port, isProxy);
+    if (!method.ok || typeof method.value !== 'function') {
+      return null;
+    }
+    const answer = await (method.value as (this: object) => unknown).call(port);
+    return readExactPortSnapshot(answer, keys, isProxy);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The fail-closed halt read before an automatic worktree sweep: both the
+ * conductor halt and the kill-all halt must be present and readable. Either
+ * one halted reads `halted`; an absent port, a refused or throwing read and
+ * any off-contract answer read `halt-unreadable`; only both clear read `clear`.
+ */
+export async function readSweepHaltStatus(
+  halt: Pick<ConductorHaltPort, 'read'> | null | undefined,
+  killallHalt: Pick<KillallHaltMarkerPort, 'read'> | null | undefined,
+  isProxy: IsProxy,
+): Promise<SweepHaltStatus> {
+  const conductor = await readSweepPort(halt, ['state', 'record'], isProxy);
+  const killall = await readSweepPort(killallHalt, ['state'], isProxy);
+  if (conductor === null || killall === null) {
+    return 'halt-unreadable';
+  }
+  let halted = false;
+  if (conductor['state'] === 'halted') {
+    halted = true;
+  } else if (conductor['state'] !== 'clear') {
+    return 'halt-unreadable';
+  } else if (conductor['record'] !== null) {
+    const read = readConductorHaltRecord(conductor['record']);
+    if (!read.ok) {
+      return 'halt-unreadable';
+    }
+    if (read.record.halted !== false) {
+      halted = true;
+    }
+  }
+  if (killall['state'] === 'halted') {
+    halted = true;
+  } else if (killall['state'] !== 'clear') {
+    return 'halt-unreadable';
+  }
+  return halted ? 'halted' : 'clear';
+}
+
 /**
  * The killall train-pause read (KA3-1, fail closed): an absent dependency is
  * not paused; a `null` port, a non-callable `read`, a throw, and every answer
