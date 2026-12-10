@@ -12,13 +12,20 @@ function host(
   maxSlots: number,
   usedSlots: number,
   schedulable: boolean,
+  rank?: number,
 ): Record<string, unknown> {
   return Object.freeze({
     hostId: 'host-' + hostId,
     maxSlots,
     usedSlots,
     schedulable,
+    ...(rank !== undefined ? { rank } : {}),
   });
+}
+
+/** A deep-frozen request carrying a round-robin cursor as given (any value). */
+function withCursor(cursor: unknown): Record<string, unknown> {
+  return Object.freeze({ runId: 'run-1', cursor });
 }
 
 /** A deep-frozen plain request built at runtime. */
@@ -49,13 +56,13 @@ function place(hosts: readonly Record<string, unknown>[], req: Record<string, un
 const FREE_A = () => host('a', 4, 1, true);
 
 describe('decideHostPlacement', () => {
-  it('places on the eligible host with most free slots and breaks ties by hostId ascending', () => {
-    // host-b has more free slots: 5 free vs 2 free.
+  it('places on the lowest-rank host, first in declared order, when no cursor is given', () => {
+    // host-b has more free slots, but with equal rank and no cursor the first declared host wins.
     const result = place([host('a', 4, 2, true), host('b', 8, 3, true)], request('1'));
-    expect(result).toEqual({ outcome: 'placed', hostId: 'host-b' });
-    // Equal free slots: tie broken by hostId ascending (host-a wins over host-b).
-    const tied = place([host('b', 4, 1, true), host('a', 4, 1, true)], request('1'));
-    expect(tied).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(result).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    // Declared order decides, not hostId order: host-b is declared first here.
+    const declaredFirst = place([host('b', 4, 1, true), host('a', 4, 1, true)], request('1'));
+    expect(declaredFirst).toEqual({ outcome: 'placed', hostId: 'host-b' });
   });
 
   it('places on preferredHostId when eligible even if another host has more free slots', () => {
@@ -81,13 +88,96 @@ describe('decideHostPlacement', () => {
     expect(absent).toEqual({ outcome: 'placed', hostId: 'host-a' });
   });
 
-  it('produces identical placement regardless of hosts input order and never mutates deep-frozen inputs', () => {
+  it('follows declared host order, not input-independent order, and never mutates deep-frozen inputs', () => {
     const hosts1 = [host('a', 4, 1, true), host('b', 6, 1, true), host('c', 3, 0, true)];
     const hosts2 = [host('c', 3, 0, true), host('b', 6, 1, true), host('a', 4, 1, true)];
-    expect(place(hosts1, request('1'))).toEqual(place(hosts2, request('1')));
+    expect(place(hosts1, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts2, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-c' });
     // The inputs are still frozen and structurally unchanged after the call.
     expect(Object.isFrozen(hosts1[0])).toBe(true);
     expect(hosts1[0]).toEqual({ hostId: 'host-a', maxSlots: 4, usedSlots: 1, schedulable: true });
+    expect(hosts1).toHaveLength(3);
+    expect(hosts2[0]).toEqual({ hostId: 'host-c', maxSlots: 3, usedSlots: 0, schedulable: true });
+  });
+
+  it('alternates equal-rank hosts in declared order, not alphabetical order', () => {
+    // 'host-midnight' sorts before 'host-solstice', but solstice is declared first.
+    const hosts = [host('solstice', 2, 0, true), host('midnight', 2, 0, true)];
+    expect(place(hosts, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-solstice' });
+    expect(place(hosts, withCursor('host-solstice'))).toEqual({ outcome: 'placed', hostId: 'host-midnight' });
+    expect(place(hosts, withCursor('host-midnight'))).toEqual({ outcome: 'placed', hostId: 'host-solstice' });
+  });
+
+  it('wraps around to the first declared host after the last declared host', () => {
+    const hosts = [host('a', 2, 0, true), host('b', 2, 0, true), host('c', 2, 0, true)];
+    expect(place(hosts, withCursor('host-c'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor('host-a'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+    expect(place(hosts, withCursor('host-b'))).toEqual({ outcome: 'placed', hostId: 'host-c' });
+  });
+
+  it('skips a full host and passes the turn to the next declared eligible host', () => {
+    const hosts = [host('a', 2, 2, true), host('b', 2, 0, true), host('c', 2, 0, true)];
+    // The cursor sits on b, so the turn passes to c.
+    expect(place(hosts, withCursor('host-b'))).toEqual({ outcome: 'placed', hostId: 'host-c' });
+    // The cursor sits on c, so the wrap skips the full a and lands on b.
+    expect(place(hosts, withCursor('host-c'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+  });
+
+  it('places on the only host every time for a single-host pool', () => {
+    const hosts = [host('a', 3, 1, true)];
+    expect(place(hosts, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor('host-a'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+  });
+
+  it('parks as no-capacity when all hosts are full', () => {
+    const hosts = [host('a', 1, 1, true), host('b', 2, 2, true)];
+    expect(place(hosts, withCursor('host-a'))).toEqual({ outcome: 'parked', reason: 'no-capacity' });
+    expect(place(hosts, request('1'))).toEqual({ outcome: 'parked', reason: 'no-capacity' });
+  });
+
+  it('keeps a lower rank dominant regardless of cursor or free slots', () => {
+    // host-a has the most free slots but the default rank 100; host-b has rank 1.
+    const hosts = [host('a', 64, 0, true), host('b', 2, 1, true, 1)];
+    expect(place(hosts, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+    expect(place(hosts, withCursor('host-b'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+    expect(place(hosts, withCursor('host-a'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+  });
+
+  it('treats missing or unknown cursor as start at the first declared host', () => {
+    const hosts = [host('a', 2, 0, true), host('b', 2, 0, true)];
+    expect(place(hosts, request('1'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor(null))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor(undefined))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor('   '))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    expect(place(hosts, withCursor('host-zz'))).toEqual({ outcome: 'placed', hostId: 'host-a' });
+    // An unknown cursor starts at the first declared eligible lowest-rank host.
+    const firstFull = [host('a', 1, 1, true), host('b', 2, 0, true)];
+    expect(place(firstFull, withCursor('host-zz'))).toEqual({ outcome: 'placed', hostId: 'host-b' });
+  });
+
+  it('refuses non-string non-null cursor without echoing value', () => {
+    const hosts = [host('a', 2, 0, true)];
+    const secret = { leaked: 'secret-cursor-value' };
+    for (const cursor of [7, true, secret]) {
+      const result = place(hosts, withCursor(cursor));
+      expect(result).toEqual({ outcome: 'refused', reason: 'request.cursor:invalid' });
+      expect(JSON.stringify(result)).not.toContain('secret-cursor-value');
+    }
+  });
+
+  it('refuses invalid host rank', () => {
+    const req = request('1');
+    for (const rank of [1.5, -1, 1001, '5', Number.NaN]) {
+      expect(decideHostPlacement([host('a', 2, 0, true, rank as number)], req)).toEqual({
+        outcome: 'refused',
+        reason: 'hosts[0].rank:invalid',
+      });
+    }
+    // The index names the offending entry.
+    expect(decideHostPlacement([FREE_A(), host('b', 2, 0, true, 2000)], req)).toEqual({
+      outcome: 'refused',
+      reason: 'hosts[1].rank:invalid',
+    });
   });
 
   it('parked result carries no hostId and no slot-bearing or reservation field', () => {

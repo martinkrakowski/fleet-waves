@@ -14,6 +14,7 @@ import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-c
 
 import type { AttemptStateValue } from '../../domain/value-objects/AttemptState.vo.js';
 import { parseSeatTool } from '../../domain/execution-records.js';
+import { decideHostPlacement } from '../../domain/host-placement.js';
 import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import type {
   ReserveExecutionCapacityPort,
@@ -340,18 +341,21 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
     let chosen: { host: ChosenHost; worktreePath: string; maxSlots: number } | null = null;
 
     /**
-     * The in-lock selection (H9a2, AB-TP3B): count held reservations per host
-     * name, keep the `available` candidates with a free slot, and pick the
-     * lowest `rank` first (equal rank: most free slots; equal rank and free
-     * slots: lowest name). No candidate with a free slot is `no-capacity`.
-     * The busy-worktree check below reads `chosen` for the (host name, path)
-     * pair, so it always arbitrates the host this claim would actually land
-     * on.
+     * The in-lock selection (H9a2, AB-TP3B, MH6A): count held reservations per
+     * host name, then let the placement decider choose among the `available`
+     * candidates: lowest `rank` first, round-robin in declared host order. The
+     * cursor is the host of the latest first reservation, read from every
+     * reservation (released included) under the same lock; fix-round records
+     * carry no host name and do not move it. No candidate with a free slot is
+     * `no-capacity`. The busy-worktree check below reads `chosen` for the (host
+     * name, path) pair, so it always arbitrates the host this claim would
+     * actually land on.
      */
     const selectRecord =
       candidatesGiven && claim === null
         ? async (
             held: readonly CapacityReservationRecord[],
+            allReservations?: readonly CapacityReservationRecord[],
           ): Promise<SelectRecordUnderLockVerdict> => {
             const heldPerHostName = new Map<string, number>();
             for (const reservation of held) {
@@ -359,25 +363,34 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
               const key = reservation.hostName ?? reservation.hostId;
               heldPerHostName.set(key, (heldPerHostName.get(key) ?? 0) + 1);
             }
-            let best: (typeof available)[number] | null = null;
-            let bestFreeSlots = 0;
-            for (const candidate of available) {
-              const freeSlots = candidate.maxLanes - (heldPerHostName.get(candidate.name) ?? 0);
-              if (freeSlots <= 0) continue;
-              if (
-                best === null ||
-                candidate.rank < best.rank ||
-                (candidate.rank === best.rank && freeSlots > bestFreeSlots) ||
-                (candidate.rank === best.rank &&
-                  freeSlots === bestFreeSlots &&
-                  candidate.name < best.name)
-              ) {
-                best = candidate;
-                bestFreeSlots = freeSlots;
+            let cursorRecord: CapacityReservationRecord | null = null;
+            for (const reservation of allReservations ?? held) {
+              if (typeof reservation.hostName !== 'string' || reservation.hostName === '') continue;
+              if (cursorRecord === null || reservation.reservedAtIso >= cursorRecord.reservedAtIso) {
+                cursorRecord = reservation;
               }
             }
-            if (best === null) {
+            const cursorHostId = cursorRecord?.hostName ?? undefined;
+            const placementHosts = available.map((candidate) => ({
+              hostId: candidate.name,
+              maxSlots: candidate.maxLanes,
+              usedSlots: Math.min(heldPerHostName.get(candidate.name) ?? 0, candidate.maxLanes),
+              schedulable: true,
+              rank: candidate.rank,
+            }));
+            const decision = decideHostPlacement(placementHosts, {
+              runId: request.attemptId,
+              ...(cursorHostId !== undefined ? { cursor: cursorHostId } : {}),
+            });
+            if (decision.outcome === 'parked') {
               return { outcome: 'no-capacity' };
+            }
+            if (decision.outcome === 'refused') {
+              return { outcome: 'refused', reason: decision.reason };
+            }
+            const best = available.find((candidate) => candidate.name === decision.hostId);
+            if (best === undefined) {
+              return { outcome: 'refused', reason: 'placement:unknown-host' };
             }
             const worktreePath = `${best.worktreeRoot.replace(/\/+$/, '')}/${worktreeDigest}`;
             const hostFields: ChosenHost = {
