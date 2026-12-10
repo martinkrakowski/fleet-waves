@@ -323,6 +323,9 @@ describe('RunHealthLogAdapter', () => {
     const orphan = `${fileOf(old)}.123-456-7.tmp`;
     writeFileSync(orphan, 'half');
     touch(orphan, cutoffSeconds - 100);
+    const randomOrphan = `${fileOf(old)}.123-0123456789abcdef.tmp`;
+    writeFileSync(randomOrphan, 'half');
+    touch(randomOrphan, cutoffSeconds - 100);
     const foreign = join(logDir, 'notes.txt');
     writeFileSync(foreign, 'keep');
     touch(foreign, cutoffSeconds - 100);
@@ -332,9 +335,10 @@ describe('RunHealthLogAdapter', () => {
     symlinkSync(target, fileOf(linked));
 
     const log = new RunHealthLogAdapter({ stateDir: dir });
-    expect(await log.prune(NOW_MS)).toEqual({ outcome: 'pruned', removedCount: 2 });
+    expect(await log.prune(NOW_MS)).toEqual({ outcome: 'pruned', removedCount: 3 });
     expect(existsSync(fileOf(old))).toBe(false);
     expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(randomOrphan)).toBe(false);
     expect(existsSync(fileOf(RUN_A))).toBe(true);
     expect(existsSync(fileOf(boundary))).toBe(true);
     expect(existsSync(foreign)).toBe(true);
