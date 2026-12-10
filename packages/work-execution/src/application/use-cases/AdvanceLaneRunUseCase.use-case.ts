@@ -230,9 +230,11 @@ export interface AdvanceLaneRunDependencies {
   /**
    * KS7b: read ALL the merge queue's entries, terminal ones included (the in-port's list shows only live
    * entries, and a merged or dropped entry is exactly what the run must read), read-only; absent →
-   * `not-wired merge-enqueue`.
+   * `not-wired merge-enqueue`. A force stop drops the run's live entry through `dropMergeEntry`;
+   * without it a force stop with a live entry waits.
    */
-  readonly mergeQueue?: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
+  readonly mergeQueue?: Pick<MergeQueueRepositoryPort, 'listMergeEntries'> &
+    Partial<Pick<MergeQueueRepositoryPort, 'dropMergeEntry'>>;
   /** KS7b: the forge repository the queue keys its entries by; absent → `not-wired merge-enqueue`. */
   readonly forgeRepository?: { readonly owner: string; readonly repo: string };
   /** Raise one attention item / keyed owner question per park (K6-3/7); absent → parks raise nothing. */

@@ -82,6 +82,32 @@ function viewOfEntry(raw: unknown, repository: { readonly owner: string; readonl
 }
 
 /**
+ * True when a raw entry is readably for another repository or pull request. An entry that cannot
+ * be read far enough to tell is not. Never throws.
+ */
+function isForeignEntry(raw: unknown, repository: { readonly owner: string; readonly repo: string }, pullRequest: number): boolean {
+  try {
+    if (typeof raw !== 'object' || raw === null) {
+      return false;
+    }
+    const entry = raw as Record<string, unknown>;
+    const repo = entry.repository as Record<string, unknown> | null | undefined;
+    if (typeof repo !== 'object' || repo === null) {
+      return false;
+    }
+    const owner = repo.owner;
+    const name = repo.repo;
+    const number = entry.pullRequest;
+    if (typeof owner !== 'string' || typeof name !== 'string' || typeof number !== 'number') {
+      return false;
+    }
+    return owner !== repository.owner || name !== repository.repo || number !== pullRequest;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The run's entry: the one the intent minted (at this head, enqueued by this run), else the live entry at the run's head (a
  * duplicate someone else enqueued), then followed along its `supersedes` successors to the
  * tip. Null when the queue holds neither. Total; the walk is bounded and cycle-safe.
@@ -270,11 +296,45 @@ export async function performMergeEnqueue(
 }
 
 /**
+ * Settle the intent of a force-stopped run. A merged or dropped answer is still journalled; a live
+ * entry is dropped before the intent closes as overtaken; an absent or superseded one is never
+ * enqueued again. A merging entry, an unwired drop, a refusal and a throw wait.
+ */
+async function settleForceStop(
+  ctx: AdvanceStepContext,
+  decision: ReconcileDecision,
+  request: AdvanceLaneRunRequest,
+  tip: QueueEntryView | null,
+  deadlineIso: string,
+): Promise<AdvanceLaneRunResult> {
+  if (tip !== null && (tip.state === 'merged' || tip.state === 'dropped')) {
+    const final = finalAnswerOf(tip);
+    return final === null ? WAIT : appendFinal(ctx, request, decision, 'completed', final.reasonCode, final.detail);
+  }
+  if (tip !== null && tip.state !== 'superseded') {
+    const mergeQueue = ctx.deps.mergeQueue;
+    if (tip.state === 'merging' || mergeQueue?.dropMergeEntry === undefined) {
+      return WAIT;
+    }
+    try {
+      const answer = await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso });
+      if (answer.outcome !== 'dropped') {
+        return WAIT;
+      }
+    } catch {
+      return WAIT;
+    }
+  }
+  return appendFinal(ctx, request, decision, 'overtaken', 'merge-overtaken', null);
+}
+
+/**
  * The merge-enqueue reconcile: an open intent is settled by reading the queue, never by
  * starting over. A moved head or round is `overtaken`. The entry is found by the minted id (or
  * by the live entry at the head) and followed to its tip: merged, dropped and veto-hold are
  * journalled as the final answer; every other state, an unreadable queue and an unrecognised
- * answer wait. An entry the queue does not hold is enqueued again under the same id.
+ * answer wait. An entry the queue does not hold is enqueued again under the same id. Under a force
+ * stop without a halt, `settleForceStop` decides instead, and an entry that cannot be read waits.
  */
 export async function reconcileMergeEnqueue(
   ctx: AdvanceStepContext,
@@ -310,14 +370,20 @@ export async function reconcileMergeEnqueue(
   if (!Array.isArray(rawEntries)) {
     return WAIT;
   }
+  const forceStop = gathered.facts.stopMode === 'force' && gathered.facts.halted === false;
   const views: QueueEntryView[] = [];
   for (const raw of rawEntries as readonly unknown[]) {
     const view = viewOfEntry(raw, inputs.repository, inputs.pullRequest);
     if (view !== null) {
       views.push(view);
+    } else if (forceStop && !isForeignEntry(raw, inputs.repository, inputs.pullRequest)) {
+      return WAIT;
     }
   }
   const tip = tipOfRunEntry(views, mintedId, inputs.headSha, record.runId);
+  if (forceStop) {
+    return settleForceStop(ctx, decision, request, tip, inputs.deadlineIso);
+  }
   if (tip === null) {
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
   }
