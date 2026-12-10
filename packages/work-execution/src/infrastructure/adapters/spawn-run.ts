@@ -62,6 +62,40 @@ export function allowListedChildEnv(transport: 'local' | 'ssh'): Record<string, 
 /** Grace between the timeout's SIGTERM to the process tree and the SIGKILL. */
 const KILL_GRACE_MS = 500;
 
+/**
+ * How long a killed run waits for its stdio to close after the child exited
+ * (or after SIGKILL) before the pipes are destroyed and the run settles. A
+ * process outside the killed group may hold the inherited pipes open.
+ */
+const KILL_DRAIN_MS = 500;
+
+const spawnErrorOutcome = (error: string): SpawnRunOutcome => ({
+  exitCode: null,
+  signal: null,
+  stdout: '',
+  stderr: '',
+  error,
+  errorCode: 'spawn-error',
+});
+
+/** Name of the first spawn input that carries a NUL byte, if any. */
+function nulInSpawnInput(
+  file: string,
+  args: readonly string[],
+  options: SpawnRunOptions,
+): string | undefined {
+  if (file.includes('\0')) return 'command';
+  if (args.some((arg) => arg.includes('\0'))) return 'argument';
+  if (options.cwd !== undefined && options.cwd.includes('\0')) return 'working directory';
+  if (options.env !== undefined) {
+    for (const [key, value] of Object.entries(options.env)) {
+      if (key.includes('\0')) return 'environment variable name';
+      if (value.includes('\0')) return 'environment variable value';
+    }
+  }
+  return undefined;
+}
+
 export interface SpawnRunOutcome {
   readonly exitCode: number | null;
   readonly signal: string | null;
@@ -143,14 +177,6 @@ function isChildStillRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
-function scheduleGraceKill(child: ChildProcess, killTree: boolean): ReturnType<typeof setTimeout> {
-  return setTimeout(() => {
-    if (isChildStillRunning(child)) {
-      killProcessTree(child, 'SIGKILL', killTree);
-    }
-  }, KILL_GRACE_MS);
-}
-
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -162,6 +188,11 @@ export function runSpawnOutcome(
   options: SpawnRunOptions = {},
 ): Promise<SpawnRunOutcome> {
   return new Promise((resolve) => {
+    const nulField = nulInSpawnInput(file, args, options);
+    if (nulField !== undefined) {
+      resolve(spawnErrorOutcome(`refused: the ${nulField} contains a NUL byte`));
+      return;
+    }
     let settled = false;
     let stdout = '';
     let stderr = '';
@@ -169,6 +200,7 @@ export function runSpawnOutcome(
     let error: string | undefined;
     let errorCode: CommandRunErrorCode | undefined;
     let killGrace: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
     const maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
     const timeoutMs = options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
@@ -176,26 +208,57 @@ export function runSpawnOutcome(
     let buffered = 0;
     let overran = false;
 
-    const child = spawn(file, [...args], {
-      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      // An explicit `env` is the complete child environment. Without one the
-      // child gets the allow-listed host variables, never `process.env`.
-      env:
-        options.env !== undefined
-          ? { ...options.env }
-          : allowListedChildEnv(file === 'ssh' ? 'ssh' : 'local'),
-      // A detached child becomes its own POSIX process-group leader, so the
-      // timeout can kill the tree and not only the direct child.
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(file, [...args], {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        // An explicit `env` is the complete child environment. Without one the
+        // child gets the allow-listed host variables, never `process.env`.
+        env:
+          options.env !== undefined
+            ? { ...options.env }
+            : allowListedChildEnv(file === 'ssh' ? 'ssh' : 'local'),
+        // A detached child becomes its own POSIX process-group leader, so the
+        // timeout can kill the tree and not only the direct child.
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (failure) {
+      resolve(spawnErrorOutcome(failure instanceof Error ? failure.message : String(failure)));
+      return;
+    }
 
     const settle = (outcome: SpawnRunOutcome): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(killGrace);
+      clearTimeout(drainTimer);
       resolve(outcome);
+    };
+
+    // A killed run waits briefly for the stdio to close; past that the pipes
+    // are destroyed and the run settles, so a process holding them open
+    // cannot keep the promise pending.
+    const armDrainSettle = (signalName: string | null): void => {
+      if (drainTimer !== undefined || settled) return;
+      drainTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        const message =
+          error !== undefined && isChildStillRunning(child)
+            ? `${error}; the child had not exited`
+            : error;
+        settle({
+          exitCode: null,
+          signal: signalName,
+          stdout,
+          stderr,
+          ...(message !== undefined ? { error: message } : {}),
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        });
+      }, KILL_DRAIN_MS);
+      drainTimer.unref();
     };
 
     const terminate = (signal: string, reason: string): void => {
@@ -203,7 +266,9 @@ export function runSpawnOutcome(
       killed = signal;
       error = reason;
       killProcessTree(child, 'SIGKILL', killTree);
-      // The process tree was SIGKILLed; a close event still follows.
+      // A close event normally follows the SIGKILL; if it never does, the
+      // drain deadline settles the run.
+      armDrainSettle('SIGKILL');
     };
 
     const timer = setTimeout(() => {
@@ -213,7 +278,16 @@ export function runSpawnOutcome(
         error = timeoutErrorMessage(timeoutMs, killTree);
         sendSigterm(child, killTree);
       }
-      killGrace = scheduleGraceKill(child, killTree);
+      if (!isChildStillRunning(child)) {
+        // The child already exited but its stdio never closed.
+        armDrainSettle(killed);
+      }
+      killGrace = setTimeout(() => {
+        if (isChildStillRunning(child)) {
+          killProcessTree(child, 'SIGKILL', killTree);
+          armDrainSettle(killed);
+        }
+      }, KILL_GRACE_MS);
     }, timeoutMs);
 
     const considerBuffer = (chunk: string): boolean => {
@@ -261,24 +335,12 @@ export function runSpawnOutcome(
       });
     });
 
-    // Without a tree kill, a surviving grandchild may hold the inherited
-    // stdio pipes open, so 'close' could never come. Once the killed child
-    // has exited, drain briefly, then close the pipes and settle anyway.
+    // A surviving process outside the killed group may hold the inherited
+    // stdio pipes open, so 'close' could never come. Once a killed child has
+    // exited, drain briefly, then close the pipes and settle anyway.
     child.on('exit', (_code: number | null, signal: NodeJS.Signals | null) => {
-      if (killTree || killed === null) return;
-      setTimeout(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        const signalName = signal ?? killed;
-        settle({
-          exitCode: null,
-          signal: typeof signalName === 'string' ? signalName : null,
-          stdout,
-          stderr,
-          ...(error !== undefined ? { error } : {}),
-          ...(errorCode !== undefined ? { errorCode } : {}),
-        });
-      }, KILL_GRACE_MS).unref();
+      if (killed === null) return;
+      armDrainSettle(signal ?? killed);
     });
 
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {

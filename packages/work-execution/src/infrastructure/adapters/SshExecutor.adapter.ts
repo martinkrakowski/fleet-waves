@@ -3,7 +3,7 @@
  * SshExecutor implements CommandExecutorPort by carrying one argv array to a
  * remote POSIX shell through batch-mode ssh:
  *
- *   ssh -o BatchMode=yes -o ConnectTimeout=15 <host> -- sh -c <posixQuote(argv.map(posixQuote).join(' '))>
+ *   ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 <host> -- sh -c <posixQuote(argv.map(posixQuote).join(' '))>
  *
  * The remote command always runs through an explicit POSIX `sh -c` carrying
  * one single-quoted string, so the remote account's login shell (which may
@@ -57,6 +57,10 @@ export function sshArgvFor(host: string, argv: readonly string[]): string[] {
     'BatchMode=yes',
     '-o',
     'ConnectTimeout=15',
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=3',
     host,
     '--',
     'sh',
