@@ -1102,33 +1102,34 @@ describe('ExecutionRunnerAdapter', () => {
     expect(result.outcome).toBe('unknown');
   });
 
-  it('reports runner-unavailable when the runner exits 0 without a sessionId and status finds nothing', async () => {
+  it('keeps unknown when the runner exits 0 without a sessionId and status finds nothing', async () => {
     const { runner, calls } = scriptedRunner([
       { exitCode: 0, stdout: '', stderr: '' },
       { exitCode: 0, stdout: 'nothing running', stderr: '' },
     ]);
     const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
     const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
-    expect(result.outcome).toBe('runner-unavailable');
-    if (result.outcome === 'runner-unavailable') {
-      expect(result.reason).toContain('exited 0');
-    }
+    expect(result.outcome).toBe('unknown');
+    expect(result).toEqual({
+      outcome: 'unknown',
+      reason: 'Runner exited 0 without returning a sessionId; status: status reports nothing running',
+    });
     expect(calls).toHaveLength(2);
   });
 
-  it('returns runner-unavailable when exit 1 names no sessionId and status lists none', async () => {
+  it('keeps unknown when exit 1 names no sessionId and status lists none', async () => {
     const { runner, calls } = scriptedRunner([
       { exitCode: 1, stdout: '', stderr: 'boom' },
       { exitCode: 0, stdout: 'nothing running', stderr: '' },
     ]);
     const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
     const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
-    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'boom' });
+    expect(result).toEqual({ outcome: 'unknown', reason: 'boom; status: status reports nothing running' });
     expect(calls).toHaveLength(2);
   });
 
   it.each(['429 rate limit exceeded', 'auth failed', 'No endpoints found'])(
-    'classifies runner-unavailable from exit status alone, whatever the message says (%s)',
+    'keeps unknown from exit status alone when no session id appears, whatever the message says (%s)',
     async (message) => {
       const { runner } = scriptedRunner([
         { exitCode: 1, stdout: '', stderr: message },
@@ -1136,7 +1137,7 @@ describe('ExecutionRunnerAdapter', () => {
       ]);
       const adapter = new ExecutionRunnerAdapter({ runSubprocess: runner });
       const result = await adapter.startSession(makeStartRequest({ modelAssignment: { model: 'glm-5' } }));
-      expect(result.outcome).toBe('runner-unavailable');
+      expect(result.outcome).toBe('unknown');
     },
   );
 
