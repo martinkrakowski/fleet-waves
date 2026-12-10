@@ -273,8 +273,20 @@ export function redactWatchLine(line: unknown): RedactWatchLineResult {
   });
 }
 
-const PEM_BEGIN = /BEGIN [A-Z ]*PRIVATE KEY/;
-const PEM_END = /END [A-Z ]*PRIVATE KEY/;
+const PEM_BEGIN = /BEGIN [A-Z ]{0,40}PRIVATE KEY/g;
+const PEM_END = /END [A-Z ]{0,40}PRIVATE KEY/g;
+const PEM_STANDALONE_HEADER = /^\s*-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----\s*$/;
+const PEM_STANDALONE_FOOTER = /^\s*-----END [A-Z ]{0,40}PRIVATE KEY-----\s*$/;
+const PEM_CANONICAL_HEADER = '-----[REDACTED:private-key-block]-----';
+const PEM_CANONICAL_FOOTER = '-----END PRIVATE KEY-----';
+
+function lastMatchIndex(pattern: RegExp, text: string): number {
+  let last = -1;
+  for (const match of text.matchAll(pattern)) {
+    last = match.index;
+  }
+  return last;
+}
 const PEM_HEADER_MARKER = '[REDACTED:private-key-block]';
 const PEM_BODY_MARKER = '[REDACTED:private-key-body]';
 
@@ -295,16 +307,34 @@ function redactInPemContext(
   if (typeof line !== 'string') {
     return { ok: false };
   }
-  if (inPem && !PEM_END.test(line)) {
-    return { ok: true, line: PEM_BODY_MARKER, inPem: true };
+  const subject =
+    line.length > WATCH_BUFFER_LIMITS.maxLineChars ? line.slice(0, WATCH_BUFFER_LIMITS.maxLineChars) : line;
+  const lastBegin = Math.max(lastMatchIndex(PEM_BEGIN, subject), subject.lastIndexOf(PEM_HEADER_MARKER));
+  const lastEnd = lastMatchIndex(PEM_END, subject);
+  if (lastBegin < 0 && lastEnd < 0) {
+    if (inPem) {
+      return { ok: true, line: PEM_BODY_MARKER, inPem: true };
+    }
+    const plain = redactWatchLine(subject);
+    if (!plain.ok) {
+      return { ok: false };
+    }
+    return { ok: true, line: plain.line, inPem: subject === PEM_BODY_MARKER };
   }
-  const redaction = redactWatchLine(line);
-  if (!redaction.ok) {
-    return { ok: false };
+  if (subject === PEM_CANONICAL_HEADER || PEM_STANDALONE_HEADER.test(subject)) {
+    return { ok: true, line: PEM_CANONICAL_HEADER, inPem: true };
   }
-  const opens =
-    (PEM_BEGIN.test(line) || line.includes(PEM_HEADER_MARKER) || line === PEM_BODY_MARKER) && !PEM_END.test(line);
-  return { ok: true, line: redaction.line, inPem: opens };
+  if (PEM_STANDALONE_FOOTER.test(subject)) {
+    const footer = redactWatchLine(subject);
+    return footer.ok ? { ok: true, line: footer.line, inPem: false } : { ok: false };
+  }
+  // A marker together with any other content (a one-line key, a header with
+  // its body, a body with its footer): emit only a canonical marker line and
+  // follow the last marker on the line.
+  if (lastBegin > lastEnd) {
+    return { ok: true, line: PEM_CANONICAL_HEADER, inPem: true };
+  }
+  return { ok: true, line: PEM_CANONICAL_FOOTER, inPem: false };
 }
 
 /**
