@@ -66,12 +66,26 @@ class Journal {
   failJobAppendWith: Error | null = null;
   /** Called with the lock timeout each job append was given. */
   onJobAppend: ((lockTimeoutMs: number | undefined) => void) | null = null;
+  /** When set, appends of failure-count entries (ids containing ':recfail:') fail with this error. */
+  failRecfailAppendWith: Error | null = null;
+  /** When set, listing fails with this error once a job append has been attempted in the pass. */
+  failListWith: Error | null = null;
+  private jobAppendAttempted = false;
+  /** Lock timeouts given to the failure-count appends. */
+  readonly recfailTimeouts: (number | undefined)[] = [];
   async appendJournalEntry(
     entry: ActionJournalEntryRecord,
     options?: { readonly lockTimeoutMs?: number },
   ): Promise<void> {
     if (entry.id.includes(':job:')) {
+      this.jobAppendAttempted = true;
       this.onJobAppend?.(options?.lockTimeoutMs);
+    }
+    if (entry.id.includes(':recfail:')) {
+      this.recfailTimeouts.push(options?.lockTimeoutMs);
+      if (this.failRecfailAppendWith !== null) {
+        throw this.failRecfailAppendWith;
+      }
     }
     if (this.failJobAppendWith !== null && entry.id.includes(':job:')) {
       throw this.failJobAppendWith;
@@ -82,6 +96,9 @@ class Journal {
     this.entries.push(entry);
   }
   async listJournalEntriesForAttempt(attemptId: string): Promise<readonly ActionJournalEntryRecord[]> {
+    if (this.failListWith !== null && this.jobAppendAttempted) {
+      throw this.failListWith;
+    }
     return this.entries.filter((entry) => entry.attemptId === attemptId);
   }
 }
@@ -486,5 +503,165 @@ describe('evaluateAttemptGate with detached jobs (ASYNC-GATE)', () => {
     expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
     expect(started).toBe(1);
     expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+  });
+});
+
+describe('evaluateAttemptGate when gate job records cannot be journalled', () => {
+  const PREFIX = 'attempt-1:accept:' + HEAD + ':';
+  const alwaysPending: GatePredicatePort = {
+    async evaluateGatePredicates() {
+      return { outcome: 'pending', jobs: [JOB] };
+    },
+  };
+  const unwritable = (): Journal => {
+    const journal = new Journal();
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+    return journal;
+  };
+  const failureIds = (journal: Journal): string[] =>
+    journal.entries
+      .filter((entry) => typeof entry.id === 'string' && entry.id.includes(':recfail:'))
+      .map((entry) => entry.id.slice(PREFIX.length));
+  const pass = (journal: Journal) => useCaseOver(journal, alwaysPending).evaluateAttemptGate(REQUEST);
+  async function verdicts(journal: Journal, count: number): Promise<string[]> {
+    const seen: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      seen.push((await pass(journal)).verdict);
+    }
+    return seen;
+  }
+  const FOUR_PENDING = ['pending', 'pending', 'pending', 'pending'];
+
+  it('passes 1-4 return pending and append recfail entries, and pass 5 returns unknown with recordsUnwritable', async () => {
+    const journal = unwritable();
+    const useCase = useCaseOver(journal, alwaysPending);
+
+    for (let index = 0; index < 4; index += 1) {
+      const verdict = await useCase.evaluateAttemptGate(REQUEST);
+      expect(verdict.verdict).toBe('pending');
+      expect(reasonOf(verdict)).toContain('could not be written');
+    }
+    expect(failureIds(journal)).toEqual(['recfail:1:1', 'recfail:2:1', 'recfail:3:1', 'recfail:4:1']);
+    expect(await useCase.evaluateAttemptGate(REQUEST)).toEqual({
+      verdict: 'unknown',
+      reason: 'Unknown: gate job records could not be journalled after repeated attempts; head ' + HEAD,
+      recordsUnwritable: true,
+    });
+    expect(failureIds(journal)).toContain('recfail:5:1');
+    expect(journal.recfailTimeouts).toEqual([2_000, 2_000, 2_000, 2_000, 2_000]);
+    expect(journal.entries.find((entry) => entry.id.includes(':recfail:'))).toMatchObject({
+      action: 'accept',
+      status: 'ambiguous',
+      detail: 'record-not-written',
+    });
+  });
+
+  it('continues the count across fresh use cases over the same journal', async () => {
+    expect(await verdicts(unwritable(), 5)).toEqual([...FOUR_PENDING, 'unknown']);
+  });
+
+  it('counts afresh after the limit answer', async () => {
+    const journal = unwritable();
+    await verdicts(journal, 5);
+
+    expect(await verdicts(journal, 5)).toEqual([...FOUR_PENDING, 'unknown']);
+    expect(failureIds(journal)).toContain('recfail:5:2');
+  });
+
+  it('answers unknown again at once when the limit entry could not be appended', async () => {
+    const journal = unwritable();
+    await verdicts(journal, 4);
+    journal.failRecfailAppendWith = new Error('File lock timeout on journal.json.lock');
+    expect((await pass(journal)).verdict).toBe('unknown');
+    journal.failRecfailAppendWith = null;
+
+    expect((await pass(journal)).verdict).toBe('unknown');
+  });
+
+  it('a journalled job record restarts the count and later entries take unused ordinals', async () => {
+    const journal = unwritable();
+    await verdicts(journal, 2);
+    journal.failJobAppendWith = null;
+    expect((await pass(journal)).verdict).toBe('pending');
+    expect(journal.entries.filter((entry) => entry.id.includes(':job:'))).toHaveLength(1);
+    journal.failJobAppendWith = new Error('File lock timeout on journal.json.lock');
+
+    expect(await verdicts(journal, 5)).toEqual([...FOUR_PENDING, 'unknown']);
+    expect(failureIds(journal)).toEqual([
+      'recfail:1:1', 'recfail:2:1',
+      'recfail:1:2', 'recfail:2:2', 'recfail:3:1', 'recfail:4:1', 'recfail:5:1',
+    ]);
+  });
+
+  it('counts a record refused inside recordJob the same way', async () => {
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates(request) {
+        try {
+          await request.recordJob?.(JOB);
+        } catch {
+          return { outcome: 'pending', jobs: [] };
+        }
+        return { outcome: 'pending', jobs: [JOB] };
+      },
+    };
+    const useCase = useCaseOver(unwritable(), gate);
+    for (let index = 0; index < 4; index += 1) {
+      expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('pending');
+    }
+
+    expect((await useCase.evaluateAttemptGate(REQUEST)).verdict).toBe('unknown');
+  });
+
+  it('counts a pass that spends the shared append budget the same way', async () => {
+    const gate: GatePredicatePort = {
+      async evaluateGatePredicates() {
+        return { outcome: 'pending', jobs: [JOB, { ...JOB, jobRef: 'b'.repeat(24) + '-c1' }] };
+      },
+    };
+    let clockMs = 0;
+    const journal = new Journal();
+    journal.onJobAppend = () => {
+      clockMs += 120_000;
+    };
+
+    await useCaseOver(journal, gate, { nowMs: () => clockMs }).evaluateAttemptGate(REQUEST);
+
+    expect(failureIds(journal)).toEqual(['recfail:1:1']);
+  });
+
+  it('a throwing listJournalEntriesForAttempt or failing recfail append still returns pending', async () => {
+    const unlistable = unwritable();
+    unlistable.failListWith = new Error('journal unreadable');
+    expect((await pass(unlistable)).verdict).toBe('pending');
+
+    const unappendable = unwritable();
+    unappendable.failRecfailAppendWith = new Error('File lock timeout on journal.json.lock');
+    expect(await verdicts(unappendable, 6)).toEqual(Array.from({ length: 6 }, () => 'pending'));
+  });
+
+  it('non-string entry ids in the journal are safely ignored without throwing', async () => {
+    const journal = unwritable();
+    for (const id of [null, undefined, 7]) {
+      journal.entries.push({
+        id: id as unknown as string,
+        attemptId: 'attempt-1',
+        workOrderId: 'wo-1',
+        action: 'accept',
+        baseCommit: BASE,
+        recordedAtIso: NOW,
+        sessionId: 'session-1',
+        status: 'intent-recorded',
+        detail: 'unrelated',
+      });
+    }
+
+    expect(await verdicts(journal, 5)).toEqual([...FOUR_PENDING, 'unknown']);
+  });
+
+  it('a pending pass whose records are journalled appends no recfail entry', async () => {
+    const journal = new Journal();
+    await verdicts(journal, 6);
+
+    expect(failureIds(journal)).toEqual([]);
   });
 });
