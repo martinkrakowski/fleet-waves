@@ -432,26 +432,77 @@ describe('RegisterWorkOrderUseCase active work-order overlap', () => {
     });
   });
 
-  it('a held record serialised to JSON contains no owned path string and no taskId or laneId value', async () => {
+  it('persists the request snapshot on the held record while the refusal omits owned paths', async () => {
     const state = setup();
     await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-a', ownedPaths: ['packages/a/src/x.ts'] }));
     const refused = await state.useCase.registerWorkOrder(
       request({ workOrderId: 'wo-b', taskId: 'task-99', laneId: 'lane-88', ownedPaths: ['packages/a/src/x.ts'] }),
     );
     expect(refused).toMatchObject({ outcome: 'refused', reason: 'active-work-order-overlap', held: true });
-    const held = await state.heldWorkOrderRepo.listHeldWorkOrders();
-    expect(held.outcome).toBe('ok');
-    if (held.outcome === 'ok') {
-      const record = held.records[0];
-      const json = JSON.stringify(record);
-      expect(json).not.toContain('packages/a/src/x.ts');
-      expect(json).not.toContain('task-99');
-      expect(json).not.toContain('lane-88');
-      expect(json).not.toContain('ownedPaths');
-      expect(json).not.toContain('taskId');
-      expect(json).not.toContain('laneId');
-      expect(json).not.toContain('policyRevision');
-    }
+    expect(JSON.stringify(refused)).not.toContain('packages/');
+    const stored = await state.heldWorkOrderRepo.findByWorkOrderId('wo-b');
+    expect(stored.outcome === 'found' && stored.record.request).toMatchObject({
+      taskId: 'task-99',
+      laneId: 'lane-88',
+      ownedPaths: ['packages/a/src/x.ts'],
+      policyRevision: 'rev-1',
+    });
+  });
+
+  it('persists the open-PR request snapshot with its optional plan, supersedes and title fields', async () => {
+    const { forge } = fakeForge({
+      list: { outcome: 'listed', pullRequests: [openPr(42)] },
+      files: { 42: { outcome: 'found', files: ['packages/a/src/x.ts'] } },
+    });
+    const state = setup({ forgeRead: forge });
+    expect(await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-old', ownedPaths: ['packages/z/src'] }))).toMatchObject({
+      outcome: 'registered',
+    });
+    const old = await state.workOrderRepo.findWorkOrderById('wo-old');
+    await state.workOrderRepo.saveWorkOrder({ ...old!, state: 'stopped', revision: 2 });
+    const refused = await state.useCase.registerWorkOrder(
+      request({
+        workOrderId: 'wo-new',
+        ownedPaths: ['packages/a/src'],
+        supersedesWorkOrderId: 'wo-old',
+        planId: 'plan-7',
+        planLaneId: 'lane-7',
+        pullRequestTitle: 'Add feature X',
+      }),
+    );
+    expect(refused).toMatchObject({ outcome: 'refused', reason: 'open-pr-overlap', held: true });
+    expect(JSON.stringify(refused)).not.toContain('packages/');
+    const stored = await state.heldWorkOrderRepo.findByWorkOrderId('wo-new');
+    expect(stored.outcome === 'found' && stored.record.request).toMatchObject({
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      ownedPaths: ['packages/a/src'],
+      planRef: { projectId: 'proj-1', planId: 'plan-7', laneId: 'lane-7' },
+      supersedesWorkOrderId: 'wo-old',
+      pullRequestTitle: 'Add feature X',
+    });
+  });
+
+  it('answers store-unavailable without reporting held when recording the hold intent is refused', async () => {
+    const { forge } = fakeForge({
+      list: { outcome: 'listed', pullRequests: [openPr(42)] },
+      files: { 42: { outcome: 'found', files: ['packages/a/src/x.ts'] } },
+    });
+    const inner = new HeldWorkOrderRepositoryAdapter();
+    const refusingHold: HeldWorkOrderRepositoryPort = {
+      listHeldWorkOrders: () => inner.listHeldWorkOrders(),
+      findByWorkOrderId: (workOrderId) => inner.findByWorkOrderId(workOrderId),
+      findByIntentId: (intentId) => inner.findByIntentId(intentId),
+      recordHoldIntent: async () => ({ outcome: 'refused', reason: 'store-unavailable' }),
+      completeHoldIntent: (input) => inner.completeHoldIntent(input),
+      deleteHeldWorkOrder: (workOrderId, requestDigest) => inner.deleteHeldWorkOrder(workOrderId, requestDigest),
+    };
+    const state = setup({ forgeRead: forge, heldWorkOrderRepo: refusingHold });
+    expect(await state.useCase.registerWorkOrder(request({ briefRequestRef: 'brief-req-01' }))).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(state.saved).toEqual([]);
   });
 
   it('an active packages/a vs new packages/a/src/index.ts refuses', async () => {
@@ -953,17 +1004,18 @@ describe('RegisterWorkOrderUseCase pull request title', () => {
     expect(JSON.stringify(second)).not.toContain('Second title');
   });
 
-  it('a held record does not store the pull request title text', async () => {
+  it('a held record keeps the title only in its request snapshot, never in the refusal', async () => {
     const state = setup();
     await state.useCase.registerWorkOrder(request({ workOrderId: 'wo-a' }));
     const refused = await state.useCase.registerWorkOrder(
       request({ workOrderId: 'wo-b', pullRequestTitle: 'Store this title' }),
     );
     expect(refused).toMatchObject({ outcome: 'refused', held: true });
+    expect(JSON.stringify(refused)).not.toContain('Store this title');
     const held = await state.heldWorkOrderRepo.listHeldWorkOrders();
     expect(held.outcome).toBe('ok');
     if (held.outcome === 'ok') {
-      expect(JSON.stringify(held.records[0])).not.toContain('Store this title');
+      expect(held.records[0]?.request?.pullRequestTitle).toBe('Store this title');
     }
   });
 

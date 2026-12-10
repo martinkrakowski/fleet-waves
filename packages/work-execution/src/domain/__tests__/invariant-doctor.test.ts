@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildDoctorEvidenceBundle,
   allowedDoctorActions,
+  bucketDigitRun,
   computeEvidenceDigest,
   DOCTOR_ACTION_GLOSSARY,
   DOCTOR_ACTION_MENU,
@@ -127,14 +128,43 @@ describe('buildDoctorEvidenceBundle', () => {
     }
   });
 
-  it('keeps the same digest when only digit runs change and a different digest when words change', () => {
-    const a = computeEvidenceDigest('INV3', ['5 runs gating since 12:01', 'no gate in 31 min']);
-    const b = computeEvidenceDigest('INV3', ['9 runs gating since 12:44', 'no gate in 47 min']);
-    const c = computeEvidenceDigest('INV3', ['9 runs queued since 12:44', 'no gate in 47 min']);
-    const d = computeEvidenceDigest('INV4', ['5 runs gating since 12:01', 'no gate in 31 min']);
+  it('keeps the same digest when digit runs stay in their magnitude bucket and a different digest when words change', () => {
+    const a = computeEvidenceDigest('INV3', ['6 runs gating since 12:01', 'no gate in 31 min']);
+    const b = computeEvidenceDigest('INV3', ['9 runs gating since 12:04', 'no gate in 47 min']);
+    const c = computeEvidenceDigest('INV3', ['9 runs queued since 12:04', 'no gate in 47 min']);
+    const d = computeEvidenceDigest('INV4', ['6 runs gating since 12:01', 'no gate in 31 min']);
     expect(a).toBe(b);
     expect(a).not.toBe(c);
     expect(a).not.toBe(d);
+  });
+
+  it('gives the same digest for same-bucket counts and a different digest across an order of magnitude', () => {
+    const digest = (count: string) => computeEvidenceDigest('INV1', [`${count} runs gating`]);
+    expect(digest('6')).not.toBe(digest('767'));
+    expect(digest('6')).toBe(digest('19'));
+    expect(digest('100')).toBe(digest('767'));
+    expect(digest('0')).not.toBe(digest('1'));
+    expect(digest('19')).not.toBe(digest('20'));
+  });
+
+  it('buckets digit runs at the magnitude boundaries', () => {
+    const bucket = (digits: string) => bucketDigitRun(digits);
+    expect(bucket('0')).toBe('#0');
+    expect(bucket('00')).toBe('#0');
+    expect(bucket('1')).toBe('#1-4');
+    expect(bucket('4')).toBe('#1-4');
+    expect(bucket('5')).toBe('#5-19');
+    expect(bucket('19')).toBe('#5-19');
+    expect(bucket('20')).toBe('#20-99');
+    expect(bucket('99')).toBe('#20-99');
+    expect(bucket('100')).toBe('#100+');
+    expect(bucket('9'.repeat(400))).toBe('#100+');
+  });
+
+  it('keeps priorFindings out of the evidence digest', () => {
+    const plain = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'] }, isProxy);
+    const withPrior = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'], priorFindings: ['earlier note'] }, isProxy);
+    expect(plain.ok && withPrior.ok && plain.bundle.evidenceDigest === withPrior.bundle.evidenceDigest).toBe(true);
   });
 
   it('refuses more than eight excerpts as too-many-excerpts', () => {
@@ -186,6 +216,48 @@ describe('buildDoctorEvidenceBundle', () => {
   it('never echoes a rejected value in a refusal', () => {
     const result = buildDoctorEvidenceBundle(bundleInput([], `INV-${FAKE_KEY}`), isProxy);
     expect(JSON.stringify(result)).not.toContain(FAKE_KEY);
+  });
+
+  it('refuses malformed or hostile priorFindings with the named reason', () => {
+    const withPrior = (priorFindings: unknown) => buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'], priorFindings }, isProxy);
+    for (const bad of [null, 'one note', 7, { length: 1 }, { length: 1e9 }, ['a', 'b', 'c', 'd'], ['ok', 7], [{ note: 'x' }]]) {
+      expect(withPrior(bad)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+    const sparse: unknown[] = [];
+    sparse[1] = 'x';
+    expect(withPrior(sparse)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(withPrior(throwingGetter())).toEqual({ ok: false, reason: 'hostile-input' });
+    let trapped = false;
+    const proxy = new Proxy(['note'], { ownKeys: () => { trapped = true; return []; }, get: () => { trapped = true; return 'x'; } });
+    expect(withPrior(proxy)).toEqual({ ok: false, reason: 'hostile-input' });
+    expect(trapped).toBe(false);
+    const polluted: Record<string, unknown> = { id: 'INV1', observedAt: NOW, evidence: [], priorFindings: ['note'] };
+    Object.defineProperty(polluted, 'constructor', { enumerable: true, value: 1, configurable: true });
+    expect(buildDoctorEvidenceBundle(polluted, isProxy)).toEqual({ ok: false, reason: 'hostile-input' });
+  });
+
+  it('redacts each prior finding summary and caps it to the summary length', () => {
+    const result = buildDoctorEvidenceBundle(
+      { id: 'INV1', observedAt: NOW, evidence: ['x'], priorFindings: [`token ${FAKE_KEY} seen`, 'diff --git a/x b/x', 'a'.repeat(300)] },
+      isProxy,
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      const [secret, client, long] = result.bundle.priorFindings ?? [];
+      expect(secret).toMatch(/^\[withheld: secret-shaped \(.+\)\]$/);
+      expect(client).toBe('[withheld: client-content]');
+      expect(long).toBe('a'.repeat(280));
+      expect(JSON.stringify(result.bundle)).not.toContain(FAKE_KEY);
+    }
+  });
+
+  it('omits priorFindings when absent or empty and keeps exactly three given entries in order', () => {
+    const absent = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'] }, isProxy);
+    const empty = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'], priorFindings: [] }, isProxy);
+    expect(absent.ok && 'priorFindings' in absent.bundle).toBe(false);
+    expect(empty.ok && 'priorFindings' in empty.bundle).toBe(false);
+    const three = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: NOW, evidence: ['x'], priorFindings: ['a', 'b', 'c'] }, isProxy);
+    expect(three.ok && three.bundle.priorFindings).toEqual(['a', 'b', 'c']);
   });
 });
 
