@@ -3058,6 +3058,42 @@ describe('halt-marker exit (G4h)', () => {
     const facts = baseFacts({ state: 'parked', halted: true });
     expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
   });
+
+  it('G4h: a halted park with no stop pending enters parkedFrom once the halt is lifted', () => {
+    const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
+    const facts = baseFacts({ state: 'parked', halted: false, stopMode: null, pendingIntent: null });
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'running' });
+  });
+
+  it('halted park stays parked while halted is true', () => {
+    const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
+    const facts = baseFacts({ state: 'parked', halted: true, stopMode: null, pendingIntent: null });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+  });
+
+  it('non-halted parks never exit via G4h when halted is false', () => {
+    for (const reason of ['blocker-after-round-2', 'one-way-door', 'stop-unconfirmed']) {
+      const rec = record({
+        parked: { reason, qualifier: null, parkedFrom: 'running', questionId: null },
+        parkCount: 1,
+      });
+      const facts = baseFacts({ state: 'parked', halted: false, stopMode: null, pendingIntent: null });
+      expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+    }
+  });
+
+  it('force stop with unread gate intent abandons gate before G4h on halt lift', () => {
+    const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
+    const key = `${RUN_ID}/r0/gate/0@${HEAD}`;
+    const facts = baseFacts({
+      state: 'parked',
+      halted: false,
+      stopMode: 'force',
+      attempt: attemptFact(),
+      pendingIntent: { key, step: 'gate', reconciliation: 'unread' },
+    });
+    expect(decide(rec, facts)).toEqual({ kind: 'abandon-gate', key });
+  });
 });
 
 describe('merged before stopped (G3d)', () => {
