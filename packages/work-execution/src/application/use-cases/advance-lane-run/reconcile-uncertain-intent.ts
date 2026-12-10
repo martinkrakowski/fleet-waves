@@ -202,10 +202,11 @@ async function observeInterruptedStep(
 }
 
 /**
- * `push`: the remote PR's head is the proof. A found PR whose 40-hex head
- * matches the run's head proves the push landed; a clean not-found or another
- * head proves it did not; everything else (absent reader, throw, timeout,
- * `unavailable`, null, malformed or getter-backed answer) is unobservable.
+ * `push`: the remote PR's head is the proof. A found same-repository PR whose
+ * 40-hex head matches the run's head proves the push landed; a clean not-found
+ * or another head proves it did not; everything else (absent reader, throw,
+ * timeout, `unavailable`, null, malformed or getter-backed answer, a
+ * cross-repository PR) is unobservable.
  */
 async function observePush(
   ctx: AdvanceStepContext,
@@ -239,6 +240,10 @@ async function observePush(
   }
   const pullRequest = snapshotEntry(snapshot['pullRequest']);
   if (pullRequest === null) {
+    return 'unavailable';
+  }
+  const isCrossRepository = pullRequest['isCrossRepository'];
+  if (isCrossRepository !== false) {
     return 'unavailable';
   }
   const headSha = pullRequest['headSha'];
@@ -369,7 +374,7 @@ async function queueEntryAtHead(
   return { kind: 'absent' };
 }
 
-/** One `readPullRequest` read: whether the PR is merged at exactly `headSha`. */
+/** One `readPullRequest` read: whether the same-repository PR is merged at exactly `headSha`. */
 async function pullRequestMergedAtHead(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -402,6 +407,10 @@ async function pullRequestMergedAtHead(
   }
   const pullRequest = snapshotEntry(snapshot['pullRequest']);
   if (pullRequest === null) {
+    return 'unavailable';
+  }
+  const isCrossRepository = pullRequest['isCrossRepository'];
+  if (isCrossRepository !== false) {
     return 'unavailable';
   }
   const prHead = pullRequest['headSha'];

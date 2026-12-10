@@ -222,7 +222,9 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
   if (ref.kind === 'number' && ref.number !== number) {
     return UNAVAILABLE_DIFFERENT;
   }
-  if (ref.kind === 'branch' && ref.branchName !== headRef) {
+  // A branch name only identifies a pull request of this repository; a number
+  // names one pull request, wherever its head lives.
+  if (ref.kind === 'branch' && (ref.branchName !== headRef || isCrossRepository !== false)) {
     return UNAVAILABLE_DIFFERENT;
   }
   const pullRequest: PullRequestSnapshot = {
