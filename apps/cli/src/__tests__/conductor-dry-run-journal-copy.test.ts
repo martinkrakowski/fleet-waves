@@ -207,6 +207,65 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     expect(dryRunScratchDirs()).toEqual(scratchBefore);
   });
 
+  it('refuses an entry swapped for a symlink after inspection, with exit 1 and no scratch directory left', async () => {
+    await seedSegmentedJournal(dir);
+    const outside = path.join(privateTmp, 'outside-swapped.jsonl');
+    await fs.writeFile(outside, 'outside bytes\n', 'utf8');
+    const journalDir = path.join(dir, 'journal');
+    // The copy loop walks readdir order, so the swap of the entry after this
+    // one lands exactly between that entry's inspection and its own copy.
+    const names = readdirSync(journalDir);
+    expect(names.length).toBeGreaterThan(1);
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+    const result = await runDryRun(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+      copyFile: async (source, destination) => {
+        if (path.basename(path.dirname(destination)) === 'journal') {
+          const next = names[names.indexOf(path.basename(source)) + 1];
+          if (next !== undefined) {
+            await fs.rm(path.join(journalDir, next));
+            await fs.symlink(outside, path.join(journalDir, next));
+          }
+        }
+        await fsCopyFile(source, destination);
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('conductor run --dry-run could not copy the state stores');
+    expect(result.stderr).not.toContain(dir);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('refuses a journal/ directory swapped for a symlink during the copy, with exit 1 and no scratch directory left', async () => {
+    await seedSegmentedJournal(dir);
+    const outside = path.join(privateTmp, 'outside-journal');
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, 'sealed-1.jsonl'), 'stolen bytes\n', 'utf8');
+    const journalDir = path.join(dir, 'journal');
+    let swapped = false;
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+    const result = await runDryRun(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+      copyFile: async (source, destination) => {
+        if (!swapped && path.basename(path.dirname(destination)) === 'journal') {
+          swapped = true;
+          await fs.rm(journalDir, { recursive: true });
+          await fs.symlink(outside, journalDir);
+        }
+        await fsCopyFile(source, destination);
+      },
+    });
+    expect(swapped).toBe(true);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('conductor run --dry-run could not copy the state stores');
+    expect(result.stderr).not.toContain(dir);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
   it('refuses when copying a journal/ file fails with exit 1 and no scratch directory left', async () => {
     await seedSegmentedJournal(dir);
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
