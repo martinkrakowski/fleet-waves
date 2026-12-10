@@ -1,6 +1,6 @@
 // LB1: the snapshot push and read routes (plan §5.3, §5.4) over a loopback
 // server, authenticating through the shared security middleware and exercising
-// the narrow snapshot-push scope and the runtime-wired projection store.
+// the orchestrate scope and the runtime-wired projection store.
 import './nitro-globals.js';
 
 import { createServer, type Server } from 'node:http';
@@ -16,7 +16,7 @@ import snapshotsGet from '../../routes/v1/snapshots/index.get';
 import snapshotSectionPost from '../../routes/v1/snapshots/[section].post';
 import { configureFleetApiRuntime } from '../runtime';
 import { setActiveApiToken } from '../token';
-import { configurePresentedTokenResolver } from '../presented-token';
+import { configurePresentedTokenResolver, SHARED_BEARER_TOKEN_ID } from '../presented-token';
 
 const TOKEN = 'a'.repeat(32);
 
@@ -99,48 +99,49 @@ async function getProjection(): Promise<Record<string, SnapshotSectionWire>> {
 }
 
 describe('POST /v1/snapshots/:section', () => {
-  it('push-requires-narrow-scope', async () => {
+  it('push-requires-orchestrate-scope', async () => {
     const stateDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir });
     setActiveApiToken(TOKEN);
-    const body = {
+    const push = (revision: number) =>
+      fetch(`${apiBaseUrl}/v1/snapshots/running`, {
+        method: 'POST',
+        headers: POST_HEADERS,
+        body: JSON.stringify({
+          revision,
+          tokens: ['tool:bash'],
+          pushedAtIso: '2026-11-01T10:00:00.000Z',
+        }),
+      });
+
+    configurePresentedTokenResolver(() => ({ tokenId: 'test-token', scopes: ['operate'] }));
+    const middlewareRefusal = await push(1);
+    expect(middlewareRefusal.status).toBe(403);
+    expect(await middlewareRefusal.json()).toEqual({ error: 'Forbidden: scope required' });
+
+    configurePresentedTokenResolver(() => ({ tokenId: SHARED_BEARER_TOKEN_ID, scopes: ['read'] }));
+    const handlerRefusal = await push(1);
+    expect(handlerRefusal.status).toBe(403);
+    expect(((await handlerRefusal.json()) as { result: { reason: string } }).result.reason).toBe('scope-required');
+
+    configurePresentedTokenResolver(null);
+    const sharedDefault = await push(1);
+    expect(sharedDefault.status).toBe(200);
+    expect(((await sharedDefault.json()) as { result: { section: string; revision: number } }).result).toEqual({
+      section: 'running',
       revision: 1,
-      tokens: ['tool:bash'],
-      pushedAtIso: '2026-11-01T10:00:00.000Z',
-    };
-
-    const defaultScope = await fetch(`${apiBaseUrl}/v1/snapshots/running`, {
-      method: 'POST',
-      headers: POST_HEADERS,
-      body: JSON.stringify(body),
     });
-    expect(defaultScope.status).toBe(403);
-    expect(((await defaultScope.json()) as { result: { reason: string } }).result.reason).toBe('scope-required');
 
-    configurePresentedTokenResolver(() => ({ tokenId: 'dispatch-only', scopes: ['orchestrate', 'dispatch'] }));
-    const dispatchOnly = await fetch(`${apiBaseUrl}/v1/snapshots/running`, {
-      method: 'POST',
-      headers: POST_HEADERS,
-      body: JSON.stringify(body),
-    });
-    expect(dispatchOnly.status).toBe(403);
-    expect(((await dispatchOnly.json()) as { result: { reason: string } }).result.reason).toBe('scope-required');
-
-    configureConfigured(['orchestrate', 'snapshot-push']);
-    const applied = await fetch(`${apiBaseUrl}/v1/snapshots/running`, {
-      method: 'POST',
-      headers: POST_HEADERS,
-      body: JSON.stringify(body),
-    });
-    expect(applied.status).toBe(200);
-    const appliedBody = (await applied.json()) as { result: { section: string; revision: number } };
-    expect(appliedBody.result).toEqual({ section: 'running', revision: 1 });
+    configureConfigured(['orchestrate', 'dispatch']);
+    const held = await push(2);
+    expect(held.status).toBe(200);
+    expect(((await held.json()) as { result: { revision: number } }).result.revision).toBe(2);
   });
 
   it('late-older-snapshot-refused', async () => {
     const stateDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir });
-    configureConfigured(['orchestrate', 'read', 'snapshot-push']);
+    configureConfigured(['orchestrate', 'read']);
     const newer = {
       revision: 5,
       tokens: ['tool:bash', 'exit:0'],
@@ -179,7 +180,7 @@ describe('POST /v1/snapshots/:section', () => {
   it('secret-shaped-push-refused', async () => {
     const stateDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir });
-    configureConfigured(['orchestrate', 'read', 'snapshot-push']);
+    configureConfigured(['orchestrate', 'read']);
     const secret = 'ghp_' + 'i'.repeat(30);
     const response = await fetch(`${apiBaseUrl}/v1/snapshots/running`, {
       method: 'POST',
@@ -203,7 +204,7 @@ describe('POST /v1/snapshots/:section', () => {
   it('invalid-parse-refuses-extra-fields-without-echoing', async () => {
     const stateDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir });
-    configureConfigured(['orchestrate', 'read', 'snapshot-push']);
+    configureConfigured(['orchestrate', 'read']);
     const pathValue = '/secret/path';
     const response = await fetch(`${apiBaseUrl}/v1/snapshots/running`, {
       method: 'POST',
@@ -245,7 +246,7 @@ describe('GET /v1/snapshots', () => {
   it('get-serves-projection-with-time', async () => {
     const stateDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir });
-    configureConfigured(['orchestrate', 'read', 'snapshot-push']);
+    configureConfigured(['orchestrate', 'read']);
     await fetch(`${apiBaseUrl}/v1/snapshots/halt`, {
       method: 'POST',
       headers: POST_HEADERS,
@@ -272,7 +273,7 @@ describe('GET /v1/snapshots', () => {
     const firstDir = await makeTempDir();
     const secondDir = await makeTempDir();
     configureFleetApiRuntime({ stateDir: firstDir });
-    configureConfigured(['orchestrate', 'read', 'snapshot-push']);
+    configureConfigured(['orchestrate', 'read']);
     await fetch(`${apiBaseUrl}/v1/snapshots/train`, {
       method: 'POST',
       headers: POST_HEADERS,
