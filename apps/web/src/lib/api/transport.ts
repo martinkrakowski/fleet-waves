@@ -136,6 +136,38 @@ export interface EndpointReaderSettings {
   readonly token: string | null;
 }
 
+const MAX_PATH_SEGMENT_LENGTH = 128;
+
+/** A read path is safe when it sits under /v1/ and every segment is a plain name once decoded (an encoded slash is one name). */
+function isSafeReadPath(pathname: string): boolean {
+  if (!pathname.startsWith("/v1/")) {
+    return false;
+  }
+  for (const raw of pathname.slice("/v1/".length).split("/")) {
+    let segment: string;
+    try {
+      segment = decodeURIComponent(raw);
+    } catch {
+      return false;
+    }
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      segment.length > MAX_PATH_SEGMENT_LENGTH ||
+      segment.includes("\\")
+    ) {
+      return false;
+    }
+    for (let index = 0; index < segment.length; index += 1) {
+      if (segment.charCodeAt(index) < 0x20) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function createEndpointReader(
   settings: EndpointReaderSettings,
 ): EndpointRead {
@@ -156,6 +188,16 @@ export function createEndpointReader(
     }
     if (check.status === "invalid") {
       return fixtureFallback(null, fallback, check.reason);
+    }
+
+    const queryStart = path.indexOf("?");
+    const pathname = queryStart < 0 ? path : path.slice(0, queryStart);
+    if (!isSafeReadPath(pathname)) {
+      return fixtureFallback(
+        404,
+        fallback,
+        `invalid path parameter in ${pathname}`,
+      );
     }
 
     const url = endpointUrl(check.origin, path);
