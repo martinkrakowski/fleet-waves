@@ -1247,7 +1247,7 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
     }
   });
 
-  it('a normalized refusal at round 2 parks blocker-after-round-2 and at round 0 parks step-refused collect', async () => {
+  it('a normalized refusal at round 2 parks blocker-after-round-2 and at round 0 with a clean worktree enters fixing', async () => {
     const round2 = await refusedCollectHarness('collecting', 'edit-only-diff-findings', 2);
     expect(await advanceWithInspect(round2, async () => CLEAN)).toEqual({
       outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null,
@@ -1257,8 +1257,8 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
     expect(await advanceWithInspect(round0, async () => {
       reads += 1;
       return CLEAN;
-    })).toEqual(PARKED_COLLECT);
-    expect(reads).toBe(0);
+    })).not.toEqual(PARKED_COLLECT);
+    expect(reads).toBe(1);
   });
 
   it('after the normalized refusal entered fixing, the ended round-1 attempt no longer waits prior-not-ended', async () => {
@@ -1414,6 +1414,142 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
       },
     );
 
+    it('round-0 edit-only-diff-findings advances into fixing and prepares round 1 with findings in the handover', async () => {
+      const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings', 0, {
+        round0: { briefDigest: digestFor(FULL_MANIFEST_JSON), briefPackagePath: '.lane/brief-package' },
+      });
+      const wiring = wireFixPrepare(harness, ['prepareFixAttempt']);
+      const useCase = new PrepareFixAttemptUseCase({
+        attemptRepo: harness.attemptRepo,
+        runRepo: harness.runRepo,
+        runJournal: harness.runJournal,
+      });
+      const deps: AdvanceLaneRunDependencies = {
+        ...wiring.deps,
+        prepareFixAttempt: {
+          prepareFixAttempt: async (request) => {
+            wiring.fixRequests.push(request);
+            return useCase.prepareFixAttempt(request);
+          },
+        },
+      };
+      expect(await advanceWith(deps)).toEqual({ outcome: 'entered', state: 'fixing' });
+      const result = await advanceWith(deps);
+      expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      expect(wiring.briefRequests).toHaveLength(1);
+      expect(wiring.briefRequests[0]?.proseMarkdown).toContain('[gate] edit-only-diff-findings');
+      expect(wiring.briefRequests[0]?.proseMarkdown).toContain('at ' + COMMIT.slice(0, 12) + ' holds the previous attempt');
+      expect(wiring.fixRequests).toHaveLength(1);
+      expect(wiring.fixRequests[0]).toMatchObject({ priorAttemptId: 'attempt-example-1' });
+      const record = await harness.runRepo.get(RUN_ID);
+      expect(record?.attemptIds).toEqual(['attempt-example-1', wiring.fixRequests[0]?.fixAttemptId]);
+    });
+
+    it('r0 and r1 both refused -> round-2 priorAttemptId is the round-1 fix', async () => {
+      // The round-1 fix attempt itself ended with a normalized collect
+      // refusal: no artifacts, and its on-disk handover is what round 2
+      // prepares from, so its recorded digest names the handover prose.
+      const handoverProse =
+        '# a handover\n\n<!-- fleet:original-brief -->\n\n' +
+        '## Original brief (task reference; the numbered items above take priority)\n\n# Task\n\nDo it.\n';
+      const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings', 1, {
+        beforeFixRound: async (h) => {
+          await h.attemptRepo.saveAttempt({
+            ...attemptFixture({
+              id: 'attempt-example-2',
+              kind: 'fix',
+              fixNumber: 1,
+              priorAttemptId: 'attempt-example-1',
+              state: 'ended',
+              sessionId: 'session-example-1',
+            }),
+            briefDigest: simpleDeterministicHexDigest(handoverProse + '\n' + FULL_MANIFEST_JSON),
+            revision: 1,
+          });
+          const round0Key = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 1, head12: null });
+          await appendIntent(h, round0Key, null, NOW);
+          await appendResult(h, round0Key, 'refused', 'edit-only-diff-findings', NOW);
+        },
+      });
+      const wiring = wireFixPrepare(harness);
+      const deps: AdvanceLaneRunDependencies = {
+        ...wiring.deps,
+        artifactPort: {
+          ...wiring.deps.artifactPort,
+          readBriefFile: (async () => handoverProse) as never,
+        },
+      };
+      const result = await advanceWith(deps);
+      expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      expect(wiring.fixRequests).toHaveLength(1);
+      expect(wiring.fixRequests[0]).toMatchObject({ priorAttemptId: 'attempt-example-2' });
+    });
+
+    it('round-0 ended prior without normalized collect refusal is refused by PrepareFixAttemptUseCase', async () => {
+      const harness = await refusedCollectHarness('collecting', 'collect-refused', 0);
+      const useCase = new PrepareFixAttemptUseCase({
+        attemptRepo: harness.attemptRepo,
+        runRepo: harness.runRepo,
+        runJournal: harness.runJournal,
+      });
+      expect(await useCase.prepareFixAttempt({
+        fixAttemptId: 'attempt-example-2',
+        workOrderId: 'wo-example-1',
+        priorAttemptId: 'attempt-example-1',
+        numberedFixes: ['fix-example-1'],
+        nowIso: LATER,
+      })).toEqual({
+        outcome: 'refused',
+        reason: 'Prior attempt attempt-example-1 is ended; a fix attempt starts only after it is collected or cancelled',
+      });
+    });
+
+    it('performFixPrepare refuses when round-0 attempt has no normalized collect refusal', async () => {
+      const harness = await refusedCollectHarness('fixing', 'collect-refused', 0, {
+        round0: { briefDigest: digestFor(FULL_MANIFEST_JSON), briefPackagePath: '.lane/brief-package' },
+      });
+      const wiring = wireFixPrepare(harness);
+      const ctx: AdvanceStepContext = { deps: wiring.deps };
+      const request: AdvanceLaneRunRequest = {
+        runId: RUN_ID,
+        lease: { holderId: HOLDER, fence: 1 },
+        halted: false,
+        nowIso: LATER,
+      };
+      const key = stepKey({ round: 2, step: 'prepare', seatIndex: 0, attemptOrdinal: 3, head12: null });
+      const decision = { kind: 'act' as const, step: 'prepare' as const, key, round: 2, seatIndex: 0, head12: null, retry: null };
+      const refuse = async (code: LaneRunResultReasonCode, detail: string | null = null) => {
+        expect(await appendRunIntent(ctx, request, key, null)).toBeNull();
+        expect(await appendRunResult(ctx, request, key, 'refused', code, detail)).toBeNull();
+        return {
+          outcome: 'acted' as const,
+          step: decision.step,
+          key,
+          result: 'refused' as const,
+          reasonCode: code,
+          ...(detail === null ? {} : { detail }),
+        };
+      };
+      const record = await harness.runRepo.get(RUN_ID);
+      const attemptRecords = await Promise.all(
+        (record?.attemptIds ?? []).map((id) => harness.attemptRepo.findAttemptById(id)),
+      );
+      const gathered = {
+        facts: { state: 'fixing' },
+        attemptRecords,
+        latestAttempt: attemptRecords[attemptRecords.length - 1] ?? null,
+      } as unknown as GatheredLaneRunFacts;
+      expect(await performFixPrepare(ctx, record!, gathered, decision, request, refuse)).toEqual({
+        outcome: 'acted',
+        step: 'prepare',
+        key,
+        result: 'refused',
+        reasonCode: 'no-frozen-brief',
+      });
+      expect(wiring.briefRequests).toEqual([]);
+      expect(wiring.fixRequests).toEqual([]);
+    });
+
     it('a round-1 normalized collect refusal is the source even after a stale round-0 review-failed', async () => {
       const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings', 1, {
         round0: COLLECTED_ROUND0,
@@ -1522,12 +1658,21 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
       },
     );
 
-    it('refuses no-frozen-brief when no prior attempt carries artifacts', async () => {
+    it('a fix attempt whose own collect was normalized-refused becomes the prior and refuses on digest mismatch', async () => {
+      // With no kind filter, the ended round-1 fix attempt whose own collect
+      // was normalized-refused is the fallback prior even when no attempt
+      // carries artifacts; here its recorded digest names a different prose
+      // than the on-disk brief, so the prepare refuses at digest trust.
       const harness = await refusedCollectHarness('fixing', 'edit-only-diff-findings');
       const wiring = wireFixPrepare(harness);
       const result = await advanceWith(wiring.deps);
-      expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-frozen-brief' });
-      expect(wiring.briefRequests).toEqual([]);
+      expect(result).toMatchObject({
+        outcome: 'acted',
+        step: 'prepare',
+        result: 'refused',
+        reasonCode: 'prepare-refused',
+        detail: 'prepare-brief-digest-mismatch',
+      });
       expect(wiring.fixRequests).toEqual([]);
     });
 

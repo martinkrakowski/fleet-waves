@@ -404,13 +404,13 @@ describe.skipIf(!toolsAvailable)('ExecutionRunnerAdapter runs the real bin/ocm-r
     }
   });
 
-  it('returns unknown (never refused) when the session never becomes visible', { timeout: 60000 }, async () => {
+  it('returns runner-unavailable when the session never becomes visible and the abort is confirmed', { timeout: 60000 }, async () => {
     const ctx = await setup(false);
     try {
       const result = await ctx.adapter.startSession(
         makeStartRequest({ worktreePath: ctx.worktreePath }),
       );
-      expect(result.outcome).toBe('unknown');
+      expect(result.outcome).toBe('runner-unavailable');
       // The start budget overran, so ocm-run aborted the created id itself.
       const createdId = ctx.server.createdIds[0] ?? '';
       expect(ctx.server.interrupts).toContain(createdId);

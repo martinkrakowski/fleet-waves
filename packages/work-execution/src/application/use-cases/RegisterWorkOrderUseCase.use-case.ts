@@ -1108,6 +1108,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         blockerId,
         pathCode,
         heldAtIso: context.nowIso,
+        request: context.snapshot,
       };
       const attempt = await this.holdWithRollback(heldRepo, context, record);
       if (!attempt.ok) {

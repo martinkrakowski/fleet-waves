@@ -1396,7 +1396,6 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       }
       // A normalized collect refusal leaves its attempt `ended`, with the worktree already cleaned and read clean.
       const normalizedRefusalEnded =
-        record.round >= 1 &&
         attempt.round === record.round &&
         attempt.phase === 'ended' &&
         facts.collectRefusalNormalized === true;
@@ -1947,11 +1946,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     if (facts.state === 'collecting' && facts.refusedStep === 'collect') {
       // The journalled refusal alone proves nothing about the worktree (its cleanup is best effort), so a
       // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
-      if (
-        record.round >= 1 &&
-        facts.collectRefusalNormalized === true &&
-        facts.worktreeCleanForCollectRetry === true
-      ) {
+      if (facts.collectRefusalNormalized === true && facts.worktreeCleanForCollectRetry === true) {
         return afterFailure(record.round, 'gate');
       }
       return park('step-refused', 'collect');
