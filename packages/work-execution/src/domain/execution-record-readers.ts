@@ -874,7 +874,8 @@ function isDeclaredJournalAction(action: unknown): action is ActionJournalEntryR
     action === 'stop' ||
     action === 'collect' ||
     action === 'forge' ||
-    action === 'accept'
+    action === 'accept' ||
+    action === 'release-held'
   );
 }
 
