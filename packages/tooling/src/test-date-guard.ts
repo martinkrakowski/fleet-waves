@@ -133,145 +133,206 @@ function isLineBreak(ch: string): boolean {
   return ch === '\n' || ch === '\r';
 }
 
-function scanText(text: string, todayDay: number, lastDay: number): readonly RawFinding[] {
-  const found: RawFinding[] = [];
-  const templateDepths: number[] = [];
-  let mode: ScanMode = 'code';
-  let line = 1;
-  let literal: string[] = [];
-  let lineHasCode = false;
-  let lineIsOk = false;
-  let previousLineIsOkOnly = false;
-  let fileSuppressed = false;
-  let continued = false;
+interface ScanState {
+  readonly text: string;
+  readonly todayDay: number;
+  readonly lastDay: number;
+  readonly found: RawFinding[];
+  readonly templateDepths: number[];
+  mode: ScanMode;
+  line: number;
+  literal: string[];
+  lineHasCode: boolean;
+  lineIsOk: boolean;
+  previousLineIsOkOnly: boolean;
+  fileSuppressed: boolean;
+  continued: boolean;
+}
 
-  const endLine = (): void => {
-    const masked = literal.join('');
-    if (masked.length > 0) {
-      for (const match of masked.matchAll(DATE_PATTERN)) {
-        const day = dayNumber(match[1] ?? '', match[2] ?? '', match[3] ?? '');
-        if (day !== null && day > todayDay && day <= lastDay) {
-          found.push({
-            line,
-            date: `${match[1]}-${match[2]}-${match[3]}`,
-            suppressed: lineIsOk || previousLineIsOkOnly,
-          });
-        }
+function endLine(s: ScanState): void {
+  const masked = s.literal.join('');
+  if (masked.length > 0) {
+    for (const match of masked.matchAll(DATE_PATTERN)) {
+      const day = dayNumber(match[1] ?? '', match[2] ?? '', match[3] ?? '');
+      if (day !== null && day > s.todayDay && day <= s.lastDay) {
+        s.found.push({
+          line: s.line,
+          date: `${match[1]}-${match[2]}-${match[3]}`,
+          suppressed: s.lineIsOk || s.previousLineIsOkOnly,
+        });
       }
-    }
-    previousLineIsOkOnly = lineIsOk && !lineHasCode;
-    literal = [];
-    lineHasCode = false;
-    lineIsOk = false;
-    line += 1;
-  };
-
-  const readComment = (body: string): void => {
-    const trimmed = body.trimStart();
-    if (trimmed.startsWith('date-ok-file:')) {
-      if (trimmed.slice('date-ok-file:'.length).trim().length > 0) {
-        fileSuppressed = true;
-      }
-    } else if (trimmed.startsWith('date-ok:')) {
-      if (trimmed.slice('date-ok:'.length).trim().length > 0) {
-        lineIsOk = true;
-      }
-    }
-  };
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i] as string;
-    if (isLineBreak(ch)) {
-      if (ch === '\r' && text[i + 1] === '\n') {
-        continue;
-      }
-      endLine();
-      if ((mode === 'single' || mode === 'double') && !continued) {
-        mode = 'code';
-      }
-      continued = false;
-      continue;
-    }
-    if (mode === 'block') {
-      if (ch === '*' && text[i + 1] === '/') {
-        mode = 'code';
-        i += 1;
-      }
-      continue;
-    }
-    if (mode === 'code') {
-      const startsComment = ch === '/' && (text[i + 1] === '/' || text[i + 1] === '*');
-      if (!startsComment && ch.trim().length > 0) {
-        lineHasCode = true;
-      }
-      if (ch === "'") {
-        mode = 'single';
-        literal.push(' ');
-      } else if (ch === '"') {
-        mode = 'double';
-        literal.push(' ');
-      } else if (ch === '`') {
-        mode = 'template';
-        literal.push(' ');
-      } else if (ch === '/' && text[i + 1] === '/') {
-        let end = i + 2;
-        while (end < text.length && !isLineBreak(text[end] as string)) {
-          end += 1;
-        }
-        readComment(text.slice(i + 2, end));
-        i = end - 1;
-      } else if (ch === '/' && text[i + 1] === '*') {
-        mode = 'block';
-        i += 1;
-      } else if (templateDepths.length > 0) {
-        const top = templateDepths.length - 1;
-        if (ch === '{') {
-          templateDepths[top] = (templateDepths[top] as number) + 1;
-        } else if (ch === '}') {
-          if (templateDepths[top] === 0) {
-            templateDepths.pop();
-            mode = 'template';
-            literal.push(' ');
-          } else {
-            templateDepths[top] = (templateDepths[top] as number) - 1;
-          }
-        }
-      }
-      continue;
-    }
-    if (ch.trim().length > 0) {
-      lineHasCode = true;
-    }
-    if (ch === '\\') {
-      literal.push(' ');
-      const next = text[i + 1];
-      if (next !== undefined && isLineBreak(next)) {
-        continued = true;
-      } else {
-        i += 1;
-      }
-      continue;
-    }
-    if (mode === 'single' && ch === "'") {
-      mode = 'code';
-      literal.push(' ');
-    } else if (mode === 'double' && ch === '"') {
-      mode = 'code';
-      literal.push(' ');
-    } else if (mode === 'template' && ch === '`') {
-      mode = 'code';
-      literal.push(' ');
-    } else if (mode === 'template' && ch === '$' && text[i + 1] === '{') {
-      templateDepths.push(0);
-      mode = 'code';
-      literal.push(' ');
-      i += 1;
-    } else {
-      literal.push(ch);
     }
   }
-  endLine();
-  return fileSuppressed ? [] : found.filter((finding) => !finding.suppressed);
+  s.previousLineIsOkOnly = s.lineIsOk && !s.lineHasCode;
+  s.literal = [];
+  s.lineHasCode = false;
+  s.lineIsOk = false;
+  s.line += 1;
+}
+
+function readComment(s: ScanState, body: string): void {
+  const trimmed = body.trimStart();
+  if (trimmed.startsWith('date-ok-file:')) {
+    if (trimmed.slice('date-ok-file:'.length).trim().length > 0) {
+      s.fileSuppressed = true;
+    }
+  } else if (trimmed.startsWith('date-ok:')) {
+    if (trimmed.slice('date-ok:'.length).trim().length > 0) {
+      s.lineIsOk = true;
+    }
+  }
+}
+
+/** Handles a line break at `i`; returns the index to continue from (the loop adds one). */
+function stepLineBreak(s: ScanState, i: number): void {
+  const ch = s.text[i] as string;
+  if (ch === '\r' && s.text[i + 1] === '\n') {
+    return;
+  }
+  endLine(s);
+  if ((s.mode === 'single' || s.mode === 'double') && !s.continued) {
+    s.mode = 'code';
+  }
+  s.continued = false;
+}
+
+/** Block comment: returns the index of the last character consumed. */
+function stepBlock(s: ScanState, i: number): number {
+  if (s.text[i] === '*' && s.text[i + 1] === '/') {
+    s.mode = 'code';
+    return i + 1;
+  }
+  return i;
+}
+
+/** A `//` comment starting at `i`: returns the index of its last character. */
+function stepLineComment(s: ScanState, i: number): number {
+  let end = i + 2;
+  while (end < s.text.length && !isLineBreak(s.text[end] as string)) {
+    end += 1;
+  }
+  readComment(s, s.text.slice(i + 2, end));
+  return end - 1;
+}
+
+/** Brace tracking inside a `${...}` substitution. */
+function stepTemplateBrace(s: ScanState, ch: string): void {
+  const top = s.templateDepths.length - 1;
+  const depth = s.templateDepths[top] as number;
+  if (ch === '{') {
+    s.templateDepths[top] = depth + 1;
+  } else if (ch === '}') {
+    if (depth === 0) {
+      s.templateDepths.pop();
+      s.mode = 'template';
+      s.literal.push(' ');
+    } else {
+      s.templateDepths[top] = depth - 1;
+    }
+  }
+}
+
+const OPENING_QUOTES: Readonly<Record<string, ScanMode>> = {
+  "'": 'single',
+  '"': 'double',
+  '`': 'template',
+};
+
+/** Code state: returns the index of the last character consumed. */
+function stepCode(s: ScanState, i: number): number {
+  const ch = s.text[i] as string;
+  const next = s.text[i + 1];
+  const startsComment = ch === '/' && (next === '/' || next === '*');
+  if (!startsComment && ch.trim().length > 0) {
+    s.lineHasCode = true;
+  }
+  const opened = OPENING_QUOTES[ch];
+  if (opened !== undefined) {
+    s.mode = opened;
+    s.literal.push(' ');
+    return i;
+  }
+  if (ch === '/' && next === '/') {
+    return stepLineComment(s, i);
+  }
+  if (ch === '/' && next === '*') {
+    s.mode = 'block';
+    return i + 1;
+  }
+  if (s.templateDepths.length > 0) {
+    stepTemplateBrace(s, ch);
+  }
+  return i;
+}
+
+/** Whether `ch` closes the string mode `mode`. */
+function closesString(mode: ScanMode, ch: string): boolean {
+  return (
+    (mode === 'single' && ch === "'") ||
+    (mode === 'double' && ch === '"') ||
+    (mode === 'template' && ch === '`')
+  );
+}
+
+/** String or template state: returns the index of the last character consumed. */
+function stepString(s: ScanState, i: number): number {
+  const ch = s.text[i] as string;
+  if (ch.trim().length > 0) {
+    s.lineHasCode = true;
+  }
+  if (ch === '\\') {
+    s.literal.push(' ');
+    const next = s.text[i + 1];
+    if (next !== undefined && isLineBreak(next)) {
+      s.continued = true;
+      return i;
+    }
+    return i + 1;
+  }
+  if (closesString(s.mode, ch)) {
+    s.mode = 'code';
+    s.literal.push(' ');
+    return i;
+  }
+  if (s.mode === 'template' && ch === '$' && s.text[i + 1] === '{') {
+    s.templateDepths.push(0);
+    s.mode = 'code';
+    s.literal.push(' ');
+    return i + 1;
+  }
+  s.literal.push(ch);
+  return i;
+}
+
+function scanText(text: string, todayDay: number, lastDay: number): readonly RawFinding[] {
+  const s: ScanState = {
+    text,
+    todayDay,
+    lastDay,
+    found: [],
+    templateDepths: [],
+    mode: 'code',
+    line: 1,
+    literal: [],
+    lineHasCode: false,
+    lineIsOk: false,
+    previousLineIsOkOnly: false,
+    fileSuppressed: false,
+    continued: false,
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    if (isLineBreak(text[i] as string)) {
+      stepLineBreak(s, i);
+    } else if (s.mode === 'block') {
+      i = stepBlock(s, i);
+    } else if (s.mode === 'code') {
+      i = stepCode(s, i);
+    } else {
+      i = stepString(s, i);
+    }
+  }
+  endLine(s);
+  return s.fileSuppressed ? [] : s.found.filter((finding) => !finding.suppressed);
 }
 
 function refuse(code: Exclude<TimeBombRefusalCode, 'file-too-large'>): TimeBombResult {
@@ -282,6 +343,15 @@ const lookupGetter = (Object.prototype as unknown as {
   readonly __lookupGetter__: (this: object, key: string) => unknown;
 }).__lookupGetter__;
 
+/**
+ * Reports whether `slot` has an accessor on `key` without running it. Always
+ * called through `Object.prototype.__lookupGetter__.call`, never as a method of
+ * the slot, which a null-prototype or hostile object can lack or override.
+ */
+function hasAccessor(slot: object, key: string): boolean {
+  return lookupGetter.call(slot, key) !== undefined;
+}
+
 /** Recovery for an over-cap `text` at `files[index]`: reads only `path`, never `text`. */
 function recoverTooLargePath(files: unknown, index: number, isProxy: IsProxy): TimeBombResult {
   let candidate: unknown;
@@ -291,7 +361,7 @@ function recoverTooLargePath(files: unknown, index: number, isProxy: IsProxy): T
       return refuse('snapshot-refused');
     }
     // `__lookupGetter__` reports an accessor without running it, so a getter on `path` is refused unrun.
-    if (lookupGetter.call(slot, 'path') !== undefined) {
+    if (hasAccessor(slot, 'path')) {
       return refuse('snapshot-refused');
     }
     candidate = (slot as { readonly path?: unknown }).path;

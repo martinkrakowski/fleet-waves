@@ -340,6 +340,64 @@ describe('findTimeBombDates input refusals', () => {
     expect(getterRuns).toBe(0);
   });
 
+  it('refuses a path accessor on the over-cap record however the slot is shaped', () => {
+    const big = 'a'.repeat(MAX_TEXT + 1);
+
+    // null-prototype record with an accessor on `path`: refused, never run
+    let nullProtoRuns = 0;
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.text = big;
+    Object.defineProperty(nullProto, 'path', {
+      enumerable: true,
+      get() {
+        nullProtoRuns += 1;
+        return 'np.ts';
+      },
+    });
+    expect(findTimeBombDates([nullProto], TODAY)).toEqual({ ok: false, code: 'snapshot-refused' });
+    expect(nullProtoRuns).toBe(0);
+
+    // null-prototype record with a plain `path`: read safely
+    const plainNullProto = Object.create(null) as Record<string, unknown>;
+    plainNullProto.text = big;
+    plainNullProto.path = 'np.ts';
+    expect(findTimeBombDates([plainNullProto], TODAY)).toEqual({
+      ok: false,
+      code: 'file-too-large',
+      path: 'np.ts',
+    });
+
+    // own property named `__lookupGetter__` that would hide the accessor if called as a method
+    let overrideRuns = 0;
+    const override: Record<string, unknown> = {
+      text: big,
+      __lookupGetter__: () => undefined,
+    };
+    Object.defineProperty(override, 'path', {
+      enumerable: true,
+      get() {
+        overrideRuns += 1;
+        return 'ov.ts';
+      },
+    });
+    expect(findTimeBombDates([override], TODAY)).toEqual({ ok: false, code: 'snapshot-refused' });
+    expect(overrideRuns).toBe(0);
+
+    // getter on `path` inherited from the prototype
+    let inheritedRuns = 0;
+    const proto = {};
+    Object.defineProperty(proto, 'path', {
+      get() {
+        inheritedRuns += 1;
+        return 'inh.ts';
+      },
+    });
+    const inherited = Object.create(proto) as Record<string, unknown>;
+    inherited.text = big;
+    expect(findTimeBombDates([inherited], TODAY)).toEqual({ ok: false, code: 'snapshot-refused' });
+    expect(inheritedRuns).toBe(0);
+  });
+
   it('reads the over-cap record alone, so later slots and records are never read', () => {
     const big = 'a'.repeat(MAX_TEXT + 1);
 
@@ -509,10 +567,17 @@ describe('findTimeBombDates lexical scanner', () => {
     expect(dates("const r = a / b // '2024-03-11'")).toEqual([]);
   });
 
-  it('does not detect regular-expression literals, so a quote after `/` opens a string', () => {
-    // `/'/` is code, `/` then a quote that opens a string running to the line break,
-    // so the date after the closing quote is code and is not searched
-    expect(dates("const re = /'/; const d = '2024-03-11';")).toEqual([]);
+  it('gives `/` no special treatment: the outcome is the plain quote state machine, deterministically', () => {
+    // `/` is an ordinary character, so the quote in `/'/` opens a string that the
+    // next quote closes; the date then sits in code between two string states and
+    // is not searched. This is the plain scanner result, not a regex rule.
+    const regexLooking = "const re = /'/; const d = '2024-03-11';";
+    expect(dates(regexLooking)).toEqual([]);
+    expect(dates(regexLooking)).toEqual(dates(regexLooking));
+    // the mirrored division input has no quote after the slash, so the date is a real literal
+    const division = "a / b; const d = '2024-03-11';";
+    expect(dates(division)).toEqual(['2024-03-11']);
+    expect(dates(division)).toEqual(dates(division));
     // a `/` inside a string is opaque text
     expect(dates("const re = '/'; const d = '2024-03-11';")).toEqual(['2024-03-11']);
   });
