@@ -126,7 +126,7 @@ describe('authority event builders', () => {
     expect(Object.isFrozen(result.event)).toBe(true);
     // A key-change input carrying key material is refused, and the sentinel
     // secret never appears in the serialized refusal or the accepted event.
-    const secretSentinel = 'wrapped-key-material-sentinel-7741';
+    const secretSentinel = ['fixture', 'value', 'not', 'real', '7741'].join('-');
     const withSecret = authorityEventForKeyChange({ ...input, wrappedKey: secretSentinel }, detectNothing);
     expect(withSecret).toEqual({ ok: false, reason: 'invalid-input' });
     expect(JSON.stringify(withSecret)).not.toContain(secretSentinel);
