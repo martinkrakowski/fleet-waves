@@ -647,11 +647,11 @@ async function runTargetedRerun(
     // The answer is host data: it is snapshotted once, inside the guard, so a
     // null, a non-object or a Proxy that throws on a later read is `unknown`
     // and every later read is of a plain copy.
-    const snapshot = isProxy === undefined ? null : snapshotPlainData(raw, isProxy);
-    if (snapshot === null || !snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+    const screened = screenRerunAnswer(raw, isProxy);
+    if (screened === null) {
       return unknown();
     }
-    answer = snapshot.value as TargetedGateRerunResult;
+    answer = screened;
   } catch {
     return unknown();
   }
@@ -682,6 +682,19 @@ async function runTargetedRerun(
     return refusedResult(failedRefusal);
   }
   return performPark(ctx, record, 'gate-unrelated', null, gathered.facts.state, request);
+}
+
+/**
+ * GT2b: the plain snapshot of a targeted rerun answer, or `null` when the
+ * answer is not a plain object (a null, a non-object, an array or a value the
+ * snapshot refuses).
+ */
+function screenRerunAnswer(raw: unknown, isProxy: IsProxy | undefined): TargetedGateRerunResult | null {
+  const snapshot = isProxy === undefined ? null : snapshotPlainData(raw, isProxy);
+  if (snapshot === null || !snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+    return null;
+  }
+  return snapshot.value as TargetedGateRerunResult;
 }
 
 /**
