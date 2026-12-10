@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -14,6 +14,7 @@ const ROUTES_ROOT = join(TESTS_DIR, "..", "..", "routes", "v1");
 interface RouteEntry {
   method: string;
   path: string;
+  file: string;
 }
 
 const ROUTE_METHOD_RE = /^(.+)\.(get|post|patch)\.ts$/;
@@ -51,9 +52,52 @@ function walkRouteFiles(dir: string): { entries: RouteEntry[]; unknowns: string[
           ? `:${segment.slice(1, -1)}`
           : segment,
       );
-    entries.push({ method, path: `/v1/${pathSegments.join("/")}` });
+    entries.push({ method, path: `/v1/${pathSegments.join("/")}`, file: full });
   }
   return { entries, unknowns };
+}
+
+const HOLDS_SCOPE_RE = /holdsScope\(\s*[^,()]+,\s*([A-Za-z_$][\w$]*|"[^"\n]*")\s*\)/g;
+const HOLDS_SCOPE_CALL = "holdsScope(";
+const LITERAL_RE = /^"([^"\n]*)"$/;
+
+/** Scopes a route source requires through holdsScope or ownedSessionRoute. */
+export function extractHandlerScopes(source: string): string[] {
+  const scopes: string[] = [];
+  let calls = 0;
+  let at = source.indexOf(HOLDS_SCOPE_CALL);
+  while (at !== -1) {
+    calls += 1;
+    at = source.indexOf(HOLDS_SCOPE_CALL, at + HOLDS_SCOPE_CALL.length);
+  }
+  for (const match of source.matchAll(HOLDS_SCOPE_RE)) {
+    const arg = match[1];
+    const literal = LITERAL_RE.exec(arg);
+    if (literal) {
+      scopes.push(literal[1]);
+      continue;
+    }
+    const bound = new RegExp(`const ${arg.replace(/\$/g, "\\$")} = "([^"\\n]*)";`).exec(source);
+    if (!bound) throw new Error("unresolvable handler scope");
+    scopes.push(bound[1]);
+  }
+  if (scopes.length !== calls) throw new Error("unresolvable handler scope");
+  if (source.includes("ownedSessionRoute(")) scopes.push("orchestrate");
+  return scopes;
+}
+
+export function handlerScopeProblems(method: string, path: string, scopes: string[]): string[] {
+  const expected = requiredScope(method, path);
+  const problems: string[] = [];
+  for (const scope of scopes) {
+    if (!(FROZEN_SCOPES as readonly string[]).includes(scope)) {
+      problems.push(`${method} ${path}: handler scope "${scope}" is not a frozen scope`);
+    }
+    if (scope !== expected) {
+      problems.push(`${method} ${path}: handler scope "${scope}" differs from table scope "${expected}"`);
+    }
+  }
+  return problems;
 }
 
 /** The one GET route whose scope is not "read". */
@@ -336,5 +380,31 @@ describe("requiredScope and normalizePath hostile-input refusals", () => {
     expect(requiredScope("GET", "/v1/unknown/%ZZ")).toBeNull();
     expect(requiredScope("POST", "/v1/questions/%ZZ/answers")).toBe("message");
     expect(requiredScope("GET", "/v1/questions/%ZZ/extra")).toBeNull();
+  });
+});
+
+describe("handler scope parity", () => {
+  it("matches handler-level scope requirements to route-scopes and FROZEN_SCOPES", () => {
+    const { entries } = walkRouteFiles(ROUTES_ROOT);
+    let checked = 0;
+    for (const route of entries) {
+      const scopes = extractHandlerScopes(readFileSync(route.file, "utf8"));
+      checked += scopes.length;
+      expect(handlerScopeProblems(route.method, route.path, scopes)).toEqual([]);
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("rejects a handler scope outside FROZEN_SCOPES", () => {
+    const scopes = extractHandlerScopes('const S = "snapshot-push"; holdsScope(token, S)');
+    expect(scopes).toEqual(["snapshot-push"]);
+    expect(handlerScopeProblems("POST", "/v1/snapshots/:section", scopes)).not.toEqual([]);
+    expect(handlerScopeProblems("POST", "/v1/snapshots/:section", ["operate"])).not.toEqual([]);
+    expect(handlerScopeProblems("POST", "/v1/snapshots/:section", ["orchestrate"])).toEqual([]);
+  });
+
+  it("refuses a holdsScope argument it cannot resolve", () => {
+    expect(() => extractHandlerScopes("holdsScope(token, pickScope())")).toThrow("unresolvable handler scope");
+    expect(() => extractHandlerScopes("holdsScope(token, UNBOUND)")).toThrow("unresolvable handler scope");
   });
 });
