@@ -404,6 +404,30 @@ describe('gate.list handler', () => {
     expect(refs).toEqual([`${p}-c1`]);
   });
 
+  it('counts refused job directories toward the 512 scan bound', async () => {
+    const root = tempDir('gate-list-bound-');
+    const bounded = createGateListHandler({ config: configFor([], root) });
+    const p = 'abcdef0123456789abcdef01';
+    const refused = 300;
+    const valid = 300;
+    for (let i = 0; i < refused; i += 1) {
+      mkdirSync(path.join(root, `${p}-c${i}`), { recursive: true });
+      writeFileSync(path.join(root, `${p}-c${i}`, 'meta'), `1 2 ${'r'.repeat(129)}\n`);
+    }
+    for (let i = 0; i < valid; i += 1) {
+      mkdirSync(path.join(root, `${p}-c${1000 + i}`), { recursive: true });
+      writeFileSync(path.join(root, `${p}-c${1000 + i}`, 'meta'), '1 2\n');
+    }
+    const outcome = await bounded.handle({ prefixes: [] });
+    fail(outcome);
+    const refs = (outcome.result['entries'] as Array<{ jobRef: string }>).map((entry) => entry.jobRef);
+    // At most 512 directories are examined, so at least refused + valid - 512
+    // are never reached and at most 512 - (refused examined) valid ones listed.
+    expect(refs.every((ref) => ref.startsWith(`${p}-c1`) && ref.length > p.length + 5)).toBe(true);
+    expect(refs.length).toBeLessThan(valid);
+    expect(refs.length).toBeGreaterThanOrEqual(512 - refused);
+  });
+
   it('skips a FIFO meta and refuses it on poll without blocking', async (ctx) => {
     const p = '13579bdf02468ace13579bdf'.slice(0, 24);
     job(`${p}-c6`, {});

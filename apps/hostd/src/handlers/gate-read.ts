@@ -216,8 +216,9 @@ function listState(jobDir: string): string | null {
 
 /**
  * Read-only `gate.list`: bounded scan of the gate state root. The scan stops
- * once `GATE_LIST_MAX_ENTRIES` matching directories are collected — the cap
- * applies during the scan, not after filtering and sorting.
+ * once `GATE_LIST_MAX_ENTRIES` matching directories have been examined
+ * (listed or skipped) — the cap applies during the scan, not after filtering
+ * and sorting.
  */
 export function createGateListHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {
@@ -243,8 +244,9 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
       } catch {
         return refuseInternal();
       }
+      let examined = 0;
       try {
-        for (let entry = dir.readSync(); entry !== null && jobs.length < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
+        for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
           const name = entry.name;
           if (!GATE_JOB_REF_PATTERN.test(name)) continue;
           if (prefixes.length > 0 && !prefixes.some((prefix) => name.startsWith(prefix))) continue;
@@ -258,6 +260,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
             continue;
           }
           if (!isDirectory) continue;
+          examined += 1;
           const meta = readGateMeta(jobDir);
           if (!meta.ok) {
             if (meta.refused) continue;
