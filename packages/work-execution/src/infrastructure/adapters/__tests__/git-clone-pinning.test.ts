@@ -170,11 +170,60 @@ describe('clone configuration key check', () => {
       expect(pattern.flags).toContain('i');
       expect(pattern.source.startsWith('^')).toBe(true);
       expect(pattern.source.endsWith('$')).toBe(true);
-      // Every top-level alternative of the helper-key pattern is anchored too.
-      for (const alternative of pattern.source.split('$|^')) {
-        expect(alternative.replace(/^\^/, '').length).toBeGreaterThan(0);
+      // Every top-level alternative (outside any group) is anchored at both ends.
+      const alternatives: string[] = [];
+      let depth = 0;
+      let current = '';
+      for (const char of pattern.source) {
+        if (char === '(') depth += 1;
+        if (char === ')') depth -= 1;
+        if (char === '|' && depth === 0) {
+          alternatives.push(current);
+          current = '';
+        } else {
+          current += char;
+        }
+      }
+      alternatives.push(current);
+      for (const alternative of alternatives) {
+        expect(alternative.startsWith('^'), alternative).toBe(true);
+        expect(alternative.endsWith('$'), alternative).toBe(true);
       }
     }
+  });
+
+  it('does not match a forbidden name embedded in a longer name', () => {
+    for (const key of ['core.sshcommand', 'extensions.worktreeconfig', 'credential.helper', 'include.path', 'gc.recentobjectshook']) {
+      expect(findUntrustedCloneConfigKeys(names(key)), key).toHaveLength(1);
+      expect(findUntrustedCloneConfigKeys(names(`x${key}`)), `x${key}`).toEqual([]);
+      expect(findUntrustedCloneConfigKeys(names(`${key}x`)), `${key}x`).toEqual([]);
+    }
+  });
+
+  it('refuses keys whose subsection holds line breaks and masks them', () => {
+    const breaks = ['\r', '\n', '\u2028', '\u2029', 'a\r\nb'];
+    for (const br of breaks) {
+      const sub = `x${br}y`;
+      const cases: Array<[string, string]> = [
+        [`filter.${sub}.smudge`, 'filter.<sub>.smudge'],
+        [`filter.${sub}.clean`, 'filter.<sub>.clean'],
+        [`url.ssh://h/a${br}b.insteadof`, 'url.<sub>.insteadof'],
+        [`url.ssh://h/a${br}b.pushinsteadof`, 'url.<sub>.pushinsteadof'],
+        [`http.https://h/${br}p.proxy`, 'http.<sub>.proxy'],
+        [`remote.n${br}m.promisor`, 'remote.<sub>.promisor'],
+      ];
+      for (const [key, masked] of cases) {
+        const found = findUntrustedCloneConfigKeys(names(key));
+        expect(found, JSON.stringify(key)).toEqual([masked]);
+        expect(found.join('')).not.toContain(sub);
+      }
+    }
+  });
+
+  it('masks a url subsection with dots and a credential part', () => {
+    expect(
+      findUntrustedCloneConfigKeys(names('url.https://user:TOK.en@Host/A.b.insteadof')),
+    ).toEqual(['url.<sub>.insteadof']);
   });
 
   it('keeps the first pattern equal to the helper keys of the lane diff check script', () => {

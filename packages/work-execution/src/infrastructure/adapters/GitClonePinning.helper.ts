@@ -70,21 +70,21 @@ export const CLONE_HELPER_KEYS_SOURCE =
   '^core\\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$|^diff\\.external$|^diff\\..+\\.(command|textconv)$|^merge\\..+\\.driver$|^credential\\.helper$|^credential\\..+\\.helper$|^gpg\\.program$|^gpg\\..+\\.program$|^sequence\\.editor$|^uploadpack\\.packobjectshook$|^remote\\..+\\.(uploadpack|receivepack)$|^pager\\..+$|^url\\..+\\.(insteadof|pushinsteadof)$|^include\\.path$|^includeif\\..+\\.path$';
 
 /**
- * Configuration keys (lowercased names, case-insensitive match, each pattern
- * anchored) a start-path clone must not carry: each can make git run a
+ * Configuration keys (lowercased names, case-insensitive match, dot matches
+ * every character including line breaks, each pattern anchored) a start-path clone must not carry: each can make git run a
  * command or reach somewhere other than the recorded remote.
  */
 export const CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS: readonly RegExp[] = [
-  new RegExp(CLONE_HELPER_KEYS_SOURCE, 'i'),
-  /^extensions\.worktreeconfig$/i,
-  /^gc\.recentobjectshook$/i,
-  /^fetch\.bundleuri$/i,
-  /^http\..*$/i,
-  /^remote\..+\.promisor$/i,
-  /^filter\..*\.(clean|smudge|process)$/i,
-  /^submodule\..+\.update$/i,
-  /^remote\..+\.(proxy|vcs)$/i,
-  /^protocol\..*\.allow$/i,
+  new RegExp(CLONE_HELPER_KEYS_SOURCE, 'is'),
+  /^extensions\.worktreeconfig$/is,
+  /^gc\.recentobjectshook$/is,
+  /^fetch\.bundleuri$/is,
+  /^http\..*$/is,
+  /^remote\..+\.promisor$/is,
+  /^filter\..*\.(clean|smudge|process)$/is,
+  /^submodule\..+\.update$/is,
+  /^remote\..+\.(proxy|vcs)$/is,
+  /^protocol\..*\.allow$/is,
 ];
 
 /** Most keys one refusal reports. */
