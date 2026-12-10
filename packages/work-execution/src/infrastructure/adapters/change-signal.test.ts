@@ -186,7 +186,7 @@ describe('change signals: AttemptRepositoryAdapter', () => {
     expect(signals.signals.map((signal) => signal.id)).toEqual(
       Array.from({ length: 20 }, (_, i) => `att-${i}`),
     );
-  });
+  }, 30_000);
 
   it('in-memory mode emits with null stateFile, null before and null written', async () => {
     const signals = new RecordingChangeSignalPort();

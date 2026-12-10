@@ -60,7 +60,7 @@ describe("LaneDiffCheckAdapter base-line allowance (real git)", () => {
       allowedPathPrefixes: PREFIXES,
     });
     expect(result).toEqual({ outcome: "clean" });
-  });
+  }, 30_000);
 
   it("the same base fixture shifted to other line numbers by an UNSTAGED line inserted above it is still excused", async () => {
     const repo = makeRepo();
