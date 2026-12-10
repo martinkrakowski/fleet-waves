@@ -178,6 +178,8 @@ const GIT_TIMEOUT_MS = 60 * 1000;
 const E2E_JOB_BUDGET_MS = 15 * 60 * 1000;
 /** Vitest workers a conducted gate's test command may start; intentionally lowered to 3 to avoid worker oversubscription on the runner host. */
 const GATE_TEST_WORKERS = 3;
+/** Vitest test and hook timeout of a conducted gate's test command; concurrent gates make real-git and subprocess tests slow past the 5000 ms default. */
+const GATE_TEST_TIMEOUT_MS = 30_000;
 /** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
 const GATE_TURBO_CONCURRENCY = 2;
 /** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
@@ -187,6 +189,7 @@ const CI_TEST_ENV_PREFIX: readonly string[] = [
   // Bound the test fan-out of a conducted gate: vitest workers per run
   // (read by the root vitest config) and turbo's concurrent tasks.
   'FLEET_V2_TEST_WORKERS=' + String(GATE_TEST_WORKERS),
+  'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS),
   'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
 ];
 /** The environment CI declares for the e2e conductor scenarios (`CI`, `FLEET_E2E_SSH`). */
