@@ -106,6 +106,26 @@ function listWithoutWorktree(): string {
   return `worktree ${CLONE}\nHEAD ${'c'.repeat(40)}\nbranch refs/heads/main\n`;
 }
 
+/** One git call as the adapter must issue it: fixed environment and config pins. */
+function pinned(atPath: string, ...args: string[]): string[] {
+  return [
+    'env',
+    'GIT_ALLOW_PROTOCOL=none',
+    'GIT_NO_LAZY_FETCH=1',
+    'GIT_TERMINAL_PROMPT=0',
+    'git',
+    '-C',
+    atPath,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.sshCommand=ssh',
+    ...args,
+  ];
+}
+
 const LIST_MARKER = 'worktree list --porcelain';
 const STATUS_MARKER = 'status --porcelain --untracked-files=all';
 const REMOVE_MARKER = 'worktree remove';
@@ -128,15 +148,24 @@ describe('removeLaneWorktree over a fake executor', () => {
       [REMOVE_MARKER]: { exitCode: 0 },
     });
     expect(result).toEqual({ outcome: 'removed', branchTip: HEAD });
-    expect(calls.map((call) => call.argv)).toEqual([
-      ['git', '-C', CLONE, 'worktree', 'list', '--porcelain'],
-      ['git', '-C', WORKTREE, 'status', '--porcelain', '--untracked-files=all'],
-      ['git', '-C', CLONE, 'worktree', 'remove', WORKTREE],
-    ]);
+    expect(calls).toHaveLength(3);
     const joined = calls.map((call) => call.argv.join(' ')).join('\n');
     expect(joined).not.toContain('branch');
     expect(joined).not.toContain('--force');
     expect(joined).not.toContain('prune');
+  });
+
+  it('`removeLaneWorktree` runs list, status and remove with the clone pins', async () => {
+    const { calls } = await removeWith({
+      [LIST_MARKER]: { stdout: worktreeList() },
+      [STATUS_MARKER]: { stdout: '' },
+      [REMOVE_MARKER]: { exitCode: 0 },
+    });
+    expect(calls.map((call) => call.argv)).toEqual([
+      pinned(CLONE, 'worktree', 'list', '--porcelain'),
+      pinned(WORKTREE, 'status', '--porcelain', '--untracked-files=all'),
+      pinned(CLONE, 'worktree', 'remove', WORKTREE),
+    ]);
   });
 
   it('answers already-removed when the path is neither listed nor present', async () => {
@@ -309,7 +338,7 @@ describe('removeLaneWorktree over a fake executor', () => {
     });
     expect(result).toEqual({ outcome: 'removed', branchTip: HEAD });
     expect(calls.some((call) => call.argv.join(' ') === physicalPathArgv(WORKTREE).join(' '))).toBe(true);
-    expect(calls[calls.length - 1]?.argv).toEqual(['git', '-C', CLONE, 'worktree', 'remove', WORKTREE]);
+    expect(calls[calls.length - 1]?.argv).toEqual(pinned(CLONE, 'worktree', 'remove', WORKTREE));
   });
 });
 
