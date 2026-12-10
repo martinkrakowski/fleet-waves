@@ -207,7 +207,10 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
       },
     });
     expect(seen).toHaveLength(1);
-    expect(seen[0].excerptsByInvariant).toEqual({ INV1: ['cofail=INV11'], INV11: ['cofail=INV1'] });
+    expect(seen[0].excerptsByInvariant).toEqual({
+      INV1: ['cofail=INV11', 'census=unknown'],
+      INV11: ['cofail=INV1', 'census=unknown'],
+    });
     expect(seen[0].results.find((r) => r.id === 'INV1')?.evidence).toEqual(['stalled=5', 'min=5', 'noJob=2', 'oldestMin=50']);
   });
 
@@ -219,7 +222,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     };
     await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: run({ INV1: 'fail', INV3: 'fail', INV5: 'fail' }), doctor });
     expect(seen[0].excerptsByInvariant).toEqual({
-      INV1: ['cofail=INV3,INV5'],
+      INV1: ['cofail=INV3,INV5', 'census=unknown'],
       INV3: ['cofail=INV1,INV5'],
       INV5: ['cofail=INV1,INV3'],
     });
@@ -243,7 +246,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(seen).toHaveLength(1);
     expect('excerptsByInvariant' in seen[0]).toBe(false);
     await sentinelCommand(['invariants', '--doctor'], capture().io, { now: () => NOW, run: run({ INV1: 'fail', INV3: 'fail', INV8: 'unknown' }), doctor });
-    expect(seen[1].excerptsByInvariant).toEqual({ INV1: ['cofail=INV3'], INV3: ['cofail=INV1'] });
+    expect(seen[1].excerptsByInvariant).toEqual({ INV1: ['cofail=INV3', 'census=unknown'], INV3: ['cofail=INV1'] });
     expect(JSON.stringify(seen[1].excerptsByInvariant)).not.toContain('INV8');
   });
 
@@ -384,7 +387,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(readFileSync(findings, 'utf8')).toContain('"action":"DA-resume"');
     expect(readFileSync(findings, 'utf8')).not.toContain(FAKE_KEY);
     for (const line of readFileSync(findings, 'utf8').trim().split('\n')) {
-      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v2' });
+      expect(JSON.parse(line)).toMatchObject({ model: 'openrouter/openai/gpt-6-luna', promptVersion: 'doctor-prompt-v3' });
     }
     expect(readdirSync(dir).some((name) => /attention/i.test(name))).toBe(true);
   });
