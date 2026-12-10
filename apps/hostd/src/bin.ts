@@ -2,10 +2,13 @@ import { realpathSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { JsonObject } from '@fleet/hostd-protocol';
 import { createAuditLog, createFileAuditSink } from './audit-log.js';
 import { loadConfig } from './config.js';
+import { createGateListHandler, createGatePollHandler } from './handlers/gate-read.js';
 import { createHostProbeHandler } from './handlers/host-probe.js';
-import { runSession, type VerbHandler } from './session.js';
+import { createWorktreeInspectHandler } from './handlers/worktree-inspect.js';
+import { runSession, type VerbHandler, type VerbHandlerOutcome } from './session.js';
 
 const AGENT_VERSION = '0.1.0';
 const USAGE = 'usage: fleet-hostd --version | fleet-hostd --stdio --config <path> --state-dir <path>\n';
@@ -63,7 +66,12 @@ export async function main(argv: readonly string[]): Promise<number> {
   const auditLogPath = config.ok ? config.config.auditLogPath : path.join(stateDir, 'audit.jsonl');
   await mkdir(path.dirname(auditLogPath), { recursive: true, mode: 0o700 });
   const handlers = new Map<string, VerbHandler>([
-    ['host.probe', createHostProbeHandler({ agentVersion: AGENT_VERSION, config })],
+    // `host.probe` predates the typed handler outcome and reports unconditioned
+    // success; it is lifted into one here rather than changing its file.
+    ['host.probe', liftHostProbe(createHostProbeHandler({ agentVersion: AGENT_VERSION, config }))],
+    ['worktree.inspect', createWorktreeInspectHandler({ config })],
+    ['gate.poll', createGatePollHandler({ config })],
+    ['gate.list', createGateListHandler({ config })],
   ]);
   return runSession({
     input: process.stdin,
@@ -73,6 +81,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     audit: createAuditLog(createFileAuditSink(auditLogPath)),
     agentVersion: AGENT_VERSION,
   });
+}
+
+function liftHostProbe(handler: { handle(args: unknown): JsonObject }): VerbHandler {
+  return {
+    handle: async (args: unknown): Promise<VerbHandlerOutcome> => ({ ok: true, result: handler.handle(args) }),
+  };
 }
 
 function isEntrypoint(): boolean {

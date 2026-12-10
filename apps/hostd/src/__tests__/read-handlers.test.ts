@@ -1,0 +1,439 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { JsonObject } from '@fleet/hostd-protocol';
+import { afterAll, describe, expect, it } from 'vitest';
+import { loadConfig, type ConfigLoadResult } from '../config.js';
+import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
+import { createWorktreeInspectHandler } from '../handlers/worktree-inspect.js';
+import { probeWorktreePath, resolveConfinedWorktree } from '../paths.js';
+import type { VerbHandlerOutcome } from '../session.js';
+
+const TMP_ROOT = '/tmp/opencode';
+
+function tempDir(prefix: string): string {
+  return mkdtempSync(path.join(TMP_ROOT, prefix));
+}
+
+function initRepo(dir: string, fileName: string): string {
+  mkdirSync(dir, { recursive: true });
+  const git = (...args: string[]): string =>
+    execFileSync('git', ['-C', dir, '-c', 'user.email=test@example.invalid', '-c', 'user.name=test', '-c', 'commit.gpgsign=false', ...args]).toString();
+  git('init', '--initial-branch=main', '-q');
+  writeFileSync(path.join(dir, fileName), 'content\n');
+  git('add', fileName);
+  git('commit', '-q', '-m', 'init');
+  return git('rev-parse', 'HEAD').trim();
+}
+
+function porcelain(repo: string): string {
+  return execFileSync('git', ['-C', repo, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall']).toString();
+}
+
+function configFor(roots: readonly string[], gateStateDir: string): ConfigLoadResult {
+  return { ok: true, config: { worktreeRoots: [...roots], auditLogPath: '/state/audit.jsonl', gateStateDir } };
+}
+
+function fail(outcome: VerbHandlerOutcome): asserts outcome is { ok: true; result: JsonObject } {
+  if (!outcome.ok) throw new Error(`expected ok, got ${outcome.code}`);
+}
+
+const FUTURE = Math.floor(Date.now() / 1000) + 3600;
+
+function pollArgs(jobRef: string): JsonObject {
+  return { jobRef };
+}
+
+const HEX = 'abcdef0123456789abcdef0123456789abcdef01'.slice(0, 24);
+
+afterAll(() => {
+  // Temp dirs live under /tmp/opencode, which is wiped between runs.
+});
+
+describe('worktree.inspect handler', () => {
+  it('returns head, raw porcelain status bytes and exists[] of a real temporary repository', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    const head = initRepo(repo, 'tracked.txt');
+    writeFileSync(path.join(repo, 'untracked.txt'), 'x\n');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({ worktree: repo, existsPaths: ['tracked.txt', 'untracked.txt', 'missing.txt'] });
+    fail(outcome);
+    expect(outcome.result['head']).toBe(head);
+    const status = outcome.result['status'] as { bytes: number; b64: string };
+    const raw = Buffer.from(porcelain(repo), 'utf8');
+    expect(status.bytes).toBe(raw.byteLength);
+    expect(status.b64).toBe(raw.toString('base64'));
+    expect(outcome.result['exists']).toEqual([true, true, false]);
+  });
+
+  it('refuses a worktree outside every configured root with path-refused', async () => {
+    const root = tempDir('wt-root-');
+    const elsewhere = tempDir('wt-other-');
+    const repo = path.join(elsewhere, 'repo');
+    initRepo(repo, 'tracked.txt');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({ worktree: repo, existsPaths: [] });
+    expect(outcome).toEqual({ ok: false, code: 'path-refused' });
+  });
+
+  it('refuses a worktree that is a symlink out of its root', async () => {
+    const root = tempDir('wt-root-');
+    const elsewhere = tempDir('wt-other-');
+    const repo = path.join(elsewhere, 'repo');
+    initRepo(repo, 'tracked.txt');
+    symlinkSync(repo, path.join(root, 'linked'));
+    expect(resolveConfinedWorktree(path.join(root, 'linked'), [root])).toEqual({ ok: false, code: 'path-refused' });
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({ worktree: path.join(root, 'linked'), existsPaths: [] });
+    expect(outcome).toEqual({ ok: false, code: 'path-refused' });
+  });
+
+  it('an existsPaths entry that resolves outside the worktree through a symlink reads false and is never followed', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    initRepo(repo, 'tracked.txt');
+    const outside = tempDir('wt-outside-');
+    writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
+    symlinkSync(outside, path.join(repo, 'leak'));
+    symlinkSync(path.join(outside, 'dangling-target'), path.join(repo, 'dangle'));
+    symlinkSync('inner', path.join(repo, 'inside-link'));
+    mkdirSync(path.join(repo, 'inner'));
+    writeFileSync(path.join(repo, 'inner', 'file.txt'), 'x\n');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({
+      worktree: repo,
+      existsPaths: ['leak', 'leak/secret.txt', 'dangle', 'inside-link/file.txt', '../outside'],
+    });
+    expect(outcome).toEqual({ ok: false, code: 'path-refused' });
+    const contained = await handler.handle({ worktree: repo, existsPaths: ['leak', 'leak/secret.txt', 'dangle', 'inside-link/file.txt'] });
+    fail(contained);
+    expect(contained.result['exists']).toEqual([false, false, false, true]);
+  });
+
+  it('a failed git execution in a non-repository directory is refused internal', async () => {
+    const root = tempDir('wt-root-');
+    const plain = path.join(root, 'plain');
+    mkdirSync(plain);
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({ worktree: plain, existsPaths: [] });
+    expect(outcome).toEqual({ ok: false, code: 'internal' });
+  });
+
+  it('malformed args are refused invalid-args', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    initRepo(repo, 'tracked.txt');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    expect(await handler.handle(null)).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle('nope')).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({ worktree: repo, existsPaths: 'tracked.txt' })).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({ worktree: repo, existsPaths: ['ok', 7] })).toEqual({ ok: false, code: 'invalid-args' });
+    const sparse: string[] = new Array(2);
+    sparse[1] = 'x';
+    expect(await handler.handle({ worktree: repo, existsPaths: sparse })).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({ existsPaths: [] })).toEqual({ ok: false, code: 'invalid-args' });
+  });
+
+  it('refuses throwing getters, proxies, prototype keys and accessor elements as invalid-args without running them', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    initRepo(repo, 'tracked.txt');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const throwing: Record<string, unknown> = { existsPaths: [] };
+    Object.defineProperty(throwing, 'worktree', {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter ran');
+      },
+    });
+    expect(await handler.handle(throwing)).toEqual({ ok: false, code: 'invalid-args' });
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    const proxied = new Proxy({ worktree: repo, existsPaths: [] }, { get: trap, getOwnPropertyDescriptor: trap, ownKeys: trap });
+    expect(await handler.handle(proxied)).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle(JSON.parse('{"worktree":"/x","existsPaths":[],"__proto__":{"a":1}}'))).toEqual({ ok: false, code: 'invalid-args' });
+    const accessorElements: string[] = [];
+    Object.defineProperty(accessorElements, 0, {
+      enumerable: true,
+      get: () => {
+        throw new Error('element getter ran');
+      },
+    });
+    expect(await handler.handle({ worktree: repo, existsPaths: accessorElements })).toEqual({ ok: false, code: 'invalid-args' });
+  });
+
+  it('returns the raw porcelain bytes when a filename is not UTF-8', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    initRepo(repo, 'tracked.txt');
+    execFileSync('git', ['-C', repo, 'config', 'core.quotePath', 'false']);
+    writeFileSync(Buffer.concat([Buffer.from(`${repo}/`), Buffer.from([0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74])]), 'x\n');
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const outcome = await handler.handle({ worktree: repo, existsPaths: [] });
+    fail(outcome);
+    const raw = execFileSync('git', ['-C', repo, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall']);
+    expect(raw.includes(0xe9)).toBe(true);
+    const status = outcome.result['status'] as { bytes: number; b64: string };
+    expect(Buffer.from(status.b64, 'base64').equals(raw)).toBe(true);
+    expect(status.bytes).toBe(raw.byteLength);
+  });
+});
+
+describe('path confinement', () => {
+  it('refuses the filesystem root however it is spelled, even when it is a configured root', () => {
+    expect(resolveConfinedWorktree('/', ['/'])).toEqual({ ok: false, code: 'path-refused' });
+    expect(resolveConfinedWorktree('////', ['/'])).toEqual({ ok: false, code: 'path-refused' });
+    expect(resolveConfinedWorktree('/tmp/..', ['/'])).toEqual({ ok: false, code: 'path-refused' });
+  });
+
+  it('reads absent for a probe path whose symlink target is absolute and outside the root', () => {
+    const root = tempDir('probe-root-');
+    const outside = tempDir('probe-outside-');
+    writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
+    symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'link.txt'));
+    expect(probeWorktreePath(root, 'link.txt')).toEqual({ ok: true, exists: false });
+    expect(probeWorktreePath(root, path.join(root, 'link.txt'))).toEqual({ ok: true, exists: false });
+    expect(probeWorktreePath(root, 'link.txt/../../x')).toEqual({ ok: false, code: 'path-refused' });
+  });
+});
+
+describe('gate.poll handler', () => {
+  const stateRoot = tempDir('gate-state-');
+  const handler = createGatePollHandler({ config: configFor([], stateRoot) });
+  const jobRef = `${HEX}-c1`;
+  const jobDir = path.join(stateRoot, jobRef);
+
+  it('reads LOST when the job directory does not exist', async () => {
+    const outcome = await handler.handle(pollArgs(`${HEX}-c9`));
+    expect(outcome).toEqual({
+      ok: true,
+      result: { state: 'LOST', start: null, deadline: null, code: null, ended: null, mac: null },
+    });
+  });
+
+  it('reads RUNNING with a missing pid file', async () => {
+    mkdirSync(jobDir, { recursive: true });
+    writeFileSync(path.join(jobDir, 'meta'), `1000 ${FUTURE} run-1\n`);
+    const outcome = await handler.handle(pollArgs(jobRef));
+    fail(outcome);
+    expect(outcome.result).toEqual({ state: 'RUNNING', start: 1000, deadline: FUTURE, code: null, ended: null, mac: null });
+  });
+
+  it('reads RUNNING for a spawned child whose argv contains the job dir', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', jobDir], { stdio: 'ignore' });
+    try {
+      writeFileSync(path.join(jobDir, 'pid'), `${child.pid}\n`);
+      const outcome = await handler.handle(pollArgs(jobRef));
+      fail(outcome);
+      expect(outcome.result['state']).toBe('RUNNING');
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  it('reads DIED for a pid that is gone, re-checking exit first', async () => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(0);'], { stdio: 'ignore' });
+    await new Promise<void>((resolve) => child.on('exit', () => resolve()));
+    writeFileSync(path.join(jobDir, 'pid'), `${child.pid}\n`);
+    const outcome = await handler.handle(pollArgs(jobRef));
+    fail(outcome);
+    expect(outcome.result).toEqual({ state: 'DIED', start: 1000, deadline: FUTURE, code: null, ended: null, mac: null });
+  });
+
+  it('reads FINISHED with the stored mac unchanged and never reads a key', async () => {
+    writeFileSync(path.join(jobDir, 'exit'), '3 1234 cafecafe\n');
+    const outcome = await handler.handle(pollArgs(jobRef));
+    fail(outcome);
+    expect(outcome.result).toEqual({ state: 'FINISHED', start: 1000, deadline: FUTURE, code: 3, ended: 1234, mac: 'cafecafe' });
+  });
+
+  it('reads TIMEOUT past the deadline read-only, without writing timed-out', async () => {
+    mkdirSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
+    writeFileSync(path.join(stateRoot, `${HEX}-c2`, 'meta'), '100 200\n');
+    const outcome = await handler.handle(pollArgs(`${HEX}-c2`));
+    fail(outcome);
+    expect(outcome.result).toEqual({ state: 'TIMEOUT', start: 100, deadline: 200, code: null, ended: null, mac: null });
+    expect(() => rmSync(path.join(stateRoot, `${HEX}-c2`, 'timed-out'))).toThrow();
+    rmSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
+  });
+
+  it('reads TIMEOUT from the timed-out marker before the deadline', async () => {
+    mkdirSync(path.join(stateRoot, `${HEX}-c3`), { recursive: true });
+    writeFileSync(path.join(stateRoot, `${HEX}-c3`, 'meta'), `100 ${FUTURE}\n`);
+    writeFileSync(path.join(stateRoot, `${HEX}-c3`, 'timed-out'), '');
+    const outcome = await handler.handle(pollArgs(`${HEX}-c3`));
+    fail(outcome);
+    expect(outcome.result['state']).toBe('TIMEOUT');
+    rmSync(path.join(stateRoot, `${HEX}-c3`), { recursive: true });
+  });
+
+  it('refuses a job directory that is a symlink with path-refused', async () => {
+    const real = tempDir('gate-real-');
+    symlinkSync(real, path.join(stateRoot, `${HEX}-c4`));
+    const outcome = await handler.handle(pollArgs(`${HEX}-c4`));
+    expect(outcome).toEqual({ ok: false, code: 'path-refused' });
+  });
+
+  it('refuses invalid job refs with invalid-args', async () => {
+    for (const bad of ['short', '../escape', `${HEX}-c1/..`, `${HEX}-cx`, 'a'.repeat(24), 7, null]) {
+      expect(await handler.handle({ jobRef: bad })).toEqual({ ok: false, code: 'invalid-args' });
+    }
+  });
+
+  it('refuses malformed meta, pid or exit files with internal', async () => {
+    mkdirSync(path.join(stateRoot, `${HEX}-c5`), { recursive: true });
+    writeFileSync(path.join(stateRoot, `${HEX}-c5`, 'meta'), 'not numbers\n');
+    expect(await handler.handle(pollArgs(`${HEX}-c5`))).toEqual({ ok: false, code: 'internal' });
+    writeFileSync(path.join(stateRoot, `${HEX}-c5`, 'meta'), `100 ${FUTURE}\n`);
+    writeFileSync(path.join(stateRoot, `${HEX}-c5`, 'pid'), 'not-a-pid\n');
+    expect(await handler.handle(pollArgs(`${HEX}-c5`))).toEqual({ ok: false, code: 'internal' });
+    writeFileSync(path.join(stateRoot, `${HEX}-c5`, 'pid'), '1234\n');
+    writeFileSync(path.join(stateRoot, `${HEX}-c5`, 'exit'), 'broken\n');
+    expect(await handler.handle(pollArgs(`${HEX}-c5`))).toEqual({ ok: false, code: 'internal' });
+    rmSync(path.join(stateRoot, `${HEX}-c5`), { recursive: true });
+  });
+
+  it('refuses a present but empty pid file with internal and never reads it as RUNNING', async () => {
+    mkdirSync(path.join(stateRoot, `${HEX}-c6`), { recursive: true });
+    writeFileSync(path.join(stateRoot, `${HEX}-c6`, 'meta'), `100 ${FUTURE}\n`);
+    writeFileSync(path.join(stateRoot, `${HEX}-c6`, 'pid'), '');
+    expect(await handler.handle(pollArgs(`${HEX}-c6`))).toEqual({ ok: false, code: 'internal' });
+    rmSync(path.join(stateRoot, `${HEX}-c6`), { recursive: true });
+  });
+
+  it('refuses hostile args (throwing getters, proxies, prototype keys) with invalid-args', async () => {
+    const throwing: Record<string, unknown> = {};
+    Object.defineProperty(throwing, 'jobRef', {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter ran');
+      },
+    });
+    expect(await handler.handle(throwing)).toEqual({ ok: false, code: 'invalid-args' });
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    expect(await handler.handle(new Proxy({ jobRef: jobRef }, { get: trap, getOwnPropertyDescriptor: trap }))).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle(JSON.parse(`{"jobRef":"${jobRef}","constructor":1}`))).toEqual({ ok: false, code: 'invalid-args' });
+  });
+
+  it('reads internal, never LOST, when the state root cannot hold job directories', async () => {
+    const notADir = path.join(tempDir('gate-file-root-'), 'file-not-dir');
+    writeFileSync(notADir, 'x\n');
+    const broken = createGatePollHandler({ config: configFor([], notADir) });
+    expect(await broken.handle(pollArgs(jobRef))).toEqual({ ok: false, code: 'internal' });
+  });
+});
+
+describe('gate.list handler', () => {
+  const stateRoot = tempDir('gate-list-');
+  const handler = createGateListHandler({ config: configFor([], stateRoot) });
+
+  function job(name: string, files: Record<string, string>): void {
+    mkdirSync(path.join(stateRoot, name), { recursive: true });
+    for (const [file, content] of Object.entries(files)) writeFileSync(path.join(stateRoot, name, file), content);
+  }
+
+  it('returns entries with lowercase state filtered by key-hash prefix', async () => {
+    const p1 = 'a1b2c3d4e5f6a7b8c9d0e1f2';
+    const p2 = 'f2e1d0c9b8a7f6e5d4c3b2a1';
+    job(`${p1}-c1`, { meta: '10 20 run-1\n', pid: '1234\n' });
+    job(`${p1}-c2`, { meta: '11 21\n', 'timed-out': '' });
+    job(`${p2}-install`, { meta: '12 22 -\n', exit: '0 99 macmac\n' });
+    job('not-a-job', { meta: '13 23\n' });
+    const outcome = await handler.handle({ prefixes: [p1] });
+    fail(outcome);
+    expect(outcome.result['entries']).toEqual([
+      { jobRef: `${p1}-c1`, state: 'died', start: 10, deadline: 20, runId: 'run-1' },
+      { jobRef: `${p1}-c2`, state: 'timed-out', start: 11, deadline: 21, runId: null },
+    ]);
+    const all = await handler.handle({ prefixes: [] });
+    fail(all);
+    const refs = (all.result['entries'] as Array<{ jobRef: string }>).map((entry) => entry.jobRef);
+    expect(refs).toContain(`${p1}-c1`);
+    expect(refs).toContain(`${p2}-install`);
+    expect(refs).not.toContain('not-a-job');
+    const finished = (all.result['entries'] as Array<{ jobRef: string; state: string; runId: string | null }>).find(
+      (entry) => entry.jobRef === `${p2}-install`,
+    );
+    expect(finished).toEqual({ jobRef: `${p2}-install`, state: 'finished', start: 12, deadline: 22, runId: null });
+  });
+
+  it('returns at most 512 entries', async () => {
+    const p = '0123456789abcdef0123456789abcdef0123456789'.slice(0, 24);
+    for (let i = 0; i < 515; i += 1) job(`${p}-c${i}`, { meta: '1 2\n' });
+    const outcome = await handler.handle({ prefixes: [] });
+    fail(outcome);
+    const entries = outcome.result['entries'] as unknown[];
+    expect(entries.length).toBe(512);
+    expect(entries.length).toBeLessThan(515);
+  });
+
+  it('returns no entries when the state root does not exist', async () => {
+    const missing = createGateListHandler({ config: configFor([], path.join(stateRoot, 'nope')) });
+    const outcome = await missing.handle({ prefixes: [] });
+    expect(outcome).toEqual({ ok: true, result: { entries: [] } });
+  });
+
+  it('refuses malformed prefixes with invalid-args', async () => {
+    expect(await handler.handle({ prefixes: 'a1b2c3d4e5f6a7b8c9d0e1f2' })).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({ prefixes: ['nope'] })).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({ prefixes: [7] })).toEqual({ ok: false, code: 'invalid-args' });
+    expect(await handler.handle({})).toEqual({ ok: false, code: 'invalid-args' });
+    const holes: string[] = new Array(1);
+    expect(await handler.handle({ prefixes: holes })).toEqual({ ok: false, code: 'invalid-args' });
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    expect(await handler.handle(new Proxy({ prefixes: [] }, { get: trap, getOwnPropertyDescriptor: trap }))).toEqual({ ok: false, code: 'invalid-args' });
+  });
+});
+
+describe('config gateStateDir', () => {
+  const configRoot = tempDir('gate-config-');
+
+  function writeConfig(value: Record<string, unknown>): string {
+    const configPath = path.join(configRoot, `config-${Math.random().toString(36).slice(2)}.json`);
+    writeFileSync(configPath, JSON.stringify(value));
+    return configPath;
+  }
+
+  it('defaults to the gate-jobs directory under the state dir when omitted', async () => {
+    const configPath = writeConfig({ worktreeRoots: [] });
+    const result = await loadConfig(configPath, configRoot);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.config.gateStateDir).toBe(path.join(configRoot, 'gate-jobs'));
+  });
+
+  it('accepts a non-empty absolute gateStateDir outside every worktree root', async () => {
+    const worktreeRoot = path.join(configRoot, 'wt');
+    mkdirSync(worktreeRoot, { recursive: true });
+    const configPath = writeConfig({ worktreeRoots: [worktreeRoot], gateStateDir: '/var/empty/gate-jobs' });
+    const result = await loadConfig(configPath, configRoot);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.config.gateStateDir).toBe('/var/empty/gate-jobs');
+  });
+
+  it('refuses relative, empty, NUL-containing or worktree-nested gateStateDir values as malformed', async () => {
+    const worktreeRoot = path.join(configRoot, 'wt');
+    mkdirSync(worktreeRoot, { recursive: true });
+    for (const gateStateDir of ['relative/gate', '', 'a\0b', worktreeRoot]) {
+      const configPath = writeConfig({ worktreeRoots: [worktreeRoot], gateStateDir });
+      const result = await loadConfig(configPath, configRoot);
+      expect(result).toEqual({ ok: false, reason: 'malformed' });
+    }
+    const nonString = writeConfig({ worktreeRoots: [worktreeRoot], gateStateDir: 7 });
+    expect(await loadConfig(nonString, configRoot)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('refuses a gateStateDir whose existing ancestor is a symlink into a worktree root', async () => {
+    const worktreeRoot = path.join(configRoot, 'wt-link');
+    mkdirSync(worktreeRoot, { recursive: true });
+    const alias = path.join(configRoot, 'alias-to-wt');
+    symlinkSync(worktreeRoot, alias);
+    const configPath = writeConfig({ worktreeRoots: [worktreeRoot], gateStateDir: path.join(alias, 'gate-jobs') });
+    expect(await loadConfig(configPath, configRoot)).toEqual({ ok: false, reason: 'malformed' });
+  });
+});

@@ -7,6 +7,7 @@ const AUDIT_LOG_FILE = 'audit.jsonl';
 export interface HostdConfig {
   readonly worktreeRoots: readonly string[];
   readonly auditLogPath: string;
+  readonly gateStateDir: string;
 }
 
 export type ConfigFailureReason = 'missing' | 'unreadable' | 'malformed';
@@ -84,11 +85,38 @@ async function containmentAllows(stateDir: string, auditLogPath: string, worktre
   );
 }
 
+async function gateStateDirOutsideRoots(gateStateDir: string, worktreeRoots: readonly string[]): Promise<boolean> {
+  try {
+    const [realGateStateDir, realRoots] = await Promise.all([
+      realPathOfExistingAncestor(gateStateDir),
+      Promise.all(worktreeRoots.map((root) => realPathOfExistingAncestor(root))),
+    ]);
+    return !realRoots.some((root) => isWithin(root, realGateStateDir));
+  } catch {
+    return false;
+  }
+}
+
 async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoadResult> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return MALFORMED;
   const record = value as Record<string, unknown>;
   const worktreeRoots = readWorktreeRoots(record['worktreeRoots']);
   if (worktreeRoots === undefined) return MALFORMED;
+
+  // `gateStateDir` is the only accepted spelling: no environment variable is
+  // read anywhere in hostd. When omitted the gate jobs live beside the other
+  // state; when present it must be a non-empty absolute path without NUL that
+  // stays outside every configured worktree root, so a job directory can
+  // never alias a worktree path the agent is asked to confine.
+  const declaredGateStateDir = record['gateStateDir'];
+  let gateStateDir = path.join(stateDir, 'gate-jobs');
+  if (declaredGateStateDir !== undefined) {
+    if (typeof declaredGateStateDir !== 'string' || declaredGateStateDir.length === 0) return MALFORMED;
+    if (declaredGateStateDir.includes('\0') || !path.isAbsolute(declaredGateStateDir)) return MALFORMED;
+    gateStateDir = path.resolve(declaredGateStateDir);
+    if (worktreeRoots.some((root) => isWithin(path.resolve(root), gateStateDir))) return MALFORMED;
+    if (!(await gateStateDirOutsideRoots(gateStateDir, worktreeRoots))) return MALFORMED;
+  }
 
   const declaredAuditLog = record['auditLogPath'];
   if (declaredAuditLog !== undefined && (typeof declaredAuditLog !== 'string' || declaredAuditLog.length === 0)) {
@@ -106,7 +134,7 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   // after resolving symlinks in the existing ancestors.
   if (!(await containmentAllows(stateDir, auditLogPath, worktreeRoots))) return MALFORMED;
 
-  return { ok: true, config: { worktreeRoots, auditLogPath } };
+  return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir } };
 }
 
 export async function loadConfig(configPath: string, stateDir: string): Promise<ConfigLoadResult> {
