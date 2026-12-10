@@ -118,6 +118,10 @@ export interface EvaluateGatePredicatesRequest {
   readonly baseCommit: string;
   readonly candidateHeadSha: string;
   readonly allowedPathPrefixes: readonly string[];
+  /** The frozen brief's owned paths; omitted leaves the owned rule of the diff check inactive. */
+  readonly ownedPaths?: readonly string[];
+  /** The frozen brief's expected artifact paths, which pass the owned rule of the diff check. */
+  readonly expectedArtifacts?: readonly string[];
   readonly spec: AcceptanceSpecProps;
   /**
    * ASYNC-GATE opt-in: a stable key of this gate run (attempt, head, run). With it

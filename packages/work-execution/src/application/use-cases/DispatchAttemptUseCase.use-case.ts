@@ -126,6 +126,25 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+/** Entries an owned or expected list may never carry: prototype-polluting names. */
+const ADOPTION_PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * A present owned or expected list of an adopted head's manifest: a bounded
+ * dense array of non-empty strings (non-empty itself when `requireNonEmpty`),
+ * or null.
+ */
+function readAdoptionPathList(value: unknown, requireNonEmpty: boolean): readonly string[] | null {
+  const dense = readBoundedDenseArray(value, ADOPTION_PREFIX_CAP);
+  if (dense === null || (requireNonEmpty && dense.length === 0)) {
+    return null;
+  }
+  const usable = dense.array.every(
+    (entry) => isNonEmptyString(entry) && !ADOPTION_PATH_LIST_FORBIDDEN_ENTRIES.includes(entry),
+  );
+  return usable ? (dense.array as string[]) : null;
+}
+
 /**
  * SN2: the commit-SHA shape a strict-descendant adoption accepts: 40 or 64
  * lowercase hex, never all zeros. A short or abbreviated SHA cannot prove
@@ -1249,6 +1268,26 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           "Frozen brief manifest 'allowedPathPrefixes' must be a non-empty bounded array of non-empty strings when a strict-descendant head is adopted",
       };
     }
+    // `parsedManifest` is fresh JSON.parse output of the manifest file text: plain data, never a getter or Proxy.
+    const ownedPathsField = parsedManifest['ownedPaths'];
+    const ownedPaths = ownedPathsField === undefined ? undefined : readAdoptionPathList(ownedPathsField, true);
+    if (ownedPaths === null) {
+      return {
+        outcome: 'refused',
+        reason:
+          "Frozen brief manifest 'ownedPaths' must be a non-empty bounded array of non-empty strings when a strict-descendant head is adopted",
+      };
+    }
+    const expectedArtifactsField = parsedManifest['expectedArtifacts'];
+    const expectedArtifacts =
+      expectedArtifactsField === undefined ? undefined : readAdoptionPathList(expectedArtifactsField, false);
+    if (expectedArtifacts === null) {
+      return {
+        outcome: 'refused',
+        reason:
+          "Frozen brief manifest 'expectedArtifacts' must be a bounded array of non-empty strings when a strict-descendant head is adopted",
+      };
+    }
     const recorded = snapshotRunnerDescription(runner);
     if (recorded === INVALID_RUNNER_DESCRIPTION) {
       return { outcome: 'refused', reason: `The runner description for attempt ${request.attemptId} is not plain data; the strict-descendant head was not adopted` };
@@ -1267,6 +1306,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       worktreePath: request.worktreePath,
       baseCommit: expectedCheckout,
       allowedPathPrefixes: densePrefixes.array as readonly string[],
+      ...(ownedPaths !== undefined ? { ownedPaths } : {}),
+      ...(expectedArtifacts !== undefined ? { expectedArtifacts } : {}),
       ...(deps.policyProtectedPaths !== undefined ? { policyProtectedPaths: deps.policyProtectedPaths } : {}),
     };
     const finalTree = await this.runAdoptionScan(() => diffCheck.checkLaneDiff(scanRequest), notAdopted);
