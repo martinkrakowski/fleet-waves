@@ -1373,7 +1373,15 @@ async function compactRecordListStore(
           };
         }
         if (!swapped.equals(compactedBytes)) {
-          await writeBytesAtomically(filePath, current);
+          try {
+            await writeBytesAtomically(filePath, current);
+          } catch (restoreError: unknown) {
+            const restoreMessage = restoreError instanceof Error ? restoreError.message : String(restoreError);
+            return {
+              status: 'refused',
+              reason: `the compacted file could not be verified after the swap and the previous bytes could not be restored (${restoreMessage})`,
+            };
+          }
           await removeTemp();
           return {
             status: 'refused',
