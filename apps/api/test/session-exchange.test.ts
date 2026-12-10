@@ -1,12 +1,14 @@
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, ServerResponse, type IncomingMessage, type Server } from "node:http";
+import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as h3 from "h3";
-import { createApp, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
+import { createApp, createEvent, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import securityMiddleware from "../server/middleware/security.js";
+import { MAX_JSON_BODY_BYTES, readObjectBody } from "../server/wiring/http-input.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { setActiveApiToken } from "../server/wiring/token.js";
 import {
@@ -746,5 +748,58 @@ describe("T3b session exchange", () => {
     });
     expect(res.status).toBe(403);
     expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("refuses an oversize exchange body with 413 and closes the connection", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read"]);
+    const res = await fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body: JSON.stringify({ scopes: ["read"], pad: "x".repeat(MAX_JSON_BODY_BYTES) }),
+    });
+    expect(res.status).toBe(413);
+    expect(res.headers.get("connection")).toBe("close");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("answers 400 for a non-object exchange body and mints nothing", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read"]);
+    const res = await fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body: JSON.stringify(["read"]),
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("rejects readObjectBody with BODY_INCOMPLETE when fewer bytes than content-length arrive", async () => {
+    const source = new EventEmitter();
+    const req = Object.assign(source, {
+      method: "POST",
+      url: SESSION_EXCHANGE_PATH,
+      headers: { "content-type": "application/json", "content-length": "10" },
+    }) as unknown as IncomingMessage;
+    const pending = readObjectBody(createEvent(req, new ServerResponse(req)));
+    source.emit("data", Buffer.from("abc"));
+    source.emit("end");
+    await expect(pending).rejects.toMatchObject({ statusCode: 400, statusMessage: "BODY_INCOMPLETE" });
+  });
+
+  it("rejects readObjectBody with BODY_INCOMPLETE when the stream closes or errors before end", async () => {
+    for (const stop of ["close", "error"] as const) {
+      const source = new EventEmitter();
+      const req = Object.assign(source, {
+        method: "POST",
+        url: SESSION_EXCHANGE_PATH,
+        headers: { "transfer-encoding": "chunked" },
+      }) as unknown as IncomingMessage;
+      const pending = readObjectBody(createEvent(req, new ServerResponse(req)));
+      source.emit("data", Buffer.from("{"));
+      source.emit(stop, stop === "error" ? new Error("aborted") : undefined);
+      await expect(pending).rejects.toMatchObject({ statusCode: 400, statusMessage: "BODY_INCOMPLETE" });
+    }
   });
 });
