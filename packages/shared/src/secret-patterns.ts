@@ -12,17 +12,19 @@ export interface NamedSecretPattern {
 /**
  * The legacy six secret shapes: one internal list from which both
  * `SECRET_PATTERNS` and `SECRET_PATTERN_NAMES` are derived, so the two legacy
- * exports cannot drift apart. Keep each regex and name character-for-character:
- * `@fleet/brief-knowledge` pins the six entries, and widening this narrow scan
- * to the canonical set is the SP-1 follow-up.
+ * exports cannot drift apart. Keep each regex and name stable:
+ * `@fleet/brief-knowledge` pins the six entries. Two quantifiers are bounded
+ * so a long line without a closing token cannot cost quadratic time: the
+ * words between `BEGIN` and `PRIVATE KEY` (at most 40 characters, which
+ * covers every standard PEM header) and the first `jwt` segment (at most 128).
  */
 const LEGACY_SECRET_SHAPES: readonly NamedSecretPattern[] = [
-  { name: 'private-key-block', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { name: 'private-key-block', regex: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/ },
   { name: 'github-token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { name: 'openai-style-key', regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'slack-token', regex: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
-  { name: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  { name: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{10,128}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
 ];
 
 export const SECRET_PATTERNS: readonly RegExp[] = LEGACY_SECRET_SHAPES.map((s) => s.regex);
@@ -37,7 +39,10 @@ export function namedSecretPatterns(): readonly NamedSecretPattern[] {
 /**
  * The one canonical secret-pattern registry. All 17 named rules live here, in
  * the shell table's order, each POSIX ERE translated to an equivalent JS
- * RegExp. The exported name is historical — this list began as the lane-diff
+ * RegExp, except that the key-block header words and the first `jwt` segment
+ * carry an upper bound (40 and 128) the shell table lacks, so no rule costs
+ * quadratic time on a long line; the parity test rewrites those two bounds.
+ * The exported name is historical — this list began as the lane-diff
  * check's rule set and the barrel keeps the old name. The shell twin's table
  * is the `PAT` heredoc in `scripts/lane-diff-check.sh` (its non-secret rows are declared in the parity test); the parity test that pins this
  * registry to that table is
@@ -48,13 +53,13 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'aws-access-key', regex: /AKIA[0-9A-Z]{16}/ },
   { name: 'github-token', regex: /gh[pousr]_[A-Za-z0-9]{20,}/ },
   { name: 'github-fine-grained-token', regex: /github_pat_[A-Za-z0-9_]{20,}/ },
-  { name: 'private-key-block', regex: /BEGIN [A-Z ]*PRIVATE KEY/ },
+  { name: 'private-key-block', regex: /BEGIN [A-Z ]{0,40}PRIVATE KEY/ },
   { name: 'google-oauth-access-token', regex: /ya29\.[A-Za-z0-9_-]{20,}/ },
   { name: 'google-api-key', regex: /AIza[0-9A-Za-z_-]{30,}/ },
   { name: 'openai-style-key', regex: /sk-[A-Za-z0-9_-]{20,}/ },
   { name: 'openrouter-key', regex: /sk-or-v1-[0-9a-f]{20,}/ },
   { name: 'slack-token', regex: /xox[abpr]-[A-Za-z0-9-]{10,}/ },
-  { name: 'jwt', regex: /eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { name: 'jwt', regex: /eyJ[A-Za-z0-9_-]{20,128}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { name: 'ssh-public-key-material', regex: /ssh-(rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,}/ },
   { name: 'opencode-server-password', regex: /OPENCODE_SERVER_PASSWORD[ \t\v\f\r]*=[ \t\v\f\r]*[^ \t\v\f\r]+/ },
   { name: 'agy-oauth-file', regex: /antigravity-oauth-token/ },

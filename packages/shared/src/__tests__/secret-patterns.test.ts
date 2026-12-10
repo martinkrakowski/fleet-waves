@@ -117,3 +117,48 @@ describe('LANE_DIFF_SECRET_PATTERNS POSIX space parity (O14d1)', () => {
     expect(entry!.regex.test(value)).toBe(true);
   });
 });
+
+describe('containsSecretShape input handling', () => {
+  it('containsSecretShape returns false for non-string and empty input', () => {
+    expect(containsSecretShape('')).toBe(false);
+    for (const value of [null, undefined, 42, {}, []]) {
+      expect(containsSecretShape(value as unknown as string), String(value)).toBe(false);
+    }
+  });
+});
+
+describe('bounded pattern cost', () => {
+  const MIB = 1024 * 1024;
+  const prefixFor = (name: string): string =>
+    name === 'jwt' ? 'eyJ' : name === 'private-key-block' ? 'BEGIN ' : name.slice(0, 4) + '-';
+  const hostile = (name: string, legacy: boolean): string => {
+    const prefix = legacy && name === 'jwt' ? '-eyJ' : legacy && name === 'private-key-block' ? '-----BEGIN ' : prefixFor(name);
+    return prefix.repeat(Math.ceil(MIB / prefix.length)).slice(0, MIB);
+  };
+
+  it('every canonical and legacy pattern scans a 1 MiB hostile line and a 1 MiB normal line in bounded time', () => {
+    const normal = 'ordinary words '.repeat(Math.ceil(MIB / 15)).slice(0, MIB);
+    const started = Date.now();
+    for (const entry of LANE_DIFF_SECRET_PATTERNS) {
+      expect(entry.regex.test(hostile(entry.name, false)), entry.name).toBe(false);
+      expect(entry.regex.test(normal), entry.name).toBe(false);
+    }
+    for (const entry of namedSecretPatterns()) {
+      expect(entry.regex.test(hostile(entry.name, true)), entry.name).toBe(false);
+      expect(entry.regex.test(normal), entry.name).toBe(false);
+    }
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 30000);
+
+  it('every standard key-block header is still matched by both registries', () => {
+    const kinds = ['', 'RSA ', 'EC ', 'DSA ', 'ENCRYPTED ', 'OPENSSH '];
+    const canonical = LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === 'private-key-block')!;
+    const legacy = namedSecretPatterns().find((p) => p.name === 'private-key-block')!;
+    for (const kind of kinds) {
+      const header = ['-----BEGIN ', kind, 'PRIVATE KEY-----'].join('');
+      expect(canonical.regex.test(header), header).toBe(true);
+      expect(legacy.regex.test(header), header).toBe(true);
+      expect(containsSecretShape(header), header).toBe(true);
+    }
+  });
+});

@@ -70,7 +70,14 @@ function normalizeEre(ere: string): string {
 
 /** Normalize a JS RegExp source for comparison with a shell ERE. */
 function normalizeSource(source: string): string {
-  return source.split('\\/').join('/');
+  // The registry bounds two quantifiers the shell table leaves open (the
+  // private-key header words and the first jwt segment); undo exactly those
+  // two bounds so the rest of each source is still compared character for character.
+  return source
+    .split('\\/')
+    .join('/')
+    .replace('BEGIN [A-Z ]{0,40}PRIVATE KEY', 'BEGIN [A-Z ]*PRIVATE KEY')
+    .replace('eyJ[A-Za-z0-9_-]{20,128}', 'eyJ[A-Za-z0-9_-]{20,}');
 }
 
 /**
