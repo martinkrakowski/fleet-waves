@@ -640,6 +640,23 @@ describe('status v1 records, versions, exit codes and health', () => {
     expect(evaluateDaemonStatusHealth(statusRecord(), 'not-a-time').reasons).toEqual(['invalid-clock']);
   });
 
+  it('reports stale when finishedAtIso is in the future relative to nowIso', () => {
+    const record = statusRecord();
+    const finishedMs = Date.parse(record.finishedAtIso);
+
+    const current = evaluateDaemonStatusHealth(record, new Date(finishedMs).toISOString());
+    expect(current).toMatchObject({ healthy: true, exitCode: 0, reasons: [] });
+
+    const ahead = evaluateDaemonStatusHealth(record, new Date(finishedMs - 1).toISOString());
+    expect(ahead).toMatchObject({ healthy: false, exitCode: 1, reasons: ['stale'] });
+  });
+
+  it('reports stale when finishedAtIso does not parse to a time', () => {
+    const record = { ...statusRecord(), finishedAtIso: 'not-a-time' };
+
+    expect(evaluateDaemonStatusHealth(record, NOW)).toMatchObject({ healthy: false, reasons: ['stale'] });
+  });
+
   it('freezes the jobs and repositories arrays of an accepted record', () => {
     const read = readDaemonStatusRecord(validStatusBody());
     expect(read.ok).toBe(true);
