@@ -1189,13 +1189,33 @@ async function appendReconcileResult(
   return { outcome: 'acted', step: decision.step, key: decision.key, result: outcome, reasonCode };
 }
 
+const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
+
+/**
+ * Whether a read pull request is from this repository and both its head and the
+ * collected head are full commit SHAs. Without that the two cannot be compared.
+ */
+function headsAreComparable(
+  snapshot: Extract<ReadPullRequestResult, { outcome: 'found' }>['pullRequest'],
+  collectedHead: unknown,
+): boolean {
+  return (
+    snapshot.isCrossRepository === false &&
+    typeof collectedHead === 'string' &&
+    HEX_40_PATTERN.test(collectedHead) &&
+    typeof snapshot.headSha === 'string' &&
+    HEX_40_PATTERN.test(snapshot.headSha)
+  );
+}
+
 /**
  * The open-pr/push reconcile (§3.5): both are one-way, so the reconcile only
  * reads the forge and records — never re-sends the action. The PR is read by
  * number when `record.prNumber` is set, else by the branch name (the last path
- * segment of the latest attempt's worktreePath). A found open PR at the exact
- * head reconciles and fills a missing `prNumber`; another head or not-found is
- * refused, unreadable ambiguous.
+ * segment of the latest attempt's worktreePath). A found open same-repository PR
+ * at the full head SHA reconciles and fills a missing `prNumber`; another head,
+ * another state or not-found is refused. An unreadable or cross-repository PR,
+ * or a head that is not a full SHA on either side, is ambiguous.
  */
 export async function reconcilePrPush(
   ctx: AdvanceStepContext,
@@ -1220,7 +1240,10 @@ export async function reconcilePrPush(
   }
   if (read.outcome === 'found') {
     const snapshot = read.pullRequest;
-    if (snapshot.state === 'open' && head12Of(snapshot.headSha) === gathered.facts.head12) {
+    if (!headsAreComparable(snapshot, gathered.facts.headSha)) {
+      return appendReconcileResult(ctx, request, decision, 'ambiguous', 'forge-ambiguous');
+    }
+    if (snapshot.state === 'open' && snapshot.headSha === gathered.facts.headSha) {
       if (record.prNumber === null) {
         const saved = await saveOrRefuse(ctx,
           { ...record, prNumber: snapshot.number, revision: record.revision + 1 },
@@ -1244,9 +1267,10 @@ export async function reconcilePrPush(
 /**
  * The reconcile of a pre-KS7b `merge` intent (K6-7): merge is one-way, so the reconcile only reads the
  * PR at the head through `forgeRead` and records — never a second
- * `autoMergeAttempt` under the key. A merged PR at the run's head completes; an
- * open PR at the head is refused (`merge-not-merged`, the decider acts again);
- * any other state, `unavailable` or a throw is ambiguous.
+ * `autoMergeAttempt` under the key. A merged same-repository PR at the run's
+ * full head SHA completes; an open one is refused (`merge-not-merged`, the
+ * decider acts again); a cross-repository PR, a head that is not a full SHA, any
+ * other head or state, `unavailable` or a throw is ambiguous.
  */
 export async function reconcileMerge(
   ctx: AdvanceStepContext,
@@ -1269,12 +1293,16 @@ export async function reconcileMerge(
   } catch {
     return appendReconcileResult(ctx, request, decision, 'ambiguous', 'forge-ambiguous');
   }
-  if (read.outcome === 'found') {
+  if (
+    read.outcome === 'found' &&
+    headsAreComparable(read.pullRequest, gathered.facts.headSha) &&
+    read.pullRequest.headSha === gathered.facts.headSha
+  ) {
     const snapshot = read.pullRequest;
-    if (snapshot.state === 'merged' && head12Of(snapshot.headSha) === gathered.facts.head12) {
+    if (snapshot.state === 'merged') {
       return appendReconcileResult(ctx, request, decision, 'completed', 'merged');
     }
-    if (snapshot.state === 'open' && head12Of(snapshot.headSha) === gathered.facts.head12) {
+    if (snapshot.state === 'open') {
       return appendReconcileResult(ctx, request, decision, 'refused', 'merge-not-merged');
     }
   }
