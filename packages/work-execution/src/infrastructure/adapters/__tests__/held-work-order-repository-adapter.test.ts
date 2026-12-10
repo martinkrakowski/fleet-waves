@@ -10,12 +10,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   computeRegisterWorkOrderRequestDigest,
   MAX_OWNED_PATHS,
+  MAX_REPO_REL_PATH_LENGTH,
   overlapPathCode,
   pureSha256Hex,
   validateHeldWorkOrderRecord,
   type HeldWorkOrderRecord,
   type HeldWorkOrderRequestSnapshot,
 } from '../../../domain/held-work-order.js';
+import { STORE_FILE_MAX_BYTES } from '../file-store.js';
 import {
   HELD_WORK_ORDERS_FILE,
   HeldWorkOrderRepositoryAdapter,
@@ -453,5 +455,38 @@ describe('HeldWorkOrderRepositoryAdapter', () => {
     const over = [...records, { ...intentRecord({ workOrderId: 'wo-extra' }), stage: 'held' as const }];
     await fs.writeFile(filePath(), JSON.stringify(over.map((record) => ({ ...record, schemaVersion: 1 }))), 'utf8');
     expect(await adapter.listHeldWorkOrders()).toEqual({ outcome: 'unreadable' });
+  });
+
+  it('refuses store-full before a write that would leave the file past the read limit, and the store stays readable', { timeout: 60_000 }, async () => {
+    const heldRecord = (index: number): HeldWorkOrderRecord => {
+      const request: HeldWorkOrderRequestSnapshot = {
+        ...REQUEST,
+        ownedPaths: Array.from({ length: MAX_OWNED_PATHS }, (_, path) => `${index}-${path}-`.padEnd(MAX_REPO_REL_PATH_LENGTH, 'a')),
+      };
+      const workOrderId = `wo-${index}`;
+      const requestDigest = computeRegisterWorkOrderRequestDigest(workOrderId, request, 'brief-req-01');
+      return { ...intentRecord({ workOrderId, requestDigest, request }), stage: 'held' };
+    };
+    const rows: Record<string, unknown>[] = [];
+    for (let index = 0; ; index += 1) {
+      const row = { ...heldRecord(index), schemaVersion: 1 };
+      if (Buffer.byteLength(`${JSON.stringify([...rows, row], null, 2)}\n`, 'utf8') > STORE_FILE_MAX_BYTES) {
+        break;
+      }
+      rows.push(row);
+    }
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.length).toBeLessThan(64);
+    const stored = `${JSON.stringify(rows, null, 2)}\n`;
+    await fs.writeFile(filePath(), stored, 'utf8');
+
+    const adapter = new HeldWorkOrderRepositoryAdapter({ stateDir });
+    const beforeListing = await adapter.listHeldWorkOrders();
+    expect(beforeListing.outcome === 'ok' && beforeListing.records.length).toBe(rows.length);
+
+    const overflow: HeldWorkOrderRecord = { ...heldRecord(rows.length), stage: 'intent' };
+    expect(await adapter.recordHoldIntent(overflow)).toEqual({ outcome: 'refused', reason: 'store-full' });
+    expect(await fs.readFile(filePath(), 'utf8')).toBe(stored);
+    expect(await adapter.listHeldWorkOrders()).toEqual(beforeListing);
   });
 });
