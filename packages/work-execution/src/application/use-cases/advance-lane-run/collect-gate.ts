@@ -7,7 +7,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
 import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
-import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
@@ -634,15 +634,24 @@ async function runTargetedRerun(
     }
     return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
   };
+  const isProxy = ctx.deps.isProxy;
   let answer: TargetedGateRerunResult;
   try {
-    answer = await rerun.targetedGateRerun({
+    const raw: unknown = await rerun.targetedGateRerun({
       attemptId: latest.id,
       candidateHeadSha: latest.artifacts.headCommit,
       gateKey: key,
       failingFiles: plan.failingFiles,
       skippedCommands: plan.skipped,
     });
+    // The answer is host data: it is snapshotted once, inside the guard, so a
+    // null, a non-object or a Proxy that throws on a later read is `unknown`
+    // and every later read is of a plain copy.
+    const screened = screenRerunAnswer(raw, isProxy);
+    if (screened === null) {
+      return unknown();
+    }
+    answer = screened;
   } catch {
     return unknown();
   }
@@ -673,6 +682,38 @@ async function runTargetedRerun(
     return refusedResult(failedRefusal);
   }
   return performPark(ctx, record, 'gate-unrelated', null, gathered.facts.state, request);
+}
+
+/**
+ * GT2b: the plain snapshot of a targeted rerun answer, or `null` when the
+ * answer is not a plain object (a null, a non-object, an array or a value the
+ * snapshot refuses).
+ */
+function screenRerunAnswer(raw: unknown, isProxy: IsProxy | undefined): TargetedGateRerunResult | null {
+  const snapshot = isProxy === undefined ? null : snapshotPlainData(raw, isProxy);
+  if (snapshot === null || !snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+    return null;
+  }
+  return hasRerunAnswerShape(snapshot.value) ? snapshot.value : null;
+}
+
+/**
+ * GT4a: the port contract on the snapshotted answer: a known verdict, and a
+ * `results` field that is an array when the verdict is `passed` and either
+ * absent or an array when it is `failed`. Anything else is not an answer.
+ */
+function hasRerunAnswerShape(value: object): value is TargetedGateRerunResult {
+  const candidate = value as { readonly verdict?: unknown; readonly results?: unknown };
+  switch (candidate.verdict) {
+    case 'unknown':
+      return true;
+    case 'passed':
+      return Array.isArray(candidate.results);
+    case 'failed':
+      return candidate.results === undefined || Array.isArray(candidate.results);
+    default:
+      return false;
+  }
 }
 
 /**
