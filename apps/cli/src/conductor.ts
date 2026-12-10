@@ -33,6 +33,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { copyFile as fsCopyFile, rm as fsRm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
 import {
   parseLaneRunKey,
@@ -64,6 +65,7 @@ import {
   type ReapOrphanReservationsResult,
   CRASHED_START_NOTICE_MINUTES,
   crashedStartNoticeSummary,
+  readSweepHaltStatus,
   startIncompleteReasonCode,
 } from '@fleet/work-execution';
 
@@ -1869,6 +1871,7 @@ export async function maybeSweepWorktrees(
           dryRun: false,
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
           renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
+          checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
         }),
       (summary) => {
         // Every sweep ends in exactly one line: counts when it finished, `deadline` when it did not.
