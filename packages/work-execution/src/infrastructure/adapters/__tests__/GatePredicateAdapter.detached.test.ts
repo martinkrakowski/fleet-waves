@@ -504,10 +504,24 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     it('a different gate run never reuses another run\'s cached pass', async () => {
       const { state, port } = counter();
       const subject = sequentialSubject(port);
-      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52e' }));
+      const one = [['sh', '-c', 'exit 0']];
+      const settle = async (jobKey: string): Promise<void> => {
+        // Drive the run to a decision so no detached job is still writing into the state directory at cleanup.
+        let known: readonly GateJobRecord[] = [];
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const result = await subject.evaluateGatePredicates(request(one, { jobKey, knownJobs: known }));
+          if (result.outcome !== 'pending' || Date.now() > deadline) return;
+          known = [...known, ...result.jobs.filter((job) => !known.some((k) => k.jobRef === job.jobRef))];
+          await sleep(50);
+        }
+      };
+      await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52e' }));
       expect(state.calls).toBe(1);
-      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52f' }));
+      await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52f' }));
       expect(state.calls).toBe(2);
+      await settle('run-h52e');
+      await settle('run-h52f');
     });
 
     describe('a receipt hit decides without a stale cached diff', () => {
