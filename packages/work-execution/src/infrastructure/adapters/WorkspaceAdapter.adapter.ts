@@ -39,7 +39,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -896,22 +896,7 @@ export function editOnlyCommitMessage(attemptId: string, implementerModel: strin
     'Fleet-Attempt: ' + attemptId + '\n';
 }
 
-/**
- * Validate that an SSH host string is safe to pass to subprocess commands.
- * Matches `^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$` and does not start with `-`.
- */
-export function isSafeSshHost(host: string): boolean {
-  if (typeof host !== 'string' || host.startsWith('-')) {
-    return false;
-  }
-  const atIndex = host.indexOf('@');
-  if (atIndex !== -1 && host.slice(atIndex + 1).startsWith('-')) {
-    return false;
-  }
-  return SAFE_SSH_HOST_PATTERN.test(host);
-}
-
-const SAFE_SSH_HOST_PATTERN = /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$/;
+export { isSafeSshHost };
 
 /** Strip porcelain v1 quoting around paths with special characters. */
 function unquotePorcelainPath(porcelainPath: string): string {
