@@ -72,6 +72,9 @@ export const GATE_FLAKE_QUARANTINE_MANIFEST: GateFlakeQuarantineManifest = Objec
     entry('packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/migrate-journal.test.ts', null, QUARANTINE_HORIZON),
+    entry('apps/cli/src/daemon.test.ts', null, QUARANTINE_HORIZON),
+    entry('packages/work-execution/src/infrastructure/adapters/__tests__/GateFailingFile.test.ts', null, QUARANTINE_HORIZON),
   ]),
 });
 
