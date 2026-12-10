@@ -427,7 +427,7 @@ export interface ActionJournalEntryRecord {
   readonly id: string;
   readonly attemptId: string;
   readonly workOrderId: string;
-  readonly action: 'dispatch' | 'reconcile' | 'stop' | 'collect' | 'forge' | 'accept';
+  readonly action: 'dispatch' | 'reconcile' | 'stop' | 'collect' | 'forge' | 'accept' | 'release-held';
   readonly baseCommit: string;
   readonly recordedAtIso: string;
   readonly status: 'intent-recorded' | 'completed' | 'ambiguous' | 'uncertain' | 'refused';
