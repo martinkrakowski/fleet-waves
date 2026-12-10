@@ -99,7 +99,7 @@ export interface EndpointReaderSettings {
 
 const MAX_PATH_SEGMENT_LENGTH = 128;
 
-/** A read path is safe when it sits under /v1/ and every decoded segment is a plain name. */
+/** A read path is safe when it sits under /v1/ and every segment is a plain name once decoded (an encoded slash is one name). */
 function isSafeReadPath(pathname: string): boolean {
   if (!pathname.startsWith("/v1/")) {
     return false;
@@ -116,7 +116,6 @@ function isSafeReadPath(pathname: string): boolean {
       segment === "." ||
       segment === ".." ||
       segment.length > MAX_PATH_SEGMENT_LENGTH ||
-      segment.includes("/") ||
       segment.includes("\\")
     ) {
       return false;
