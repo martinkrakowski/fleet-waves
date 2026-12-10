@@ -29,7 +29,13 @@ export type LaneStreamTailResult =
   | { readonly outcome: 'unavailable'; readonly reason: LaneStreamTailUnavailableReason };
 
 export interface LaneStreamTailPort {
-  /** The lines after `cursor` (from the start when absent); read-only. */
+  /**
+   * The lines after `cursor`; read-only. Without a cursor it returns the last
+   * lines of the retained window. Only complete lines (ending in a line feed)
+   * are returned or consumed: `nextCursor` is the byte after the last
+   * returned line and `eof` is `nextCursor === fileSize`, so an unterminated
+   * final fragment is delivered on a later read once its line feed exists.
+   */
   tailLaneStream(request: LaneStreamTailRequest): Promise<LaneStreamTailResult>;
 }
 

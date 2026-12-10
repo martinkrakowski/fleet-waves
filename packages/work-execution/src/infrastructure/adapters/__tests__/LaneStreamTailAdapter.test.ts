@@ -1,24 +1,24 @@
 import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { LaneStreamTailRequest } from '../../../application/ports/out/LaneStreamTailPort.out-port.js';
 import { WATCH_BUFFER_LIMITS } from '../../../domain/watch-stream.js';
 import {
   LaneStreamTailAdapter,
+  LOOKBACK_BYTES,
   readBoundedTailBytes,
 } from '../LaneStreamTailAdapter.adapter.js';
 
-const TMP_BASE = '/tmp/opencode';
 const RUN_ID = 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const LOG_NAME = `${RUN_ID}.log`;
 const created: string[] = [];
 
 async function makeRoot(): Promise<string> {
-  await fs.mkdir(TMP_BASE, { recursive: true });
-  const root = await fs.mkdtemp(join(TMP_BASE, 'lane-tail-'));
+  const root = await fs.mkdtemp(join(tmpdir(), 'lane-tail-'));
   created.push(root);
   return root;
 }
@@ -36,6 +36,7 @@ function numberedLines(count: number): string {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(created.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -124,130 +125,6 @@ describe('LaneStreamTailAdapter', () => {
       outcome: 'cursor-expired',
       earliestCursor: 400,
     });
-  });
-
-  it('replaces leading base64-shaped lines with [REDACTED:private-key-body] when the window is truncated', async () => {
-    const root = await makeRoot();
-    const body = 'QUJD'.repeat(16);
-    await writeLog(root, `drop-me-partial\n${body}\n${body}\n${body}\nend\n`);
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 204, maxLines: 4 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: [
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-      ],
-      nextCursor: 215,
-      eof: true,
-    });
-  });
-
-  it('redacts base64-shaped lines following PEM headers when a truncated window starts at Proc-Type', async () => {
-    const root = await makeRoot();
-    const body = 'QUJD'.repeat(16);
-    const tail = `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n${body}\n${body}\nafter\n`;
-    await writeLog(root, `drop-me-partial\n${tail}`);
-    const adapter = new LaneStreamTailAdapter({
-      rootDir: root,
-      maxBytes: Buffer.byteLength(tail) + 1,
-      maxLines: 10,
-    });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: [
-        'Proc-Type: 4,ENCRYPTED',
-        'DEK-Info: AES-128-CBC,0123456789ABCDEF',
-        '',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        'after',
-      ],
-      nextCursor: Buffer.byteLength(`drop-me-partial\n${tail}`),
-      eof: true,
-    });
-    expect(JSON.stringify(result)).not.toContain(body);
-  });
-
-  it('redacts a short leading base64-shaped line when the truncated window has no full-width body line or END marker', async () => {
-    const root = await makeRoot();
-    const finalLine = 'QUJDREVG';
-    await writeLog(root, `drop-me-partial\n${finalLine}\nafter\n`);
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 20, maxLines: 5 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: ['[REDACTED:private-key-body]', 'after'],
-      nextCursor: 31,
-      eof: true,
-    });
-    expect(JSON.stringify(result)).not.toContain(finalLine);
-  });
-
-  it('redacts a leading base64-shaped line shorter than four characters in a truncated window', async () => {
-    const root = await makeRoot();
-    await writeLog(root, 'drop-me-partial\nabc\nafter\n');
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 11, maxLines: 5 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: ['[REDACTED:private-key-body]', 'after'],
-      nextCursor: 26,
-      eof: true,
-    });
-    expect(JSON.stringify(result)).not.toContain('abc');
-  });
-
-  it('redacts a PEM body whose short final base64 line starts a truncated window', async () => {
-    const root = await makeRoot();
-    const body = 'QUJD'.repeat(16);
-    const finalLine = 'QUJDREVG';
-    await writeLog(root, `drop-me-partial\n${body}\n${body}\n${finalLine}\nafter\n`);
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 150, maxLines: 5 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: [
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        'after',
-      ],
-      nextCursor: 161,
-      eof: true,
-    });
-    expect(JSON.stringify(result)).not.toContain(finalLine);
-  });
-
-  it('redacts a lone short base64 line closed by the END marker in a truncated window', async () => {
-    const root = await makeRoot();
-    const finalLine = 'QUJDREVG';
-    const end = '-----END ' + 'RSA PRIVATE KEY-----';
-    await writeLog(root, `drop-me-partial\n${finalLine}\n${end}\nafter\n`);
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 50, maxLines: 5 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: ['[REDACTED:private-key-body]', end, 'after'],
-      nextCursor: 61,
-      eof: true,
-    });
-    expect(JSON.stringify(result)).not.toContain(finalLine);
   });
 
   it('redacts a private-key body inside an untruncated window and keeps the END line', async () => {
@@ -421,27 +298,6 @@ describe('LaneStreamTailAdapter', () => {
     }
   });
 
-  it('redacts a run of short base64-shaped lines and a trailing-space line in a truncated window', async () => {
-    const root = await makeRoot();
-    await writeLog(root, 'drop-me-partial\nQUJD\nREVG\nR0hJ  \nSktM\nafter words\n');
-    const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 40, maxLines: 10 });
-
-    const result = await adapter.tailLaneStream({ runId: RUN_ID });
-
-    expect(result).toEqual({
-      outcome: 'ok',
-      lines: [
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        '[REDACTED:private-key-body]',
-        'after words',
-      ],
-      nextCursor: 50,
-      eof: true,
-    });
-  });
-
   it('redacts a body that starts a cursor page inside a private-key block', async () => {
     const root = await makeRoot();
     const begin = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
@@ -454,7 +310,7 @@ describe('LaneStreamTailAdapter', () => {
 
     expect(result).toMatchObject({
       outcome: 'ok',
-      lines: ['[REDACTED:private-key-body]', '[REDACTED:private-key-body]', 'after'],
+      lines: ['[REDACTED:private-key-body]', '[REDACTED:private-key-body]', '[REDACTED:private-key-body]'],
     });
     expect(JSON.stringify(result)).not.toContain(body);
   });
@@ -474,7 +330,7 @@ describe('LaneStreamTailAdapter', () => {
 
 describe('LaneStreamTailAdapter path confinement', () => {
   it('refuses a filesystem-root, relative or parent-segment rootDir by throwing', () => {
-    for (const rootDir of ['/', '//', 'relative/dir', './here', '/tmp/opencode/../etc']) {
+    for (const rootDir of ['/', '//', 'relative/dir', './here', '/var/../etc']) {
       expect(() => new LaneStreamTailAdapter({ rootDir })).toThrow(Error);
     }
   });
@@ -521,5 +377,201 @@ describe('LaneStreamTailAdapter path confinement', () => {
         maxBytes: 100,
       }),
     ).toEqual({ kind: 'unreadable' });
+  });
+});
+
+const BEGIN = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
+const END = '-----END ' + 'RSA PRIVATE KEY-----';
+const BODY = 'QUJD'.repeat(16);
+const MARK = '[REDACTED:private-key-body]';
+const BEGIN_OUT = '-----[REDACTED:private-key-block]-----';
+
+/**
+ * Writes `prefix` then `windowText` and tails with a byte bound that cuts the
+ * read inside the prefix's last line, so the window is exactly `windowText`.
+ */
+async function tailWindow(prefix: string, windowText: string): Promise<string[]> {
+  const root = await makeRoot();
+  await writeLog(root, prefix + windowText);
+  const adapter = new LaneStreamTailAdapter({
+    rootDir: root,
+    maxBytes: Buffer.byteLength(windowText) + 2,
+    maxLines: 500,
+  });
+  const result = await adapter.tailLaneStream({ runId: RUN_ID });
+  if (result.outcome !== 'ok') {
+    throw new Error('expected ok');
+  }
+  return [...result.lines];
+}
+
+function expectNoBody(lines: readonly string[]): void {
+  expect(JSON.stringify(lines)).not.toContain(BODY);
+}
+
+describe('LaneStreamTailAdapter key-block state', () => {
+  it('replaces indented body lines of a window cut inside a block, closed by END', async () => {
+    const lines = await tailWindow('drop\n', `  ${BODY}\n  ${BODY}\n${END}\nafter\n`);
+    expect(lines).toEqual([MARK, MARK, END, 'after']);
+  });
+
+  it('replaces log-prefixed body lines of a window cut inside a block, closed by END', async () => {
+    const lines = await tailWindow(
+      'drop\n',
+      `2026-12-10T00:00Z ${BODY}\n2026-12-10T00:00Z ${BODY}\n2026-12-10T00:00Z ${END}\nafter\n`,
+    );
+    expect(lines.slice(0, 2)).toEqual([MARK, MARK]);
+    expectNoBody(lines);
+    expect(lines[3]).toBe('after');
+  });
+
+  it('replaces every line after a space-only separator following headers', async () => {
+    const prefix = `${BEGIN}\nstart-of-block-line\n`;
+    const lines = await tailWindow(
+      prefix,
+      `Proc-Type: 4,ENCRYPTED\nDEK-Info: X\n \n${BODY}\n${BODY}\n${END}\nafter\n`,
+    );
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END, 'after']);
+  });
+
+  it('replaces every line after a separator ending in a doubled carriage return', async () => {
+    const prefix = `${BEGIN}\nstart-of-block-line\n`;
+    const lines = await tailWindow(
+      prefix,
+      `Proc-Type: 4,ENCRYPTED\nDEK-Info: X\n\r\r\n${BODY}\n${BODY}\n${END}\nafter\n`,
+    );
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, END, 'after']);
+  });
+
+  it('replaces indented and prefixed header lines and the body after them', async () => {
+    const prefix = `${BEGIN}\nstart-of-block-line\n`;
+    const lines = await tailWindow(
+      prefix,
+      `  Proc-Type: 4,ENCRYPTED\nts DEK-Info: X\n\n${BODY}\n${END}\nafter\n`,
+    );
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, END, 'after']);
+  });
+
+  it('opens a block on a BEGIN marker that is not the first token, in an untruncated window', async () => {
+    const root = await makeRoot();
+    const begin = '---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----';
+    const end = '---- END SSH2 ENCRYPTED PRIVATE KEY ----';
+    await writeLog(root, `start\n${begin}\n${BODY}\n${BODY}\n${end}\nafter\n`);
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
+    expect(result).toMatchObject({ outcome: 'ok', lines: ['start', begin, MARK, MARK, end, 'after'] });
+  });
+
+  it('replaces every line up to END when the block begins before the window but inside the lookback', async () => {
+    const prefix = `${BEGIN}\n${BODY}\nplain-partial-line\n`;
+    const lines = await tailWindow(
+      prefix,
+      `    ${BODY}\nts: ${BODY}\n \n${BODY}\r\nabc\nQQ\n${END}\nafter\n`,
+    );
+    expect(lines).toEqual([MARK, MARK, MARK, MARK, MARK, MARK, END, 'after']);
+  });
+
+  it('replaces nothing in a window after a block that closed before it, even base64-looking lines', async () => {
+    const prefix = `${BEGIN}\n${BODY}\n${END}\nplain-partial-line\n`;
+    const lines = await tailWindow(prefix, `${BODY}\n${BODY}\nplain\n`);
+    expect(lines).toEqual([BODY, BODY, 'plain']);
+  });
+
+  it('replaces every earlier line of the window when END is met and its BEGIN lies beyond the lookback', async () => {
+    const filler = `${'x'.repeat(100)}\n`.repeat(Math.ceil(LOOKBACK_BYTES / 101) + 50);
+    const prefix = `${BEGIN}\n${BODY}\n${filler}`;
+    const lines = await tailWindow(prefix, `${BODY}\nplain-looking\n  ${BODY}\n${END}\nafter\n`);
+    expect(lines).toEqual([MARK, MARK, MARK, END, 'after']);
+  });
+
+  it('handles two blocks in one window and keeps the text between them', async () => {
+    const root = await makeRoot();
+    await writeLog(
+      root,
+      `a\n${BEGIN}\n${BODY}\n${END}\nbetween\n${BEGIN}\n  ${BODY}\n${END}\nz\n`,
+    );
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      lines: ['a', BEGIN_OUT, MARK, END, 'between', BEGIN_OUT, MARK, END, 'z'],
+    });
+  });
+
+  it('replaces the body of a cursor page that starts inside a block', async () => {
+    const root = await makeRoot();
+    const head = `${BEGIN}\n${BODY}\n`;
+    await writeLog(root, `${head}  ${BODY}\nshort\n${END}\nafter\n`);
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({
+      runId: RUN_ID,
+      cursor: Buffer.byteLength(head),
+    });
+    expect(result).toMatchObject({ outcome: 'ok', lines: [MARK, MARK, END, 'after'] });
+  });
+
+  it('replaces everything after a BEGIN with no END to the end of the window', async () => {
+    const root = await makeRoot();
+    await writeLog(root, `a\n${BEGIN}\n${BODY}\nprose line\n\n  x\n`);
+    const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
+    expect(result).toMatchObject({ outcome: 'ok', lines: ['a', BEGIN_OUT, MARK, MARK, MARK, MARK] });
+  });
+});
+
+describe('LaneStreamTailAdapter unterminated tail', () => {
+  it('leaves an unterminated final fragment for a later read', async () => {
+    const root = await makeRoot();
+    await writeLog(root, 'a\nb');
+    const adapter = new LaneStreamTailAdapter({ rootDir: root });
+
+    expect(await adapter.tailLaneStream({ runId: RUN_ID })).toEqual({
+      outcome: 'ok',
+      lines: ['a'],
+      nextCursor: 2,
+      eof: false,
+    });
+    expect(await adapter.tailLaneStream({ runId: RUN_ID, cursor: 0 })).toEqual({
+      outcome: 'ok',
+      lines: ['a'],
+      nextCursor: 2,
+      eof: false,
+    });
+
+    await fs.appendFile(join(root, LOG_NAME), 'c\n');
+
+    expect(await adapter.tailLaneStream({ runId: RUN_ID, cursor: 2 })).toEqual({
+      outcome: 'ok',
+      lines: ['bc'],
+      nextCursor: 5,
+      eof: true,
+    });
+  });
+});
+
+describe('LaneStreamTailAdapter handle identity', () => {
+  it('refuses a file whose opened handle differs from the checked path', async () => {
+    const root = await makeRoot();
+    await writeLog(root, 'one\n');
+    const real = await fs.lstat(join(root, LOG_NAME));
+    vi.spyOn(fs, 'lstat').mockResolvedValue({
+      ...real,
+      isSymbolicLink: () => false,
+      isFile: () => true,
+      dev: real.dev,
+      ino: real.ino + 1,
+    } as unknown as Awaited<ReturnType<typeof fs.lstat>>);
+
+    expect(await readBoundedTailBytes(join(root, LOG_NAME), { rootDir: root, maxBytes: 100 })).toEqual({
+      kind: 'unreadable',
+    });
+  });
+
+  it('checks confinement before opening the file', async () => {
+    const root = await makeRoot();
+    const outside = await makeRoot();
+    await fs.writeFile(join(outside, 'x.log'), 'secret-line\n');
+    const open = vi.spyOn(fs, 'open');
+
+    expect(await readBoundedTailBytes(join(outside, 'x.log'), { rootDir: root, maxBytes: 100 })).toEqual({
+      kind: 'unreadable',
+    });
+    expect(open).not.toHaveBeenCalled();
   });
 });

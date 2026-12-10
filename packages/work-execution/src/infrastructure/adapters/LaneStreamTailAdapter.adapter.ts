@@ -22,7 +22,14 @@ import {
 import { WATCH_BUFFER_LIMITS } from '../../domain/watch-stream.js';
 
 export type TailReadBytesResult =
-  | { readonly kind: 'ok'; readonly bytes: Buffer; readonly fileSize: number; readonly offset: number }
+  | {
+      readonly kind: 'ok';
+      readonly bytes: Buffer;
+      readonly fileSize: number;
+      readonly offset: number;
+      /** Up to `lookbackBytes` + 1 bytes immediately before `offset`; state only, never returned. */
+      readonly before?: Buffer;
+    }
   | { readonly kind: 'not-found' }
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'transport-error' }
@@ -30,7 +37,7 @@ export type TailReadBytesResult =
 
 export type TailByteReader = (
   filePath: string,
-  options: { readonly rootDir: string; readonly maxBytes: number },
+  options: { readonly rootDir: string; readonly maxBytes: number; readonly lookbackBytes?: number },
 ) => Promise<TailReadBytesResult>;
 
 export type TailReadWaiter = (ms: number, signal: AbortSignal) => Promise<'timeout'>;
@@ -57,20 +64,10 @@ const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 const DEFAULT_READ_TIMEOUT_MS = 2000;
 const PRIVATE_KEY_BODY_PLACEHOLDER = '[REDACTED:private-key-body]';
-const BASE64_BODY_RUN_LINE = /^[A-Za-z0-9+/]+={0,2}$/;
-
-/**
- * A base64-shaped line is drawn from the base64 alphabet and could decode:
- * a valid base64 string has length 0, 2 or 3 modulo 4 (padding included),
- * never 1 modulo 4, so a five-character word such as 'after' is prose and a
- * three-character fragment such as 'abc' can still be body data.
- */
-function isBase64BodyRunLine(line: string): boolean {
-  const body = line.trimEnd();
-  return BASE64_BODY_RUN_LINE.test(body) && body.length % 4 !== 1;
-}
-const PRIVATE_KEY_BEGIN_LINE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/;
-const PEM_HEADER_LINE = /^[A-Za-z][A-Za-z-]*: /;
+/** How far before a window start the adapter looks for the last key-block marker. */
+export const LOOKBACK_BYTES = 256 * 1024;
+const KEY_BLOCK_BEGIN = /BEGIN [A-Z0-9 ]*PRIVATE KEY/;
+const KEY_BLOCK_END = /END [A-Z0-9 ]*PRIVATE KEY/;
 
 function isBoundedPositiveInteger(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= max;
@@ -119,62 +116,112 @@ function trimLineRange(bytes: Buffer, start: number, end: number): LineRange {
   return end > start && bytes[end - 1] === CARRIAGE_RETURN ? [start, end - 1] : [start, end];
 }
 
+/** True when the last block marker in `text` is a BEGIN marker (the block is still open). */
+function endsInsideKeyBlock(text: string): boolean {
+  let inside = false;
+  for (const line of text.split('\n')) {
+    if (KEY_BLOCK_END.test(line)) {
+      inside = false;
+    } else if (KEY_BLOCK_BEGIN.test(line)) {
+      inside = true;
+    }
+  }
+  return inside;
+}
+
 /**
- * Replaces the leading run of base64-shaped lines, which is the tail of a
- * private-key body whose BEGIN line lies before the retained window, with a
- * fixed marker. The run takes every base64-shaped line regardless of width
- * and ends at the first line that is neither base64-shaped nor a PEM header
- * or blank line, so a window such as 'abc' / 'def' / 'after' redacts the
- * first two lines and keeps 'after'. PEM headers such as 'Proc-Type: ...' and
- * the blank line after them are kept and do not end the run.
+ * Decides from a bounded lookback whether the window starts inside a key
+ * block. The lookback text is only inspected, never returned. The first line
+ * of the lookback is dropped unless it is known to start at a line boundary.
  */
-function redactLeadingPrivateKeyBody(lines: readonly string[]): string[] {
+function windowStartsInsideKeyBlock(
+  before: Buffer,
+  bytes: Buffer,
+  offset: number,
+  windowStart: number,
+): boolean {
+  if (offset + windowStart === 0) {
+    return false;
+  }
+  const combined = Buffer.concat([before, bytes.subarray(0, windowStart)]);
+  const from = Math.max(0, combined.length - LOOKBACK_BYTES);
+  const absoluteFrom = offset - before.length + from;
+  let text = combined.subarray(from).toString('utf8');
+  const wholeFirstLine = absoluteFrom === 0 || (from > 0 && combined[from - 1] === LINE_FEED);
+  if (!wholeFirstLine) {
+    const cut = text.indexOf('\n');
+    text = cut < 0 ? '' : text.slice(cut + 1);
+  }
+  return endsInsideKeyBlock(text);
+}
+
+/**
+ * One pass with explicit block state. Inside a block every line is replaced,
+ * whatever it looks like, up to and excluding the END marker line. A BEGIN
+ * marker line opens a block. An END marker met outside a block means its
+ * BEGIN lies before the window and the lookback, so every earlier line of the
+ * window is replaced. A block still open at the end runs to the window end.
+ */
+function redactPrivateKeyBlocks(lines: readonly string[], startsInside: boolean): string[] {
   const out = [...lines];
+  let inside = startsInside;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
-    if (isBase64BodyRunLine(line)) {
+    const isEnd = KEY_BLOCK_END.test(line);
+    if (isEnd && !inside) {
+      out.fill(PRIVATE_KEY_BODY_PLACEHOLDER, 0, index);
+    } else if (inside && !isEnd) {
       out[index] = PRIVATE_KEY_BODY_PLACEHOLDER;
-    } else if (line !== '' && !PEM_HEADER_LINE.test(line)) {
-      break;
+    }
+    if (isEnd) {
+      inside = false;
+    } else if (!inside && KEY_BLOCK_BEGIN.test(line)) {
+      inside = true;
     }
   }
   return out;
 }
 
-/**
- * Replaces every line between a private-key BEGIN line and its END line with
- * the placeholder. An unclosed block redacts to the end of the window, which
- * errs toward hiding a key body over showing one.
- */
-function redactPrivateKeyBlocks(lines: readonly string[]): string[] {
-  let inBlock = false;
-  return lines.map((line) => {
-    if (inBlock) {
-      if (line.includes('-----END')) {
-        inBlock = false;
-        return line;
-      }
-      return PRIVATE_KEY_BODY_PLACEHOLDER;
+async function isConfinedPath(filePath: string, rootDir: string): Promise<boolean | 'missing'> {
+  try {
+    const resolvedRoot = await fs.realpath(rootDir);
+    const resolvedParent = await fs.realpath(dirname(filePath));
+    if (isFilesystemRoot(resolvedRoot)) {
+      return false;
     }
-    if (PRIVATE_KEY_BEGIN_LINE.test(line)) {
-      inBlock = true;
+    const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
+    return resolvedParent === resolvedRoot || resolvedParent.startsWith(rootPrefix);
+  } catch (error) {
+    return isMissingError(error) ? 'missing' : false;
+  }
+}
+
+async function readFully(handle: FileHandle, position: number, length: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(length);
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await handle.read(bytes, filled, length - filled, position + filled);
+    if (bytesRead === 0) {
+      break;
     }
-    return line;
-  });
+    filled += bytesRead;
+  }
+  return bytes.subarray(0, filled);
 }
 
 /**
- * Reads at most `maxBytes` from the end of a regular file. The descriptor is
- * opened with `O_NOFOLLOW` and `O_NONBLOCK` (so a FIFO cannot block), then
- * checked for type and for confinement: the realpath of its parent must be
- * `rootDir` or inside it, and a post-open `lstat` must name the same
- * (dev, ino). Node has no `openat` with a directory descriptor, so a symlink
- * swapped into an intermediate path segment between the realpath check and
- * the open is a residual race this check does not close.
+ * Reads at most `maxBytes` from the end of a regular file, plus a bounded
+ * lookback before that window. Confinement is checked first: the realpath of
+ * the parent must be `rootDir` or inside it. The descriptor is then opened
+ * with `O_NOFOLLOW` and `O_NONBLOCK` (so a FIFO cannot block), checked for
+ * type, and its (dev, ino) must equal that of a fresh `lstat` of the path.
+ * Node has no `openat` with a directory descriptor, so a symlink swapped into
+ * an intermediate path segment between the check and the open is a residual
+ * race this check does not close.
  */
 export async function readBoundedTailBytes(
   filePath: string,
-  options: { readonly rootDir: string; readonly maxBytes: number },
+  options: { readonly rootDir: string; readonly maxBytes: number; readonly lookbackBytes?: number },
 ): Promise<TailReadBytesResult> {
   if (
     !isConfinablePath(filePath) ||
@@ -182,6 +229,10 @@ export async function readBoundedTailBytes(
     isFilesystemRoot(options.rootDir)
   ) {
     return { kind: 'unreadable' };
+  }
+  const confined = await isConfinedPath(filePath, options.rootDir);
+  if (confined !== true) {
+    return { kind: confined === 'missing' ? 'not-found' : 'unreadable' };
   }
   let handle: FileHandle;
   try {
@@ -194,20 +245,9 @@ export async function readBoundedTailBytes(
   }
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) {
-      return { kind: 'unreadable' };
-    }
-    const resolvedRoot = await fs.realpath(options.rootDir);
-    const resolvedParent = await fs.realpath(dirname(filePath));
-    if (isFilesystemRoot(resolvedRoot)) {
-      return { kind: 'unreadable' };
-    }
-    const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
-    if (resolvedParent !== resolvedRoot && !resolvedParent.startsWith(rootPrefix)) {
-      return { kind: 'unreadable' };
-    }
     const lstat = await fs.lstat(filePath);
     if (
+      !stat.isFile() ||
       lstat.isSymbolicLink() ||
       !lstat.isFile() ||
       lstat.dev !== stat.dev ||
@@ -216,21 +256,11 @@ export async function readBoundedTailBytes(
       return { kind: 'unreadable' };
     }
     const fileSize = stat.size;
-    if (fileSize === 0) {
-      return { kind: 'ok', bytes: Buffer.alloc(0), fileSize: 0, offset: 0 };
-    }
     const offset = Math.max(0, fileSize - options.maxBytes);
-    const length = fileSize - offset;
-    const bytes = Buffer.alloc(length);
-    let filled = 0;
-    while (filled < length) {
-      const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
-      if (bytesRead === 0) {
-        break;
-      }
-      filled += bytesRead;
-    }
-    return { kind: 'ok', bytes: bytes.subarray(0, filled), fileSize, offset };
+    const bytes = await readFully(handle, offset, fileSize - offset);
+    const lookback = Math.min(offset, (options.lookbackBytes ?? 0) + 1);
+    const before = lookback > 0 ? await readFully(handle, offset - lookback, lookback) : Buffer.alloc(0);
+    return { kind: 'ok', bytes, fileSize, offset, before };
   } catch {
     return { kind: 'unreadable' };
   } finally {
@@ -315,6 +345,7 @@ export class LaneStreamTailAdapter implements LaneStreamTailPort {
     }
 
     const { bytes, fileSize, offset } = read;
+    const before = read.before ?? Buffer.alloc(0);
     const firstNewline = bytes.indexOf(LINE_FEED);
     const earliestCursor =
       offset === 0 ? 0 : firstNewline >= 0 ? offset + firstNewline + 1 : fileSize;
@@ -333,15 +364,14 @@ export class LaneStreamTailAdapter implements LaneStreamTailPort {
         : this.nextLineRanges(bytes, cursor - offset);
     const rawLines = window.ranges.map(([start, end]) => bytes.subarray(start, end).toString('utf8'));
     const first = window.ranges[0];
-    const truncated = first !== undefined && offset + first[0] > 0;
-    const keyBodyRedacted = redactPrivateKeyBlocks(
-      truncated ? redactLeadingPrivateKeyBody(rawLines) : rawLines,
-    );
+    const startsInside =
+      first !== undefined && windowStartsInsideKeyBlock(before, bytes, offset, first[0]);
+    const keyBodyRedacted = redactPrivateKeyBlocks(rawLines, startsInside);
     const sanitized = sanitizeWatchLines(keyBodyRedacted, types.isProxy);
     if (!sanitized.ok) {
       return { outcome: 'unavailable', reason: 'unreadable' };
     }
-    const nextCursor = cursor === undefined ? fileSize : offset + window.consumed;
+    const nextCursor = offset + window.consumed;
     return { outcome: 'ok', lines: sanitized.lines, nextCursor, eof: nextCursor === fileSize };
   }
 
@@ -373,39 +403,44 @@ export class LaneStreamTailAdapter implements LaneStreamTailPort {
 
   private readSettled(targetPath: string): Promise<TailReadBytesResult> {
     return Promise.resolve()
-      .then(() => this.reader(targetPath, { rootDir: this.rootDir, maxBytes: this.maxBytes }))
+      .then(() => this.reader(targetPath, {
+          rootDir: this.rootDir,
+          maxBytes: this.maxBytes,
+          lookbackBytes: LOOKBACK_BYTES,
+        }))
       .catch((): TailReadBytesResult => ({ kind: 'transport-error' }));
   }
 
   /**
-   * The first `maxLines` lines at or after `start`, scanning forward. A
-   * trailing fragment without a line feed is a line, and `consumed` is the
-   * end of the last returned line.
+   * The first `maxLines` complete lines at or after `start`, scanning
+   * forward. A trailing fragment without a line feed is never returned, and
+   * `consumed` is the end of the last returned line including its line feed.
    */
   private nextLineRanges(bytes: Buffer, start: number): LineWindow {
     const ranges: LineRange[] = [];
     let consumed = start;
-    let position = start;
-    while (position < bytes.length && ranges.length < this.maxLines) {
-      const newline = bytes.indexOf(LINE_FEED, position);
-      const lineEnd = newline < 0 ? bytes.length : newline;
-      ranges.push(trimLineRange(bytes, position, lineEnd));
-      consumed = newline < 0 ? bytes.length : newline + 1;
-      position = consumed;
+    while (ranges.length < this.maxLines) {
+      const newline = bytes.indexOf(LINE_FEED, consumed);
+      if (newline < 0) {
+        break;
+      }
+      ranges.push(trimLineRange(bytes, consumed, newline));
+      consumed = newline + 1;
     }
     return { ranges, consumed };
   }
 
   /**
-   * The last `maxLines` lines at or after `start`, scanning backward from the
-   * end so lines before the retained window are never decoded. A single
-   * trailing line feed terminates the final line rather than starting one.
+   * The last `maxLines` complete lines at or after `start`, scanning backward
+   * so lines before the retained window are never decoded. A fragment after
+   * the last line feed is not a line and is left for a later read.
    */
   private lastLineRanges(bytes: Buffer, start: number): LineWindow {
-    if (start >= bytes.length) {
+    const lastFeed = bytes.lastIndexOf(LINE_FEED);
+    if (lastFeed < start) {
       return { ranges: [], consumed: start };
     }
-    let end = bytes[bytes.length - 1] === LINE_FEED ? bytes.length - 1 : bytes.length;
+    let end = lastFeed;
     const ranges: LineRange[] = [];
     for (;;) {
       const newline = end > start ? bytes.lastIndexOf(LINE_FEED, end - 1) : -1;
@@ -416,6 +451,6 @@ export class LaneStreamTailAdapter implements LaneStreamTailPort {
       }
       end = newline;
     }
-    return { ranges: ranges.reverse(), consumed: bytes.length };
+    return { ranges: ranges.reverse(), consumed: lastFeed + 1 };
   }
 }
