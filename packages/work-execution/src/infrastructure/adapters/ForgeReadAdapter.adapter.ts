@@ -71,6 +71,7 @@ import { types } from 'node:util';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isSafeBranchName } from './ForgeActionAdapter.adapter.js';
+import { isValidRepositorySegment } from './gh-repository-ref.js';
 
 export interface ForgeReadAdapterOptions {
   readonly owner?: string;
@@ -84,7 +85,6 @@ export interface ForgeReadAdapterOptions {
 export const PULL_REQUEST_VIEW_FIELDS =
   'number,state,headRefOid,headRefName,baseRefName,mergedAt,closedAt,mergeCommit,mergeStateStatus,isCrossRepository,headRepositoryOwner';
 
-const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const HEX_40 = /^[0-9a-f]{40}$/;
 const ALL_DIGITS = /^\d+$/;
 
@@ -115,12 +115,7 @@ function isValidRepository(repository: {
   readonly owner?: unknown;
   readonly repo?: unknown;
 }): repository is { readonly owner: string; readonly repo: string } {
-  return (
-    typeof repository.owner === 'string' &&
-    typeof repository.repo === 'string' &&
-    REPOSITORY_PATTERN.test(repository.owner) &&
-    REPOSITORY_PATTERN.test(repository.repo)
-  );
+  return isValidRepositorySegment(repository.owner) && isValidRepositorySegment(repository.repo);
 }
 
 function parseSafeInteger(value: unknown): number | null {
@@ -1692,10 +1687,8 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   isConfigured(): boolean {
     return (
       this.runGh !== undefined &&
-      typeof this.owner === 'string' &&
-      typeof this.repo === 'string' &&
-      REPOSITORY_PATTERN.test(this.owner) &&
-      REPOSITORY_PATTERN.test(this.repo)
+      isValidRepositorySegment(this.owner) &&
+      isValidRepositorySegment(this.repo)
     );
   }
 

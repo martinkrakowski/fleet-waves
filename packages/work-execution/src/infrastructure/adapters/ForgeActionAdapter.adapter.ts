@@ -43,6 +43,7 @@ import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
 import { isPullRequestTierLabel } from '../../domain/pull-request-tier-label.js';
 import { classifyGhRefusal } from './gh-refusal.js';
+import { isValidRepositorySegment } from './gh-repository-ref.js';
 import { ForgeReadAdapter } from './ForgeReadAdapter.adapter.js';
 
 export {
@@ -115,9 +116,6 @@ function firstLine(text: string): string {
 function isCommitSha(value: string): boolean {
   return /^[0-9a-f]{7,40}$/.test(value);
 }
-
-/** A repository owner/repo segment: the forge-read's one-line rule, duplicated here (never imported). */
-const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+$/;
 
 /** The exact 40-lowercase-hex commit id the post-status url pins. */
 const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
@@ -298,8 +296,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     const parts = query.repository.split('/');
     const owner = parts[0] ?? '';
     const repo = parts[1] ?? '';
-    const namePattern = /^[A-Za-z0-9_.-]{1,100}$/;
-    if (parts.length !== 2 || !namePattern.test(owner) || !namePattern.test(repo)) {
+    if (parts.length !== 2 || !isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
       return { outcome: 'unreadable', reason: 'the repository is not owner/repo' };
     }
     // The head owner always comes from the bound repository, never from the
@@ -320,7 +317,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     }
     // The bound owner and repo reach the endpoint path and the head filter, so
     // they are screened like the post-status path screens them (WB5b2).
-    if (!REPOSITORY_PATTERN.test(bound.owner) || !REPOSITORY_PATTERN.test(bound.repo)) {
+    if (!isValidRepositorySegment(bound.owner) || !isValidRepositorySegment(bound.repo)) {
       return { outcome: 'unreadable', reason: 'the bound repository owner or repo is invalid' };
     }
     const headFilter = encodeURIComponent(`${bound.owner}:${query.branchName}`);
@@ -446,7 +443,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     if (repository === undefined) {
       return refusedOther('Cannot post status without a configured repository');
     }
-    if (!REPOSITORY_PATTERN.test(repository.owner) || !REPOSITORY_PATTERN.test(repository.repo)) {
+    if (!isValidRepositorySegment(repository.owner) || !isValidRepositorySegment(repository.repo)) {
       return refusedOther('Invalid repository owner or repo');
     }
     if (!pairedDescription(status.state, status.description)) {
@@ -907,7 +904,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     if (!Number.isSafeInteger(request.pullRequestNumber) || request.pullRequestNumber < 1) {
       return this.mergeRefusedOther(`Invalid pull request number: ${request.pullRequestNumber}`);
     }
-    if (!REPOSITORY_PATTERN.test(request.repository.owner) || !REPOSITORY_PATTERN.test(request.repository.repo)) {
+    if (!isValidRepositorySegment(request.repository.owner) || !isValidRepositorySegment(request.repository.repo)) {
       return this.mergeRefusedOther('Invalid repository owner or repo');
     }
     if (!isSafeBranchName(request.branchName)) {
@@ -1290,18 +1287,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     }
     const owner = ownData(repository, 'owner');
     const repo = ownData(repository, 'repo');
-    return (
-      typeof owner === 'string' &&
-      typeof repo === 'string' &&
-      owner.length <= 100 &&
-      repo.length <= 100 &&
-      REPOSITORY_PATTERN.test(owner) &&
-      REPOSITORY_PATTERN.test(repo) &&
-      owner !== '.' &&
-      owner !== '..' &&
-      repo !== '.' &&
-      repo !== '..'
-    );
+    return isValidRepositorySegment(owner) && isValidRepositorySegment(repo);
   }
 
   /** Only `chain/<lowercase-dashes>` is created here; `main` and every other branch is not. */
