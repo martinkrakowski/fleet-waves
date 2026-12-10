@@ -236,6 +236,39 @@ describe('journal.json descriptor on a segmented journal', { timeout: 30_000 }, 
 
   it.each([
     ['a number', '42'],
+    ['an array', '[{"schemaVersion":1}]'],
+  ])('reports a MANIFEST.json whose root is %s as unreadable, never ok', async (_label, bytes) => {
+    await segmentedJournal();
+    await fs.writeFile(join(journalDir(), 'MANIFEST.json'), bytes, 'utf8');
+    const result = await checkUnreadable();
+    expect(result).toEqual({ status: 'unreadable', detail: 'journal mode refused: manifest-invalid', recordIndex: null });
+  });
+
+  it('reports a MANIFEST.json whose generation is a string where a number is declared as unreadable, never ok', async () => {
+    await segmentedJournal();
+    const manifestPath = join(journalDir(), 'MANIFEST.json');
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as Record<string, unknown>;
+    await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, generation: '1' }), 'utf8');
+    const result = await checkUnreadable();
+    expect(result).toEqual({ status: 'unreadable', detail: 'journal mode refused: manifest-invalid', recordIndex: null });
+  });
+
+  it('reports a truncated UTF-8 sequence at the end of the active segment as unreadable, never ok', async () => {
+    await segmentedJournal();
+    await fs.appendFile(join(journalDir(), 'active-1.jsonl'), Buffer.from([0xe2, 0x82]));
+    const result = await checkUnreadable();
+    expect(result).toEqual({ status: 'unreadable', detail: 'segment is truncated', recordIndex: 3 });
+  });
+
+  it('checks a large segmented journal in one pass and counts every record across sealed and active segments', async () => {
+    const activeCount = 2000;
+    await segmentedJournal(Array.from({ length: activeCount }, (_, index) => JSON.stringify(entry(`a${index}`, 'attempt-2'))));
+    const check = await journalDescriptor().check(dir);
+    expect(check.result).toEqual({ status: 'ok', recordCount: 3 + activeCount, schemaVersions: [1] });
+  });
+
+  it.each([
+    ['a number', '42'],
     ['a string', '"record"'],
     ['an array', '[1, 2]'],
     ['null', 'null'],
@@ -264,7 +297,7 @@ describe('journal.json descriptor on a segmented journal', { timeout: 30_000 }, 
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
-  it('reports a segment missing from the manifest as unreadable, never missing', async () => {
+  it('reports a sealed segment that MANIFEST.json references but that is absent as unreadable, never missing', async () => {
     await segmentedJournal();
     await fs.rm(join(journalDir(), 'sealed-1.jsonl'));
     const result = await checkUnreadable();
