@@ -275,7 +275,7 @@ describe("PARITY_EXCLUSIONS", () => {
   it("actually-asserts the shipped list is non-empty with exactly its documented entry count", () => {
     // Fails if the list were emptied or an entry were dropped.
     expect(PARITY_EXCLUSIONS.length).toBeGreaterThan(0);
-    expect(PARITY_EXCLUSIONS.length).toBe(33);
+    expect(PARITY_EXCLUSIONS.length).toBe(34);
   });
 
   it("actually-asserts every shipped entry validates, keeps a reason naming its follow-up unit, and yields unique route keys", () => {

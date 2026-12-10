@@ -763,4 +763,5 @@ export const PARITY_EXCLUSIONS: readonly ParityExclusion[] = [
   excluded("POST", "/v1/projects/:id/retire", "FVM4", "project-retire"),
   excluded("POST", "/v1/projects/:id/probe", "FVM4", "project-probe"),
   excluded("PATCH", "/v1/projects/:id", "FVM4", "project-update"),
+  excluded("POST", "/v1/seats/observations", "FVM4", "seat-observation"),
 ];
