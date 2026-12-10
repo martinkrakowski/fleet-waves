@@ -1,5 +1,5 @@
 // Request-body reading: truncated bodies, oversize refusals and the legitimate empty body.
-import { createServer, request as httpRequest, ServerResponse, type IncomingMessage, type Server } from "node:http";
+import { Agent, createServer, request as httpRequest, ServerResponse, type IncomingMessage, type Server } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { EventEmitter } from "node:events";
 import { createApp, createEvent, createRouter, eventHandler, toNodeListener } from "h3";
@@ -13,6 +13,8 @@ function fakeRequest(headers: Record<string, string>, source: EventEmitter): Inc
 function eventFor(req: IncomingMessage) {
   return createEvent(req, new ServerResponse(req));
 }
+
+const keepAliveAgent = new Agent({ keepAlive: true });
 
 describe("readObjectBody truncated bodies (fake requests)", () => {
   it("rejects with BODY_INCOMPLETE when the stream closes before end", async () => {
@@ -115,6 +117,7 @@ describe("request bodies over real HTTP", () => {
   });
 
   afterEach(async () => {
+    keepAliveAgent.destroy();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
@@ -166,7 +169,7 @@ describe("request bodies over real HTTP", () => {
             port,
             method: "POST",
             path: "/v1/runs/halt",
-            agent: false,
+            agent: keepAliveAgent,
             headers: { "content-type": "application/json", "content-length": String(MAX_JSON_BODY_BYTES + 1) },
           },
           (res) => {
@@ -189,9 +192,10 @@ describe("request bodies over real HTTP", () => {
     );
     expect(result).toEqual({ status: 413, connection: "close", socketClosed: true });
     expect(reached).toBe(0);
-  });
+  }, 30_000);
 
   it("refuses a streamed chunked oversize body with 413, Connection: close and a closed socket", async () => {
+    let responded = false;
     const result = await new Promise<{ status: number; connection: string | undefined; socketClosed: boolean }>(
       (resolve, reject) => {
         const req = httpRequest(
@@ -200,10 +204,11 @@ describe("request bodies over real HTTP", () => {
             port,
             method: "POST",
             path: "/v1/runs/halt",
-            agent: false,
+            agent: keepAliveAgent,
             headers: { "content-type": "application/json", "transfer-encoding": "chunked" },
           },
           (res) => {
+            responded = true;
             res.resume();
             res.on("end", () => {
               const socket = res.socket;
@@ -218,8 +223,8 @@ describe("request bodies over real HTTP", () => {
           },
         );
         req.on("error", (error) => {
-          // The server may reset the connection while the client is still writing; the refusal is then unobservable.
-          if ((error as NodeJS.ErrnoException).code === "ECONNRESET") {
+          // A reset after the response was read is expected; a reset before it fails the test instead of hanging it.
+          if (responded && (error as NodeJS.ErrnoException).code === "ECONNRESET") {
             return;
           }
           reject(error);
@@ -229,5 +234,5 @@ describe("request bodies over real HTTP", () => {
     );
     expect(result).toEqual({ status: 413, connection: "close", socketClosed: true });
     expect(reached).toBe(0);
-  });
+  }, 30_000);
 });

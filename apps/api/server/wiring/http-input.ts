@@ -72,14 +72,22 @@ function declaredLength(event: H3Event): number | undefined {
 
 /** Close the connection once the refusal is written: set `Connection: close` and destroy the request after `finish`. */
 function closeAfterResponse(event: H3Event): void {
-  const res = event.node.res;
+  const res = event.node.res as unknown as {
+    headersSent?: unknown;
+    setHeader?: unknown;
+    once?: unknown;
+  };
   const req = event.node.req as unknown as { destroy?: unknown };
-  res.setHeader("Connection", "close");
-  res.once("finish", () => {
-    if (typeof req.destroy === "function") {
-      req.destroy();
-    }
-  });
+  if (res.headersSent !== true && typeof res.setHeader === "function") {
+    res.setHeader("Connection", "close");
+  }
+  if (typeof res.once === "function") {
+    res.once("finish", () => {
+      if (typeof req.destroy === "function") {
+        req.destroy();
+      }
+    });
+  }
 }
 
 function collectAtMost(
