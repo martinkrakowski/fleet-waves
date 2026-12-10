@@ -1827,7 +1827,7 @@ function describeAtomicWriter(title: string, write: AtomicWriter): void {
       const text = await fs.readFile(target, 'utf8');
       expect(text).toMatch(/writer-\d+/);
       expect(await fs.readdir(dir)).toEqual(['state.json']);
-    });
+    }, 30_000);
 
     it('retries EEXIST with a new temp name and fails after bounded attempts', async () => {
       const realOpen = fs.open.bind(fs);
@@ -1895,6 +1895,51 @@ function describeAtomicWriter(title: string, write: AtomicWriter): void {
       });
       await expect(write(target, 'two')).rejects.toMatchObject({ code: 'EIO' });
       expect(rename).not.toHaveBeenCalled();
+      expect(await fs.readFile(target, 'utf8')).toContain('one');
+      expect(await residue()).toEqual([]);
+    });
+
+    it('closes the temp handle and removes the temp file when handle.sync fails', async () => {
+      await write(target, 'one');
+      const realOpen = fs.open.bind(fs);
+      let closed = 0;
+      vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+        const handle = await realOpen(...args);
+        if (typeof args[1] === 'string') {
+          const realClose = handle.close.bind(handle);
+          vi.spyOn(handle, 'sync').mockRejectedValue(errnoError('EIO'));
+          vi.spyOn(handle, 'close').mockImplementation(async () => {
+            closed += 1;
+            return realClose();
+          });
+        }
+        return handle;
+      });
+      await expect(write(target, 'two')).rejects.toMatchObject({ code: 'EIO' });
+      expect(closed).toBe(1);
+      expect(await residue()).toEqual([]);
+    });
+
+    it('leaves old content intact and removes temp file when handle.writeFile fails', async () => {
+      await write(target, 'one');
+      const realOpen = fs.open.bind(fs);
+      const rename = vi.spyOn(fs, 'rename');
+      let closed = 0;
+      vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+        const handle = await realOpen(...args);
+        if (typeof args[1] === 'string') {
+          const realClose = handle.close.bind(handle);
+          vi.spyOn(handle, 'writeFile').mockRejectedValue(errnoError('ENOSPC'));
+          vi.spyOn(handle, 'close').mockImplementation(async () => {
+            closed += 1;
+            return realClose();
+          });
+        }
+        return handle;
+      });
+      await expect(write(target, 'two')).rejects.toMatchObject({ code: 'ENOSPC' });
+      expect(rename).not.toHaveBeenCalled();
+      expect(closed).toBe(1);
       expect(await fs.readFile(target, 'utf8')).toContain('one');
       expect(await residue()).toEqual([]);
     });

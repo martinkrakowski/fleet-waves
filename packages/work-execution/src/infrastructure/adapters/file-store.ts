@@ -196,16 +196,16 @@ async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<v
 }
 
 /**
- * Persist JSON data via an atomic write: writes to a process/timestamp-unique
- * temp file first, then renames over the target path.
+ * Persist JSON data via an atomic write: syncs an exclusively created, randomly named
+ * temp file, renames it over the target path, then syncs the directory.
  */
 export async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
   await writeBufferAtomically(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, 'utf8'));
 }
 
 /**
- * Persist raw bytes via an atomic write: writes to a process/timestamp-unique
- * temp file first, then renames over the target path.
+ * Persist raw bytes via an atomic write: syncs an exclusively created, randomly named
+ * temp file, renames it over the target path, then syncs the directory.
  */
 export async function writeBytesAtomically(filePath: string, bytes: Buffer): Promise<void> {
   await writeBufferAtomically(filePath, bytes);
