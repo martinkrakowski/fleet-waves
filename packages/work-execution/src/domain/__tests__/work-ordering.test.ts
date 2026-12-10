@@ -78,7 +78,7 @@ function expectRefusal(result: unknown, reason: string, path: string | null): vo
 
 describe('buildWorkOrderingGraph', () => {
   describe('hostile and malformed input', () => {
-    it('refuses null, undefined, wrong primitives, non-arrays, and prototype-polluting keys', () => {
+    it('refuses null, undefined, wrong primitives, non-arrays, and a constructor key', () => {
       expectRefusal(buildWorkOrderingGraph(null, isProxy), 'invalid-input', null);
       expectRefusal(buildWorkOrderingGraph(undefined, isProxy), 'invalid-input', null);
       expectRefusal(buildWorkOrderingGraph(facts([unit({ id: 42 } as never)]), isProxy), 'invalid-input', 'units[0].id');
@@ -106,7 +106,15 @@ describe('buildWorkOrderingGraph', () => {
     it('refuses an oversized Array with input-too-large before walking it', () => {
       const oversized: unknown[] = new Array(70_000);
       oversized.fill(unit({ id: 'a' }));
+      // Walking the array would reach this getter and refuse at units[0] instead.
+      let runs = 0;
+      Object.defineProperty(oversized, 0, {
+        enumerable: true,
+        configurable: true,
+        get() { runs += 1; throw new Error('no'); },
+      });
       expectRefusal(buildWorkOrderingGraph({ units: oversized }, isProxy), 'input-too-large', 'units');
+      expect(runs).toBe(0);
     });
 
     it('refuses a units array longer than MAX_ORDERING_UNITS with input-too-large', () => {
@@ -196,7 +204,7 @@ describe('buildWorkOrderingGraph', () => {
       expect(getterRuns).toBe(0);
     });
 
-    it('refuses excess edges before full graph traversal', () => {
+    it('refuses excess edges as input-too-large before traversal can report a cycle', () => {
       const chain: unknown[] = [];
       for (let i = 0; i < 489; i += 1) {
         const after: string[] = [];
@@ -205,9 +213,12 @@ describe('buildWorkOrderingGraph', () => {
         }
         chain.push(unit({ id: `u${String(i).padStart(4, '0')}`, after }));
       }
-      for (let j = 489; j < 500; j += 1) {
+      for (let j = 489; j < 498; j += 1) {
         chain.push(unit({ id: `u${String(j).padStart(4, '0')}` }));
       }
+      // A cycle whose edges come after the cap in id order.
+      chain.push(unit({ id: 'u0498', after: ['u0499'] }));
+      chain.push(unit({ id: 'u0499', after: ['u0498'] }));
       expectRefusal(buildWorkOrderingGraph(facts(chain), isProxy), 'input-too-large', 'edges');
     });
 
@@ -221,7 +232,7 @@ describe('buildWorkOrderingGraph', () => {
       expectRefusal(buildWorkOrderingGraph(facts(unitProto), isProxy), 'invalid-input', 'units[0].prototype');
     });
 
-    it('refuses unknown keys and missing required fields', () => {
+    it('refuses an unknown key and a missing unit id', () => {
       expectRefusal(
         buildWorkOrderingGraph(facts([unit({ id: 'a', extra: 1 })]), isProxy),
         'invalid-input',
@@ -230,7 +241,7 @@ describe('buildWorkOrderingGraph', () => {
       expectRefusal(buildWorkOrderingGraph(facts([{ repository: 'r', state: 'approved', tier: 0 }]), isProxy), 'invalid-input', 'units[0].id');
     });
 
-    it('refuses duplicate unit ids (each id appears at most once)', () => {
+    it('refuses duplicate unit ids as invalid-input', () => {
       const duplicated = facts([unit({ id: 'a' }), unit({ id: 'a', repository: 'repo-b' })]);
       expectRefusal(buildWorkOrderingGraph(duplicated, isProxy), 'invalid-input', 'units.id');
     });
@@ -716,7 +727,7 @@ describe('buildWorkOrderingGraph', () => {
   });
 
   describe('H2 overlap index (no pairwise scan)', () => {
-    it('records owned roots without scanning id lists', () => {
+    it('groups the maximum unit count on one owned root with no id-list includes scan in the source', () => {
       const source = readFileSync(new URL('../work-ordering.ts', import.meta.url), 'utf8');
       expect(source).not.toMatch(/(ids|nonSharedIds)\.includes\(/);
 
@@ -837,7 +848,7 @@ describe('buildWorkOrderingGraph', () => {
       });
     });
 
-    it('builds one group across many units without overlap pairs staying separate', () => {
+    it('groups many units sharing one file once and forms no group when every file differs', () => {
       const shared: unknown[] = [];
       const separate: unknown[] = [];
       for (let i = 0; i < 60; i += 1) {
