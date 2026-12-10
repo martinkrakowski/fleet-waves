@@ -69,8 +69,8 @@ const VALID_FIXTURES: Readonly<Record<string, readonly unknown[]>> = {
     },
   ],
   'journal.json': [
-    { id: 'je-1', attemptId: 'a' },
-    { id: 'je-2', attemptId: 'a' },
+    { id: 'je-1', attemptId: 'a', action: 'dispatch' },
+    { id: 'je-2', attemptId: 'a', action: 'dispatch' },
   ],
   'reservations.json': [
     { id: 'rs-1', attemptId: 'a' },

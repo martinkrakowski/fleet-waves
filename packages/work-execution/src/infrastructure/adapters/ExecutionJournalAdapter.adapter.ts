@@ -52,7 +52,7 @@ import {
   type VersionedRecordParseResult,
 } from './file-store.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
-import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
 import { INITIAL_RECORD_SCHEMA_VERSION } from '../../domain/record-schema-version.js';
 import {
   appendSegmentedEntry,
@@ -123,10 +123,23 @@ export interface ExecutionJournalAdapterOptions {
   readonly readOnly?: boolean;
 }
 
+// Keyed by the union, so a new action fails typecheck until it is listed here.
+const DECLARED_JOURNAL_ACTION_KEYS: Record<ActionJournalEntryRecord['action'], true> = {
+  'dispatch': true,
+  'reconcile': true,
+  'stop': true,
+  'collect': true,
+  'forge': true,
+  'accept': true,
+  'release-held': true,
+};
+const DECLARED_JOURNAL_ACTIONS: ReadonlySet<unknown> = new Set(Object.keys(DECLARED_JOURNAL_ACTION_KEYS));
+
 function isActionJournalEntryRecord(value: unknown): value is ActionJournalEntryRecord {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
-  if (typeof candidate.id !== 'string' || typeof candidate.attemptId !== 'string') return false;
+  if (!isNonEmptyStringField(candidate.id) || !isNonEmptyStringField(candidate.attemptId)) return false;
+  if (!DECLARED_JOURNAL_ACTIONS.has(candidate.action)) return false;
   // The typed pull-request reference (WB5b) must be a valid forge-only
   // (repository, number) pair; any malformed value fails closed.
   try {
@@ -214,35 +227,21 @@ function normalizeJournalEntry(entry: ActionJournalEntryRecord): ActionJournalEn
 }
 
 /**
- * The versioned journal reader's record parser, shared with
- * `fleet-v2 state check`: the `schemaVersion` check runs first, then the
- * body's identity check.
+ * Bounds for `journal.json` records: the defaults, except that a long stored
+ * string (such as `detail`) stays readable.
  */
-export function parseVersionedJournalEntryStateRecord(raw: unknown): VersionedRecordParseResult<ActionJournalEntryRecord> {
-  const versionCheck = readStoreRecordSchemaVersion(raw, JOURNAL_STORE_VERSION_POLICY);
-  if (versionCheck.status !== 'ok') {
-    return versionCheck;
-  }
-  if (!isActionJournalEntryRecord(raw)) {
-    return { status: 'invalid' };
-  }
-  return { status: 'ok', record: normalizeJournalEntry(raw), schemaVersion: versionCheck.schemaVersion };
-}
-
-/** The journal reader's record parser, shared with `fleet-v2 state check`. */
-export function parseJournalEntryStateRecord(raw: unknown): ActionJournalEntryRecord | undefined {
-  const parsed = parseVersionedJournalEntryStateRecord(raw);
-  return parsed.status === 'ok' ? parsed.record : undefined;
-}
+const VERSIONED_JOURNAL_SNAPSHOT_LIMITS = Object.freeze({ maxStringLength: 1_048_576 });
 
 /**
- * The segmented journal's record parser, used for segment reads and appends. The input is read once
- * through `snapshotPlainData` under the default limits: a Proxy, a throwing or accessor property, a
- * sparse array, a non-plain object or an over-limit value is `invalid` without a getter or trap ever
- * running. Every later check reads the snapshot. Never throws.
+ * The shared body of both journal record parsers. The input is read once through `snapshotPlainData`:
+ * a Proxy, a throwing or accessor property, a sparse array, a non-plain object or an over-limit value
+ * is `invalid` without a getter or trap ever running. Every later check reads the snapshot. Never throws.
  */
-export function parseSegmentedJournalEntryStateRecord(raw: unknown): VersionedRecordParseResult<ActionJournalEntryRecord> {
-  const snap = snapshotPlainData(raw, types.isProxy);
+function parseJournalEntrySnapshot(
+  raw: unknown,
+  limits?: Partial<PlainDataLimits>,
+): VersionedRecordParseResult<ActionJournalEntryRecord> {
+  const snap = snapshotPlainData(raw, types.isProxy, limits);
   if (!snap.ok) {
     return { status: 'invalid' };
   }
@@ -268,6 +267,22 @@ export function parseSegmentedJournalEntryStateRecord(raw: unknown): VersionedRe
     return { status: 'invalid' };
   }
   return { status: 'ok', record: normalizeJournalEntry(value as ActionJournalEntryRecord), schemaVersion: versionCheck.schemaVersion };
+}
+
+/** The versioned journal reader's record parser, shared with `fleet-v2 state check`. */
+export function parseVersionedJournalEntryStateRecord(raw: unknown): VersionedRecordParseResult<ActionJournalEntryRecord> {
+  return parseJournalEntrySnapshot(raw, VERSIONED_JOURNAL_SNAPSHOT_LIMITS);
+}
+
+/** The journal reader's record parser, shared with `fleet-v2 state check`. */
+export function parseJournalEntryStateRecord(raw: unknown): ActionJournalEntryRecord | undefined {
+  const parsed = parseVersionedJournalEntryStateRecord(raw);
+  return parsed.status === 'ok' ? parsed.record : undefined;
+}
+
+/** The segmented journal's record parser, used for segment reads and appends, under the default limits. */
+export function parseSegmentedJournalEntryStateRecord(raw: unknown): VersionedRecordParseResult<ActionJournalEntryRecord> {
+  return parseJournalEntrySnapshot(raw);
 }
 
 /** Drops own keys whose value is `undefined`, matching the `JSON.stringify` of a legacy write. */

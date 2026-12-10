@@ -8,6 +8,7 @@ import { DuplicateJournalEntryError } from '../../application/ports/out/Executio
 import {
   ExecutionJournalAdapter,
   parseSegmentedJournalEntryStateRecord,
+  parseVersionedJournalEntryStateRecord,
 } from './ExecutionJournalAdapter.adapter.js';
 import { ReadOnlyStateStoreError, StateFileUnknownVersionError } from './file-store.js';
 import {
@@ -197,7 +198,7 @@ describe('ExecutionJournalAdapter segmented journal', () => {
       { ...journalEntry('big-detail', 'att-1'), detail: 'x'.repeat(16_385), schemaVersion: 1 },
       {
         ...journalEntry('big-sessions', 'att-1'),
-        observedSessionIds: Array.from({ length: 1025 }, (_, index) => `session-${index}`),
+        observedSessionIds: Array.from({ length: 1024 }, (_, index) => `session-${index}`),
         schemaVersion: 1,
       },
     ];
@@ -208,7 +209,7 @@ describe('ExecutionJournalAdapter segmented journal', () => {
     const listed = await adapter.listJournalEntriesForAttempt('att-1');
     expect(listed.map((entry) => entry.id)).toEqual(['big-detail', 'big-sessions']);
     expect(listed[0]?.detail).toHaveLength(16_385);
-    expect(listed[1]?.observedSessionIds).toHaveLength(1025);
+    expect(listed[1]?.observedSessionIds).toHaveLength(1024);
 
     await adapter.appendJournalEntry(journalEntry('e3', 'att-1'));
     expect((await adapter.listJournalEntriesForAttempt('att-1')).map((entry) => entry.id)).toEqual([
@@ -427,6 +428,121 @@ describe('parseSegmentedJournalEntryStateRecord hostile input', () => {
     expect(parseSegmentedJournalEntryStateRecord({ ...validRawRecord(), observedSessionIds: new Array(1_000_000).fill('s') })).toEqual({
       status: 'invalid',
     });
+    expect(parseSegmentedJournalEntryStateRecord({ ...validRawRecord(), detail: 'x'.repeat(20_000) })).toEqual({
+      status: 'invalid',
+    });
+  });
+
+  it('refuses empty or whitespace-only id and attemptId', () => {
+    for (const field of ['id', 'attemptId']) {
+      for (const bad of ['', '  \t\n']) {
+        expect(parseSegmentedJournalEntryStateRecord({ ...validRawRecord(), [field]: bad }), field).toEqual({ status: 'invalid' });
+      }
+    }
+  });
+
+  it('refuses a missing or undeclared action', () => {
+    const missing = validRawRecord();
+    delete missing['action'];
+    expect(parseSegmentedJournalEntryStateRecord(missing)).toEqual({ status: 'invalid' });
+    for (const action of ['launch', '', 'toString', 5, null]) {
+      expect(parseSegmentedJournalEntryStateRecord({ ...validRawRecord(), action }), String(action)).toEqual({ status: 'invalid' });
+    }
+  });
+});
+
+describe('parseVersionedJournalEntryStateRecord', () => {
+  const invalid = { status: 'invalid' };
+
+  it('accepts a valid minimal record for every declared action', () => {
+    for (const action of ['dispatch', 'reconcile', 'stop', 'collect', 'forge', 'accept', 'release-held']) {
+      expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), action }), action).toMatchObject({
+        status: 'ok',
+        schemaVersion: 1,
+        record: { id: 'e1', attemptId: 'att-1', action },
+      });
+    }
+  });
+
+  it('accepts a long stored detail and refuses an over-limit string whatever its schemaVersion', () => {
+    expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), detail: 'x'.repeat(20_000) })).toMatchObject({
+      status: 'ok',
+    });
+    const overLimit = 'x'.repeat(1_048_577);
+    expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), detail: overLimit })).toEqual(invalid);
+    expect(parseVersionedJournalEntryStateRecord({ schemaVersion: 2, detail: overLimit })).toEqual(invalid);
+  });
+
+  it('refuses null and undefined', () => {
+    expect(parseVersionedJournalEntryStateRecord(null)).toEqual(invalid);
+    expect(parseVersionedJournalEntryStateRecord(undefined)).toEqual(invalid);
+  });
+
+  it('refuses a Proxy and a throwing getter without running traps or getters', () => {
+    let getterCalls = 0;
+    const withGetter = validRawRecord();
+    Object.defineProperty(withGetter, 'id', {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        throw new Error('getter must not run');
+      },
+    });
+    expect(parseVersionedJournalEntryStateRecord(withGetter)).toEqual(invalid);
+    expect(getterCalls).toBe(0);
+
+    const traps: string[] = [];
+    const handler = new Proxy({} as ProxyHandler<object>, {
+      get(_target, trap) {
+        traps.push(String(trap));
+        return undefined;
+      },
+    });
+    expect(parseVersionedJournalEntryStateRecord(new Proxy(validRawRecord(), handler))).toEqual(invalid);
+    expect(traps).toEqual([]);
+  });
+
+  it('refuses empty or non-string id and attemptId', () => {
+    for (const field of ['id', 'attemptId']) {
+      const missing = validRawRecord();
+      delete missing[field];
+      expect(parseVersionedJournalEntryStateRecord(missing), field).toEqual(invalid);
+      for (const bad of ['', '  \t\n', 5, null]) {
+        expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), [field]: bad }), field).toEqual(invalid);
+      }
+    }
+  });
+
+  it('refuses missing or undeclared action', () => {
+    const missing = validRawRecord();
+    delete missing['action'];
+    expect(parseVersionedJournalEntryStateRecord(missing)).toEqual(invalid);
+    for (const action of ['launch', '', 'toString', 5, null]) {
+      expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), action }), String(action)).toEqual(invalid);
+    }
+  });
+
+  it('refuses prototype-polluting keys, sparse arrays, and over-limit arrays', () => {
+    const fromJson = JSON.parse(`{ ${JSON.stringify(validRawRecord()).slice(1, -1)}, "__proto__": { "polluted": true } }`) as unknown;
+    expect(parseVersionedJournalEntryStateRecord(fromJson)).toEqual(invalid);
+    for (const key of ['constructor', 'prototype']) {
+      expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), [key]: { polluted: true } }), key).toEqual(invalid);
+    }
+    const sparse: unknown[] = ['s-1'];
+    sparse[2] = 's-3';
+    const lying = Object.create(Array.prototype) as unknown[];
+    Object.defineProperty(lying, 'length', { value: 1_000_000_000 });
+    for (const observedSessionIds of [5, { a: 'x' }, { length: 1_000_000_000 }, lying, sparse, new Array(1025).fill('s')]) {
+      expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), observedSessionIds })).toEqual(invalid);
+    }
+  });
+
+  it('refuses non-integer and string schemaVersion as unknown-version', () => {
+    for (const schemaVersion of ['1', 1.5, 2]) {
+      expect(parseVersionedJournalEntryStateRecord({ ...validRawRecord(), schemaVersion }), String(schemaVersion)).toEqual({
+        status: 'unknown-version',
+      });
+    }
   });
 });
 
