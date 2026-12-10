@@ -843,24 +843,22 @@ describe("T3b session exchange", () => {
     expect(mintSessionToken(snapshot, ["read"])).toBeNull();
   });
 
-  it("refuses an expired minted token while keeping an active session able to mint a fresh one", async () => {
+  it("accepts a minted token past one hour and refuses it once the session lifetime has passed", async () => {
     configuredApi();
     const start = 1_000_000;
     advanceClockTo(start);
     const secret = sessionSecret(["read"]);
-    const old: string[] = [];
-    for (let i = 0; i < TOKENS_PER_SESSION_LIMIT; i++) {
-      old.push((await mint(secret, ["read"])).token);
-    }
+    const minted = await mint(secret, ["read"]);
+    expect(SESSION_TOKEN_TTL_MS).toBe(SESSION_TTL_MS);
 
-    advanceClockTo(start + SESSION_TOKEN_TTL_MS - 1);
-    expect(await questionsStatus(old[0]!)).toBe(200);
+    advanceClockTo(start + 61 * 60 * 1000);
+    expect(await questionsStatus(minted.token)).toBe(200);
 
-    advanceClockTo(start + SESSION_TOKEN_TTL_MS);
-    expect(await questionsStatus(old[0]!)).toBe(401);
-    // The expired tokens no longer hold the per-session slots.
-    const fresh = await mint(secret, ["read"]);
-    expect(await questionsStatus(fresh.token)).toBe(200);
+    advanceClockTo(start + SESSION_TTL_MS - 1);
+    expect(await questionsStatus(minted.token)).toBe(200);
+
+    advanceClockTo(start + SESSION_TTL_MS);
+    expect(await questionsStatus(minted.token)).toBe(401);
   });
 
   it("evicts expired sessions before enforcing LIVE_SESSION_LIMIT", async () => {
@@ -1005,6 +1003,21 @@ describe("T3b session exchange", () => {
     expect(stderr()).not.toContain(code);
 
     advanceClockTo(start + WEB_LOGIN_LOCKOUT_MS);
+    expect((await login(code)).status).toBe(200);
+  });
+
+  it("does not re-lock after an elapsed lockout on a single wrong code", async () => {
+    configuredApi();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const code = issueWebLoginCode(tempDir)!;
+    for (let i = 0; i < WEB_LOGIN_MAX_FAILURES; i++) {
+      expect((await login("wrong-code-value")).status).toBe(403);
+    }
+    expect((await login(code)).status).toBe(429);
+
+    advanceClockTo(start + WEB_LOGIN_LOCKOUT_MS);
+    expect((await login("wrong-code-value")).status).toBe(403);
     expect((await login(code)).status).toBe(200);
   });
 

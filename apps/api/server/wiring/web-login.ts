@@ -132,6 +132,11 @@ export function reissueWebLoginCode(): void {
  */
 export function verifyWebLoginCode(presented: unknown): WebLoginCheck {
   const nowMs = Date.now();
+  if (lockedUntilMs !== 0 && nowMs >= lockedUntilMs) {
+    // The lockout has elapsed: start counting failures afresh.
+    consecutiveFailures = 0;
+    lockedUntilMs = 0;
+  }
   if (nowMs < lockedUntilMs) {
     return {
       ok: false,

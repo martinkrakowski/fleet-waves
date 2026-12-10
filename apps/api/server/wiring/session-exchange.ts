@@ -27,8 +27,12 @@ export const SESSION_LOGOUT_PATH = "/sessions/logout";
 
 /** An interactive session is absent from this long after it was established. */
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
-/** A minted token is absent from this long after it was minted. */
-export const SESSION_TOKEN_TTL_MS = 60 * 60 * 1000;
+/**
+ * A minted token is absent from this long after it was minted. The web app
+ * caches a minted token without an expiry and does not re-mint on a 401, so the
+ * token lifetime equals the session lifetime until it does; change them together.
+ */
+export const SESSION_TOKEN_TTL_MS = SESSION_TTL_MS;
 
 /** Everything mintable except `orchestrate` (D-R10; orchestrator-interaction-plan.md:206-207). */
 export const MINTABLE_SESSION_SCOPES = [
