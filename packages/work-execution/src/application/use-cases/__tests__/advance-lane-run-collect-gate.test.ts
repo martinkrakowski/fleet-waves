@@ -3096,6 +3096,55 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     expect(record?.parked).toBeNull();
   });
 
+  async function unknownHarness(recordsUnwritable: boolean) {
+    const harness = await infraHarness([]);
+    harness.setGateAnswer({
+      verdict: 'unknown',
+      reason: 'Unknown: gate job records',
+      ...(recordsUnwritable ? { recordsUnwritable: true as const } : {}),
+    });
+    return harness;
+  }
+
+  it('an unknown verdict with recordsUnwritable journals gate-failed with gate-record-unwritable and parks gate-infrastructure', async () => {
+    const harness = await unknownHarness(true);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toMatchObject({ reason: 'gate-infrastructure', parkedFrom: 'gating' });
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(expect.objectContaining({
+      kind: 'result', key: gateKey(), outcome: 'completed', reasonCode: 'gate-failed', detail: 'gate-record-unwritable',
+    }));
+  });
+
+  it('a refused gate-failed result append on the recordsUnwritable path returns journal-refused and parks nothing', async () => {
+    const harness = await unknownHarness(true);
+    const inner = harness.deps.runJournal;
+    const refusingJournal = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      append: async (entry: Parameters<typeof inner.append>[0]) =>
+        entry.kind === 'result' && entry.reasonCode === 'gate-failed'
+          ? ({ outcome: 'refused', reason: 'result-after-final', detail: null } as const)
+          : inner.append(entry),
+    });
+    Object.assign(harness.deps, { runJournal: refusingJournal });
+    expect(await advance(harness)).toEqual({
+      outcome: 'refused', reason: 'journal-refused', journalRefusal: 'result-after-final', detail: null,
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+  });
+
+  it('an ordinary unknown verdict without recordsUnwritable still journals gate-unknown and does not park', async () => {
+    const harness = await unknownHarness(false);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'gate', key: gateKey(), result: 'ambiguous', reasonCode: 'gate-unknown',
+    });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.parked).toBeNull();
+  });
+
   it('test 25: a refused park save on the infrastructure path returns save-refused with the result appended', async () => {
     const harness = await infraHarness([127, null]);
     const inner = harness.deps.runRepo;

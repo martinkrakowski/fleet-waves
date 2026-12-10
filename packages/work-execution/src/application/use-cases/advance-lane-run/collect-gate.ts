@@ -578,6 +578,15 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-congested' };
   }
+  // The gate's job records could not be journalled over repeated passes, so
+  // polling again cannot track the jobs: park for an operator.
+  if (verdict.verdict === 'unknown' && verdict.recordsUnwritable === true) {
+    const unwritableRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'gate-record-unwritable');
+    if (unwritableRefusal !== null) {
+      return refusedResult(unwritableRefusal);
+    }
+    return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
+  }
   // GC2: a refused explicit run ran nothing. Two stored failures take the
   // failure path (the stored runs are real failures); any other refusal gets its
   // own reason code, which is no unknown retry and burns no retry budget.
