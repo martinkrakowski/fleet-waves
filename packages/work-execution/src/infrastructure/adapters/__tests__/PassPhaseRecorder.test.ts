@@ -1,11 +1,13 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { conductorPassTimingOf } from '../../../domain/conductor-pass-timing.js';
 import { PassMetrics, PASS_METRICS_FILE_NAME } from '../PassMetrics.helper.js';
-import { PassPhaseRecorder, inCurrentPhase, instrumentPort, noteRemoteCall, noteStateRead } from '../PassPhaseRecorder.adapter.js';
+import { PassPhaseRecorder, inCurrentPhase, instrumentPort, noteRemoteCall, noteShadowMismatch, noteStateRead, noteVerbCall, noteVerbFallback } from '../PassPhaseRecorder.adapter.js';
 
 function fakeClock(): { now: () => number; advance: (ms: number) => void } {
   let t = 0;
@@ -441,5 +443,64 @@ describe('PassMetrics', () => {
     expect(readFileSync(join(dir, PASS_METRICS_FILE_NAME), 'utf8')).toContain('pass_duration_seconds_count 1');
     expect(await new PassMetrics().record(timing)).toBe(false);
     expect(await new PassMetrics(join(dir, PASS_METRICS_FILE_NAME, 'x')).record(timing)).toBe(false);
+  });
+});
+
+describe('verb transport counters', () => {
+  it('noteVerbCall, noteVerbFallback and noteShadowMismatch count in the active phase and are no-ops outside a pass', async () => {
+    expect(noteVerbCall()).toBeUndefined();
+    expect(noteVerbFallback()).toBeUndefined();
+    expect(noteShadowMismatch()).toBeUndefined();
+    const recorder = new PassPhaseRecorder(() => 0);
+    const { timing } = await recorder.measure(async () => {
+      noteVerbCall();
+      await recorder.inPhase('gate-poll', async () => {
+        noteVerbCall();
+        noteVerbCall();
+        noteVerbFallback();
+        noteShadowMismatch();
+        noteShadowMismatch();
+        noteShadowMismatch();
+      });
+    });
+    const by = Object.fromEntries((timing?.phases ?? []).map((p) => [p.phase, p]));
+    expect(by['gate-poll']).toMatchObject({ verbCalls: 2, verbFallbacks: 1, shadowMismatches: 3, remoteCalls: 0 });
+    expect(by['decide']).toMatchObject({ verbCalls: 1, verbFallbacks: 0, shadowMismatches: 0, remoteCalls: 0 });
+    expect(by['collect']).toMatchObject({ verbCalls: 0, verbFallbacks: 0, shadowMismatches: 0 });
+    expect(by['decide']).not.toHaveProperty('remoteCallMs');
+    // A fresh measure starts from zero.
+    const again = await recorder.measure(async () => {});
+    expect(again.timing?.phases.every((p) => p.verbCalls === 0 && p.remoteCalls === 0)).toBe(true);
+  });
+
+  it('noteVerbCall, noteVerbFallback and noteShadowMismatch never throw or alter a phase error', async () => {
+    const recorder = new PassPhaseRecorder(() => 0);
+    const spy = vi.spyOn(AsyncLocalStorage.prototype, 'getStore');
+    const failure = new Error('phase failed');
+    let counted: ReturnType<typeof recorder.timing> = null;
+    await expect(
+      recorder.measure(async () => {
+        await recorder.inPhase('collect', async () => {
+          spy.mockImplementationOnce(() => {
+            throw new Error('als');
+          });
+          expect(() => noteVerbCall()).not.toThrow();
+          spy.mockImplementationOnce(() => {
+            throw new Error('als');
+          });
+          expect(() => noteVerbFallback()).not.toThrow();
+          spy.mockImplementationOnce(() => {
+            throw new Error('als');
+          });
+          expect(() => noteShadowMismatch()).not.toThrow();
+          noteVerbCall();
+          counted = recorder.timing();
+          throw failure;
+        });
+      }),
+    ).rejects.toBe(failure);
+    spy.mockRestore();
+    const collect = (counted as ReturnType<typeof recorder.timing>)?.phases.find((p) => p.phase === 'collect');
+    expect(collect).toMatchObject({ verbCalls: 1, verbFallbacks: 0, shadowMismatches: 0 });
   });
 });
