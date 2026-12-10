@@ -60,6 +60,12 @@ export interface ChangeRelayOptions {
   /** The bearer, or null when the web has none. */
   readonly token: string | null;
   readonly fetchImpl?: typeof fetch;
+  /** Largest unterminated remainder kept between chunks (default 65 536). */
+  readonly maxLineBufferBytes?: number;
+  /** Idle interval after which a keep-alive comment is sent (default 15 000 ms). */
+  readonly heartbeatIntervalMs?: number;
+  /** Upstream silence after which the relay ends (default 300 000 ms). */
+  readonly idleTimeoutMs?: number;
 }
 
 export type ChangeRelay =
@@ -69,7 +75,14 @@ export type ChangeRelay =
 export async function createChangeRelay(
   options: ChangeRelayOptions,
 ): Promise<ChangeRelay> {
-  const { url, token, fetchImpl = fetch } = options;
+  const {
+    url,
+    token,
+    fetchImpl = fetch,
+    maxLineBufferBytes = 65_536,
+    heartbeatIntervalMs = 15_000,
+    idleTimeoutMs = 300_000,
+  } = options;
 
   const headers: Record<string, string> = {
     accept: "application/x-ndjson",
@@ -113,6 +126,18 @@ export async function createChangeRelay(
 
   let buffer = "";
   let finished = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimers = (): void => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
   // Every complete line in the buffer becomes a frame; returns whether any frame was enqueued.
   const drainLines = (
     controller: ReadableStreamDefaultController<Uint8Array>,
@@ -149,9 +174,34 @@ export async function createChangeRelay(
           closeQuietly(controller);
           return;
         }
+        const stop = (): void => {
+          finished = true;
+          clearTimers();
+          abort.abort();
+          void reader.cancel().catch(() => {
+            // The upstream is going away either way; nothing to report.
+          });
+          closeQuietly(controller);
+        };
         try {
           for (;;) {
+            clearTimers();
+            heartbeatTimer = setInterval(() => {
+              if (finished) {
+                return;
+              }
+              try {
+                controller.enqueue(encoder.encode(": keep-alive\n\n"));
+              } catch {
+                // Closed by a downstream cancel.
+              }
+            }, heartbeatIntervalMs);
+            idleTimer = setTimeout(stop, idleTimeoutMs);
             const { done, value } = await reader.read();
+            clearTimers();
+            if (finished) {
+              return;
+            }
             if (done) {
               buffer += decoder.decode() + "\n";
               drainLines(controller);
@@ -160,18 +210,30 @@ export async function createChangeRelay(
               return;
             }
             buffer += decoder.decode(value, { stream: true });
-            if (drainLines(controller)) {
+            const enqueued = drainLines(controller);
+            if (buffer.length > maxLineBufferBytes) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: error\ndata: {"reason":"line buffer exceeded"}\n\n',
+                ),
+              );
+              stop();
+              return;
+            }
+            if (enqueued) {
               return;
             }
           }
         } catch {
           // The upstream ended or errored: close, never error. The browser reconnects and re-reads.
+          clearTimers();
           finished = true;
           closeQuietly(controller);
         }
       },
       cancel() {
         finished = true;
+        clearTimers();
         abort.abort();
         void reader.cancel().catch(() => {
           // The upstream is going away either way; nothing to report.

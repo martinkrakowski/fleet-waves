@@ -102,4 +102,32 @@ describe("createEndpointReader", () => {
 
     expect(requestedInits[0]?.cache).toBe("no-store");
   });
+
+  it.each([
+    ["dot-dot", "/v1/attempts/../secret"],
+    ["dot", "/v1/attempts/./x"],
+    ["empty segment", "/v1/attempts//x"],
+    ["encoded slash", "/v1/attempts/a%2Fb"],
+    ["overlong segment", `/v1/attempts/${"a".repeat(129)}`],
+  ])("answers 404 fallback without a request for an unsafe path (%s)", async (_name, path) => {
+    const read = readerWith();
+
+    const result = await read(path, { id: "fixture" });
+
+    expect(result).toMatchObject({
+      source: "fixture-fallback",
+      status: 404,
+      data: { id: "fixture" },
+    });
+    expect(requestedUrls).toEqual([]);
+  });
+
+  it("still requests encoded ids and query strings", async () => {
+    const read = readerWith();
+
+    await read("/v1/attempts/chain%3Aproj-1%3Amain", {});
+    await read("/v1/projects?limit=5", {});
+
+    expect(requestedUrls).toHaveLength(2);
+  });
 });
