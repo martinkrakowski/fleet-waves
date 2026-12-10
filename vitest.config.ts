@@ -17,12 +17,18 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
+import { resolveTestTimeoutMs } from './vitest.timeout.ts';
 import { resolveTestWorkers } from './vitest.workers.ts';
 
 const runsFromRepositoryRoot = () =>
   realpathSync(process.cwd()) === realpathSync(import.meta.dirname);
 
 const maxWorkers = resolveTestWorkers(process.env);
+
+// FLEET_V2_TEST_TIMEOUT_MS (set by the conducted gate command) lifts the test and hook
+// timeouts; unset keeps Vitest's 5000 ms default.
+const timeoutMs = resolveTestTimeoutMs(process.env);
+const timeoutConfig = timeoutMs === undefined ? {} : { testTimeout: timeoutMs, hookTimeout: timeoutMs };
 
 const globalTmpSetup = resolve(import.meta.dirname, 'vitest.global-tmp.ts');
 
@@ -32,6 +38,7 @@ export default defineConfig(
         test: {
           globalSetup: [globalTmpSetup],
           maxWorkers,
+          ...timeoutConfig,
           passWithNoTests: true,
           projects: [
             { root: 'packages/brief-knowledge', test: { name: '@fleet/brief-knowledge', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
@@ -57,5 +64,5 @@ export default defineConfig(
           },
         },
       }
-    : { test: { globalSetup: [globalTmpSetup], maxWorkers } },
+    : { test: { globalSetup: [globalTmpSetup], maxWorkers, ...timeoutConfig } },
 );
