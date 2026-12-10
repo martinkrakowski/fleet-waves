@@ -1418,14 +1418,31 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
       const harness = await refusedCollectHarness('collecting', 'edit-only-diff-findings', 0, {
         round0: { briefDigest: digestFor(FULL_MANIFEST_JSON), briefPackagePath: '.lane/brief-package' },
       });
-      const wiring = wireFixPrepare(harness);
-      expect(await advanceWith(wiring.deps)).toEqual({ outcome: 'entered', state: 'fixing' });
-      const result = await advanceWith(wiring.deps);
+      const wiring = wireFixPrepare(harness, ['prepareFixAttempt']);
+      const useCase = new PrepareFixAttemptUseCase({
+        attemptRepo: harness.attemptRepo,
+        runRepo: harness.runRepo,
+        runJournal: harness.runJournal,
+      });
+      const deps: AdvanceLaneRunDependencies = {
+        ...wiring.deps,
+        prepareFixAttempt: {
+          prepareFixAttempt: async (request) => {
+            wiring.fixRequests.push(request);
+            return useCase.prepareFixAttempt(request);
+          },
+        },
+      };
+      expect(await advanceWith(deps)).toEqual({ outcome: 'entered', state: 'fixing' });
+      const result = await advanceWith(deps);
       expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
       expect(wiring.briefRequests).toHaveLength(1);
       expect(wiring.briefRequests[0]?.proseMarkdown).toContain('[gate] edit-only-diff-findings');
+      expect(wiring.briefRequests[0]?.proseMarkdown).toContain('at ' + COMMIT.slice(0, 12) + ' holds the previous attempt');
       expect(wiring.fixRequests).toHaveLength(1);
       expect(wiring.fixRequests[0]).toMatchObject({ priorAttemptId: 'attempt-example-1' });
+      const record = await harness.runRepo.get(RUN_ID);
+      expect(record?.attemptIds).toEqual(['attempt-example-1', wiring.fixRequests[0]?.fixAttemptId]);
     });
 
     it('r0 and r1 both refused -> round-2 priorAttemptId is the round-1 fix', async () => {
