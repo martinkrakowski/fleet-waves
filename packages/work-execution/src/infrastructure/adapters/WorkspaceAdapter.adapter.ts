@@ -258,7 +258,7 @@ const BASE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
  * `..` or `.` segments, no doubled or trailing slash, no NUL, not the
  * filesystem root. Fixed refusal reasons only; the path is never echoed.
  */
-function isAbsoluteNormalisedPath(value: string): boolean {
+export function isAbsoluteNormalisedPath(value: string): boolean {
   if (typeof value !== 'string' || !value.startsWith('/') || value === '/' || value.includes('\0')) {
     return false;
   }
