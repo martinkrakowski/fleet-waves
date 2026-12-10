@@ -5,6 +5,7 @@ import {
   readAttemptRecord,
   readCapacityReservationRecord,
 } from '../execution-record-readers.js';
+import { readJournalPullRequestRef } from '../execution-records.js';
 import type { ActionJournalEntryRecord } from '../execution-records.js';
 import { ActionJournalEntry } from '../entities/ActionJournalEntry.js';
 
@@ -1036,6 +1037,138 @@ describe('execution-record-readers: typed journal pullRequest (WB5b)', () => {
         pullRequest: { repository: 'acme/app', number: 42 },
       } as never),
     ).toThrow(/pullRequest/);
+  });
+});
+
+describe('execution-record-readers: release-held journal entries', () => {
+  const held = { ...clone(validJournal), action: 'release-held', attemptId: 'hold:hwo-1' };
+  const refused = { ok: false, reason: 'malformed' };
+  const asRecord = (overrides: Record<string, unknown>): ActionJournalEntryRecord =>
+    ({ ...clone(held), ...overrides }) as unknown as ActionJournalEntryRecord;
+  // Each refusal test starts here, so a refusal is never explained by the action alone.
+  const expectBaseAccepted = (): void => {
+    expect(readActionJournalEntryRecord(clone(held)).ok).toBe(true);
+  };
+
+  it('readActionJournalEntryRecord accepts release-held with a synthetic attemptId', () => {
+    const read = readActionJournalEntryRecord(clone(held));
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.record.action).toBe('release-held');
+      expect(read.record.attemptId).toBe('hold:hwo-1');
+    }
+  });
+
+  it('ActionJournalEntry.fromRecord accepts release-held with a synthetic attemptId', () => {
+    const entry = ActionJournalEntry.fromRecord(asRecord({}));
+    expect(entry.getAttemptId()).toBe('hold:hwo-1');
+    expect(entry.toRecord().action).toBe('release-held');
+  });
+
+  it('refuses null, undefined, and non-object inputs on release-held journal entries', () => {
+    expectBaseAccepted();
+    for (const input of [null, undefined, 'release-held', 7, true, [clone(held)]]) {
+      expect(readActionJournalEntryRecord(input)).toEqual(refused);
+    }
+  });
+
+  it('refuses wrong primitive types and null attemptId on release-held journal entries', () => {
+    expectBaseAccepted();
+    for (const attemptId of [null, '', '   ', 7]) {
+      expect(readActionJournalEntryRecord({ ...clone(held), attemptId })).toEqual(refused);
+      expect(() => ActionJournalEntry.fromRecord(asRecord({ attemptId }))).toThrow(
+        'ActionJournalEntry requires a non-empty attemptId',
+      );
+    }
+    expect(readActionJournalEntryRecord({ ...clone(held), schemaVersion: '1' })).toEqual({
+      ok: false,
+      reason: 'unknown-schema-version',
+    });
+  });
+
+  it('refuses unknown journal action values', () => {
+    expectBaseAccepted();
+    for (const action of ['release', 'release-held ', 'RELEASE-HELD', 7, null]) {
+      expect(readActionJournalEntryRecord({ ...clone(held), action })).toEqual(refused);
+      expect(() => ActionJournalEntry.fromRecord(asRecord({ action }))).toThrow('ActionJournalEntry has an invalid action');
+    }
+  });
+
+  it('refuses uncertain status and pullRequest on release-held journal entries', () => {
+    expectBaseAccepted();
+    expect(readActionJournalEntryRecord({ ...clone(held), status: 'uncertain' })).toEqual(refused);
+    expect(() => ActionJournalEntry.fromRecord(asRecord({ status: 'uncertain' }))).toThrow(
+      'ActionJournalEntry accepts uncertain only for dispatch and forge',
+    );
+    const pullRequest = { repository: 'acme/app', number: 42 };
+    expect(readJournalPullRequestRef('release-held', pullRequest)).toEqual({ kind: 'invalid' });
+    expect(readActionJournalEntryRecord({ ...clone(held), pullRequest })).toEqual(refused);
+    expect(() => ActionJournalEntry.fromRecord(asRecord({ pullRequest }))).toThrow(
+      'ActionJournalEntry has an invalid pullRequest reference',
+    );
+  });
+
+  it('refuses non-array and sparse-array observedSessionIds on release-held journal entries', () => {
+    expect(readActionJournalEntryRecord({ ...clone(held), observedSessionIds: ['ses_1'] }).ok).toBe(true);
+    const sparse = new Array<string>(2);
+    sparse[1] = 'ses_1';
+    for (const observedSessionIds of ['ses_1', 7, {}, null, sparse]) {
+      expect(readActionJournalEntryRecord({ ...clone(held), observedSessionIds })).toEqual(refused);
+    }
+  });
+
+  it('refuses array-like observedSessionIds with enormous length', () => {
+    expectBaseAccepted();
+    const observedSessionIds = { 0: 'ses_1', length: Number.MAX_SAFE_INTEGER };
+    expect(readActionJournalEntryRecord({ ...clone(held), observedSessionIds })).toEqual(refused);
+  });
+
+  it('refuses throwing getters on release-held journal entries without invoking them', () => {
+    expectBaseAccepted();
+    let getterCalls = 0;
+    for (const key of ['schemaVersion', 'attemptId', 'action']) {
+      const input = Object.defineProperty(clone(held) as Record<string, unknown>, key, {
+        enumerable: true,
+        get: () => {
+          getterCalls += 1;
+          throw new Error('getter ran');
+        },
+      });
+      expect(readActionJournalEntryRecord(input)).toEqual(refused);
+    }
+    expect(getterCalls).toBe(0);
+  });
+
+  it('refuses a Proxy with throwing traps on release-held journal entries', () => {
+    expectBaseAccepted();
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    const input = new Proxy(clone(held), {
+      get: trap,
+      getPrototypeOf: trap,
+      ownKeys: trap,
+      getOwnPropertyDescriptor: trap,
+    });
+    expect(readActionJournalEntryRecord(input)).toEqual(refused);
+  });
+
+  it('refuses an own __proto__ key and ignores constructor and prototype on release-held journal entries', () => {
+    expectBaseAccepted();
+    const ownProto = JSON.parse(`{"__proto__":{"polluted":true},${JSON.stringify(held).slice(1)}`) as unknown;
+    expect(readActionJournalEntryRecord(ownProto)).toEqual(refused);
+    Object.defineProperty(Object.prototype, 'prototype', { configurable: true, value: { polluted: true } });
+    let read: ReturnType<typeof readActionJournalEntryRecord> | undefined;
+    try {
+      read = readActionJournalEntryRecord(clone(held));
+    } finally {
+      delete (Object.prototype as { prototype?: unknown }).prototype;
+    }
+    expect(read?.ok).toBe(true);
+    if (read?.ok) {
+      expect(Object.hasOwn(read.record, 'constructor')).toBe(false);
+      expect(Object.hasOwn(read.record, 'prototype')).toBe(false);
+    }
   });
 });
 
