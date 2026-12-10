@@ -1,0 +1,335 @@
+/**
+ * The fix handover after a failed gate: failing files outside the owned paths
+ * and the paths the diff check refused are listed by name. Every store is
+ * in-memory; no runner, no subprocess, no network.
+ */
+
+import { types } from 'node:util';
+import { describe, expect, it } from 'vitest';
+
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
+import {
+  laneRunConductEntry,
+  laneRunIntentEntry,
+  laneRunResultEntry,
+} from '../../../domain/lane-run-step-facts.js';
+import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import {
+  nonPassingGatePredicatesOf,
+  parseStoredPredicateResult,
+} from '../RequestAttemptAcceptanceUseCase.use-case.js';
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+const NOW = '2026-10-27T10:00:00.000Z';
+const LATER = '2026-10-27T10:01:00.000Z';
+const HEAD = 'a'.repeat(40);
+const PROSE = '# Task\n\nFix the acceptance problem.\n';
+const UNOWNED_HEADING = '## Unowned failing files (do not edit)';
+const DIFF_HEADING = '## Diff-check offending paths';
+
+function manifestJson(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    workOrderId: 'wo-example-1',
+    projectId: 'project-example-1',
+    taskId: 'task-example-1',
+    laneId: 'lane-example-1',
+    repository: 'example/repo',
+    baseCommit: HEAD,
+    policyRevision: 'policy-example-1',
+    modelAssignment: { model: 'model-example-1', variant: 'default', fallbackModel: 'fallback-model', seatTool: 'opencode' },
+    independentReviewer: 'review-model-1',
+    ownedPaths: ['packages/example/src'],
+    allowedPathPrefixes: ['packages/example/src'],
+    permissions: ['filesystem:worktree'],
+    acceptanceChecks: ['check-1'],
+    acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] },
+    stepLimit: 100,
+    timeLimitSeconds: 2700,
+    resourceBounds: { cpu: '2' },
+    expectedArtifacts: [],
+    ownerDecisionReferences: [],
+    prNotes: { hardToUndo: 'undo', assumptions: 'assume', challengeThis: 'challenge' },
+    ...overrides,
+  });
+}
+
+function priorAttempt(manifest: string): AttemptRecord {
+  return {
+    id: 'attempt-example-1',
+    workOrderId: 'wo-example-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/tmp/opencode/wo-example-1/wt-example-1',
+    baseCommit: HEAD,
+    state: 'collected',
+    outcome: null,
+    revision: 0,
+    briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + manifest),
+    briefPackagePath: '.lane/brief-package',
+    sessionId: null,
+    completionReceipt: {
+      attemptId: 'attempt-example-1',
+      sessionId: 'session-example-1',
+      endedAtIso: LATER,
+      authoritative: true,
+      exitStatus: 0,
+      stoppedByRequest: false,
+    },
+    artifacts: { headCommit: HEAD, commitsSinceBase: [HEAD], collectedArtifactPaths: [], notes: 'present' },
+    runner: {
+      kind: 'opencode',
+      remotePort: 4166,
+      host: 'lane-alias-example',
+      hostName: 'lane-host-example',
+      agent: null,
+      model: null,
+      variant: null,
+    },
+    seatPlan: {
+      version: 1,
+      'first-pass': [{ id: 'fp-1', model: 'model-example-1', tool: 'opencode' }],
+      fix: [{ id: 'fx-1', model: 'fix-model-1', tool: 'opencode' }],
+      review: [{ id: 'rev-1', model: 'review-model-1', tool: 'opencode' }],
+    },
+    seatSelection: {
+      role: 'first-pass',
+      seatIndex: 0,
+      seatId: 'fp-1',
+      model: 'model-example-1',
+      tool: 'opencode',
+      variant: null,
+      agent: null,
+    },
+    stopReason: 'none',
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  };
+}
+
+function gateEntry(index: number, record: Record<string, unknown>): ActionJournalEntryRecord {
+  return {
+    id: `attempt-example-1:accept:${HEAD}:${index}`,
+    attemptId: 'attempt-example-1',
+    workOrderId: 'wo-example-1',
+    action: 'accept',
+    baseCommit: HEAD,
+    recordedAtIso: NOW,
+    status: 'refused',
+    sessionId: null,
+    detail: JSON.stringify({ verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'gate output', ...record }),
+  };
+}
+
+const commandEntry = (index: number, failingFiles: unknown): ActionJournalEntryRecord =>
+  gateEntry(index, { predicate: `command ${index}`, kind: 'command', failingFiles });
+
+const diffEntry = (detail: unknown): ActionJournalEntryRecord =>
+  gateEntry(0, { predicate: 'diff-check', kind: 'diff-check', exitCode: null, detail });
+
+/** Runs one fix-round prepare after a failed gate and answers the placed brief text. */
+async function prepareAfterFailedGate(
+  entries: readonly ActionJournalEntryRecord[],
+  manifest: string = manifestJson(),
+): Promise<{ readonly reasonCode: string; readonly prose: string }> {
+  const runRepo = new LaneRunRepositoryAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+  const attemptRepo = new AttemptRepositoryAdapter();
+  const executionJournal = new ExecutionJournalAdapter();
+  const briefRequests: PrepareBriefPackageUseCaseRequest[] = [];
+  let ulid = 0;
+  const newUlid = (): string => '01JB00000000000000000000' + String(ulid++).padStart(2, '0');
+
+  const run = LaneRun.create({
+    version: 1,
+    runId: RUN_ID,
+    workOrderId: 'wo-example-1',
+    tier: 2,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: ['attempt-example-1'],
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'policy-example-1',
+  });
+  if (!run.success) {
+    throw new Error('fixture must be a valid run record');
+  }
+  await runRepo.create(run.value.toRecord());
+  await runRepo.acquireLease(RUN_ID, {
+    holderId: 'driver',
+    observedFence: 0,
+    leaseUntilIso: '2026-10-27T10:05:00.000Z',
+    nowIso: NOW,
+  });
+  await attemptRepo.saveAttempt(priorAttempt(manifest));
+  for (const entry of entries) {
+    await executionJournal.appendJournalEntry(entry);
+  }
+  const key = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: 0,
+    step: 'gate',
+    seatIndex: 0,
+    attemptOrdinal: null,
+    head12: HEAD.slice(0, 12),
+    retry: null,
+  });
+  if (!key.ok) {
+    throw new Error('fixture must build a gate key');
+  }
+  await runJournal.append(laneRunIntentEntry(newUlid(), RUN_ID, key.key, null, NOW));
+  await runJournal.append(laneRunResultEntry(newUlid(), RUN_ID, key.key, 'completed', 'gate-failed', NOW, null));
+  await runJournal.append(laneRunConductEntry(newUlid(), RUN_ID, 'fixing', NOW));
+
+  const deps = {
+    runRepo,
+    runJournal,
+    attemptRepo,
+    executionJournal,
+    isProxy: types.isProxy,
+    newUlid,
+    sameModelFamily: (left: string, right: string) => left === right,
+    artifactPort: {
+      readChangedPaths: async () => null,
+      readBriefManifest: async () => manifest,
+      readBriefFile: async () => PROSE,
+    },
+    workOrderRepo: { findWorkOrderById: async () => null },
+    reviewRequest: {
+      findReviewReceipt: async () => ({ outcome: 'not-found' }),
+      findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
+    },
+    prepareBrief: {
+      prepareBriefPackage: async (request: PrepareBriefPackageUseCaseRequest) => {
+        briefRequests.push(request);
+        return {
+          outcome: 'prepared',
+          prepared: {
+            attemptId: request.attemptId ?? '',
+            briefDigest: 'c'.repeat(64),
+            prosePath: '.lane/brief.md',
+            manifestPath: '.lane/brief-manifest.json',
+            selectedKnowledgeVersions: [],
+          },
+        };
+      },
+    },
+    prepareFixAttempt: {
+      prepareFixAttempt: async (request: { fixAttemptId: string }) => {
+        const attempt: AttemptRecord = {
+          ...priorAttempt(manifest),
+          id: request.fixAttemptId,
+          kind: 'fix',
+          fixNumber: 1,
+          priorAttemptId: 'attempt-example-1',
+          state: 'intent-recorded',
+          completionReceipt: null,
+          artifacts: null,
+        };
+        await attemptRepo.saveAttempt(attempt);
+        return { outcome: 'prepared', attempt };
+      },
+    },
+  } as unknown as AdvanceLaneRunDependencies;
+
+  const result = await new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+    runId: RUN_ID,
+    lease: { holderId: 'driver', fence: 1 },
+    halted: false,
+    nowIso: LATER,
+  });
+  return {
+    reasonCode: (result.outcome === 'acted' ? result.reasonCode : result.outcome) ?? 'none',
+    prose: briefRequests[0]?.proseMarkdown ?? '',
+  };
+}
+
+/** The lines of the fenced list under one heading. */
+function listUnder(prose: string, heading: string): string[] {
+  const from = prose.indexOf(heading);
+  if (from === -1) {
+    return [];
+  }
+  const open = prose.indexOf('```\n', from) + 4;
+  return prose.slice(open, prose.indexOf('\n```', open)).split('\n');
+}
+
+describe('nonPassingGatePredicatesOf', () => {
+  it('keeps failing files and the diff-check detail, and drops a command detail', () => {
+    const entries = [diffEntry('1 finding(s): a.ts protected-path'), commandEntry(1, ['x/a.test.ts']), commandEntry(2, [])];
+    expect(nonPassingGatePredicatesOf(entries, 'attempt-example-1', HEAD)).toEqual([
+      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: null, detail: '1 finding(s): a.ts protected-path' },
+      { name: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, failingFiles: ['x/a.test.ts'] },
+      { name: 'command 2', kind: 'command', verdict: 'fail', exitCode: 1 },
+    ]);
+  });
+
+  it('ignores malformed failingFiles and diff-check detail without crashing', async () => {
+    const entries = [diffEntry(42), commandEntry(1, 'x/a.test.ts'), commandEntry(2, [7, null])];
+    expect(parseStoredPredicateResult(entries[0]!)).toBeNull();
+    expect(nonPassingGatePredicatesOf(entries, 'attempt-example-1', HEAD)).toEqual([
+      { name: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1 },
+      { name: 'command 2', kind: 'command', verdict: 'fail', exitCode: 1 },
+    ]);
+    const { reasonCode, prose } = await prepareAfterFailedGate([diffEntry('no parseable list'), commandEntry(1, {})]);
+    expect(reasonCode).toBe('prepared');
+    expect(prose).toContain('[gate] diff-check — fail, exit none');
+    expect(prose).not.toContain(UNOWNED_HEADING);
+    expect(prose).not.toContain(DIFF_HEADING);
+  });
+});
+
+describe('fix handover after a failed gate', () => {
+  it('lists only the failing files outside the owned paths, each once', async () => {
+    const { reasonCode, prose } = await prepareAfterFailedGate([
+      commandEntry(0, ['packages/example/src/own.test.ts', 'packages/other/src/a.test.ts']),
+      commandEntry(1, ['packages/other/src/a.test.ts', 'packages/example/src-extra/b.test.ts']),
+    ]);
+    expect(reasonCode).toBe('prepared');
+    expect(listUnder(prose, UNOWNED_HEADING)).toEqual([
+      'packages/other/src/a.test.ts',
+      'packages/example/src-extra/b.test.ts',
+    ]);
+  });
+
+  it('treats failingFiles as unowned when manifest ownedPaths is empty or not a list', async () => {
+    for (const ownedPaths of [[], 'packages/example/src', ['packages/example/src', 7]]) {
+      const { prose } = await prepareAfterFailedGate(
+        [commandEntry(0, ['packages/example/src/own.test.ts'])],
+        manifestJson({ ownedPaths }),
+      );
+      expect(listUnder(prose, UNOWNED_HEADING)).toEqual(['packages/example/src/own.test.ts']);
+    }
+  });
+
+  it('names the diff-check offending paths in the next handover', async () => {
+    const { reasonCode, prose } = await prepareAfterFailedGate([
+      diffEntry('2 finding(s): package.json protected-path; docs/x.md:4 outside-allowed-paths'),
+    ]);
+    expect(reasonCode).toBe('prepared');
+    expect(listUnder(prose, DIFF_HEADING)).toEqual(['package.json', 'docs/x.md']);
+    expect(prose).toContain('[gate] diff-check — fail, exit none');
+  });
+
+  it('drops an unrenderable diff-check path and still prepares', async () => {
+    const { reasonCode, prose } = await prepareAfterFailedGate([
+      diffEntry('3 finding(s): dir with space/a.ts protected-path; ../up.ts protected-path; ok.ts protected-path'),
+    ]);
+    expect(reasonCode).toBe('prepared');
+    expect(listUnder(prose, DIFF_HEADING)).toEqual(['ok.ts']);
+  });
+});

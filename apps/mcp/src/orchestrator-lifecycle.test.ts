@@ -1,5 +1,7 @@
 // Orchestrator lifecycle tests (O4-1): argv parsing, registration body,
-// heartbeat cadence and overlap guard, and idempotent retirement. The client
+// heartbeat cadence and overlap guard, idempotent retirement, bounded
+// registration backoff, re-registration after an unknown-session heartbeat,
+// and timer cleanup on stop. The client
 // is a fake; no network and no environment variable is read anywhere here.
 import { hostname } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -366,8 +368,8 @@ describe("createOrchestratorLifecycle", () => {
     ).toHaveLength(1);
   });
 
-  it("marks the session inactive when heartbeat is not-found, not-owner or refused", async () => {
-    for (const code of ["NOT_FOUND", "FORBIDDEN", "REFUSED"]) {
+  it("marks the session inactive when heartbeat is not-owner or refused", async () => {
+    for (const code of ["FORBIDDEN", "REFUSED"]) {
       const { lifecycle, calls } = makeLifecycle(
         { heartbeat: errorEnvelope(code) },
         { orchestratorId: "mcp-gone" },
@@ -500,9 +502,8 @@ describe("createOrchestratorLifecycle", () => {
         status: "failed",
         reason: "unexpected registration response",
       });
-      await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
-      expect(calls).toHaveLength(1);
       await lifecycle.stop();
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
       expect(calls).toHaveLength(1);
     }
   });
@@ -514,6 +515,274 @@ describe("createOrchestratorLifecycle", () => {
     );
     await lifecycle.start();
     await expect(lifecycle.stop()).resolves.toBeUndefined();
+  });
+});
+
+describe("orchestrator lifecycle registration recovery", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function registerCalls(calls: FakeCall[]): FakeCall[] {
+    return calls.filter((call) => call.path === REGISTER_PATH);
+  }
+
+  function lifecycleWith(
+    routes: Parameters<typeof defaultRoutes>[0],
+    extra?: { randomFn?: () => number },
+  ): { lifecycle: OrchestratorLifecycle; calls: FakeCall[] } {
+    const fake = fakeClient(defaultRoutes(routes));
+    const lifecycle = createOrchestratorLifecycle({
+      client: fake.client,
+      config: baseConfig,
+      orchestratorId: "mcp-recover",
+      ...(extra?.randomFn ? { randomFn: extra.randomFn } : {}),
+    });
+    return { lifecycle, calls: fake.calls };
+  }
+
+  it("re-registers after heartbeat receives NOT_FOUND", async () => {
+    let heartbeats = 0;
+    const { lifecycle, calls } = lifecycleWith({
+      heartbeat: () => {
+        heartbeats += 1;
+        return heartbeats === 1 ? errorEnvelope("NOT_FOUND") : envelope({ outcome: "renewed" });
+      },
+    });
+    await lifecycle.start();
+    expect(lifecycle.status()).toBe("registered");
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    // The session was re-registered at once and heartbeats continue.
+    expect(registerCalls(calls)).toHaveLength(2);
+    expect(lifecycle.status()).toBe("registered");
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(heartbeats).toBe(2);
+    await lifecycle.stop();
+    expect(calls.filter((call) => call.path.endsWith("/retire"))).toHaveLength(1);
+  });
+
+  it("retries failed initial registration with growing delays up to the cap", async () => {
+    const { lifecycle, calls } = lifecycleWith(
+      { register: errorEnvelope("transport-error") },
+      { randomFn: () => 1 },
+    );
+    const result = await lifecycle.start();
+    expect(result.status).toBe("failed");
+    expect(lifecycle.status()).toBe("retrying");
+    const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000];
+    let expected = 1;
+    for (const delay of delays) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(registerCalls(calls)).toHaveLength(expected);
+      await vi.advanceTimersByTimeAsync(1);
+      expected += 1;
+      expect(registerCalls(calls)).toHaveLength(expected);
+    }
+    await lifecycle.stop();
+  });
+
+  it("applies jitter between half and the full delay", async () => {
+    const { lifecycle, calls } = lifecycleWith(
+      { register: errorEnvelope("timeout") },
+      { randomFn: () => 0 },
+    );
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(registerCalls(calls)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(registerCalls(calls)).toHaveLength(2);
+    await lifecycle.stop();
+  });
+
+  it("starts heartbeating once a retried registration succeeds", async () => {
+    let attempts = 0;
+    const { lifecycle, calls } = lifecycleWith(
+      {
+        register: () => {
+          attempts += 1;
+          return attempts < 3 ? errorEnvelope("transport-error") : envelope({ outcome: "registered" });
+        },
+      },
+      { randomFn: () => 1 },
+    );
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(1_000 + 2_000);
+    expect(lifecycle.status()).toBe("registered");
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(calls.filter((call) => call.path.endsWith("/heartbeat"))).toHaveLength(1);
+    await lifecycle.stop();
+  });
+
+  it("stops retrying on FORBIDDEN and exposes forbidden status", async () => {
+    let attempts = 0;
+    const { lifecycle, calls } = lifecycleWith(
+      {
+        register: () => {
+          attempts += 1;
+          return attempts === 1 ? errorEnvelope("transport-error") : errorEnvelope("FORBIDDEN");
+        },
+      },
+      { randomFn: () => 1 },
+    );
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(lifecycle.status()).toBe("forbidden");
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 5);
+    expect(registerCalls(calls)).toHaveLength(2);
+    await lifecycle.stop();
+    expect(lifecycle.status()).toBe("forbidden");
+    expect(calls.filter((call) => call.path.endsWith("/retire"))).toHaveLength(0);
+  });
+
+  it("stops heartbeating and retrying when a heartbeat is forbidden", async () => {
+    const { lifecycle, calls } = lifecycleWith({ heartbeat: errorEnvelope("FORBIDDEN") });
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 4);
+    expect(lifecycle.status()).toBe("forbidden");
+    expect(registerCalls(calls)).toHaveLength(1);
+    expect(calls.filter((call) => call.path.endsWith("/heartbeat"))).toHaveLength(1);
+  });
+
+  it("reports inactive status after not-configured and refused registration", async () => {
+    for (const code of ["not-configured", "REFUSED"]) {
+      const { lifecycle } = lifecycleWith({ register: errorEnvelope(code) });
+      expect(lifecycle.status()).toBe("idle");
+      await lifecycle.start();
+      expect(lifecycle.status()).toBe("inactive");
+    }
+  });
+
+  it("stop cancels all pending retry and heartbeat timers", async () => {
+    const retrying = lifecycleWith({ register: errorEnvelope("transport-error") });
+    await retrying.lifecycle.start();
+    await retrying.lifecycle.stop();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(registerCalls(retrying.calls)).toHaveLength(1);
+    expect(retrying.lifecycle.status()).toBe("retired");
+
+    const beating = lifecycleWith({});
+    await beating.lifecycle.start();
+    await beating.lifecycle.stop();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3);
+    expect(beating.calls.filter((call) => call.path.endsWith("/heartbeat"))).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retires a re-registration that settles after stop", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let registrations = 0;
+    const { lifecycle, calls } = lifecycleWith({
+      heartbeat: errorEnvelope("NOT_FOUND"),
+      register: (call) => {
+        registrations += 1;
+        const reply = envelope({
+          outcome: "registered",
+          session: { orchestratorId: (call.body as { orchestratorId: string }).orchestratorId },
+        });
+        return registrations === 1 ? reply : gate.then(() => reply);
+      },
+    });
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(registerCalls(calls)).toHaveLength(2);
+    let retiresWhenStopSettled = -1;
+    const stopped = lifecycle.stop().then(() => {
+      retiresWhenStopSettled = calls.filter((call) => call.path.endsWith("/retire")).length;
+    });
+    // stop() must still be waiting on the open registration.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retiresWhenStopSettled).toBe(-1);
+    release();
+    await stopped;
+    // stop() settles only after the late registration was retired.
+    expect(retiresWhenStopSettled).toBe(1);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 2);
+    expect(calls.filter((call) => call.path.endsWith("/heartbeat"))).toHaveLength(1);
+    expect(lifecycle.status()).toBe("retired");
+  });
+
+  it("never overlaps concurrent registrations", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let registrations = 0;
+    const fake = fakeClient(
+      defaultRoutes({
+        heartbeat: errorEnvelope("NOT_FOUND"),
+        register: () => {
+          registrations += 1;
+          if (registrations === 1) {
+            return errorEnvelope("transport-error");
+          }
+          return registrations === 2
+            ? envelope({ outcome: "registered" })
+            : gate.then(() => errorEnvelope("transport-error"));
+        },
+      }),
+    );
+    const handlers: Array<() => void> = [];
+    const lifecycle = createOrchestratorLifecycle({
+      client: fake.client,
+      config: baseConfig,
+      orchestratorId: "mcp-overlap",
+      randomFn: () => 1,
+      // Retry timers are captured and never cancelled, so a due handler can
+      // fire while a re-registration is still open.
+      setTimeoutFn: (handler) => {
+        handlers.push(handler);
+        return {};
+      },
+      clearTimeoutFn: () => undefined,
+    });
+    await lifecycle.start();
+    // The first retry registers the session.
+    handlers[0]?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registerCalls(fake.calls)).toHaveLength(2);
+    // Heartbeat NOT_FOUND starts a re-registration that is held open.
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(registerCalls(fake.calls)).toHaveLength(3);
+    // A stale retry timer coming due now must not post a second registration.
+    handlers[0]?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registerCalls(fake.calls)).toHaveLength(3);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    await lifecycle.stop();
+  });
+
+  it("shares one in-flight registration between a re-registration and a due retry", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let registrations = 0;
+    const { lifecycle, calls } = lifecycleWith({
+      heartbeat: errorEnvelope("NOT_FOUND"),
+      register: () => {
+        registrations += 1;
+        return registrations === 1
+          ? envelope({ outcome: "registered" })
+          : gate.then(() => envelope({ outcome: "registered" }));
+      },
+    });
+    await lifecycle.start();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    expect(registerCalls(calls)).toHaveLength(2);
+    // Another heartbeat tick while the re-registration is open sends nothing.
+    await lifecycle.heartbeatTick();
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3);
+    expect(registerCalls(calls)).toHaveLength(2);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    await lifecycle.stop();
   });
 });
 

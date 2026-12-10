@@ -485,6 +485,67 @@ describe("createFleetWebApiClient", () => {
     });
   });
 
+  describe("invalid baseUrl", () => {
+    async function expectInvalid(baseUrl?: string) {
+      requestedUrls = [];
+      const client = createFleetWebApiClient({
+        ...(baseUrl === undefined ? {} : { baseUrl }),
+        fetchImpl: stubFetch(() => Promise.resolve(jsonResponse(200, {}))),
+      });
+
+      const result = await client.fetchCoordinationView(WORK_ORDER_FIXTURE);
+
+      expect(requestedUrls).toEqual([]);
+      expect(result).toEqual({
+        source: "fixture-fallback",
+        status: null,
+        data: WORK_ORDER_FIXTURE,
+        fallbackReason: "api boundary URL is invalid",
+      });
+    }
+
+    it("falls back without requesting when baseUrl is malformed", async () => {
+      await expectInvalid("not-a-url");
+    });
+
+    it("falls back without requesting when baseUrl uses a non-http scheme", async () => {
+      await expectInvalid("ftp://localhost:3001");
+    });
+
+    it("falls back without requesting when baseUrl contains credentials", async () => {
+      const url = new URL(BASE_URL);
+      url.username = "user";
+      url.password = "pass";
+
+      await expectInvalid(url.href);
+    });
+
+    it("falls back without requesting when baseUrl contains a query, fragment, or path", async () => {
+      await expectInvalid(`${BASE_URL}?x=1`);
+      await expectInvalid(`${BASE_URL}#frag`);
+      await expectInvalid(`${BASE_URL}/prefix`);
+    });
+
+    it("falls back without requesting when FLEET_API_URL is invalid", async () => {
+      process.env.FLEET_API_URL = "not-a-url";
+
+      await expectInvalid();
+    });
+
+    it("does not fall back to NEXT_PUBLIC_FLEET_API_URL when FLEET_API_URL is invalid", async () => {
+      process.env.FLEET_API_URL = "not-a-url";
+      process.env.NEXT_PUBLIC_FLEET_API_URL = BASE_URL;
+
+      await expectInvalid();
+    });
+
+    it("falls back without requesting when NEXT_PUBLIC_FLEET_API_URL is invalid", async () => {
+      process.env.NEXT_PUBLIC_FLEET_API_URL = "ftp://localhost:3001";
+
+      await expectInvalid();
+    });
+  });
+
   describe("bearer token authentication", () => {
     let tempDir: string;
 

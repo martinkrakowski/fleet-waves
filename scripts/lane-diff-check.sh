@@ -108,7 +108,14 @@ self_dir=$(CDPATH= cd -P "$(dirname "$0")" 2>/dev/null && pwd) || exit 2
 RULE_FILE=${rules:-$self_dir/lane-diff-check.protected}
 [ -f "$RULE_FILE" ] || { echo "lane-diff-check: missing $RULE_FILE" >&2; exit 2; }
 
-ROOT_CI=''; ANY_CI=''; NM_EXEMPT_CI=''
+# The toolchain rules: exempt under dependency and build-output trees (mirrors BUILD_EXEMPT_PATTERNS in the TypeScript domain).
+is_toolchain_rule() {
+  case "$1" in
+    'vitest\.config\.*' | 'vitest\.workspace\.*' | 'vitest\.timeout\.ts' | 'vitest\.workers\.ts' | 'vitest\.global-tmp\.ts' | 'eslint\.config\.*' | '\.eslintrc*' | 'tsconfig[^/]*\.json' | '\.env*' | '\.nvmrc' | '\.node-version' | 'lefthook\.yml' | 'jest\.config\.*' | 'playwright\.config\.*' | 'vite\.config\.*') return 0 ;;
+    *) return 1 ;;
+  esac
+}
+ROOT_CI=''; ANY_CI=''; NM_EXEMPT_CI=''; BUILD_EXEMPT_CI=''
 CR=$(printf '\r')
 rules_n=0
 while IFS='	' read -r pat any _ci; do
@@ -131,6 +138,8 @@ while IFS='	' read -r pat any _ci; do
   esac
   if [ "$pat" = 'package\.json' ]; then
     NM_EXEMPT_CI="${NM_EXEMPT_CI:+$NM_EXEMPT_CI|}$a"
+  elif [ "$any" = 1 ] && is_toolchain_rule "$pat"; then
+    BUILD_EXEMPT_CI="${BUILD_EXEMPT_CI:+$BUILD_EXEMPT_CI|}$a"
   elif [ "$any" = 1 ]; then
     ANY_CI="${ANY_CI:+$ANY_CI|}$a"
   else
@@ -140,7 +149,7 @@ done < "$RULE_FILE"
 # Fail closed on a table that loaded too few rules, or a pattern grep cannot compile (exit 2 from
 # grep would otherwise read as "no match").
 [ "$rules_n" -ge 40 ] || { echo "lane-diff-check: $RULE_FILE has $rules_n rules (expected at least 40)" >&2; exit 2; }
-for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI"; do
+for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI" "$BUILD_EXEMPT_CI"; do
   [ -n "$re" ] || continue
   printf 'x\n' | grep -Eiq -- "$re"
   [ "$?" -ne 2 ] || { echo "lane-diff-check: a rule in $RULE_FILE is not a valid pattern" >&2; exit 2; }
@@ -396,6 +405,14 @@ if [ -n "$NM_EXEMPT_CI" ]; then
   # The package-manifest rule is exempt under node_modules/: drop matches whose path is there.
   rule_lines "$NM_EXEMPT_CI"
   grep -aEiv '^[0-9]+:(.*/)?node_modules/' "$T/rule-matches" > "$T/rule-kept"
+  rc=$?
+  [ "$rc" -le 1 ] || { echo "lane-diff-check: a protected rule could not be applied" >&2; exit 2; }
+  cut -d: -f1 "$T/rule-kept" >> "$T/protected-hit-lines" || { echo "lane-diff-check: the protected hits could not be merged" >&2; exit 2; }
+fi
+if [ -n "$BUILD_EXEMPT_CI" ]; then
+  # The toolchain rules are exempt under dependency and build-output trees: drop matches there.
+  rule_lines "$BUILD_EXEMPT_CI"
+  grep -aEiv '^[0-9]+:(.*/)?(node_modules|dist|\.next|\.nitro|\.turbo|\.output|coverage)/' "$T/rule-matches" > "$T/rule-kept"
   rc=$?
   [ "$rc" -le 1 ] || { echo "lane-diff-check: a protected rule could not be applied" >&2; exit 2; }
   cut -d: -f1 "$T/rule-kept" >> "$T/protected-hit-lines" || { echo "lane-diff-check: the protected hits could not be merged" >&2; exit 2; }

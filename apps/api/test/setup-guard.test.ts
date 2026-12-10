@@ -10,11 +10,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
-import { createApp, eventHandler, toNodeListener } from "h3";
+import { createApp, createRouter, eventHandler, toNodeListener } from "h3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import setupGuardMiddleware from "../server/middleware/00.setup-guard.js";
 import securityMiddleware from "../server/middleware/security.js";
+import { routeParam } from "../server/wiring/http-input.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import {
   MAX_SETUP_BODY_BYTES,
@@ -329,6 +330,33 @@ describe("API setup guard", () => {
       const response = await request("/setup%2fstate");
       expect(response.status).toBe(400);
       expect(response.body).toEqual({ error: "Bad Request: invalid path" });
+    });
+
+    it("lets an encoded-slash /v1 id reach the handler in normal mode while /setup%2f stays refused", async () => {
+      const app = createApp();
+      app.use(setupGuardMiddleware);
+      const router = createRouter();
+      router.post(
+        "/v1/attempts/:id/stop",
+        eventHandler((event) => ({ id: routeParam(event, "id") })),
+      );
+      app.use(router.handler);
+      app.use(eventHandler(() => ({ ok: true })));
+      const guarded = createServer(toNodeListener(app));
+      await new Promise<void>((resolve) => guarded.listen(0, "127.0.0.1", () => resolve()));
+      try {
+        const port = (guarded.address() as { port: number }).port;
+        const stop = await fetch(`http://127.0.0.1:${port}/v1/attempts/team%2Falpha/stop`, { method: "POST" });
+        expect(stop.status).toBe(200);
+        expect(await stop.json()).toEqual({ id: "team/alpha" });
+        const refused = await fetch(`http://127.0.0.1:${port}/setup%2fstate`);
+        expect(refused.status).toBe(400);
+        expect(await refused.json()).toEqual({ error: "Bad Request: invalid path" });
+        const upper = await fetch(`http://127.0.0.1:${port}/SETUP%2Fstate`);
+        expect(upper.status).toBe(400);
+      } finally {
+        await new Promise<void>((resolve) => guarded.close(() => resolve()));
+      }
     });
 
     it("404s every non-/setup path in setup mode, even when unconfigured", async () => {

@@ -319,14 +319,39 @@ describe('global rules', () => {
     });
   });
 
-  it('G4f: a graceful stop waits a parked started prepared attempt', () => {
+  it('G4f: a parked graceful stop reconciles a started prepared attempt, then enters stopped once ended', () => {
     const rec = record({ parked: PARKED_UNCONFIRMED, parkCount: 1 });
     const facts = baseFacts({
       state: 'parked',
       stopMode: 'graceful',
       attempt: attemptFact({ phase: 'prepared' }),
     });
+    expect(decide(rec, facts)).toEqual({
+      kind: 'reconcile', step: 'dispatch', key: `${RUN_ID}/r0/reconcile/0`,
+    });
+    const ended = { ...facts, attempt: attemptFact({ phase: 'ended' }) };
+    assertDecision(ended, rec, decide(rec, ended), { kind: 'enter', to: 'stopped' });
+  });
+
+  it('G4b: a halted parked run with a graceful stop and started prepared attempt waits parked', () => {
+    const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
+    const facts = baseFacts({
+      state: 'parked',
+      halted: true,
+      stopMode: 'graceful',
+      attempt: attemptFact({ phase: 'prepared' }),
+    });
     expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+  });
+
+  it('G4j: a parked graceful stop with exhausted stopsIssued waits stop-unconfirmed (synthetic stopsIssued: 10)', () => {
+    const rec = record({ parked: PARKED_UNCONFIRMED, parkCount: 1 });
+    const facts = baseFacts({
+      state: 'parked',
+      stopMode: 'graceful',
+      attempt: attemptFact({ phase: 'prepared', stopsIssued: 10 }),
+    });
+    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'stop-unconfirmed' });
   });
 
   it('G4g: a graceful stop parks a started prepared attempt as ambiguous dispatch', () => {
@@ -419,6 +444,8 @@ describe('global rules', () => {
     expect(decide(rec, running)).toEqual({ kind: 'wait', reason: 'parked' });
     const blocked = baseFacts({ state: 'parked', stopMode: 'graceful', attempt: attemptFact({ phase: 'blocked' }) });
     expect(decide(rec, blocked)).toEqual({ kind: 'wait', reason: 'parked' });
+    const dispatching = baseFacts({ state: 'parked', stopMode: 'graceful', attempt: attemptFact({ phase: 'dispatching' }) });
+    expect(decide(rec, dispatching)).toEqual({ kind: 'wait', reason: 'parked' });
   });
 
   it('GD3: a live graceful-stop attempt outside the drain waits on the drain', () => {
@@ -2743,12 +2770,16 @@ describe('cancel and modes (plan §3.9.1)', () => {
     });
   });
 
-  it('the same graceful prepared attempt waits while parked', () => {
+  it('the same graceful prepared attempt reconciles while parked, then enters stopped once ended', () => {
     const rec = record({ parked: PARKED_UNCONFIRMED, parkCount: 1 });
     const facts = baseFacts({
       state: 'parked', stopMode: 'graceful', attempt: attemptFact({ phase: 'prepared' }),
     });
-    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+    expect(decide(rec, facts)).toEqual({
+      kind: 'reconcile', step: 'dispatch', key: `${RUN_ID}/r0/reconcile/0`,
+    });
+    const ended = { ...facts, attempt: attemptFact({ phase: 'ended' }) };
+    assertDecision(ended, rec, decide(rec, ended), { kind: 'enter', to: 'stopped' });
   });
 
   it('force with a started prepared attempt reconciles, never acts stop, in parked too', () => {

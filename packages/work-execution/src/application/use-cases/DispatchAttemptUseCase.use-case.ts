@@ -1009,19 +1009,26 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return dispatchingConflict;
     }
 
-    const startResult = await runner.startSession({
-      attemptId: request.attemptId,
-      worktreePath: request.worktreePath,
-      briefPackagePath: request.briefPackagePath,
-      baseCommit: request.baseCommit,
-      stepLimit: request.stepLimit,
-      timeLimitSeconds: request.timeLimitSeconds,
-      requiredCapabilities,
-      model: effectiveModel,
-      agent: effectiveAgent,
-      variant: effectiveVariant,
-      seatOverride: request.seatOverride,
-    });
+    let startResult: Awaited<ReturnType<ExecutionRunnerPort['startSession']>>;
+    try {
+      startResult = await runner.startSession({
+        attemptId: request.attemptId,
+        worktreePath: request.worktreePath,
+        briefPackagePath: request.briefPackagePath,
+        baseCommit: request.baseCommit,
+        stepLimit: request.stepLimit,
+        timeLimitSeconds: request.timeLimitSeconds,
+        requiredCapabilities,
+        model: effectiveModel,
+        agent: effectiveAgent,
+        variant: effectiveVariant,
+        seatOverride: request.seatOverride,
+      });
+    } catch (error) {
+      // A thrown start has an unknown outcome: a session may exist.
+      const reason = `Runner startSession threw: ${error instanceof Error ? error.message : String(error)}`;
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, reason);
+    }
 
     if (startResult.outcome === 'started') {
       const runnerValue = startResult.runner
@@ -1037,16 +1044,23 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       };
       // The started session must never be lost: journal the completed start
       // BEFORE the running save so a conflict or crash still records the id.
-      const completedEntry = await appendJournalEntry(this.deps.journal, {
-        attemptId: request.attemptId,
-        workOrderId: request.workOrderId,
-        action: 'dispatch',
-        baseCommit: request.baseCommit,
-        recordedAtIso: nowIso,
-        status: 'completed',
-        sessionId: startResult.sessionId,
-        detail: `Session started: ${startResult.sessionId}`,
-      });
+      // If that journal write fails, the running save still proceeds, so the
+      // attempt record carries the id.
+      let completedEntry: ActionJournalEntryRecord | null = null;
+      try {
+        completedEntry = await appendJournalEntry(this.deps.journal, {
+          attemptId: request.attemptId,
+          workOrderId: request.workOrderId,
+          action: 'dispatch',
+          baseCommit: request.baseCommit,
+          recordedAtIso: nowIso,
+          status: 'completed',
+          sessionId: startResult.sessionId,
+          detail: `Session started: ${startResult.sessionId}`,
+        });
+      } catch {
+        completedEntry = null;
+      }
       const runningSave = await this.saveRunningOrConflict(
         runningAttempt,
         startResult.sessionId,
@@ -1058,7 +1072,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       if (runningSave.kind === 'conflict') {
         return runningSave.result;
       }
-      if (this.deps.observation) {
+      if (this.deps.observation && completedEntry !== null) {
         // A delivery gap is preserved and visible; it never fails the lane.
         await this.deps.observation.publishExecutionObservation({
           entry: completedEntry,
@@ -1069,35 +1083,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     }
 
     if (startResult.outcome === 'unknown') {
-      // Unknown keeps the reservation; reconciliation decides before retry.
-      const reconcilingAttempt: AttemptRecord = {
-        ...dispatchingAttempt,
-        revision: nextAttemptRevision(dispatchingAttempt),
-        state: 'reconciling',
-        updatedAtIso: nowIso,
-      };
-      // Journal the uncertain start first: a session may exist on the runner,
-      // and the evidence must survive a conflicting save. UN2: an unknown
-      // start is `uncertain`, not `ambiguous` — the runner call was made and
-      // its outcome is unknown, so the step is never retried blindly.
-      // (UN2) The unknown start result carries no session id, so `sessionId`
-      // stays null; reconciliation adopts the id when the worktree is seen
-      // running.
-      await appendJournalEntry(this.deps.journal, {
-        attemptId: request.attemptId,
-        workOrderId: request.workOrderId,
-        action: 'dispatch',
-        baseCommit: request.baseCommit,
-        recordedAtIso: nowIso,
-        status: 'uncertain',
-        sessionId: null,
-        detail: startResult.reason,
-      });
-      const reconcilingConflict = await this.saveAttemptOrConflict(reconcilingAttempt, true);
-      if (reconcilingConflict) {
-        return reconcilingConflict;
-      }
-      return { outcome: 'unknown', attempt: reconcilingAttempt, reason: startResult.reason };
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, startResult.reason);
     }
 
     if (startResult.outcome === 'blocked') {
@@ -1180,6 +1166,51 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     return startResult.outcome === 'runner-unavailable'
       ? { outcome: 'runner-unavailable', reason: startResult.reason }
       : { outcome: 'refused', reason: startResult.reason };
+  }
+
+  /**
+   * An unknown start keeps the reservation and enters `reconciling`, but only
+   * once the `uncertain` entry is written: reconciliation relies on that entry
+   * to keep a session-less `reconciling` attempt. Without it the stored record
+   * stays `dispatching`.
+   */
+  private async enterReconcilingAfterUnknownStart(
+    request: DispatchAttemptRequest,
+    dispatchingAttempt: AttemptRecord,
+    nowIso: string,
+    reason: string,
+  ): Promise<DispatchAttemptResult> {
+    const reconcilingAttempt: AttemptRecord = {
+      ...dispatchingAttempt,
+      revision: nextAttemptRevision(dispatchingAttempt),
+      state: 'reconciling',
+      updatedAtIso: nowIso,
+    };
+    // Journal the uncertain start first: a session may exist on the runner,
+    // and the evidence must survive a conflicting save. UN2: an unknown
+    // start is `uncertain`, not `ambiguous` — the runner call was made and
+    // its outcome is unknown, so the step is never retried blindly.
+    // (UN2) An unknown start carries no session id, so `sessionId` stays
+    // null; reconciliation adopts the id when the worktree is seen running.
+    try {
+      await appendJournalEntry(this.deps!.journal, {
+        attemptId: request.attemptId,
+        workOrderId: request.workOrderId,
+        action: 'dispatch',
+        baseCommit: request.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'uncertain',
+        sessionId: null,
+        detail: reason,
+      });
+    } catch {
+      return { outcome: 'unknown', attempt: dispatchingAttempt, reason };
+    }
+    const reconcilingConflict = await this.saveAttemptOrConflict(reconcilingAttempt, true);
+    if (reconcilingConflict) {
+      return reconcilingConflict;
+    }
+    return { outcome: 'unknown', attempt: reconcilingAttempt, reason };
   }
 
   /**

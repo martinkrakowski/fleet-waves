@@ -72,7 +72,8 @@ export interface RunDaemonTickResult {
    * `invalid-tick-id`, `invalid-budget`, `invalid-repositories`,
    * `invalid-repository`, `duplicate-repository`, `invalid-job-filter`,
    * `invalid-interval`, `invalid-settle`, `invalid-deadline`, `forge-probe-missing`, `invalid-clock`, `status-unreadable`,
-   * `status-write-failed`, or `tick-failed` (the last-resort guard).
+   * `status-write-failed`, `tick-timed-out` (the tick outlived its outer
+   * deadline), or `tick-failed` (the last-resort guard).
    */
   readonly reasonCode?: string;
 }
