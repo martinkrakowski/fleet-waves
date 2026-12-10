@@ -9,7 +9,7 @@ import { readJournalPullRequestRef } from '../execution-records.js';
 import type { ActionJournalEntryRecord } from '../execution-records.js';
 import { describeRejectedValue } from '../value-objects/AttemptState.vo.js';
 
-const ACTIONS: readonly unknown[] = ['dispatch', 'reconcile', 'stop', 'collect', 'forge', 'accept'];
+const ACTIONS: readonly unknown[] = ['dispatch', 'reconcile', 'stop', 'collect', 'forge', 'accept', 'release-held'];
 const STATUSES: readonly unknown[] = ['intent-recorded', 'completed', 'ambiguous', 'uncertain', 'refused'];
 
 export class ActionJournalEntry {
