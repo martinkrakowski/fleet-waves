@@ -1015,6 +1015,8 @@ async function gateFlow(options: {
   readonly pendingGateIntent?: boolean;
   /** `unwired` leaves the gate receipts and review assessment absent, so no receipt is ever read or written. */
   readonly receipts?: 'unwired';
+  /** Installs the rerun port without the caching wrapper, so the raw answer reaches the code under test. */
+  readonly rawAnswer?: boolean;
 } = {}): Promise<GateFlow> {
   const harness = await makeHarness(runRecord(), [collectedAttempt()]);
   await appendResult(harness, collectKey(), 'completed', 'collected', NOW);
@@ -1085,6 +1087,15 @@ async function gateFlow(options: {
     isProxy: types.isProxy,
     ...(options.rerun === 'absent'
       ? {}
+      : options.rawAnswer === true && typeof options.rerun === 'function'
+      ? {
+          targetedGateRerun: {
+            targetedGateRerun: async (request: TargetedGateRerunRequest) => {
+              reruns.push(request);
+              return answer(request);
+            },
+          } satisfies TargetedGateRerunPort,
+        }
       : {
           targetedGateRerun: {
             targetedGateRerun: async (request: TargetedGateRerunRequest) => {
@@ -1319,6 +1330,54 @@ describe('AdvanceLaneRunUseCase targeted gate rerun for unrelated test failures 
       },
     });
     expect(await advance(thrown.harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'gate-unknown' });
+  });
+
+  it('journals gate-unknown when the rerun answer is null, a primitive or an array', async () => {
+    for (const bad of [null, undefined, 'passed', 7, []]) {
+      const { harness } = await gateFlow({ rerun: async () => bad as never, rawAnswer: true });
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'gate',
+        key: gateKey(HEAD12_A),
+        result: 'ambiguous',
+        reasonCode: 'gate-unknown',
+      });
+    }
+  });
+
+  it('journals gate-unknown when the rerun answer breaks the port contract shape', async () => {
+    for (const bad of [{}, { verdict: 'bogus' }, { verdict: 'passed' }, { verdict: 'passed', results: 'x' }, { verdict: 'failed', results: 7 }]) {
+      const { harness } = await gateFlow({ rerun: async () => bad as never, rawAnswer: true });
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'gate',
+        key: gateKey(HEAD12_A),
+        result: 'ambiguous',
+        reasonCode: 'gate-unknown',
+      });
+    }
+  });
+
+  it('journals gate-unknown when the rerun answer is a Proxy that throws on a later read', async () => {
+    const hostile = new Proxy(
+      { verdict: 'failed' },
+      {
+        get(target, property) {
+          if (property === 'results') {
+            throw new Error('hostile later read');
+          }
+          return Reflect.get(target, property);
+        },
+      },
+    );
+    const { harness } = await gateFlow({ rerun: async () => hostile as never });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(HEAD12_A),
+      result: 'ambiguous',
+      reasonCode: 'gate-unknown',
+    });
   });
 
   it('resumes skipped commands after targeted rerun passes and refuses to pass if a resumed command fails', async () => {
