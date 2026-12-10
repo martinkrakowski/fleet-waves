@@ -5,7 +5,11 @@ import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckR
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
+import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
+import type { IsProxy } from '@fleet/shared';
+import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
+import { isOwnedPath } from '../../../domain/park-class.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -527,6 +531,12 @@ export async function runGateBody(ctx: AdvanceStepContext,
       return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
     }
   }
+  if (verdict.verdict === 'failed' && infra !== null && infra.ok && !infra.infrastructureFailure) {
+    const targeted = await runTargetedRerun(ctx, record, latest, decision, request, gathered, key, verdict.results ?? []);
+    if (targeted !== null) {
+      return targeted;
+    }
+  }
   if (verdict.verdict === 'passed') {
     const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed');
     if (resultRefusal !== null) {
@@ -590,6 +600,193 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+/**
+ * GT2b: the targeted rerun of a failed gate whose failing test files are all
+ * outside the owned paths (or actively quarantined per GT3). Returns `null`
+ * whenever the gate is not provably unrelated, so today's `gate-failed` path
+ * runs unchanged. One rerun per gate key: the port answers a second call with
+ * the first stored outcome, so a reconcile never re-runs the commands.
+ */
+async function runTargetedRerun(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  decision: Extract<LaneRunDecision, { kind: 'act' | 'reconcile' }>,
+  request: AdvanceLaneRunRequest,
+  gathered: GatheredLaneRunFacts,
+  key: string,
+  results: readonly GatePredicateResult[],
+): Promise<AdvanceLaneRunResult | null> {
+  const rerun = ctx.deps.targetedGateRerun;
+  if (rerun === undefined || latest.artifacts === null) {
+    return null;
+  }
+  const plan = await unrelatedRerunPlan(ctx, record, request, results);
+  if (plan === null) {
+    return null;
+  }
+  const unknown = async (): Promise<AdvanceLaneRunResult> => {
+    const unknownRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+    if (unknownRefusal !== null) {
+      return refusedResult(unknownRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+  };
+  let answer: TargetedGateRerunResult;
+  try {
+    answer = await rerun.targetedGateRerun({
+      attemptId: latest.id,
+      candidateHeadSha: latest.artifacts.headCommit,
+      gateKey: key,
+      failingFiles: plan.failingFiles,
+      skippedCommands: plan.skipped,
+    });
+  } catch {
+    return unknown();
+  }
+  const rerunResults = answer.verdict === 'unknown' ? null : answer.results;
+  const wellFormed = rerunResults !== undefined && rerunResults !== null && isWellFormedRerunResults(rerunResults, results);
+  if (answer.verdict === 'unknown') {
+    return unknown();
+  }
+  if (answer.verdict === 'passed' && wellFormed && rerunResults.every((result) => result.verdict === 'pass')) {
+    const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults);
+    if (!recorded) {
+      return unknown();
+    }
+    const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', 'passed-after-targeted-rerun');
+    if (passedRefusal !== null) {
+      return refusedResult(passedRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-passed' };
+  }
+  if (wellFormed && rerunResults.some((result) => result.verdict === 'unknown')) {
+    return unknown();
+  }
+  if (wellFormed && !allFailuresUnrelated(request, rerunResults, plan.owned, ctx.deps.isProxy)) {
+    return null;
+  }
+  const failedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+  if (failedRefusal !== null) {
+    return refusedResult(failedRefusal);
+  }
+  return performPark(ctx, record, 'gate-unrelated', null, gathered.facts.state, request);
+}
+
+/**
+ * GT2b: the failing files and skipped commands to hand the targeted rerun, or
+ * `null` when the gate is not provably unrelated: no owned paths readable, a
+ * failing predicate that is not a command or names no (or truncated) files, or
+ * an owned failing file that is not actively quarantined.
+ */
+async function unrelatedRerunPlan(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  request: AdvanceLaneRunRequest,
+  results: readonly GatePredicateResult[],
+): Promise<{ readonly failingFiles: readonly string[]; readonly skipped: readonly GatePredicateResult[]; readonly owned: readonly string[] } | null> {
+  const workOrderRepo = ctx.deps.workOrderRepo;
+  if (workOrderRepo === undefined || !isWellFormedRerunResults(results, results)) {
+    return null;
+  }
+  let owned: unknown;
+  try {
+    owned = (await workOrderRepo.findWorkOrderById(record.workOrderId))?.ownedPaths;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(owned) || owned.length === 0 || !owned.every((path) => typeof path === 'string' && path.length > 0)) {
+    return null;
+  }
+  const failing = results.filter((result) => result.verdict === 'fail');
+  if (failing.length === 0 || !results.every((result) => result.verdict !== 'unknown')) {
+    return null;
+  }
+  if (!allFailuresUnrelated(request, failing, owned as readonly string[], ctx.deps.isProxy)) {
+    return null;
+  }
+  const failingFiles = [...new Set(failing.flatMap((result) => result.failingFiles ?? []))];
+  const skipped = results.filter((result) => result.verdict === 'skipped');
+  return { failingFiles, skipped, owned: owned as readonly string[] };
+}
+
+/**
+ * GT2b: whether every failing predicate is a command that names its failing
+ * files (not truncated) and every named file is outside `owned` or actively
+ * quarantined. An expired quarantine is not a pass: it stays loud (GT3).
+ */
+function allFailuresUnrelated(
+  request: AdvanceLaneRunRequest,
+  results: readonly GatePredicateResult[],
+  owned: readonly string[],
+  isProxy: IsProxy | undefined,
+): boolean {
+  const today = request.nowIso.slice(0, 10);
+  return results
+    .filter((result) => result.verdict === 'fail')
+    .every((result) => {
+      if (result.kind !== 'command' || result.failingFilesTruncated === true) {
+        return false;
+      }
+      const files = result.failingFiles;
+      if (!Array.isArray(files) || files.length === 0) {
+        return false;
+      }
+      return files.every((file) => {
+        if (typeof file !== 'string') {
+          return false;
+        }
+        if (!isOwnedPath(file, owned)) {
+          return true;
+        }
+        return classifyQuarantinedGateFailure(file, today, isProxy)?.outcome === 'active';
+      });
+    });
+}
+
+/**
+ * GT2b: the rerun's predicate list is well formed only when it is the gate's
+ * full ordered predicate list: each entry is a well-formed predicate result
+ * carrying the same name and kind, at the same position, as the gate's own
+ * results (`expected`), and the full required shape of a predicate result —
+ * an `exitCode` (`null` for the non-command kinds), a finite non-negative
+ * `durationMs`, and a non-empty `detail`. A list that omits or reorders a
+ * predicate, such as a command the gate skipped and the rerun did not
+ * resume, or one whose entries are missing required fields, is never
+ * trusted: receipts and a `gate-passed` can never be recorded from it.
+ */
+function isWellFormedRerunResults(
+  value: unknown,
+  expected: readonly GatePredicateResult[],
+): value is readonly GatePredicateResult[] {
+  try {
+    if (!Array.isArray(value) || value.length === 0 || value.length !== expected.length) {
+      return false;
+    }
+    return value.every((result: unknown, index) => {
+      if (typeof result !== 'object' || result === null) {
+        return false;
+      }
+      const candidate = result as Partial<GatePredicateResult>;
+      return typeof candidate.name === 'string'
+        && candidate.name === expected[index]!.name
+        && candidate.kind === expected[index]!.kind
+        && (candidate.kind === 'commit' || candidate.kind === 'diff-check' || candidate.kind === 'command')
+        && (candidate.verdict === 'pass' || candidate.verdict === 'fail' || candidate.verdict === 'unknown' || candidate.verdict === 'skipped')
+        && (candidate.kind === 'command' || candidate.exitCode === null)
+        && (candidate.exitCode === null || typeof candidate.exitCode === 'number')
+        && (candidate.verdict !== 'pass' || candidate.kind !== 'command' || candidate.exitCode === 0)
+        && typeof candidate.durationMs === 'number'
+        && Number.isFinite(candidate.durationMs)
+        && candidate.durationMs >= 0
+        && typeof candidate.detail === 'string'
+        && candidate.detail.length > 0;
+    });
+  } catch {
+    return false;
+  }
 }
 
 const GATE_DETAIL_CODES: readonly (readonly [RegExp, string])[] = [

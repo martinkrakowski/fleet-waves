@@ -32,7 +32,16 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
-import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import type {
+  AdvanceLaneRunDependencies,
+  TargetedGateRerunPort,
+  TargetedGateRerunRequest,
+  TargetedGateRerunResult,
+} from '../AdvanceLaneRunUseCase.use-case.js';
+import type { GatePredicateResult, GatePredicateVerdict } from '../../ports/out/GatePredicatePort.out-port.js';
+import type { RecordGateReceiptsRequest } from '../../ports/out/GateReceiptPort.out-port.js';
+import type { AcceptanceReceiptsResult } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
+import { types } from 'node:util';
 import type {
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
@@ -87,8 +96,12 @@ const FULL_MANIFEST_JSON = JSON.stringify({
   ownedPaths: ['packages/example/src'],
   allowedPathPrefixes: ['packages/example/src'],
   permissions: ['filesystem:worktree'],
-  acceptanceChecks: ['check-1'],
-  acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] },
+  acceptanceChecks: ['check-1', 'check-2'],
+  acceptanceSpec: {
+    commitRequired: true,
+    diffCheck: true,
+    commands: [{ argv: ['corepack', 'yarn', 'build'] }, { argv: ['corepack', 'yarn', 'test'] }],
+  },
   stepLimit: 100,
   timeLimitSeconds: 2700,
   resourceBounds: { cpu: '2' },
@@ -928,6 +941,525 @@ describe('AdvanceLaneRunUseCase fix prepare after a retried gate pass (CB9)', ()
     const throwingProse = throwing.briefRequests[0]!.proseMarkdown!;
     expect(throwingProse).toContain('[gate] command 1 — fail, exit 1');
     expect(throwingProse).not.toContain('archived tail line');
+  });
+});
+
+/** GT2b: the owned paths of the gate's work order; a failing file under them is never rerun. */
+const OWNED_PATHS = ['packages/example/src'];
+const UNRELATED_FILE = 'apps/unrelated/src/flaky.test.ts';
+const OWNED_FILE = 'packages/example/src/owned.test.ts';
+
+function gatePredicate(
+  name: string,
+  verdict: GatePredicateVerdict,
+  extra: Partial<GatePredicateResult> = {},
+): GatePredicateResult {
+  return {
+    name,
+    kind: 'command',
+    verdict,
+    exitCode: verdict === 'fail' ? 1 : verdict === 'pass' ? 0 : null,
+    durationMs: 1,
+    detail: verdict,
+    ...extra,
+  };
+}
+
+/** A gate: commit passed, command 1 failed on `failingFiles`, command 2 was skipped. */
+function failedGate(extra: Partial<GatePredicateResult> = {}): GatePredicateResult[] {
+  return [
+    { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+    gatePredicate('command 1', 'fail', { failingFiles: [UNRELATED_FILE], ...extra }),
+    gatePredicate('command 2', 'skipped'),
+  ];
+}
+
+/** The rerun's full ordered predicate list after the targeted files and the resumed command pass. */
+function passedRerun(): GatePredicateResult[] {
+  return [
+    { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+    gatePredicate('command 1', 'pass'),
+    gatePredicate('command 2', 'pass'),
+  ];
+}
+
+interface GateFlow {
+  readonly harness: Harness;
+  readonly reruns: TargetedGateRerunRequest[];
+  /** Every receipt write, in call order: the failed gate's first, then any superseding one. */
+  readonly receiptWrites: RecordGateReceiptsRequest[];
+  /** The stored latest receipts per candidate head, which a later accept re-reads. */
+  readonly storedReceipts: Map<string, RecordGateReceiptsRequest['receipts']>;
+  /** The stored gate runs per gate key: the rerun port's passing outcome. */
+  readonly storedGateRuns: Map<string, readonly GatePredicateResult[]>;
+  /**
+   * How many times the port actually ran its commands (one per fresh answer):
+   * a repeat call under the same gate key must leave this unchanged.
+   */
+  readonly commandRuns: () => number;
+}
+
+/**
+ * A collected head whose gate verdict is `failed` with `results`. The rerun
+ * port is wired unless `rerun` is `'absent'`; `ownedPaths` `null` makes the
+ * work order unreadable, `'absent'` leaves the work-order repository unwired,
+ * `'throws'` makes the lookup throw, and `'not-array'` answers a non-array
+ * `ownedPaths`. The rerun answer is cached per gate key, as the
+ * port's idempotency contract requires; a passing answer is stored under its
+ * gate key, as the port's contract requires of the host.
+ */
+async function gateFlow(options: {
+  readonly results?: readonly GatePredicateResult[];
+  readonly ownedPaths?: readonly string[] | null | 'absent' | 'throws' | 'not-array';
+  readonly rerun?: 'absent' | ((request: TargetedGateRerunRequest) => Promise<TargetedGateRerunResult>);
+  readonly pendingGateIntent?: boolean;
+  /** `unwired` leaves the gate receipts and review assessment absent, so no receipt is ever read or written. */
+  readonly receipts?: 'unwired';
+} = {}): Promise<GateFlow> {
+  const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+  await appendResult(harness, collectKey(), 'completed', 'collected', NOW);
+  await conduct(harness, 'gating', NOW);
+  if (options.pendingGateIntent === true) {
+    await appendIntent(harness, gateKey(HEAD12_A), null, NOW);
+  }
+  const reruns: TargetedGateRerunRequest[] = [];
+  const cache = new Map<string, TargetedGateRerunResult>();
+  const receiptWrites: RecordGateReceiptsRequest[] = [];
+  const storedReceipts = new Map<string, RecordGateReceiptsRequest['receipts']>();
+  const storedGateRuns = new Map<string, readonly GatePredicateResult[]>();
+  let commandRunCount = 0;
+  const answer = typeof options.rerun === 'function'
+    ? options.rerun
+    : async (): Promise<TargetedGateRerunResult> => ({ verdict: 'passed', results: passedRerun() });
+  const results = options.results ?? failedGate();
+  Object.assign(harness.deps, {
+    evaluateAttemptGate: {
+      evaluateAttemptGate: async () => ({ verdict: 'failed', results }) as never,
+    },
+    ...(options.ownedPaths === 'absent'
+      ? {}
+      : {
+          workOrderRepo: {
+            findWorkOrderById: async () => {
+              if (options.ownedPaths === 'throws') {
+                throw new Error('work-order repository unreadable');
+              }
+              if (options.ownedPaths === null) {
+                return null;
+              }
+              return {
+                ...WORK_ORDER,
+                ownedPaths: options.ownedPaths === 'not-array'
+                  ? ('packages/example/src' as unknown as readonly string[])
+                  : (options.ownedPaths ?? OWNED_PATHS),
+              };
+            },
+          },
+        }),
+    ...(options.receipts === 'unwired'
+      ? {}
+      : {
+          reviewAssessment: {
+            openReviewAssessment: async () => ({ outcome: 'open' }) as never,
+          },
+          gateReceipts: {
+            recordGateReceipts: async (request: RecordGateReceiptsRequest) => {
+              receiptWrites.push(request);
+              storedReceipts.set(request.candidateHeadSha, request.receipts);
+              return { outcome: 'recorded' as const, count: request.receipts.length };
+            },
+          },
+        }),
+    acceptanceAssessment: {
+      assessHeadAcceptance: async () => {
+        throw new Error('the conducted accept reads receipts only');
+      },
+      assessHeadReceipts: async (request: { readonly candidateHeadSha: string; readonly attemptId: string }): Promise<AcceptanceReceiptsResult> => {
+        const stored = storedReceipts.get(request.candidateHeadSha) ?? [];
+        const passing = stored.length > 0 && stored.every((receipt) => receipt.result === 'pass');
+        return passing
+          ? { outcome: 'passed', receiptsId: 'rcpt-' + request.attemptId, assessedHeadSha: request.candidateHeadSha }
+          : { outcome: 'unknown', reason: 'no passing gate run is stored' };
+      },
+    },
+    isProxy: types.isProxy,
+    ...(options.rerun === 'absent'
+      ? {}
+      : {
+          targetedGateRerun: {
+            targetedGateRerun: async (request: TargetedGateRerunRequest) => {
+              reruns.push(request);
+              const cached = cache.get(request.gateKey);
+              if (cached !== undefined) {
+                return cached;
+              }
+              const fresh = await answer(request);
+              commandRunCount += 1;
+              cache.set(request.gateKey, fresh);
+              if (fresh.verdict === 'passed') {
+                storedGateRuns.set(request.gateKey, fresh.results);
+              }
+              return fresh;
+            },
+          } satisfies TargetedGateRerunPort,
+        }),
+  });
+  return { harness, reruns, receiptWrites, storedReceipts, storedGateRuns, commandRuns: () => commandRunCount };
+}
+
+async function gateResultOf(harness: Harness, key: string): Promise<unknown[]> {
+  const entries = await harness.runJournal.listForRun(RUN_ID);
+  return entries.filter((entry) => entry.kind === 'result' && entry.key === key);
+}
+
+describe('AdvanceLaneRunUseCase targeted gate rerun for unrelated test failures (GT2b)', () => {
+  it('passes after one targeted rerun, journals passed-after-targeted-rerun and enters brief-check', async () => {
+    const { harness, reruns, receiptWrites, storedReceipts, storedGateRuns } = await gateFlow();
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(HEAD12_A),
+      result: 'completed',
+      reasonCode: 'gate-passed',
+    });
+    expect(reruns).toHaveLength(1);
+    expect(reruns[0]).toMatchObject({
+      attemptId: 'attempt-example-1',
+      candidateHeadSha: COMMIT_A,
+      gateKey: gateKey(HEAD12_A),
+      failingFiles: [UNRELATED_FILE],
+    });
+    expect(reruns[0]!.skippedCommands.map((command) => command.name)).toEqual(['command 2']);
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({
+        outcome: 'completed',
+        reasonCode: 'gate-passed',
+        detail: 'passed-after-targeted-rerun',
+      }),
+    ]);
+
+    // The stored gate run for the same gate key is the full passing predicate list.
+    expect(storedGateRuns.get(gateKey(HEAD12_A))?.map((result) => [result.name, result.verdict])).toEqual([
+      ['commit', 'pass'],
+      ['command 1', 'pass'],
+      ['command 2', 'pass'],
+    ]);
+    // The failed receipts are superseded: the failed head's receipts are rewritten in check order.
+    expect(receiptWrites.map((write) => write.receipts.map((receipt) => [receipt.procedureName, receipt.result]))).toEqual([
+      [['check-1', 'fail'], ['check-2', 'skipped']],
+      [['check-1', 'pass'], ['check-2', 'pass']],
+    ]);
+    expect(storedReceipts.get(COMMIT_A)?.every((receipt) => receipt.result === 'pass')).toBe(true);
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'brief-check' });
+
+    // A later accept re-reads the stored latest gate run and succeeds.
+    await conduct(harness, 'accepting', LATER);
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted',
+      step: 'accept',
+      result: 'completed',
+      reasonCode: 'accepted',
+    });
+  });
+
+  it('parks gate-unrelated with no fix attempt when the targeted rerun fails again on unrelated files', async () => {
+    const { harness, reruns } = await gateFlow({
+      rerun: async () => ({ verdict: 'failed' }),
+    });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+    expect(reruns).toHaveLength(1);
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ outcome: 'completed', reasonCode: 'gate-failed' }),
+    ]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('gate-unrelated');
+  });
+
+  it('keeps today\'s gate-failed and fix-round behaviour when a failing file is inside ownedPaths', async () => {
+    const { harness, reruns } = await gateFlow({
+      results: [
+        { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+        gatePredicate('command 1', 'fail', { failingFiles: [UNRELATED_FILE, OWNED_FILE] }),
+        gatePredicate('command 2', 'skipped'),
+      ],
+    });
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(HEAD12_A),
+      result: 'completed',
+      reasonCode: 'gate-failed',
+    });
+    expect(reruns).toHaveLength(0);
+  });
+
+  it('keeps gate-failed when workOrderRepo is missing or returns null so ownership is unknown', async () => {
+    const nullResult = await gateFlow({ ownedPaths: null, receipts: 'unwired' });
+    expect(await advance(nullResult.harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(nullResult.reruns).toHaveLength(0);
+
+    const absentRepo = await gateFlow({ ownedPaths: 'absent', receipts: 'unwired' });
+    expect(await advance(absentRepo.harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(absentRepo.reruns).toHaveLength(0);
+
+    const thrownLookup = await gateFlow({ ownedPaths: 'throws', receipts: 'unwired' });
+    expect(await advance(thrownLookup.harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(thrownLookup.reruns).toHaveLength(0);
+  });
+
+  it('keeps gate-failed when the work order names an empty or non-array ownedPaths list', async () => {
+    for (const ownedPaths of [[], 'not-array'] as const) {
+      const { harness, reruns } = await gateFlow({ ownedPaths, receipts: 'unwired' });
+
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+      expect(reruns).toHaveLength(0);
+    }
+  });
+
+  it('keeps gate-failed when a failing predicate is not a command', async () => {
+    const commitFail = await gateFlow({
+      results: [
+        { name: 'commit', kind: 'commit', verdict: 'fail', exitCode: null, durationMs: 1, detail: 'fail', failingFiles: [UNRELATED_FILE] },
+        gatePredicate('command 1', 'fail', { failingFiles: [UNRELATED_FILE] }),
+        gatePredicate('command 2', 'skipped'),
+      ],
+    });
+
+    expect(await advance(commitFail.harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(commitFail.reruns).toHaveLength(0);
+
+    const diffCheckFail = await gateFlow({
+      results: [
+        { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+        { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: null, durationMs: 1, detail: 'fail', failingFiles: [UNRELATED_FILE] },
+        gatePredicate('command 1', 'fail', { failingFiles: [UNRELATED_FILE] }),
+        gatePredicate('command 2', 'skipped'),
+      ],
+    });
+
+    expect(await advance(diffCheckFail.harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(diffCheckFail.reruns).toHaveLength(0);
+  });
+
+  it('journals gate-unknown and never passes when the superseding receipt write fails', async () => {
+    // The targeted rerun passes, but recording its superseding receipts fails
+    // closed: no `gate-passed` may be journalled from a rerun whose receipts
+    // never landed, so the gate stays ambiguous for a retry.
+    const { harness, reruns, receiptWrites } = await gateFlow();
+    Object.assign(harness.deps, {
+      gateReceipts: {
+        recordGateReceipts: async (request: RecordGateReceiptsRequest) => {
+          receiptWrites.push(request);
+          return request.receipts.every((receipt) => receipt.result === 'pass')
+            ? ({ outcome: 'unavailable', reason: 'receipt store unavailable' }) as never
+            : ({ outcome: 'recorded', count: request.receipts.length }) as never;
+        },
+      },
+    });
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(HEAD12_A),
+      result: 'ambiguous',
+      reasonCode: 'gate-unknown',
+    });
+    expect(reruns).toHaveLength(1);
+    expect(receiptWrites).toHaveLength(2);
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ outcome: 'ambiguous', reasonCode: 'gate-unknown' }),
+    ]);
+  });
+
+  it('keeps gate-failed when targetedGateRerun is not wired', async () => {
+    const { harness } = await gateFlow({ rerun: 'absent' });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+  });
+
+  it('keeps gate-failed when any failing predicate has empty failingFiles alongside an unrelated failure', async () => {
+    const { harness, reruns } = await gateFlow({
+      results: [
+        { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+        gatePredicate('command 1', 'fail', { failingFiles: [UNRELATED_FILE] }),
+        gatePredicate('command 2', 'fail', { failingFiles: [] }),
+      ],
+    });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(reruns).toHaveLength(0);
+  });
+
+  it('keeps gate-failed when failingFiles is marked truncated', async () => {
+    const { harness, reruns } = await gateFlow({
+      results: failedGate({ failingFilesTruncated: true }),
+    });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(reruns).toHaveLength(0);
+  });
+
+  it('journals gate-unknown and never passes when targeted rerun times out or throws', async () => {
+    const timedOut = await gateFlow({ rerun: async () => ({ verdict: 'unknown' }) });
+    expect(await advance(timedOut.harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(HEAD12_A),
+      result: 'ambiguous',
+      reasonCode: 'gate-unknown',
+    });
+
+    const thrown = await gateFlow({
+      rerun: async () => {
+        throw new Error('rerun host unreachable');
+      },
+    });
+    expect(await advance(thrown.harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'gate-unknown' });
+  });
+
+  it('resumes skipped commands after targeted rerun passes and refuses to pass if a resumed command fails', async () => {
+    const { harness } = await gateFlow({
+      rerun: async () => ({
+        verdict: 'passed',
+        results: [
+          { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+          gatePredicate('command 1', 'pass'),
+          gatePredicate('command 2', 'fail', { failingFiles: [OWNED_FILE] }),
+        ],
+      }),
+    });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'gate-failed' });
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ reasonCode: 'gate-failed' }),
+    ]);
+  });
+
+  it('never journals gate-passed for a passed rerun whose results are missing required fields', async () => {
+    // Every predicate is named, ordered and marked `pass`, but the command
+    // results carry no `exitCode`, `durationMs` or `detail`: the shape is
+    // incomplete, so no receipt may be recorded from it and the gate must
+    // never pass.
+    const { harness, receiptWrites } = await gateFlow({
+      rerun: async () => ({
+        verdict: 'passed',
+        results: [
+          { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+          { name: 'command 1', kind: 'command', verdict: 'pass' } as unknown as GatePredicateResult,
+          { name: 'command 2', kind: 'command', verdict: 'pass' } as unknown as GatePredicateResult,
+        ],
+      }),
+    });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ outcome: 'completed', reasonCode: 'gate-failed' }),
+    ]);
+    expect(receiptWrites).toHaveLength(1);
+  });
+
+  it('never journals gate-passed for a passed rerun whose command exitCode or detail is malformed', async () => {
+    for (const extra of [{ exitCode: 'zero' as unknown as number }, { durationMs: -1 }, { detail: '' }]) {
+      const { harness, receiptWrites } = await gateFlow({
+        rerun: async () => ({
+          verdict: 'passed',
+          results: [
+            { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+            gatePredicate('command 1', 'pass', extra),
+            gatePredicate('command 2', 'pass'),
+          ],
+        }),
+      });
+
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+      expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+        expect.objectContaining({ outcome: 'completed', reasonCode: 'gate-failed' }),
+      ]);
+      expect(receiptWrites).toHaveLength(1);
+    }
+  });
+
+  it('treats a command labelled pass without exit code 0 as malformed and never journals gate-passed', async () => {
+    for (const exitCode of [null, 1]) {
+      const { harness, receiptWrites } = await gateFlow({
+        rerun: async () => ({
+          verdict: 'passed',
+          results: [
+            { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+            gatePredicate('command 1', 'pass', { exitCode }),
+            gatePredicate('command 2', 'pass'),
+          ],
+        }),
+      });
+
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+      expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+        expect.objectContaining({ outcome: 'completed', reasonCode: 'gate-failed' }),
+      ]);
+      expect(receiptWrites).toHaveLength(1);
+    }
+  });
+
+  it('never journals gate-passed for a passed rerun whose predicate list omits a skipped command', async () => {
+    const { harness, receiptWrites } = await gateFlow({
+      rerun: async () => ({
+        verdict: 'passed',
+        results: [
+          { name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'pass' },
+          gatePredicate('command 1', 'pass'),
+        ],
+      }),
+    });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+    expect(receiptWrites).toHaveLength(1);
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ outcome: 'completed', reasonCode: 'gate-failed' }),
+    ]);
+  });
+
+  it('targetedGateRerun is idempotent per gateKey across reconcile', async () => {
+    // The port is exercised the way a reconcile re-read would drive it: the
+    // same gate key is presented twice, and the second call must answer with
+    // the first stored outcome without running the commands again — no new
+    // stored gate run, no new receipts, no fix attempt.
+    const flow = await gateFlow({ pendingGateIntent: true });
+    const { harness, reruns, receiptWrites, storedGateRuns, commandRuns } = flow;
+    const rerunPort = harness.deps.targetedGateRerun as TargetedGateRerunPort;
+
+    const reconciled = await advance(harness);
+    expect(reconciled).toMatchObject({ result: 'completed', reasonCode: 'gate-passed' });
+    expect(reruns.map((request) => request.gateKey)).toEqual([gateKey(HEAD12_A)]);
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toEqual([
+      expect.objectContaining({ reasonCode: 'gate-passed', detail: 'passed-after-targeted-rerun' }),
+    ]);
+    const storedResults = storedGateRuns.get(gateKey(HEAD12_A));
+    const receiptCount = receiptWrites.length;
+
+    // A second call under the same gate key (a later reconcile): the stored
+    // first outcome returns unchanged and nothing re-runs.
+    const repeat = await rerunPort.targetedGateRerun({
+      attemptId: 'attempt-example-1',
+      candidateHeadSha: COMMIT_A,
+      gateKey: gateKey(HEAD12_A),
+      failingFiles: [UNRELATED_FILE],
+      skippedCommands: [],
+    });
+    expect(reruns.map((request) => request.gateKey)).toEqual([gateKey(HEAD12_A), gateKey(HEAD12_A)]);
+    expect(repeat).toEqual({ verdict: 'passed', results: storedResults });
+    expect(commandRuns()).toBe(1);
+    expect(storedGateRuns.get(gateKey(HEAD12_A))).toBe(storedResults);
+    expect(receiptWrites).toHaveLength(receiptCount);
+    expect(harness.fixRequests).toHaveLength(0);
+
+    // And a repeat advance (the completed key is not re-run) still holds one
+    // journal result for the gate key.
+    expect(await advance(harness)).not.toMatchObject({ key: gateKey(HEAD12_A), reasonCode: 'gate-failed' });
+    expect(await gateResultOf(harness, gateKey(HEAD12_A))).toHaveLength(1);
   });
 });
 

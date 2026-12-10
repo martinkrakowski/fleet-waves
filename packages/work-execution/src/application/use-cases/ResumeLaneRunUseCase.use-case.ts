@@ -218,7 +218,7 @@ function escalationConductMarkerPresent(entries: readonly LaneRunJournalEntryRec
 }
 
 /** GU2: the only park reasons a gate-failed park from gating carries (afterLaneRunFailure); every other reason takes the normal resume path. */
-const GATE_RETRY_PARK_REASONS: ReadonlySet<string> = new Set(['blocker-after-round-2', 'gate-infrastructure']);
+const GATE_RETRY_PARK_REASONS: ReadonlySet<string> = new Set(['blocker-after-round-2', 'gate-infrastructure', 'gate-unrelated']);
 
 /**
  * R4a: whether the PR's full validated 40-hex head SHA equals the attempt's

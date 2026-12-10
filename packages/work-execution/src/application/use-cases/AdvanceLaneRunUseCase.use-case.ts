@@ -75,6 +75,7 @@ import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepository
 import type { LaneRunParkNoticePort } from '../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { GateReceiptPort } from '../ports/out/GateReceiptPort.out-port.js';
 import type { GateFailingFilePort } from '../ports/out/GateFailingFilePort.out-port.js';
+import type { GatePredicateResult } from '../ports/out/GatePredicatePort.out-port.js';
 import type { SameModelFamily } from '../../domain/seat-selection.js';
 import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
@@ -110,6 +111,40 @@ import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
 import { latestKeyResultIsUncertain } from './advance-lane-run/uncertain-guard.js';
 import type { IsProxy } from '@fleet/shared';
+
+/**
+ * GT2b: one targeted rerun of the test files a conducted gate failed on
+ * outside the owned paths (or quarantined), resuming the commands the gate
+ * skipped. Contract:
+ * - idempotent per `gateKey`: a second call with the same `gateKey` (an act and
+ *   a later reconcile of the same gate) returns the first stored outcome and
+ *   re-runs no command;
+ * - on `passed`, the host leaves a stored passing gate run for the same
+ *   `gateKey` (attempt and candidate head), so a later `accept` re-reading the
+ *   stored latest gate run sees a pass; `results` is the full ordered predicate
+ *   list (commit, diff-check, every command) with the rerun's verdicts;
+ * - `unknown` covers a timeout or any answer the host cannot prove; it is never
+ *   a pass. A thrown error is treated the same way.
+ * Wiring `targetedGateRerun` into the `apps/cli` composition is a later unit.
+ */
+export interface TargetedGateRerunRequest {
+  readonly attemptId: string;
+  readonly candidateHeadSha: string;
+  readonly gateKey: string;
+  /** Repo-relative test files to rerun, deduplicated, in first-seen order. */
+  readonly failingFiles: readonly string[];
+  /** Commands the gate skipped, to resume after the targeted files pass. */
+  readonly skippedCommands: readonly GatePredicateResult[];
+}
+
+export type TargetedGateRerunResult =
+  | { readonly verdict: 'passed'; readonly results: readonly GatePredicateResult[] }
+  | { readonly verdict: 'failed'; readonly results?: readonly GatePredicateResult[] }
+  | { readonly verdict: 'unknown' };
+
+export interface TargetedGateRerunPort {
+  targetedGateRerun(request: TargetedGateRerunRequest): Promise<TargetedGateRerunResult>;
+}
 
 export interface AdvanceLaneRunDependencies {
   readonly runRepo: LaneRunRepositoryPort;
@@ -217,6 +252,11 @@ export interface AdvanceLaneRunDependencies {
   readonly gateReceipts?: GateReceiptPort;
   /** PT1a: read the file the failing gate check named, to class a gate park; absent → a gate park classes `other`. */
   readonly gateFailingFile?: GateFailingFilePort;
+  /**
+   * GT2b: rerun only the unrelated failing test files of a conducted gate once
+   * per gate key; absent → a failing gate keeps today's `gate-failed` path.
+   */
+  readonly targetedGateRerun?: TargetedGateRerunPort;
   /**
    * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
    * classifier requires (production: `types.isProxy` from `node:util`,
