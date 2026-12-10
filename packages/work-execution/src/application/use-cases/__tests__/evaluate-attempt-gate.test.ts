@@ -6,7 +6,7 @@
  * rejection texts unchanged.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_JOURNAL_FAILING_FILES,
@@ -1194,6 +1194,115 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     const { deps } = makeDeps({ gate });
     const result = await new RequestAttemptAcceptanceUseCase(deps).evaluateAttemptGate(gateRequest());
     expect(result.verdict).toBe('failed');
+  });
+});
+
+describe('evaluateAttemptGate owned paths and expected artifacts (OWN1b)', () => {
+  function manifestWith(extra: Record<string, unknown>): string {
+    return JSON.stringify(
+      { baseCommit: BASE_COMMIT, allowedPathPrefixes: ['src'], acceptanceSpec: SPEC, ...extra },
+      null,
+      2,
+    );
+  }
+
+  function gateFor(manifest: string) {
+    const gate = new FakeGatePredicatePort(EVALUATED_ALL_PASS);
+    const artifact = new FakeArtifactPort();
+    artifact.manifest = manifest;
+    const attempt = makeAttempt({
+      briefPackagePath: '.lane/brief.md',
+      briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + manifest),
+    });
+    const { deps } = makeDeps({ gate, artifact, attempt });
+    return { gate, useCase: new RequestAttemptAcceptanceUseCase(deps) };
+  }
+
+  it('forwards ownedPaths and expectedArtifacts to the gate port when the manifest declares them, and omits them when it does not', async () => {
+    const declared = gateFor(manifestWith({ ownedPaths: ['src'], expectedArtifacts: ['src/out.ts'] }));
+    expect((await declared.useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('passed');
+    expect(declared.gate.requests[0]).toMatchObject({
+      ownedPaths: ['src'],
+      expectedArtifacts: ['src/out.ts'],
+    });
+
+    const absent = gateFor(MANIFEST);
+    expect((await absent.useCase.evaluateAttemptGate(gateRequest())).verdict).toBe('passed');
+    expect(absent.gate.requests[0]).not.toHaveProperty('ownedPaths');
+    expect(absent.gate.requests[0]).not.toHaveProperty('expectedArtifacts');
+  });
+
+  it('returns unknown without calling the gate port when manifest ownedPaths is empty or malformed', async () => {
+    const malformed: readonly unknown[] = [
+      [],
+      null,
+      'src',
+      { 0: 'src' },
+      ['src', 7],
+      [''],
+      ['constructor'],
+      Array.from({ length: 4097 }, () => 'src'),
+    ];
+
+    for (const value of malformed) {
+      const { gate, useCase } = gateFor(manifestWith({ ownedPaths: value }));
+      const result = await useCase.evaluateAttemptGate(gateRequest());
+      expect(result.verdict, JSON.stringify(value).slice(0, 40)).toBe('unknown');
+      expect(result.verdict === 'unknown' && result.reason).toContain("'ownedPaths'");
+      expect(gate.requests, JSON.stringify(value).slice(0, 40)).toHaveLength(0);
+    }
+  });
+
+  it('returns unknown without calling the gate port when manifest expectedArtifacts is malformed', async () => {
+    const malformed: readonly unknown[] = [
+      null,
+      'src/out.ts',
+      { 0: 'src/out.ts' },
+      [7],
+      [''],
+      ['prototype'],
+      Array.from({ length: 4097 }, () => 'src/out.ts'),
+    ];
+
+    for (const value of malformed) {
+      const { gate, useCase } = gateFor(manifestWith({ ownedPaths: ['src'], expectedArtifacts: value }));
+      const result = await useCase.evaluateAttemptGate(gateRequest());
+      expect(result.verdict, JSON.stringify(value).slice(0, 40)).toBe('unknown');
+      expect(result.verdict === 'unknown' && result.reason).toContain("'expectedArtifacts'");
+      expect(gate.requests, JSON.stringify(value).slice(0, 40)).toHaveLength(0);
+    }
+  });
+
+  it('returns unknown without calling the gate port when a parsed manifest carries a sparse ownedPaths or expectedArtifacts array', async () => {
+    const sparseOwned: unknown[] = ['src'];
+    sparseOwned[2] = 'src';
+    const sparseExpected: unknown[] = ['src/out.ts'];
+    sparseExpected[2] = 'src/out.ts';
+    const cases: readonly { field: string; extra: Record<string, unknown> }[] = [
+      { field: 'ownedPaths', extra: { ownedPaths: sparseOwned } },
+      { field: 'expectedArtifacts', extra: { ownedPaths: ['src'], expectedArtifacts: sparseExpected } },
+    ];
+    const text = manifestWith({ ownedPaths: ['src'] });
+    const originalParse = JSON.parse;
+
+    for (const { field, extra } of cases) {
+      const parsed = { baseCommit: BASE_COMMIT, allowedPathPrefixes: ['src'], acceptanceSpec: SPEC, ...extra };
+      const { gate, useCase } = gateFor(text);
+      const spy = vi
+        .spyOn(JSON, 'parse')
+        .mockImplementation((input: string, reviver?: Parameters<typeof JSON.parse>[1]) =>
+          input === text ? parsed : originalParse(input, reviver),
+        );
+      let result: Awaited<ReturnType<typeof useCase.evaluateAttemptGate>>;
+      try {
+        result = await useCase.evaluateAttemptGate(gateRequest());
+      } finally {
+        spy.mockRestore();
+      }
+      expect(result.verdict, field).toBe('unknown');
+      expect(result.verdict === 'unknown' && result.reason).toContain(`'${field}'`);
+      expect(gate.requests, field).toHaveLength(0);
+    }
   });
 });
 
