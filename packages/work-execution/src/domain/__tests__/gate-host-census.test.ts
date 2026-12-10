@@ -71,10 +71,11 @@ describe('parseGateHostCensus', () => {
     expect(parsed('').oldestMinutes).toBeNull();
     expect(parsed('600 sshd: ops@pts/0\n900 grep vitest\n').oldestMinutes).toBeNull();
     expect(parsed('600 sshd: ops@pts/0\n').sshTunnels).toBe(0);
+    expect(formatGateHostCensusExcerpt(parsed('600 sshd: ops@pts/0\n'))).toContain('OldestMin=unknown');
   });
 
   it('returns unknown load averages when loadavg text is empty or malformed', () => {
-    const malformed = ['', '   ', '0.1 0.2', '0.1 x 0.3', '-1 0 0', '1e3 0 0', 'Infinity 0 0', 'NaN 1 1', '1234567.0 0 0'];
+    const malformed = ['', '   ', '0.1 0.2', '0.1 x 0.3', '-1 0 0', '1e3 0 0', 'Infinity 0 0', 'NaN 1 1'];
     for (const loadAvgText of malformed) {
       const census = parsed('', loadAvgText);
       expect(census.load1, `load1 for ${JSON.stringify(loadAvgText)}`).toBe('unknown');
@@ -82,6 +83,13 @@ describe('parseGateHostCensus', () => {
       expect(census.load15, `load15 for ${JSON.stringify(loadAvgText)}`).toBe('unknown');
     }
     expect(parsed('', '0.52 0.58 0.59 1/1234 5678').load15).toBe(0.59);
+  });
+
+  it('parses every finite non-negative decimal load average, including more than six digits', () => {
+    const census = parsed('', '0.1234567 1000000 12.5 1/1234 5678');
+    expect(census.load1).toBe(0.1234567);
+    expect(census.load5).toBe(1000000);
+    expect(census.load15).toBe(12.5);
   });
 
   it('keeps the excerpt within 200 characters at the largest counts and load values the bounds allow', () => {

@@ -32,7 +32,7 @@ const REQUIRED_KEYS: readonly string[] = ['psText', 'loadAvgText'];
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const NO_DETECTOR: IsProxy = () => false;
 const PS_LINE = /^\s*([0-9]+)\s+(.*)$/;
-const LOAD_TOKEN = /^(?:[0-9]{1,6}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})$/;
+const LOAD_TOKEN = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
 const INTERPRETERS: readonly string[] = ['node', 'bash', 'sh', 'dash', 'env'];
 
 function refusalFor(snapshot: Extract<PlainDataSnapshot, { ok: false }>): 'invalid-input' | 'hostile-input' {
@@ -140,6 +140,6 @@ export function parseGateHostCensus(input: unknown, isProxy?: IsProxy): GateHost
 
 /** One line of class names, counts, `OldestMin` and load averages; nothing from the process table itself. */
 export function formatGateHostCensusExcerpt(census: GateHostCensus): string {
-  const oldest = census.oldestMinutes === null ? 'none' : String(census.oldestMinutes);
+  const oldest = census.oldestMinutes === null ? 'unknown' : String(census.oldestMinutes);
   return `census sshTunnels=${census.sshTunnels} vitest=${census.vitest} node=${census.node} gateSlot=${census.gateSlot} OldestMin=${oldest} load1=${census.load1} load5=${census.load5} load15=${census.load15}`;
 }
