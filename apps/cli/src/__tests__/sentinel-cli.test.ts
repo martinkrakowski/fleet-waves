@@ -9,6 +9,9 @@ import {
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
   overlapPathCode,
+  type CommandExecutorPort,
+  type DiagnoseInvariantFailureRequest,
+  type DiagnoseInvariantFailureResult,
   type InvariantResult,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
@@ -577,5 +580,100 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
     await inv14(dir);
     expect(watched.map((f) => readFileSync(join(dir, f), 'utf8'))).toEqual(before);
     expect(readdirSync(dir).filter((f) => /lease|\.lock$/i.test(f))).toEqual([]);
+  });
+});
+
+describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
+  const processLines = Array.from({ length: 767 }, (_, i) => `${100 + i} ssh -N -L 12345:127.0.0.1:54321 secret-host.internal`);
+  const CENSUS_STDOUT = `${processLines.join('\n')}\n\n---LOADAVG---\n0.52 0.58 0.59 1/1234 5678\n`;
+  const OK_CENSUS = { exitCode: 0, signal: null, stdout: CENSUS_STDOUT, stderr: '' };
+  const doctorStub = (seen: DiagnoseInvariantFailureRequest[]) => async (request: DiagnoseInvariantFailureRequest) => {
+    seen.push(request);
+    return { outcome: 'completed', exitCode: 0, diagnosed: 1, debounced: 0, escalated: 0, unknownCount: 0, attentionFailures: 0, findingsFailures: 0, notifyFailures: 0, findingsLogUnavailable: false } as DiagnoseInvariantFailureResult;
+  };
+  const probe = (reply: () => Promise<unknown>) => {
+    const calls: { argv: readonly string[]; options: unknown }[] = [];
+    const executor: CommandExecutorPort = {
+      run: async (argv, options) => {
+        calls.push({ argv, options });
+        return reply() as ReturnType<CommandExecutorPort['run']>;
+      },
+    };
+    return { executor, calls };
+  };
+
+  it('collects the gate-host census into excerptsByInvariant for a failing INV1 or INV11', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const { executor, calls } = probe(async () => OK_CENSUS);
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun({ INV1: 'fail', INV11: 'fail' }),
+      doctor: doctorStub(seen),
+      env: { FLEET_SENTINEL_GATE_HOST: 'local' },
+      gateHostExecutor: executor,
+    });
+    expect(code).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].argv).toEqual(['sh', '-c', "ps -eo etimes=,args= && printf '\\n---LOADAVG---\\n' && cat /proc/loadavg"]);
+    expect(calls[0].options).toEqual({ timeoutMs: 10_000, maxBufferBytes: 512 * 1024 });
+    const line = 'census sshTunnels=767 vitest=0 node=0 gateSlot=0 OldestMin=14 load1=0.52 load5=0.58 load15=0.59';
+    expect(seen[0].excerptsByInvariant?.INV1).toEqual(['cofail=INV11', line]);
+    expect(seen[0].excerptsByInvariant?.INV11).toEqual(['cofail=INV1', line]);
+    expect(JSON.stringify(seen[0])).not.toMatch(/secret-host|12345|54321|127\.0\.0\.1/);
+  });
+
+  it('sets census=unknown in excerptsByInvariant when FLEET_SENTINEL_GATE_HOST is unset', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const { calls } = probe(async () => OK_CENSUS);
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun({ INV1: 'fail' }),
+      doctor: doctorStub(seen),
+      env: {},
+    });
+    expect(code).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(seen[0].excerptsByInvariant).toEqual({ INV1: ['census=unknown'] });
+  });
+
+  it('sets census=unknown on failed or timed-out gate-host census command', async () => {
+    const failures: (() => Promise<unknown>)[] = [
+      async () => ({ exitCode: 1, signal: null, stdout: CENSUS_STDOUT, stderr: '' }),
+      async () => ({ exitCode: null, signal: 'SIGKILL', stdout: CENSUS_STDOUT, stderr: '' }),
+      async () => ({ exitCode: 0, signal: 'SIGTERM', stdout: CENSUS_STDOUT, stderr: '' }),
+      async () => ({ exitCode: null, signal: null, stdout: '', stderr: '', error: 'timed out', errorCode: 'timeout' }),
+      async () => ({ exitCode: 0, signal: null, stdout: '1 ssh -N -L x\n0.1 0.2 0.3\n', stderr: '' }),
+      async () => {
+        throw new Error('ssh host unreachable');
+      },
+    ];
+    for (const reply of failures) {
+      const seen: DiagnoseInvariantFailureRequest[] = [];
+      const { executor } = probe(reply);
+      const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+        now: () => NOW,
+        run: okRun({ INV11: 'fail' }),
+        doctor: doctorStub(seen),
+        env: {},
+        gateHostExecutor: executor,
+      });
+      expect(code).toBe(1);
+      expect(seen[0].excerptsByInvariant).toEqual({ INV11: ['census=unknown'] });
+    }
+  });
+
+  it('does not run gate-host census when neither INV1 nor INV11 fails', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const { executor, calls } = probe(async () => OK_CENSUS);
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun({ INV3: 'fail' }),
+      doctor: doctorStub(seen),
+      env: { FLEET_SENTINEL_GATE_HOST: 'local' },
+      gateHostExecutor: executor,
+    });
+    expect(code).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify(seen[0].excerptsByInvariant ?? {})).not.toMatch(/census/);
   });
 });
