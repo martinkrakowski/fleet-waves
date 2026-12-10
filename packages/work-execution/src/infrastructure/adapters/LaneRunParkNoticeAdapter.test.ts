@@ -185,7 +185,7 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(askOwnerQuestion).not.toHaveBeenCalled();
     });
 
-    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-no-progress'] as const)(
+    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-no-progress', 'ambiguous'] as const)(
       'asks the fixed question for %s with the keyed idempotency key',
       async (reason) => {
         const askOwnerQuestion = vi.fn(async (_request: unknown) => ({ outcome: 'asked', question: { questionId: 'q-1' } }));
@@ -248,6 +248,11 @@ describe('LaneRunParkNoticeAdapter', () => {
             title: 'Lane run parked: fix made no progress (fix-no-progress)',
             body:
               "The conductor parked run run-42 of work order wo-7 in project proj-1 with reason fix-no-progress. A fix attempt was collected at its prior attempt's head, so it changed nothing to gate or review. A resume would park again: stop the run and start a new one.",
+          },
+          ambiguous: {
+            title: 'Lane run parked: ambiguous outcome (ambiguous)',
+            body:
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason ambiguous. The run reached an ambiguous outcome that requires an owner decision before continuing. Choose resume or stop.',
           },
         };
         expect(ask.title).toBe(expectedTexts[reason].title);

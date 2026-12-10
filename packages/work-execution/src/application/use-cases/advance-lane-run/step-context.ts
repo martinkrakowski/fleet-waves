@@ -121,6 +121,15 @@ const OWNER_QUESTION_REASONS: readonly LaneRunParkReason[] = [
   'one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'fix-no-progress',
 ];
 
+/** An unreadable review outcome also asks the owner, whichever review step it came from. */
+function parkNeedsOwnerQuestion(reason: LaneRunParkReason, qualifier: string | null): boolean {
+  return (
+    OWNER_QUESTION_REASONS.includes(reason) ||
+    (reason === 'ambiguous' &&
+      (qualifier === 'brief-check' || qualifier === 'code-review' || qualifier === 'pre-merge'))
+  );
+}
+
 /**
  * Raise the park's attention item and, for the owner reasons, the keyed
  * owner question (K6-7). Everything is failure-tolerant: missing wiring, a
@@ -172,7 +181,7 @@ export async function raiseParkNotice(
         : {}),
     };
     await parkNotice.recordParkAttention(parkRequest);
-    if (OWNER_QUESTION_REASONS.includes(reason)) {
+    if (parkNeedsOwnerQuestion(reason, qualifier)) {
       const asked = await parkNotice.askParkQuestion(parkRequest);
       const questionId = asked.outcome === 'recorded' || asked.outcome === 'exists' ? asked.questionId : undefined;
       if (questionId !== undefined) {

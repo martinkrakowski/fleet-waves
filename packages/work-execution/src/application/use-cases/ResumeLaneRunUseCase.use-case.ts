@@ -454,7 +454,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       if (parsed === null || parsed.kind !== 'step') {
         continue;
       }
-      if (parsed.step !== 'brief-check' && parsed.step !== 'code-review') {
+      if (parsed.step !== 'brief-check' && parsed.step !== 'code-review' && parsed.step !== 'pre-merge') {
         continue;
       }
       if (seen.has(entry.key)) {
@@ -671,8 +671,10 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     return (
       parked.qualifier === 'brief-check' ||
       parked.qualifier === 'code-review' ||
+      parked.qualifier === 'pre-merge' ||
       parked.parkedFrom === 'brief-check' ||
-      parked.parkedFrom === 'code-review'
+      parked.parkedFrom === 'code-review' ||
+      parked.parkedFrom === 'awaiting-premerge'
     );
   }
 
