@@ -105,7 +105,7 @@ describe('worktree.inspect handler', () => {
       worktree: repo,
       existsPaths: ['leak', 'leak/secret.txt', 'dangle', 'inside-link/file.txt', '../outside'],
     });
-    expect(outcome).toEqual({ ok: false, code: 'path-refused' });
+    expect(outcome).toEqual({ ok: false, code: 'invalid-args' });
     const contained = await handler.handle({ worktree: repo, existsPaths: ['leak', 'leak/secret.txt', 'dangle', 'inside-link/file.txt'] });
     fail(contained);
     expect(contained.result['exists']).toEqual([false, false, false, true]);

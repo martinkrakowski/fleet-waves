@@ -1,12 +1,9 @@
 import { lstatSync, opendirSync, readFileSync, statSync, type Dir } from 'node:fs';
-import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, type JsonObject } from '@fleet/hostd-protocol';
+import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
-import { ownRecord, ownValue, readOwnStringArray } from './own-args.js';
 
-const HEX_24 = /^[0-9a-f]{24}$/;
-const MAX_PREFIXES = GATE_LIST_MAX_ENTRIES;
 const MAX_PID = 2 ** 22;
 const MAX_EXIT_CODE = 255;
 
@@ -132,12 +129,9 @@ export function createGatePollHandler(options: GateReadOptions): { handle(args: 
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       if (!options.config.ok) return { ok: false, code: 'not-registered' };
-      const record = ownRecord(args);
-      if (record === undefined) return { ok: false, code: 'invalid-args' };
-      const jobRef = ownValue(record, 'jobRef');
-      if (typeof jobRef !== 'string' || !GATE_JOB_REF_PATTERN.test(jobRef)) {
-        return { ok: false, code: 'invalid-args' };
-      }
+      const decoded = decodeGatePollArgs(args);
+      if (!decoded.ok) return { ok: false, code: 'invalid-args' };
+      const { jobRef } = decoded.value;
       const confined = resolveConfinedGateJobDir(options.config.config.gateStateDir, jobRef);
       if (!confined.ok) return { ok: false, code: confined.code };
       if (confined.jobDir === null) {
@@ -202,12 +196,9 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       if (!options.config.ok) return { ok: false, code: 'not-registered' };
-      const record = ownRecord(args);
-      if (record === undefined) return { ok: false, code: 'invalid-args' };
-      const prefixes = readOwnStringArray(ownValue(record, 'prefixes'), MAX_PREFIXES);
-      if (prefixes === undefined || !prefixes.every((prefix) => HEX_24.test(prefix))) {
-        return { ok: false, code: 'invalid-args' };
-      }
+      const decoded = decodeGateListArgs(args);
+      if (!decoded.ok) return { ok: false, code: 'invalid-args' };
+      const { prefixes } = decoded.value;
 
       const stateRoot = options.config.config.gateStateDir;
       let rootStat;
@@ -252,6 +243,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
       } finally {
         dir.closeSync();
       }
+      jobs.sort((a, b) => (a.jobRef < b.jobRef ? -1 : a.jobRef > b.jobRef ? 1 : 0));
       const entries: JsonObject[] = jobs.map((job) => ({
         jobRef: job.jobRef,
         state: job.state,
