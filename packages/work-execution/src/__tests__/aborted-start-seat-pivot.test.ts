@@ -402,6 +402,22 @@ describe('DispatchAttemptUseCase on an aborted start', () => {
     expect(setup.entries.find((entry) => entry.action === 'dispatch' && entry.status === 'uncertain')).toMatchObject({ status: 'uncertain' });
     expect(setup.attempts.get('attempt-1')?.state).toBe('reconciling');
   });
+
+  it('exit 1 + no session id + empty status stays uncertain', async () => {
+    const authFailure = launcher({ exitCode: 1, stdout: '', stderr: 'auth failed: transport refused' }, STATUS_NOTHING);
+    const startResult = await adapterFor(authFailure.runSubprocess).startSession(startRequest());
+    expect(startResult.outcome).toBe('unknown');
+
+    const launch = launcher({ exitCode: 1, stdout: '', stderr: 'auth failed: transport refused' }, STATUS_NOTHING);
+    const setup = dispatchSetup(launch.runSubprocess);
+    setup.attempts.set('attempt-1', storedAttempt({ state: 'intent-recorded' }));
+
+    const result = await setup.useCase.dispatchAttempt(dispatchRequest());
+
+    expect(result.outcome).toBe('unknown');
+    expect(setup.entries.find((entry) => entry.action === 'dispatch' && entry.status === 'uncertain')).toMatchObject({ status: 'uncertain' });
+    expect(setup.attempts.get('attempt-1')?.state).toBe('reconciling');
+  });
 });
 
 // ---------------------------------------------------------------------------

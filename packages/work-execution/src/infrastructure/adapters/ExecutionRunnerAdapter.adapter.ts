@@ -627,13 +627,15 @@ function sessionTokenScan(stdout: string, stderr: string): {
 
 /**
  * True only when the launcher output is fully read, carries no abort intent
- * without an id, and every session id it carries is one it confirmed aborting.
- * Vacuously true when no session id appears at all.
+ * without an id, and names at least one session id that it confirmed aborting,
+ * with every session id it carries confirmed. An output with no session id at
+ * all (an auth or transport failure) is never confirmed.
  */
 function startAbortsConfirmed(stdout: string, stderr: string): boolean {
   const { confirmedAborted, truncated: idsTruncated } = startOutputIds(stdout, stderr);
   const scan = sessionTokenScan(stdout, stderr);
   if (idsTruncated || scan.truncated || scan.unnamedIntent) return false;
+  if (scan.tokens.size === 0 || confirmedAborted.size === 0) return false;
   return [...scan.tokens].every((token) => confirmedAborted.has(token));
 }
 
