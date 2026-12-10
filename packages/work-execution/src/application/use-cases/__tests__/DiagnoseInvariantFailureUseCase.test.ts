@@ -528,6 +528,18 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(h.bundles[0]).toMatchObject({ priorFindings: ['newest', 'second', 'third'] });
   });
 
+  it('redacts a prior summary whose client-content marker lies beyond the cap before capping it', async () => {
+    const long = `${'a'.repeat(300)}\n\`\`\`\nclient code\n\`\`\``;
+    const h = harness({
+      list: { outcome: 'listed', findings: [finding({ invariantId: 'INV1', evidenceDigest: '0000000000000000', summary: long, recordedAtIso: '2026-12-02T01:00:00.000Z', action: 'DA-resume' })] },
+    });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    const prior = (h.bundles[0] as { priorFindings: readonly string[] }).priorFindings[0] as string;
+    expect(prior).toBe('[withheld: client-content]');
+    expect(prior).not.toContain('client code');
+    expect(prior.length).toBeLessThanOrEqual(280);
+  });
+
   it('sends no second notice for an unchanged none repeat, but notifies a changed bucket, a non-none action or a prior non-none', async () => {
     const old = '2026-12-02T04:00:00.000Z';
     const unknownNone = { category: 'unknown', confidence: 0.5, action: 'none', summary: 'Nothing to act on.' };

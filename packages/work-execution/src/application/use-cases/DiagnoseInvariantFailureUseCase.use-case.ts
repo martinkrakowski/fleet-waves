@@ -25,7 +25,6 @@ import {
   MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
   MAX_EXCERPTS,
   MAX_PRIOR_FINDINGS,
-  MAX_SUMMARY_LENGTH,
   MAX_VERDICT_HISTORY,
   MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
   MAX_RECENT_FINDINGS,
@@ -225,7 +224,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const priorFindings = newestFirst(recent)
       .filter((entry) => entry.invariantId === failure.id && typeof entry.summary === 'string')
       .slice(0, MAX_PRIOR_FINDINGS)
-      .map((entry) => (entry.summary as string).slice(0, MAX_SUMMARY_LENGTH));
+      .map((entry) => entry.summary as string);
     const built = buildDoctorEvidenceBundle(
       {
         id: failure.id,
