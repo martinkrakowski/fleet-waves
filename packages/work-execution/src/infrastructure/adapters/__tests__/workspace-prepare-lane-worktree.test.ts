@@ -35,28 +35,28 @@ const defaultRequest: PrepareLaneWorktreeRequest = {
   recordedHost: RECORDED_HOST,
 };
 
-const ADD_ARGV = [
-  'git', '-C', CLONE, '-c', 'core.hooksPath=/dev/null',
-  'worktree', 'add', '-b', BRANCH, WORKTREE, BASE,
+const LOCAL_ENV = ['env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0'];
+const REMOTE_ENV = ['env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0'];
+const PINS = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.sshCommand=ssh',
 ];
+const localGit = (dir: string, ...args: string[]) => [...LOCAL_ENV, 'git', '-C', dir, ...PINS, ...args];
+const remoteGit = (dir: string, ...args: string[]) => [
+  ...REMOTE_ENV, 'git', '-C', dir, ...PINS, args[0]!, '--upload-pack=git-upload-pack', ...args.slice(1),
+];
+const CONFIG_ARGV = localGit(CLONE, 'config', '-z', '--local', '--includes', '--name-only', '--list');
+const ADD_ARGV = localGit(CLONE, 'worktree', 'add', '-b', BRANCH, WORKTREE, BASE);
 const PATH_PROBE_ARGV = ['test', '-e', WORKTREE];
-const BRANCH_PROBE_ARGV = ['git', '-C', CLONE, 'rev-parse', '--verify', '--quiet', `refs/heads/${BRANCH}`];
-const HEAD_ARGV = ['git', '-C', WORKTREE, 'rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD'];
-const STATUS_ARGV = ['git', '-C', WORKTREE, 'status', '--porcelain', '--untracked-files=all'];
-const LIST_ARGV = ['git', '-C', CLONE, 'worktree', 'list', '--porcelain'];
-const CAT_FILE_ARGV = ['git', '-C', CLONE, 'cat-file', '-e', BASE + '^{commit}'];
-const FETCH_ARGV = [
-  'git', '-C', CLONE, '-c', 'core.hooksPath=/dev/null',
-  'fetch', '--quiet', 'origin',
-];
-const LS_REMOTE_CHAIN_ARGV = [
-  'git', '-C', CLONE, '-c', 'core.hooksPath=/dev/null',
-  'ls-remote', '--exit-code', 'origin', 'refs/heads/chain/example',
-];
-const LS_REMOTE_MAIN_ARGV = [
-  'git', '-C', CLONE, '-c', 'core.hooksPath=/dev/null',
-  'ls-remote', '--exit-code', 'origin', 'refs/heads/main',
-];
+const BRANCH_PROBE_ARGV = localGit(CLONE, 'rev-parse', '--verify', '--quiet', `refs/heads/${BRANCH}`);
+const HEAD_ARGV = localGit(WORKTREE, 'rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD');
+const STATUS_ARGV = localGit(WORKTREE, 'status', '--porcelain', '--untracked-files=all');
+const LIST_ARGV = localGit(CLONE, 'worktree', 'list', '--porcelain');
+const CAT_FILE_ARGV = localGit(CLONE, 'cat-file', '-e', BASE + '^{commit}');
+const FETCH_ARGV = remoteGit(CLONE, 'fetch', '--no-auto-maintenance', '--no-recurse-submodules', '--quiet', 'origin');
+const LS_REMOTE_CHAIN_ARGV = remoteGit(CLONE, 'ls-remote', '--exit-code', 'origin', 'refs/heads/chain/example');
+const LS_REMOTE_MAIN_ARGV = remoteGit(CLONE, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main');
 
 function resolveBaseTipRequest(overrides: Partial<ResolveBaseTipRequest> = {}): ResolveBaseTipRequest {
   return {
@@ -108,6 +108,7 @@ function twoHostExecutors(answers: Record<string, CommandRunResult | CommandRunR
 
 /** Answers of a fresh path with a free branch: the create succeeds. */
 const freshPathAnswers: Record<string, CommandRunResult> = {
+  [CONFIG_ARGV.join(' ')]: ok(),
   [PATH_PROBE_ARGV.join(' ')]: failed(1),
   [BRANCH_PROBE_ARGV.join(' ')]: failed(1),
   [CAT_FILE_ARGV.join(' ')]: ok(),
@@ -117,6 +118,7 @@ const freshPathAnswers: Record<string, CommandRunResult> = {
 /** The read answers of a worktree exactly what a prior start would have made. */
 function preparedAnswers(branch: string, statusStdout: string): Record<string, CommandRunResult> {
   return {
+    [CONFIG_ARGV.join(' ')]: ok(),
     [PATH_PROBE_ARGV.join(' ')]: ok(),
     // The order real git prints for HEAD_ARGV (checked against git 2.x): toplevel, commit, branch.
     [HEAD_ARGV.join(' ')]: ok(WORKTREE + '\n' + BASE + '\n' + branch + '\n'),
@@ -136,10 +138,9 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
     const { adapter, reservedLog, otherLog } = twoHostExecutors(freshPathAnswers);
     const result = await adapter.prepareLaneWorktree!(defaultRequest);
     expect(result).toEqual({ outcome: 'prepared' });
-    expect(reservedLog).toEqual([PATH_PROBE_ARGV, BRANCH_PROBE_ARGV, CAT_FILE_ARGV, ADD_ARGV]);
-    expect(reservedLog[3]).toContain('-c');
-    expect(reservedLog[3]).toContain('core.hooksPath=/dev/null');
-    expect(reservedLog[3]).not.toContain('--force');
+    expect(reservedLog).toEqual([CONFIG_ARGV, PATH_PROBE_ARGV, BRANCH_PROBE_ARGV, CAT_FILE_ARGV, ADD_ARGV]);
+    expect(reservedLog[4]).toContain('core.hooksPath=/dev/null');
+    expect(reservedLog[4]).not.toContain('--force');
     expect(otherLog).toEqual([]);
   });
 
@@ -154,6 +155,7 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
 
   it('fetches origin when the base commit is missing, then adds the worktree', async () => {
     const answers: Record<string, CommandRunResult | CommandRunResult[]> = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [PATH_PROBE_ARGV.join(' ')]: failed(1),
       [BRANCH_PROBE_ARGV.join(' ')]: failed(1),
       [CAT_FILE_ARGV.join(' ')]: [failed(1), ok()],
@@ -164,6 +166,7 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
     const result = await adapter.prepareLaneWorktree!(defaultRequest);
     expect(result).toEqual({ outcome: 'prepared' });
     expect(reservedLog).toEqual([
+      CONFIG_ARGV,
       PATH_PROBE_ARGV,
       BRANCH_PROBE_ARGV,
       CAT_FILE_ARGV,
@@ -181,6 +184,7 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
 
   it('refuses git-refused when the base is still missing after the fetch, without adding', async () => {
     const answers: Record<string, CommandRunResult> = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [PATH_PROBE_ARGV.join(' ')]: failed(1),
       [BRANCH_PROBE_ARGV.join(' ')]: failed(1),
       [CAT_FILE_ARGV.join(' ')]: failed(1),
@@ -195,6 +199,7 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
   it('reads a hanging fetch as unknown without adding', async () => {
     const hanging: CommandRunResult = { exitCode: null, signal: null, stdout: '', stderr: '' };
     const answers: Record<string, CommandRunResult> = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [PATH_PROBE_ARGV.join(' ')]: failed(1),
       [BRANCH_PROBE_ARGV.join(' ')]: failed(1),
       [CAT_FILE_ARGV.join(' ')]: failed(1),
@@ -243,6 +248,7 @@ describe('WorkspaceAdapter prepareLaneWorktree', () => {
 
   it('refuses when the branch already exists elsewhere', async () => {
     const answers: Record<string, CommandRunResult> = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [PATH_PROBE_ARGV.join(' ')]: failed(1),
       [BRANCH_PROBE_ARGV.join(' ')]: ok(BASE + '\n'),
     };
@@ -298,27 +304,29 @@ describe('WorkspaceAdapter resolveBaseTip', () => {
   it('resolves chain/example on the reserved host only, never fetching', async () => {
     const tip = 'b'.repeat(40);
     const answers = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [LS_REMOTE_CHAIN_ARGV.join(' ')]: ok(tip + '\trefs/heads/chain/example\n'),
     };
     const { adapter, reservedLog, otherLog } = twoHostExecutors(answers);
     const result = await adapter.resolveBaseTip!(resolveBaseTipRequest());
     expect(result).toEqual({ outcome: 'resolved', tip });
-    expect(reservedLog).toEqual([LS_REMOTE_CHAIN_ARGV]);
+    expect(reservedLog).toEqual([CONFIG_ARGV, LS_REMOTE_CHAIN_ARGV]);
     expect(otherLog).toEqual([]);
     expect(reservedLog.some((argv) => argv.includes('fetch'))).toBe(false);
   });
 
   it('returns missing on exit 2 (the branch does not exist on the forge)', async () => {
-    const answers = { [LS_REMOTE_CHAIN_ARGV.join(' ')]: failed(2) };
+    const answers = { [CONFIG_ARGV.join(' ')]: ok(), [LS_REMOTE_CHAIN_ARGV.join(' ')]: failed(2) };
     const { adapter, reservedLog } = twoHostExecutors(answers);
     const result = await adapter.resolveBaseTip!(resolveBaseTipRequest());
     expect(result).toEqual({ outcome: 'missing' });
-    expect(reservedLog).toEqual([LS_REMOTE_CHAIN_ARGV]);
+    expect(reservedLog).toEqual([CONFIG_ARGV, LS_REMOTE_CHAIN_ARGV]);
   });
 
   it('returns the 40-hex tip of a single good main line', async () => {
     const tip = 'b'.repeat(40);
     const answers = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [LS_REMOTE_MAIN_ARGV.join(' ')]: ok(tip + '\trefs/heads/main\n'),
     };
     const { adapter } = twoHostExecutors(answers);
@@ -328,6 +336,7 @@ describe('WorkspaceAdapter resolveBaseTip', () => {
 
   it('returns unknown on a 64-hex line', async () => {
     const answers = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [LS_REMOTE_CHAIN_ARGV.join(' ')]: ok('c'.repeat(64) + '\trefs/heads/chain/example\n'),
     };
     const { adapter } = twoHostExecutors(answers);
@@ -337,6 +346,7 @@ describe('WorkspaceAdapter resolveBaseTip', () => {
 
   it('returns unknown on two lines', async () => {
     const answers = {
+      [CONFIG_ARGV.join(' ')]: ok(),
       [LS_REMOTE_CHAIN_ARGV.join(' ')]: ok(
         'a'.repeat(40) + '\trefs/heads/chain/example\n' + 'b'.repeat(40) + '\trefs/heads/chain/example\n',
       ),
@@ -347,7 +357,7 @@ describe('WorkspaceAdapter resolveBaseTip', () => {
   });
 
   it('returns unknown on exit 128', async () => {
-    const answers = { [LS_REMOTE_CHAIN_ARGV.join(' ')]: failed(128) };
+    const answers = { [CONFIG_ARGV.join(' ')]: ok(), [LS_REMOTE_CHAIN_ARGV.join(' ')]: failed(128) };
     const { adapter } = twoHostExecutors(answers);
     const result = await adapter.resolveBaseTip!(resolveBaseTipRequest());
     expect(result).toEqual({ outcome: 'unknown' });
@@ -355,7 +365,7 @@ describe('WorkspaceAdapter resolveBaseTip', () => {
 
   it('returns unknown on a null exit and on a thrown timeout', async () => {
     const hanging: CommandRunResult = { exitCode: null, signal: null, stdout: '', stderr: '' };
-    const answers = { [LS_REMOTE_CHAIN_ARGV.join(' ')]: hanging };
+    const answers = { [CONFIG_ARGV.join(' ')]: ok(), [LS_REMOTE_CHAIN_ARGV.join(' ')]: hanging };
     const hangingResult = await twoHostExecutors(answers).adapter.resolveBaseTip!(resolveBaseTipRequest());
     expect(hangingResult).toEqual({ outcome: 'unknown' });
 

@@ -7,6 +7,7 @@
  * against a fake-acting `AdvanceLaneRunUseCase`.
  */
 
+import { crashedStartNoticeSummary } from '../../../domain/start-incomplete-fact.js';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1921,6 +1922,69 @@ describe('StartLaneRunUseCase', () => {
       expect(harness.briefCalls).toHaveLength(0);
       expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
     }
+  });
+
+  it('records worktree-clone-config-untrusted in the ledger and keeps the reservation held', async () => {
+    const answers: Array<{ readonly name: string; readonly masked: string; readonly prepare?: PrepareLaneWorktreeResult; readonly tip?: ResolveBaseTipResult }> = [
+      {
+        name: 'prepare',
+        masked: 'remote.<sub>.promisor',
+        prepare: { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['remote.<sub>.promisor'] },
+      },
+      {
+        name: 'base tip',
+        masked: 'http.<sub>.proxy',
+        tip: { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['http.<sub>.proxy'] },
+      },
+    ];
+    for (const answer of answers) {
+      const harness = makeHarness();
+      if (answer.prepare !== undefined) {
+        harness.setWorktreeAnswers([answer.prepare]);
+      }
+      if (answer.tip !== undefined) {
+        harness.setResolveTipAnswer(answer.tip);
+      }
+      const result = await harness.useCase.startLaneRun(requestFixture());
+      expect(result, answer.name).toEqual({
+        outcome: 'incomplete',
+        runId: RUN_ID,
+        attemptId: ATTEMPT_ID,
+        step: 'worktree',
+        reason: `worktree-clone-config-untrusted: ${answer.masked}`,
+      });
+      expect(await heldFor(harness.executionJournal, ATTEMPT_ID), answer.name).toBe(true);
+      expect(harness.briefCalls).toHaveLength(0);
+      const listed = await harness.executionJournal.listStartIncompleteForAttempt(ATTEMPT_ID);
+      expect(listed, answer.name).toEqual({
+        outcome: 'listed',
+        facts: [
+          {
+            attemptId: ATTEMPT_ID,
+            runId: RUN_ID,
+            step: 'worktree',
+            reasonCode: 'worktree-clone-config-untrusted',
+            recordedAtIso: NOW,
+          },
+        ],
+      });
+    }
+  });
+
+  it('words the attention summary for an untrusted clone configuration as a refusal', () => {
+    const summary = crashedStartNoticeSummary({
+      slotIndex: 1,
+      attemptId: ATTEMPT_ID,
+      fact: {
+        attemptId: ATTEMPT_ID,
+        runId: RUN_ID,
+        step: 'worktree',
+        reasonCode: 'worktree-clone-config-untrusted',
+        recordedAtIso: NOW,
+      },
+    });
+    expect(summary).toContain('refused: clone configuration has keys that run commands or redirect traffic');
+    expect(summary).not.toContain('crashed');
   });
 
   it('test 8d: a pre-seeded intent-recorded attempt reuses its base tip without resolving the forge tip', async () => {

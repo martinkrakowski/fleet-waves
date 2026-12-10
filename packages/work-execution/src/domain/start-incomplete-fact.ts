@@ -17,6 +17,7 @@ export type StartIncompleteReasonCode =
   | 'worktree-branch-exists-other'
   | 'worktree-git-refused'
   | 'worktree-unknown'
+  | 'worktree-clone-config-untrusted'
   | 'base-tip-unknown'
   | 'no-clone-on-host'
   | 'brief-rejected'
@@ -32,6 +33,7 @@ const REASON_CODES: readonly StartIncompleteReasonCode[] = [
   'worktree-branch-exists-other',
   'worktree-git-refused',
   'worktree-unknown',
+  'worktree-clone-config-untrusted',
   'base-tip-unknown',
   'no-clone-on-host',
   'brief-rejected',
@@ -195,6 +197,13 @@ export function crashedStartNoticeSummary(options: {
     return `A lane start crashed and left ${slotPhrase} held for attempt ${options.attemptId}.`;
   }
   const fact = options.fact;
+  if (fact.reasonCode === 'worktree-clone-config-untrusted') {
+    return (
+      `A lane start refused: clone configuration has keys that run commands or redirect traffic; ` +
+      `${slotPhrase} is held for attempt ${options.attemptId}. ` +
+      `Resolve with conductor start --abandon --run-id ${fact.runId} --attempt-id ${fact.attemptId}.`
+    );
+  }
   return (
     `A lane start crashed at step ${fact.step} with reason ${fact.reasonCode} and left ` +
     `${slotPhrase} held for attempt ${options.attemptId}. ` +
