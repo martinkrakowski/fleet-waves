@@ -140,6 +140,8 @@ export interface ComposeExecutionInput {
   readonly laneRunRepository?: Pick<LaneRunRepositoryAdapter, 'list'>;
   readonly laneRunJournal?: Pick<LaneRunJournalAdapter, 'listForRun'>;
   readonly options?: FleetCliRuntimeOptions;
+  /** The gate settle already read and validated once by the runtime; the raw option is never read here. */
+  readonly gateSettleMs?: number;
   readonly installationModel?: FleetInstallationModel;
   readonly runnerHost?: ExecutionRunnerHost;
   readonly runnerProfile: ReturnType<typeof resolveRunnerCapabilityProfile>;
@@ -183,6 +185,7 @@ export function composeExecution(input: ComposeExecutionInput) {
   const {
     stateDir,
     options,
+    gateSettleMs,
     installationModel,
     runnerHost,
     runnerProfile,
@@ -598,6 +601,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       ...(options?.detachedGateJobOptions !== undefined
         ? { detachedGateJobOptions: options.detachedGateJobOptions }
         : {}),
+      ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
