@@ -1322,6 +1322,12 @@ describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
     }
     expect(check()).toBe(true);
   }
+  // Lets every continuation of an already-settled promise chain run (no wall-clock wait).
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 50; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
   const run = (dir: string, emitter: EventEmitter, reap: ReturnType<typeof vi.fn>, args: string[] = ['worktrees', 'gc']) => {
     const s = sink();
     const result = conductorCommand(args, s.io as never, fakeRuntime({ reap }), {
@@ -1358,7 +1364,7 @@ describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
           expect(r.out).toEqual([]);
           expect(r.err.join('')).toContain(`interrupted by ${signal}; the lease was released`);
           finish();
-          await new Promise((res) => setTimeout(res, 20));
+          await flush();
           expect(reap).toHaveBeenCalledTimes(1);
           expect(releaseSpy).toHaveBeenCalledTimes(1);
         } finally {
@@ -1381,10 +1387,41 @@ describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
       expect(await r.result).toBe(143);
       expect(fileWorktreeGcScheduleStore(dir).load()?.runningUntilMs).toBeGreaterThan(0);
       finish();
-      await new Promise((res) => setTimeout(res, 50));
+      await flush();
       expect(reap).toHaveBeenCalledTimes(1);
     } finally {
       releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGTERM during an in-flight reap starts no idle, orphan, or gate-job candidates after it settles', async () => {
+    const dir = tmpDir();
+    try {
+      // The lease stays held (nothing releases it), so only the stop flag can prevent later work.
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const { reap, finish } = deferredReap();
+      const zombies = vi.fn(async () => ({ outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [] }));
+      const gateSweep = vi.fn(async () => swept());
+      const reapOrphans = vi.fn(async () => orphanResult());
+      const base = fakeRuntime({ reap, zombies, gateSweep });
+      const runtime = {
+        ...base,
+        conductor: { ...base.conductor, reapOrphanWorktrees: { reapOrphanWorktrees: reapOrphans } },
+      } as unknown as FleetCliRuntime;
+      let stop = false;
+      const sweep = sweepInBatches({ runtime, reaper: REAPER, nowIso: () => NOW, gate, shouldStop: () => stop });
+      await until(() => reap.mock.calls.length === 1);
+      stop = true; // the signal arrives while the reap is in flight
+      finish();
+      const summary = await sweep; // the sweep's own promise: nothing after the reap can still be pending
+      expect(zombies).not.toHaveBeenCalled();
+      expect(reapOrphans).not.toHaveBeenCalled();
+      expect(gateSweep).not.toHaveBeenCalled();
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.retrySoon).toBe(true);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
