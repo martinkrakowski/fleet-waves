@@ -181,7 +181,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: false,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped', removed: 2, refused: 1, skipped: 1, capped: false });
     // A refused (dirty) worktree is kept and reported; it waits for the next hourly sweep.
     expect(summary.retrySoon).toBe(false);
@@ -196,7 +196,7 @@ describe('sweepWorktrees', () => {
       dryRun: false,
       maxRemovals: 2,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxRemovals: 2 });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, maxRemovals: 2 });
     expect(summary.runWorktrees).toMatchObject({ capped: true });
     expect(summary.retrySoon).toBe(true);
   });
@@ -217,7 +217,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: true,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: true, nowIso: NOW });
+    expect(reap).toHaveBeenCalledWith({ dryRun: true, nowIso: NOW, archiveUncollected: true });
     for (const call of zombies.mock.calls as unknown as [{ policy: { repairs: object } }][]) {
       expect(call[0].policy.repairs).toEqual({});
     }
@@ -293,7 +293,7 @@ describe('global bound and terminal detection', () => {
   it('hands the deadline to the terminal-run reap too', async () => {
     const reap = vi.fn(async () => reaped([]));
     await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: 123 });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, deadlineAtMs: 123 });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, deadlineAtMs: 123 });
   });
 
   it('a sweep that ran into its deadline asks for an early retry', async () => {
@@ -442,7 +442,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
   it('forwards skipRunIds to the terminal-run reap and reports its refusals', async () => {
     const reap = vi.fn(async () => reaped([], ['run-dirty']));
     const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, skipRunIds: ['run-old'] });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, skipRunIds: ['run-old'] });
     expect(s.refusedRunIds).toEqual(['run-dirty']);
   });
 });
