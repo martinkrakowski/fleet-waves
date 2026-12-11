@@ -19,7 +19,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -268,6 +268,26 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
 
   let entrySeq = 0;
   let runSeq = 0;
+  async function appendConduct(dir: string, runId: string, state: string, at: string): Promise<void> {
+    entrySeq += 1;
+    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+      version: 1,
+      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+      kind: 'conduct',
+      key: null,
+      runId,
+      recordedAtIso: at,
+      mode: null,
+      expectedRevision: null,
+      mintedId: null,
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state,
+    } as never);
+    expect(appended.outcome).toBe('appended');
+  }
   async function seedRun(
     dir: string,
     workOrderId: string,
@@ -293,27 +313,7 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
       runPolicyRevision: 'rev-1',
     } as never);
     expect(created.outcome).toBe('saved');
-    const journal = new LaneRunJournalAdapter({ stateDir: dir });
-    for (const conduct of conducts) {
-      entrySeq += 1;
-      const appended = await journal.append({
-        version: 1,
-        entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
-        kind: 'conduct',
-        key: null,
-        runId,
-        recordedAtIso: conduct.at,
-        mode: null,
-        expectedRevision: null,
-        mintedId: null,
-        outcome: null,
-        reasonCode: null,
-        detail: null,
-        grantId: null,
-        state: conduct.state,
-      } as never);
-      expect(appended.outcome).toBe('appended');
-    }
+    for (const conduct of conducts) await appendConduct(dir, runId, conduct.state, conduct.at);
     return runId;
   }
 
@@ -580,6 +580,13 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     return { code, verdict: row!.verdict, evidence: row!.evidence };
   }
 
+  async function invRows(dir: string): Promise<Map<string, { verdict: string; evidence: string[] }>> {
+    const c = capture();
+    await sentinelCommand(['invariants', '--json'], c.io, { stateDir: dir, now: () => NOW, env: { ...PROBE_ENV } });
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    return new Map(parsed.results.map((r) => [r.id, r]));
+  }
+
   it('INV15 fails for a Tier 2 run awaiting pre-merge longer than 30 minutes', async () => {
     const dir = newDir();
     await seedRun(dir, 'wo-premerge-1', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 2 });
@@ -612,6 +619,84 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     await seedRun(dir, 'wo-premerge-4', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 1 });
     await seedRun(dir, 'wo-premerge-5', [{ state: 'running', at: minutesAgo(45) }], { tier: 2 });
     expect(await invRow(dir, 'INV15')).toMatchObject({ verdict: 'ok', evidence: ['premergePending=0', 'thresholdMin=30'] });
+  });
+
+  it('INV15 is ok for a run that posted success, parked for an owner merge and resumed into merging', async () => {
+    const dir = newDir();
+    const runId = await seedRun(dir, 'wo-premerge-6', [{ state: 'awaiting-premerge', at: minutesAgo(80) }], { tier: 2 });
+    await appendConduct(dir, runId, 'merging', minutesAgo(70));
+    await seedPremergeSuccess(dir, runId, minutesAgo(65));
+    await appendConduct(dir, runId, 'parked', minutesAgo(60));
+    await appendConduct(dir, runId, 'merging', minutesAgo(50));
+    expect(await invRow(dir, 'INV15')).toMatchObject({ verdict: 'ok', evidence: ['premergePending=0', 'thresholdMin=30'] });
+  });
+
+  it('INV15 fails when the only premerge-success predates a later run-state entry (a stale head)', async () => {
+    const dir = newDir();
+    const runId = await seedRun(dir, 'wo-premerge-7', [{ state: 'merging', at: minutesAgo(90) }], { tier: 2 });
+    await seedPremergeSuccess(dir, runId, minutesAgo(85));
+    await appendConduct(dir, runId, 'running', minutesAgo(80));
+    await appendConduct(dir, runId, 'merging', minutesAgo(45));
+    expect(await invRow(dir, 'INV15')).toMatchObject({ verdict: 'fail', evidence: expect.arrayContaining(['stalled=1', 'oldestMin=45']) });
+  });
+
+  it('INV15 is ok and INV16 counts a Tier 2 run parked from merging', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-premerge-8', [{ state: 'merging', at: minutesAgo(50) }, { state: 'parked', at: minutesAgo(45) }], { tier: 2 });
+    const rows = await invRows(dir);
+    expect(rows.get('INV15')).toMatchObject({ verdict: 'ok', evidence: ['premergePending=0', 'thresholdMin=30'] });
+    expect(rows.get('INV16')).toMatchObject({ verdict: 'ok', evidence: ['parked=1', 'maxCount=3', 'thresholdMin=30'] });
+  });
+
+  describe('readPendingRuns over lax injected stores', () => {
+    const runRow = (n: number, tier = 2) => ({ runId: `run-${n}`, workOrderId: `wo-${n}`, tier, parked: null });
+    const stores = (runs: unknown[], journals: Record<string, unknown[]>) => ({
+      runRepo: { list: async () => runs } as never,
+      runJournal: {
+        listForRun: async (id: string) => journals[id] ?? [],
+        listForRuns: async (ids: readonly string[]) => new Map(ids.map((id) => [id, journals[id] ?? []])),
+      } as never,
+    });
+    const conduct = (state: string, recordedAtIso: unknown) => ({ kind: 'conduct', state, recordedAtIso });
+
+    it('reports unknown (null), never skips, a run whose journal entry is malformed or has a non-ISO time', async () => {
+      const bad: Record<string, unknown[]> = {
+        'non-iso': [conduct('merging', 'yesterday')],
+        'no-kind': [{ state: 'merging', recordedAtIso: minutesAgo(45) }],
+        'null-entry': [null],
+      };
+      for (const [name, entries] of Object.entries(bad)) {
+        expect(await readPendingRuns(stores([runRow(1)], { 'run-1': entries })), name).toBeNull();
+        expect(await readPendingRuns(stores([runRow(1), runRow(2)], { 'run-1': [conduct('stopped', minutesAgo(5))], 'run-2': entries })), name).toBeNull();
+      }
+      // A terminal run with a malformed entry is unknown too, not skipped.
+      expect(await readPendingRuns(stores([runRow(1)], { 'run-1': [conduct('stopped', minutesAgo(5)), { kind: 'conduct' }] }))).toBeNull();
+    });
+
+    it('reports unknown (null) for a run with a non-integer tier', async () => {
+      expect(await readPendingRuns(stores([runRow(1, 2.5)], { 'run-1': [conduct('merging', minutesAgo(45))] }))).toBeNull();
+    });
+
+    it('caps each list at 256 rows, oldest first', async () => {
+      const runs = Array.from({ length: 300 }, (_, i) => runRow(i));
+      const journals: Record<string, unknown[]> = {};
+      runs.forEach((run, i) => {
+        // Descending age by index order reversed so the input is not already sorted.
+        journals[run.runId] = [conduct('merging', minutesAgo(40 + ((i * 7) % 300)))];
+      });
+      const parkedRuns = runs.map((run, i) => ({ ...run, runId: `p-${i}`, parked: { reason: 'owner-merge' } }));
+      parkedRuns.forEach((run, i) => {
+        journals[run.runId] = [conduct('parked', minutesAgo(40 + ((i * 11) % 300)))];
+      });
+      const pending = await readPendingRuns(stores([...runs, ...parkedRuns], journals));
+      expect(pending).not.toBeNull();
+      for (const rows of [pending!.premergePending.map((r) => r.sinceIso), pending!.parked.map((r) => r.parkedSinceIso)]) {
+        expect(rows).toHaveLength(256);
+        const times = rows.map((iso) => Date.parse(iso));
+        expect([...times].sort((a, b) => a - b)).toEqual(times);
+        expect(times[0]).toBe(Date.parse(minutesAgo(339)));
+      }
+    });
   });
 
   it('INV16 is ok with three runs parked 40 minutes ago', async () => {
@@ -649,8 +734,9 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     await seedRun(runsDir, 'wo-corrupt-2', [{ state: 'parked', at: minutesAgo(40) }]);
     writeFileSync(join(runsDir, 'lane-runs.json'), '{ not json');
     for (const dir of [journalDir, runsDir]) {
+      const rows = await invRows(dir);
       for (const id of ['INV15', 'INV16']) {
-        expect(await invRow(dir, id), `${id} ${dir}`).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+        expect(rows.get(id), `${id} ${dir}`).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
       }
     }
   });
