@@ -433,10 +433,16 @@ describe('halt-marker exit', () => {
     expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: false, stopMode: 'force' })).toBe('gating');
   });
 
-  it('does not lift while halted or without a stop', () => {
+  it('lifts a halted park with no stop pending', () => {
+    const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
+    expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: false, stopMode: null })).toBe('gating');
+    expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: false })).toBe('gating');
+  });
+
+  it('does not lift while halted', () => {
     const rec = record({ parked: PARKED_HALTED, parkCount: 1 });
     expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: true, stopMode: 'graceful' })).toBe(null);
-    expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: false, stopMode: null })).toBe(null);
+    expect(laneRunHaltLiftExit({ record: rec, state: 'parked', halted: true, stopMode: null })).toBe(null);
   });
 
   it('does not lift a non-halted park or a non-parked state', () => {

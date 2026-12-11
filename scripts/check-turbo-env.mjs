@@ -49,6 +49,8 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Read at run time only to keep an operator-set ssh command for git calls (apps/cli/src/composition.ts); no build or test output depends on it.
+  "GIT_SSH_COMMAND",
   // Lane Doctor operator configuration, read once at the sentinel CLI boundary; no build or test output depends on them.
   "FLEET_DOCTOR_IMPLEMENTER_MODELS",
   "FLEET_DOCTOR_MODEL",

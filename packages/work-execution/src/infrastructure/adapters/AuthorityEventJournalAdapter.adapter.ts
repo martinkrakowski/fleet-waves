@@ -448,7 +448,16 @@ export class AuthorityEventJournalAdapter implements AuthorityEventSinkPort {
             ? { outcome: 'recorded' as const }
             : { outcome: 'refused' as const, reason: 'unavailable' as const };
         }
-        await fs.appendFile(this.filePath as string, line, 'utf8');
+        // A journal whose last line was cut short gets its newline first, so
+        // the new record never joins that line.
+        const payload = content.length > 0 && !content.endsWith('\n') ? `\n${line}` : line;
+        const handle = await fs.open(this.filePath as string, 'a');
+        try {
+          await handle.writeFile(payload, 'utf8');
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
         return { outcome: 'recorded' as const };
       });
     } catch {
