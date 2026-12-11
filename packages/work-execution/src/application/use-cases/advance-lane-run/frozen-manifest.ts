@@ -32,6 +32,9 @@ export type FrozenBriefRead =
   | { readonly kind: 'absent' }
   | { readonly kind: 'unverified' };
 
+/** `name` of the error an artifact adapter throws for a recorded host the installation cannot resolve. */
+export const UNRESOLVABLE_HOST_ERROR_NAME = 'UnresolvableRecordedHostError';
+
 export type FrozenBriefArtifactPort = Pick<AttemptArtifactPort, 'readBriefManifest' | 'readBriefFile'>;
 
 function hasNonEmptyText(value: unknown): value is string {
@@ -94,7 +97,12 @@ async function classifyFrozenBriefAtHost(
       attempt.briefPackagePath.replace(/\.md$/, '-manifest.json'),
       recordedHost,
     );
-  } catch {
+  } catch (error) {
+    // A recorded host the installation cannot resolve is permanent, not a
+    // transient read failure: it is never classified as retryable.
+    if (error instanceof Error && error.name === UNRESOLVABLE_HOST_ERROR_NAME) {
+      return { kind: 'other' };
+    }
     return { kind: 'manifest-unreadable', cause: 'threw' };
   }
   if (prose === null || manifestRaw === null) {

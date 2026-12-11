@@ -132,6 +132,8 @@ interface HarnessOptions {
   readonly withoutAppend?: boolean;
   readonly isProxy?: (value: unknown) => boolean;
   readonly appendThrows?: boolean;
+  /** The error name a `throw` step raises. */
+  readonly throwName?: string;
 }
 
 async function makeHarness(options: HarnessOptions): Promise<Harness> {
@@ -190,7 +192,11 @@ async function makeHarness(options: HarnessOptions): Promise<Harness> {
           const step = options.reads[harness.reads] ?? 'ok';
           harness.reads += 1;
           if (step === 'throw') {
-            throw new Error('example ssh exit 255');
+            const error = new Error('example ssh exit 255');
+            if (options.throwName !== undefined) {
+              error.name = options.throwName;
+            }
+            throw error;
           }
           if (step === 'null') {
             return null;
@@ -327,6 +333,10 @@ describe('RSTPARK1a: an unreadable frozen manifest at dispatch waits before it p
 
   it('a missing appendJournalEntry on an unreadable manifest parks dispatch with dispatch-inputs-unreadable on the first advance', async () => {
     await expectImmediatePark(await makeHarness({ reads: ['throw'], withoutAppend: true }));
+  });
+
+  it('an unknown recorded host parks at the first dispatch without waiting', async () => {
+    await expectImmediatePark(await makeHarness({ reads: ['throw'], throwName: 'UnresolvableRecordedHostError' }));
   });
 
   it('a throwing appendJournalEntry on an unreadable manifest parks dispatch with dispatch-inputs-unreadable on the first advance', async () => {
