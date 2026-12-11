@@ -26,6 +26,9 @@ const MAX_REMOTE_CALL_SAMPLES_PER_PHASE = 256;
 interface PhaseAccumulator {
   ms: number;
   remoteCalls: number;
+  verbCalls: number;
+  verbFallbacks: number;
+  shadowMismatches: number;
   callDurationSumMs: number;
   callDurationMaxMs: number;
   callDurationSamples: number[];
@@ -34,6 +37,9 @@ interface PhaseAccumulator {
 const EMPTY_ACCUMULATOR: () => PhaseAccumulator = () => ({
   ms: 0,
   remoteCalls: 0,
+  verbCalls: 0,
+  verbFallbacks: 0,
+  shadowMismatches: 0,
   callDurationSumMs: 0,
   callDurationMaxMs: 0,
   callDurationSamples: [],
@@ -76,6 +82,38 @@ export function noteRemoteCall(): () => void {
   } catch {
     return () => {};
   }
+}
+
+function noteInActivePhase(count: (recorder: PassPhaseRecorder, phase: ConductorPassPhase) => void): void {
+  try {
+    const store = context.getStore();
+    if (store !== undefined) {
+      count(store.recorder, store.phase);
+    }
+  } catch {
+    // Telemetry never affects the caller.
+  }
+}
+
+/** Called by the host agent executor for each verb call it carries; a no-op outside a pass. Never throws. */
+export function noteVerbCall(): void {
+  noteInActivePhase((recorder, phase) => {
+    recorder.addVerbCall(phase);
+  });
+}
+
+/** Called when a verb call falls back to the older command path; a no-op outside a pass. Never throws. */
+export function noteVerbFallback(): void {
+  noteInActivePhase((recorder, phase) => {
+    recorder.addVerbFallback(phase);
+  });
+}
+
+/** Called when a verb answer differs from the older command path's; a no-op outside a pass. Never throws. */
+export function noteShadowMismatch(): void {
+  noteInActivePhase((recorder, phase) => {
+    recorder.addShadowMismatch(phase);
+  });
 }
 
 /**
@@ -144,6 +182,18 @@ export class PassPhaseRecorder {
     this.add(phase, 0, 1);
   }
 
+  addVerbCall(phase: ConductorPassPhase): void {
+    this.bump(phase, 'verbCalls');
+  }
+
+  addVerbFallback(phase: ConductorPassPhase): void {
+    this.bump(phase, 'verbFallbacks');
+  }
+
+  addShadowMismatch(phase: ConductorPassPhase): void {
+    this.bump(phase, 'shadowMismatches');
+  }
+
   nowMs(): number {
     return this.clockMs();
   }
@@ -189,6 +239,9 @@ export class PassPhaseRecorder {
             : {
                 ms: acc.ms,
                 remoteCalls: acc.remoteCalls,
+                verbCalls: acc.verbCalls,
+                verbFallbacks: acc.verbFallbacks,
+                shadowMismatches: acc.shadowMismatches,
                 ...(acc.callDurationSamples.length === 0
                   ? {}
                   : {
@@ -203,6 +256,12 @@ export class PassPhaseRecorder {
       ),
     };
     return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads);
+  }
+
+  private bump(phase: ConductorPassPhase, field: 'verbCalls' | 'verbFallbacks' | 'shadowMismatches'): void {
+    const current = this.phases.get(phase) ?? EMPTY_ACCUMULATOR();
+    current[field] += 1;
+    this.phases.set(phase, current);
   }
 
   private add(phase: ConductorPassPhase, ms: number, calls: number): void {
