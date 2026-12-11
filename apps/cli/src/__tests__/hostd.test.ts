@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const spawned = vi.hoisted(() => ({ calls: [] as string[] }));
+const composed = vi.hoisted(() => ({ calls: [] as string[] }));
+vi.mock('../composition.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../composition.js')>();
+  return {
+    ...real,
+    createFleetCliRuntime: (...args: Parameters<typeof real.createFleetCliRuntime>) => {
+      composed.calls.push('createFleetCliRuntime');
+      return real.createFleetCliRuntime(...args);
+    },
+  };
+});
 vi.mock('node:child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:child_process')>();
   const wrap =
@@ -167,13 +178,15 @@ describe('fleet-v2 hostd render-config', () => {
     expect(v1.stderr.join('')).toContain('schema version 2');
   });
 
-  it('render-config opens no connection: through runCli it spawns no process and opens no socket, http request or fetch', async () => {
+  it('render-config opens no connection and composes no runtime: through runCli it spawns no process, opens no socket, http request or fetch, and calls createFleetCliRuntime never', async () => {
     spawned.calls.length = 0;
+    composed.calls.length = 0;
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     try {
       const { io, stdout } = captureIo();
       expect(await runCli(['hostd', 'render-config', '--host', 'box'], io, undefined, { loadResult: loaded({ box: SSH_HOST }) })).toBe(0);
       expect(JSON.parse(stdout.join(''))).toEqual({ worktreeRoots: ['/srv/fleet/worktrees'], repositories: [] });
+      expect(composed.calls).toEqual([]);
       expect(spawned.calls).toEqual([]);
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {

@@ -51,6 +51,51 @@ describe('probeHostd', () => {
     expect(result).toEqual({ outcome: 'fail', reason: 'hostd protocol mismatch: expected 1, got 2' });
   });
 
+  it('a protocol mismatch whose hello has no agent field is unknown, not a mismatch', async () => {
+    const { result } = await probe(runResult(hello({ hello: 'fleet-hostd', protocol: 2 })));
+    expect(result.outcome).toBe('unknown');
+    expect(result.reason).not.toContain('mismatch');
+  });
+
+  it.each([
+    ['an empty agent', ''],
+    ['a 101-character agent', 'a'.repeat(101)],
+    ['an agent with a C1 control', 'a\u009bb'],
+    ['an agent with a bidi override', 'a\u202eb'],
+  ])('a protocol mismatch whose agent is unusable is unknown: %s', async (_name, agent) => {
+    const { result } = await probe(runResult(hello({ hello: 'fleet-hostd', protocol: 2, agent })));
+    expect(result.outcome).toBe('unknown');
+  });
+
+  it('a protocol mismatch with a usable agent still fails', async () => {
+    const { result } = await probe(runResult(hello({ hello: 'fleet-hostd', protocol: 2, agent: '0.1.0' })));
+    expect(result).toEqual({ outcome: 'fail', reason: 'hostd protocol mismatch: expected 1, got 2' });
+  });
+
+  it('stdout over the byte cap is unknown even when the first line is a valid hello', async () => {
+    const { result } = await probe(runResult(GOOD + ' '.repeat(65_537 - GOOD.length)));
+    expect(result.outcome).toBe('unknown');
+    expect(result.reason).toContain('too large');
+  });
+
+  it('stdout over the byte cap in bytes but under it in characters is unknown', async () => {
+    const stdout = GOOD + 'é'.repeat(32_769);
+    expect(stdout.length).toBeLessThan(65_536);
+    const { result } = await probe(runResult(stdout));
+    expect(result.outcome).toBe('unknown');
+    expect(result.reason).toContain('too large');
+  });
+
+  it('stdout exactly at the byte cap with a valid hello passes', async () => {
+    const { result } = await probe(runResult(GOOD + ' '.repeat(65_536 - GOOD.length)));
+    expect(result).toEqual({
+      outcome: 'pass',
+      reason: 'hostd protocol 1 (agent 0.1.0)',
+      protocol: 1,
+      agent: '0.1.0',
+    });
+  });
+
   it('is unknown and runs nothing when the mode is off', async () => {
     const { result, calls } = await probe(runResult(GOOD), { host: 'box', mode: 'off' });
     expect(result.outcome).toBe('unknown');
