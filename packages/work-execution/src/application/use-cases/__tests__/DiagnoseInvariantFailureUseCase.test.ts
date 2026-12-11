@@ -17,7 +17,7 @@ import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseC
 const NOW = '2026-12-02T12:00:00.000Z';
 const DEADLINE = '2026-12-02T12:05:00.000Z';
 const FAKE_KEY = `sk-${'a1B2c3D4'.repeat(4)}`;
-const GOOD_ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+const GOOD_ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', nextCheck: 'none', summary: 'Gating runs have no job.' };
 
 interface Harness {
   readonly useCase: DiagnoseInvariantFailureUseCase;
@@ -399,6 +399,51 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-disallowed-action' });
   });
 
+  it('includes non-none nextCheck in the attention summary and escalates an invalid nextCheck', async () => {
+    const withCheck = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, nextCheck: 'check-host-load' } } });
+    await withCheck.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(withCheck.attention[0].summary).toBe('Lane Doctor suggestion for INV1: DA-resume. Next check: check-host-load. Gating runs have no job.');
+
+    const none = harness();
+    await none.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(none.attention[0].summary).toBe('Lane Doctor suggestion for INV1: DA-resume. Gating runs have no job.');
+    expect(none.attention[0].summary).not.toContain('Next check:');
+
+    for (const nextCheck of ['restart-host', '', 7, null]) {
+      const bad = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, nextCheck } } });
+      const out = await bad.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+      expect(out).toMatchObject({ escalated: 1, diagnosed: 0 });
+      expect(bad.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-invalid-next-check' });
+      expect(bad.attention[0].summary).toContain('suggested action none');
+      expect(bad.attention[0].summary).not.toContain('Next check:');
+    }
+    const missing: Record<string, unknown> = { ...GOOD_ANSWER };
+    delete missing.nextCheck;
+    const absent = harness({ answer: { outcome: 'answered', answer: missing } });
+    await absent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(absent.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-invalid-next-check' });
+  });
+
+  it('keeps the next check and the whole longest summary inside the 600-character attention summary', async () => {
+    const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, nextCheck: 'check-gate-slots', summary: 'y'.repeat(280) } } });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
+    expect(h.attention[0].summary).toBe(`Lane Doctor suggestion for INV1: DA-resume. Next check: check-gate-slots. ${'y'.repeat(280)}`);
+    expect(h.attention[0].summary.length).toBeLessThanOrEqual(600);
+  });
+
+  it('records DA-inspect-host for an INV11 failure as a suggestion and for INV4 escalates it as disallowed', async () => {
+    const answer = { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass' };
+    const inv11 = harness({ answer: { outcome: 'answered', answer } });
+    const out = await inv11.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
+    expect(out).toMatchObject({ diagnosed: 1, escalated: 0 });
+    expect(inv11.appended.at(-1)).toMatchObject({ invariantId: 'INV11', action: 'DA-inspect-host', escalated: false });
+    expect(inv11.attention[0].summary).toContain('DA-inspect-host. Next check: check-ssh-latency.');
+
+    const inv4 = harness({ answer: { outcome: 'answered', answer } });
+    await inv4.useCase.diagnoseInvariantFailures(request([result('INV4', 'fail')]));
+    expect(inv4.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-disallowed-action' });
+  });
+
   it('allows only none for a blind-driven failure', async () => {
     const blindEvidence = ['kind:probe-unavailable', 'sentinel-blind', 'consecutive-unknown=6'];
     const resume = harness();
@@ -542,7 +587,7 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
 
   it('sends no second notice for an unchanged none repeat, but notifies a changed bucket, a non-none action or a prior non-none', async () => {
     const old = '2026-12-02T04:00:00.000Z';
-    const unknownNone = { category: 'unknown', confidence: 0.5, action: 'none', summary: 'Nothing to act on.' };
+    const unknownNone = { category: 'unknown', confidence: 0.5, action: 'none', nextCheck: 'none', summary: 'Nothing to act on.' };
     const priorNone = [finding({ recordedAtIso: old })];
     const repeat = harness({ notifier: 'ok', answer: { outcome: 'answered', answer: unknownNone }, list: { outcome: 'listed', findings: priorNone } });
     await repeat.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));

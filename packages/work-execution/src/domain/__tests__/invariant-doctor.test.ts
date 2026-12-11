@@ -16,6 +16,7 @@ import {
   DOCTOR_ACTION_GLOSSARY,
   DOCTOR_ACTION_MENU,
   DOCTOR_CATEGORIES,
+  DOCTOR_NEXT_CHECKS,
   INVARIANT_ALLOWED_ACTIONS,
   INVARIANT_GLOSSARY,
   isBlindDrivenEvidence,
@@ -57,7 +58,7 @@ function pollutedKey(key: string): unknown {
 }
 
 const CTX = { invariantId: 'INV1', blindDriven: false } as const;
-const ANSWER = { category: 'stalled-gate', confidence: 0.8, action: 'DA-resume', summary: 'Runs are gating with no job.' };
+const ANSWER = { category: 'stalled-gate', confidence: 0.8, action: 'DA-resume', nextCheck: 'none', summary: 'Runs are gating with no job.' };
 
 describe('buildDoctorEvidenceBundle', () => {
   it('builds a bundle of the invariant id, the time and the redacted excerpts', () => {
@@ -397,6 +398,28 @@ describe('parseDoctorDiagnosisAnswer', () => {
     }
   });
 
+  it('escalates an answer missing nextCheck or naming a nextCheck outside the enum', () => {
+    const withoutNextCheck: Record<string, unknown> = { ...ANSWER };
+    delete withoutNextCheck.nextCheck;
+    expect(parseDoctorDiagnosisAnswer(withoutNextCheck, CTX, isProxy)).toEqual({ ok: false, escalate: true, reason: 'invalid-next-check' });
+    for (const nextCheck of ['restart-host', 'Check-Host-Load', '', 'check-host-load ', 5, null, ['none']]) {
+      expect(parseDoctorDiagnosisAnswer({ ...ANSWER, nextCheck }, CTX, isProxy)).toEqual({
+        ok: false,
+        escalate: true,
+        reason: 'invalid-next-check',
+      });
+    }
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, nextCheck: undefined }, CTX, isProxy)).toMatchObject({ ok: false, escalate: true });
+  });
+
+  it('returns exactly the nextCheck the answer named, for every value of the enum', () => {
+    expect(DOCTOR_NEXT_CHECKS).toHaveLength(9);
+    for (const nextCheck of DOCTOR_NEXT_CHECKS) {
+      const result = parseDoctorDiagnosisAnswer({ ...ANSWER, nextCheck }, CTX, isProxy);
+      expect(result.ok && result.diagnosis.nextCheck).toBe(nextCheck);
+    }
+  });
+
   it('escalates a secret-bearing or client-content answer without echoing it', () => {
     const secret = parseDoctorDiagnosisAnswer({ ...ANSWER, summary: `use ${FAKE_KEY}` }, CTX, isProxy);
     expect(secret).toEqual({ ok: false, escalate: true, reason: 'secret-detected' });
@@ -484,6 +507,24 @@ describe('parseDoctorDiagnosisAnswer: allowed actions and categories', () => {
       reason: 'disallowed-action',
     });
     expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-resume' }, { invariantId: 'INV1', blindDriven: false }, isProxy).ok).toBe(true);
+  });
+
+  it('accepts DA-inspect-host for INV1 and INV11 only, and refuses it for INV4 and when blind-driven', () => {
+    for (const invariantId of ['INV1', 'INV11'] as const) {
+      const result = parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-inspect-host' }, { invariantId, blindDriven: false }, isProxy);
+      expect(result.ok && result.diagnosis.action).toBe('DA-inspect-host');
+      expect([...INVARIANT_ALLOWED_ACTIONS[invariantId]]).toContain('DA-inspect-host');
+    }
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-inspect-host' }, { invariantId: 'INV4', blindDriven: false }, isProxy)).toEqual({
+      ok: false,
+      escalate: true,
+      reason: 'disallowed-action',
+    });
+    expect(parseDoctorDiagnosisAnswer({ ...ANSWER, action: 'DA-inspect-host' }, { invariantId: 'INV11', blindDriven: true }, isProxy)).toMatchObject({
+      reason: 'disallowed-action',
+    });
+    const holders = INVARIANT_IDS.filter((id) => INVARIANT_ALLOWED_ACTIONS[id].includes('DA-inspect-host'));
+    expect(holders).toEqual(['INV1', 'INV11']);
   });
 
   it('allows only none when the failure is blind-driven, even where the check allows more', () => {
