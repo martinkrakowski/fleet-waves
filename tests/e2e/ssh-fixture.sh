@@ -284,6 +284,15 @@ chmod 600 "$home/.ssh/known_hosts"
   echo "UserKnownHostsFile $home/.ssh/known_hosts"
   echo 'StrictHostKeyChecking yes'
   echo 'BatchMode yes'
+  # Multiplex the plain alias: the e2e suite carries many single commands
+  # through it (git reads, existence probes, job polls) and one key exchange
+  # per command dominates the suite's wall clock. Every later command rides
+  # the first connection; `ControlPersist 10` keeps the master only briefly,
+  # and `stop` reaps any master left over either way (its argv carries this
+  # config path, so the forwarder scan signals it).
+  echo 'ControlMaster auto'
+  echo "ControlPath $d/ctl-%r@%h:%p"
+  echo 'ControlPersist 10'
   if [ "$hostd_ok" = true ]; then
     echo "SetEnv XDG_STATE_HOME=$d/xdg"
     echo ''
@@ -296,6 +305,9 @@ chmod 600 "$home/.ssh/known_hosts"
     echo "UserKnownHostsFile $home/.ssh/known_hosts"
     echo 'StrictHostKeyChecking yes'
     echo 'BatchMode yes'
+    # No multiplexing here on purpose: the agent session's ssh child must end
+    # the moment the forced-command agent ends, which is what turns a killed
+    # agent into the session's transport failure and the ssh fallback.
     echo "SetEnv XDG_STATE_HOME=$d/xdg"
   fi
 } > "$home/.ssh/config"
