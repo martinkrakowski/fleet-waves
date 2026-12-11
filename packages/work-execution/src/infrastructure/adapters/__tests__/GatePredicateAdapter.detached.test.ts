@@ -714,7 +714,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       rmSync(join(jobsDir(), record.jobRef), { recursive: true, force: true });
       const pollsBefore = executor.pollCalls;
       const second = await subject.evaluateGatePredicates(request(command, { jobKey: 'run-vanish', knownJobs: [record] }));
-      expect(executor.pollCalls).toBeGreaterThan(pollsBefore);
+      expect(executor.pollCalls - pollsBefore).toBe(1);
       const fresh = await adapter().evaluateGatePredicates(request(command, { jobKey: 'run-vanish', knownJobs: [record] }));
       expect(second.outcome).toBe('evaluated');
       if (second.outcome === 'evaluated') {
@@ -787,10 +787,38 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-unreach', knownJobs: jobs }));
       expect(first.outcome).toBe('pending');
       const afterFirst = failedPolls;
-      expect(afterFirst).toBeGreaterThan(0);
+      expect(afterFirst).toBe(1);
       const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-unreach', knownJobs: jobs }));
       expect(second.outcome).toBe('pending');
-      expect(failedPolls).toBeGreaterThan(afterFirst);
+      expect(failedPolls - afterFirst).toBe(1);
+      await sleep(1500);
+    }, 20_000);
+
+    it('a known job whose batch status is FINISHED and whose per-job poll is unreachable is polled exactly once in the pass', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const commands = [['sh', '-c', 'sleep 1; exit 0']];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-once-unreach' })));
+      expect(jobs).toHaveLength(1);
+      real.head = 'f'.repeat(40);
+      let failedPolls = 0;
+      executor = Object.assign(real, {
+        run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+            const lines = jobs.map((job) => `J ${job.jobRef} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\n`).join('');
+            return { exitCode: 0, signal: null, stdout: `${lines}END ${jobs.length}\n`, stderr: '' };
+          }
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
+            failedPolls += 1;
+            return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
+          }
+          return HybridExecutor.prototype.run.call(real, argv, options);
+        },
+      });
+      const result = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-once-unreach', knownJobs: jobs }));
+      expect(result.outcome).toBe('pending');
+      expect(failedPolls).toBe(1);
       await sleep(1500);
     }, 20_000);
 
@@ -828,7 +856,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       });
       const result = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-secondhold', knownJobs: jobs }));
       expect(result.outcome).toBe('pending');
-      expect(droppedPolls).toBeGreaterThan(0);
+      expect(droppedPolls).toBe(1);
       await sleep(1500);
     }, 20_000);
 
@@ -873,7 +901,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const pollsBefore = real.pollCalls;
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
-      expect(real.pollCalls).toBeGreaterThan(pollsBefore);
+      expect(real.pollCalls - pollsBefore).toBe(1);
       await expectCounterLines(counter, 1);
     }, 20_000);
 
