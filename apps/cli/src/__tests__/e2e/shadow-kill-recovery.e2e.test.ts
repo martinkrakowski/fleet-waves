@@ -55,8 +55,14 @@ const HEAD12 = HEAD.slice(0, 12);
 const OWNER = 'fleet-org';
 const REPO_A = 'alpha';
 
-/** The base instant every clock read in this file answers, fixed once at load. */
-const T0 = new Date().toISOString();
+/**
+ * The base instant every clock read in a test answers. It is re-taken from the
+ * wall clock before each test: the forge read adapter measures its remaining
+ * budget against the real clock (`deadlineMs - Date.now()`), so a base fixed at
+ * file load would let real time elapsed over earlier tests exhaust a later
+ * test's 5 s tick budget before it ran.
+ */
+let T0 = new Date().toISOString();
 
 let clockOffsetMs = 0;
 
@@ -88,6 +94,7 @@ afterEach(() => {
 // CO-WD9a: no test in this file may ever start a real speech program, even when
 // a developer has FLEET_AUDIBLE_ALERT set in their own shell.
 beforeEach(() => {
+  T0 = new Date().toISOString();
   clockOffsetMs = 0;
   vi.stubEnv('FLEET_AUDIBLE_ALERT', '');
 });
