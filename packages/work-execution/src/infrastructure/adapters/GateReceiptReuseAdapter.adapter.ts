@@ -53,6 +53,8 @@ export const GATE_RECEIPT_DEFAULT_DEADLINE_MS = 5000;
 const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
 const MAX_TEMP_SWEEP = 100;
 const MAX_FOREIGN_ENTRIES = 1000;
+/** A full store is evicted down to this share of its cap, so the next writes do not each evict. */
+const EVICT_TARGET_SHARE = 0.9;
 const MAX_RECEIPT_REF_LENGTH = 200;
 const RECEIPT_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@#+=-]*$/;
 const RECORD_FILE_PATTERN = /^[0-9a-f]{64}\.json$/;
@@ -62,7 +64,10 @@ export interface GateReceiptReuseAdapterOptions {
   readonly stateDir?: string;
   /** Every write is refused with `store-read-only`. */
   readonly readOnly?: boolean;
-  /** Most receipts the store holds (default 2000); past it a new key is refused with `store-full`. */
+  /**
+   * Most receipts the store holds (default 2000). Past it the oldest receipts are evicted to make room for a
+   * new key; a store that cannot be evicted from refuses the new key with `store-full`.
+   */
   readonly maxRecords?: number;
   /** Deadline of one call in milliseconds (default 5000); past it the call is a miss or a refusal. */
   readonly deadlineMs?: number;
@@ -262,6 +267,8 @@ export class GateReceiptReuseAdapter implements GateReceiptReusePort {
   private readonly deadlineMs: number;
   private readonly root: string | null;
   private tempCounter = 0;
+  private evicted = 0;
+  private fullRefusals = 0;
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options?: GateReceiptReuseAdapterOptions) {
@@ -276,6 +283,16 @@ export class GateReceiptReuseAdapter implements GateReceiptReusePort {
       typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) && deadlineMs >= 1
         ? deadlineMs
         : GATE_RECEIPT_DEFAULT_DEADLINE_MS;
+  }
+
+  /** Receipts removed to make room since construction. */
+  get evictedReceiptCount(): number {
+    return this.evicted;
+  }
+
+  /** New keys refused `store-full` since construction (the store could not make room). */
+  get storeFullRefusalCount(): number {
+    return this.fullRefusals;
   }
 
   async findGateReceipt(key: GateReceiptKey): Promise<FindGateReceiptResult> {
@@ -401,7 +418,8 @@ export class GateReceiptReuseAdapter implements GateReceiptReusePort {
         return refusal;
       }
       const replacing = existing.status === 'unreadable';
-      if (!replacing && (await this.storeIsFull(directory))) {
+      if (!replacing && (await this.storeIsFull(directory)) && !(await this.evictOldest(directory, target, call))) {
+        this.fullRefusals += 1;
         return { outcome: 'refused', reason: 'store-full' };
       }
       return await this.writeOnce(directory, target, key, serializeReceipt(key, receipt), replacing, call);
@@ -431,11 +449,19 @@ export class GateReceiptReuseAdapter implements GateReceiptReusePort {
     if (this.memory.has(canonical)) {
       return { outcome: 'already-recorded' };
     }
-    if (this.memory.size >= this.maxRecords) {
-      return { outcome: 'refused', reason: 'store-full' };
-    }
     if (call.expired) {
       return { outcome: 'refused', reason: 'store-timeout' };
+    }
+    if (this.memory.size >= this.maxRecords) {
+      // Map order is insertion order: the first keys are the oldest receipts.
+      const keep = Math.floor(this.maxRecords * EVICT_TARGET_SHARE);
+      for (const oldest of [...this.memory.keys()]) {
+        if (this.memory.size <= keep) {
+          break;
+        }
+        this.memory.delete(oldest);
+        this.evicted += 1;
+      }
     }
     this.memory.set(canonical, receipt);
     return { outcome: 'recorded' };
@@ -570,6 +596,66 @@ export class GateReceiptReuseAdapter implements GateReceiptReusePort {
       }
     }
     return records >= this.maxRecords;
+  }
+
+  /**
+   * Make room in a full store: remove the oldest receipt files (by mtime) down to 90% of the cap. Only plain
+   * files named like a receipt are candidates; `target` (the key being written) is never removed. Returns
+   * false, leaving the store readable, when it cannot be listed, holds no candidate or a removal fails.
+   */
+  private async evictOldest(directory: string, target: string, call: RecordCall): Promise<boolean> {
+    if (call.expired) {
+      return false;
+    }
+    const keepName = path.basename(target);
+    const walkLimit = this.maxRecords + MAX_TEMP_SWEEP + MAX_FOREIGN_ENTRIES;
+    const candidates: { name: string; mtimeMs: number }[] = [];
+    let total = 0;
+    try {
+      const dirHandle = await fs.opendir(directory);
+      let walked = 0;
+      try {
+        for await (const entry of dirHandle) {
+          walked += 1;
+          if (walked > walkLimit) {
+            return false;
+          }
+          if (!RECORD_FILE_PATTERN.test(entry.name)) {
+            continue;
+          }
+          total += 1;
+          if (entry.name === keepName) {
+            continue;
+          }
+          const stat = await fs.lstat(path.join(directory, entry.name));
+          if (stat.isFile()) {
+            candidates.push({ name: entry.name, mtimeMs: stat.mtimeMs });
+          }
+        }
+      } finally {
+        try {
+          await dirHandle.close();
+        } catch {
+          // already closed by the iterator
+        }
+      }
+      const keep = Math.floor(this.maxRecords * EVICT_TARGET_SHARE);
+      // At least enough room for the new receipt; normally down to the target share with it counted.
+      const needed = total - this.maxRecords + 1;
+      if (candidates.length < needed) {
+        return false;
+      }
+      const removeCount = Math.min(candidates.length, Math.max(needed, total - keep + 1));
+      candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1));
+      call.committing = true;
+      for (const victim of candidates.slice(0, removeCount)) {
+        await fs.rm(path.join(directory, victim.name));
+        this.evicted += 1;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
