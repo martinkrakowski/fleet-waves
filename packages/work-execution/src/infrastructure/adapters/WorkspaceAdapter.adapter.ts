@@ -2030,7 +2030,12 @@ export class WorkspaceAdapter implements WorkspacePort {
     try {
       // 2b. The clone's own configuration is read (names only) before any
       //     other command; an untrusted key refuses, an unanswered read is unknown.
-      const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+      const configCheck = await checkCloneConfigTrusted(
+        executor,
+        clonePath,
+        GIT_TIMEOUT_MS,
+        request.expectedRepository,
+      );
       if (configCheck.outcome === 'refused') {
         return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
       }
@@ -2136,7 +2141,12 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     const ref = `refs/heads/${request.baseBranch}`;
     try {
-      const configCheck = await checkCloneConfigTrusted(executor, request.clonePath, GIT_TIMEOUT_MS);
+      const configCheck = await checkCloneConfigTrusted(
+        executor,
+        request.clonePath,
+        GIT_TIMEOUT_MS,
+        request.expectedRepository,
+      );
       if (configCheck.outcome === 'refused') {
         return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
       }
