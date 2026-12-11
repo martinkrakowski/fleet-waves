@@ -14,7 +14,11 @@ export function createStdioTransport(options: StdioTransportOptions): HostdTrans
       const decoder = new FrameDecoder();
       for await (const chunk of options.input) {
         const result = decoder.push(chunk);
-        if (result.error !== undefined) throw new Error(result.error);
+        if (result.error !== undefined) {
+          // Closed before the throw, so nothing is written while the iterators unwind.
+          closed = true;
+          throw new Error(result.error);
+        }
         for (const frame of result.frames) yield frame;
       }
     },

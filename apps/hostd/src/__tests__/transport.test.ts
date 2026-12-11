@@ -199,35 +199,36 @@ describe('hostd session over a transport', () => {
     expect(transport.responsesFor('big')).toEqual([refusal('big', 'internal')]);
   });
 
-  it('answers internal when sending a response fails', async () => {
+  it('sends no second answer when sending an audited response fails', async () => {
     const transport = new FakeTransport();
     transport.rejects = (frame) => frame['ok'] === true;
-    const { done } = start({ transport });
+    const { done, auditLines } = start({ transport });
     transport.push(request('p1'));
     transport.end();
     expect(await done).toBe(0);
-    expect(transport.responsesFor('p1')).toEqual([refusal('p1', 'internal')]);
+    expect(transport.sendAttempts).toBe(2);
+    expect(transport.responsesFor('p1')).toEqual([]);
+    expect(auditLines.map((line) => (JSON.parse(line) as Frame)['outcome'])).toEqual(['ok']);
   });
 
-  it('tries the fallback once and carries on when it cannot be sent either', async () => {
+  it('ends the session with 1 when a synchronous refusal cannot be sent, without a retry', async () => {
     const transport = new FakeTransport();
     transport.rejects = (frame) => frame['id'] !== undefined;
     const { done } = start({ transport });
     transport.push(request('n1', 'nope'));
     transport.end();
-    expect(await done).toBe(0);
-    // The hello, the refusal and its one fallback.
-    expect(transport.sendAttempts).toBe(3);
+    expect(await done).toBe(1);
+    // The hello and the one refusal.
+    expect(transport.sendAttempts).toBe(2);
     expect(transport.closes).toBe(1);
   });
 
-  it('returns 1 and closes transport when the hello cannot be sent', async () => {
+  it('rejects when the hello cannot be sent', async () => {
     const transport = new FakeTransport();
     transport.rejects = () => true;
     const { done } = start({ transport });
     transport.end();
-    expect(await done).toBe(1);
-    expect(transport.closes).toBe(1);
+    await expect(done).rejects.toThrow('send failure');
   });
 
   it('keeps the exit code when close fails', async () => {
@@ -309,6 +310,25 @@ describe('stdio transport', () => {
       })(),
     ).rejects.toThrow('not-an-object');
     expect(received).toEqual([]);
+  });
+
+  it('writes no response after a malformed frame that follows a request without a gap', async () => {
+    const written: Uint8Array[] = [];
+    const config = CONFIG_OK;
+    const done = runSession({
+      input: (async function* () {
+        yield Buffer.from(JSON.stringify(request('p1')) + '\n');
+        yield Buffer.from('[]\n');
+      })(),
+      output: { write: (bytes: Uint8Array) => written.push(bytes) },
+      config,
+      handlers: new Map([['host.probe', probeHandler(config)]]),
+      audit: createAuditLog({ append: async () => undefined }),
+      agentVersion: AGENT,
+    });
+    expect(await done).toBe(1);
+    expect(written).toHaveLength(1);
+    expect(Buffer.from(written[0] as Uint8Array).toString()).toContain('"hello"');
   });
 
   it('writes nothing once closed', async () => {

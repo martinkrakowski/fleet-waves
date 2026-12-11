@@ -70,17 +70,7 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
 
   const respond = (id: string, encoded: Encoded | undefined): void => {
     if (ended || encoded === undefined) return;
-    try {
-      transport.send(encoded.frame);
-    } catch {
-      const fallback = encodeResponse(id, 'internal');
-      if (fallback === undefined) return;
-      try {
-        transport.send(fallback.frame);
-      } catch {
-        // The transport has failed; there is nowhere left to answer.
-      }
-    }
+    transport.send(encoded.frame);
   };
 
   const refuse = (id: string, code: HostdErrorCode): void => {
@@ -189,8 +179,9 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
     }
   };
 
+  // A failing hello rejects, so the caller reports the start failure.
+  transport.send({ hello: 'fleet-hostd', protocol: 1, agent: agentVersion, verbs });
   try {
-    transport.send({ hello: 'fleet-hostd', protocol: 1, agent: agentVersion, verbs });
     for await (const frame of transport.receive()) {
       if (!handleFrame(frame)) {
         // Set before leaving the loop, so nothing is sent while the iterator unwinds.
