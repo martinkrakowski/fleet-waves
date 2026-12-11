@@ -182,6 +182,9 @@ const RESOURCE_EXHAUSTED_EXIT_CODES: ReadonlySet<number> = new Set([137, 143]);
 /** The slot wait may use at most a third of the command budget, capped at 600 s. */
 const GATE_SLOT_MAX_WAIT_SECONDS = 600;
 const GATE_SLOT_WAIT_DIVISOR_MS = 3000;
+/** How often a detached command that hit the slot wait limit is started again in the same gate generation. */
+const GATE_SLOT_RETRY_MAX = 3;
+const GATE_SLOT_RETRIES_EXHAUSTED_DETAIL = 'gate slot wait retries exhausted';
 const GIT_TIMEOUT_MS = 60 * 1000;
 /**
  * Unit GATE1: CI's `e2e` job bounds `yarn build` plus both e2e steps to 15
@@ -449,6 +452,11 @@ const COMMAND_RUN_ERROR_CODES: ReadonlySet<CommandRunErrorCode> = new Set(['time
 /** A run that never reported a completed exit is not a verdict. Untrusted runtime input: an unusable shape reads as failed. */
 function gitFailed(run: unknown): boolean {
   return !isUsableRun(run) || run.error !== undefined || run.exitCode === null;
+}
+
+/** The job role of attempt `attempt` of command `index`: `c<index>` first, then `c<attempt * 100 + index>`. */
+function retryRole(index: number, attempt: number): string {
+  return 'c' + String(attempt * 100 + index);
 }
 
 /** The last stderr line after stripping one trailing newline, trimmed. */
@@ -2332,6 +2340,15 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return this.diffUnknown(started, 'diff check error: ' + result.reason);
   }
 
+  /** The highest retry attempt already journalled for a command; at most GATE_SLOT_RETRY_MAX lookups. */
+  private currentAttempt(detached: DetachedGateContext, index: number): number {
+    let n = 0;
+    while (n < GATE_SLOT_RETRY_MAX && detached.known.has(detached.keyHash + '-' + retryRole(index, n + 1))) {
+      n += 1;
+    }
+    return n;
+  }
+
   private async runCommand(
     executor: CommandExecutorPort,
     worktreePath: string,
@@ -2391,79 +2408,94 @@ export class GatePredicateAdapter implements GatePredicatePort {
       [...ciEnvPrefix(command), ...command.argv],
       waitSeconds,
     );
+    // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
+    // one trailing newline) is the fixed `gate-slot` line is host congestion,
+    // not the command's own verdict — earlier stderr lines (ssh warnings) do
+    // not matter. A detached slot wait is retried in place, in the same gate
+    // generation, at most GATE_SLOT_RETRY_MAX times, each retry on the role
+    // `c<attempt * 100 + index>`; a retry that is still running leaves the pass
+    // pending and carries no cause. Exhaustion, or a run without detached
+    // jobs, returns `unknown` with cause `gate-slot-wait-limit`, which parks
+    // the run `ambiguous` at the gate, fail closed and visible to the owner.
+    // A run carrying an executor error (such as an executor timeout) is never
+    // congestion, even when its partial stderr ends with the fixed line — its
+    // exit code is not the command's verdict. Without a declared gate slot,
+    // exit 75 is the command's own result. Any other exit 75 stays the
+    // command's result.
+    let attempt = ciRunState.detached === undefined ? 0 : this.currentAttempt(ciRunState.detached, index);
     let run: CommandRunResult;
-    try {
-      const ran = await this.runMaybeDetached(
-        executor,
-        ciRunState.detached,
-        'c' + String(index),
-        worktreePath,
-        argv,
-        { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
-      );
-      if (ran === JOB_PENDING) {
+    let slotWait = false;
+    for (;;) {
+      try {
+        const ran = await this.runMaybeDetached(
+          executor,
+          ciRunState.detached,
+          retryRole(index, attempt),
+          worktreePath,
+          argv,
+          { timeoutMs: effectiveTimeoutMs, maxBufferBytes: this.maxOutputBytes },
+        );
+        if (ran === JOB_PENDING) {
+          return {
+            name,
+            kind: 'command',
+            verdict: 'unknown',
+            exitCode: null,
+            durationMs: this.nowMs() - started,
+            detail: 'gate job still running',
+          };
+        }
+        run = ran.run;
+        if (ran.elapsedMs !== null) {
+          // A detached job's own wall time, from the host clock, not this poll's.
+          started = this.nowMs() - ran.elapsedMs;
+        }
+      } catch {
         return {
           name,
           kind: 'command',
           verdict: 'unknown',
           exitCode: null,
           durationMs: this.nowMs() - started,
-          detail: 'gate job still running',
+          detail: 'command did not complete',
         };
       }
-      run = ran.run;
-      if (ran.elapsedMs !== null) {
-        // A detached job's own wall time, from the host clock, not this poll's.
-        started = this.nowMs() - ran.elapsedMs;
+      // Untrusted runtime input: a run whose shape is not a usable record (a
+      // non-string stream, a wrong exit code, a getter on any field) is refused
+      // whole — no field is read afterwards, so a getter is never invoked and a
+      // wrong-typed value can never pass.
+      if (!isUsableRun(run)) {
+        return {
+          name,
+          kind: 'command',
+          verdict: 'unknown',
+          exitCode: null,
+          durationMs: this.nowMs() - started,
+          detail: 'command did not complete',
+        };
       }
-    } catch {
-      return {
-        name,
-        kind: 'command',
-        verdict: 'unknown',
-        exitCode: null,
-        durationMs: this.nowMs() - started,
-        detail: 'command did not complete',
-      };
+      slotWait =
+        gateSlot !== undefined &&
+        run.error === undefined &&
+        run.exitCode === GATE_SLOT_EXIT_CODE &&
+        lastStderrLine(run.stderr) === GATE_SLOT_WAIT_LIMIT_LINE;
+      if (slotWait && ciRunState.detached !== undefined && attempt < GATE_SLOT_RETRY_MAX) {
+        attempt += 1;
+        continue;
+      }
+      break;
     }
-    // Untrusted runtime input: a run whose shape is not a usable record (a
-    // non-string stream, a wrong exit code, a getter on any field) is refused
-    // whole — no field is read afterwards, so a getter is never invoked and a
-    // wrong-typed value can never pass.
-    if (!isUsableRun(run)) {
-      return {
-        name,
-        kind: 'command',
-        verdict: 'unknown',
-        exitCode: null,
-        durationMs: this.nowMs() - started,
-        detail: 'command did not complete',
-      };
-    }
-
-    // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
-    // one trailing newline) is the fixed `gate-slot` line is host congestion,
-    // not the command's own verdict — earlier stderr lines (ssh warnings) do
-    // not matter. A congestion `unknown` verdict parks the run `ambiguous` at
-    // the gate, fail closed and visible to the owner; automatic wait-and-retry
-    // is a separate unit (KF-30c). A run carrying an executor error (such as
-    // an executor timeout) is never congestion, even when its partial stderr
-    // ends with the fixed line — its exit code is not the command's verdict.
-    // Without a declared gate slot, exit 75 is the command's own result. Any
-    // other exit 75 stays the command's result.
-    if (
-      gateSlot !== undefined &&
-      run.error === undefined &&
-      run.exitCode === GATE_SLOT_EXIT_CODE &&
-      lastStderrLine(run.stderr) === GATE_SLOT_WAIT_LIMIT_LINE
-    ) {
+    if (slotWait) {
       return {
         name,
         kind: 'command',
         verdict: 'unknown',
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: 'gate slot wait limit reached',
+        detail:
+          ciRunState.detached === undefined
+            ? 'gate slot wait limit reached'
+            : GATE_SLOT_RETRIES_EXHAUSTED_DETAIL,
         cause: 'gate-slot-wait-limit',
       };
     }
