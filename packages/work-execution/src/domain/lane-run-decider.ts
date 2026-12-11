@@ -1794,7 +1794,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       }
     }
 
-    // G4h: the halt-marker exit for a halted park with a stop pending (not a resume).
+    // G4h: the halt-marker exit (not a resume): any `halted` park enters `parkedFrom`
+    // once `facts.halted` is false, whether or not `stopMode` is set.
     const haltLift = laneRunHaltLiftExit({ record, state: facts.state, halted: facts.halted, stopMode: facts.stopMode });
     if (haltLift !== null) {
       return enter(haltLift);
@@ -1952,7 +1953,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     }
 
     // G5: parked waits for a resume or the owner's answer (the owner-merge
-    // park's own exit is G3e above).
+    // park's own exit is G3e above; a `halted` park leaves by G4h once no halt
+    // is in force and does not wait for a resume).
     if (facts.state === 'parked') {
       return wait('parked');
     }
