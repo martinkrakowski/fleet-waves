@@ -1,0 +1,195 @@
+/**
+ * Gate command progress: one best-effort journal entry per running gate
+ * command (`<prefix>progress:<index>`), and the status-side reader. The entry
+ * never carries a verdict, and its id suffix is not all digits, so the
+ * predicate-result projections skip it.
+ */
+
+import { containsSecretShape } from '@fleet/shared';
+import type { LaneRunGatingView } from '../ports/in/InspectLaneRunsPort.in-port.js';
+import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+
+const GATE_RUN_SCAN_MAX = 9;
+const NAME_MAX_CHARS = 200;
+const WITHHELD_NAME = 'name withheld';
+
+/** Same format as the use case's gate run prefix (run 0 has no suffix). */
+function progressRunPrefix(attemptId: string, head: string, run: number): string {
+  return run === 0 ? `${attemptId}:accept:${head}:` : `${attemptId}:accept:${head}/g${run}:`;
+}
+
+/** The progress entry for the lowest running command index, or null when none can be built. */
+export function gateProgressEntryFor(input: {
+  prefix: string;
+  jobRefs: readonly string[];
+  commandNames: readonly string[];
+}): { id: string; detail: string } | null {
+  if (input.jobRefs.length === 0) {
+    return null;
+  }
+  let lowest = Number.POSITIVE_INFINITY;
+  for (const ref of input.jobRefs) {
+    const match = /-c(\d{1,6})$/.exec(typeof ref === 'string' ? ref : '');
+    if (match === null) {
+      return null;
+    }
+    lowest = Math.min(lowest, Number.parseInt(match[1]!, 10));
+  }
+  if (lowest >= input.commandNames.length) {
+    return null;
+  }
+  try {
+    const rawName = input.commandNames[lowest]!.slice(0, NAME_MAX_CHARS);
+    const name = containsSecretShape(rawName) ? WITHHELD_NAME : rawName;
+    const detail = [lowest, input.commandNames.length, name].map((field) => encodeURIComponent(String(field))).join(' ');
+    return { id: `${input.prefix}progress:${lowest}`, detail };
+  } catch {
+    return null;
+  }
+}
+
+function parseDigits(text: string): number | null {
+  return /^\d{1,9}$/.test(text) ? Number.parseInt(text, 10) : null;
+}
+
+interface SafeEntry {
+  readonly id: string;
+  readonly detail: string | null;
+  readonly recordedAtIso: unknown;
+}
+
+function safeEntryOf(raw: unknown, attemptId: string): SafeEntry | null {
+  try {
+    if (raw === null || typeof raw !== 'object') {
+      return null;
+    }
+    const entry = raw as Record<string, unknown>;
+    const id = entry['id'];
+    if (typeof id !== 'string' || entry['attemptId'] !== attemptId || entry['action'] !== 'accept') {
+      return null;
+    }
+    const detail = entry['detail'];
+    return {
+      id,
+      detail: typeof detail === 'string' ? detail : null,
+      recordedAtIso: entry['recordedAtIso'],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseProgress(entry: SafeEntry, idIndex: number): LaneRunGatingView & { readonly index: number } | null {
+  if (entry.detail === null) {
+    return null;
+  }
+  const fields = entry.detail.split(' ');
+  if (fields.length !== 3) {
+    return null;
+  }
+  try {
+    const index = parseDigits(decodeURIComponent(fields[0]!));
+    const total = parseDigits(decodeURIComponent(fields[1]!));
+    const name = decodeURIComponent(fields[2]!);
+    if (index === null || total === null || total < 1 || index >= total || index !== idIndex) {
+      return null;
+    }
+    return {
+      index,
+      commandNumber: index + 1,
+      commandCount: total,
+      name,
+      startedAtIso: typeof entry.recordedAtIso === 'string' ? entry.recordedAtIso : '',
+      state: 'pending',
+      line: `gating: command ${index + 1} of ${total}: ${name}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The running-command view from the stored journal entries; entries are untrusted. */
+export function readGateProgress(entries: unknown, attemptId: string, headSha: string): LaneRunGatingView | null {
+  if (!Array.isArray(entries)) {
+    return null;
+  }
+  const safe: SafeEntry[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = safeEntryOf(entries[i], attemptId);
+    if (entry !== null) {
+      safe.push(entry);
+    }
+  }
+  for (let run = GATE_RUN_SCAN_MAX; run >= 0; run -= 1) {
+    const prefix = progressRunPrefix(attemptId, headSha, run);
+    const inRun = safe.filter((entry) => entry.id.startsWith(prefix));
+    if (inRun.length === 0) {
+      continue;
+    }
+    let best: (LaneRunGatingView & { readonly index: number }) | null = null;
+    for (const entry of inRun) {
+      const suffix = entry.id.slice(prefix.length);
+      const resultIndex = parseDigits(suffix);
+      if (resultIndex !== null && /^\d+$/.test(suffix)) {
+        if (resultIndex >= 1) {
+          return null;
+        }
+        continue;
+      }
+      if (!suffix.startsWith('progress:')) {
+        continue;
+      }
+      const idIndex = parseDigits(suffix.slice('progress:'.length));
+      if (idIndex === null) {
+        continue;
+      }
+      const parsed = parseProgress(entry, idIndex);
+      if (parsed !== null && (best === null || parsed.index > best.index)) {
+        best = parsed;
+      }
+    }
+    if (best === null) {
+      return null;
+    }
+    return {
+      commandNumber: best.commandNumber,
+      commandCount: best.commandCount,
+      name: best.name,
+      startedAtIso: best.startedAtIso,
+      state: best.state,
+      line: best.line,
+    };
+  }
+  return null;
+}
+
+/** The gating view for a run's status, or null; every failure to read yields null. */
+export async function gatingViewOf(
+  deps: {
+    attemptRepo?: Pick<AttemptRepositoryPort, 'findAttemptById'>;
+    executionJournal?: { listJournalEntriesForAttempt?: ExecutionJournalPort['listJournalEntriesForAttempt'] };
+  },
+  state: unknown,
+  attemptId: string | null,
+): Promise<LaneRunGatingView | null> {
+  if (state !== 'gating' || typeof attemptId !== 'string' || attemptId.length === 0) {
+    return null;
+  }
+  const attemptRepo = deps.attemptRepo;
+  const journal = deps.executionJournal;
+  if (attemptRepo === undefined || journal === undefined || typeof journal.listJournalEntriesForAttempt !== 'function') {
+    return null;
+  }
+  try {
+    const attempt = await attemptRepo.findAttemptById(attemptId);
+    const head = attempt?.artifacts?.headCommit;
+    if (typeof head !== 'string' || head.length === 0) {
+      return null;
+    }
+    const entries: unknown = await journal.listJournalEntriesForAttempt(attemptId);
+    return readGateProgress(entries, attemptId, head);
+  } catch {
+    return null;
+  }
+}
