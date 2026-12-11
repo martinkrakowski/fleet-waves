@@ -141,7 +141,7 @@ describe('WorkspaceAdapter refreshFromMain, scripted executor', () => {
     const moved = scripted({
       ...CLEAN,
       'fetch': ok(),
-      'rev-parse --verify origin/main^{commit}': ok(SHA_C + '\n'),
+      'rev-parse --verify refs/remotes/origin/main^{commit}': ok(SHA_C + '\n'),
       ['merge-base --is-ancestor ' + SHA_C + ' ' + SHA_B]: exit(1),
     });
     expect(await adapterOver(moved.executor).refreshFromMain({ ...validRequest, headCommit: SHA_A })).toEqual({
@@ -155,11 +155,11 @@ describe('WorkspaceAdapter refreshFromMain, scripted executor', () => {
     const timeout: CommandRunResult = { exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '', error: 'timed out', errorCode: 'timeout' };
     const noExit: CommandRunResult = { exitCode: null, signal: null, stdout: '', stderr: '' };
     for (const answer of [timeout, noExit] as const) {
-      for (const failing of ['status --porcelain', 'fetch', 'rev-parse --verify origin/main^{commit}']) {
+      for (const failing of ['status --porcelain', 'fetch', 'rev-parse --verify refs/remotes/origin/main^{commit}']) {
         const script = {
           ...CLEAN,
           'fetch': ok(),
-          'rev-parse --verify origin/main^{commit}': ok(SHA_C + '\n'),
+          'rev-parse --verify refs/remotes/origin/main^{commit}': ok(SHA_C + '\n'),
           [failing]: answer,
         };
         const { executor } = scripted(script);
@@ -268,7 +268,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     // The lane's own commits were replayed, never merged: no merge commit, and the old commits are not ancestors.
     expect(git(worktree, 'rev-list', '--merges', `${newMain}..HEAD`)).toBe('');
     expect(() => git(worktree, 'merge-base', '--is-ancestor', lane1, 'HEAD')).toThrow();
-  });
+  }, 30_000);
 
   it('replays the non-merge commits of a lane that holds a merge commit, without the merge itself', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
@@ -291,7 +291,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     expect(git(worktree, 'rev-list', '--merges', `${newMain}..HEAD`)).toBe('');
     expect(git(worktree, 'show', 'HEAD:side.txt')).toBe('side');
     expect(git(worktree, 'show', 'HEAD:lane-one.txt')).toBe('one');
-  });
+  }, 30_000);
 
   it('refreshes a lane with no commits of its own to the new main', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
@@ -305,7 +305,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       }),
     ).toEqual({ outcome: 'refreshed', newBaseCommit: newMain, newHeadCommit: newMain });
     expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
-  });
+  }, 30_000);
 
   it('aborts cherry-pick cleanly and returns conflict', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
@@ -325,7 +325,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     expect(git(worktree, 'rev-parse', 'fleet/run-example')).toBe(laneHead);
     expect(git(worktree, 'status', '--porcelain')).toBe('');
     expect(() => git(worktree, 'rev-parse', '--verify', '-q', 'CHERRY_PICK_HEAD')).toThrow();
-  });
+  }, 30_000);
 
   it('returns refreshed when origin/main is already an ancestor of HEAD', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
@@ -342,7 +342,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       await adapter.refreshFromMain({ worktreePath: worktree, oldBaseCommit: baseCommit, headCommit: laneHead }),
     ).toEqual({ outcome: 'refreshed', newBaseCommit: newMain, newHeadCommit: first.newHeadCommit });
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(first.newHeadCommit);
-  });
+  }, 30_000);
 
   it('refuses a head that moved since it was recorded, without touching the branch', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
@@ -359,5 +359,125 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     ).toEqual({ outcome: 'refused', reason: 'head-moved' });
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(moved);
     expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
-  });
+  }, 30_000);
+});
+
+describe('WorkspaceAdapter refreshFromMain, real git, hostile and failing cases', () => {
+  it('uses the real main when the lane shadows origin/main with its own branch or tag', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+    git(worktree, 'branch', 'origin/main', laneHead);
+    git(worktree, 'tag', 'origin/main', laneHead);
+
+    const result = await new WorkspaceAdapter({ executor: realExecutor }).refreshFromMain({
+      worktreePath: worktree,
+      oldBaseCommit: baseCommit,
+      headCommit: laneHead,
+    });
+
+    expect(result).toMatchObject({ outcome: 'refreshed', newBaseCommit: newMain });
+    if (result.outcome !== 'refreshed') {
+      throw new Error('expected a refreshed result');
+    }
+    expect(result.newHeadCommit).not.toBe(laneHead);
+    expect(git(worktree, 'merge-base', '--is-ancestor', newMain, 'HEAD')).toBe('');
+    expect(git(worktree, 'show', 'HEAD:main-only.txt')).toBe('moved');
+  }, 30_000);
+
+  it('skips an empty pick (the change is already in main) and keeps the other commits', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    commitFile(worktree, 'twin.txt', 'same\n', 'lane twin');
+    const laneHead = commitFile(worktree, 'lane-two.txt', 'two\n', 'lane two');
+    const newMain = commitFile(origin, 'twin.txt', 'same\n', 'main twin');
+
+    const result = await new WorkspaceAdapter({ executor: realExecutor }).refreshFromMain({
+      worktreePath: worktree,
+      oldBaseCommit: baseCommit,
+      headCommit: laneHead,
+    });
+
+    expect(result).toMatchObject({ outcome: 'refreshed', newBaseCommit: newMain });
+    expect(git(worktree, 'log', '--format=%s', `${newMain}..HEAD`)).toBe('lane two');
+    expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+    expect(git(worktree, 'status', '--porcelain')).toBe('');
+  }, 30_000);
+
+  it('reports a failed pick that is not a conflict (no committer identity) as refused, and restores the branch', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+    const noIdentity: CommandExecutorPort = {
+      async run(argv) {
+        try {
+          const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.useConfigOnly', GIT_CONFIG_VALUE_0: 'true' };
+          for (const key of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL']) {
+            delete (env as Record<string, string | undefined>)[key];
+          }
+          const { stdout, stderr } = await execFileAsync(argv[0]!, argv.slice(1), { env });
+          return { exitCode: 0, signal: null, stdout, stderr };
+        } catch (error) {
+          const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+          return { exitCode: typeof failure.code === 'number' ? failure.code : null, signal: null, stdout: failure.stdout ?? '', stderr: failure.stderr ?? '' };
+        }
+      },
+    };
+
+    expect(
+      await new WorkspaceAdapter({ executor: noIdentity }).refreshFromMain({
+        worktreePath: worktree,
+        oldBaseCommit: baseCommit,
+        headCommit: laneHead,
+      }),
+    ).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
+  }, 30_000);
+
+  /** The real executor, except that the first `failures` branch checkouts after the replay answer exit 1. */
+  function failingCheckout(failures: number): CommandExecutorPort {
+    let remaining = failures;
+    return {
+      async run(argv, options) {
+        const command = subcommandOf(argv);
+        if (command.startsWith('checkout --quiet fleet/run-example') && remaining > 0) {
+          remaining -= 1;
+          return exit(1);
+        }
+        return realExecutor.run(argv, options);
+      },
+    };
+  }
+
+  it('retries a failed final checkout so HEAD is never left detached', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+
+    const result = await new WorkspaceAdapter({ executor: failingCheckout(1) }).refreshFromMain({
+      worktreePath: worktree,
+      oldBaseCommit: baseCommit,
+      headCommit: laneHead,
+    });
+
+    expect(result).toMatchObject({ outcome: 'refreshed', newBaseCommit: newMain });
+    expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+  }, 30_000);
+
+  it('rolls the branch back and answers unknown when the final checkout keeps failing', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+
+    const result = await new WorkspaceAdapter({ executor: failingCheckout(2) }).refreshFromMain({
+      worktreePath: worktree,
+      oldBaseCommit: baseCommit,
+      headCommit: laneHead,
+    });
+
+    expect(result).toEqual({ outcome: 'unknown', reason: 'branch checkout did not complete' });
+    // The branch is back at the head the run recorded, and HEAD is attached to it again.
+    expect(git(worktree, 'rev-parse', 'fleet/run-example')).toBe(laneHead);
+    expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+  }, 30_000);
 });

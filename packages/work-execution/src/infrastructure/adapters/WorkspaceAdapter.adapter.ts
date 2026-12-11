@@ -2303,14 +2303,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
 
       // 2. The new base: the fetched tip of origin/main.
-      const fetched = await git(['--quiet', 'origin', 'main'], true);
+      const fetched = await git(['--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main'], true);
       if (fetched === null) {
         return unknown('git fetch did not answer');
       }
       if (fetched.exitCode !== 0) {
         return { outcome: 'refused', reason: 'git-refused' };
       }
-      const baseRun = await git(['rev-parse', '--verify', 'origin/main^{commit}']);
+      const baseRun = await git(['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}']);
       if (baseRun === null) {
         return unknown('git rev-parse did not answer');
       }
@@ -2361,39 +2361,70 @@ export class WorkspaceAdapter implements WorkspacePort {
       if (detached.exitCode !== 0) {
         return { outcome: 'refused', reason: 'git-refused' };
       }
-      const restore = async (): Promise<void> => {
-        await git(['checkout', '--quiet', branch, '--']);
-      };
-      if (commits.length > 0) {
-        const picked = await git(['cherry-pick', ...commits]);
-        if (picked === null || picked.exitCode !== 0) {
-          const aborted = await git(['cherry-pick', '--abort']);
-          await restore();
-          if (picked === null || aborted === null) {
-            return unknown('git cherry-pick did not answer');
+      // Back on the branch; one retry, and the answer says whether HEAD is attached again.
+      const restore = async (): Promise<boolean> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const back = await git(['checkout', '--quiet', branch, '--']);
+          if (back !== null && back.exitCode === 0) {
+            return true;
           }
-          return { outcome: 'conflict' };
         }
+        return false;
+      };
+      const detachedUnknown = (): RefreshFromMainResult => unknown('branch checkout did not complete');
+      for (const commit of commits) {
+        const picked = await git(['cherry-pick', commit]);
+        if (picked === null) {
+          await git(['cherry-pick', '--abort']);
+          await restore();
+          return unknown('git cherry-pick did not answer');
+        }
+        if (picked.exitCode === 0) {
+          continue;
+        }
+        const unmerged = await git(['diff', '--name-only', '--diff-filter=U']);
+        const staged = await git(['diff', '--cached', '--quiet']);
+        const aborted = await git(['cherry-pick', '--abort']);
+        if (unmerged === null || staged === null || aborted === null) {
+          await restore();
+          return unknown('git cherry-pick did not answer');
+        }
+        if (unmerged.exitCode !== 0 || aborted.exitCode !== 0) {
+          return (await restore()) ? { outcome: 'refused', reason: 'git-refused' } : detachedUnknown();
+        }
+        if (unmerged.stdout.trim() !== '') {
+          return (await restore()) ? { outcome: 'conflict' } : detachedUnknown();
+        }
+        if (staged.exitCode === 0) {
+          // An empty pick (the change is already in main): skip it, never a conflict.
+          continue;
+        }
+        // Anything else (a missing committer identity, a refused hook): refused, not a conflict.
+        return (await restore()) ? { outcome: 'refused', reason: 'git-refused' } : detachedUnknown();
       }
       const newHeadRun = await git(['rev-parse', '--verify', 'HEAD^{commit}']);
       const newHead = newHeadRun === null ? '' : newHeadRun.stdout.trim();
       if (newHeadRun === null || newHeadRun.exitCode !== 0 || !BASE_COMMIT_PATTERN.test(newHead)) {
-        await restore();
+        if (!(await restore())) {
+          return detachedUnknown();
+        }
         return newHeadRun === null ? unknown('git rev-parse did not answer') : { outcome: 'refused', reason: 'git-refused' };
       }
 
       // 6. Move the branch by compare-and-swap, then check it out.
       const moved = await git(['update-ref', branchRef, newHead, oldHead]);
       if (moved === null || moved.exitCode !== 0) {
-        await restore();
+        if (!(await restore())) {
+          return detachedUnknown();
+        }
         return moved === null ? unknown('git update-ref did not answer') : { outcome: 'refused', reason: 'head-moved' };
       }
-      const back = await git(['checkout', '--quiet', branch, '--']);
-      if (back === null) {
-        return unknown('git checkout did not answer');
-      }
-      if (back.exitCode !== 0) {
-        return { outcome: 'refused', reason: 'git-refused' };
+      if (!(await restore())) {
+        // The branch moved but cannot be checked out: put the ref back (compare-and-swap) so a
+        // resume finds the branch at the head it recorded, then try once more to attach HEAD.
+        await git(['update-ref', branchRef, oldHead, newHead]);
+        await restore();
+        return detachedUnknown();
       }
       return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: newHead };
     } catch {

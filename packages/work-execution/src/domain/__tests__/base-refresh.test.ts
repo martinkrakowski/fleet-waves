@@ -90,7 +90,7 @@ function decide(input: unknown): ReturnType<typeof decideBaseRefresh> {
 
 const REFRESH = {
   kind: 'refresh',
-  strategy: 'merge-origin-main',
+  strategy: 'redispatch-from-main',
   fromBaseSha: BASE_SHA,
   toMainSha: MAIN_SHA,
   journalReasonCode: 'base-refreshed-from-main',
