@@ -47,9 +47,12 @@ export interface ReserveCapacityAtomicallyRequest {
    * claim — and which host's slot budget — arbitrates, or reports that no
    * candidate host has a free slot (`no-capacity`) or refuses with a reason.
    * When absent, `record` and `maxSlots` arbitrate as before.
+   * `allReservations` is every reservation record, released ones included,
+   * oldest first, read under the same lock as `held`.
    */
   readonly selectRecord?: (
     held: readonly CapacityReservationRecord[],
+    allReservations?: readonly CapacityReservationRecord[],
   ) => Promise<SelectRecordUnderLockVerdict>;
 }
 

@@ -1,5 +1,20 @@
 export * from './errors.js';
-export * from './envelope.js';
+export {
+  decodeBytes,
+  decodeHello,
+  decodeRequest,
+  decodeResponse,
+  encodeBytes,
+} from './envelope.js';
+export type {
+  BytesPayload,
+  HostdHello,
+  HostdRequest,
+  HostdResponse,
+  JsonObject,
+  JsonValue,
+} from './envelope.js';
+export * from './job-protocol.js';
 export * from './framing.js';
 export { decodeHostProbeArgs, decodeHostProbeResult } from './verbs/host-probe.js';
 export type { HostProbeArgs, HostProbeResult } from './verbs/host-probe.js';

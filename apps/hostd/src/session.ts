@@ -12,8 +12,17 @@ import {
 import { argsDigest, type AuditLog } from './audit-log.js';
 import type { ConfigLoadResult } from './config.js';
 
+/**
+ * The outcome a verb handler produces: either a decoded-JSON result the
+ * session re-validates against the verb's result schema, or a typed refusal
+ * carrying one closed-set error code that is answered as-is and audited.
+ */
+export type VerbHandlerOutcome =
+  | { readonly ok: true; readonly result: JsonObject }
+  | { readonly ok: false; readonly code: HostdErrorCode };
+
 export interface VerbHandler {
-  handle(args: unknown): JsonObject | Promise<JsonObject>;
+  handle(args: unknown): VerbHandlerOutcome | Promise<VerbHandlerOutcome>;
 }
 
 export interface SessionOptions {
@@ -96,9 +105,11 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
       let result: JsonObject | undefined;
       try {
         const produced = await handler.handle(args);
-        if (definition.decodeResult(produced).ok) {
+        if (!produced.ok) {
+          outcome = produced.code;
+        } else if (definition.decodeResult(produced.result).ok) {
           outcome = 'ok';
-          result = produced;
+          result = produced.result;
         }
       } catch {
         outcome = 'internal';
