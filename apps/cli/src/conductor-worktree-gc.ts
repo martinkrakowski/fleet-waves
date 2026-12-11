@@ -290,6 +290,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     const result = await withTimeout(runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
       dryRun,
       nowIso,
+      archiveUncollected: true,
       ...(input.maxRemovals !== undefined ? { maxRemovals: input.maxRemovals } : {}),
       ...(runDeadlineAtMs !== undefined ? { deadlineAtMs: runDeadlineAtMs } : {}),
       ...(input.skipRunIds !== undefined && input.skipRunIds.length > 0 ? { skipRunIds: input.skipRunIds } : {}),
