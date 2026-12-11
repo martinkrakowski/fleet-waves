@@ -28,7 +28,10 @@ import type {
   ForgeReadPort,
   PullRequestSnapshot,
 } from "../ports/out/ForgeReadPort.out-port.js";
-import type { WorkOrderRepositoryPort } from "../ports/out/WorkOrderRepositoryPort.out-port.js";
+import {
+  StaleWorkOrderRevisionError,
+  type WorkOrderRepositoryPort,
+} from "../ports/out/WorkOrderRepositoryPort.out-port.js";
 import type {
   ActionJournalEntryRecord,
   ActionJournalPullRequestRef,
@@ -1014,7 +1017,25 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
           }
         }
         // FOURTH: a completed merge advances the work order.
-        await this.markMerged(deps, workOrder);
+        if ((await this.markMerged(deps, workOrder)) === "conflict") {
+          try {
+            await this.appendJournal(
+              deps,
+              request,
+              attempt,
+              "ambiguous",
+              "work-order-save-conflict",
+              pullRequestRef,
+            );
+          } catch {
+            // A journalling failure does not change the result.
+          }
+          return {
+            outcome: "refused",
+            reason: "work-order-save-conflict",
+            forgeAmbiguous: true,
+          };
+        }
       }
 
       if (lanePlanFailure !== undefined) {
@@ -1107,18 +1128,42 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
     );
   }
 
-  /** A completed merge advances the work order to the terminal 'merged' state. */
+  /**
+   * A completed merge advances the work order to the terminal 'merged' state.
+   * A stale revision is retried twice, each time from a fresh read. 'conflict'
+   * means the record ended up stopped, or stayed behind after the last retry.
+   * A read that fails or finds nothing before a retry rethrows the save error.
+   */
   private async markMerged(
     deps: ExecuteAuthorizedForgeActionDependencies,
     workOrderRecord: WorkOrderRecord,
-  ): Promise<void> {
-    const workOrder = WorkOrder.fromRecord(workOrderRecord);
-    await deps.workOrderRepo.saveWorkOrder({
-      ...workOrderRecord,
-      state: "merged",
-      revision: workOrder.nextRevision(),
-      updatedAtIso: deps.now?.() ?? new Date().toISOString(),
-    });
+  ): Promise<"merged" | "conflict"> {
+    const maxRetries = 2;
+    let current = workOrderRecord;
+    for (let retries = 0; ; retries += 1) {
+      try {
+        await deps.workOrderRepo.saveWorkOrder({
+          ...current,
+          state: "merged",
+          revision: WorkOrder.fromRecord(current).nextRevision(),
+          updatedAtIso: deps.now?.() ?? new Date().toISOString(),
+        });
+        return "merged";
+      } catch (error: unknown) {
+        if (!(error instanceof StaleWorkOrderRevisionError)) throw error;
+        let fresh: WorkOrderRecord | null = null;
+        try {
+          fresh = await deps.workOrderRepo.findWorkOrderById(workOrderRecord.id);
+        } catch {
+          // Handled below like an absent record.
+        }
+        if (fresh?.state === "merged") return "merged";
+        if (retries === maxRetries) return "conflict";
+        if (fresh === null) throw error;
+        if (WorkOrder.fromRecord(fresh).isTerminal()) return "conflict";
+        current = fresh;
+      }
+    }
   }
 
   private async appendJournal(

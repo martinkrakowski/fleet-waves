@@ -488,13 +488,14 @@ const TUNNEL_EXIT_WAIT_MS = 2000;
  * so teardown can end the forwarders `release()` leaves running. A pid leaves
  * the set when its child closes, so a finished child's pid is never signaled.
  */
-function makeRunnerTunnelSpawner(sshConfigPath: string): {
+function makeRunnerTunnelSpawner(sshConfigPath: string, binDir: string): {
   readonly spawner: TunnelSpawner;
   readonly stopAll: () => Promise<void>;
 } {
   const pids = new Set<number>();
   const spawner: TunnelSpawner = (argv) => {
-    const child = spawn(argv[0]!, argv.slice(1), { stdio: 'ignore', detached: true });
+    // argv[0] is an absolute ssh path; the fixture's wrapper stands in for it.
+    const child = spawn(path.join(binDir, 'ssh'), argv.slice(1), { stdio: 'ignore', detached: true });
     const pid = child.pid;
     if (pid !== undefined) {
       pids.add(pid);
@@ -830,7 +831,7 @@ export async function startConductedFixture(
   };
   process.env.PATH = `${pathbin}:${e2e.bin}:${process.env.PATH ?? ''}`;
 
-  const runnerTunnels = makeRunnerTunnelSpawner(path.join(e2e.home, '.ssh', 'config'));
+  const runnerTunnels = makeRunnerTunnelSpawner(path.join(e2e.home, '.ssh', 'config'), e2e.bin);
   let stopped = false;
   // The `.lane/brief.md` a fix-placement failure made read-only (Q1c), restored on stop.
   let failedBriefPath: string | null = null;

@@ -105,6 +105,8 @@ export interface PrepareLaneWorktreeRequest {
   readonly baseCommit: string;
   /** Routes the executor to the reserved host. */
   readonly recordedHost: AttemptRunnerRecord;
+  /** The project's repository address; when set, the clone's `origin` URL must name it. */
+  readonly expectedRepository?: string;
 }
 
 export type PrepareLaneWorktreeResult =
@@ -118,7 +120,7 @@ export type PrepareLaneWorktreeResult =
       readonly outcome: 'refused';
       readonly reason: 'invalid-request' | 'path-exists-other' | 'branch-exists-other' | 'git-refused';
     }
-  /** The clone's own configuration carries a key that is not trusted (masked names, at most 16, never values). */
+  /** The clone's own configuration is not trusted: key names only (masked, at most 16), never values. */
   | {
       readonly outcome: 'refused';
       readonly reason: 'clone-config-untrusted';
@@ -140,6 +142,8 @@ export interface ResolveBaseTipRequest {
   readonly baseBranch: BaseBranchValue;
   /** Routes the executor to the reserved host. */
   readonly recordedHost: AttemptRunnerRecord;
+  /** The project's repository address; when set, the clone's `origin` URL must name it. */
+  readonly expectedRepository?: string;
 }
 
 export type ResolveBaseTipResult =
