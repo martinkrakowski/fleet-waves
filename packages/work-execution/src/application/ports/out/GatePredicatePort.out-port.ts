@@ -95,11 +95,13 @@ export interface GatePredicateResult {
    * was reclassified while the dependency state file was absent. Empty or
    * whitespace-only streams omit it. Absent on pass, skipped, and on unknown
    * results that are not this environment failure (including other congestion).
-   * Never part of the journal detail: when the predicate's verdict is `fail`
+   * Never part of the journal `detail`: when the predicate's verdict is `fail`
    * — a failing command, or an `environment-not-installed` result the
    * acceptance use case has classified as a persistent install failure — the
    * tail is archived through the evidence archive and only its `evidence://`
-   * reference is journalled.
+   * reference is journalled in the execution journal. The first failing
+   * predicate's last 512 bytes are also journalled on the run journal's
+   * `gate-failed` result (`gateFailure`, GATEDETAIL).
    */
   readonly outputTail?: string;
   /**

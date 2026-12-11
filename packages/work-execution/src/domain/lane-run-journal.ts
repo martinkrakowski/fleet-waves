@@ -160,6 +160,8 @@ export function readLaneRunGateFailure(value: unknown): LaneRunGateFailure | nul
       !(outputTail === null || (
         typeof outputTail === 'string' &&
         Buffer.byteLength(outputTail, 'utf8') <= LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES &&
+        // eslint-disable-next-line no-control-regex
+        !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(outputTail) &&
         !containsSecretShape(outputTail)
       ))
     ) {

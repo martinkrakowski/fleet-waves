@@ -977,5 +977,6 @@ describe('GATEDETAIL: gate failure on a result entry', () => {
     expect(readLaneRunJournalEntry(result(KEY, 'completed', { ...base, gateFailure: { ...FAILURE, outputTail: 'x'.repeat(513) } })).ok).toBe(false);
     expect(readLaneRunJournalEntry(result(KEY, 'completed', { reasonCode: 'collected', gateFailure: FAILURE })).ok).toBe(false);
     expect(readLaneRunJournalEntry(intent(KEY, { gateFailure: FAILURE })).ok).toBe(false);
+    expect(readLaneRunJournalEntry(result(KEY, 'completed', { ...base, gateFailure: { ...FAILURE, outputTail: 'a\u0000b' } })).ok).toBe(false);
   });
 });

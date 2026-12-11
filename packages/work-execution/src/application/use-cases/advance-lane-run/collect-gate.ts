@@ -574,7 +574,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
     }
     const diffRefusal = isProxy === undefined ? null : diffCheckRefusalOf(verdict.results ?? [], isProxy);
-    const gateFailure = await firstGateFailureOf(ctx, verdict.results);
+    const gateFailure = await firstGateFailureOf(ctx, verdict.results, latest.artifacts.headCommit);
     const resultRefusal = await appendRunResult(
       ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? null : diffRefusal.code, gateFailure,
     );
@@ -636,19 +636,35 @@ export async function runGateBody(ctx: AdvanceStepContext,
 async function firstGateFailureOf(
   ctx: AdvanceStepContext,
   results: readonly GatePredicateResult[] | undefined,
+  headCommit: string,
 ): Promise<LaneRunGateFailure | null> {
   try {
     const first = (results ?? []).find((result) => result.verdict === 'fail');
     if (first === undefined || typeof first.name !== 'string') {
       return null;
     }
-    const fullTail = typeof first.outputTail === 'string' && first.outputTail.length > 0 ? first.outputTail : null;
+    let fullTail = typeof first.outputTail === 'string' && first.outputTail.length > 0 ? first.outputTail : null;
     let outputDigest: string | null = null;
-    if (fullTail !== null && ctx.deps.evidenceArchive !== undefined) {
+    const archive = ctx.deps.evidenceArchive;
+    const ref = typeof first.outputEvidenceRef === 'string' ? first.outputEvidenceRef : null;
+    if (fullTail === null && ref !== null) {
+      // A verdict replayed from the execution journal carries the archive
+      // reference instead of the tail: the digest is the reference's suffix.
+      const suffix = /@([0-9a-f]{64})$/.exec(ref);
+      outputDigest = suffix === null ? null : suffix[1]!;
+      if (archive !== undefined) {
+        try {
+          const read = await archive.readArchivedEvidence(ref);
+          fullTail = typeof read === 'string' && read.length > 0 ? read : null;
+        } catch {
+          fullTail = null;
+        }
+      }
+    } else if (fullTail !== null && archive !== undefined) {
       try {
-        const archived = await ctx.deps.evidenceArchive.archiveEvidence({
+        const archived = await archive.archiveEvidence({
           artifactId: 'gate-failure:output-tail',
-          candidateHeadSha: '',
+          candidateHeadSha: headCommit,
           content: fullTail,
         });
         outputDigest = typeof archived?.digest === 'string' && /^[0-9a-f]{64}$/.test(archived.digest) ? archived.digest : null;
@@ -656,7 +672,10 @@ async function firstGateFailureOf(
         outputDigest = null;
       }
     }
-    const tail = fullTail === null || containsSecretShape(fullTail) ? null : lastBytesOf(fullTail, LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES);
+    const tail = fullTail === null || containsSecretShape(fullTail)
+      ? null
+      // eslint-disable-next-line no-control-regex
+      : lastBytesOf(fullTail.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' '), LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES);
     const candidate: LaneRunGateFailure = {
       name: first.name.slice(0, 160),
       exitCode: typeof first.exitCode === 'number' && Number.isInteger(first.exitCode) ? first.exitCode : null,

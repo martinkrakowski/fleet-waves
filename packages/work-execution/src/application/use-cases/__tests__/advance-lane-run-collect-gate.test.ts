@@ -3536,18 +3536,68 @@ describe('GATEDETAIL: the first failing gate predicate is journalled as structur
 
   it('tail is bounded to 512 bytes and redacted', async () => {
     const secret = 'gh' + 'p_' + 'A'.repeat(30);
-    const tail = boundedRedactedOutputTail('noise '.repeat(2000) + 'token ' + secret + ' end', '');
-    expect(tail).toBeDefined();
-    expect(tail).not.toContain(secret);
-    const { entry } = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: tail })]);
-    const journalled = entry?.gateFailure?.outputTail ?? '';
-    expect(journalled.length).toBeGreaterThan(0);
+    // A multi-line, secret-free tail over 2 KiB with multibyte characters.
+    const lines = Array.from({ length: 120 }, (_, i) => `line ${i} caf\u00e9 \u2713 \u{1F600} failed`);
+    const long = lines.join('\n');
+    expect(Buffer.byteLength(long, 'utf8')).toBeGreaterThan(2048);
+    const bounded = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: long })]);
+    const journalled = bounded.entry?.gateFailure?.outputTail ?? '';
     expect(Buffer.byteLength(journalled, 'utf8')).toBeLessThanOrEqual(512);
-    expect(journalled).not.toContain(secret);
+    expect(journalled.length).toBeGreaterThan(0);
+    expect(journalled.endsWith(lines[lines.length - 1]!)).toBe(true);
+    expect(journalled).not.toContain('\uFFFD');
+    // The secret is redacted by the adapter's tail and never journalled.
+    const tail = boundedRedactedOutputTail('noise '.repeat(2000) + 'token ' + secret + ' end', '');
+    expect(tail).not.toContain(secret);
+    const redacted = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: tail })]);
+    expect(JSON.stringify(redacted.entry)).not.toContain(secret);
     // A tail that is somehow still secret-shaped is dropped, never journalled.
     const leaked = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: 'x ' + secret })]);
     expect(leaked.entry?.gateFailure?.outputTail).toBeNull();
     expect(JSON.stringify(leaked.entry)).not.toContain(secret);
+  });
+
+  it('control characters in the tail are replaced before journalling', async () => {
+    const { entry } = await gateFailedHarness([
+      COMMIT_PASS, DIFF_PASS, failing({ outputTail: 'a\u0000b\u001b[31mred\u007f\tok\nend' }),
+    ]);
+    expect(entry?.gateFailure?.outputTail).toBe('a b [31mred \tok\nend');
+  });
+
+  it('records the first of two failures with its cause', async () => {
+    const { entry } = await gateFailedHarness([
+      COMMIT_PASS, DIFF_PASS,
+      failing({ name: 'command 1: yarn lint:arch', exitCode: null, cause: 'lint-arch-timeout', durationMs: 900 }),
+      failing({ name: 'command 2: yarn test', exitCode: 1, outputTail: 'second' }),
+    ]);
+    expect(entry?.gateFailure).toMatchObject({
+      name: 'command 1: yarn lint:arch', exitCode: null, cause: 'lint-arch-timeout', durationMs: 900, outputTail: null,
+    });
+  });
+
+  it('a replayed verdict with only an evidence reference takes the digest and tail from the archive', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    const stored = new Map<string, string>([['evidence://a@' + DIGEST, 'old output\nlast line']]);
+    Object.assign(harness.deps as { evidenceArchive?: unknown }, {
+      evidenceArchive: {
+        archiveEvidence: async () => { throw new Error('replay must not archive'); },
+        readArchivedEvidence: async (ref: string) => stored.get(ref) ?? null,
+      },
+    });
+    const run = async (ref: string) => {
+      harness.setGateAnswer({
+        verdict: 'failed', reason: 'gate failed',
+        results: [COMMIT_PASS, DIFF_PASS, failing({ outputEvidenceRef: ref })],
+      });
+      expect(await advance(harness)).toMatchObject({ reasonCode: 'gate-failed' });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      return entries.filter((e) => e.kind === 'result' && e.key === gateKey() && e.reasonCode === 'gate-failed')[0];
+    };
+    const entry = await run('evidence://a@' + DIGEST);
+    expect(entry?.gateFailure).toMatchObject({ outputDigest: DIGEST, outputTail: 'old output\nlast line' });
   });
 
   it('diff-check refusal code is preserved', async () => {
