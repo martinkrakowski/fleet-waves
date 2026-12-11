@@ -255,6 +255,27 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.haltMarker).toEqual({ state: 'clear' });
   });
 
+  it('forwards the premergePendingRuns and parkedRuns reader answers under their own keys', async () => {
+    const pendingAnswer = [{ sinceIso: '2026-12-02T11:00:00.000Z' }];
+    const parkedAnswer = [{ parkedSinceIso: '2026-12-02T10:00:00.000Z' }, { parkedSinceIso: '2026-12-02T10:30:00.000Z' }];
+    const { adapter } = build({
+      readers: {
+        premergePendingRuns: async () => pendingAnswer,
+        parkedRuns: async () => parkedAnswer,
+      },
+    });
+    const snap = await read(adapter, 4000);
+    expect(snap.premergePendingRuns).toEqual(pendingAnswer);
+    expect(snap.parkedRuns).toEqual(parkedAnswer);
+  });
+
+  it('premergePendingRuns and parkedRuns are unavailable when their reader is absent', async () => {
+    const snap = await read(build({ readers: { haltMarker: async () => ({ state: 'clear' }) } }).adapter);
+    expect(snap.premergePendingRuns).toEqual(UNAVAILABLE);
+    expect(snap.parkedRuns).toEqual(UNAVAILABLE);
+    expect(snap.haltMarker).toEqual({ state: 'clear' });
+  });
+
   it('is { unavailable: true } for activeRunsBacklog when its reader hangs past the deadline, throws or rejects', async () => {
     const hang = build({ readers: { activeRunsBacklog: () => new Promise(() => undefined) } });
     expect((await read(hang.adapter, 30)).activeRunsBacklog).toEqual(UNAVAILABLE);
@@ -389,7 +410,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(14);
+      expect(Object.keys(snap)).toHaveLength(16);
       expect(executor.calls).toHaveLength(0);
     }
   });

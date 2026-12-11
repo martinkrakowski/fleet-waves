@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV14.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV16.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -206,9 +206,26 @@ function denseList(value: unknown, max: number): readonly unknown[] | null {
   return out;
 }
 
-interface ActiveRunsBacklogDeps {
+interface RunStores {
   readonly runRepo: Pick<LaneRunRepositoryAdapter, 'list'>;
   readonly runJournal: Pick<LaneRunJournalAdapter, 'listForRun' | 'listForRuns'>;
+}
+
+/** The listed runs and their journals, read once and shared by the readers of one pass; `null` when unreadable. */
+interface RunSnapshot {
+  readonly listing: RunListing;
+  readonly journals: ReadonlyMap<string, readonly unknown[]>;
+}
+
+async function loadRunSnapshot(stores: RunStores): Promise<RunSnapshot | null> {
+  const listing = listRuns(await stores.runRepo.list());
+  if (listing === null) return null;
+  const journals = await readRunJournals(stores.runJournal, listing.runIds);
+  return journals === null ? null : { listing, journals };
+}
+
+interface ActiveRunsBacklogDeps {
+  readonly loadRuns: () => Promise<RunSnapshot | null>;
   readonly readJournalEntries: () => Promise<unknown>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
@@ -224,7 +241,7 @@ interface ActiveRunsBacklog {
 
 interface RunListing {
   readonly runIds: string[];
-  readonly runInfo: { runId: string; parked: boolean }[];
+  readonly runInfo: { runId: string; parked: boolean; tier: number }[];
   readonly orderIdsWithRun: Set<string>;
 }
 
@@ -235,17 +252,18 @@ function listRuns(value: unknown): RunListing | null {
   for (const run of runs) {
     const runId = ownData(run, 'runId');
     const workOrderId = ownData(run, 'workOrderId');
-    if (typeof runId !== 'string' || runId === '' || typeof workOrderId !== 'string') return null;
+    const tier = ownData(run, 'tier');
+    if (typeof runId !== 'string' || runId === '' || typeof workOrderId !== 'string' || !Number.isInteger(tier)) return null;
     const parked = ownData(run, 'parked');
     listing.runIds.push(runId);
-    listing.runInfo.push({ runId, parked: parked !== null && parked !== undefined });
+    listing.runInfo.push({ runId, parked: parked !== null && parked !== undefined, tier: tier as number });
     listing.orderIdsWithRun.add(workOrderId);
   }
   return listing;
 }
 
 async function readRunJournals(
-  runJournal: ActiveRunsBacklogDeps['runJournal'],
+  runJournal: RunStores['runJournal'],
   runIds: readonly string[],
 ): Promise<ReadonlyMap<string, readonly unknown[]> | null> {
   if (runIds.length === 0) {
@@ -297,6 +315,90 @@ function countRuns(
     else counts.activeRuns += 1;
   }
   return counts;
+}
+
+const PENDING_RUNS_MAX_ITEMS = 256;
+const PREMERGE_HOLD_STATES: readonly string[] = ['awaiting-premerge', 'merging'];
+
+export interface PendingRuns {
+  readonly premergePending: readonly { readonly sinceIso: string }[];
+  readonly parked: readonly { readonly parkedSinceIso: string }[];
+}
+
+/** A run's latest `conduct` entry: where it sits, its state and its time (null when the time is not a valid ISO string). */
+function lastConductEntry(
+  entries: readonly unknown[],
+): { readonly index: number; readonly state: string; readonly recordedAtIso: string | null } | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (ownData(entries[index], 'kind') !== 'conduct') continue;
+    const state = ownData(entries[index], 'state');
+    if (typeof state !== 'string') return null;
+    const at = ownData(entries[index], 'recordedAtIso');
+    return { index, state, recordedAtIso: isZonedIsoDateTime(at) ? at : null };
+  }
+  return null;
+}
+
+/**
+ * A `premerge-success` after the last conduct entry that is neither parked nor merging: a run that posted success,
+ * parked for an owner merge and resumed into merging reuses that success rather than journalling another.
+ */
+function premergeSucceededSinceHold(entries: readonly unknown[]): boolean {
+  let anchor = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (ownData(entries[index], 'kind') !== 'conduct') continue;
+    const state = ownData(entries[index], 'state');
+    if (state !== 'parked' && state !== 'merging') {
+      anchor = index;
+      break;
+    }
+  }
+  for (let at = anchor + 1; at < entries.length; at += 1) {
+    if (ownData(entries[at], 'kind') === 'result' && ownData(entries[at], 'reasonCode') === 'premerge-success') return true;
+  }
+  return false;
+}
+
+function oldestFirst<T>(rows: readonly T[], at: (row: T) => string): readonly T[] {
+  return [...rows].sort((a, b) => Date.parse(at(a)) - Date.parse(at(b))).slice(0, PENDING_RUNS_MAX_ITEMS);
+}
+
+/**
+ * INV15 and INV16's readings, from the read-only run and journal stores. A Tier 2 run is pending when its latest
+ * conduct state is awaiting-premerge or merging with no premerge-success result journalled after that entry, and
+ * its wait starts at that entry. A parked run is one journalled as parked or flagged parked; it needs a valid
+ * conduct time, and without one the reading is null (unavailable), never a guessed time. Own data only.
+ */
+export async function readPendingRuns(stores: RunStores): Promise<PendingRuns | null> {
+  return pendingRunsFrom(await loadRunSnapshot(stores));
+}
+
+function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
+  if (snapshot === null) return null;
+  const { listing, journals } = snapshot;
+  const terminal: readonly string[] = LANE_RUN_TERMINAL_STATES;
+  const premergePending: { sinceIso: string }[] = [];
+  const parked: { parkedSinceIso: string }[] = [];
+  for (const run of listing.runInfo) {
+    const entries = denseList(journals.get(run.runId), BACKLOG_MAX_JOURNAL_ENTRIES);
+    if (entries === null) return null;
+    const state = journaledRunState(entries);
+    if (state === null) return null;
+    if (terminal.includes(state)) continue;
+    const last = lastConductEntry(entries);
+    if (run.parked || state === 'parked') {
+      if (last === null || last.recordedAtIso === null) return null;
+      parked.push({ parkedSinceIso: last.recordedAtIso });
+      continue;
+    }
+    if (run.tier !== 2 || !PREMERGE_HOLD_STATES.includes(state)) continue;
+    if (last === null || last.recordedAtIso === null || premergeSucceededSinceHold(entries)) continue;
+    premergePending.push({ sinceIso: last.recordedAtIso });
+  }
+  return {
+    premergePending: oldestFirst(premergePending, (row) => row.sinceIso),
+    parked: oldestFirst(parked, (row) => row.parkedSinceIso),
+  };
 }
 
 /** The newest `recordedAtIso` over every entry the journal holds, whether or not its run is listed. */
@@ -367,10 +469,9 @@ async function readJournalFileEntries(stateDir: string): Promise<unknown> {
  * Own data properties only; `null` when any store or record cannot be read.
  */
 async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
-  const listing = listRuns(await deps.runRepo.list());
-  if (listing === null) return null;
-  const journals = await readRunJournals(deps.runJournal, listing.runIds);
-  if (journals === null) return null;
+  const snapshot = await deps.loadRuns();
+  if (snapshot === null) return null;
+  const { listing, journals } = snapshot;
   const runCounts = countRuns(listing.runInfo, journals);
   if (runCounts === null) return null;
   const latest = latestJournalIso(await deps.readJournalEntries());
@@ -536,6 +637,13 @@ export function composeSentinelRun(
   };
   // INV14: counts only, from the read-only run, journal, work order and held-order stores. Any store that cannot
   // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
+  // One read of the run and journal stores per pass, shared by INV14, INV15 and INV16 (reset for each request).
+  let runsRead: Promise<RunSnapshot | null> | undefined;
+  const loadRuns = (): Promise<RunSnapshot | null> => {
+    if (runRepo === undefined || runJournal === undefined) return Promise.resolve(null);
+    runsRead ??= loadRunSnapshot({ runRepo, runJournal });
+    return runsRead;
+  };
   const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
   const heldOrderRepo = stateDir === undefined ? undefined : new HeldWorkOrderRepositoryAdapter({ stateDir });
   readers.activeRunsBacklog = async () => {
@@ -544,7 +652,24 @@ export function composeSentinelRun(
     }
     try {
       const readJournalEntries = (): Promise<unknown> => readJournalFileEntries(stateDir);
-      return (await readActiveRunsBacklog({ runRepo, runJournal, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
+      return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
+  // INV15 and INV16: the pending pre-merge and parked runs, timestamps only. Any unreadable store or record is unknown.
+  readers.premergePendingRuns = async () => {
+    if (runRepo === undefined || runJournal === undefined) return unavailable;
+    try {
+      return pendingRunsFrom(await loadRuns())?.premergePending ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
+  readers.parkedRuns = async () => {
+    if (runRepo === undefined || runJournal === undefined) return unavailable;
+    try {
+      return pendingRunsFrom(await loadRuns())?.parked ?? unavailable;
     } catch {
       return unavailable;
     }
@@ -571,7 +696,10 @@ export function composeSentinelRun(
     journalPort: new InvariantJournalAdapter(stateDir === undefined ? {} : { stateDir }),
     isProxy: types.isProxy,
   });
-  return (request) => useCase.runInvariantChecks(request);
+  return (request) => {
+    runsRead = undefined;
+    return useCase.runInvariantChecks(request);
+  };
 }
 
 /**
