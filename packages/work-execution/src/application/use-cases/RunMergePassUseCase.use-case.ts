@@ -609,6 +609,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
     const facts = await this.gatherFacts(request, entry, head, halted, repoRecords);
     let current = entry;
     let decision = decideMergeStep(current, facts, request.policy, this.deps.nowIso());
+    if (runState === 'stopped' && decision.kind === 'supersede') {
+      // The supersede check runs before the guards; a stopped run's entry whose pull request is
+      // no longer open must still leave the queue even though its head has moved.
+      if (facts.pr.status === 'closed') {
+        decision = { kind: 'drop', reason: 'closed', detail: null };
+      } else if (facts.pr.status === 'merged') {
+        decision = { kind: 'wait', reason: 'already-merged' };
+      }
+    }
     if (runState === 'stopped' && !leavesQueueOnly(decision)) {
       return this.report(entry, 'no-action', 'run-stopped', null);
     }

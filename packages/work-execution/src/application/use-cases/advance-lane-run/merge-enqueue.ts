@@ -345,6 +345,9 @@ export async function dropHeldMergeEntryForForceStop(
   if (mergeQueue === undefined || ctx.deps.forgeRepository === undefined || typeof mergeQueue.dropMergeEntry !== 'function') {
     return WAIT;
   }
+  if (gathered.facts.halted !== false) {
+    return WAIT; // a queue write waits while the conductor is halted
+  }
   const inputs = inputsOf(ctx, record, gathered, request, gathered.facts.head12);
   if (!isInputs(inputs)) {
     return inputs;

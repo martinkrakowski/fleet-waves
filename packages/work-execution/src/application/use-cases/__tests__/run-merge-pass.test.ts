@@ -1557,6 +1557,25 @@ describe('RunMergePassUseCase run-owned entries', () => {
     expect(result.entries[0].reasonCode).toBe('would-drop');
   });
 
+  it("drops a closed pull request's entry at a moved head when its run is stopped", async () => {
+    const f = setup(
+      { ...greenForge, prState: 'closed', liveHeadSha: 'b'.repeat(40) } as unknown as ReadForgeMergeResult,
+      async () => [conduct('stopped')],
+    );
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0].reasonCode).toBe('would-drop');
+  });
+
+  it("writes the drop of a closed pull request's stopped-run entry under a live policy", async () => {
+    const f = setup(
+      { ...greenForge, prState: 'closed' } as ReadForgeMergeResult,
+      async () => [conduct('stopped')],
+    );
+    const result = await f.useCase.runMergePass({ ...f.request, policy: { ...f.request.policy, shadow: false } });
+    expect(result.entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'closed' });
+    expect(f.writer.calls).toBe(1);
+  });
+
   it('notes an already merged pull request even when its run is stopped', async () => {
     const f = setup(
       { ...greenForge, prState: 'merged' } as ReadForgeMergeResult,

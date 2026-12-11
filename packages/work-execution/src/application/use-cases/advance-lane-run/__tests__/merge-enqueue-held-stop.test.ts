@@ -57,6 +57,7 @@ interface Scenario {
   readonly minted?: string | null;
   readonly withQueue?: boolean;
   readonly head12?: string;
+  readonly halted?: boolean;
 }
 
 async function runDrop(scenario: Scenario) {
@@ -88,7 +89,7 @@ async function runDrop(scenario: Scenario) {
   } as unknown as AdvanceStepContext;
   const record = { runId: RUN_ID, prNumber: 7, round: 0, tier: 2, revision: 1 } as unknown as LaneRunRecord;
   const gathered = {
-    facts: { head12: scenario.head12 ?? HEAD12, stopMode: 'force', halted: false, mergeEnqueue: 'held' },
+    facts: { head12: scenario.head12 ?? HEAD12, stopMode: 'force', halted: scenario.halted ?? false, mergeEnqueue: 'held' },
     latestAttempt: { artifacts: { headCommit: COMMIT } },
   } as unknown as GatheredLaneRunFacts;
   const request = { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: NOW };
@@ -101,6 +102,12 @@ describe('dropHeldMergeEntryForForceStop', () => {
     const run = await runDrop({ drop: dropped });
     expect(run.outcome).toBeNull();
     expect(run.drops).toEqual([{ entryId: MINTED, deadlineIso: '2026-10-27T10:01:00.000Z' }]);
+  });
+
+  it('waits without a queue write while the conductor is halted', async () => {
+    const run = await runDrop({ drop: dropped, halted: true });
+    expect(run.outcome).toEqual(WAITING);
+    expect(run.drops).toEqual([]);
   });
 
   it('drops the successor at the tip, not the superseded entry', async () => {
