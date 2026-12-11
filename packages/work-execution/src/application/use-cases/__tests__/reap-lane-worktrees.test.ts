@@ -8,7 +8,7 @@
  * keyed idempotence and crash recovery, the budget guard, and the redaction.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2424,5 +2424,28 @@ describe('whole-journal read once per sweep', () => {
     expect(result.removed.map((entry) => entry.runId)).toEqual([seed.ids[1]]);
     expect(c.h.removeCalls()).toHaveLength(1);
     expect(c.listAllCalls()).toBe(1);
+  });
+
+  it('a deadline that elapses while the first candidate is evaluated stops the sweep early without reading the journal', async () => {
+    const seed = eligibleSeed();
+    let elapsed = false;
+    const c = counted({
+      ...seed,
+      findWorkOrderById: async (id) => {
+        elapsed = true;
+        return seed.workOrders.find((w) => w.id === id) ?? null;
+      },
+    });
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => (elapsed ? 10_000 : 1_000));
+    try {
+      const result = await reap(c.h, { dryRun: false, deadlineAtMs: 5_000 });
+      expect(result.nextCursor).toBeUndefined();
+      expect(result.removed).toEqual([]);
+      expect(c.h.removeCalls()).toHaveLength(0);
+      expect(c.listAllCalls()).toBe(0);
+      expect(c.perAttemptCalls()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

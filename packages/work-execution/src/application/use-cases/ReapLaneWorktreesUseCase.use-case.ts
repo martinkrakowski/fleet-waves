@@ -490,6 +490,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         stoppedEarly = true;
         break;
       }
+      const previousVisitedRunId: string | null = lastVisitedRunId;
       lastVisitedRunId = run.runId;
       if (skipRunIds.has(run.runId)) {
         memoSkipped += 1;
@@ -512,8 +513,14 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         }
         if (!dryRun && sweepIndex === undefined) {
           const cap = deps.storeCallTimeoutMs ?? SWEEP_JOURNAL_READ_TIMEOUT_MS;
-          const loadBudget =
-            request.deadlineAtMs === undefined ? cap : Math.min(cap, request.deadlineAtMs - Date.now());
+          const remaining = request.deadlineAtMs === undefined ? cap : request.deadlineAtMs - Date.now();
+          if (remaining < 1) {
+            // The deadline passed while this run was evaluated: stop as the loop-top check does, cursor not past this run.
+            stoppedEarly = true;
+            lastVisitedRunId = previousVisitedRunId;
+            break;
+          }
+          const loadBudget = Math.min(cap, remaining);
           const loaded = await SweepJournalIndex.load(deps.executionJournal, loadBudget);
           if (!loaded.ok) {
             return { outcome: 'unknown', reason: 'store-unreadable' };

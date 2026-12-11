@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { ExecutionJournalAdapter } from './ExecutionJournalAdapter.adapter.js';
+import { JOURNAL_SENTINEL_SCHEMA_VERSION, MANIFEST_FILE_NAME, writeManifest } from './journal-segments/index.js';
 
 function entry(id: string, attemptId: string): ActionJournalEntryRecord {
   return {
@@ -57,5 +58,23 @@ describe('ExecutionJournalAdapter listAllJournalEntries', () => {
     await fs.writeFile(path.join(tempDir, 'journal.json'), Buffer.from('\u0000not json{{{', 'utf8'));
     const adapter = new ExecutionJournalAdapter({ stateDir: tempDir });
     await expect(adapter.listAllJournalEntries()).rejects.toBeDefined();
+  });
+
+  it('segmented adapter answers per-attempt-only instead of listing', async () => {
+    const journalDir = path.join(tempDir, 'journal');
+    await fs.mkdir(journalDir, { recursive: true });
+    await fs.writeFile(path.join(journalDir, 'active-1.jsonl'), '');
+    await writeManifest(path.join(journalDir, MANIFEST_FILE_NAME), {
+      schemaVersion: 1,
+      generation: 1,
+      active: 'active-1.jsonl',
+      sealed: [],
+    });
+    await fs.writeFile(
+      path.join(tempDir, 'journal.json'),
+      JSON.stringify([{ schemaVersion: JOURNAL_SENTINEL_SCHEMA_VERSION }]),
+    );
+    const adapter = new ExecutionJournalAdapter({ stateDir: tempDir });
+    await expect(adapter.listAllJournalEntries()).resolves.toEqual({ outcome: 'per-attempt-only' });
   });
 });
