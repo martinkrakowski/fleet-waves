@@ -560,6 +560,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       // RP1c: the run's base branch was resolved and checked above; an
       // unsupported stored value never reaches the workspace port.
       baseBranch,
+      profile.repository,
     );
     if (baseTip.outcome === 'refused') {
       return baseTip.result;
@@ -570,6 +571,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       branch: branchForRun(request.runId),
       baseCommit: baseTip.tip,
       recordedHost,
+      expectedRepository: profile.repository,
     });
     if (prepared === undefined) {
       return await this.recordIncomplete(request, 'worktree', 'worktree-unknown');
@@ -830,6 +832,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     clonePath: string,
     recordedHost: AttemptRunnerRecord,
     baseBranch: BaseBranchValue,
+    expectedRepository: string,
   ): Promise<
     | { readonly outcome: 'tip'; readonly tip: string }
     | { readonly outcome: 'refused'; readonly result: StartLaneRunResult }
@@ -842,6 +845,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       clonePath,
       baseBranch,
       recordedHost,
+      expectedRepository,
     };
     const resolved: ResolveBaseTipResult | undefined = await deps.workspace.resolveBaseTip?.(
       resolveRequest,

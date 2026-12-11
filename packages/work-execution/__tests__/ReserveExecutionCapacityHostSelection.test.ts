@@ -1,8 +1,8 @@
 /**
  * H9a2: the host is chosen inside the locked reserve. When `candidateHosts`
  * are given, the use case picks among them inside the journal's locked
- * read-modify-write: kind-filtered, per-host held counts, most free slots
- * (ties by name), `no-capacity` when nothing is free, a refusal on a tool
+ * read-modify-write: kind-filtered, per-host held counts, lowest rank in
+ * turn by declared order, `no-capacity` when nothing is free, a refusal on a tool
  * mismatch, and the worktree path allocated from the attempt digest.
  */
 
@@ -69,7 +69,7 @@ class InMemoryJournal implements ExecutionJournalPort {
   ): Promise<ReserveCapacityAtomicallyResult> {
     const held = [...this.reservations.values()].filter((r) => r.held);
     const chosen = request.selectRecord
-      ? await request.selectRecord(held)
+      ? await request.selectRecord(held, [...this.reservations.values()])
       : {
           outcome: "selected" as const,
           record: request.record!,
@@ -235,7 +235,7 @@ describe("ReserveExecutionCapacityUseCase candidate hosts (H9a2)", () => {
     );
   });
 
-  it("breaks a tie by host name", async () => {
+  it("starts at the first declared host, not the first name", async () => {
     const useCase = makeUseCase();
     const result = await useCase.reserveExecutionCapacity(
       reserveRequest({
@@ -245,25 +245,25 @@ describe("ReserveExecutionCapacityUseCase candidate hosts (H9a2)", () => {
     expect(result.outcome).toBe("reserved");
     if (result.outcome !== "reserved")
       throw new Error("expected a reservation");
-    expect(result.reservation.hostName).toBe("alpha");
+    expect(result.reservation.hostName).toBe("zeta");
   });
 
-  it("prefers the host with more free slots over an earlier name", async () => {
+  it("prefers the first declared host over one with more free slots", async () => {
     const journal = new InMemoryJournal();
     journal.reservations.set("res-a", heldReservation("alpha", "att-1"));
     const useCase = makeUseCase(journal);
     const result = await useCase.reserveExecutionCapacity(
       reserveRequest({
         candidates: [
-          candidate({ name: "alpha", maxLanes: 3 }),
           candidate({ name: "beta", maxLanes: 1 }),
+          candidate({ name: "alpha", maxLanes: 3 }),
         ],
       }),
     );
     expect(result.outcome).toBe("reserved");
     if (result.outcome !== "reserved")
       throw new Error("expected a reservation");
-    expect(result.reservation.hostName).toBe("alpha");
+    expect(result.reservation.hostName).toBe("beta");
   });
 
   it("reports no-capacity when every candidate host is full", async () => {
@@ -453,38 +453,18 @@ describe("ReserveExecutionCapacityUseCase runner rank and availability (AB-TP3B)
     }
   });
 
-  it("breaks a defaulted-rank tie by most free slots, then by name", async () => {
-    const useCase = makeUseCase();
-    // All three are unranked, so all default to rank 100.
-    const moreSlots = await useCase.reserveExecutionCapacity(
+  it("starts a defaulted-rank tie at the first declared host, whatever the free slots or names", async () => {
+    const result = await makeUseCase().reserveExecutionCapacity(
       reserveRequest({
-        reservationId: "res-slots",
-        attemptId: "att-slots",
         candidates: [
-          candidate({ name: "zeta", maxLanes: 3 }),
-          candidate({ name: "alpha", maxLanes: 1 }),
+          candidate({ name: "zeta", maxLanes: 1 }),
+          candidate({ name: "alpha", maxLanes: 3 }),
         ],
       }),
     );
-    expect(moreSlots).toMatchObject({
+    expect(result).toMatchObject({
       outcome: "reserved",
       reservation: { hostName: "zeta" },
-    });
-    // Equal rank and equal free slots: lexicographical name wins.
-    const byName = await makeUseCase().reserveExecutionCapacity(
-      reserveRequest({
-        reservationId: "res-name",
-        attemptId: "att-name",
-        candidates: [
-          candidate({ name: "zeta", maxLanes: 2 }),
-          candidate({ name: "beta", maxLanes: 2 }),
-          candidate({ name: "alpha", maxLanes: 2 }),
-        ],
-      }),
-    );
-    expect(byName).toMatchObject({
-      outcome: "reserved",
-      reservation: { hostName: "alpha" },
     });
   });
 

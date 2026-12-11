@@ -11,7 +11,6 @@
 
 import {
   readBoundedDenseArray,
-  readExactPlainRecord,
   readPlainRecordWithOptionalKeys,
   snapshotPlainDataRecord,
 } from './plain-record-reads.js';
@@ -19,18 +18,28 @@ import {
 /** Hard cap on how many hosts a single placement request may carry. */
 export const MAX_PLACEMENT_HOSTS = 1000;
 
+/** The rank of a host that declares none. */
+const DEFAULT_HOST_RANK = 100;
+
 /** One known execution host and its slot accounting. */
 export interface HostPlacementCandidate {
   readonly hostId: string;
   readonly maxSlots: number;
   readonly usedSlots: number;
   readonly schedulable: boolean;
+  /** Scheduling rank, an integer 0..1000, lower preferred; 100 when omitted. */
+  readonly rank?: number;
 }
 
 /** The start request naming the run and an optional preferred host. */
 export interface HostPlacementRequest {
   readonly runId: string;
   readonly preferredHostId?: string;
+  /**
+   * The host of the previous first reservation; the turn passes to the next
+   * eligible host after it. Missing, blank or unknown starts at the first.
+   */
+  readonly cursor?: string | null;
 }
 
 /** Typed outcome: placed on a host, parked for no capacity, or refused. */
@@ -38,11 +47,6 @@ export type HostPlacementDecision =
   | { readonly outcome: 'placed'; readonly hostId: string }
   | { readonly outcome: 'parked'; readonly reason: 'no-capacity' }
   | { readonly outcome: 'refused'; readonly reason: string };
-
-/** Code-unit string comparison; deterministic across engines. */
-function compareCodeUnit(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 /** A non-empty trimmed string. */
 function isNonEmptyTrimmedString(value: unknown): value is string {
@@ -90,12 +94,14 @@ interface ValidatedHost {
   readonly maxSlots: number;
   readonly usedSlots: number;
   readonly schedulable: boolean;
+  readonly rank: number;
 }
 
 /** Everything validation proved about the input. */
 interface ValidatedInput {
   readonly runId: string;
   readonly preferredHostId: string | null;
+  readonly cursor: string | null;
   readonly hosts: readonly ValidatedHost[];
 }
 
@@ -148,7 +154,7 @@ function validateHostPlacement(
   }
   let requestRecord: ReturnType<typeof readPlainRecordWithOptionalKeys>;
   try {
-    requestRecord = readPlainRecordWithOptionalKeys(request, ['runId'], ['preferredHostId']);
+    requestRecord = readPlainRecordWithOptionalKeys(request, ['runId'], ['preferredHostId', 'cursor']);
   } catch {
     return { ok: false, reason: 'request:invalid' };
   }
@@ -165,14 +171,23 @@ function validateHostPlacement(
     return { ok: false, reason: 'request.preferredHostId:invalid' };
   }
 
+  const cursorRaw = requestSnapshot.cursor;
+  if (cursorRaw !== undefined && cursorRaw !== null && typeof cursorRaw !== 'string') {
+    return { ok: false, reason: 'request.cursor:invalid' };
+  }
+
   const hostIds = new Set<string>();
   const validatedHosts: ValidatedHost[] = [];
   for (let index = 0; index < bounded.length; index += 1) {
     const rawHost = bounded.array[index];
     let hostSnapshot: ReturnType<typeof snapshotPlainDataRecord>;
-    let hostRecord: ReturnType<typeof readExactPlainRecord>;
+    let hostRecord: ReturnType<typeof readPlainRecordWithOptionalKeys>;
     try {
-      hostRecord = readExactPlainRecord(rawHost, ['hostId', 'maxSlots', 'usedSlots', 'schedulable']);
+      hostRecord = readPlainRecordWithOptionalKeys(
+        rawHost,
+        ['hostId', 'maxSlots', 'usedSlots', 'schedulable'],
+        ['rank'],
+      );
       hostSnapshot = snapshotPlainDataRecord(rawHost);
     } catch {
       // A revoked or lying Proxy throwing on any reflection read of this
@@ -208,11 +223,16 @@ function validateHostPlacement(
     if (typeof schedulable !== 'boolean') {
       return { ok: false, reason: `hosts[${index}].schedulable:invalid` };
     }
+    const rank = hostSnapshot.rank === undefined ? DEFAULT_HOST_RANK : hostSnapshot.rank;
+    if (typeof rank !== 'number' || !Number.isInteger(rank) || rank < 0 || rank > 1000) {
+      return { ok: false, reason: `hosts[${index}].rank:invalid` };
+    }
     validatedHosts.push({
       hostId,
       maxSlots,
       usedSlots,
       schedulable,
+      rank,
     });
   }
 
@@ -221,6 +241,7 @@ function validateHostPlacement(
     value: {
       runId,
       preferredHostId: preferredRaw === undefined ? null : preferredRaw,
+      cursor: typeof cursorRaw === 'string' ? cursorRaw : null,
       hosts: validatedHosts,
     },
   };
@@ -240,7 +261,7 @@ export function decideHostPlacement(hosts: unknown, request: unknown): HostPlace
     if (!validated.ok) {
       return refused(validated.reason);
     }
-    const { hosts: validatedHosts, preferredHostId } = validated.value;
+    const { hosts: validatedHosts, preferredHostId, cursor } = validated.value;
 
     const eligible = validatedHosts.filter(
       (host) => host.schedulable && host.usedSlots < host.maxSlots,
@@ -256,17 +277,20 @@ export function decideHostPlacement(hosts: unknown, request: unknown): HostPlace
       }
     }
 
-    // The eligible host with the most free slots; ties broken deterministically
-    // by hostId ascending in code-unit order.
-    let best = eligible[0];
-    for (const host of eligible) {
-      const bestFree = best.maxSlots - best.usedSlots;
-      const hostFree = host.maxSlots - host.usedSlots;
-      if (hostFree > bestFree || (hostFree === bestFree && compareCodeUnit(host.hostId, best.hostId) < 0)) {
-        best = host;
-      }
-    }
-    return { outcome: 'placed', hostId: best.hostId };
+    // Round-robin over the lowest-rank eligible hosts in declared order,
+    // starting after the cursor. A missing or unknown cursor has index -1, so
+    // the scan starts at the first declared host.
+    const minRank = Math.min(...eligible.map((host) => host.rank));
+    const inTurn = (host: ValidatedHost): boolean =>
+      host.schedulable && host.usedSlots < host.maxSlots && host.rank === minRank;
+    const cursorIndex = validatedHosts.findIndex((host) => host.hostId === cursor);
+    const rotated = [
+      ...validatedHosts.slice(cursorIndex + 1),
+      ...validatedHosts.slice(0, cursorIndex + 1),
+    ];
+    // `eligible` is non-empty, so some host holds the lowest rank.
+    const next = rotated.find(inTurn) as ValidatedHost;
+    return { outcome: 'placed', hostId: next.hostId };
   } catch {
     // A revoked or lying Proxy that throws anywhere along the read path is
     // mapped to the typed refusal; a Proxy that lies consistently in every
