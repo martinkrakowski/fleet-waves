@@ -269,6 +269,14 @@ async function refusalDetail(harness: Harness, key: string): Promise<string | nu
   return result === undefined ? undefined : result.detail;
 }
 
+const WAITING_UNREADABLE = { outcome: 'waiting', reason: 'manifest-unreadable' } as const;
+
+/** RSTPARK1b: the two bounded transient waits before an unreadable manifest refuses. */
+async function waitOutUnreadable(harness: Harness): Promise<void> {
+  expect(await advance(harness)).toEqual(WAITING_UNREADABLE);
+  expect(await advance(harness)).toEqual(WAITING_UNREADABLE);
+}
+
 const PARKED_COLLECT = { outcome: 'parked', reason: 'step-refused', qualifier: 'collect' } as const;
 
 describe('collect refusal and resume', () => {
@@ -276,6 +284,7 @@ describe('collect refusal and resume', () => {
     const harness = await makeHarness({ mode: 'throw' });
     const classified = await classifyCollectManifestRead(endedAttempt(), harness.deps.artifactPort);
     expect(classified).toEqual({ kind: 'manifest-unreadable', cause: 'threw' });
+    await waitOutUnreadable(harness);
     expect(await advance(harness)).toEqual({
       outcome: 'acted', step: 'collect', key: collectKey(), result: 'refused', reasonCode: 'collect-refused',
     });
@@ -287,6 +296,7 @@ describe('collect refusal and resume', () => {
     const harness = await makeHarness({ mode: 'null' });
     const classified = await classifyCollectManifestRead(endedAttempt(), harness.deps.artifactPort);
     expect(classified).toEqual({ kind: 'manifest-unreadable', cause: 'null' });
+    await waitOutUnreadable(harness);
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'collect', result: 'refused', reasonCode: 'collect-refused' });
     expect(await refusalDetail(harness, collectKey())).toBe('manifest-unreadable');
     expect(harness.collectRequests).toHaveLength(0);
@@ -295,6 +305,7 @@ describe('collect refusal and resume', () => {
   it('resume after a transient collect refusal re-reads the manifest and collects', async () => {
     for (const mode of ['null', 'throw'] as const) {
       const harness = await makeHarness({ mode });
+      await waitOutUnreadable(harness);
       expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'collect', result: 'refused' });
       expect(await refusalDetail(harness, collectKey())).toBe('manifest-unreadable');
       expect(harness.collectRequests).toHaveLength(0);
@@ -333,6 +344,7 @@ describe('collect refusal and resume', () => {
 
   it('a second advance after a journaled collect refusal parks and does not read the manifest again', async () => {
     const harness = await makeHarness({ mode: 'null' });
+    await waitOutUnreadable(harness);
     await advance(harness);
     const reads = harness.reads.count;
     expect(reads).toBeGreaterThan(0);
@@ -385,6 +397,7 @@ describe('collect refusal and resume', () => {
 
   it('a resume without a proxy detector mints nothing and replays the stored refusal', async () => {
     const harness = await makeHarness({ mode: 'null' });
+    await waitOutUnreadable(harness);
     await advance(harness);
     await advance(harness);
     harness.serve = GOOD;
@@ -396,20 +409,26 @@ describe('collect refusal and resume', () => {
   it('a duplicate-key answer on the collect retry intent still resumes, and a failed conduct append after a successful mint returns journal-refused', async () => {
     // Duplicate-key on the mint: the resume still conducts and returns resumed.
     const dup = await makeHarness({ mode: 'null' });
+    await waitOutUnreadable(dup);
     await advance(dup);
     await advance(dup);
     dup.serve = GOOD;
     const dupJournal: LaneRunJournalPort = Object.create(dup.runJournal) as LaneRunJournalPort;
+    let duplicateHits = 0;
     (dupJournal as { append: LaneRunJournalPort['append'] }).append = async (entry, fence) => {
       if (entry.kind === 'intent' && entry.key === collectKey(1)) {
+        duplicateHits += 1;
         return { outcome: 'refused', reason: 'duplicate-key', detail: null };
       }
       return dup.runJournal.append(entry, fence);
     };
     expect(await resumeWith(dup, dupJournal)).toMatchObject({ outcome: 'resumed', to: 'collecting' });
+    expect(duplicateHits).toBe(1);
+    expect((await dup.runJournal.listForKey(collectKey(1))).some((entry) => entry.kind === 'intent')).toBe(false);
 
     // A failed conduct append after a successful mint refuses and does not conduct.
     const failing = await makeHarness({ mode: 'null' });
+    await waitOutUnreadable(failing);
     await advance(failing);
     await advance(failing);
     failing.serve = GOOD;
@@ -465,7 +484,7 @@ describe('planCollectManifestRetry', () => {
     });
   });
 
-  it('an unrecognized detail returns none', () => {
+  it('an unrecognized detail, missing result, ambiguous or completed result, or another run returns none', () => {
     expect(plan([intent(collectKey()), result(collectKey(), 'manifest-unreadable-ish')])).toEqual({ kind: 'none' });
     expect(plan([intent(collectKey())])).toEqual({ kind: 'none' });
     expect(plan([intent(collectKey()), result(collectKey(), 'manifest-unreadable', 'collect-refused', 'ambiguous')])).toEqual({ kind: 'none' });
@@ -581,9 +600,17 @@ describe('planCollectManifestRetry', () => {
   });
 
   it('a journal longer than 4096 entries returns none', () => {
-    const filler = (): LaneRunJournalEntryRecord => result(collectKey(), null, 'prepared', 'completed', RUN_ID);
-    const long = [...TRANSIENT_JOURNAL(), ...Array.from({ length: 4200 }, () => filler())];
-    expect(plan(long)).toEqual({ kind: 'none' });
+    // The filler sits on a non-collect key, so only the 4096 cap can refuse the journal.
+    const built = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'prepare', seatIndex: 0, attemptOrdinal: 1, head12: null, retry: null,
+    });
+    if (!built.ok) {
+      throw new Error('fixture must build a prepare key');
+    }
+    const filler = (): LaneRunJournalEntryRecord => result(built.key, null, 'prepared', 'completed', RUN_ID);
+    const fill = (count: number) => [...TRANSIENT_JOURNAL(), ...Array.from({ length: count }, () => filler())];
+    expect(plan(fill(4000))).toEqual(MINT_RETRY1);
+    expect(plan(fill(4200))).toEqual({ kind: 'none' });
     expect(plan(TRANSIENT_JOURNAL())).toEqual(MINT_RETRY1);
   });
 });
