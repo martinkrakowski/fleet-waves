@@ -163,6 +163,289 @@ describe('withFileLock', () => {
     const content = await fs.readFile(lockPath, 'utf8');
     expect(content).toBe(foreignToken);
   });
+
+  const DEAD_PID = 4242;
+  const HOST = 'test.host';
+  const BOOT = 'boot-current';
+  const probes = {
+    hostTag: HOST,
+    readBootId: (): string => BOOT,
+    isPidAlive: (pid: number): boolean => pid !== DEAD_PID,
+    timeoutMs: 2000,
+  };
+
+  function lockRecord(overrides: Record<string, unknown> = {}): string {
+    return JSON.stringify({
+      pid: DEAD_PID,
+      nonce: 'planted',
+      time: Date.now() - 5000,
+      host: HOST,
+      bootId: BOOT,
+      ...overrides,
+    });
+  }
+
+  async function plantLock(raw: string): Promise<string> {
+    const lockPath = path.join(tempDir, 'planted.lock');
+    await fs.writeFile(lockPath, raw, 'utf8');
+    return lockPath;
+  }
+
+  async function expectRefused(
+    lockPath: string,
+    raw: string,
+    options: Parameters<typeof withFileLock>[2],
+  ): Promise<void> {
+    const onTakeover = vi.fn();
+    const critical = vi.fn();
+    await expect(
+      withFileLock(lockPath, critical, { ...options, timeoutMs: 60, onTakeover }),
+    ).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(critical).not.toHaveBeenCalled();
+    expect(onTakeover).not.toHaveBeenCalled();
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(raw);
+  }
+
+  it('records pid, nonce, time, host tag and boot id in the lock file', async () => {
+    const lockPath = path.join(tempDir, 'format.lock');
+    const raw = await withFileLock(lockPath, () => fs.readFile(lockPath, 'utf8'), probes);
+    expect(JSON.parse(raw)).toEqual({
+      pid: process.pid,
+      nonce: expect.stringMatching(/^[0-9a-f]{16}$/),
+      time: expect.any(Number),
+      host: HOST,
+      bootId: BOOT,
+    });
+  });
+
+  it('takes over the lock of a gone pid on the same host and reports it', async () => {
+    const lockPath = await plantLock(lockRecord());
+    const onTakeover = vi.fn();
+
+    await expect(withFileLock(lockPath, () => 'entered', { ...probes, onTakeover })).resolves.toBe(
+      'entered',
+    );
+
+    expect(onTakeover).toHaveBeenCalledTimes(1);
+    const [info] = onTakeover.mock.calls[0] as [{ deadPid: number; lockAgeMs: number }];
+    expect(info.deadPid).toBe(DEAD_PID);
+    expect(info.lockAgeMs).toBeGreaterThanOrEqual(5000);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('takes over a lock from an earlier boot even when the pid is in use', async () => {
+    const lockPath = await plantLock(lockRecord({ pid: 7, bootId: 'boot-earlier' }));
+    const onTakeover = vi.fn();
+
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover });
+
+    expect(onTakeover).toHaveBeenCalledWith(expect.objectContaining({ deadPid: 7 }));
+  });
+
+  it.runIf(process.platform === 'linux')(
+    'takes over with the default probes when the holder process has exited',
+    async () => {
+      const lockPath = path.join(tempDir, 'default.lock');
+      const own = await withFileLock(lockPath, () => fs.readFile(lockPath, 'utf8'));
+      const exitedPid = Number(
+        execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']),
+      );
+      await fs.writeFile(lockPath, JSON.stringify({ ...JSON.parse(own), pid: exitedPid }), 'utf8');
+      const onTakeover = vi.fn();
+
+      await withFileLock(lockPath, () => undefined, { onTakeover, timeoutMs: 2000 });
+
+      expect(onTakeover).toHaveBeenCalledWith(expect.objectContaining({ deadPid: exitedPid }));
+    },
+  );
+
+  it('refuses with FileLockTimeoutError when holder pid is alive', async () => {
+    const raw = lockRecord({ pid: 7 });
+    await expectRefused(await plantLock(raw), raw, probes);
+  });
+
+  it('treats a pid probe that is not permitted as alive', async () => {
+    const raw = lockRecord();
+    const lockPath = await plantLock(raw);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+    });
+    try {
+      await expectRefused(lockPath, raw, { hostTag: HOST, readBootId: () => BOOT });
+      expect(kill).toHaveBeenCalledWith(DEAD_PID, 0);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it('refuses with FileLockTimeoutError when holder is on another host', async () => {
+    const raw = lockRecord({ host: 'other.host' });
+    await expectRefused(await plantLock(raw), raw, probes);
+  });
+
+  it('refuses with FileLockTimeoutError on old-format or malformed lock file', async () => {
+    const rawValues = [
+      `${DEAD_PID}-0123456789abcdef-1`,
+      '{ not json',
+      'null',
+      `[${lockRecord()}]`,
+      lockRecord({ pid: 0 }),
+      lockRecord({ pid: 1.5 }),
+      lockRecord({ pid: String(DEAD_PID) }),
+      lockRecord({ host: '' }),
+      lockRecord({ bootId: undefined }),
+    ];
+    for (const raw of rawValues) {
+      await expectRefused(await plantLock(raw), raw, probes);
+    }
+  });
+
+  it('refuses takeover with FileLockTimeoutError when boot id is unavailable', async () => {
+    const raw = lockRecord();
+    const lockPath = await plantLock(raw);
+    for (const readBootId of [() => null, () => '', async () => null]) {
+      await expectRefused(lockPath, raw, { ...probes, readBootId });
+    }
+  });
+
+  it('refuses takeover with FileLockTimeoutError when lock file is unreadable', async () => {
+    const raw = lockRecord();
+    const lockPath = await plantLock(raw);
+    const realReadFile = fs.readFile.bind(fs);
+    const readFile = vi.spyOn(fs, 'readFile').mockImplementation((async (
+      ...args: Parameters<typeof fs.readFile>
+    ) => {
+      if (args[0] === lockPath) {
+        throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      }
+      return realReadFile(...args);
+    }) as typeof fs.readFile);
+    try {
+      await expect(
+        withFileLock(lockPath, () => undefined, { ...probes, timeoutMs: 60 }),
+      ).rejects.toBeInstanceOf(FileLockTimeoutError);
+    } finally {
+      readFile.mockRestore();
+    }
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(raw);
+  });
+
+  it('does not remove lock file when content changes between read and unlink', async () => {
+    const lockPath = await plantLock(lockRecord());
+    const replacement = lockRecord({ pid: 7, nonce: 'replacement' });
+    const guardPath = `${lockPath}.takeover`;
+    const realOpen = fs.open.bind(fs);
+    // The lock changes hands just as the guard is taken, before the second read.
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      if (args[0] === guardPath) {
+        await fs.writeFile(lockPath, replacement, 'utf8');
+      }
+      return realOpen(...args);
+    });
+    const onTakeover = vi.fn();
+    try {
+      await expect(
+        withFileLock(lockPath, () => undefined, { ...probes, timeoutMs: 60, onTakeover }),
+      ).rejects.toBeInstanceOf(FileLockTimeoutError);
+    } finally {
+      open.mockRestore();
+    }
+    expect(onTakeover).not.toHaveBeenCalled();
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(replacement);
+    expect(await fs.readdir(tempDir)).toEqual(['planted.lock']);
+  });
+
+  it('leaves an existing takeover guard and the lock in place', async () => {
+    const raw = lockRecord();
+    const lockPath = await plantLock(raw);
+    await fs.writeFile(`${lockPath}.takeover`, 'someone-else', 'utf8');
+
+    await expectRefused(lockPath, raw, probes);
+
+    expect(await fs.readFile(`${lockPath}.takeover`, 'utf8')).toBe('someone-else');
+  });
+
+  it('two contenders race on a dead lock and exactly one takes over', async () => {
+    const lockPath = await plantLock(lockRecord());
+    const guardPath = `${lockPath}.takeover`;
+    const bothJudged = createLatch();
+    const winnerInside = createLatch();
+    const realOpen = fs.open.bind(fs);
+    // Both contenders judge the planted lock dead before either takes the
+    // guard; the second asks for the guard only once the first holds the lock.
+    let guardRequests = 0;
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      if (args[0] === guardPath) {
+        guardRequests += 1;
+        if (guardRequests === 1) {
+          await bothJudged.promise;
+        } else if (guardRequests === 2) {
+          bothJudged.resolve();
+          await winnerInside.promise;
+        }
+      }
+      return realOpen(...args);
+    });
+    const onTakeover = vi.fn();
+    let active = 0;
+    let maxActive = 0;
+    let entered = 0;
+    const critical = async (): Promise<void> => {
+      active += 1;
+      entered += 1;
+      maxActive = Math.max(maxActive, active);
+      winnerInside.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      active -= 1;
+    };
+    try {
+      await Promise.all([
+        withFileLock(lockPath, critical, { ...probes, onTakeover }),
+        withFileLock(lockPath, critical, { ...probes, onTakeover }),
+      ]);
+    } finally {
+      open.mockRestore();
+    }
+    expect(onTakeover).toHaveBeenCalledTimes(1);
+    expect(entered).toBe(2);
+    expect(maxActive).toBe(1);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('a throwing onTakeover still releases the guard and acquires the lock', async () => {
+    const lockPath = await plantLock(lockRecord());
+    const onTakeover = vi.fn(() => {
+      throw new Error('observer failed');
+    });
+
+    // With no wait budget, only the immediate retry after the removal can acquire.
+    await expect(
+      withFileLock(lockPath, () => 'entered', { ...probes, timeoutMs: 0, onTakeover }),
+    ).resolves.toBe('entered');
+
+    expect(onTakeover).toHaveBeenCalledTimes(1);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('a non-EEXIST open error propagates without takeover', async () => {
+    const filePath = path.join(tempDir, 'plain-file');
+    await fs.writeFile(filePath, 'x', 'utf8');
+    const lockPath = path.join(filePath, 'nested.lock');
+    const onTakeover = vi.fn();
+    const realMkdir = fs.mkdir.bind(fs);
+    // Let the parent-directory step pass so the failure comes from the lock open itself.
+    const mkdir = vi.spyOn(fs, 'mkdir').mockImplementation((async (
+      ...args: Parameters<typeof fs.mkdir>
+    ) => (args[0] === filePath ? undefined : realMkdir(...args))) as typeof fs.mkdir);
+    try {
+      await expect(
+        withFileLock(lockPath, () => undefined, { ...probes, onTakeover }),
+      ).rejects.toMatchObject({ code: 'ENOTDIR' });
+    } finally {
+      mkdir.mockRestore();
+    }
+    expect(onTakeover).not.toHaveBeenCalled();
+  });
 });
 
 describe('quarantineUnreadable', () => {

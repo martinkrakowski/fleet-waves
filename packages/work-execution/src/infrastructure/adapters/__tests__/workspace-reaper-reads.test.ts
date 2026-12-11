@@ -163,6 +163,8 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
         '-c',
         'core.fsmonitor=false',
         '-c',
+        'core.sshCommand=ssh',
+        '-c',
         'protocol.allow=never',
         '-C',
         CLONE,
@@ -246,7 +248,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     });
   });
 
-  it('runs every git read in listWorktrees and inspectWorktreeForRemoval with network, lazy-fetch, hooks, and fsmonitor disabled and bounded maxBufferBytes', async () => {
+  it('`listWorktrees` and `inspectWorktreeForRemoval` run every git read with the clone pins', async () => {
     const { executor, calls } = fakeExecutor({
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
@@ -277,6 +279,8 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       'core.hooksPath=/dev/null',
       '-c',
       'core.fsmonitor=false',
+      '-c',
+      'core.sshCommand=ssh',
       '-c',
       'protocol.allow=never',
     ];

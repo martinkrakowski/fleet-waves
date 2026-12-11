@@ -30,6 +30,8 @@ import {
   pathUnderPrefix,
   validateAllowedPathPrefix,
   PROTECTED_PATH_RULES,
+  BUILD_EXEMPT_PATTERNS,
+  BUILD_EXEMPT_TREES,
   type LaneDiffChangedPath,
   type LaneDiffSecretPattern,
 } from "../lane-diff-check.js";
@@ -1242,6 +1244,13 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
     ["apps/web/.next/.env.local", false],
     ["apps/x/.turbo/jest.config.js", false],
     ["apps/x/.output/server/tsconfig.json", false],
+    // Other protected files stay protected under the build trees.
+    ["packages/x/dist/.yarnrc", true],
+    ["apps/web/.next/AGENTS.md", true],
+    ["apps/api/.nitro/.npmrc", true],
+    ["apps/x/.turbo/.yarnrc", true],
+    ["apps/x/.output/CLAUDE.md", true],
+    ["packages/x/coverage/.npmrc", true],
     // Look-alikes.
     ["docs/claude.md.txt", false],
     ["docs/claude.md", true],
@@ -1276,6 +1285,54 @@ describe("isFixedProtectedPath (script parity, O14d1)", () => {
         rule.caseInsensitive ? 1 : 0,
       ]),
     ).toEqual(rows);
+  });
+
+  const readShellScript = (): string =>
+    readFileSync(
+      path.join(repoRoot(), "scripts", "lane-diff-check.sh"),
+      "utf8",
+    );
+
+  it("BUILD_EXEMPT_PATTERNS matches scripts/lane-diff-check.sh is_toolchain_rule and every entry is in PROTECTED_PATH_RULES", () => {
+    const body = /^is_toolchain_rule\(\) \{$([\s\S]*?)^\}$/m.exec(
+      readShellScript(),
+    )?.[1];
+    expect(body).toBeDefined();
+    const arm = /^\s*('.+')\) return 0 ;;$/m.exec(body ?? "")?.[1];
+    expect(arm).toBeDefined();
+    const shellPatterns = Array.from(
+      (arm ?? "").matchAll(/'([^']+)'/g),
+      (match) => match[1],
+    );
+    expect(shellPatterns.length).toBeGreaterThan(0);
+    expect([...shellPatterns].sort()).toEqual(
+      [...BUILD_EXEMPT_PATTERNS].sort(),
+    );
+    for (const pattern of BUILD_EXEMPT_PATTERNS) {
+      const rules = PROTECTED_PATH_RULES.filter(
+        (rule) => rule.pattern === pattern,
+      );
+      expect(rules.length, pattern).toBeGreaterThan(0);
+      expect(
+        rules.every((rule) => rule.anyDepth),
+        pattern,
+      ).toBe(true);
+    }
+  });
+
+  it("BUILD_EXEMPT_TREES matches scripts/lane-diff-check.sh build-tree exemption", () => {
+    const found = Array.from(
+      readShellScript().matchAll(
+        /grep -aEiv '\^\[0-9\]\+:\(\.\*\/\)\?\(([^()']+)\)\/'/g,
+      ),
+      (match) => match[1],
+    );
+    expect(found).toHaveLength(1);
+    const shellTrees = (found[0] ?? "")
+      .split("|")
+      .map((tree) => tree.replaceAll("\\.", "."));
+    expect(shellTrees.length).toBeGreaterThan(0);
+    expect(shellTrees).toEqual(BUILD_EXEMPT_TREES);
   });
 
   it.skipIf(!hasShAndGit())(

@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV14). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV16). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -30,6 +30,8 @@ export const INVARIANT_IDS = [
   "INV12",
   "INV13",
   "INV14",
+  "INV15",
+  "INV16",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -81,6 +83,12 @@ export interface InvariantThresholds {
   readonly slowPassWindow: number;
   /** INV14: zero active runs for at least this many minutes while a unit is held, queued or parked fails. */
   readonly activeRunsStallMinutes: number;
+  /** INV15: a Tier 2 run waiting on the pre-merge review longer than this (minutes) fails the check. */
+  readonly premergePendingMinutes: number;
+  /** INV16: more parked runs than this, each parked longer than `parkedRunsMinutes`, fails the check. */
+  readonly parkedRunsMaxCount: number;
+  /** INV16: a parked run counts only after it has been parked this many minutes. */
+  readonly parkedRunsMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -99,6 +107,9 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   slowPassMaxSeconds: 900,
   slowPassWindow: 10,
   activeRunsStallMinutes: 60,
+  premergePendingMinutes: 30,
+  parkedRunsMaxCount: 3,
+  parkedRunsMinutes: 30,
 });
 
 export interface InvariantSnapshot {
@@ -186,6 +197,13 @@ export interface InvariantSnapshot {
     readonly held: number;
     readonly queued: number;
   }>;
+  /**
+   * INV15: the Tier 2 runs waiting on the pre-merge review, oldest first, each with the ISO time it entered
+   * that wait. Timestamps only.
+   */
+  readonly premergePendingRuns: InvariantProbe<readonly { readonly sinceIso: string }[]>;
+  /** INV16: the parked runs, oldest first, each with the ISO time it was parked. Timestamps only. */
+  readonly parkedRuns: InvariantProbe<readonly { readonly parkedSinceIso: string }[]>;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -214,6 +232,8 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV12: "seatChains",
   INV13: "worktreeGc",
   INV14: "activeRunsBacklog",
+  INV15: "premergePendingRuns",
+  INV16: "parkedRuns",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -678,6 +698,81 @@ function inv14(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
+const FUTURE_RUN: Outcome = {
+  verdict: "unknown",
+  evidence: ["refusal:future-run-timestamp"],
+};
+
+/** Whole minutes of the oldest age, 0 when there is none. */
+function oldestWholeMinutes(agesMs: readonly number[]): number {
+  return Math.floor(Math.max(0, ...agesMs) / 60_000);
+}
+
+/** The age in ms of each entry's own ISO timestamp under `key`, or the refusal that stops the reading. */
+function sinceAges(p: unknown, key: string, nowMs: number): { readonly ages: readonly number[] } | Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const ages: number[] = [];
+  let future = false;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    const since = own(raw, key);
+    if (!isZonedIsoDateTime(since)) return MALFORMED;
+    const ageMs = nowMs - Date.parse(since);
+    if (ageMs < 0) future = true;
+    ages.push(ageMs);
+  }
+  return future ? FUTURE_RUN : { ages };
+}
+
+function inv15(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  const read = sinceAges(p, "sinceIso", nowMs);
+  if (!("ages" in read)) return read;
+  const limitMs = t.premergePendingMinutes * 60_000;
+  const stalled = read.ages.filter((age) => age > limitMs);
+  if (stalled.length > 0) {
+    return {
+      verdict: "fail",
+      evidence: [
+        "check=premerge-pending-stall",
+        `stalled=${stalled.length}`,
+        `thresholdMin=${t.premergePendingMinutes}`,
+        `oldestMin=${oldestWholeMinutes(stalled)}`,
+      ],
+    };
+  }
+  return {
+    verdict: "ok",
+    evidence: [`premergePending=${read.ages.length}`, `thresholdMin=${t.premergePendingMinutes}`],
+  };
+}
+
+function inv16(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  const read = sinceAges(p, "parkedSinceIso", nowMs);
+  if (!("ages" in read)) return read;
+  const limitMs = t.parkedRunsMinutes * 60_000;
+  const over = read.ages.filter((age) => age > limitMs);
+  if (over.length > t.parkedRunsMaxCount) {
+    return {
+      verdict: "fail",
+      evidence: [
+        "check=parked-runs-threshold",
+        `parked=${over.length}`,
+        `maxCount=${t.parkedRunsMaxCount}`,
+        `thresholdMin=${t.parkedRunsMinutes}`,
+        `oldestMin=${oldestWholeMinutes(over)}`,
+      ],
+    };
+  }
+  return {
+    verdict: "ok",
+    evidence: [
+      `parked=${over.length}`,
+      `maxCount=${t.parkedRunsMaxCount}`,
+      `thresholdMin=${t.parkedRunsMinutes}`,
+    ],
+  };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -738,6 +833,9 @@ function readThresholds(raw: unknown): Thresholds | null {
   const slowPassMaxSeconds = int(pick("slowPassMaxSeconds"), 900, 1, 86_400);
   const slowPassWindow = int(pick("slowPassWindow"), 10, 1, 32);
   const activeRunsStallMinutes = int(pick("activeRunsStallMinutes"), 60, 1, 10_080);
+  const premergePendingMinutes = int(pick("premergePendingMinutes"), 30, 1, 10_080);
+  const parkedRunsMaxCount = int(pick("parkedRunsMaxCount"), 3, 0, 255);
+  const parkedRunsMinutes = int(pick("parkedRunsMinutes"), 30, 1, 10_080);
   if (
     leaseLapse === null ||
     seatMinSample === null ||
@@ -746,7 +844,10 @@ function readThresholds(raw: unknown): Thresholds | null {
     slowPassP50Seconds === null ||
     slowPassMaxSeconds === null ||
     slowPassWindow === null ||
-    activeRunsStallMinutes === null
+    activeRunsStallMinutes === null ||
+    premergePendingMinutes === null ||
+    parkedRunsMaxCount === null ||
+    parkedRunsMinutes === null
   ) {
     return null;
   }
@@ -784,6 +885,9 @@ function readThresholds(raw: unknown): Thresholds | null {
     slowPassMaxSeconds,
     slowPassWindow,
     activeRunsStallMinutes,
+    premergePendingMinutes,
+    parkedRunsMaxCount,
+    parkedRunsMinutes,
   };
 }
 
@@ -867,8 +971,14 @@ export function evaluateInvariants(
           case "INV13":
             outcome = inv13(probe);
             break;
-          default:
+          case "INV14":
             outcome = inv14(probe, t, nowMs);
+            break;
+          case "INV15":
+            outcome = inv15(probe, t, nowMs);
+            break;
+          default:
+            outcome = inv16(probe, t, nowMs);
             break;
         }
       }

@@ -722,7 +722,7 @@ describe('nonPassingGatePredicatesOf', () => {
       predicateEntry(headB, 1, { name: 'commit', kind: 'commit', verdict: 'fail', exitCode: null, durationMs: 1, detail: 'bad head b' }),
     ];
     expect(nonPassingGatePredicatesOf(entries, 'attempt-1', headA)).toEqual([
-      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1 },
+      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, detail: 'bad' },
       { name: 'command 1: x', kind: 'command', verdict: 'unknown', exitCode: null },
     ]);
   });
@@ -766,7 +766,7 @@ describe('nonPassingGatePredicatesOf', () => {
       }),
     ];
     expect(nonPassingGatePredicatesOf(entries, 'attempt-1', headA)).toEqual([
-      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 2 },
+      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 2, detail: 'bad diff' },
     ]);
   });
 
@@ -779,7 +779,7 @@ describe('nonPassingGatePredicatesOf', () => {
       }),
     ];
     expect(nonPassingGatePredicatesOf(entries, 'attempt-1', headA)).toEqual([
-      { name: 'diff-check', kind: 'diff-check', verdict: 'unknown', exitCode: 75 },
+      { name: 'diff-check', kind: 'diff-check', verdict: 'unknown', exitCode: 75, detail: 'gate slot wait limit reached' },
     ]);
   });
 
@@ -853,7 +853,7 @@ describe('nonPassingGatePredicatesOf', () => {
       }),
     ];
     expect(nonPassingGatePredicatesOf(entries, 'attempt-1', headA)).toEqual([
-      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1 },
+      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, detail: 'bad diff' },
     ]);
   });
 
@@ -870,7 +870,7 @@ describe('nonPassingGatePredicatesOf', () => {
       }),
     ];
     expect(nonPassingGatePredicatesOf(entries, 'attempt-1', headA)).toEqual([
-      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1 },
+      { name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: 1, detail: 'bad diff' },
     ]);
   });
 });

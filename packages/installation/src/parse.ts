@@ -39,6 +39,8 @@ import type {
   ForgeSectionV2,
   GateSlotSection,
   HostRole,
+  HostdMode,
+  HostdSection,
   HostSection,
   HostRunnerSection,
   HostTransport,
@@ -123,6 +125,7 @@ import {
   GITHUB_FORGE_KEYS,
   GIT_SHELF_KEYS,
   HOST_KEYS,
+  HOSTD_KEYS,
   HOST_ROLES,
   JEV_DECISIONS_KEYS,
   KNOWLEDGE_RANKING_CONSUMER_KEYS,
@@ -1940,6 +1943,7 @@ function parseHost(
       `${hostPath}.runner: required when the host holds the lane-runner role`,
     );
   }
+  const hostd = parseHostd(entry, hostPath, transport, errors);
   return {
     transport,
     ...(sshAlias !== undefined ? { sshAlias } : {}),
@@ -1950,7 +1954,61 @@ function parseHost(
     roles,
     ...(ciRunnerSlots !== undefined ? { ciRunnerSlots } : {}),
     ...(runner !== undefined ? { runner } : {}),
+    ...(hostd !== undefined ? { hostd } : {}),
   };
+}
+
+const HOSTD_MODES: readonly HostdMode[] = ['off', 'shadow', 'on'];
+
+/** The optional host agent setting; every refusal is a typed error, none is read as `off`. */
+function parseHostd(
+  entry: JsonObject,
+  hostPath: string,
+  transport: HostTransport | undefined,
+  errors: string[],
+): HostdSection | undefined {
+  const field = readOptionalDataField(entry, 'hostd');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  const path = `${hostPath}.hostd`;
+  if (field.kind === 'accessor') {
+    errors.push(`${path}: must be a plain data property`);
+    return undefined;
+  }
+  const value = field.value;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  if (transport === 'local') {
+    errors.push(`${path}: must be absent when transport is "local"`);
+    return undefined;
+  }
+  const before = errors.length;
+  collectUnknownKeys(value, HOSTD_KEYS, path, errors);
+  const mode = readOwnDataProperty(value, 'mode');
+  if (typeof mode !== 'string' || !HOSTD_MODES.includes(mode as HostdMode)) {
+    errors.push(`${path}.mode: must be "off", "shadow", or "on"`);
+  }
+  let sshAlias: string | undefined;
+  if (Object.hasOwn(value, 'sshAlias')) {
+    const alias = readOwnDataProperty(value, 'sshAlias');
+    if (typeof alias !== 'string' || alias === '') {
+      errors.push(`${path}.sshAlias: must be a non-empty string`);
+    } else if (!isSafeSshHost(alias)) {
+      // The value never appears in the message: an alias is operator input.
+      errors.push(
+        `${path}.sshAlias: must match ^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$ and must not start with "-", so it can never be read as an ssh option`,
+      );
+    } else {
+      sshAlias = alias;
+    }
+  }
+  if (errors.length !== before) {
+    return undefined;
+  }
+  return { mode: mode as HostdMode, ...(sshAlias !== undefined ? { sshAlias } : {}) };
 }
 
 function parseV2Hosts(

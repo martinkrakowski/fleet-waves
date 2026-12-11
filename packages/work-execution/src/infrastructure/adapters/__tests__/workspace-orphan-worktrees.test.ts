@@ -98,15 +98,41 @@ function cleanCanned(overrides: Readonly<Record<string, CannedSpec>> = {}): Read
 }
 
 describe('removeOrphanWorktree', () => {
-  it('removes a clean listed worktree with no manifest, and issues exactly one plain remove argv', async () => {
+  it('removes a clean listed worktree with no manifest, and issues exactly one remove with no flags', async () => {
     const { executor, calls } = fakeExecutor(cleanCanned());
     expect(await adapterFor(executor).removeOrphanWorktree(request())).toEqual({ outcome: 'removed', branchTip: HEAD });
     const removes = calls.filter((call) => call.argv.includes('remove'));
-    expect(removes.map((call) => call.argv)).toEqual([['git', '-C', CLONE, 'worktree', 'remove', WORKTREE]]);
+    expect(removes).toHaveLength(1);
     const tokens = calls.flatMap((call) => [...call.argv]);
     for (const banned of ['--force', 'prune', 'branch', 'checkout', 'fetch', 'push', 'reset', 'clean', 'update-ref', 'rm']) {
       expect(tokens).not.toContain(banned);
     }
+  });
+
+  it('`removeOrphanWorktree` runs worktree remove with the clone pins', async () => {
+    const { executor, calls } = fakeExecutor(cleanCanned());
+    await adapterFor(executor).removeOrphanWorktree(request());
+    const removes = calls.filter((call) => call.argv.includes('remove'));
+    expect(removes.map((call) => call.argv)).toEqual([
+      [
+        'env',
+        'GIT_ALLOW_PROTOCOL=none',
+        'GIT_NO_LAZY_FETCH=1',
+        'GIT_TERMINAL_PROMPT=0',
+        'git',
+        '-C',
+        CLONE,
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.sshCommand=ssh',
+        'worktree',
+        'remove',
+        WORKTREE,
+      ],
+    ]);
   });
 
   it('GCU4: refuses busy, and removes nothing, when a live process is inside or the probe cannot answer', async () => {

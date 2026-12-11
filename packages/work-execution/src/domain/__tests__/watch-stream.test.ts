@@ -865,4 +865,36 @@ describe("private key block single-line and mixed-content lines", () => {
     const appended = appendWatchLines(emptyWatchBuffer(), [line], 1000, DETECTOR);
     expect(appended.ok).toBe(true);
   });
+
+  it("BEGIN PRIVATE KEY END PRIVATE KEY BEGIN PRIVATE KEY leaves the block open so following body lines are redacted", () => {
+    const redacted = [CANON_HEADER, "[REDACTED:private-key-body]", "[REDACTED:private-key-body]"];
+    expect(readAll(["BEGIN PRIVATE KEY END PRIVATE KEY BEGIN PRIVATE KEY", SECRET, "after"])).toEqual(redacted);
+    const hyphenated = "-----" + "BEGIN PRIVATE KEY----- END PRIVATE KEY -----" + "BEGIN PRIVATE KEY-----";
+    expect(readAll([hyphenated, SECRET, "after"])).toEqual(redacted);
+  });
+
+  it("a header with 41 to 64 marker characters before PRIVATE KEY opens the block and redacts body lines", () => {
+    const header = (filler: number): string => "-----" + "BEGIN " + "A".repeat(filler) + " PRIVATE KEY-----";
+    for (const filler of [45, 57]) {
+      expect(readAll([header(filler), SECRET, FOOT])).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", FOOT]);
+    }
+    expect(readAll([header(58), SECRET])).toEqual([header(58), SECRET]);
+  });
+
+  it("SSH2 ENCRYPTED key-block headers with digits open and close the block", () => {
+    const head = "---- " + "BEGIN SSH2 ENCRYPTED PRIVATE KEY" + " ----";
+    const foot = "---- " + "END SSH2 ENCRYPTED PRIVATE KEY" + " ----";
+    expect(readAll([head, SECRET, foot, "after"])).toEqual([
+      CANON_HEADER,
+      "[REDACTED:private-key-body]",
+      CANON_FOOTER,
+      "after",
+    ]);
+  });
+
+  it("a maximum-length line of repeated PRIVATE KEY anchors is accepted and renders the canonical header", () => {
+    const line = "BEGIN PRIVATE KEY ".repeat(911).slice(0, WATCH_BUFFER_LIMITS.maxLineChars);
+    expect(line).toHaveLength(WATCH_BUFFER_LIMITS.maxLineChars);
+    expect(readAll([line])).toEqual([CANON_HEADER]);
+  });
 });
