@@ -319,6 +319,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
   };
 
   const complete = (lease: Lease, end: JobEndCode): void => {
+    killGroup(lease);
     release(lease);
     record({ jobId: lease.jobId, epoch: lease.epoch, end: lease.reason ?? end });
   };

@@ -181,27 +181,33 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
 
   return {
     async *receive() {
-      for (;;) {
-        assertUsable();
-        const headers = await readCredentialHeaders(options.auth, { kind: 'pull' });
-        const response = await exchange(pullUrl, { ...headers, 'content-type': 'application/json' }, pullBody);
-        if (response.status === 204) {
-          await options.sleep(options.pollIntervalMs);
-          continue;
+      try {
+        for (;;) {
+          assertUsable();
+          const headers = await readCredentialHeaders(options.auth, { kind: 'pull' });
+          const response = await exchange(pullUrl, { ...headers, 'content-type': 'application/json' }, pullBody);
+          if (response.status === 204) {
+            await options.sleep(options.pollIntervalMs);
+            continue;
+          }
+          if (response.status !== 200) throw statusError(response.status);
+          const frames = decodeBody(response.body);
+          if (frames.length === 0) {
+            await options.sleep(options.pollIntervalMs);
+            continue;
+          }
+          for (const frame of frames) {
+            if (SERVER_NEVER_SENDS.has(frame.type)) throw new Error('bad-frame');
+          }
+          for (const frame of frames) {
+            if (frame.type === 'lease.grant') rememberToken(frame.jobId, frame.jobToken);
+            yield { ...frame };
+          }
         }
-        if (response.status !== 200) throw statusError(response.status);
-        const frames = decodeBody(response.body);
-        if (frames.length === 0) {
-          await options.sleep(options.pollIntervalMs);
-          continue;
-        }
-        for (const frame of frames) {
-          if (SERVER_NEVER_SENDS.has(frame.type)) throw new Error('bad-frame');
-        }
-        for (const frame of frames) {
-          if (frame.type === 'lease.grant') rememberToken(frame.jobId, frame.jobToken);
-          yield { ...frame };
-        }
+      } catch (error) {
+        failed = true;
+        queue.length = 0;
+        throw error;
       }
     },
     send(frame) {
