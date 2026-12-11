@@ -3011,6 +3011,25 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     }));
   });
 
+  it('a command-not-found gate failure journals gateFailure with exit 127', async () => {
+    const harness = await infraHarness([127, null]);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const entry = entries.find((e) => e.kind === 'result' && e.key === gateKey() && e.reasonCode === 'gate-failed');
+    expect(entry?.detail).toBe('command-not-found');
+    expect(entry?.gateFailure).toMatchObject({ name: 'command 1: step 1', exitCode: 127, durationMs: 1 });
+  });
+
+  it('a malformed-results gate failure records no gateFailure when no result is usable', async () => {
+    const harness = await infraHarness([127, null]);
+    Object.assign(harness.deps as { isProxy?: unknown }, { isProxy: undefined });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'gate-failed' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const entry = entries.find((e) => e.kind === 'result' && e.key === gateKey() && e.reasonCode === 'gate-failed');
+    expect(entry).toBeDefined();
+    expect(entry?.gateFailure).toBeUndefined();
+  });
+
   it('test 22: every command exiting 127 parks gate-infrastructure with the fix cursor unchanged', async () => {
     const harness = await infraHarness([127, 127]);
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });

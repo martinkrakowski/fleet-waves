@@ -521,7 +521,14 @@ export async function runGateBody(ctx: AdvanceStepContext,
       : classifyGateCommandInfrastructureFailure(verdict.results ?? [], isProxy);
   if (verdict.verdict === 'passed' || verdict.verdict === 'failed') {
     if (infra !== null && !infra.ok) {
-      const malformedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+      // Results the classifier could not read safely (a Proxy, a throwing
+      // getter, a non-array) are never read here either: only a plain-data
+      // snapshot is used, and an unusable one records no gateFailure.
+      const snapshot = isProxy === undefined ? null : snapshotPlainData(verdict.results ?? [], isProxy);
+      const malformedFailure = snapshot !== null && snapshot.ok && Array.isArray(snapshot.value)
+        ? await firstGateFailureOf(ctx, snapshot.value as readonly GatePredicateResult[], latest.artifacts.headCommit)
+        : null;
+      const malformedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', null, malformedFailure);
       if (malformedRefusal !== null) {
         return refusedResult(malformedRefusal);
       }
@@ -560,7 +567,8 @@ export async function runGateBody(ctx: AdvanceStepContext,
     // A malformed results array (`!infra.ok`) already took the ordinary
     // path above — unknown is never treated as infrastructure failure.
     if (infra !== null && infra.ok && infra.infrastructureFailure) {
-      const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found');
+      const infraRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'command-not-found',
+        await firstGateFailureOf(ctx, verdict.results, latest.artifacts.headCommit));
       if (infraRefusal !== null) {
         return refusedResult(infraRefusal);
       }
@@ -594,7 +602,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-congested' };
   }
   // The gate's job records could not be journalled over repeated passes, so
-  // polling again cannot track the jobs: park for an operator.
+  // polling again cannot track the jobs: park for an operator. (This path and
+  // `failures-exhausted` below have no command results to read, so they record
+  // no gateFailure; their reason code stays the only detail.)
   if (verdict.verdict === 'unknown' && verdict.recordsUnwritable === true) {
     const unwritableRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed', 'gate-record-unwritable');
     if (unwritableRefusal !== null) {
@@ -890,7 +900,10 @@ async function runTargetedRerun(
   if (wellFormed && !allFailuresUnrelated(request, rerunResults, plan.owned, ctx.deps.isProxy)) {
     return null;
   }
-  const failedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-failed');
+  const failedRefusal = await appendRunResult(
+    ctx, request, key, 'completed', 'gate-failed', null,
+    await firstGateFailureOf(ctx, wellFormed ? rerunResults : results, latest.artifacts.headCommit),
+  );
   if (failedRefusal !== null) {
     return refusedResult(failedRefusal);
   }
