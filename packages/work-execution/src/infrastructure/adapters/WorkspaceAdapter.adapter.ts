@@ -2325,6 +2325,20 @@ export class WorkspaceAdapter implements WorkspacePort {
         return unknown('git merge-base did not answer');
       }
       if (contained.exitCode === 0) {
+        if (expectedHead !== undefined && expectedHead !== oldHead) {
+          // A replay head carries the replayed lane commits above origin/main; a branch that sits on
+          // origin/main (or behind it) does not, and the recorded lane commits would be lost.
+          const behind = await git(['merge-base', '--is-ancestor', oldHead, newBase]);
+          if (behind === null) {
+            return unknown('git merge-base did not answer');
+          }
+          if (behind.exitCode === 0) {
+            return { outcome: 'refused', reason: 'head-moved' };
+          }
+          if (behind.exitCode !== 1) {
+            return { outcome: 'refused', reason: 'git-refused' };
+          }
+        }
         return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: oldHead };
       }
       if (contained.exitCode !== 1) {

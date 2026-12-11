@@ -721,7 +721,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     const refresh = this.deps.workspaceRefresh;
     if (inputs === null || refresh === undefined || typeof refresh.refreshFromMain !== 'function') {
       await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
-      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-conflict' };
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
     }
     let answer: Awaited<ReturnType<NonNullable<typeof refresh.refreshFromMain>>>;
     try {
@@ -749,11 +749,11 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
     if (answer.outcome !== 'refreshed') {
       await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
-      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-conflict' };
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
     }
     if (!canEnterLaneRunState('parked', 'ready', record.parked!.parkedFrom, false, undefined, false, true)) {
       await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
-      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-conflict' };
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
     }
     if (!(await this.abandonAmbiguousPendingIntent(runId, facts.pendingIntent, nowIso))) {
       return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };

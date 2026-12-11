@@ -344,6 +344,24 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(first.newHeadCommit);
   }, 30_000);
 
+  it('refuses a branch that moved onto origin/main after the park, keeping the lane commits reachable', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const recorded = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+    git(worktree, 'fetch', '--quiet', 'origin');
+    git(worktree, 'reset', '--quiet', '--hard', newMain);
+
+    expect(
+      await new WorkspaceAdapter({ executor: realExecutor }).refreshFromMain({
+        worktreePath: worktree,
+        oldBaseCommit: baseCommit,
+        headCommit: recorded,
+      }),
+    ).toEqual({ outcome: 'refused', reason: 'head-moved' });
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(newMain);
+    expect(git(worktree, 'cat-file', '-t', recorded)).toBe('commit');
+  }, 30_000);
+
   it('refuses a head that moved since it was recorded, without touching the branch', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
     const recorded = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');

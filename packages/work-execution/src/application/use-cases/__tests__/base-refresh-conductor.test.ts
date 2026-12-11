@@ -611,6 +611,9 @@ describe('ResumeLaneRunUseCase base-refresh resume', () => {
       await seedPendingResume(fx);
       const result = await apply(fx);
       expect(result.outcome, label).toBe('refused');
+      if (label === 'unwired' || label === 'refused') {
+        expect(result, label).toMatchObject({ reason: 'base-refresh-needed' });
+      }
       expect((await fx.repo.get(RUN_ID))?.parked, label).toMatchObject({ reason: 'base-refresh-needed' });
       const entries = await fx.journal.listForRun(RUN_ID);
       expect(entries.filter((entry) => entry.kind === 'conduct').map((entry) => entry.state), label).toEqual(['parked']);
