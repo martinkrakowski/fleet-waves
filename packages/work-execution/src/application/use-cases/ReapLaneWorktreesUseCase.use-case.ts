@@ -1044,28 +1044,27 @@ export class SweepJournalIndex {
     }
     try {
       const answer: unknown = await withBudget(journal.listAllJournalEntries.call(journal), budgetMs);
-      if (!isRecordObject(answer)) {
+      const answerSnap = snapshotPlainDataRecord(answer);
+      if (answerSnap === null) {
         return { ok: false };
       }
-      const outcome = Object.getOwnPropertyDescriptor(answer, 'outcome')?.value as unknown;
+      const outcome = answerSnap['outcome'];
       if (outcome === 'per-attempt-only') {
         return { ok: true, index: new SweepJournalIndex(null) };
       }
       if (outcome !== 'listed') {
         return { ok: false };
       }
-      const entries = Object.getOwnPropertyDescriptor(answer, 'entries')?.value as unknown;
+      const entries = answerSnap['entries'];
       const dense = readDenseArray(entries, MAX_ALL_JOURNAL_ENTRIES);
       if (dense.kind !== 'ok') {
         return { ok: false };
       }
       const byAttempt = new Map<string, unknown[]>();
       for (const item of dense.items) {
-        if (!isRecordObject(item)) {
-          return { ok: false };
-        }
-        const attemptId = Object.getOwnPropertyDescriptor(item, 'attemptId')?.value as unknown;
-        if (typeof attemptId !== 'string') {
+        const itemSnap = snapshotPlainDataRecord(item);
+        const attemptId = itemSnap?.['attemptId'];
+        if (itemSnap === null || typeof attemptId !== 'string') {
           return { ok: false };
         }
         const list = byAttempt.get(attemptId);
