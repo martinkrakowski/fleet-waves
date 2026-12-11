@@ -40,6 +40,7 @@ import type {
   ReleaseStoreWriteResult,
 } from '../../application/ports/out/ReleaseStorePort.out-port.js';
 import { isCalendarDateTime, readExactPlainRecord } from '../../domain/plain-record-reads.js';
+import { FileLockTimeoutError, withFileLock } from './file-store.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const STAGING_PREFIX = '.staging-';
@@ -85,6 +86,8 @@ const CURRENT_OP_KEYS = ['version', 'sha', 'opId'] as const;
 const OP_ID_PATTERN = /^[0-9a-f]{32}$/;
 /** A claim older than this is a crashed run's; the longest build budget is well inside it. */
 const CLAIM_STALE_MS = 2 * 60 * 60 * 1000;
+/** The longest a caller waits for its turn at a claim before it reports busy. */
+const CLAIM_LOCK_TIMEOUT_MS = 1_000;
 
 type CurrentRead = { readonly ok: true; readonly sha: string | null } | { readonly ok: false };
 type BuildsRead = { readonly ok: true; readonly builds: readonly ReleaseBuildRecord[] } | { readonly ok: false };
@@ -394,7 +397,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
       }
       let started = true;
       try {
-        await fs.writeFile(
+        await createWhole(
           names.intent,
           JSON.stringify({
             version: 1,
@@ -407,7 +410,6 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
             // mutation this intent stands for has actually landed.
             repointed: false,
           }),
-          { flag: 'wx' },
         );
       } catch (error) {
         if (errorCode(error) !== 'EEXIST') {
@@ -792,8 +794,40 @@ function parseIntentRecord(
   }
 }
 
-/** Exclusive claim; a claim older than the stale window (a crashed run's) is taken over once. */
+/**
+ * Create `file` exclusively with its whole content: the bytes are staged in a
+ * unique temp file and linked into place, so `file` is never seen empty or
+ * partial. An existing `file` throws `EEXIST` and is left as it is.
+ */
+async function createWhole(file: string, content: string): Promise<void> {
+  const staged = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(staged, content, { flag: 'wx' });
+    await fs.link(staged, file);
+  } finally {
+    await fs.rm(staged, { force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Exclusive claim; a claim older than the stale window (a crashed run's) is
+ * taken over once. Callers take turns under the claim's lock file, so a stale
+ * claim is replaced by one of them only; a lock not obtained in time is false.
+ */
 async function takeClaim(claim: string, nowIso: string): Promise<boolean> {
+  try {
+    return await withFileLock(`${claim}.lock`, () => takeClaimLocked(claim, nowIso), {
+      timeoutMs: CLAIM_LOCK_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (error instanceof FileLockTimeoutError) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function takeClaimLocked(claim: string, nowIso: string): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await fs.writeFile(claim, nowIso, { flag: 'wx' });
