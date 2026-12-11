@@ -977,10 +977,33 @@ export function headRouteForExecutor(executor: CommandExecutorPort): RecordedHea
     : { route: 'local' };
 }
 
-/** Run one local git command, resolving with stdout or rejecting on failure. */
-function runGitCommand(args: readonly string[]): Promise<string> {
+/** Bound for one git command, which may fetch or push over the network. */
+const GIT_COMMAND_TIMEOUT_MS = 120_000;
+
+/** The ssh command git uses when the environment names none. */
+const GIT_NON_INTERACTIVE_SSH_COMMAND = 'ssh -o BatchMode=yes -o ConnectTimeout=15';
+
+/**
+ * Run one local git command, resolving with stdout or rejecting on failure.
+ * The command is bounded by a timeout and never prompts: terminal prompts are
+ * off, and ssh runs in batch mode unless `GIT_SSH_COMMAND` is already set.
+ */
+export function runGitCommand(
+  args: readonly string[],
+  options: {
+    readonly timeoutMs?: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly sshCommand?: string;
+  } = {},
+): Promise<string> {
+  const base = options.env ?? process.env;
+  const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
+  if (base.GIT_SSH_COMMAND === undefined) {
+    env.GIT_SSH_COMMAND = options.sshCommand ?? GIT_NON_INTERACTIVE_SSH_COMMAND;
+  }
+  const timeout = options.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    execFile('git', [...args], { encoding: 'utf8' }, (error, stdout) => {
+    execFile('git', [...args], { encoding: 'utf8', timeout, env }, (error, stdout) => {
       if (error === null) {
         resolve(String(stdout).trim());
         return;
