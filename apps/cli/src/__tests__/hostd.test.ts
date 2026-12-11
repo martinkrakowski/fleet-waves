@@ -30,6 +30,26 @@ vi.mock('node:net', async (importOriginal) => {
     };
   return { ...real, connect: wrap('net.connect', real.connect), createConnection: wrap('net.createConnection', real.createConnection) };
 });
+vi.mock('node:http', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:http')>();
+  const wrap =
+    <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
+    (...args: Parameters<T>) => {
+      spawned.calls.push(name);
+      return fn(...args);
+    };
+  return { ...real, request: wrap('http.request', real.request), get: wrap('http.get', real.get) };
+});
+vi.mock('node:https', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:https')>();
+  const wrap =
+    <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
+    (...args: Parameters<T>) => {
+      spawned.calls.push(name);
+      return fn(...args);
+    };
+  return { ...real, request: wrap('https.request', real.request), get: wrap('https.get', real.get) };
+});
 
 import type { FleetInstallationModel } from '@fleet/installation';
 
@@ -147,12 +167,18 @@ describe('fleet-v2 hostd render-config', () => {
     expect(v1.stderr.join('')).toContain('schema version 2');
   });
 
-  it('render-config opens no connection: a real call spawns no process and opens no socket', async () => {
+  it('render-config opens no connection: through runCli it spawns no process and opens no socket, http request or fetch', async () => {
     spawned.calls.length = 0;
-    const { io, stdout } = captureIo();
-    expect(await hostdCommand(['render-config', '--host', 'box'], io, { loadResult: loaded({ box: SSH_HOST }) })).toBe(0);
-    expect(JSON.parse(stdout.join(''))).toEqual({ worktreeRoots: ['/srv/fleet/worktrees'], repositories: [] });
-    expect(spawned.calls).toEqual([]);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const { io, stdout } = captureIo();
+      expect(await runCli(['hostd', 'render-config', '--host', 'box'], io, undefined, { loadResult: loaded({ box: SSH_HOST }) })).toBe(0);
+      expect(JSON.parse(stdout.join(''))).toEqual({ worktreeRoots: ['/srv/fleet/worktrees'], repositories: [] });
+      expect(spawned.calls).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 
@@ -182,7 +208,7 @@ describe('fleet-v2 doctor --host with a host agent', () => {
     );
   }
 
-  it('the doctor reports PASS for a matching protocol, FAIL for a mismatch and no hostd line when hostd is off', async () => {
+  it('the doctor reports PASS for a matching protocol, FAIL for a mismatch and UNKNOWN when hostd is off', async () => {
     const ok = await run({ mode: 'on' }, 1);
     expect(ok.text).toContain('PASS host box hostd — hostd protocol 1 (agent 0.1.0)');
 
@@ -191,7 +217,7 @@ describe('fleet-v2 doctor --host with a host agent', () => {
     expect(bad.text).toContain('FAIL host box hostd');
 
     const off = await run({ mode: 'off' }, 1);
-    expect(off.text).not.toContain('hostd');
+    expect(off.text).toContain('UNKNOWN host box hostd');
     expect(off.calls.some((argv) => argv.join(' ').includes('fleet-hostd'))).toBe(false);
 
     const none = await run(undefined, 1);

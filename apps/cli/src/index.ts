@@ -866,7 +866,7 @@ async function doctorHostCommand(
       : {}),
   };
   const lines = await probeHost(spec, executor);
-  if (hostEntry.hostd !== undefined && hostEntry.hostd.mode !== 'off') {
+  if (hostEntry.hostd !== undefined) {
     const hostdResult = await probeHostd(
       {
         host: hostEntry.sshAlias ?? hostName,
@@ -1288,7 +1288,11 @@ export async function runCli(
         io.stdout(`${HOSTD_HELP}\n`);
         return 0;
       }
-      return await hostdCommand(restArgv.slice(1), io);
+      return await hostdCommand(
+        restArgv.slice(1),
+        io,
+        doctorOptions?.loadResult !== undefined ? { loadResult: doctorOptions.loadResult } : {},
+      );
     }
     // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {
