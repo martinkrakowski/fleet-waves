@@ -23,8 +23,10 @@ import {
   createAdmissionSerializer,
   PrepareFixAttemptUseCase,
   ResumeLaneRunUseCase,
+  RegisterWorkOrderUseCase,
   RunConductorPassUseCase,
   StartLaneRunUseCase,
+  createHeldReleaseRecorder,
   sha256HexDigest,
   GitMirrorReceiptCarryEvidenceAdapter,
   mergeQueueRepositoryDigest,
@@ -183,6 +185,8 @@ function buildConductorDriver(parts: {
   readonly orphanReservations?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['orphanReservations'];
   /** ORR1: how long a pass waits for the reaper; absent uses the use case default. */
   readonly orphanReservationsDeadlineMs?: number;
+  /** HLD1b3: the held work-order release run on each non-halted pass; absent in the dry-run driver, which releases nothing. */
+  readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -201,6 +205,7 @@ function buildConductorDriver(parts: {
     ...(parts.orphanReservationsDeadlineMs === undefined
       ? {}
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
+    ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -428,6 +433,20 @@ export function buildLiveConductorDriver(
       dispatchStaggerMs: LIVE_DISPATCH_STAGGER_MS,
     },
   });
+  // HLD1b3: a dedicated register use case (with forge reads and the release journal) for the held release.
+  const heldRelease = new RegisterWorkOrderUseCase({
+    workOrderRepo: execution.workOrderRepository,
+    profileRead: conductor.profileRead,
+    lanePlanRepo: execution.lanePlanRepository,
+    heldWorkOrderRepo: execution.heldWorkOrderRepository,
+    forgeRead: execution.forgeRead,
+    runRepo: conductor.laneRunRepository,
+    attemptRepo: execution.attemptRepository,
+    executionJournal: execution.executionJournal,
+    computeDigest: sha256HexDigest,
+    isProxy: types.isProxy,
+    recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
+  });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
@@ -456,6 +475,8 @@ export function buildLiveConductorDriver(
       },
       // ORR1: the live reaper (never the dry-run one) releases reservations no attempt backs.
       orphanReservations: conductor.reapOrphanReservations,
+      // HLD1b3: held work orders whose blocker has ended are released once per pass.
+      releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
     }),
     passTrace,
     passRecorder,

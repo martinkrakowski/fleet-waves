@@ -201,6 +201,7 @@ import {
   type HostAudibleAlertPort,
   type CutoverJournalPort,
   type DetachedGateJobsOptions,
+  type HeldWorkOrderRepositoryAdapter,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -1160,6 +1161,8 @@ export interface FleetCliRuntime {
     readonly listStaleWorkOrders: ListStaleWorkOrdersUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
+    /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
+    readonly heldWorkOrderRepository: HeldWorkOrderRepositoryAdapter;
     readonly inspectAttempt: InspectAttemptUseCase;
     readonly explainAttempt: ExplainAttemptUseCase;
     readonly prepareBriefPackage: PrepareBriefPackageUseCase;
