@@ -309,20 +309,35 @@ describe('TelemetryDispositionAdapter two writers on one state directory', () =>
   it('40 interleaved writes lose nothing, and every span carries its own writer’s final disposition', async () => {
     const spansA = Array.from({ length: 20 }, (_, index) => spanId(SPAN_PREFIX_A, index));
     const spansB = Array.from({ length: 20 }, (_, index) => spanId(SPAN_PREFIX_B, index));
-    // The interleaving is deterministic (each write completes before the next); the give-up is covered by the busy-lock test.
-    const writerA = new TelemetryDispositionAdapter({ stateDir: tempDir });
-    const writerB = new TelemetryDispositionAdapter({ stateDir: tempDir });
+    // This test proves the merge loses nothing under contention, not the 500 ms
+    // give-up (the lock-busy test covers that): a long lock timeout keeps a slow
+    // CI host from turning a contended write into a skip (flaked on #435).
+    const writerA = new TelemetryDispositionAdapter({ stateDir: tempDir, lockTimeoutMs: 30_000 });
+    const writerB = new TelemetryDispositionAdapter({ stateDir: tempDir, lockTimeoutMs: 30_000 });
 
-    const resultsA: unknown[] = [];
-    const resultsB: unknown[] = [];
-    for (let index = 0; index < 20; index += 1) {
-      resultsA.push(await writerA.write(pendingWrite(TRACE_A, spansA[index]!)));
-      resultsB.push(await writerB.write(pendingWrite(TRACE_A, spansB[index]!)));
+    // The plan's two-writer test: each writer issues its 20 pending marks and
+    // then its 20 final marks as one deliberate sequential loop (no lock is
+    // skipped), and the two writers run concurrently.
+    async function runWriter(
+      adapter: TelemetryDispositionAdapter,
+      traceId: string,
+      ids: readonly string[],
+      finalDisposition: { state: 'exported'; route: 'collector' } | { state: 'rejected'; reason: 'http-4xx' },
+    ): Promise<unknown[]> {
+      const results: unknown[] = [];
+      for (const id of ids) {
+        results.push(await adapter.write(pendingWrite(traceId, id)));
+      }
+      for (const id of ids) {
+        results.push(await adapter.write(finalWrite(traceId, [id], finalDisposition)));
+      }
+      return results;
     }
-    for (let index = 0; index < 20; index += 1) {
-      resultsA.push(await writerA.write(finalWrite(TRACE_A, [spansA[index]!], { state: 'exported', route: 'collector' })));
-      resultsB.push(await writerB.write(finalWrite(TRACE_A, [spansB[index]!], { state: 'rejected', reason: 'http-4xx' })));
-    }
+
+    const [resultsA, resultsB] = await Promise.all([
+      runWriter(writerA, TRACE_A, spansA, { state: 'exported', route: 'collector' }),
+      runWriter(writerB, TRACE_A, spansB, { state: 'rejected', reason: 'http-4xx' }),
+    ]);
     for (const result of [...resultsA, ...resultsB]) {
       expect((result as { outcome: string }).outcome).not.toBe('skipped');
     }
@@ -352,6 +367,6 @@ describe('TelemetryDispositionAdapter two writers on one state directory', () =>
     for (const id of spansB) {
       expect(read.record.spans[TRACE_A]![id]).toBe('rejected:http-4xx');
     }
-    // 82 fsynced writes take about 3.5 s idle; the default 5 s limit leaves no headroom on a loaded host.
+    // The default 5 s vitest limit is the flake (about 82 fsynced writes take about 3.5 s idle); the 30 s lock timeout already covers lock waits.
   }, 30_000);
 });
