@@ -1250,6 +1250,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
   }
 
   const LINT_ARCH = ['corepack', 'yarn', 'lint:arch'];
+  const LINT_ARCH_TIMEOUT_DETAIL = 'lint:arch timed out before it finished';
   const TYPECHECK = ['corepack', 'yarn', 'typecheck'];
 
   it('treats a typed lint:arch timeout as unknown with the fixed detail and no cause, only for lint:arch', async () => {
@@ -1294,6 +1295,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(freeTextResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
     expect(freeTextResults[2]).not.toHaveProperty('cause');
+    expect((freeTextResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     // A non-lint:arch command with the typed timeout stays unknown, no cause.
     const otherCommand = makeRawAdapter((argv) =>
@@ -1313,6 +1315,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(otherResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
     expect(otherResults[2]).not.toHaveProperty('cause');
+    expect((otherResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
   });
 
   it('treats a lint:arch exit 2 as unknown with no cause, exit 1 as fail, and another command exit 2 as fail', async () => {
@@ -1330,6 +1333,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
       detail: 'linter could not run (exit 2)',
     });
     expect(two[2]).not.toHaveProperty('cause');
+    expect((two[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     const one = evaluatedResults(
       await withExit(1).adapter.evaluateGatePredicates(commandRequest(['yarn', 'lint:arch'])),
@@ -1365,6 +1369,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(unrelatedResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(unrelatedResults[2]).not.toHaveProperty('cause');
+    expect((unrelatedResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     // The same argv invoking the script at the package-script position gets
     // the fixed lint:arch timeout detail, so the guard above is not a constant.
@@ -1410,6 +1415,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(laterResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(laterResults[2]).not.toHaveProperty('cause');
+    expect((laterResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
   });
 
   it('does not treat the bare run token as a package runner while still matching lint:arch with trailing arguments', async () => {
@@ -1436,6 +1442,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(bareRunResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(bareRunResults[2]).not.toHaveProperty('cause');
+    expect((bareRunResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     // The same typed timeout on `yarn lint:arch --fix` — the script followed by
     // trailing script arguments — gets the fixed lint:arch timeout detail, so
@@ -1472,6 +1479,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(completedResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: 0 });
     expect(completedResults[2]).not.toHaveProperty('cause');
+    expect((completedResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     // A run with no exit code but no executor error is also out of contract:
     // unknown, no cause.
@@ -1485,6 +1493,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(noErrorResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(noErrorResults[2]).not.toHaveProperty('cause');
+    expect((noErrorResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
   });
 
   it('returns fail without the timeout detail when lint:arch exits 1 and unknown when exitCode is null', async () => {
@@ -1497,6 +1506,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(exitedResults[2]).toMatchObject({ kind: 'command', verdict: 'fail', exitCode: 1 });
     expect(exitedResults[2]).not.toHaveProperty('cause');
+    expect((exitedResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
 
     // Exit code null without the typed code: unknown, no cause.
     const noExit = makeRawAdapter((argv) =>
@@ -1507,6 +1517,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(noExitResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(noExitResults[2]).not.toHaveProperty('cause');
+    expect((noExitResults[2] as { detail?: string }).detail).not.toBe(LINT_ARCH_TIMEOUT_DETAIL);
   });
 
   it('returns unknown with the fixed detail, exitCode null, numeric durationMs and no cause key for a typed lint:arch timeout', async () => {
