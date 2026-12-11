@@ -332,7 +332,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
       refusedRunIds = result.refused.map((entry) => entry.runId);
       if (!dryRun) {
-        refusedOutcomes = result.refused
+        refusedOutcomes = Number.isNaN(Date.parse(nowIso)) ? [] : result.refused
           .filter((entry) => WORKTREE_GC_ALERT_CODES.has(entry.reason))
           .slice(0, WORKTREE_GC_MAX_MEMO_ENTRIES)
           .map((entry) => ({ runId: entry.runId, reason: entry.reason }));
@@ -507,8 +507,11 @@ async function raiseRefusalAttention(
         continue;
       }
       const lastAttemptId = run.attemptIds[run.attemptIds.length - 1];
+      if (deps.attempts?.findAttemptById === undefined) {
+        continue; // no attempt port: the worktree path cannot be looked up, so nothing is raised
+      }
       let path: string | null = null;
-      if (lastAttemptId !== undefined && deps.attempts?.findAttemptById !== undefined) {
+      if (lastAttemptId !== undefined) {
         try {
           const attempt = await call(deps.attempts.findAttemptById(lastAttemptId));
           path = typeof attempt?.worktreePath === 'string' ? attempt.worktreePath : null;

@@ -1618,6 +1618,7 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
     workOrder?: unknown;
     get?: ReturnType<typeof vi.fn>;
     attempt?: unknown;
+    noAttemptPort?: boolean;
   }) {
     const record = opts.record === undefined ? vi.fn(async () => ({ outcome: 'raised' })) : opts.record;
     const runtime = fakeRuntime({ reap: opts.reap }) as unknown as {
@@ -1632,9 +1633,13 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
       workOrderRepository: {
         findWorkOrderById: vi.fn(async () => ('workOrder' in opts ? opts.workOrder : { projectId: 'project-old' })),
       },
-      attemptRepository: {
-        findAttemptById: vi.fn(async () => ('attempt' in opts ? opts.attempt : { worktreePath: '/wt/run-old' })),
-      },
+      ...(opts.noAttemptPort === true
+        ? {}
+        : {
+            attemptRepository: {
+              findAttemptById: vi.fn(async () => ('attempt' in opts ? opts.attempt : { worktreePath: '/wt/run-old' })),
+            },
+          }),
     };
     if (record !== null) {
       runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
@@ -1841,6 +1846,35 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
       await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, attempt: null }));
       expect(record).toHaveBeenCalledTimes(1);
       expect(((record.mock.calls[0] as unknown as [{ summary: string }])[0]).summary).toContain('path unknown');
+    });
+  });
+
+  it('a missing findAttemptById port raises nothing, leaves alertedRefusals empty and records no alertedReason', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, noAttemptPort: true }));
+      expect(record).not.toHaveBeenCalled();
+      expect(summary?.alertedRefusals).toEqual([]);
+      expect(stored(dir)['run-old']?.alertedReason ?? null).toBeNull();
+    });
+  });
+
+  it('an invalid nowIso leaves both outcome arrays empty, raises nothing and writes nothing to refusedHistory', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const before = stored(dir);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }, { runId: 'run-new', reason: 'dirty' }]);
+      const runtime = alertRuntime({ reap, record });
+      const summary = await sweepWorktrees({ runtime, reaper: OFF, nowIso: 'not-a-date', dryRun: false, refusedHistory: before });
+      expect(summary.refusedOutcomes).toEqual([]);
+      expect(summary.alertedRefusals).toEqual([]);
+      expect(record).not.toHaveBeenCalled();
+      const gate = gateFor(dir);
+      expect(await gate.claim(NOW_MS, false, 60_000, true)).toBeNull();
+      await gate.run(NOW_MS, 60_000, async () => summary);
+      expect(stored(dir)).toEqual(before);
     });
   });
 
