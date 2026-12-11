@@ -22,7 +22,7 @@ import {
   DEFAULT_WORK_ORDER_RISK,
   parseWorkOrderRisk,
 } from '../../domain/execution-records.js';
-import type { PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
   DEFAULT_BASE_BRANCH,
@@ -61,6 +61,7 @@ import type {
   SupersededHeldWorkOrder,
 } from '../ports/in/RegisterWorkOrderPort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import { DuplicateJournalEntryError } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type {
@@ -112,7 +113,60 @@ export interface RegisterWorkOrderDependencies {
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
   /** The trusted proxy detector for the untrusted `depends` text; absent treats nothing as a proxy. */
   readonly isProxy?: IsProxy;
+  /**
+   * Journals one `release-held` entry before a held record is deleted. Absent: the held
+   * record is cleared without a journal entry and `releaseHeldWorkOrders` does nothing.
+   */
+  readonly recordHeldRelease?: HeldReleaseRecorder;
+  /** Minimum milliseconds between forge-backed release checks (default 60000). */
+  readonly releaseForgeIntervalMs?: number;
+  /** Per-pass deadline for forge-backed release checks (default 30000, clamped to 1..120000). */
+  readonly releaseForgeDeadlineMs?: number;
 }
+
+export interface HeldReleaseEntry {
+  readonly workOrderId: string;
+  readonly requestDigest: string;
+  readonly baseCommit: string;
+  readonly releasedAtIso: string;
+  readonly blockerKind: OverlapBlockerKind;
+  readonly blockerId: string;
+}
+
+export type HeldReleaseRecorder = (
+  entry: HeldReleaseEntry,
+  options?: { readonly lockTimeoutMs?: number },
+) => Promise<void>;
+
+/**
+ * Builds the `recordHeldRelease` dependency over the execution journal. The entry id is
+ * deterministic, so a replay raises `DuplicateJournalEntryError`; every error propagates.
+ */
+export function createHeldReleaseRecorder(
+  journal: Pick<ExecutionJournalPort, 'appendJournalEntry'>,
+): HeldReleaseRecorder {
+  return async (entry, options) => {
+    const record: ActionJournalEntryRecord = {
+      id: `release-held:${entry.workOrderId}:${entry.requestDigest.slice(0, 24)}`,
+      attemptId: `held-release-${entry.workOrderId}`,
+      workOrderId: entry.workOrderId,
+      action: 'release-held',
+      baseCommit: entry.baseCommit,
+      recordedAtIso: entry.releasedAtIso,
+      status: 'completed',
+      sessionId: null,
+      detail: `blocker=${entry.blockerKind}:${entry.blockerId}`,
+    };
+    await journal.appendJournalEntry(record, options);
+  };
+}
+
+export type ReleaseHeldWorkOrdersResult =
+  | { readonly outcome: 'completed'; readonly released: readonly string[]; readonly reheld: readonly string[] }
+  | { readonly outcome: 'unreadable' };
+
+const DEFAULT_RELEASE_FORGE_INTERVAL_MS = 60_000;
+const DEFAULT_RELEASE_FORGE_DEADLINE_MS = 30_000;
 
 const DEFAULT_OVERLAP_CHECK_BUDGET_MS = 30_000;
 const MAX_OVERLAP_CHECK_BUDGET_MS = 120_000;
@@ -402,7 +456,38 @@ interface OverlapContext {
 }
 
 export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
+  private lastForgeReleaseCheckMs: number | null = null;
+  private releaseInFlight = false;
+  /** Set only while a release pass runs: the pass deadline that caps journal lock waits. */
+  private releasePassDeadlineMs: number | null = null;
+
   constructor(private readonly deps?: RegisterWorkOrderDependencies) {}
+
+  private heldReleaseOptions(): { readonly lockTimeoutMs: number } | undefined {
+    if (this.releasePassDeadlineMs === null) {
+      return undefined;
+    }
+    const clock = this.deps?.clock ?? Date.now;
+    const remaining = this.releasePassDeadlineMs - clock();
+    return { lockTimeoutMs: Number.isFinite(remaining) ? Math.max(1, remaining) : 1 };
+  }
+
+  /**
+   * Journals the release (when configured), then reports whether the held record may be
+   * deleted: a duplicate entry is success, any other failure keeps the record held.
+   */
+  private async journalHeldRelease(entry: HeldReleaseEntry): Promise<boolean> {
+    const recorder = this.deps?.recordHeldRelease;
+    if (recorder === undefined) {
+      return true;
+    }
+    try {
+      await recorder(entry, this.heldReleaseOptions());
+      return true;
+    } catch (error) {
+      return error instanceof DuplicateJournalEntryError;
+    }
+  }
 
   async registerWorkOrder(rawRequest: RegisterWorkOrderRequest): Promise<RegisterWorkOrderResult> {
     if (!this.deps) {
@@ -722,6 +807,17 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       let supersededHeld: SupersededHeldWorkOrder | undefined;
       if (clearing !== null && deps.heldWorkOrderRepo !== undefined) {
         try {
+          const journalled = await this.journalHeldRelease({
+            workOrderId: request.workOrderId,
+            requestDigest: clearing.requestDigest,
+            baseCommit: snapshot.baseCommit,
+            releasedAtIso: nowIso,
+            blockerKind: clearing.blockerKind,
+            blockerId: clearing.blockerId,
+          });
+          if (!journalled) {
+            return { outcome: 'registered', workOrder: record };
+          }
           const deleted = await deps.heldWorkOrderRepo.deleteHeldWorkOrder(
             request.workOrderId,
             clearing.requestDigest,
@@ -740,6 +836,235 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       };
     }
     return { outcome: 'registered', workOrder: record };
+  }
+
+  /**
+   * Re-registers held records whose recorded blocker has ended. Journal first, then delete;
+   * idempotent; every doubt leaves the record held. Forge reads are bounded by a per-pass
+   * deadline and a minimum interval between passes.
+   */
+  async releaseHeldWorkOrders(nowIso: string): Promise<ReleaseHeldWorkOrdersResult> {
+    const deps = this.deps;
+    const heldRepo = deps?.heldWorkOrderRepo;
+    if (deps === undefined || heldRepo === undefined || deps.recordHeldRelease === undefined) {
+      return { outcome: 'completed', released: [], reheld: [] };
+    }
+    if (this.releaseInFlight) {
+      return { outcome: 'completed', released: [], reheld: [] };
+    }
+    this.releaseInFlight = true;
+    try {
+      const records = await this.readHeldRecordsForRelease(heldRepo);
+      if (records === null) {
+        return { outcome: 'unreadable' };
+      }
+      const clock = deps.clock ?? Date.now;
+      const gate = this.openForgeReleaseGate(deps, clock);
+      this.releasePassDeadlineMs = gate.passDeadline;
+      const released: string[] = [];
+      const reheld: string[] = [];
+      for (const element of records) {
+        try {
+          const outcome = await this.releaseOneHeldRecord(element, nowIso, gate, heldRepo, clock);
+          if (outcome === 'released' && isPlainRecordObject(element)) {
+            released.push((element as unknown as HeldWorkOrderRecord).workOrderId);
+          } else if (outcome === 'reheld' && isPlainRecordObject(element)) {
+            reheld.push((element as unknown as HeldWorkOrderRecord).workOrderId);
+          }
+        } catch {
+          // This record stays held; the loop continues.
+        }
+      }
+      return { outcome: 'completed', released, reheld };
+    } finally {
+      this.releasePassDeadlineMs = null;
+      this.releaseInFlight = false;
+    }
+  }
+
+  private async readHeldRecordsForRelease(
+    heldRepo: HeldWorkOrderRepositoryPort,
+  ): Promise<readonly unknown[] | null> {
+    try {
+      const listed = await heldRepo.listHeldWorkOrders();
+      return listed.outcome === 'ok' && Array.isArray(listed.records) ? listed.records : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Decided once per pass: the stamp taken at the first forge-backed record must not
+   * starve the later records of the same pass.
+   */
+  private openForgeReleaseGate(
+    deps: RegisterWorkOrderDependencies,
+    clock: () => number,
+  ): { allowed: boolean; stamped: boolean; passDeadline: number } {
+    const rawDeadline = deps.releaseForgeDeadlineMs ?? DEFAULT_RELEASE_FORGE_DEADLINE_MS;
+    const rawInterval = deps.releaseForgeIntervalMs ?? DEFAULT_RELEASE_FORGE_INTERVAL_MS;
+    const deadlineValid = typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0;
+    const intervalValid = typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval >= 0;
+    const deadlineMs = deadlineValid
+      ? Math.min(MAX_OVERLAP_CHECK_BUDGET_MS, Math.max(1, rawDeadline))
+      : DEFAULT_RELEASE_FORGE_DEADLINE_MS;
+    const passDeadline = clock() + deadlineMs;
+    const allowed =
+      deadlineValid &&
+      intervalValid &&
+      (this.lastForgeReleaseCheckMs === null || clock() - this.lastForgeReleaseCheckMs >= rawInterval);
+    return { allowed, stamped: false, passDeadline };
+  }
+
+  /** Whether this record may spend a forge read now; stamps the interval at the first one. */
+  private takeForgeSlot(
+    record: HeldWorkOrderRecord,
+    gate: { allowed: boolean; stamped: boolean; passDeadline: number },
+    clock: () => number,
+  ): boolean {
+    if (this.deps?.forgeRead === undefined && record.blockerKind !== 'open-pr') {
+      return true;
+    }
+    if (!gate.allowed || !(clock() < gate.passDeadline)) {
+      return false;
+    }
+    if (!gate.stamped) {
+      gate.stamped = true;
+      this.lastForgeReleaseCheckMs = clock();
+    }
+    return true;
+  }
+
+  private async releaseOneHeldRecord(
+    element: unknown,
+    nowIso: string,
+    gate: { allowed: boolean; stamped: boolean; passDeadline: number },
+    heldRepo: HeldWorkOrderRepositoryPort,
+    clock: () => number,
+  ): Promise<'released' | 'reheld' | 'held'> {
+    if (!isPlainRecordObject(element)) {
+      return 'held';
+    }
+    const record = element as unknown as HeldWorkOrderRecord;
+    if (record.stage !== 'held') {
+      return 'held';
+    }
+    const existing = await this.deps?.workOrderRepo.findWorkOrderById(record.workOrderId);
+    if (existing !== null && existing !== undefined) {
+      return this.clearAlreadyRegistered(record, existing.baseCommit, nowIso, heldRepo);
+    }
+    const snapshot = record.request;
+    if (snapshot === undefined || snapshot === null || typeof snapshot !== 'object') {
+      return 'held';
+    }
+    if (!this.takeForgeSlot(record, gate, clock)) {
+      return 'held';
+    }
+    if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
+      return 'held';
+    }
+    const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
+    if (result.outcome === 'registered') {
+      return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
+    }
+    if (
+      result.outcome === 'refused' &&
+      (result.reason === 'active-work-order-overlap' || result.reason === 'open-pr-overlap')
+    ) {
+      await this.updateReheldBlocker(heldRepo, record, result);
+      return 'reheld';
+    }
+    return 'held';
+  }
+
+  /** The work order is already registered: journal, then delete. `not-found` counts as already released. */
+  private async clearAlreadyRegistered(
+    record: HeldWorkOrderRecord,
+    baseCommit: string,
+    nowIso: string,
+    heldRepo: HeldWorkOrderRepositoryPort,
+  ): Promise<'released' | 'held'> {
+    const journalled = await this.journalHeldRelease({
+      workOrderId: record.workOrderId,
+      requestDigest: record.requestDigest,
+      baseCommit,
+      releasedAtIso: nowIso,
+      blockerKind: record.blockerKind,
+      blockerId: record.blockerId,
+    });
+    if (!journalled) {
+      return 'held';
+    }
+    const deleted = await heldRepo.deleteHeldWorkOrder(record.workOrderId, record.requestDigest);
+    return deleted.outcome === 'deleted' || deleted.outcome === 'not-found' ? 'released' : 'held';
+  }
+
+  private async heldRecordGone(heldRepo: HeldWorkOrderRepositoryPort, workOrderId: string): Promise<boolean> {
+    try {
+      return (await heldRepo.findByWorkOrderId(workOrderId)).outcome === 'not-found';
+    } catch {
+      return false;
+    }
+  }
+
+  private async updateReheldBlocker(
+    heldRepo: HeldWorkOrderRepositoryPort,
+    record: HeldWorkOrderRecord,
+    result: {
+      readonly blockerKind: OverlapBlockerKind;
+      readonly blockerId: string;
+      readonly pathCode: string;
+    },
+  ): Promise<void> {
+    if (
+      result.blockerKind === record.blockerKind &&
+      result.blockerId === record.blockerId &&
+      result.pathCode === record.pathCode
+    ) {
+      return;
+    }
+    try {
+      await heldRepo.updateHeldBlocker?.({
+        workOrderId: record.workOrderId,
+        requestDigest: record.requestDigest,
+        blockerKind: result.blockerKind,
+        blockerId: result.blockerId,
+        pathCode: result.pathCode,
+      });
+    } catch {
+      // The record stays held with its old blocker.
+    }
+  }
+
+  private rebuildHeldRequest(record: HeldWorkOrderRecord, nowIso: string): RegisterWorkOrderRequest {
+    const snapshot = record.request as HeldWorkOrderRequestSnapshot;
+    return {
+      workOrderId: record.workOrderId,
+      projectId: snapshot.projectId,
+      taskId: snapshot.taskId,
+      laneId: snapshot.laneId,
+      repository: snapshot.repository,
+      baseCommit: snapshot.baseCommit,
+      ownedPaths: snapshot.ownedPaths,
+      policyRevision: snapshot.policyRevision,
+      prerequisiteWorkOrderIds: snapshot.prerequisiteWorkOrderIds,
+      risk: snapshot.risk,
+      baseBranch: snapshot.baseBranch,
+      intentId: record.intentId,
+      nowIso,
+      ...(record.briefRequestRef !== null ? { briefRequestRef: record.briefRequestRef } : {}),
+      ...(snapshot.planRef !== undefined
+        ? {
+            planId: snapshot.planRef.planId,
+            planLaneId: snapshot.planRef.laneId,
+            planProjectId: snapshot.planRef.projectId,
+          }
+        : {}),
+      ...(snapshot.supersedesWorkOrderId !== undefined
+        ? { supersedesWorkOrderId: snapshot.supersedesWorkOrderId }
+        : {}),
+      ...(snapshot.pullRequestTitle !== undefined ? { pullRequestTitle: snapshot.pullRequestTitle } : {}),
+    };
   }
 
   /**

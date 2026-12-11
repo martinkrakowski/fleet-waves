@@ -354,6 +354,10 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       .map(copyEntry);
   }
 
+  async listAll(): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return (await this.entriesForScan()).map(copyEntry);
+  }
+
   private get statePath(): string | null {
     const { stateDir, fileName } = this.options ?? {};
     if (stateDir === undefined || stateDir.trim().length === 0) {

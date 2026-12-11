@@ -91,9 +91,10 @@ import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.j
 import {
   isCiOrderedGateCommandList,
   invokesPackageScript,
+  gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -287,6 +288,11 @@ interface DetachedGateContext {
    * awaited, never re-run.
    */
   batchStatuses?: Promise<BatchJobStatusResult>;
+  /**
+   * The per-job `poll` answer of each known job, read at most once per evaluation (one pass, one fresh
+   * process): a second caller of the same pass gets the first answer. Nothing is kept across passes.
+   */
+  readonly polledThisPass: Map<string, DetachedPollResult>;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
@@ -536,25 +542,19 @@ function environmentNotInstalledResult(
 /**
  * TP5A1: a `lint:arch` command whose executor classified the run as a typed
  * timeout (`errorCode: 'timeout'`) is the architecture budget expiring, not a
- * finding. The classification comes only from the typed signal — free-text
- * error output is never matched — and it is a hard `fail` with the typed
- * cause, so the attempt's owner sees the budget, not a red herring finding.
+ * finding. The classification comes only from the typed signal (free-text
+ * error output is never matched). It is `unknown` with a fixed detail and no
+ * cause: the run retries once and then parks, and never starts a fix round.
  */
-function lintArchTimeoutResult(
-  name: string,
-  run: CommandRunResult,
-  command: GateCommand,
-  durationMs: number,
-): GatePredicateResult {
+function lintArchTimeoutResult(name: string, run: CommandRunResult, durationMs: number): GatePredicateResult {
   const outputTail = boundedRedactedOutputTail(run.stdout, run.stderr);
   return {
     name,
     kind: 'command',
-    verdict: 'fail',
+    verdict: 'unknown',
     exitCode: run.exitCode,
     durationMs,
-    detail: detailForCommand(run, command, undefined),
-    cause: 'lint-arch-timeout',
+    detail: 'lint:arch timed out before it finished',
     ...(outputTail === undefined ? {} : { outputTail }),
   };
 }
@@ -1245,7 +1245,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         }
       }
       if (allStarted || (sequentialSet && anyStarted)) {
-        await this.holdWhileKnownJobsRun(early);
+        await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
         }
@@ -1319,7 +1319,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // ASYNC-GATE: while a journalled job still runs, a commit or diff predicate that does not pass (a transient
     // ssh failure, files a running build left behind) decides nothing; the gate stays pending until its jobs end.
     if (detached !== undefined && detached.known.size > 0 && (commit.verdict !== 'pass' || diff.verdict !== 'pass')) {
-      await this.holdWhileKnownJobsRun(detached);
+      await this.holdWhileKnownJobsRun(detached, false);
     }
     const commandResults = await this.runCommands(
       executor,
@@ -1371,7 +1371,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
    * deadline, missing from the batch, or a failed batch — falls through to the per-job `poll`, which
    * alone verifies the MAC, kills and marks a timeout and reads the tails.
    */
-  private async holdWhileKnownJobsRun(detached: DetachedGateContext): Promise<void> {
+  private async holdWhileKnownJobsRun(detached: DetachedGateContext, skipFinished: boolean): Promise<void> {
     const batch = await this.batchStatusesFor(detached);
     for (const known of detached.known.values()) {
       const status = batch.ok ? batch.statuses.get(known.jobRef) : undefined;
@@ -1384,14 +1384,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
         continue;
       }
-      const polled = await detached.jobs.poll({
-        jobRef: known.jobRef,
-        key: known.key,
-        mode: 'read',
-        timeoutMs: this.commandTimeoutMs,
-        argv: [],
-        maxOutputBytes: 1,
-      });
+      // The first hold of a pass (before any command is evaluated) has nothing to learn from a job the
+      // batch reports FINISHED: it cannot be waiting. The second hold keeps polling it, so a transport
+      // failure after the batch read still leaves the gate pending.
+      if (skipFinished && batch.ok && status?.state === 'FINISHED') {
+        continue;
+      }
+      const polled = await this.pollKnownOnce(detached, known);
       const waiting =
         polled.state === 'running' ||
         (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
@@ -1399,6 +1398,24 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
       }
     }
+  }
+
+  /** One per-job `read` poll of a journalled job, answered from the pass's memo when this pass already polled it. Never throws. */
+  private async pollKnownOnce(detached: DetachedGateContext, known: GateJobRecord): Promise<DetachedPollResult> {
+    const earlier = detached.polledThisPass.get(known.jobRef);
+    if (earlier !== undefined) {
+      return earlier;
+    }
+    const polled = await detached.jobs.poll({
+      jobRef: known.jobRef,
+      key: known.key,
+      mode: 'read',
+      timeoutMs: this.commandTimeoutMs,
+      argv: [],
+      maxOutputBytes: this.maxOutputBytes,
+    });
+    detached.polledThisPass.set(known.jobRef, polled);
+    return polled;
   }
 
   /**
@@ -1458,6 +1475,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       queued: false,
       active: 0,
       capacity: budget.capacity,
+      polledThisPass: new Map(),
     };
   }
 
@@ -1523,15 +1541,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
     }
     detached.active += 1;
-    const polled = await detached.jobs.poll({
-      jobRef,
-      key,
-      mode: known === undefined ? 'start' : 'read',
-      runId: detached.runId,
-      timeoutMs: options.timeoutMs,
-      argv,
-      maxOutputBytes: options.maxBufferBytes,
-    });
+    const polled = known !== undefined
+      ? await this.pollKnownOnce(detached, known)
+      : await detached.jobs.poll({
+          jobRef,
+          key,
+          mode: 'start',
+          runId: detached.runId,
+          timeoutMs: options.timeoutMs,
+          argv,
+          maxOutputBytes: options.maxBufferBytes,
+        });
     if (polled.state === 'running') {
       detached.running.push(
         known ?? prepared ?? {
@@ -2342,8 +2362,29 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return resourceExhaustedResult(name, run.exitCode, this.nowMs() - started);
     }
 
+    // LINTARCH2: `lint:arch` exits 2 when the linter could not run (missing
+    // binary, unparseable output, crash), never when it found violations (1).
+    // That is an infrastructure outcome, so it is `unknown` (retry, then park)
+    // and never `fail` (which sends a fix round). Matched on the frozen argv
+    // of the command alone, never on output text; no cause is attached.
+    if (
+      run.error === undefined &&
+      run.exitCode === 2 &&
+      gateArgvEquals(command.argv, ['yarn', 'lint:arch'])
+    ) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs: this.nowMs() - started,
+        detail: 'linter could not run (exit 2)',
+      };
+    }
+
     // TP5A1: `lint:arch` whose executor classified the run as a typed timeout
-    // is the architecture budget expiring, never a finding. Only the typed
+    // is the architecture budget expiring, never a finding: unknown, retry
+    // then park, never a fix round. Only the typed
     // signal classifies it, and only on a run that honours the port contract:
     // a timeout is a run that never reported its own exit code (`null`) and
     // carries the executor's error, never a completed run with an exit code.
@@ -2358,7 +2399,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       run.error !== undefined &&
       ownDataProperty(run, 'errorCode').value === 'timeout'
     ) {
-      return lintArchTimeoutResult(name, run, command, this.nowMs() - started);
+      return lintArchTimeoutResult(name, run, this.nowMs() - started);
     }
 
     const raw = rawVerdict(run, this.isRemote(executor));
