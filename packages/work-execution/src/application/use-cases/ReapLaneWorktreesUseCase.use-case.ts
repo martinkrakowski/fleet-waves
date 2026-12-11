@@ -511,7 +511,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         if (evaluation.outcome !== 'candidate') {
           continue;
         }
-        if (!dryRun && sweepIndex === undefined) {
+        if (sweepIndex === undefined) {
           const cap = deps.storeCallTimeoutMs ?? SWEEP_JOURNAL_READ_TIMEOUT_MS;
           const remaining = request.deadlineAtMs === undefined ? cap : request.deadlineAtMs - Date.now();
           if (remaining < 1) {
@@ -1107,7 +1107,7 @@ export class SweepJournalIndex {
     this.stale.add(attemptId);
   }
 
-  /** An index that always reads per attempt (a dry run never uses it). */
+  /** An index that always reads per attempt (a sweep that has not loaded the whole journal). */
   static perAttempt(): SweepJournalIndex {
     return new SweepJournalIndex(null);
   }
@@ -1130,7 +1130,7 @@ interface ReapCandidateWorktreeParams {
   readonly journalFailed: ReapWorktreeJournalFailureEntry[];
   /** One sweep's per-clone listing cache, shared across runs. */
   readonly listedPathsByClone: Map<string, ClonePathListing>;
-  /** One sweep's whole-journal view, loaded once at the first non-dry candidate. */
+  /** One sweep's whole-journal view, loaded once (a read, so a dry run loads it too) at the first candidate. */
   readonly journalIndex: SweepJournalIndex;
 }
 
@@ -1163,11 +1163,6 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     listedPathsByClone,
     journalIndex,
   } = params;
-  if (dryRun) {
-    removed.push({ runId: run.runId, branchTip: null });
-    return;
-  }
-
   // Keyed idempotence first: a repeat reap of an already-reaped attempt is
   // `alreadyRemoved`, never a second removal and never a manifest refusal.
   let rawPrior: unknown;
@@ -1246,15 +1241,18 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     ) {
       // The worktree is gone. Record it under the same keyed marker a removal
       // writes (no path in the detail), so later sweeps skip it before any read.
-      const failureReason = await recordRemovalJournalEntry(
-        deps,
-        latestAttempt,
-        run.runId,
-        nowIso,
-        GONE_WORKTREE_BRANCH_TIP,
-        budget,
-        journalIndex,
-      );
+      // A dry run appends nothing to the journal.
+      const failureReason = dryRun
+        ? null
+        : await recordRemovalJournalEntry(
+            deps,
+            latestAttempt,
+            run.runId,
+            nowIso,
+            GONE_WORKTREE_BRANCH_TIP,
+            budget,
+            journalIndex,
+          );
       if (failureReason !== null) {
         journalFailed.push({
           runId: run.runId,
@@ -1361,7 +1359,8 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
         runId: run.runId,
         head: facts.head,
         defaultRef: 'refs/remotes/origin/main',
-        writeRef: mayArchive,
+        // A dry run is read-only: it never asks the port to write a ref.
+        writeRef: dryRun ? false : mayArchive,
         recordedHost,
       }),
       budget,
@@ -1371,23 +1370,61 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     return;
   }
   const archiveOutcome = readOutcomeOf(rawArchive);
-  if (archiveOutcome === 'archived') {
+  if (dryRun && archiveOutcome === 'archived') {
+    // A read-only call cannot have archived anything.
+    refused.push({ runId: run.runId, reason: 'archive-unknown' });
+    return;
+  } else if (archiveOutcome === 'archived') {
     const writtenRef = readRefOf(rawArchive);
     if (writtenRef === null) {
       refused.push({ runId: run.runId, reason: 'archive-unknown' });
       return;
     }
     archiveNote = `; archived ${writtenRef}`;
-  } else if (archiveOutcome === 'unpublished') {
+  } else if (archiveOutcome === 'unpublished' && !(dryRun && mayArchive)) {
+    // (A dry run of a run that may archive continues: a real run would archive and remove.)
     refused.push({ runId: run.runId, reason: 'unpublished-work-recent' });
     return;
-  } else if (archiveOutcome !== 'published' && archiveOutcome !== 'patch-equivalent') {
+  } else if (archiveOutcome !== 'published' && archiveOutcome !== 'patch-equivalent' && archiveOutcome !== 'unpublished') {
     refused.push({ runId: run.runId, reason: archiveOutcome === 'refused' ? 'archive-refused' : 'archive-unknown' });
     return;
   }
 
   // C2': where the sealed manifest lives, read from the attempt's record.
   const coords = attemptManifestCoordinates(latestAttempt.artifacts);
+  if (dryRun) {
+    if (forceUnsealed) {
+      // Owner approval consumes a grant, so a dry run only accepts a verified-sealed manifest here.
+      const check = deps.attemptArtifact?.checkArtifactManifestForRemoval;
+      if (coords.kind !== 'sealed' || check === undefined) {
+        refused.push({ runId: run.runId, reason: 'unknown' });
+        return;
+      }
+      let rawVerdict: unknown;
+      try {
+        rawVerdict = await withBudget(
+          check.call(deps.attemptArtifact as object, {
+            attemptId: latestAttempt.id,
+            worktreePath: latestAttempt.worktreePath,
+            manifestPath: coords.manifestPath,
+            expectedManifestSha256: coords.expectedManifestSha256,
+            recordedHost,
+          } satisfies VerifyArtifactManifestRequest),
+          budget,
+        );
+      } catch {
+        refused.push({ runId: run.runId, reason: 'unknown' });
+        return;
+      }
+      if (readOutcomeOf(rawVerdict) !== 'sealed') {
+        refused.push({ runId: run.runId, reason: 'unknown' });
+        return;
+      }
+    }
+    // Refusals made inside removeWorktree itself cannot be predicted without removing.
+    removed.push({ runId: run.runId, branchTip: null });
+    return;
+  }
   let manifest: RemoveWorktreeManifestInput;
   let approvalReference: string | undefined;
   if (forceUnsealed) {

@@ -514,11 +514,12 @@ describe('the archive rule', () => {
     expect(h.removeCalls()).toHaveLength(0);
   });
 
-  it('a dry run never calls the archive step, so it writes no ref', async () => {
+  it('a dry run never asks the archive step to write a ref', async () => {
     const h = withState('merged', NOW);
     h.workspace!.archive = () => ({ outcome: 'archived', ref: 'x' });
     await reap(h, { dryRun: true, nowIso: NOW });
-    expect(h.workspace!.archiveCalls).toEqual([]);
+    expect(h.workspace!.archiveCalls.length).toBeGreaterThan(0);
+    expect(h.workspace!.archiveCalls.every((call) => call.writeRef === false)).toBe(true);
   });
 
   it('a merged run with unpublished work is archived before it is removed, and the journal says so', async () => {
@@ -657,7 +658,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     },
   );
 
-  it('a dry run never calls inspect or remove and lists the candidate with a null tip', async () => {
+  it('a dry run never calls remove and lists a removable candidate with a null tip', async () => {
     const h = harness(eligibleSeed());
     const result = await reap(h, { dryRun: true });
     expect(result).toEqual({
@@ -1652,7 +1653,8 @@ describe('ReapLaneWorktreesUseCase', () => {
       journalFailed: [],
     });
     expect(dry.removeCalls()).toHaveLength(0);
-    expect(dry.inspectCalls()).toHaveLength(0);
+    // A dry run inspects (read-only) exactly as a real run does.
+    expect(dry.inspectCalls().map((call) => call.worktreePath)).toEqual([WT_1]);
 
     // All five buckets are populated in one pass, each sorted by run id.
     const ids = ['A', 'B', 'C', 'D', 'E', 'F'].map((suffix) => `run-01JB${'0'.repeat(21)}${suffix}`);
@@ -2339,11 +2341,11 @@ describe('whole-journal read once per sweep', () => {
     expect(c.h.removeCalls()).toHaveLength(0);
   });
 
-  it('a dry run reads the journal zero times', async () => {
+  it('a dry run reads the whole journal once and never per attempt', async () => {
     const c = counted(eligibleSeed());
     const result = await reap(c.h, { dryRun: true });
     expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
-    expect(c.listAllCalls()).toBe(0);
+    expect(c.listAllCalls()).toBe(1);
     expect(c.perAttemptCalls()).toBe(0);
   });
 
@@ -2447,5 +2449,155 @@ describe('whole-journal read once per sweep', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('a dry run reports what a real run would remove', () => {
+  const ROOT = '/srv/fleet/worktrees';
+  const withSuffix = (suffix: string) => `${RUN_1.slice(0, -1)}${suffix}`;
+  const IDS = { A: withSuffix('A'), B: withSuffix('B'), C: withSuffix('C'), D: withSuffix('D') };
+  const pathOf = (key: keyof typeof IDS) => `${ROOT}/wt-${key}`;
+
+  function fixture(options: { attemptArtifacts?: 'sealed' | 'none'; listAll?: () => Promise<unknown> } = {}) {
+    const keys = Object.keys(IDS) as (keyof typeof IDS)[];
+    const artifacts = options.attemptArtifacts === 'none' ? null : sealedArtifacts();
+    const h = harness({
+      workOrders: keys.map((k) => makeWorkOrder(`wo-${k}`)),
+      attempts: keys.map((k) => attemptFixture(`wo-${k}`, `attempt-${k}`, { worktreePath: pathOf(k), artifacts })),
+      runs: keys.map((k) => runRecord(IDS[k], `wo-${k}`, { attemptIds: [`attempt-${k}`] })),
+      journalStates: new Map(keys.map((k) => [IDS[k], 'merged'] as const)),
+      inspect: (request) => {
+        const key = keys.find((k) => pathOf(k) === request.worktreePath) as keyof typeof IDS;
+        if (key === 'B') {
+          return { outcome: 'refused', reason: 'not-a-linked-worktree' };
+        }
+        return {
+          outcome: 'inspected',
+          facts: cleanFacts({
+            path: request.worktreePath,
+            branch: `fleet/${IDS[key]}`,
+            ...(key === 'C' ? { status: { tracked: 1, untracked: 0, unmerged: 0 } } : {}),
+          }),
+        };
+      },
+      ...(options.listAll !== undefined ? { listAll: options.listAll } : {}),
+    });
+    h.journal.entries.push({
+      id: 'attempt-A:collect:1',
+      attemptId: 'attempt-A',
+      workOrderId: 'wo-A',
+      action: 'collect',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: `Removed the lane worktree for attempt attempt-A; branch fleet/${IDS.A} kept at ${COMMIT}`,
+    });
+    return h;
+  }
+
+  it('a dry run over already-removed, missing, dirty and removable runs reports the same removed, alreadyRemoved and refused run ids as a real run', async () => {
+    const dry = await reap(fixture(), { dryRun: true, nowIso: NOW });
+    const real = await reap(fixture(), { dryRun: false, nowIso: NOW });
+    const ids = (r: typeof dry) => ({
+      removed: r.removed.map((e) => e.runId),
+      alreadyRemoved: r.alreadyRemoved.map((e) => e.runId),
+      refused: r.refused,
+    });
+    expect(ids(dry).removed).toEqual([IDS.D]);
+    expect(ids(dry).alreadyRemoved).toEqual([IDS.A, IDS.B]);
+    expect(ids(dry).refused).toEqual([{ runId: IDS.C, reason: 'dirty' }]);
+    expect(ids(dry)).toEqual(ids(real));
+  });
+
+  it('a dry run writes nothing: no journal entry, no removeWorktree call, no archive ref, no approval consumed', async () => {
+    const h = fixture();
+    const before = h.journal.entries.length;
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(h.journal.entries).toHaveLength(before);
+    expect(h.removeCalls()).toEqual([]);
+    expect(h.workspace!.archiveCalls.some((call) => call.writeRef)).toBe(false);
+    expect(h.authorization!.calls).toEqual([]);
+  });
+
+  it('a dry run over a worktree absent from the clone listing reports alreadyRemoved and appends no journal entry, where a real run appends the marker', async () => {
+    const build = () => {
+      const h = harness({
+        ...eligibleSeed(),
+        attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: `${ROOT}/wt-1`, artifacts: sealedArtifacts() })],
+      });
+      (h.workspace as { listWorktrees?: unknown }).listWorktrees = async () => ({
+        outcome: 'listed',
+        worktrees: ['/srv/fleet/clone', `${ROOT}/other`].map((path) => ({ path, head: COMMIT, branch: null, locked: false, prunable: false })),
+      });
+      return h;
+    };
+    const dryH = build();
+    const dry = await reap(dryH, { dryRun: true, nowIso: NOW });
+    const realH = build();
+    const real = await reap(realH, { dryRun: false, nowIso: NOW });
+    expect(dry.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(real.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(dry.journalFailed).toEqual([]);
+    expect(dryH.journal.entries).toHaveLength(0);
+    expect(realH.journal.entries).toHaveLength(1);
+  });
+
+  it('a dry run refuses a stopped, recently active run with unpublished work, as a real run does', async () => {
+    const build = () => {
+      const h = harness({
+        ...eligibleSeed(),
+        workOrders: [makeWorkOrder('wo-a', { state: 'stopped' })],
+        journalStates: new Map([[RUN_1, 'stopped']]),
+      });
+      h.workspace!.archive = (writeRef) =>
+        writeRef ? { outcome: 'archived', ref: `refs/archive/${RUN_1}` } : { outcome: 'unpublished' };
+      return h;
+    };
+    const dryH = build();
+    const dry = await reap(dryH, { dryRun: true, nowIso: NOW });
+    const real = await reap(build(), { dryRun: false, nowIso: NOW });
+    expect(dry.refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
+    expect(dry.refused).toEqual(real.refused);
+    expect(dry.removed).toEqual([]);
+    expect(dryH.workspace!.archiveCalls.some((call) => call.writeRef)).toBe(false);
+  });
+
+  it('a dry run with --force-unsealed and an unsealed manifest reports refused unknown and consumes no approval', async () => {
+    const h = harness({ ...eligibleSeed(), attempts: [attemptFixture('wo-a', 'attempt-1', { artifacts: null })] });
+    const result = await reap(h, { dryRun: true, forceUnsealed: true, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.authorization!.calls).toEqual([]);
+    expect(h.removeCalls()).toEqual([]);
+  });
+
+  it('a dry run with --force-unsealed and a verified-sealed manifest reports removed', async () => {
+    const h = harness(eligibleSeed());
+    const result = await reap(h, { dryRun: true, forceUnsealed: true, nowIso: NOW });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(h.authorization!.calls).toEqual([]);
+  });
+
+  it('a dry run whose whole-journal read fails returns unknown store-unreadable, as a real run does', async () => {
+    const failing = async (): Promise<unknown> => {
+      throw new Error('journal unreadable');
+    };
+    const dry = await fixture({ listAll: failing }).useCase.reapLaneWorktrees({ dryRun: true } as never);
+    const real = await fixture({ listAll: failing }).useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(dry).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    expect(dry).toEqual(real);
+  });
+
+  it('a dry run reads the whole execution journal at most once', async () => {
+    let calls = 0;
+    const h = fixture({
+      listAll: async () => {
+        calls += 1;
+        return { outcome: 'listed', entries: [] };
+      },
+    });
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(calls).toBe(1);
   });
 });
