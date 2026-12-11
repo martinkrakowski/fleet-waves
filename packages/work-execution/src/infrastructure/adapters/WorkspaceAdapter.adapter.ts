@@ -54,6 +54,14 @@ import {
   CLONE_LOCAL_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
+import { hostVerbsOf } from './HostVerbs.helper.js';
+import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
+import {
+  buildWorktreeInspection,
+  inspectWorktreeViaVerb,
+  unquotePorcelainPath,
+  worktreeInspectionsEqual,
+} from './WorktreeInspectVerb.helper.js';
 import { isValidAgyModel } from './AgyRunnerAdapter.adapter.js';
 import type {
   CommitLaneOutputRequest,
@@ -910,14 +918,6 @@ export function editOnlyCommitMessage(attemptId: string, implementerModel: strin
 
 export { isSafeSshHost };
 
-/** Strip porcelain v1 quoting around paths with special characters. */
-function unquotePorcelainPath(porcelainPath: string): string {
-  if (porcelainPath.startsWith('"') && porcelainPath.endsWith('"')) {
-    return porcelainPath.slice(1, -1);
-  }
-  return porcelainPath;
-}
-
 const RAW_DIFF_TREE_META = /^:[0-7]{6} [0-7]{6} [0-9a-f]{40} [0-9a-f]{40} [ACDMTUX]$/;
 
 /**
@@ -1474,8 +1474,49 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   async inspectWorktree(request: WorktreeInspectionRequest): Promise<WorktreeInspection> {
-    const { worktreePath, baseCommit } = request;
+    const { worktreePath } = request;
     const executor = this.executorFor(request.recordedHost);
+    // Every caller-supplied expected-artifact path is contained here: an
+    // absolute or escaping entry is refused before any verb or ssh call.
+    const trimmedRoot = worktreePath.replace(/\/+$/, '');
+    const expectedRelativePaths = request.expectedArtifactPaths.map((expectedPath) =>
+      path.posix.relative(trimmedRoot, resolveWorktreeTarget(worktreePath, expectedPath)),
+    );
+    const verbs = hostVerbsOf(executor);
+    if (verbs === undefined) {
+      return this.inspectWorktreeSsh(request, executor);
+    }
+    const viaVerb = () =>
+      inspectWorktreeViaVerb(verbs, {
+        worktreePath,
+        baseCommit: request.baseCommit,
+        residueFiles: laneResidueFiles,
+        expectedArtifactPaths: request.expectedArtifactPaths,
+        expectedRelativePaths,
+      });
+    if (verbs.mode === 'on') {
+      const answer = await viaVerb();
+      if (answer.kind === 'ok') return answer.inspection;
+      noteVerbFallback();
+      return this.inspectWorktreeSsh(request, executor);
+    }
+    const sshInspection = await this.inspectWorktreeSsh(request, executor);
+    let agrees = false;
+    try {
+      const answer = await viaVerb();
+      agrees = answer.kind === 'ok' && worktreeInspectionsEqual(sshInspection, answer.inspection);
+    } catch {
+      agrees = false;
+    }
+    if (!agrees) noteShadowMismatch();
+    return sshInspection;
+  }
+
+  private async inspectWorktreeSsh(
+    request: WorktreeInspectionRequest,
+    executor: CommandExecutorPort,
+  ): Promise<WorktreeInspection> {
+    const { worktreePath, baseCommit } = request;
 
     let checkedOutCommit: string;
     try {
@@ -1499,20 +1540,6 @@ export class WorkspaceAdapter implements WorkspacePort {
       });
     }
 
-    const uncommittedPaths: string[] = [];
-    const untrackedPaths: string[] = [];
-    for (const line of statusOutput.split('\n')) {
-      if (line === '') continue;
-      // Porcelain v1: two status columns, one space, then the path.
-      const entryPath = unquotePorcelainPath(line.slice(3));
-      if (entryPath === '') continue;
-      if (line.startsWith('?? ')) {
-        untrackedPaths.push(entryPath);
-      } else {
-        uncommittedPaths.push(entryPath);
-      }
-    }
-
     const residueFromEarlierAttempts: string[] = [];
     for (const residueFile of laneResidueFiles) {
       const residuePath = path.join(worktreePath, residueFile);
@@ -1521,26 +1548,20 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     const missingExpectedArtifacts: string[] = [];
     for (const expectedPath of request.expectedArtifactPaths) {
-      // Every caller-supplied expected-artifact path is contained here: an
-      // absolute or escaping entry is refused before any probe runs.
       const absolutePath = resolveWorktreeTarget(worktreePath, expectedPath);
       if (!(await this.pathExists(worktreePath, absolutePath, executor))) {
         missingExpectedArtifacts.push(expectedPath);
       }
     }
 
-    return {
+    return buildWorktreeInspection(
       worktreePath,
+      baseCommit,
       checkedOutCommit,
-      matchesBaseCommit:
-        checkedOutCommit === baseCommit ||
-        checkedOutCommit.startsWith(baseCommit) ||
-        baseCommit.startsWith(checkedOutCommit),
-      uncommittedPaths,
-      untrackedPaths,
+      statusOutput,
       residueFromEarlierAttempts,
       missingExpectedArtifacts,
-    };
+    );
   }
 
   /** Read-only git in the worktree, through the executor, within its budget. */

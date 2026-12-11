@@ -16,7 +16,7 @@ import type {
   CommandRunResult,
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { HostdSession, type HostdSessionOptions } from './HostdSession.helper.js';
-import type { HostVerbResult, HostVerbs } from './HostVerbs.helper.js';
+import type { HostVerbResult, HostVerbs, HostdMode } from './HostVerbs.helper.js';
 import { noteVerbCall } from './PassPhaseRecorder.adapter.js';
 import { SshExecutor } from './SshExecutor.adapter.js';
 import { isSafeSshHost } from './WorkspaceAdapter.adapter.js';
@@ -27,6 +27,8 @@ export interface HostdExecutorOptions extends HostdSessionOptions {
    * `host`. Absent means the session uses `host` too.
    */
   readonly sessionHost?: string;
+  /** Defaults to `shadow`: only an explicit `on` makes the verb authoritative. */
+  readonly mode?: HostdMode;
 }
 
 export class HostdExecutor implements CommandExecutorPort, HostVerbs {
@@ -34,8 +36,10 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private session: HostdSession | undefined;
   /** Advanced by `close()`, so a verb it interrupted is not retried. */
   private closeCount = 0;
+  readonly mode: HostdMode;
 
   constructor(private readonly options: HostdExecutorOptions) {
+    this.mode = options.mode ?? 'shadow';
     this.ssh = new SshExecutor({ host: options.host });
   }
 
