@@ -1,5 +1,4 @@
 import {
-  FrameDecoder,
   VERB_REGISTRY,
   decodeRequest,
   encodeFrame,
@@ -11,6 +10,8 @@ import {
 } from '@fleet/hostd-protocol';
 import { argsDigest, type AuditLog } from './audit-log.js';
 import type { ConfigLoadResult } from './config.js';
+import { createStdioTransport, type StdioTransportOptions } from './stdio-transport.js';
+import type { HostdTransport } from './transport.js';
 
 /**
  * The outcome a verb handler produces: either a decoded-JSON result the
@@ -25,9 +26,7 @@ export interface VerbHandler {
   handle(args: unknown): VerbHandlerOutcome | Promise<VerbHandlerOutcome>;
 }
 
-export interface SessionOptions {
-  readonly input: AsyncIterable<Uint8Array>;
-  readonly output: { write(chunk: Uint8Array): unknown };
+interface SessionCommonOptions {
   readonly config: ConfigLoadResult;
   readonly handlers: ReadonlyMap<string, VerbHandler>;
   readonly audit: AuditLog;
@@ -35,11 +34,14 @@ export interface SessionOptions {
   readonly maxInFlight?: number;
 }
 
+/** A session runs over a given transport, or over a byte input and output framed as stdio. */
+export type SessionOptions = SessionCommonOptions & (StdioTransportOptions | { readonly transport: HostdTransport });
+
 type Outcome = 'ok' | HostdErrorCode;
 
 interface Encoded {
   readonly outcome: Outcome;
-  readonly bytes: Uint8Array;
+  readonly frame: Record<string, unknown>;
 }
 
 const DEFAULT_MAX_IN_FLIGHT = 16;
@@ -48,27 +50,31 @@ const PROBE_VERB = 'host.probe';
 function encodeResponse(id: string, outcome: Outcome, result?: JsonObject): Encoded | undefined {
   try {
     const frame = outcome === 'ok' ? { v: 1, id, ok: true, result } : { v: 1, id, ok: false, error: { code: outcome } };
-    return { outcome, bytes: encodeFrame(frame) };
+    // Encoded here to prove it can be, so the audit records what is answered.
+    encodeFrame(frame);
+    return { outcome, frame };
   } catch {
     return outcome === 'internal' ? undefined : encodeResponse(id, 'internal');
   }
 }
 
 export async function runSession(options: SessionOptions): Promise<0 | 1> {
-  const { input, output, config, handlers, audit, agentVersion } = options;
+  const { config, handlers, audit, agentVersion } = options;
+  const transport =
+    'transport' in options ? options.transport : createStdioTransport({ input: options.input, output: options.output });
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
-  const decoder = new FrameDecoder();
   const inFlight = new Set<string>();
   const tasks = new Set<Promise<void>>();
   const verbs = [...handlers.keys()].filter((verb) => VERB_REGISTRY.has(verb));
   let ended = false;
 
-  const write = (bytes: Uint8Array | undefined): void => {
-    if (!ended && bytes !== undefined) output.write(bytes);
+  const respond = (id: string, encoded: Encoded | undefined): void => {
+    if (ended || encoded === undefined) return;
+    transport.send(encoded.frame);
   };
 
   const refuse = (id: string, code: HostdErrorCode): void => {
-    write(encodeResponse(id, code)?.bytes);
+    respond(id, encodeResponse(id, code));
   };
 
   const track = (task: () => Promise<void>): void => {
@@ -88,7 +94,7 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
       outcome: encoded?.outcome ?? 'internal',
     });
     if (recorded.ok) {
-      write(encoded?.bytes);
+      respond(request.id, encoded);
     } else {
       refuse(request.id, 'internal');
     }
@@ -121,8 +127,15 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
   };
 
   const handleFrame = (frame: Record<string, unknown>): boolean => {
+    // A transport is not trusted to have yielded a readable object.
+    if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) return false;
+    let frameId: unknown;
+    try {
+      frameId = frame['id'];
+    } catch {
+      return false;
+    }
     const decoded = decodeRequest(frame);
-    const frameId = frame['id'];
     if (!decoded.ok) {
       if (typeof frameId !== 'string') return false;
       refuse(frameId, decoded.code === 'unsupported-version' ? 'unsupported-version' : 'invalid-args');
@@ -157,28 +170,35 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
     return true;
   };
 
-  output.write(encodeFrame({ hello: 'fleet-hostd', protocol: 1, agent: agentVersion, verbs }));
+  const close = async (): Promise<void> => {
+    ended = true;
+    try {
+      await transport.close();
+    } catch {
+      // A failing close does not change how the session ended.
+    }
+  };
 
+  // A failing hello rejects, so the caller reports the start failure.
+  transport.send({ hello: 'fleet-hostd', protocol: 1, agent: agentVersion, verbs });
   try {
-    for await (const chunk of input) {
-      const result = decoder.push(chunk);
-      if (result.error !== undefined) {
+    for await (const frame of transport.receive()) {
+      if (!handleFrame(frame)) {
+        // Set before leaving the loop, so nothing is sent while the iterator unwinds.
         ended = true;
-        return 1;
-      }
-      for (const frame of result.frames) {
-        if (!handleFrame(frame)) {
-          ended = true;
-          return 1;
-        }
+        break;
       }
     }
   } catch {
     ended = true;
-    return 1;
   }
 
+  // `ended` is already set exactly when the stream did not finish cleanly.
+  if (ended) {
+    await close();
+    return 1;
+  }
   await Promise.all(tasks);
-  ended = true;
+  await close();
   return 0;
 }

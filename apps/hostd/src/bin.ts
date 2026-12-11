@@ -9,6 +9,7 @@ import { createGateListHandler, createGatePollHandler } from './handlers/gate-re
 import { createHostProbeHandler } from './handlers/host-probe.js';
 import { createWorktreeInspectHandler } from './handlers/worktree-inspect.js';
 import { runSession, type VerbHandler, type VerbHandlerOutcome } from './session.js';
+import { createStdioTransport } from './stdio-transport.js';
 
 const AGENT_VERSION = '0.1.0';
 const USAGE = 'usage: fleet-hostd --version | fleet-hostd --stdio --config <path> --state-dir <path>\n';
@@ -74,8 +75,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     ['gate.list', createGateListHandler({ config })],
   ]);
   return runSession({
-    input: process.stdin,
-    output: process.stdout,
+    transport: createStdioTransport({ input: process.stdin, output: process.stdout }),
     config,
     handlers,
     audit: createAuditLog(createFileAuditSink(auditLogPath)),
