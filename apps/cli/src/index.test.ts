@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
 import { RegisterWorkOrderUseCase, type SubprocessRunner } from '@fleet/work-execution';
@@ -597,6 +597,10 @@ describe('CLI installation wiring', () => {
       const done = new Promise<void>((resolve) => {
         finish = resolve;
       });
+      let firstRender: () => void = () => {};
+      const rendered = new Promise<void>((resolve) => {
+        firstRender = resolve;
+      });
       const { io } = createMockIo();
       const run = runCli(['tui'], io, runtime, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
         interactive: true,
@@ -605,6 +609,7 @@ describe('CLI installation wiring', () => {
         threadId: 'th-env',
         render: (tree) => {
           props = tree.props as { onAction: (action: string) => void };
+          firstRender();
           return {
             waitUntilExit: () => done,
             rerender: (next) => {
@@ -614,9 +619,9 @@ describe('CLI installation wiring', () => {
           };
         },
       });
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await rendered;
       (props as unknown as { onAction: (action: string) => void }).onAction('prev');
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
       finish();
       expect(await run).toBe(0);
       expect(requests).toEqual([{ url: 'http://api.test/v1/threads/th-env/permissions?state=pending', authorization: 'Bearer env-token' }]);
