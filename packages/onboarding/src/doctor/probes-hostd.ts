@@ -163,7 +163,7 @@ function readHelloFrame(stdout: string): HostdProbeResult {
     agent === '' ||
     agent.length > MAX_AGENT_CHARS ||
     // eslint-disable-next-line no-control-regex
-    /[\u0000-\u001f\u007f]/.test(agent)
+    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(agent)
   ) {
     return unknown('the host agent hello frame carries no usable agent version');
   }

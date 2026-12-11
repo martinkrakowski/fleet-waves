@@ -104,6 +104,9 @@ describe('probeHostd', () => {
     ['a frame with another hello', runResult(hello({ hello: 'other', protocol: 1, agent: 'x' }))],
     ['a frame without an agent', runResult(hello({ hello: 'fleet-hostd', protocol: 1 }))],
     ['an over-long agent', runResult(hello({ hello: 'fleet-hostd', protocol: 1, agent: 'a'.repeat(101) }))],
+    ['an agent with a C1 control', runResult(hello({ hello: 'fleet-hostd', protocol: 1, agent: 'a\u009bb' }))],
+    ['an agent with a bidi override', runResult(hello({ hello: 'fleet-hostd', protocol: 1, agent: 'a\u202eb' }))],
+    ['an agent with a bidi isolate', runResult(hello({ hello: 'fleet-hostd', protocol: 1, agent: 'a\u2066b' }))],
     ['a first line over 4096 characters', runResult(`${'x'.repeat(4097)}\n${GOOD}`)],
     [
       'a __proto__ own key',

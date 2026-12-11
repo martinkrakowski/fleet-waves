@@ -1,4 +1,35 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const spawned = vi.hoisted(() => ({ calls: [] as string[] }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  const wrap =
+    <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
+    (...args: Parameters<T>) => {
+      spawned.calls.push(name);
+      return fn(...args);
+    };
+  return {
+    ...real,
+    spawn: wrap('spawn', real.spawn),
+    spawnSync: wrap('spawnSync', real.spawnSync),
+    exec: wrap('exec', real.exec),
+    execFile: wrap('execFile', real.execFile),
+    execFileSync: wrap('execFileSync', real.execFileSync),
+    execSync: wrap('execSync', real.execSync),
+    fork: wrap('fork', real.fork),
+  };
+});
+vi.mock('node:net', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:net')>();
+  const wrap =
+    <T extends (...args: never[]) => unknown>(name: string, fn: T) =>
+    (...args: Parameters<T>) => {
+      spawned.calls.push(name);
+      return fn(...args);
+    };
+  return { ...real, connect: wrap('net.connect', real.connect), createConnection: wrap('net.createConnection', real.createConnection) };
+});
 
 import type { FleetInstallationModel } from '@fleet/installation';
 
@@ -103,10 +134,25 @@ describe('fleet-v2 hostd render-config', () => {
     expect(stderr.join('')).toContain('Usage: fleet-v2 hostd');
   });
 
-  it('render-config never opens a connection: help and usage answer through runCli with no runtime', async () => {
+  it('render-config refuses an invalid installation and a schema-v1 installation with exit 1 and nothing on stdout', async () => {
+    const invalid = captureIo();
+    expect(await hostdCommand(['render-config', '--host', 'box'], invalid.io, { loadResult: { status: 'invalid' } as LoadResult })).toBe(1);
+    expect(invalid.stdout).toEqual([]);
+    expect(invalid.stderr.join('')).toContain('installation invalid');
+
+    const v1 = captureIo();
+    const v1Result = { ...loaded({ box: SSH_HOST }), installation: { schemaVersion: 1, hosts: { box: SSH_HOST } } } as unknown as LoadResult;
+    expect(await hostdCommand(['render-config', '--host', 'box'], v1.io, { loadResult: v1Result })).toBe(1);
+    expect(v1.stdout).toEqual([]);
+    expect(v1.stderr.join('')).toContain('schema version 2');
+  });
+
+  it('render-config opens no connection: a real call spawns no process and opens no socket', async () => {
+    spawned.calls.length = 0;
     const { io, stdout } = captureIo();
-    expect(await runCli(['hostd', '--help'], io)).toBe(0);
-    expect(stdout.join('')).toContain('hostd render-config --host <name>');
+    expect(await hostdCommand(['render-config', '--host', 'box'], io, { loadResult: loaded({ box: SSH_HOST }) })).toBe(0);
+    expect(JSON.parse(stdout.join(''))).toEqual({ worktreeRoots: ['/srv/fleet/worktrees'], repositories: [] });
+    expect(spawned.calls).toEqual([]);
   });
 });
 
