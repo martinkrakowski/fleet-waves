@@ -94,7 +94,7 @@ import {
   gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -288,6 +288,11 @@ interface DetachedGateContext {
    * awaited, never re-run.
    */
   batchStatuses?: Promise<BatchJobStatusResult>;
+  /**
+   * The per-job `poll` answer of each known job, read at most once per evaluation (one pass, one fresh
+   * process): a second caller of the same pass gets the first answer. Nothing is kept across passes.
+   */
+  readonly polledThisPass: Map<string, DetachedPollResult>;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
@@ -1240,7 +1245,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         }
       }
       if (allStarted || (sequentialSet && anyStarted)) {
-        await this.holdWhileKnownJobsRun(early);
+        await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
         }
@@ -1314,7 +1319,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // ASYNC-GATE: while a journalled job still runs, a commit or diff predicate that does not pass (a transient
     // ssh failure, files a running build left behind) decides nothing; the gate stays pending until its jobs end.
     if (detached !== undefined && detached.known.size > 0 && (commit.verdict !== 'pass' || diff.verdict !== 'pass')) {
-      await this.holdWhileKnownJobsRun(detached);
+      await this.holdWhileKnownJobsRun(detached, false);
     }
     const commandResults = await this.runCommands(
       executor,
@@ -1366,7 +1371,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
    * deadline, missing from the batch, or a failed batch — falls through to the per-job `poll`, which
    * alone verifies the MAC, kills and marks a timeout and reads the tails.
    */
-  private async holdWhileKnownJobsRun(detached: DetachedGateContext): Promise<void> {
+  private async holdWhileKnownJobsRun(detached: DetachedGateContext, skipFinished: boolean): Promise<void> {
     const batch = await this.batchStatusesFor(detached);
     for (const known of detached.known.values()) {
       const status = batch.ok ? batch.statuses.get(known.jobRef) : undefined;
@@ -1379,14 +1384,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
         continue;
       }
-      const polled = await detached.jobs.poll({
-        jobRef: known.jobRef,
-        key: known.key,
-        mode: 'read',
-        timeoutMs: this.commandTimeoutMs,
-        argv: [],
-        maxOutputBytes: 1,
-      });
+      // The first hold of a pass (before any command is evaluated) has nothing to learn from a job the
+      // batch reports FINISHED: it cannot be waiting. The second hold keeps polling it, so a transport
+      // failure after the batch read still leaves the gate pending.
+      if (skipFinished && batch.ok && status?.state === 'FINISHED') {
+        continue;
+      }
+      const polled = await this.pollKnownOnce(detached, known);
       const waiting =
         polled.state === 'running' ||
         (polled.state === 'unreachable' && this.nowMs() <= Date.parse(known.deadlineIso) + UNREACHABLE_GRACE_MS);
@@ -1394,6 +1398,24 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
       }
     }
+  }
+
+  /** One per-job `read` poll of a journalled job, answered from the pass's memo when this pass already polled it. Never throws. */
+  private async pollKnownOnce(detached: DetachedGateContext, known: GateJobRecord): Promise<DetachedPollResult> {
+    const earlier = detached.polledThisPass.get(known.jobRef);
+    if (earlier !== undefined) {
+      return earlier;
+    }
+    const polled = await detached.jobs.poll({
+      jobRef: known.jobRef,
+      key: known.key,
+      mode: 'read',
+      timeoutMs: this.commandTimeoutMs,
+      argv: [],
+      maxOutputBytes: this.maxOutputBytes,
+    });
+    detached.polledThisPass.set(known.jobRef, polled);
+    return polled;
   }
 
   /**
@@ -1453,6 +1475,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       queued: false,
       active: 0,
       capacity: budget.capacity,
+      polledThisPass: new Map(),
     };
   }
 
@@ -1518,15 +1541,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
     }
     detached.active += 1;
-    const polled = await detached.jobs.poll({
-      jobRef,
-      key,
-      mode: known === undefined ? 'start' : 'read',
-      runId: detached.runId,
-      timeoutMs: options.timeoutMs,
-      argv,
-      maxOutputBytes: options.maxBufferBytes,
-    });
+    const polled = known !== undefined
+      ? await this.pollKnownOnce(detached, known)
+      : await detached.jobs.poll({
+          jobRef,
+          key,
+          mode: 'start',
+          runId: detached.runId,
+          timeoutMs: options.timeoutMs,
+          argv,
+          maxOutputBytes: options.maxBufferBytes,
+        });
     if (polled.state === 'running') {
       detached.running.push(
         known ?? prepared ?? {
