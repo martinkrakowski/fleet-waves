@@ -508,7 +508,9 @@ const UNAVAILABLE_PROBE = { unavailable: true } as const;
 async function defaultBranchCiReading(options: SentinelCliOptions, timeoutMs: number): Promise<unknown> {
   try {
     const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
-    if (loaded.status === 'invalid') return UNAVAILABLE_PROBE;
+    // A missing (`absent`) or invalid installation is an unconfigured forge: unavailable, never inspected.
+    // A missing (`absent`) or invalid installation is an unconfigured forge: unavailable, never inspected.
+    if (loaded.status !== 'loaded') return UNAVAILABLE_PROBE;
     const installation = loaded.installation as { forge?: unknown; policy?: unknown };
     const mode = ownData(installation.forge, 'mode');
     const owner = ownData(installation.forge, 'owner');
@@ -968,6 +970,22 @@ function coFailureExcerpts(results: RunInvariantChecksResult['results']): Readon
   return excerpts;
 }
 
+/**
+ * The doctor's request validator snapshots the request under a sixteen-entry bound on arrays and
+ * records, one fewer than the invariant count, so a full pass no longer fits once INV17 exists.
+ * The diagnosis reads only the failed and unknown checks, so send those — failures first, then
+ * unknowns, capped at that bound — and keep the per-id maps only for the ids actually sent.
+ */
+const DOCTOR_REQUEST_RESULT_LIMIT = 16;
+
+function doctorableResults(results: RunInvariantChecksResult['results']): NonNullable<RunInvariantChecksResult['results']> {
+  const all = results ?? [];
+  return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')].slice(
+    0,
+    DOCTOR_REQUEST_RESULT_LIMIT,
+  );
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -992,14 +1010,18 @@ async function runDoctor(
       const census = await gateHostCensusExcerpt(options);
       for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
     }
+    const sent = doctorableResults(doctorResults);
+    const sentIds = new Set<string>(sent.map((r) => r.id));
+    const sentExcerpts = Object.fromEntries(Object.entries(excerptsByInvariant).filter(([id]) => sentIds.has(id)));
+    const sentHistory = Object.fromEntries(Object.entries(verdictHistory).filter(([id]) => sentIds.has(id)));
     const request: DiagnoseInvariantFailureRequest = {
       projectId: doctorProjectId(options),
-      results: doctorResults,
-      ...(Object.keys(excerptsByInvariant).length === 0 ? {} : { excerptsByInvariant }),
+      results: sent,
+      ...(Object.keys(sentExcerpts).length === 0 ? {} : { excerptsByInvariant: sentExcerpts }),
       deadlineIso: new Date(Date.parse(nowIso) + SENTINEL_DOCTOR_DEADLINE_MS).toISOString(),
       ...doctorDebounce(options),
       unchangedDebounceMinutes: sentinelDoctorUnchangedDebounceMinutes(options),
-      ...(Object.keys(verdictHistory).length === 0 ? {} : { verdictHistoryByInvariant: verdictHistory }),
+      ...(Object.keys(sentHistory).length === 0 ? {} : { verdictHistoryByInvariant: sentHistory }),
     };
     return summarizeDoctor(await run(request));
   } catch {

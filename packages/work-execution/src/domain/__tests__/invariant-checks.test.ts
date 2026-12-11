@@ -281,10 +281,10 @@ describe("INV1 gating stalls", () => {
     expect(ran).toBe(false);
   });
 
-  it("refuses every check with refusal:invalid-snapshot for a null snapshot and refusal:hostile-input for an undefined one", () => {
+  it("refuses every check with refusal:invalid-snapshot for a null or undefined snapshot", () => {
     const expected: [unknown, string][] = [
       [null, "refusal:invalid-snapshot"],
-      [undefined, "refusal:hostile-input"],
+      [undefined, "refusal:invalid-snapshot"],
     ];
     for (const [snap, code] of expected) {
       const r = evaluateInvariants(snap as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
@@ -1289,10 +1289,10 @@ describe("INV14 active-runs-nonzero-while-backlog", () => {
     expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
   });
 
-  it("refuses with a typed all-unknown result when the snapshot is null (invalid-snapshot) or undefined (hostile-input)", () => {
+  it("refuses with a typed all-unknown result when the snapshot is null or undefined", () => {
     const expected: [unknown, string][] = [
       [null, "refusal:invalid-snapshot"],
-      [undefined, "refusal:hostile-input"],
+      [undefined, "refusal:invalid-snapshot"],
     ];
     for (const [snap, code] of expected) {
       const r = evaluateInvariants(snap as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
@@ -1575,7 +1575,7 @@ describe("INV17 default-branch required CI", () => {
     });
   });
 
-  it("inv17-unknown-malformed-and-null: a malformed INV17 probe is unknown with malformed-field, and a null probe with invalid-snapshot", () => {
+  it("inv17-unknown-malformed-and-null: a malformed INV17 probe is unknown with malformed-field, and a null probe or an undefined snapshot with invalid-snapshot", () => {
     const malformed: unknown[] = [
       { baseBranch: 5, headSha: HEAD, state: "green" },
       { baseBranch: "", headSha: HEAD, state: "green" },
@@ -1598,6 +1598,13 @@ describe("INV17 default-branch required CI", () => {
       expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
     }
     expect(inv17(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+    const wholeUndefined = evaluateInvariants(undefined as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(wholeUndefined).toHaveLength(INVARIANT_IDS.length);
+    expect(wholeUndefined.find((x) => x.id === "INV17")).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:invalid-snapshot"],
+    });
+    expect(wholeUndefined.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:invalid-snapshot")).toBe(true);
   });
 
   it("inv17-unknown-hostile-input: a throwing getter, a Proxy, an enormous array, an over-wide record or an array hole refuses every check as hostile input without running it", () => {

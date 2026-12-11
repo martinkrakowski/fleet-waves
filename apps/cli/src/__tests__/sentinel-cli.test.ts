@@ -893,7 +893,9 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     });
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
-    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    // The doctor request carries the failed and unknown checks (failures first), not the passes: the
+    // request validator's sixteen-entry bound no longer fits a full pass once INV17 exists.
+    expect(seen[0].results.map((r) => r.id)).toEqual(['INV15', 'INV16']);
     expect(seen[0].results.find((r) => r.id === 'INV15')).toMatchObject({ verdict: 'fail', evidence: ['code=INV15'] });
     expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
   });
@@ -948,9 +950,10 @@ describe('sentinel INV17 default-branch required CI', () => {
     });
   });
 
-  it('cli-sentinel-inv17-unknown-unconfigured: an invalid installation, a non-GitHub forge or no required checks is unknown and never reads the forge', async () => {
+  it('cli-sentinel-inv17-unknown-unconfigured: an absent or invalid installation, a non-GitHub forge or no required checks is unknown and never reads the forge', async () => {
     const seen: unknown[] = [];
     const configs: unknown[] = [
+      { status: 'absent', installation: GITHUB.installation },
       { status: 'invalid' },
       { status: 'loaded', installation: { forge: { mode: 'none' } } },
       { status: 'loaded', installation: { forge: { mode: 'github', owner: 'acme', repo: 'fleet' }, policy: {} } },

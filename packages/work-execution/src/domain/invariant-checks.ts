@@ -945,6 +945,8 @@ export function evaluateInvariants(
     if (!isZonedIsoDateTime(nowIso)) return allUnknown("invalid-clock", "");
     const nowMs = Date.parse(nowIso);
 
+    // A null or undefined snapshot is an invalid snapshot, not hostile input: there is nothing to walk.
+    if (snapshot === undefined || snapshot === null) return allUnknown("invalid-snapshot", nowIso);
     const snap = snapshotPlainData(snapshot, isProxy, LIMITS);
     if (!snap.ok) return allUnknown("hostile-input", nowIso);
     const tsnap = snapshotPlainData(
