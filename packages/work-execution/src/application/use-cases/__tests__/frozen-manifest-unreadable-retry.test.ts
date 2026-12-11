@@ -22,6 +22,7 @@ import {
   FROZEN_MANIFEST_UNREADABLE_DETAIL,
   FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES,
   frozenManifestUnreadableRetryOf,
+  classifyCollectManifestRead,
 } from '../advance-lane-run/frozen-manifest.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -362,6 +363,16 @@ function waitEntry(index: number, prefix: string, overrides: Record<string, unkn
     ...overrides,
   };
 }
+
+describe('collect classification is unchanged for an unresolvable recorded host', () => {
+  it('an unresolvable recorded host at collect is still manifest-unreadable, the class collect journals as detail manifest-unreadable', async () => {
+    const harness = await makeHarness({ reads: ['throw'], throwName: 'UnresolvableRecordedHostError' });
+    const attempt = await harness.deps.attemptRepo.findAttemptById('attempt-example-1');
+    const classified = await classifyCollectManifestRead(attempt as AttemptRecord, harness.deps.artifactPort);
+    expect(classified.kind).toBe('manifest-unreadable');
+    expect(classified).toMatchObject({ cause: 'threw' });
+  });
+});
 
 describe('frozenManifestUnreadableRetryOf (hostile journal list)', () => {
   const noProxy = (): boolean => false;

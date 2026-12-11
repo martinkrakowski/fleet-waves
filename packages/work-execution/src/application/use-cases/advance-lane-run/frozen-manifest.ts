@@ -64,7 +64,7 @@ function parseManifestObject(manifestRaw: string): Record<string, unknown> | nul
 type ClassifiedBriefRead =
   | { readonly kind: 'verified'; readonly prose: string; readonly manifestRaw: string; readonly manifest: Record<string, unknown> }
   | { readonly kind: 'absent' }
-  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null' }
+  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null'; readonly unresolvableHost?: true }
   | { readonly kind: 'digest-mismatch' }
   | { readonly kind: 'other' };
 
@@ -98,12 +98,12 @@ async function classifyFrozenBriefAtHost(
       recordedHost,
     );
   } catch (error) {
-    // A recorded host the installation cannot resolve is permanent, not a
-    // transient read failure: it is never classified as retryable.
-    if (error instanceof Error && error.name === UNRESOLVABLE_HOST_ERROR_NAME) {
-      return { kind: 'other' };
-    }
-    return { kind: 'manifest-unreadable', cause: 'threw' };
+    // The class stays `manifest-unreadable` for every caller (collect journals
+    // it unchanged); the flag only lets the dispatch retry tell an
+    // unresolvable recorded host (permanent) from a read failure on a known host.
+    return error instanceof Error && error.name === UNRESOLVABLE_HOST_ERROR_NAME
+      ? { kind: 'manifest-unreadable', cause: 'threw', unresolvableHost: true }
+      : { kind: 'manifest-unreadable', cause: 'threw' };
   }
   if (prose === null || manifestRaw === null) {
     return { kind: 'manifest-unreadable', cause: 'null' };
@@ -152,7 +152,7 @@ export async function readFrozenBriefAtHostVerified(
  */
 export type CollectManifestClassification =
   | { readonly kind: 'verified'; readonly manifest: Record<string, unknown> }
-  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null' }
+  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null'; readonly unresolvableHost?: true }
   | { readonly kind: 'digest-mismatch' }
   | { readonly kind: 'other' };
 
@@ -180,7 +180,9 @@ export async function classifyCollectManifestRead(
       case 'verified':
         return { kind: 'verified', manifest: read.manifest };
       case 'manifest-unreadable':
-        return { kind: 'manifest-unreadable', cause: read.cause };
+        return read.unresolvableHost === true
+          ? { kind: 'manifest-unreadable', cause: read.cause, unresolvableHost: true }
+          : { kind: 'manifest-unreadable', cause: read.cause };
       case 'digest-mismatch':
         return { kind: 'digest-mismatch' };
       default:

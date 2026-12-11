@@ -759,7 +759,8 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // BEFORE the endpoint stagger is asked and appends no run-journal intent, so
   // pending-intent crash-replay is unchanged. A refused fix seat, a digest
   // mismatch or any other failure never waits.
-  if (classified.kind === 'manifest-unreadable' && fixSeat.kind !== 'refused') {
+  // An unresolvable recorded host (renamed or unknown) is permanent: it parks at once.
+  if (classified.kind === 'manifest-unreadable' && classified.unresolvableHost !== true && fixSeat.kind !== 'refused') {
     const waited = await waitForUnreadableManifest(ctx, record, latest, request);
     if (waited !== null) {
       return waited;
