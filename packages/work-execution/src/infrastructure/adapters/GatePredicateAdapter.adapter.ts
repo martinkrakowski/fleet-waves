@@ -94,7 +94,7 @@ import {
   gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollResult } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -127,6 +127,19 @@ export interface GatePredicateAdapterOptions {
   readonly detachedGateJobs?: boolean;
   /** Host state root and ptrace-scope file for the detached jobs; tests only. */
   readonly detachedGateJobOptions?: DetachedGateJobsOptions;
+  /**
+   * GATESETTLE: how long a freshly started detached command is waited for before one read of its job.
+   * A finished answer is used in the same call, so short commands do not cost a conductor pass each.
+   * Default 10000. A value that is not a finite number >= 0 means 0 (settle off); clamped to at most 30000.
+   */
+  readonly gateSettleMs?: number;
+  /**
+   * The budget of ONE `evaluateGatePredicates` call (not of a conductor pass) that bounds the settle sleeps and
+   * reads. Default 180000. A non-finite value or one below 1000 falls back to the default.
+   */
+  readonly gatePassBudgetMs?: number;
+  /** The sleep of the settle; default a `setTimeout` promise. Tests inject a fake clock. */
+  readonly gateSleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -293,12 +306,25 @@ interface DetachedGateContext {
    * process): a second caller of the same pass gets the first answer. Nothing is kept across passes.
    */
   readonly polledThisPass: Map<string, DetachedPollResult>;
+  /** The call's deadline (the call's start plus the pass budget); the settle never sleeps or reads past it. */
+  readonly passDeadlineMs: number;
+  /** Settle chains (start, sleep, read) begun by this call; capped at `MAX_SETTLE_STARTS_PER_PASS`. */
+  settleStarts: number;
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
 const JOB_PENDING = Symbol('gate-job-pending');
 /** How long past a journalled deadline an unreachable host is waited for before the job counts as lost. */
 const UNREACHABLE_GRACE_MS = 5 * 60 * 1000;
+/** GATESETTLE: the most start-settle-read chains one call runs. */
+const MAX_SETTLE_STARTS_PER_PASS = 8;
+/** GATESETTLE: time kept before the call's deadline for the settle read, and the cap on that read. */
+const SETTLE_READ_RESERVE_MS = 5000;
+/** GATESETTLE: a settle sleep shorter than this is not worth taking. */
+const MIN_SETTLE_SLEEP_MS = 500;
+const DEFAULT_GATE_SETTLE_MS = 10000;
+const MAX_GATE_SETTLE_MS = 30000;
+const DEFAULT_GATE_PASS_BUDGET_MS = 180000;
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -1132,6 +1158,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
   private readonly detachedGateJobs: boolean;
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
+  private readonly gateSettleMs: number;
+  private readonly gatePassBudgetMs: number;
+  private readonly gateSleep: (ms: number) => Promise<void>;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
@@ -1159,6 +1188,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
     this.receiptReuse = options.receiptReuse;
     this.detachedGateJobs = options.detachedGateJobs === true;
     this.detachedGateJobOptions = options.detachedGateJobOptions ?? {};
+    const settle = options.gateSettleMs === undefined ? DEFAULT_GATE_SETTLE_MS : options.gateSettleMs;
+    this.gateSettleMs =
+      typeof settle === 'number' && Number.isFinite(settle) && settle >= 0
+        ? Math.min(settle, MAX_GATE_SETTLE_MS)
+        : 0;
+    const budgetMs = options.gatePassBudgetMs;
+    this.gatePassBudgetMs =
+      typeof budgetMs === 'number' && Number.isFinite(budgetMs) && budgetMs >= 1000
+        ? budgetMs
+        : DEFAULT_GATE_PASS_BUDGET_MS;
+    this.gateSleep =
+      typeof options.gateSleep === 'function'
+        ? options.gateSleep
+        : (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms));
   }
 
   async evaluateGatePredicates(
@@ -1476,7 +1519,57 @@ export class GatePredicateAdapter implements GatePredicatePort {
       active: 0,
       capacity: budget.capacity,
       polledThisPass: new Map(),
+      passDeadlineMs: this.nowMs() + this.gatePassBudgetMs,
+      settleStarts: 0,
     };
+  }
+
+  /**
+   * GATESETTLE: after a start answered `running`, sleep briefly and read the job once. Returns the answer only
+   * when it is `done` (the poll has verified the MAC); anything else, a throw, or a read that outlasts the
+   * reserve returns null so the start's `running` answer stands. The sleep is clamped to the call's remaining
+   * budget minus the reserve; the read is raced against a real timer of at most the reserve. A hung read stops
+   * every further settle of this call. Calls `jobs.poll` directly: it never touches `polledThisPass`, which
+   * holds known jobs only.
+   */
+  private async settleRead(
+    detached: DetachedGateContext,
+    request: DetachedPollRequest,
+  ): Promise<DetachedPollResult | null> {
+    if (this.gateSettleMs === 0 || detached.settleStarts >= MAX_SETTLE_STARTS_PER_PASS) {
+      return null;
+    }
+    const sleepMs = Math.min(
+      this.gateSettleMs,
+      detached.passDeadlineMs - this.nowMs() - SETTLE_READ_RESERVE_MS,
+    );
+    if (!(sleepMs >= MIN_SETTLE_SLEEP_MS)) {
+      return null;
+    }
+    detached.settleStarts += 1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await this.gateSleep(sleepMs);
+      const readBudgetMs = Math.max(0, Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs()));
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), readBudgetMs);
+      });
+      const read = detached.jobs.poll({ ...request, mode: 'read' });
+      // A read that rejects after losing the race must not surface as an unhandled rejection.
+      read.catch(() => undefined);
+      const answer = await Promise.race([read, timedOut]);
+      if (answer === null || answer.state !== 'done') {
+        detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
+        return null;
+      }
+      return answer;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   /**
@@ -1541,17 +1634,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
     }
     detached.active += 1;
-    const polled = known !== undefined
+    const startRequest: DetachedPollRequest = {
+      jobRef,
+      key,
+      mode: 'start',
+      runId: detached.runId,
+      timeoutMs: options.timeoutMs,
+      argv,
+      maxOutputBytes: options.maxBufferBytes,
+    };
+    let polled = known !== undefined
       ? await this.pollKnownOnce(detached, known)
-      : await detached.jobs.poll({
-          jobRef,
-          key,
-          mode: 'start',
-          runId: detached.runId,
-          timeoutMs: options.timeoutMs,
-          argv,
-          maxOutputBytes: options.maxBufferBytes,
-        });
+      : await detached.jobs.poll(startRequest);
+    // GATESETTLE: only a job started by this call settles (a known job never does), and never the install.
+    // The settle holds this gate-slot budget turn for at most `gateSettleMs` plus the bounded read; a long
+    // command costs at most one settle wait, at its start.
+    if (polled.state === 'running' && known === undefined && role !== 'install') {
+      const settled = await this.settleRead(detached, startRequest);
+      if (settled !== null && settled.state === 'done') {
+        polled = settled;
+      }
+    }
     if (polled.state === 'running') {
       detached.running.push(
         known ?? prepared ?? {
