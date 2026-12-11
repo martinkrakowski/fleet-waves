@@ -23,6 +23,8 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     seatChains: [{ role: 'fix', steps: 1, usable: 1, unavailable: [] }],
     worktreeGc: { state: 'enabled' },
     activeRunsBacklog: { activeRuns: 1, lastActiveRunAtIso: '2026-12-02T11:59:00.000Z', parked: 0, held: 0, queued: 0 },
+    premergePendingRuns: [],
+    parkedRuns: [],
   };
 }
 

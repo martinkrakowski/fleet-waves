@@ -73,6 +73,8 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV12: 'Checks that every configured seat chain still has usable seats; fails when a chain names a seat that does not exist, is marked unhealthy or has no declared tool, and is an error when no seat in the chain is usable, usually a retired seat left in the installation file.',
   INV13: 'Checks that the worktree reaper is enabled; fails when the installation has no reaper section or disables it, so finished worktrees are never collected and the volume fills.',
   INV14: 'Checks that the conductor has active runs while work is waiting; fails when no run has been active for the configured minutes while a unit is parked, held or queued, and the evidence names the blocking category (parked-awaiting-rescue, held, queued-not-dispatched or unknown).',
+  INV15: 'Checks the Tier 2 runs waiting on the pre-merge review; fails when one has waited longer than the configured minutes, usually a pre-merge seat that never answered or a receipt that was never read.',
+  INV16: 'Checks the parked runs; fails when more runs than the configured maximum have been parked longer than the configured minutes, usually runs left parked with no one rescuing them.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -91,6 +93,8 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV12: Object.freeze(['none'] as const),
   INV13: Object.freeze(['none'] as const),
   INV14: Object.freeze(['none'] as const),
+  INV15: Object.freeze(['none'] as const),
+  INV16: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */
@@ -119,6 +123,8 @@ export const DOCTOR_CATEGORIES = [
   'journal-corruption',
   'slow-pass',
   'probe-unavailable',
+  'premerge-pending-stall',
+  'parked-runs-threshold',
   'transient',
   'unknown',
 ] as const;

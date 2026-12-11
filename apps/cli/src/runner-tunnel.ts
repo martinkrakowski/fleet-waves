@@ -15,8 +15,11 @@
  */
 
 import { spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { types } from 'node:util';
+
+import { SSH_BINARY_CANDIDATES, resolveSshBinary } from './ssh-binary.js';
 
 /** What `ensureTunnel` decided before the first pass. */
 export type RunnerTunnelStartOutcome =
@@ -77,6 +80,10 @@ export interface RunnerTunnelOptions {
   readonly dialPort?: number;
   /** Child spawner override (tests); production spawns `ssh`. */
   readonly spawner?: TunnelSpawner;
+  /** Fixed absolute `ssh` locations, in order (tests); never resolved through PATH. */
+  readonly sshCandidates?: readonly string[];
+  /** Candidate check override (tests); production wants an executable regular file. */
+  readonly isExecutable?: (candidate: string) => boolean;
   /** Port probe override (tests); production dials 127.0.0.1. */
   readonly isPortListening?: (port: number) => Promise<boolean>;
   /** Sleep override (tests); production uses real timers. */
@@ -139,6 +146,16 @@ function spawnSsh(argv: readonly string[]): TunnelChild {
   return { exited, stop: () => child.kill(), release: () => child.unref() };
 }
 
+/** Whether `path` is an executable regular file. */
+function isExecutableRegularFile(path: string): boolean {
+  try {
+    const stats = statSync(path);
+    return stats.isFile() && (stats.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The one runner tunnel of the driver's lifetime. State: at most one owned
  * child at a time; `stop` is idempotent and a no-op when nothing is owned.
@@ -148,6 +165,8 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
   private readonly remotePort?: number;
   private readonly dialPortOverride?: number;
   private readonly spawner: TunnelSpawner;
+  private readonly sshCandidates: readonly string[];
+  private readonly isExecutable: (candidate: string) => boolean;
   private readonly isPortListening: (port: number) => Promise<boolean>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly waitMs: number;
@@ -165,6 +184,8 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
     this.remotePort = options.remotePort;
     this.dialPortOverride = options.dialPort;
     this.spawner = options.spawner ?? spawnSsh;
+    this.sshCandidates = options.sshCandidates ?? SSH_BINARY_CANDIDATES;
+    this.isExecutable = options.isExecutable ?? isExecutableRegularFile;
     this.isPortListening = options.isPortListening ?? dialLoopback;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.waitMs = options.waitMs ?? DEFAULT_WAIT_MS;
@@ -265,15 +286,21 @@ export class RunnerTunnelAdapter implements RunnerTunnelPort {
       return 'failed';
     }
     const remote = this.dialPortOverride !== undefined ? dial - 1 : (this.remotePort as number);
+    const sshBinary = resolveSshBinary(this.sshCandidates, this.isExecutable);
+    if (sshBinary === undefined) {
+      return 'failed';
+    }
     let child: TunnelChild;
     try {
       child = this.spawner([
-        'ssh',
+        sshBinary,
         '-N',
         '-o',
         'ExitOnForwardFailure=yes',
         '-o',
         'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=15',
         // Keepalives: a released forward whose connection silently dies must exit,
         // so the port is freed and the next driver opens a fresh forward.
         '-o',

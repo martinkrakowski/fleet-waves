@@ -345,6 +345,33 @@ check 'a nested .gitattributes is a protected finding (L1b)' '[ "$(rc)" = 1 ] &&
 check 'a nested .gitmodules is a protected finding (L1b)' 'grep -q "^protected: packages/x/.gitmodules$" "$T/o"'
 rm -f packages/x/.gitattributes packages/x/.gitmodules
 
+echo '# DC1b: toolchain files and the build-tree exemption'
+toolchain='vitest.config.ts vitest.workspace.ts vitest.timeout.ts vitest.workers.ts vitest.global-tmp.ts eslint.config.js .eslintrc tsconfig.json tsconfig.base.json .env.local .nvmrc .node-version lefthook.yml jest.config.ts playwright.config.ts'
+mkdir -p packages/app
+for f in $(echo "$toolchain"); do echo x > "$f"; echo x > "packages/app/$f"; done
+run "$R" --base base
+for f in $(echo "$toolchain"); do
+  check "$f is protected at the root and nested (DC1b)" '[ "$(rc)" = 1 ] && grep -qxF "protected: $f" "$T/o" && grep -qxF "protected: packages/app/$f" "$T/o"'
+done
+for f in $(echo "$toolchain"); do rm -f "$f" "packages/app/$f"; done
+trees='node_modules dist .next .nitro .turbo .output coverage'
+for d in $(echo "$trees"); do
+  mkdir -p "packages/x/$d"
+  for f in $(echo "$toolchain"); do echo x > "packages/x/$d/$f"; done
+  echo x > "packages/x/$d/.yarnrc"
+done
+mkdir -p node_modules && echo r > node_modules/AGENTS.md
+run "$R" --base base
+check 'node_modules/AGENTS.md is still protected (DC1b)' '[ "$(rc)" = 1 ] && grep -qxF "protected: node_modules/AGENTS.md" "$T/o"'
+for d in $(echo "$trees"); do
+  check "under $d/ only the non-toolchain file is protected (DC1b)" '[ "$(rc)" = 1 ] && grep -qxF "protected: packages/x/$d/.yarnrc" "$T/o" && [ "$(grep -cF "protected: packages/x/$d/" "$T/o")" = 1 ]'
+done
+for f in $(echo "$toolchain"); do
+  check "$f is exempt under the build trees (DC1b)" '[ "$(rc)" = 1 ] && grep -qxF "protected: packages/x/dist/.yarnrc" "$T/o" && ! grep -q "^protected: packages/x/.*/$f\$" "$T/o"'
+done
+for d in $(echo "$trees"); do rm -rf "packages/x/$d"; done
+rm -rf node_modules packages/app
+
 echo '# L1b item 3: the protected check runs before the ignored-file keep-list'
 cp .gitignore "$T/gitignore.bak"
 printf '/.claude/\n.agents/\nnode_modules/\ndist/\n' >> .gitignore

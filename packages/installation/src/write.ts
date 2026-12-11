@@ -28,6 +28,7 @@ import {
   GITHUB_FORGE_KEYS,
   GIT_SHELF_KEYS,
   HOST_KEYS,
+  HOSTD_KEYS,
   HOST_ROLES,
   HOST_RUNNER_KEYS,
   LIVE_TAIL_KEYS,
@@ -201,6 +202,7 @@ function serializeHost(host: HostSection): Record<string, unknown> {
         serializeByKeys(slot, CI_RUNNER_SLOT_KEYS),
       ),
     runner: (runner) => serializeHostRunner(runner as HostRunnerSection),
+    hostd: (hostd) => serializeByKeys(hostd as object, HOSTD_KEYS),
   });
 }
 

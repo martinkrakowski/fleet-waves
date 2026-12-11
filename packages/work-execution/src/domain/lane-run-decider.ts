@@ -1696,7 +1696,7 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       // successor belongs to no run), which left a merging run un-stoppable.
       // Only while the PR cannot still merge (read as closed; an unreadable PR is null and keeps reconciling): with an open PR the queue
       // entry survives the stop and the merge pass would merge it under a stopped run, so an
-      // open PR keeps reconciling (the operator closes the PR or drops the entry first).
+      // open PR keeps reconciling: that reconcile drops the live queue entry before the run can stop.
       const forceStopOverPremerge =
         facts.stopMode === 'force' &&
         (facts.pendingIntent.step === 'premerge' ||
@@ -1786,11 +1786,16 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     if (facts.stopMode === 'force') {
       const phase = facts.attempt === null ? null : facts.attempt.phase;
       if (phase === null || phase === 'ended' || phase === 'collected' || phase === 'cancelled') {
+        // The queue merged the head but the forge read does not say so yet: the run is not stopped.
+        if (facts.state === 'merging' && facts.mergeEnqueue === 'merged') {
+          return WAIT_FACTS_INCONSISTENT;
+        }
         return enter('stopped');
       }
     }
 
-    // G4h: the halt-marker exit for a halted park with a stop pending (not a resume).
+    // G4h: the halt-marker exit (not a resume): any `halted` park enters `parkedFrom`
+    // once `facts.halted` is false, whether or not `stopMode` is set.
     const haltLift = laneRunHaltLiftExit({ record, state: facts.state, halted: facts.halted, stopMode: facts.stopMode });
     if (haltLift !== null) {
       return enter(haltLift);
@@ -1948,7 +1953,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     }
 
     // G5: parked waits for a resume or the owner's answer (the owner-merge
-    // park's own exit is G3e above).
+    // park's own exit is G3e above; a `halted` park leaves by G4h once no halt
+    // is in force and does not wait for a resume).
     if (facts.state === 'parked') {
       return wait('parked');
     }

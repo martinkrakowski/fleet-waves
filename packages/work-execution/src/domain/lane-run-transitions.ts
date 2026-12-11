@@ -470,9 +470,9 @@ export function laneRunDrainContinues(state: string, gate: LaneRunGateFact): boo
 }
 
 /**
- * Plan §3.9.1 "Halt and a pending stop": a run parked `halted` with a stop pending (either mode) leaves
- * the park by itself once the halt marker is gone. Returns `record.parked.parkedFrom` when state is
- * `parked`, `record.parked.reason === 'halted'`, `halted` is false and `stopMode` is not null; else null.
+ * Plan §3.9.1 "Halt and a pending stop": any run parked `halted` leaves the park by itself once `halted`
+ * is false, whether or not a stop is pending. Returns `record.parked.parkedFrom` when state is `parked`,
+ * `record.parked.reason === 'halted'` and `halted` is false; else null.
  * This is a §3.2 park exit taken by the driver, not a resume: `checkLaneRunResume` is not consulted, so
  * `stop-pending` never blocks it.
  */
@@ -480,13 +480,13 @@ export function laneRunHaltLiftExit(input: {
   readonly record: LaneRunRecord;
   readonly state: LaneRunStateValue;
   readonly halted: boolean;
-  readonly stopMode: RunStopMode | null;
+  readonly stopMode?: RunStopMode | null;
 }): LaneRunStateValue | null {
-  const { record, state, halted, stopMode } = input;
+  const { record, state, halted } = input;
   if (state !== 'parked' || record.parked === null) {
     return null;
   }
-  if (record.parked.reason !== 'halted' || halted || stopMode === null) {
+  if (record.parked.reason !== 'halted' || halted) {
     return null;
   }
   return record.parked.parkedFrom;

@@ -174,6 +174,42 @@ describe('HostdSession', () => {
     await expect(request).resolves.toMatchObject(TRANSPORT);
   });
 
+  it('an oversize argument refuses only its own request and the session stays usable', async () => {
+    const context = harness();
+    const oversized = context.session.verb('gate.list', { prefixes: ['a'.repeat(MAX_FRAME_BYTES)] });
+    const child = context.children[0];
+    child.send(HELLO);
+    await expect(oversized).resolves.toMatchObject({ ...TRANSPORT, reason: 'the gate.list request could not be encoded' });
+    expect(context.session.closed).toBe(false);
+    expect(child.kill).not.toHaveBeenCalled();
+    const next = context.session.verb('gate.list', ARGS);
+    await vi.waitFor(() => expect(child.requests()).toHaveLength(1));
+    child.send({ v: 1, id: child.requests()[0].id, ok: true, result: { entries: [] } });
+    await expect(next).resolves.toEqual({ ok: true, result: { entries: [] } });
+  });
+
+  it('control characters in the stderr tail never reach the failure reason', async () => {
+    const context = harness();
+    const first = context.session.verb('gate.list', ARGS);
+    context.children[0].stderr.emit('data', Buffer.from('bad\u001b[31m\u0007 news\u0085\n'));
+    context.children[0].emit('close', 1, null);
+    const result = await first;
+    const reason = 'reason' in result ? result.reason : '';
+    expect(reason).toContain('bad[31m news');
+    expect([...reason].some((ch) => ch.charCodeAt(0) < 0x20 || (ch.charCodeAt(0) >= 0x7f && ch.charCodeAt(0) <= 0x9f))).toBe(false);
+  });
+
+  it('the session ends on close, which follows the last stderr data, not on exit', async () => {
+    const context = harness();
+    const first = context.session.verb('gate.list', ARGS);
+    context.children[0].emit('exit', 1, null);
+    context.children[0].stderr.emit('data', Buffer.from('late diagnostics'));
+    context.children[0].emit('close', 1, null);
+    const result = await first;
+    expect(result).toMatchObject(TRANSPORT);
+    expect('reason' in result ? result.reason : '').toContain('late diagnostics');
+  });
+
   it('spawn failure or early exit before hello reports a transport failure', async () => {
     const throwing = new HostdSession({
       host: 'runner',
@@ -191,7 +227,7 @@ describe('HostdSession', () => {
     const exiting = harness();
     const second = exiting.session.verb('gate.list', ARGS);
     exiting.children[0].stderr.emit('data', Buffer.from(`dropped${'x'.repeat(5000)}command not found`));
-    exiting.children[0].emit('exit', 127, null);
+    exiting.children[0].emit('close', 127, null);
     const result = await second;
     expect(result).toMatchObject(TRANSPORT);
     const reason = 'reason' in result ? result.reason : '';
@@ -255,7 +291,7 @@ describe('HostdSession', () => {
       expect(child.kill).toHaveBeenCalledTimes(1);
       expect(child.stdout.listenerCount('data')).toBe(0);
       expect(child.stderr.listenerCount('data')).toBe(0);
-      expect(child.listenerCount('exit')).toBe(0);
+      expect(child.listenerCount('close')).toBe(0);
       // One inert sink remains so that a late error is not thrown.
       for (const target of [child, child.stdin, child.stdout, child.stderr]) {
         expect(target.listenerCount('error')).toBe(1);

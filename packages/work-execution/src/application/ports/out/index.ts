@@ -128,6 +128,7 @@ export * from "./TrainHealthStateReadPort.out-port.js";
 export * from "./UsagePort.out-port.js";
 export * from "./WakeDeliveryLedgerPort.out-port.js";
 export * from "./WakeOrganizationPort.out-port.js";
+export * from "./WorkOrderingJournalPort.out-port.js";
 export * from "./WorkOrderRepositoryPort.out-port.js";
 export * from "./WorkspacePort.out-port.js";
 export * from "./WorktreeExistencePort.out-port.js";
