@@ -33,6 +33,7 @@ import {
   InvariantSnapshotAdapter,
   HeldWorkOrderRepositoryAdapter,
   isZonedIsoDateTime,
+  presentDoctorFindings,
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
@@ -74,6 +75,7 @@ import type { CliIo } from './index.js';
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
   sentinel invariants [--json]            run the invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+  sentinel findings [--json]              list the doctor findings of the last 24 hours (newest 200), claim rows that were answered hidden; runs no check
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
 /** The overall deadline of one pass, in milliseconds. */
@@ -92,6 +94,12 @@ const MAX_ARGV = 16;
 const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
 const CREDIT_BODY_MAX_BYTES = 64 * 1024;
 const SAFE_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
+
+/** The look-back and the row cap of `sentinel findings`. */
+const FINDINGS_WINDOW_MS = 24 * 60 * 60_000;
+const FINDINGS_MAX_ITEMS = 200;
 const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /]{0,200}$/;
 
 export interface SentinelCliOptions {
@@ -999,6 +1007,60 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor
   })}\n`;
 }
 
+/** `sentinel findings [--json]`: the doctor findings of the last day, newest first; no check runs and no row text is printed. */
+async function findingsCommand(rest: readonly string[], io: CliIo, options: SentinelCliOptions): Promise<number> {
+  if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--json')) return usage(io);
+  const json = rest.length === 1;
+  const stateDir = options.stateDir;
+  if (typeof stateDir !== 'string' || stateDir.trim().length === 0) {
+    io.stdout('findings refused state-dir-missing\n');
+    return 1;
+  }
+  const nowIso = (options.now ?? (() => new Date().toISOString()))();
+  const sinceMs = Date.parse(nowIso) - FINDINGS_WINDOW_MS;
+  if (Number.isNaN(sinceMs)) {
+    io.stdout('findings unreadable invalid-clock\n');
+    return 1;
+  }
+  const listed = await new FindingsLogJsonlAdapter({ stateDir }).listRecentFindings({ sinceIso: new Date(sinceMs).toISOString() });
+  if (listed.outcome !== 'listed') {
+    io.stdout(`findings unreadable ${safeText(listed.reasonCode, SAFE_CODE, 'unknown')}\n`);
+    return 1;
+  }
+  const presented = presentDoctorFindings(listed.findings, nowIso);
+  if (presented.outcome !== 'presented') {
+    io.stdout('findings unreadable rows-unclassifiable\n');
+    return 1;
+  }
+  const items = presented.items.slice(0, FINDINGS_MAX_ITEMS).map((item) => ({
+    kind: item.kind,
+    invariantId: safeText(item.invariantId, SAFE_TOKEN, '?'),
+    recordedAtIso: safeText(item.recordedAtIso, SAFE_ISO, '?'),
+    ...(item.kind === 'finding'
+      ? {
+          category: safeText(item.category, SAFE_CODE, '?'),
+          action: safeText(item.action, SAFE_TOKEN, '?'),
+          confidence: typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? item.confidence : null,
+          escalated: item.escalated === true,
+          reasonCode: item.reasonCode === null ? null : safeText(item.reasonCode, SAFE_CODE, '?'),
+        }
+      : {}),
+  }));
+  if (json) {
+    io.stdout(`${JSON.stringify({ outcome: 'listed', exitCode: 0, findings: items, hiddenClaims: presented.hiddenClaims })}\n`);
+    return 0;
+  }
+  const lines = items.map((item) => {
+    if (item.kind === 'not-completed') return `finding ${item.recordedAtIso} ${item.invariantId} diagnosis did not complete`;
+    if (item.kind === 'in-progress') return `finding ${item.recordedAtIso} ${item.invariantId} diagnosis in progress`;
+    const row = item as typeof item & { category: string; action: string; confidence: number | null; escalated: boolean };
+    return `finding ${row.recordedAtIso} ${row.invariantId} ${row.category} ${row.action} confidence=${String(row.confidence)} escalated=${String(row.escalated)}`;
+  });
+  lines.push(`findings shown=${items.length} hidden-claims=${presented.hiddenClaims}`);
+  io.stdout(`${lines.join('\n')}\n`);
+  return 0;
+}
+
 export async function sentinelCommand(
   argv: readonly string[],
   io: CliIo,
@@ -1010,6 +1072,7 @@ export async function sentinelCommand(
       io.stdout(`${SENTINEL_HELP}\n`);
       return 0;
     }
+    if (argv[0] === 'findings') return await findingsCommand(argv.slice(1), io, options);
     if (argv[0] !== 'invariants') return usage(io);
     const rest = argv.slice(1);
     if (rest.length > 2 || rest.some((arg) => arg !== '--json' && arg !== '--doctor') || new Set(rest).size !== rest.length) {
