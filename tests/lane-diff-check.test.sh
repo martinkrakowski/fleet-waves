@@ -323,6 +323,11 @@ echo 'all:' > Makefile
 echo 'all:' > GNUmakefile
 echo 'x' > packages/app/.envrc
 echo 'x' > packages/app/vite.config.ts
+mkdir -p .architecture packages/app/.architecture
+echo 'x' > .architecture/layout.yaml
+echo 'x' > .architecture/tsconfig.lint.json
+echo 'x' > packages/app/.architecture/layout.yaml
+echo 'x' > packages/app/.architecture/tsconfig.lint.json
 echo 'x' > packages/app/.husky/pre-commit
 echo 'all:' > packages/app/Makefile
 run "$R" --base base
@@ -331,13 +336,17 @@ check 'a root .husky/pre-commit is a protected finding (L1b)' 'grep -q "^protect
 check 'a root Makefile is a protected finding (L1b)' 'grep -q "^protected: Makefile$" "$T/o"'
 check 'a root GNUmakefile is a protected finding (L1b)' 'grep -q "^protected: GNUmakefile$" "$T/o"'
 check 'a nested vite.config.ts is a protected finding' 'grep -q "^protected: packages/app/vite.config.ts$" "$T/o"'
+check 'a root .architecture/layout.yaml is a protected finding (DC1c)' 'grep -q "^protected: .architecture/layout.yaml$" "$T/o"'
+check 'a root .architecture/tsconfig.lint.json is a protected finding (DC1c)' 'grep -q "^protected: .architecture/tsconfig.lint.json$" "$T/o"'
+check 'a nested .architecture/layout.yaml is a protected finding (DC1c)' 'grep -q "^protected: packages/app/.architecture/layout.yaml$" "$T/o"'
+check 'a nested .architecture/tsconfig.lint.json is a protected finding (DC1c)' 'grep -q "^protected: packages/app/.architecture/tsconfig.lint.json$" "$T/o"'
 check 'a nested .envrc is a protected finding' 'grep -q "^protected: packages/app/.envrc$" "$T/o"'
 check 'a nested .husky/ is not a finding (root only, L1b)' '! grep -q "^protected: packages/app/.husky/pre-commit$" "$T/o"'
 check 'a nested Makefile is not a finding (root only, L1b)' '! grep -q "^protected: packages/app/Makefile$" "$T/o"'
 rm -f Makefile && echo 'all:' > makefile
 run "$R" --base base
 check 'a root makefile is a protected finding (L1b)' '[ "$(rc)" = 1 ] && grep -q "^protected: makefile$" "$T/o"'
-rm -rf .envrc .husky Makefile makefile GNUmakefile packages/app/.envrc packages/app/vite.config.ts packages/app/.husky packages/app/Makefile
+rm -rf .envrc .husky Makefile makefile GNUmakefile packages/app/.envrc packages/app/vite.config.ts packages/app/.husky packages/app/Makefile .architecture packages/app/.architecture
 echo 'x' > packages/x/.gitattributes
 echo 'x' > packages/x/.gitmodules
 run "$R" --base base
