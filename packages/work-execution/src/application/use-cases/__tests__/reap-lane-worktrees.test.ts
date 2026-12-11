@@ -664,7 +664,32 @@ describe('idle runs whose attempts ended uncollected or are missing', () => {
     expect(result.removed).toEqual([]);
     expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
     expect(h.authorization!.calls).toHaveLength(0);
+    // The archive ref is still written before the refusal, under the run's own id.
+    expect(h.workspace!.archiveCalls).toEqual([{ writeRef: true, head: COMMIT, runId: RUN_1 }]);
   });
+
+  it.each([
+    ['refused', () => ({ outcome: 'refused', reason: 'unknown-commit' }), 'archive-refused'],
+    ['unknown', () => ({ outcome: 'unknown', reason: 'x' }), 'archive-unknown'],
+    [
+      'throwing',
+      () => {
+        throw new Error('archive host unreachable');
+      },
+      'archive-unknown',
+    ],
+  ] as const)(
+    'with archiveUncollected, a terminal run with an uncollected attempt is not removed when the archive step is %s',
+    async (_label, answer, reason) => {
+      const h = idleSeed();
+      h.workspace!.archive = answer as never;
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.refused).toEqual([{ runId: RUN_1, reason }]);
+      expect(result.removed).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+      expect(h.authorization!.calls).toHaveLength(0);
+    },
+  );
 
   it('skips a stopped run whose ended attempt is idle 6 days as attempt-uncollected and removes nothing', async () => {
     const h = idleSeed({ idleDays: 6 });
