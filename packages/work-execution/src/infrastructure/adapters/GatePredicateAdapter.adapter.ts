@@ -1547,26 +1547,37 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return null;
     }
     detached.settleStarts += 1;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await this.gateSleep(sleepMs);
-      const readBudgetMs = Math.max(0, Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs()));
-      const timedOut = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), readBudgetMs);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const stop = (): null => {
+      detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
+      return null;
+    };
+    const raceTimer = (ms: number): Promise<null> =>
+      new Promise<null>((resolve) => {
+        timers.push(setTimeout(() => resolve(null), Math.max(0, ms)));
       });
+    try {
+      // The sleep itself is raced against the time left, so a sleep that never resolves cannot hang the call.
+      const slept = this.gateSleep(sleepMs).then(() => true as const);
+      slept.catch(() => undefined);
+      const sleepOutcome = await Promise.race([slept, raceTimer(detached.passDeadlineMs - this.nowMs())]);
+      if (sleepOutcome === null || this.nowMs() >= detached.passDeadlineMs) {
+        return stop();
+      }
+      const readBudgetMs = Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs());
       const read = detached.jobs.poll({ ...request, mode: 'read' });
       // A read that rejects after losing the race must not surface as an unhandled rejection.
       read.catch(() => undefined);
-      const answer = await Promise.race([read, timedOut]);
-      if (answer === null || answer.state !== 'done') {
-        detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
-        return null;
+      const answer = await Promise.race([read, raceTimer(readBudgetMs)]);
+      // A read that completes after the deadline is never accepted.
+      if (answer === null || answer.state !== 'done' || this.nowMs() > detached.passDeadlineMs) {
+        return stop();
       }
       return answer;
     } catch {
       return null;
     } finally {
-      if (timer !== undefined) {
+      for (const timer of timers) {
         clearTimeout(timer);
       }
     }

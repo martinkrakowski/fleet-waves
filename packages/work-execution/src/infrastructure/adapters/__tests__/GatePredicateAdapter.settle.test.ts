@@ -126,6 +126,8 @@ function harness(
     readonly gateSettleMs?: unknown;
     readonly gatePassBudgetMs?: number;
     readonly gateSleep?: (ms: number) => Promise<void>;
+    readonly defaultSleep?: boolean;
+    readonly gateSlots?: number;
     readonly receiptReuse?: ConstructorParameters<typeof GatePredicateAdapter>[0]['receiptReuse'];
   } = {},
 ): Harness {
@@ -138,18 +140,29 @@ function harness(
     executorForRecordedHost: () => ({
       ok: true,
       executor: host,
-      hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } },
+      hostSpec: {
+        transport: 'local',
+        runner: {
+          kind: 'opencode',
+          port: 4096,
+          ...(options.gateSlots === undefined ? {} : { gateSlot: { path: '/gate-slot', slots: options.gateSlots } }),
+        },
+      },
     }),
     laneDiffCheckFor: () => diff,
     detachedGateJobs: true,
     detachedGateJobOptions: { root: '/state' },
     nowMs: () => clock.now,
-    gateSleep:
-      options.gateSleep ??
-      (async (ms) => {
-        sleeps.push({ ms, at: clock.now });
-        clock.now += ms;
-      }),
+    ...(options.defaultSleep === true
+      ? {}
+      : {
+          gateSleep:
+            options.gateSleep ??
+            (async (ms: number) => {
+              sleeps.push({ ms, at: clock.now });
+              clock.now += ms;
+            }),
+        }),
     ...(options.gateSettleMs === undefined ? {} : { gateSettleMs: options.gateSettleMs as number }),
     ...(options.gatePassBudgetMs === undefined ? {} : { gatePassBudgetMs: options.gatePassBudgetMs }),
     ...(options.receiptReuse === undefined ? {} : { receiptReuse: options.receiptReuse }),
@@ -310,19 +323,80 @@ describe('GatePredicateAdapter settle (GATESETTLE)', () => {
 
   it('a settle read that hangs past the reserve leaves the job pending and stops further settles', async () => {
     vi.useFakeTimers();
-    const h = harness({ gateSettleMs: 10000 });
+    // Two slots: c0 and c1 start together, but c1's journal write waits until c0's hung read has timed out.
+    const h = harness({ gateSettleMs: 10000, gateSlots: 2 });
     h.host.scripts.set('c0', { kind: 'hangs' });
-    const pending = h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = h.adapter.evaluateGatePredicates(
+      h.request(commandsOf(2), {
+        recordJob: async (job: GateJobRecord) => {
+          h.records.push(job);
+          if (job.jobRef === ref('c1')) await gate;
+        },
+      }),
+    );
     for (let i = 0; i < 50 && h.host.reads.length === 0; i += 1) {
       await vi.advanceTimersByTimeAsync(0);
     }
     expect(h.host.reads).toEqual(['c0']);
     await vi.advanceTimersByTimeAsync(SETTLE_RESERVE);
+    release();
+    const result = await pending;
+    expect(
+      pendingJobs(result)
+        .map((j) => j.jobRef)
+        .sort(),
+    ).toEqual([ref('c0'), ref('c1')]);
+    // c1 started after the hang: no sleep and no read for it.
+    expect(h.host.starts.sort()).toEqual(['c0', 'c1']);
+    expect(h.host.reads).toEqual(['c0']);
+    expect(h.sleeps).toHaveLength(1);
+  });
+
+  it('a never-resolving sleep returns within the pass deadline and leaves the job pending', async () => {
+    vi.useFakeTimers();
+    const h = harness({ gateSettleMs: 10000, gateSleep: () => new Promise<void>(() => undefined) });
+    const pending = h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
+    await vi.advanceTimersByTimeAsync(180000);
     const result = await pending;
     expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
-    expect(h.records.map((r) => r.jobRef)).toEqual([ref('c0')]);
     expect(h.host.starts).toEqual(['c0']);
-    expect(h.sleeps).toHaveLength(1);
+    expect(h.host.reads).toHaveLength(0);
+  });
+
+  it('a sleep that resolves after the deadline starts no read and cannot yield a pass', async () => {
+    let clock: { now: number } = { now: 0 };
+    const h = harness({
+      gateSettleMs: 10000,
+      gatePassBudgetMs: 12000,
+      gateSleep: async () => {
+        clock.now += 20000;
+      },
+    });
+    clock = h.clock;
+    const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
+    expect(h.host.starts).toEqual(['c0']);
+    expect(h.host.reads).toHaveLength(0);
+  });
+
+  it('the default sleep is a real timer: the read happens only after gateSettleMs elapses', async () => {
+    vi.useFakeTimers();
+    const h = harness({ gateSettleMs: 10000, defaultSleep: true });
+    const pending = h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
+    for (let i = 0; i < 50 && h.host.starts.length === 0; i += 1) {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(h.host.starts).toEqual(['c0']);
+    expect(h.host.reads).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    const results = evaluated(await pending);
+    expect(results.filter((r) => r.kind === 'command').map((r) => r.verdict)).toEqual(['pass']);
+    expect(h.host.reads).toEqual(['c0']);
   });
 
   it('an unreachable settle read leaves the started job pending', async () => {
