@@ -1189,6 +1189,19 @@ describe('AdvanceLaneRunUseCase targeted gate rerun for unrelated test failures 
     expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('gate-unrelated');
   });
 
+  it('a targeted-rerun gate failure journals gateFailure from the first failing predicate', async () => {
+    const { harness } = await gateFlow({
+      rerun: async () => ({ verdict: 'failed' }),
+    });
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-unrelated', qualifier: null });
+    const [result] = await gateResultOf(harness, gateKey(HEAD12_A));
+    expect(result).toMatchObject({
+      reasonCode: 'gate-failed',
+      gateFailure: { name: 'command 1', exitCode: 1, durationMs: 1 },
+    });
+  });
+
   it('keeps today\'s gate-failed and fix-round behaviour when a failing file is inside ownedPaths', async () => {
     const { harness, reruns } = await gateFlow({
       results: [

@@ -952,3 +952,31 @@ describe('uncertain outcomes (UN1)', () => {
     expect(laneRunJournalDispatchResult([intent(DISPATCH_KEY), result(DISPATCH_KEY, 'uncertain')], DISPATCH_KEY)).toBe('started');
   });
 });
+
+describe('GATEDETAIL: gate failure on a result entry', () => {
+  const KEY = STEP_KEY;
+  const FAILURE = {
+    name: 'command 1: yarn test', exitCode: 1, cause: null, durationMs: 7, outputDigest: 'cd'.repeat(32), outputTail: 'boom',
+  };
+
+  it('an old gate-failed entry with null detail still reads', () => {
+    const old = result(KEY, 'completed', { reasonCode: 'gate-failed', detail: null });
+    expect(readLaneRunJournalEntry(old)).toMatchObject({ ok: true, entry: { detail: null } });
+    const legacy: Record<string, unknown> = { ...old };
+    delete legacy.detail;
+    expect(readLaneRunJournalEntry(legacy)).toMatchObject({ ok: true, entry: { detail: null } });
+    const withCode = result(KEY, 'completed', { reasonCode: 'gate-failed', detail: 'command-not-found' });
+    expect(readLaneRunJournalEntry(withCode)).toMatchObject({ ok: true, entry: { detail: 'command-not-found' } });
+    const read = readLaneRunJournalEntry(result(KEY, 'completed', { reasonCode: 'gate-failed', gateFailure: FAILURE }));
+    expect(read).toMatchObject({ ok: true, entry: { gateFailure: FAILURE } });
+  });
+
+  it('refuses unknown gateFailure keys, oversize tails and a gateFailure on another entry', () => {
+    const base = { reasonCode: 'gate-failed' };
+    expect(readLaneRunJournalEntry(result(KEY, 'completed', { ...base, gateFailure: { ...FAILURE, extra: 1 } as never })).ok).toBe(false);
+    expect(readLaneRunJournalEntry(result(KEY, 'completed', { ...base, gateFailure: { ...FAILURE, outputTail: 'x'.repeat(513) } })).ok).toBe(false);
+    expect(readLaneRunJournalEntry(result(KEY, 'completed', { reasonCode: 'collected', gateFailure: FAILURE })).ok).toBe(false);
+    expect(readLaneRunJournalEntry(intent(KEY, { gateFailure: FAILURE })).ok).toBe(false);
+    expect(readLaneRunJournalEntry(result(KEY, 'completed', { ...base, gateFailure: { ...FAILURE, outputTail: 'a\u0000b' } })).ok).toBe(false);
+  });
+});
