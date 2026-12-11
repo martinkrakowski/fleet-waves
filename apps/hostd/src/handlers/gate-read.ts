@@ -1,0 +1,290 @@
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, type Dir } from 'node:fs';
+import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
+import type { ConfigLoadResult } from '../config.js';
+import { resolveConfinedGateJobDir } from '../paths.js';
+import type { VerbHandlerOutcome } from '../session.js';
+
+const MAX_PID = 2 ** 22;
+const MAX_EXIT_CODE = 255;
+const MAX_STATE_FILE_BYTES = 64 * 1024;
+const MAX_RUN_ID_LENGTH = 128;
+
+export interface GateReadOptions {
+  readonly config: ConfigLoadResult;
+}
+
+type Presence = 'present' | 'absent' | 'error';
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'ENOENT';
+}
+
+type TextRead = { ok: true; text: string } | { ok: false; missing: boolean; refused: boolean };
+
+/**
+ * Reads a small regular file without following a link or blocking: the path
+ * must be a regular file by lstat, is opened non-blocking with no-follow, is
+ * re-checked by fstat and is size-capped. Anything else is refused.
+ */
+function readTextFile(filePath: string): TextRead {
+  let fd: number | null = null;
+  try {
+    const before = lstatSync(filePath);
+    if (!before.isFile() || before.size > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const after = fstatSync(fd);
+    if (!after.isFile() || after.size > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    const buffer = Buffer.alloc(MAX_STATE_FILE_BYTES + 1);
+    let total = 0;
+    for (;;) {
+      const count = readSync(fd, buffer, total, buffer.length - total, null);
+      if (count === 0) break;
+      total += count;
+      if (total > MAX_STATE_FILE_BYTES) return { ok: false, missing: false, refused: true };
+    }
+    return { ok: true, text: buffer.subarray(0, total).toString('utf8') };
+  } catch (error) {
+    return { ok: false, missing: isEnoent(error), refused: false };
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+function presence(filePath: string): Presence {
+  try {
+    lstatSync(filePath);
+    return 'present';
+  } catch (error) {
+    return isEnoent(error) ? 'absent' : 'error';
+  }
+}
+
+function parseCount(token: string | undefined): number | null {
+  if (token === undefined || !/^[0-9]{1,15}$/.test(token)) return null;
+  const value = Number(token);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+interface GateMeta {
+  readonly start: number;
+  readonly deadline: number;
+  readonly runId: string | null;
+}
+
+function readGateMeta(jobDir: string): { ok: true; meta: GateMeta } | { ok: false; missing: boolean; refused: boolean } {
+  const read = readTextFile(`${jobDir}/meta`);
+  if (!read.ok) return { ok: false, missing: read.missing, refused: read.refused };
+  const tokens = read.text.trim().split(/\s+/);
+  if (tokens.length < 2 || tokens.length > 3) return { ok: false, missing: false, refused: false };
+  const start = parseCount(tokens[0]);
+  const deadline = parseCount(tokens[1]);
+  if (start === null || deadline === null) return { ok: false, missing: false, refused: false };
+  const runToken = tokens.length === 3 ? tokens[2] : undefined;
+  if (runToken !== undefined && runToken.length > MAX_RUN_ID_LENGTH) return { ok: false, missing: false, refused: true };
+  const runId = runToken === undefined || runToken === '-' ? null : runToken;
+  return { ok: true, meta: { start, deadline, runId } };
+}
+
+interface GateExit {
+  readonly code: number;
+  readonly ended: number;
+  readonly mac: string;
+}
+
+function readGateExit(jobDir: string): { ok: true; exit: GateExit } | { ok: false; missing: boolean } {
+  const read = readTextFile(`${jobDir}/exit`);
+  if (!read.ok) return { ok: false, missing: read.missing };
+  const tokens = read.text.trim().split(/\s+/);
+  if (tokens.length !== 3) return { ok: false, missing: false };
+  const code = parseCount(tokens[0]);
+  const ended = parseCount(tokens[1]);
+  const mac = tokens[2];
+  if (code === null || code > MAX_EXIT_CODE || ended === null) return { ok: false, missing: false };
+  if (mac.length === 0 || mac.length > 64) return { ok: false, missing: false };
+  return { ok: true, exit: { code, ended, mac } };
+}
+
+function parsePid(jobDir: string): { ok: true; pid: number | null } | { ok: false; refused: boolean } {
+  const read = readTextFile(`${jobDir}/pid`);
+  if (!read.ok) return read.missing ? { ok: true, pid: null } : { ok: false, refused: read.refused };
+  const pid = parseCount(read.text.trim());
+  if (pid === null || pid === 0 || pid > MAX_PID) return { ok: false, refused: false };
+  return { ok: true, pid };
+}
+
+function isAlive(pid: number, jobDir: string): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform !== 'linux') return true;
+  // An unreadable cmdline is treated as not alive: without it the job dir
+  // check cannot exclude PID reuse, so an unverifiable PID is never a
+  // positive match.
+  let raw: Buffer;
+  try {
+    raw = readFileSync(`/proc/${pid}/cmdline`);
+  } catch {
+    return false;
+  }
+  return raw.toString('utf8').split('\0').includes(jobDir);
+}
+
+function pollResult(state: string, meta: GateMeta, exit?: GateExit): JsonObject {
+  return {
+    state,
+    start: meta.start,
+    deadline: meta.deadline,
+    code: exit?.code ?? null,
+    ended: exit?.ended ?? null,
+    mac: exit?.mac ?? null,
+  };
+}
+
+function refuseInternal(): VerbHandlerOutcome {
+  return { ok: false, code: 'internal' };
+}
+
+/**
+ * Read-only `gate.poll`: one job's state from its state directory. Never
+ * signals a process, never writes `timed-out`, and returns the stored `mac`
+ * unchanged — the key is never read because it is never present on this host.
+ */
+export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
+  return {
+    handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
+      if (!options.config.ok) return { ok: false, code: 'not-registered' };
+      const decoded = decodeGatePollArgs(args);
+      if (!decoded.ok) return { ok: false, code: 'invalid-args' };
+      const { jobRef } = decoded.value;
+      const confined = resolveConfinedGateJobDir(options.config.config.gateStateDir, jobRef);
+      if (!confined.ok) return { ok: false, code: confined.code };
+      if (confined.jobDir === null) {
+        return {
+          ok: true,
+          result: { state: 'LOST', start: null, deadline: null, code: null, ended: null, mac: null },
+        };
+      }
+      const jobDir = confined.jobDir;
+      const meta = readGateMeta(jobDir);
+      if (!meta.ok) return refuseInternal();
+      const timed = presence(`${jobDir}/timed-out`);
+      if (timed === 'error') return refuseInternal();
+      if (timed === 'present') return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
+      const exitRead = readGateExit(jobDir);
+      if (!exitRead.ok && !exitRead.missing) return refuseInternal();
+      if (exitRead.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, exitRead.exit) };
+      if (Date.now() / 1000 >= meta.meta.deadline) {
+        // Read-only: the timed-out side effect stays with the ssh path.
+        return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
+      }
+      const pidRead = parsePid(jobDir);
+      if (!pidRead.ok) return refuseInternal();
+      if (pidRead.pid === null || isAlive(pidRead.pid, jobDir)) {
+        return { ok: true, result: pollResult('RUNNING', meta.meta) };
+      }
+      const recheck = readGateExit(jobDir);
+      if (!recheck.ok && !recheck.missing) return refuseInternal();
+      if (recheck.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, recheck.exit) };
+      return { ok: true, result: pollResult('DIED', meta.meta) };
+    },
+  };
+}
+
+interface ListJob {
+  readonly jobRef: string;
+  readonly state: string;
+  readonly start: number;
+  readonly deadline: number;
+  readonly runId: string | null;
+}
+
+/** The listed state, or `null` when a state file is refused (the entry is skipped). */
+function listState(jobDir: string): string | null {
+  const timed = presence(`${jobDir}/timed-out`);
+  if (timed === 'error') return 'lost';
+  if (timed === 'present') return 'timed-out';
+  const exit = presence(`${jobDir}/exit`);
+  if (exit === 'error') return 'lost';
+  if (exit === 'present') return 'finished';
+  const pidRead = parsePid(jobDir);
+  if (!pidRead.ok) return pidRead.refused ? null : 'lost';
+  if (pidRead.pid !== null && isAlive(pidRead.pid, jobDir)) return 'running';
+  return 'died';
+}
+
+/**
+ * Read-only `gate.list`: bounded scan of the gate state root. The scan stops
+ * once `GATE_LIST_MAX_ENTRIES` matching directories have been examined
+ * (listed or skipped) — the cap applies during the scan, not after filtering
+ * and sorting.
+ */
+export function createGateListHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
+  return {
+    handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
+      if (!options.config.ok) return { ok: false, code: 'not-registered' };
+      const decoded = decodeGateListArgs(args);
+      if (!decoded.ok) return { ok: false, code: 'invalid-args' };
+      const { prefixes } = decoded.value;
+
+      const stateRoot = options.config.config.gateStateDir;
+      let rootStat;
+      try {
+        rootStat = statSync(stateRoot);
+      } catch (error) {
+        return isEnoent(error) ? { ok: true, result: { entries: [] } } : refuseInternal();
+      }
+      if (!rootStat.isDirectory()) return refuseInternal();
+
+      const jobs: ListJob[] = [];
+      let dir: Dir;
+      try {
+        dir = opendirSync(stateRoot);
+      } catch {
+        return refuseInternal();
+      }
+      let examined = 0;
+      try {
+        for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
+          const name = entry.name;
+          if (!GATE_JOB_REF_PATTERN.test(name)) continue;
+          if (prefixes.length > 0 && !prefixes.some((prefix) => name.startsWith(prefix))) continue;
+          const jobDir = `${stateRoot}/${name}`;
+          let isDirectory = false;
+          try {
+            // lstat never follows a link, so a symlinked job directory is
+            // skipped rather than followed.
+            isDirectory = lstatSync(jobDir).isDirectory();
+          } catch {
+            continue;
+          }
+          if (!isDirectory) continue;
+          examined += 1;
+          const meta = readGateMeta(jobDir);
+          if (!meta.ok) {
+            if (meta.refused) continue;
+            jobs.push({ jobRef: name, state: 'lost', start: 0, deadline: 0, runId: null });
+            continue;
+          }
+          const state = listState(jobDir);
+          if (state === null) continue;
+          jobs.push({ jobRef: name, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId });
+        }
+      } catch {
+        return refuseInternal();
+      } finally {
+        dir.closeSync();
+      }
+      jobs.sort((a, b) => (a.jobRef < b.jobRef ? -1 : a.jobRef > b.jobRef ? 1 : 0));
+      const entries: JsonObject[] = jobs.map((job) => ({
+        jobRef: job.jobRef,
+        state: job.state,
+        start: job.start,
+        deadline: job.deadline,
+        runId: job.runId,
+      }));
+      return { ok: true, result: { entries } };
+    },
+  };
+}
