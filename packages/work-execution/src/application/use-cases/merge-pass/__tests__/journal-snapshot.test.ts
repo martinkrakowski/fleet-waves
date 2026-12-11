@@ -131,12 +131,12 @@ function makePolicy(): MergeRepoPolicy {
   } as MergeRepoPolicy;
 }
 
-function passRequest(): RunMergePassRequest {
+function passRequest(updateBranch = false): RunMergePassRequest {
   return {
     repository: { owner: OWNER, repo: REPO },
     repoDigest: DIGEST,
     projectId: 'proj-1',
-    policy: makePolicy(),
+    policy: { ...makePolicy(), updateBranch } as MergeRepoPolicy,
     deadlineIso: FAR_DEADLINE,
   };
 }
@@ -392,6 +392,8 @@ describe('RunMergePassUseCase journal snapshot', () => {
     expect(journalRows).toEqual(await perCall.listAll());
     expect(journalRows.map((row) => row.reasonCode)).toContain('shadow-intent-closed');
     expect(snapshotResult.entries.map((entry) => entry.reasonCode)).toContain('run-stopped');
+    expect((await withSnapshot.listForKey(mergeKey(5, 'update-branch'))).map((row) => row.entryId)).toContain(journalId(5));
+    expect(journalRows.filter((row) => row.key === mergeKey(3, 'would-already-merged')).length).toBeGreaterThan(0);
     expect(snapshotFake.calls.listAll).toBe(1);
     expect(snapshotFake.calls.listForKey).toBe(0);
     expect(snapshotFake.calls.listForKeyPrefix).toBe(0);
@@ -400,6 +402,33 @@ describe('RunMergePassUseCase journal snapshot', () => {
       expect(await lookups.listForKey(key)).toEqual(await withSnapshot.listForKey(key));
     }
     expect(await lookups.listForKeyPrefix?.(`merge/${DIGEST}/`)).toEqual(await withSnapshot.listForKeyPrefix(`merge/${DIGEST}/`));
+  });
+
+  it('recent update-branch intents change the decision identically with and without the snapshot', async () => {
+    const HEADS = ['a', 'b', 'c', 'd'].map((digit) => digit.repeat(40));
+    const seedChurn = async (adapter: LaneRunJournalAdapter, intents: number): Promise<void> => {
+      for (let index = 0; index < intents; index += 1) {
+        const key = `merge/${DIGEST}/5/${HEADS[index].slice(0, 12)}/update-branch`;
+        expect((await adapter.append(intentRow(journalId(10 + index), key))).outcome).toBe('appended');
+      }
+    };
+    const behindForge = (): ReadForgeMergeResult => ({ ...greenForgeResult(), mergeState: 'behind' } as ReadForgeMergeResult);
+    const records = HEADS.map((headOid) => makeEntry({ pullRequest: 5, headOid }));
+    const decide = async (intents: number, snapshot: boolean) => {
+      const adapter = new LaneRunJournalAdapter();
+      await seedChurn(adapter, intents);
+      const fake = journalFake(adapter, snapshot ? () => adapter.listAll() : null);
+      const result = await passUseCase(fake.journal, records, behindForge).runMergePass(passRequest(true));
+      return { result, fake };
+    };
+    const churnSnapshot = await decide(4, true);
+    const churnPerCall = await decide(4, false);
+    const quietSnapshot = await decide(0, true);
+    expect(churnSnapshot.result).toEqual(churnPerCall.result);
+    expect(churnSnapshot.result.entries[0]?.reasonCode).toBe('would-park');
+    expect(quietSnapshot.result.entries[0]?.reasonCode).toBe('would-update-branch');
+    expect(churnSnapshot.fake.calls.listAll).toBe(1);
+    expect(churnSnapshot.fake.calls.listForKey).toBe(0);
   });
 
   it('an entry appended during the pass is seen by the later read that needs it', async () => {
