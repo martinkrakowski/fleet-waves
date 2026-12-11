@@ -1185,12 +1185,13 @@ describe('GatePredicateAdapter failed output tail (GD2)', () => {
 });
 
 /**
- * TP5A1: the typed host-side gate causes. `lint-arch-timeout` classifies a
- * `lint:arch` run ONLY from the executor's typed `errorCode: 'timeout'`
- * (never free-text error output); `missing-generated-types` classifies a
- * failing `typecheck` ONLY from the host-side probe of
- * `apps/web/.next/types` (never from command output). Both are hard `fail`
- * verdicts that never route to the congestion retry path.
+ * TP5A1: the typed host-side gate results. A `lint:arch` run is classified as
+ * a timeout ONLY from the executor's typed `errorCode: 'timeout'` (never
+ * free-text error output) and is `unknown` with a fixed detail and no cause
+ * (retry, then park, never a fix round). `missing-generated-types`
+ * classifies a failing `typecheck` ONLY from the host-side probe of
+ * `apps/web/.next/types` (never from command output); it is still a hard
+ * `fail` that never routes to the congestion retry path.
  */
 describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
   /**
@@ -1251,8 +1252,8 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
   const LINT_ARCH = ['corepack', 'yarn', 'lint:arch'];
   const TYPECHECK = ['corepack', 'yarn', 'typecheck'];
 
-  it('emits lint-arch-timeout only for lint:arch with typed errorCode timeout', async () => {
-    // lint:arch with the typed timeout signal: fail with the typed cause.
+  it('treats a typed lint:arch timeout as unknown with the fixed detail and no cause, only for lint:arch', async () => {
+    // lint:arch with the typed timeout signal: unknown, fixed detail, no cause.
     const typed = makeRawAdapter((argv) =>
       argv[0] === 'sh'
         ? {
@@ -1270,10 +1271,11 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(typedResults[2]).toMatchObject({
       kind: 'command',
-      verdict: 'fail',
+      verdict: 'unknown',
       exitCode: null,
-      cause: 'lint-arch-timeout',
+      detail: 'lint:arch timed out before it finished',
     });
+    expect(typedResults[2]).not.toHaveProperty('cause');
 
     // The same free-text error without the typed code stays unknown, no cause.
     const freeText = makeRawAdapter((argv) =>
@@ -1340,10 +1342,10 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     expect(other[2]).toMatchObject({ kind: 'command', verdict: 'fail', exitCode: 2 });
   });
 
-  it('does not emit lint-arch-timeout when lint:arch is only an argument of another command', async () => {
+  it('does not give the lint:arch timeout detail when lint:arch is only an argument of another command', async () => {
     // `node ./scripts/check.js lint:arch` carries lint:arch as a mere argument:
     // a typed timeout of that command is an ordinary unknown result, never
-    // the lint-arch-timeout cause.
+    // the fixed lint:arch timeout detail.
     const unrelated = makeRawAdapter((argv) =>
       argv[0] === 'sh'
         ? {
@@ -1364,8 +1366,8 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     expect(unrelatedResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(unrelatedResults[2]).not.toHaveProperty('cause');
 
-    // The same argv invoking the script at the package-script position DOES
-    // emit the cause, so the guard above is not a constant.
+    // The same argv invoking the script at the package-script position gets
+    // the fixed lint:arch timeout detail, so the guard above is not a constant.
     const real = makeRawAdapter((argv) =>
       argv[0] === 'sh'
         ? {
@@ -1381,7 +1383,12 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     const realResults = evaluatedResults(
       await real.adapter.evaluateGatePredicates(commandRequest(['yarn', 'run', 'lint:arch'])),
     );
-    expect(realResults[2]).toMatchObject({ kind: 'command', verdict: 'fail', cause: 'lint-arch-timeout' });
+    expect(realResults[2]).toMatchObject({
+      kind: 'command',
+      verdict: 'unknown',
+      detail: 'lint:arch timed out before it finished',
+    });
+    expect(realResults[2]).not.toHaveProperty('cause');
 
     // A runner token that is merely a later argv element (an argument of another command) is not the runner.
     const laterRunner = makeRawAdapter((argv) =>
@@ -1421,7 +1428,7 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
 
     // `node ./scripts/check.js run lint:arch` carries a bare `run` token, not a
     // package runner: the typed timeout of that command is an ordinary unknown
-    // result, never the lint-arch-timeout cause.
+    // result, never the fixed lint:arch timeout detail.
     const bareRunResults = evaluatedResults(
       await timedOut.adapter.evaluateGatePredicates(
         commandRequest(['node', './scripts/check.js', 'run', 'lint:arch']),
@@ -1431,22 +1438,23 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     expect(bareRunResults[2]).not.toHaveProperty('cause');
 
     // The same typed timeout on `yarn lint:arch --fix` — the script followed by
-    // trailing script arguments — DOES emit the cause, so the guard above is
-    // not a constant.
+    // trailing script arguments — gets the fixed lint:arch timeout detail, so
+    // the guard above is not a constant.
     const trailingArgsResults = evaluatedResults(
       await timedOut.adapter.evaluateGatePredicates(commandRequest(['yarn', 'lint:arch', '--fix'])),
     );
     expect(trailingArgsResults[2]).toMatchObject({
       kind: 'command',
-      verdict: 'fail',
-      cause: 'lint-arch-timeout',
+      verdict: 'unknown',
+      detail: 'lint:arch timed out before it finished',
     });
+    expect(trailingArgsResults[2]).not.toHaveProperty('cause');
   });
 
-  it('emits lint-arch-timeout only when the run never reported an exit code with an executor error', async () => {
+  it('keeps a run that violates the port contract as a generic unknown, never a lint:arch timeout', async () => {
     // A run claiming exitCode 0 alongside the typed timeout code violates the
     // port contract (an executor error never yields an exit code): it is never
-    // classified as lint-arch-timeout; the executor error keeps it unknown.
+    // classified as a lint:arch timeout; the executor error keeps it unknown.
     const completed = makeRawAdapter((argv) =>
       argv[0] === 'sh'
         ? {
@@ -1479,8 +1487,8 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     expect(noErrorResults[2]).not.toHaveProperty('cause');
   });
 
-  it('returns fail without lint-arch-timeout when lint:arch exits 1 and unknown when exitCode is null', async () => {
-    // Exit 1: the command's own hard failure, never the typed timeout cause.
+  it('returns fail without the timeout detail when lint:arch exits 1 and unknown when exitCode is null', async () => {
+    // Exit 1: the command's own hard failure, never the lint:arch timeout detail.
     const exited = makeRawAdapter((argv) =>
       argv[0] === 'sh' ? { exitCode: 1, signal: null, stdout: '', stderr: '' } : happyGit(argv),
     );
@@ -1499,6 +1507,71 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     );
     expect(noExitResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown', exitCode: null });
     expect(noExitResults[2]).not.toHaveProperty('cause');
+  });
+
+  it('returns unknown with the fixed detail, exitCode null, numeric durationMs and no cause key for a typed lint:arch timeout', async () => {
+    const { adapter } = makeRawAdapter((argv) =>
+      argv[0] === 'sh'
+        ? {
+            exitCode: null,
+            signal: 'SIGTERM',
+            stdout: '',
+            stderr: '',
+            error: 'command exceeded its 1000ms timeout and its process tree was killed',
+            errorCode: 'timeout',
+          }
+        : happyGit(argv),
+    );
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(commandRequest(LINT_ARCH)));
+    const result = results[2];
+    expect(result).toMatchObject({
+      kind: 'command',
+      verdict: 'unknown',
+      exitCode: null,
+      detail: 'lint:arch timed out before it finished',
+    });
+    expect(typeof (result as { durationMs: unknown }).durationMs).toBe('number');
+    expect(Object.keys(result as object)).not.toContain('cause');
+  });
+
+  it('keeps a redacted outputTail on a typed lint:arch timeout when stderr has text, and omits outputTail when both streams are empty', async () => {
+    const withText = makeRawAdapter((argv) =>
+      argv[0] === 'sh'
+        ? {
+            exitCode: null,
+            signal: 'SIGTERM',
+            stdout: '',
+            stderr: 'linting packages slowly',
+            error: 'command exceeded its 1000ms timeout and its process tree was killed',
+            errorCode: 'timeout',
+          }
+        : happyGit(argv),
+    );
+    const textResults = evaluatedResults(
+      await withText.adapter.evaluateGatePredicates(commandRequest(LINT_ARCH)),
+    );
+    expect(textResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
+    expect(textResults[2]).not.toHaveProperty('cause');
+    expect((textResults[2] as { outputTail?: string }).outputTail).toContain('linting packages slowly');
+
+    const empty = makeRawAdapter((argv) =>
+      argv[0] === 'sh'
+        ? {
+            exitCode: null,
+            signal: 'SIGTERM',
+            stdout: '',
+            stderr: '',
+            error: 'command exceeded its 1000ms timeout and its process tree was killed',
+            errorCode: 'timeout',
+          }
+        : happyGit(argv),
+    );
+    const emptyResults = evaluatedResults(
+      await empty.adapter.evaluateGatePredicates(commandRequest(LINT_ARCH)),
+    );
+    expect(emptyResults[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
+    expect(emptyResults[2]).not.toHaveProperty('cause');
+    expect(emptyResults[2]).not.toHaveProperty('outputTail');
   });
 
   it('keeps lint:arch exits 137 and 143 as unknown with resource-exhausted', async () => {
@@ -1888,5 +1961,43 @@ describe('fixedNoExitCause', () => {
     expect(fixedNoExitCause(run({ errorCode: 'spawn-error' }))).toBeNull();
     expect(fixedNoExitCause(run({ error: 'arbitrary free text' }))).toBeNull();
     expect(fixedNoExitCause(run({}))).toBeNull();
+  });
+});
+
+describe('regression: already passing before this change', () => {
+  it('keeps a typed timeout on yarn lint (not lint:arch) as unknown without the lint:arch timeout detail', async () => {
+    const executor = {
+      async run(argv: readonly string[]): Promise<CommandRunResult> {
+        if (argv[0] === 'sh') {
+          return {
+            exitCode: null,
+            signal: 'SIGTERM',
+            stdout: '',
+            stderr: '',
+            error: 'command exceeded its 1000ms timeout and its process tree was killed',
+            errorCode: 'timeout',
+          } as unknown as CommandRunResult;
+        }
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) } as CommandRunResult;
+      },
+    } as CommandExecutorPort;
+    let now = 0;
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: 'clean' }),
+      nowMs: () => {
+        now += 1;
+        return now;
+      },
+    });
+    const results = evaluatedResults(
+      await adapter.evaluateGatePredicates({
+        ...REQUEST,
+        spec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'lint'] }] },
+      }),
+    );
+    expect(results[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
+    expect(results[2]).not.toHaveProperty('cause');
+    expect((results[2] as { detail?: string }).detail).not.toBe('lint:arch timed out before it finished');
   });
 });
