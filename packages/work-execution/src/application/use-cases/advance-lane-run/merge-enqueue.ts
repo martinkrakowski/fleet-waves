@@ -14,7 +14,7 @@
 
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { MergeQueueEnqueueCommand } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
-import { head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { head12Of, laneRunMergeEnqueueKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -326,6 +326,72 @@ async function settleForceStop(
     }
   }
   return appendFinal(ctx, request, decision, 'overtaken', 'merge-overtaken', null);
+}
+
+/**
+ * A force stop after the intent closed as held: the run's parked entry is dropped before the run
+ * stops, so the queue never keeps an entry of a stopped run. Null lets the stop proceed (nothing
+ * live to drop, or the drop answered); a result is returned instead of the stop. Waits on a
+ * merging or merged entry, an unreadable queue, a refused drop, and when the drop is not wired.
+ * Only the run's own entry is dropped, never a live duplicate another actor enqueued.
+ */
+export async function dropHeldMergeEntryForForceStop(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const mergeQueue = ctx.deps.mergeQueue;
+  if (mergeQueue === undefined || ctx.deps.forgeRepository === undefined || typeof mergeQueue.dropMergeEntry !== 'function') {
+    return WAIT;
+  }
+  if (gathered.facts.halted !== false) {
+    return WAIT; // a queue write waits while the conductor is halted
+  }
+  const inputs = inputsOf(ctx, record, gathered, request, gathered.facts.head12);
+  if (!isInputs(inputs)) {
+    return inputs;
+  }
+  const head12 = gathered.facts.head12;
+  const enqueueKey = head12 === null ? null : laneRunMergeEnqueueKey(record.runId, record.round, head12);
+  if (enqueueKey === null || !enqueueKey.ok) {
+    return WAIT_INCONSISTENT;
+  }
+  const mintedId = await intentMintedIdOf(ctx, enqueueKey.key);
+  if (mintedId === null) {
+    return WAIT_INCONSISTENT;
+  }
+  let rawEntries: unknown;
+  try {
+    rawEntries = await mergeQueue.listMergeEntries({ repository: inputs.repository, deadlineIso: inputs.deadlineIso });
+  } catch {
+    return WAIT;
+  }
+  if (!Array.isArray(rawEntries)) {
+    return WAIT;
+  }
+  const views: QueueEntryView[] = [];
+  for (const raw of rawEntries as readonly unknown[]) {
+    const view = viewOfEntry(raw, inputs.repository, inputs.pullRequest);
+    if (view !== null) {
+      views.push(view);
+    } else if (!isForeignEntry(raw, inputs.repository, inputs.pullRequest)) {
+      return WAIT;
+    }
+  }
+  const tip = tipOfRunEntry(views, mintedId, inputs.headSha, record.runId);
+  if (tip === null || tip.state === 'dropped' || tip.state === 'superseded' || tip.runId !== record.runId) {
+    return null;
+  }
+  if (tip.state === 'merged' || tip.state === 'merging') {
+    return WAIT;
+  }
+  try {
+    const answer = await mergeQueue.dropMergeEntry({ entryId: tip.entryId, deadlineIso: inputs.deadlineIso });
+    return answer.outcome === 'dropped' ? null : WAIT;
+  } catch {
+    return WAIT;
+  }
 }
 
 /**
