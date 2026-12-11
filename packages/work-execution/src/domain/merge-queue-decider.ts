@@ -534,7 +534,7 @@ export function evaluateMergeVeto(
   }
 }
 
-/** A moved PR or re-read head supersedes the entry before any other row runs. */
+/** A moved PR or re-read head supersedes the entry before any other row, after the halt and pause guards. */
 function detectSupersede(entry: MergeQueueEntryRecord, facts: MergeStepFacts): StepOutcome {
   const pr = facts.pr;
   if (pr.status === 'open' || pr.status === 'merged' || pr.status === 'closed') {
@@ -558,18 +558,25 @@ function detectSupersede(entry: MergeQueueEntryRecord, facts: MergeStepFacts): S
 }
 
 /**
- * Halt wins over pause; terminal PR facts win over the backoff park, so an
- * externally merged or closed pull request never waits out its backoff
- * before the reconciliation can act on it. A halted or paused pass still
- * writes nothing.
+ * Halt wins over pause, and both run before the supersede check: a halted or
+ * paused pass writes nothing, even when the head has moved.
  */
-function decideGuards(entry: MergeQueueEntryRecord, facts: MergeStepFacts, nowIso: string): MergeStepDecision | null {
+function decideLifecycleGuards(facts: MergeStepFacts): MergeStepDecision | null {
   if (facts.halted !== false) {
     return waitDecision('halted');
   }
   if (facts.paused !== false) {
     return waitDecision('paused');
   }
+  return null;
+}
+
+/**
+ * Terminal PR facts win over the backoff park, so an externally merged or
+ * closed pull request never waits out its backoff before the reconciliation
+ * can act on it.
+ */
+function decideGuards(entry: MergeQueueEntryRecord, facts: MergeStepFacts, nowIso: string): MergeStepDecision | null {
   const status = facts.pr.status;
   if (status === 'merged') {
     return waitDecision('already-merged');
@@ -1202,6 +1209,10 @@ export function decideMergeStep(
     const record = read.record;
     if (!isMergeQueueEntryLive(record)) {
       return waitDecision('terminal');
+    }
+    const held = decideLifecycleGuards(validated.value);
+    if (held !== null) {
+      return held;
     }
     const superseded = detectSupersede(record, validated.value);
     if (superseded.status !== 'continue') {

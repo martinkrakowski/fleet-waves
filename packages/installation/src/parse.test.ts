@@ -422,6 +422,109 @@ describe('parseInstallation host sshAlias safety', () => {
   });
 });
 
+describe('parseInstallation host agent setting', () => {
+  const sshAliasError =
+    'must match ^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$ and must not start with "-", so it can never be read as an ssh option';
+  const modeError = 'hosts.lanehost.hostd.mode: must be "off", "shadow", or "on"';
+
+  function fileWith(hostd: unknown, transport: 'ssh' | 'local' = 'ssh') {
+    return {
+      schemaVersion: 2,
+      forge: { mode: 'none' },
+      hosts: {
+        here: {
+          transport: 'local',
+          worktreeRoot: '/home/dev/fleet-v2',
+          roles: ['orchestrator', 'lane-runner'],
+          runner: { kind: 'opencode', port: 46000 },
+        },
+        lanehost: {
+          transport,
+          ...(transport === 'ssh' ? { sshAlias: 'lanehost' } : {}),
+          worktreeRoot: '/srv/fleet-v2/worktrees',
+          roles: ['verifier'],
+          ...(hostd === undefined ? {} : { hostd }),
+        },
+      },
+    };
+  }
+
+  function errorsOf(hostd: unknown, transport: 'ssh' | 'local' = 'ssh'): readonly string[] {
+    const result = parseInstallation(fileWith(hostd, transport));
+    expect(result.ok).toBe(false);
+    return result.ok ? [] : result.errors;
+  }
+
+  it('hostd on a local-transport host is a parse error', () => {
+    expect(errorsOf({ mode: 'on' }, 'local')).toEqual([
+      'hosts.lanehost.hostd: must be absent when transport is "local"',
+    ]);
+  });
+
+  it('an unknown, null or non-string hostd.mode is a parse error, never read as off', () => {
+    for (const mode of ['maybe', null, 1, true, undefined]) {
+      expect(errorsOf({ mode })).toEqual([modeError]);
+    }
+    expect(errorsOf({})).toEqual([modeError]);
+  });
+
+  it('hostd.sshAlias must satisfy the same rule as sshAlias and is never echoed', () => {
+    for (const alias of ['-oProxyCommand=x', '-J', 'has space', 'a b@c']) {
+      const errors = errorsOf({ mode: 'on', sshAlias: alias });
+      expect(errors).toEqual([`hosts.lanehost.hostd.sshAlias: ${sshAliasError}`]);
+      expect(JSON.stringify(errors)).not.toContain(alias);
+    }
+    expect(errorsOf({ mode: 'on', sshAlias: '' })).toEqual([
+      'hosts.lanehost.hostd.sshAlias: must be a non-empty string',
+    ]);
+    expect(errorsOf({ mode: 'on', sshAlias: 7 })).toEqual([
+      'hosts.lanehost.hostd.sshAlias: must be a non-empty string',
+    ]);
+  });
+
+  it('refuses a non-object hostd and an unknown key', () => {
+    expect(errorsOf('on')).toEqual(['hosts.lanehost.hostd: must be an object']);
+    expect(errorsOf({ mode: 'on', extra: 1 })).toEqual(['hosts.lanehost.hostd: unknown key']);
+  });
+
+  it('refuses an accessor on hostd or hostd.mode without running the getter', () => {
+    let ran = 0;
+    const onHostd = {};
+    Object.defineProperty(onHostd, 'mode', { enumerable: true, get: () => ((ran += 1), 'on') });
+    expect(errorsOf(onHostd)).toEqual([modeError]);
+    const file = fileWith(undefined);
+    Object.defineProperty(file.hosts.lanehost, 'hostd', {
+      enumerable: true,
+      get: () => ((ran += 1), { mode: 'on' }),
+    });
+    const result = parseInstallation(file);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? [] : result.errors).toEqual(['hosts.lanehost.hostd: must be a plain data property']);
+    expect(ran).toBe(0);
+  });
+
+  it('parses off, shadow and on with and without hostd.sshAlias', () => {
+    for (const mode of ['off', 'shadow', 'on']) {
+      for (const sshAlias of [undefined, 'agent.example']) {
+        const hostd = { mode, ...(sshAlias === undefined ? {} : { sshAlias }) };
+        const result = parseInstallation(fileWith(hostd));
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.installation.hosts?.lanehost.hostd).toEqual(hostd);
+        }
+      }
+    }
+  });
+
+  it('a host without hostd parses with no hostd', () => {
+    const result = parseInstallation(fileWith(undefined));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.installation.hosts?.lanehost.hostd).toBeUndefined();
+    }
+  });
+});
+
 describe('isValidHostName (H3b export)', () => {
   it('accepts the host-map keys the loader accepts', () => {
     for (const name of [
