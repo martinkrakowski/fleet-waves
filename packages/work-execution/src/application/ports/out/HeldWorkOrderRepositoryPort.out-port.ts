@@ -7,7 +7,7 @@
  * cannot be read is `unreadable`, never an empty list.
  */
 
-import type { HeldWorkOrderRecord } from '../../../domain/held-work-order.js';
+import type { HeldWorkOrderRecord, OverlapBlockerKind } from '../../../domain/held-work-order.js';
 
 export type HeldWorkOrderListResult =
   | { readonly outcome: 'ok'; readonly records: readonly HeldWorkOrderRecord[] }
@@ -56,4 +56,17 @@ export interface HeldWorkOrderRepositoryPort {
     workOrderId: string,
     requestDigest: string,
   ): Promise<{ readonly outcome: 'deleted' | 'not-found' | 'refused' }>;
+  /**
+   * Rewrites the blocker of one `held` record. Optional so no existing fake or
+   * adapter breaks. It changes only the three blocker fields (`blockerKind`,
+   * `blockerId`, `pathCode`) of a `held` record; `refused` means nothing was
+   * written.
+   */
+  updateHeldBlocker?(input: {
+    readonly workOrderId: string;
+    readonly requestDigest: string;
+    readonly blockerKind: OverlapBlockerKind;
+    readonly blockerId: string;
+    readonly pathCode: string;
+  }): Promise<{ readonly outcome: 'updated' | 'not-found' | 'refused' }>;
 }
