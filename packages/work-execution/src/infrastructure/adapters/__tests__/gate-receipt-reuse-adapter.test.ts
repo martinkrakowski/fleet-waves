@@ -1,6 +1,7 @@
 // Covers the KS2 part 2 robustness bar: equal-key reuse, per-component misses, typed refusals,
 // write-once, torn/oversized/other-version stores as misses, crash leftovers, secret and hostile
 // keys, symlinks and bounds. Real temp directories; nothing touches a host.
+import { promises as fsPromises } from 'node:fs';
 import { mkdtemp, mkdir, readdir, readFile, rename, rm, symlink, writeFile, utimes, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -147,16 +148,13 @@ describe.each([
     expect(await adapter.findGateReceipt(key)).toEqual({ outcome: 'miss', reason: 'key-unreadable' });
   });
 
-  it('refuses a record past the receipt bound and keeps older receipts reusable', async () => {
+  it('evicts the oldest receipt past the receipt bound and keeps newer receipts reusable', async () => {
     const adapter = make({ maxRecords: 2 });
     expect((await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p1' })))).outcome).toBe('recorded');
     expect((await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p2' })))).outcome).toBe('recorded');
-    expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p3' })))).toEqual({
-      outcome: 'refused',
-      reason: 'store-full',
-    });
-    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'p1' }))).outcome).toBe('hit');
-    expect((await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p1' })))).outcome).toBe('already-recorded');
+    expect((await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p3' })))).outcome).toBe('recorded');
+    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'p3' }))).outcome).toBe('hit');
+    expect((await adapter.recordGateReceipt(request(makeKey({ predicateId: 'p3' })))).outcome).toBe('already-recorded');
   });
 });
 
@@ -295,10 +293,7 @@ describe('file store faults', () => {
   it('keeps the receipt count bounded on disk', async () => {
     const adapter = new GateReceiptReuseAdapter({ stateDir: dir, maxRecords: 1 });
     await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a1' })));
-    expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a2' })))).toEqual({
-      outcome: 'refused',
-      reason: 'store-full',
-    });
+    expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a2' })))).toEqual({ outcome: 'recorded' });
     expect((await readdir(storeDir)).filter((n) => n.endsWith('.json'))).toHaveLength(1);
   });
   it('repairs a torn receipt once when several writers race', async () => {
@@ -336,7 +331,7 @@ describe('file store faults', () => {
     const results = await Promise.all(
       Array.from({ length: 5 }, (_, i) => adapter.recordGateReceipt(request(makeKey({ predicateId: `k${i}` })))),
     );
-    expect(results.filter((r) => r.outcome === 'recorded')).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === 'recorded')).toHaveLength(5);
     expect((await readdir(storeDir)).filter((n) => n.endsWith('.json'))).toHaveLength(1);
   });
 
@@ -433,5 +428,85 @@ describe('file store faults', () => {
     }
     expect((await adapter.findGateReceipt(makeKey())).outcome).toBe('hit');
   });
+});
 
+describe('eviction of a full file store', () => {
+  const digestName = (n: number): string => `${n.toString(16).padStart(64, '0')}.json`;
+  const seed = async (count: number): Promise<void> => {
+    await mkdir(storeDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: count }, async (_, i) => {
+        const file = path.join(storeDir, digestName(i + 1));
+        await writeFile(file, '{}');
+        // fake mtimes: file 1 is the oldest
+        await utimes(file, new Date(1_000_000 + i * 1000), new Date(1_000_000 + i * 1000));
+      }),
+    );
+  };
+  const jsonNames = async (): Promise<string[]> => (await readdir(storeDir)).filter((n) => n.endsWith('.json')).sort();
+
+  it('a full store evicts the oldest receipts and records the new one', async () => {
+    await seed(10);
+    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, maxRecords: 10 });
+    expect(await adapter.recordGateReceipt(request(makeKey()))).toEqual({ outcome: 'recorded' });
+    const names = await jsonNames();
+    // down to 90% of the cap (9), the new receipt counted: the two oldest are gone
+    expect(names).toHaveLength(9);
+    expect(names).not.toContain(digestName(1));
+    expect(names).not.toContain(digestName(2));
+    expect(names).toContain(digestName(3));
+    expect(adapter.evictedReceiptCount).toBe(2);
+    expect(adapter.storeFullRefusalCount).toBe(0);
+    expect((await adapter.findGateReceipt(makeKey())).outcome).toBe('hit');
+  });
+
+  it('never evicts the key being written', async () => {
+    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, maxRecords: 1 });
+    await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a1' })));
+    // a torn file under the written key is the oldest file and is replaced, never evicted first
+    const first = (await jsonNames())[0] as string;
+    await utimes(path.join(storeDir, first), new Date(1000), new Date(1000));
+    expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a2' })))).toEqual({ outcome: 'recorded' });
+    expect(await jsonNames()).toHaveLength(1);
+    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'a2' }))).outcome).toBe('hit');
+    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'a1' }))).outcome).toBe('miss');
+    // a full store whose only record is the written key's own refuses rather than removing it
+    const again = await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a2' })));
+    expect(again).toEqual({ outcome: 'already-recorded' });
+    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'a2' }))).outcome).toBe('hit');
+  });
+
+  it('files not matching the receipt pattern are never removed', async () => {
+    await seed(3);
+    const foreign = ['notes.txt', `${'0'.repeat(63)}.JSON`, `${'g'.repeat(64)}.json`, 'subdir'];
+    await mkdir(path.join(storeDir, 'subdir'));
+    for (const name of foreign.slice(0, 3)) {
+      await writeFile(path.join(storeDir, name), 'x');
+      await utimes(path.join(storeDir, name), new Date(1000), new Date(1000));
+    }
+    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, maxRecords: 3 });
+    expect(await adapter.recordGateReceipt(request(makeKey()))).toEqual({ outcome: 'recorded' });
+    const left = await readdir(storeDir);
+    for (const name of foreign) {
+      expect(left).toContain(name);
+    }
+    expect(left).not.toContain(digestName(1));
+  });
+
+  it('an eviction failure leaves the store readable and refuses as before', async () => {
+    const adapter = new GateReceiptReuseAdapter({ stateDir: dir, maxRecords: 1 });
+    expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a1' })))).toEqual({ outcome: 'recorded' });
+    const spy = vi.spyOn(fsPromises, 'rm').mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    try {
+      expect(await adapter.recordGateReceipt(request(makeKey({ predicateId: 'a2' })))).toEqual({
+        outcome: 'refused',
+        reason: 'store-full',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(adapter.storeFullRefusalCount).toBe(1);
+    expect(adapter.evictedReceiptCount).toBe(0);
+    expect((await adapter.findGateReceipt(makeKey({ predicateId: 'a1' }))).outcome).toBe('hit');
+  });
 });
