@@ -35,7 +35,7 @@ describe('conductorPassTimingOf', () => {
 
   it('never gives decide a negative share when phases overlap the wall time', () => {
     const timing = conductorPassTimingOf(1000, { collect: { ms: 3000, remoteCalls: 1 } });
-    expect(timing?.phases[0]).toEqual({ phase: 'decide', ms: 0, remoteCalls: 0 });
+    expect(timing?.phases[0]).toEqual({ phase: 'decide', ms: 0, remoteCalls: 0, verbCalls: 0, verbFallbacks: 0, shadowMismatches: 0 });
   });
 
   it('refuses a non-finite or negative duration', () => {
@@ -120,7 +120,14 @@ describe('readConductorPassTiming', () => {
     probe.remoteCallMs = badRemoteCallMs;
     const read = readConductorPassTiming(stored);
     expect(read).not.toBeNull();
-    expect(read?.phases.find((p) => p.phase === 'remote-probe')).toEqual({ phase: 'remote-probe', ms: 500, remoteCalls: 7 });
+    expect(read?.phases.find((p) => p.phase === 'remote-probe')).toEqual({
+      phase: 'remote-probe',
+      ms: 500,
+      remoteCalls: 7,
+      verbCalls: 0,
+      verbFallbacks: 0,
+      shadowMismatches: 0,
+    });
   });
 
   it('drops only unreadable remoteCallMs and refuses wrong phase primitives', () => {
@@ -455,5 +462,60 @@ describe('stateReads in the pass timing', () => {
 describe('conductorPassTimingOf non-finite readings', () => {
   it('refuses a non-finite remoteCallMs field with null (the snapshot refuses it before the build)', () => {
     expect(conductorPassTimingOf(10, { collect: { ms: 1, remoteCalls: 1, remoteCallMs: { sumMs: 1, p50Ms: Number.NaN, maxMs: 2 } } })).toBeNull();
+  });
+});
+
+describe('verb transport counts', () => {
+  const stored = (patch: Record<string, unknown>): unknown => {
+    const timing = conductorPassTimingOf(2000, { collect: { ms: 100, remoteCalls: 1 } });
+    const copy = JSON.parse(JSON.stringify(timing)) as { phases: Array<Record<string, unknown>> };
+    Object.assign(copy.phases.find((p) => p.phase === 'collect') ?? {}, patch);
+    return copy;
+  };
+
+  it('a stored timing without the new fields reads with all three as 0', () => {
+    const copy = JSON.parse(JSON.stringify(conductorPassTimingOf(2000, {}))) as { phases: Array<Record<string, unknown>> };
+    for (const phase of copy.phases) {
+      delete phase.verbCalls;
+      delete phase.verbFallbacks;
+      delete phase.shadowMismatches;
+    }
+    const read = readConductorPassTiming(copy);
+    expect(read?.phases).toHaveLength(CONDUCTOR_PASS_PHASES.length);
+    for (const phase of read?.phases ?? []) {
+      expect([phase.verbCalls, phase.verbFallbacks, phase.shadowMismatches]).toEqual([0, 0, 0]);
+    }
+  });
+
+  it.each([
+    ['a negative verbCalls', { verbCalls: -1 }],
+    ['a fractional verbFallbacks', { verbFallbacks: 1.5 }],
+    ['a string shadowMismatches', { shadowMismatches: '2' }],
+    ['an over-cap verbCalls', { verbCalls: 1_000_000_001 }],
+    ['a null verbFallbacks', { verbFallbacks: null }],
+  ])('a negative or non-integer verb count drops the timing, as an invalid remoteCalls does (%s)', (_name, patch) => {
+    expect(readConductorPassTiming(stored({ remoteCalls: 1 }))).not.toBeNull();
+    expect(readConductorPassTiming(stored(patch))).toBeNull();
+    expect(readConductorPassTiming(stored({ remoteCalls: -1 }))).toBeNull();
+  });
+
+  it('conductorPassTimingOf refuses negative or non-finite verb counts with null', () => {
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1_000_000_001, '2' as never]) {
+      for (const field of ['verbCalls', 'verbFallbacks', 'shadowMismatches'] as const) {
+        expect(conductorPassTimingOf(1000, { collect: { ms: 1, remoteCalls: 0, [field]: bad } })).toBeNull();
+        expect(conductorPassTimingOf(1000, { decide: { ms: 0, remoteCalls: 0, [field]: bad } })).toBeNull();
+      }
+    }
+    expect(conductorPassTimingOf(1000, { collect: { ms: 1, remoteCalls: 0, verbCalls: 2.6 } })?.phases[4]?.verbCalls).toBe(3);
+  });
+
+  it('round-trips a timing carrying verbCalls, verbFallbacks and shadowMismatches', () => {
+    const timing = conductorPassTimingOf(2000, {
+      decide: { ms: 0, remoteCalls: 0, verbCalls: 5, verbFallbacks: 1, shadowMismatches: 2 },
+      collect: { ms: 100, remoteCalls: 1, verbCalls: 3, verbFallbacks: 0, shadowMismatches: 4 },
+    });
+    expect(timing?.phases.find((p) => p.phase === 'decide')).toMatchObject({ verbCalls: 5, verbFallbacks: 1, shadowMismatches: 2 });
+    expect(timing?.phases.find((p) => p.phase === 'collect')).toMatchObject({ verbCalls: 3, verbFallbacks: 0, shadowMismatches: 4 });
+    expect(readConductorPassTiming(JSON.parse(JSON.stringify(timing)))).toEqual(timing);
   });
 });

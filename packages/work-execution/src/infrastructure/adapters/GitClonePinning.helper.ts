@@ -10,7 +10,7 @@
  * only detects untrusted keys before the call, and `.git/config` can change
  * afterwards. Not pinnable and therefore covered by detection only: checkout
  * filter drivers, `credential.helper`, `core.alternateRefsCommand`, `http.*`
- * and a rewritten `origin` URL.
+ * and an `origin` URL rewritten after the check.
  *
  * Precondition, measured on both lane hosts: the host-global `core.sshCommand`
  * is unset and `origin` is reached over ssh or https.
@@ -132,14 +132,114 @@ export type CloneConfigCheck =
   | { readonly outcome: 'refused'; readonly reason: 'clone-config-untrusted'; readonly keys: string[] }
   | { readonly outcome: 'unknown' };
 
+/** Ports that are implied by the scheme and therefore left out of the canonical form. */
+const DEFAULT_PORTS: Readonly<Record<string, string>> = { https: '443', ssh: '22' };
+
+function trimRepositoryPath(path: string): string {
+  let trimmed = path;
+  for (;;) {
+    const next = trimmed.replace(/\/$/, '').replace(/\.git$/, '');
+    if (next === trimmed) {
+      return trimmed;
+    }
+    trimmed = next;
+  }
+}
+
+function canonicalRemote(host: string, port: string, path: string): string | null {
+  const trimmed = trimRepositoryPath(path.replace(/^\/+/, ''));
+  if (host === '' || host.startsWith('-') || trimmed === '') {
+    return null;
+  }
+  return `${host.toLowerCase()}${port === '' ? '' : `:${port}`}/${trimmed}`;
+}
+
+function canonicalLocal(path: string): string | null {
+  const trimmed = trimRepositoryPath(path);
+  return trimmed.startsWith('/') && trimmed.length > 1 ? `file:${trimmed}` : null;
+}
+
+/**
+ * Canonical form of a repository address, for equality only: `<host>[:port]/<path>`
+ * for https, ssh and `[user@]host:path`, or `file:<path>` for a `file://` URL
+ * or an absolute path. Anything else is null.
+ */
+export function normaliseRepositoryUrl(raw: string): string | null {
+  if (/[\s\0?#]/.test(raw)) {
+    return null;
+  }
+  if (raw.startsWith('/')) {
+    return canonicalLocal(raw);
+  }
+  if (raw.startsWith('file://')) {
+    return canonicalLocal(raw.slice('file://'.length));
+  }
+  const url = /^(https|ssh):\/\/(?:[^/@]*@)?(\[[^\]/]*\]|[^/:@[\]]*)(?::(\d*))?(\/.*)?$/.exec(raw);
+  if (url !== null) {
+    const [, scheme = '', host = '', port = '', path = ''] = url;
+    return canonicalRemote(host, port === DEFAULT_PORTS[scheme] ? '' : port, path);
+  }
+  // `host:path`; a second colon directly after the first is a remote helper (`ext::`).
+  const scp = /^(?:[^/@:]+@)?(\[[^\]/]*\]|[^/:@[\]]+):(?!:)(.*)$/.exec(raw);
+  if (scp === null || raw.includes('://')) {
+    return null;
+  }
+  const [, host = '', path = ''] = scp;
+  return canonicalRemote(host, '', path);
+}
+
+const ORIGIN_URL_KEY = 'remote.origin.url';
+
+const ORIGIN_URL_REFUSED: CloneConfigCheck = {
+  outcome: 'refused',
+  reason: 'clone-config-untrusted',
+  keys: [ORIGIN_URL_KEY],
+};
+
+/**
+ * Compare the clone's single `origin` URL with the expected repository. The
+ * URL values stay inside this function: no answer carries them.
+ */
+async function checkOriginUrl(
+  executor: CommandExecutorPort,
+  clonePath: string,
+  timeoutMs: number,
+  expectedRepository: string,
+): Promise<CloneConfigCheck> {
+  const run = await executor.run(
+    pinnedLocalGitArgv(clonePath, ['config', '-z', '--local', '--includes', '--get-all', ORIGIN_URL_KEY]),
+    { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
+  );
+  if (run.errorCode === 'max-buffer') {
+    return ORIGIN_URL_REFUSED;
+  }
+  if (run.exitCode === null || run.error !== undefined) {
+    return { outcome: 'unknown' };
+  }
+  // Exit 1: the key is not configured.
+  if (run.exitCode === 1) {
+    return ORIGIN_URL_REFUSED;
+  }
+  if (run.exitCode !== 0) {
+    return { outcome: 'unknown' };
+  }
+  const urls = run.stdout.replace(/\0$/, '').split('\0');
+  const expected = normaliseRepositoryUrl(expectedRepository);
+  return urls.length === 1 && expected !== null && normaliseRepositoryUrl(urls[0]!) === expected
+    ? { outcome: 'trusted' }
+    : ORIGIN_URL_REFUSED;
+}
+
 /**
  * Read the clone's own configuration (names only) and report whether any key
- * is untrusted. An overrun refuses; a failed or unanswered read is unknown.
+ * is untrusted. With an expected repository, also require the clone's `origin`
+ * URL to name it. An overrun refuses; a failed or unanswered read is unknown.
  */
 export async function checkCloneConfigTrusted(
   executor: CommandExecutorPort,
   clonePath: string,
   timeoutMs: number,
+  expectedRepository?: string,
 ): Promise<CloneConfigCheck> {
   try {
     const run = await executor.run(
@@ -153,9 +253,12 @@ export async function checkCloneConfigTrusted(
       return { outcome: 'unknown' };
     }
     const keys = findUntrustedCloneConfigKeys(run.stdout);
-    return keys.length > 0
-      ? { outcome: 'refused', reason: 'clone-config-untrusted', keys }
-      : { outcome: 'trusted' };
+    if (keys.length > 0) {
+      return { outcome: 'refused', reason: 'clone-config-untrusted', keys };
+    }
+    return expectedRepository === undefined
+      ? { outcome: 'trusted' }
+      : await checkOriginUrl(executor, clonePath, timeoutMs, expectedRepository);
   } catch {
     return { outcome: 'unknown' };
   }

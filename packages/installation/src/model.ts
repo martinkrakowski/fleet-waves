@@ -100,6 +100,7 @@ function deriveModelFromV2(installation: FleetInstallation): ModelOutcome {
       roles: host.roles,
       ...(host.ciRunnerSlots !== undefined ? { ciRunnerSlots: [...host.ciRunnerSlots] } : {}),
       ...(host.runner !== undefined ? { runner: deriveHostRunner(host.runner) } : {}),
+      ...(host.hostd !== undefined ? { hostd: host.hostd } : {}),
     };
   }
   const v2Shelf = installation.shelf !== undefined && 'provider' in installation.shelf

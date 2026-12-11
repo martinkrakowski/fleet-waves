@@ -210,7 +210,7 @@ export const PROTECTED_PATH_RULES: readonly LaneDiffProtectedRule[] = [
 ];
 
 /** The toolchain rules that never apply under a dependency or build-output tree. */
-const BUILD_EXEMPT_PATTERNS: ReadonlySet<string> = new Set([
+export const BUILD_EXEMPT_PATTERNS: ReadonlySet<string> = new Set([
   String.raw`vitest\.config\.*`,
   String.raw`vitest\.workspace\.*`,
   String.raw`vitest\.timeout\.ts`,
@@ -228,7 +228,22 @@ const BUILD_EXEMPT_PATTERNS: ReadonlySet<string> = new Set([
   String.raw`vite\.config\.*`,
 ]);
 
-type LaneDiffProtectedRuleKind = "dir" | "prefix" | "file";
+/** The dependency and build-output trees under which the toolchain rules do not apply. */
+export const BUILD_EXEMPT_TREES: readonly string[] = [
+  "node_modules",
+  "dist",
+  ".next",
+  ".nitro",
+  ".turbo",
+  ".output",
+  "coverage",
+];
+
+const BUILD_TREE_REGEX = new RegExp(
+  `(^|/)(${BUILD_EXEMPT_TREES.map((tree) => tree.replaceAll(".", "\\.")).join("|")})/`,
+);
+
+type LaneDiffProtectedRuleKind ="dir" | "prefix" | "file";
 
 function ruleKind(pattern: string): LaneDiffProtectedRuleKind {
   if (pattern.endsWith("/")) return "dir";
@@ -289,9 +304,7 @@ function isUnderNodeModules(path: string): boolean {
 
 /** True when some ancestor directory is a dependency or build-output tree. */
 function isUnderBuildTree(path: string): boolean {
-  return /(^|\/)(node_modules|dist|\.next|\.nitro|\.turbo|\.output|coverage)\//.test(
-    asciiLower(path),
-  );
+  return BUILD_TREE_REGEX.test(asciiLower(path));
 }
 
 /**

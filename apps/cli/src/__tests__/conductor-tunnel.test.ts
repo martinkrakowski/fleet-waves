@@ -220,6 +220,8 @@ function tunnelOf(options: {
     sshHost: options.sshHost,
     remotePort: options.remotePort,
     isPortListening: options.probe,
+    sshCandidates: ['/usr/bin/ssh'],
+    isExecutable: () => true,
     spawner: () => options.child,
     sleep: async () => undefined,
     ...(options.waitMs !== undefined ? { waitMs: options.waitMs } : {}),
@@ -271,6 +273,8 @@ describe('RunnerTunnelAdapter (KF-35)', () => {
     const tunnel = new RunnerTunnelAdapter({
       sshHost: 'lane-host',
       remotePort: 46000,
+      sshCandidates: ['/usr/bin/ssh'],
+      isExecutable: () => true,
       isPortListening: probeOf([false, true]),
       spawner: (argv) => {
         argvs.push([...argv]);
@@ -282,12 +286,14 @@ describe('RunnerTunnelAdapter (KF-35)', () => {
     expect(tunnel.owned).toBe(true);
     expect(argvs).toEqual([
       [
-        'ssh',
+        '/usr/bin/ssh',
         '-N',
         '-o',
         'ExitOnForwardFailure=yes',
         '-o',
         'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=15',
         '-o',
         'ServerAliveInterval=30',
         '-o',
@@ -744,6 +750,8 @@ function openingMember(
   const adapter = new RunnerTunnelAdapter({
     sshHost,
     remotePort,
+    sshCandidates: ['/usr/bin/ssh'],
+    isExecutable: () => true,
     isPortListening: async (port) => {
       probed.push(port);
       probes += 1;
@@ -780,12 +788,14 @@ describe('RunnerTunnelSetAdapter (G2)', () => {
     expect([...new Set(probed)].sort((a, b) => a - b)).toEqual([4167, 4267]);
     expect(argvs).toEqual([
       [
-        'ssh',
+        '/usr/bin/ssh',
         '-N',
         '-o',
         'ExitOnForwardFailure=yes',
         '-o',
         'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=15',
         '-o',
         'ServerAliveInterval=30',
         '-o',
@@ -796,12 +806,14 @@ describe('RunnerTunnelSetAdapter (G2)', () => {
         'alias-a',
       ],
       [
-        'ssh',
+        '/usr/bin/ssh',
         '-N',
         '-o',
         'ExitOnForwardFailure=yes',
         '-o',
         'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=15',
         '-o',
         'ServerAliveInterval=30',
         '-o',

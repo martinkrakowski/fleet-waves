@@ -412,11 +412,18 @@ async function readAttemptHeadSha(
   return deps.readGitHeadLocally(attempt.worktreePath);
 }
 
+/** Refuse a worktree path that git could not safely be given as a repository. */
+export function assertUsableWorktreePath(path: string): void {
+  if (path === '' || path.includes('\0') || path.startsWith('-')) {
+    throw new Error('Refusing to fetch from unusable worktree path');
+  }
+}
+
 /**
  * Fetch the verified branch head across from a worktree on another host and
  * push it to origin. An unsafe ssh host refuses before any git command runs.
  */
-async function fetchAndPushBranchFromSshHost(
+export async function fetchAndPushBranchFromSshHost(
   sshHost: string,
   worktreePath: () => string,
   branchRef: string,
@@ -429,7 +436,8 @@ async function fetchAndPushBranchFromSshHost(
   // The worktree path is read only after the host is accepted, so a changing
   // or throwing getter can never run ahead of the refusal.
   const path = worktreePath();
-  await runGitCommand(['fetch', `${sshHost}:${path}`, branchRef, '--force']);
+  assertUsableWorktreePath(path);
+  await runGitCommand(['fetch', '--force', '--', `${sshHost}:${path}`, branchRef]);
   await runGitCommand(pushArgs);
 }
 
@@ -471,7 +479,9 @@ async function seedOriginIfNeeded(input: {
   if (recordedResolved && process.env.FLEET_FORGE_PUSH_ORIGIN === '1') {
     // A recorded local host: the worktree lives on this machine, so the
     // orchestrator fetches from the worktree path itself.
-    await runGitCommand(['fetch', worktreePath(), branchRef, '--force']);
+    const localPath = worktreePath();
+    assertUsableWorktreePath(localPath);
+    await runGitCommand(['fetch', '--force', '--', localPath, branchRef]);
     await runGitCommand(pushArgs);
     return;
   }

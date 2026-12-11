@@ -46,6 +46,57 @@ describe('runSpawnOutcome spawn errno', () => {
   });
 });
 
+describe('runSpawnOutcome stdio held open', () => {
+  it('settles within the drain deadline when a descendant in its own session holds stdio open', async () => {
+    // The child prints the descendant's pid, so the test knows the descendant
+    // existed before the timeout and can remove it afterwards.
+    const script = [
+      "const holder = require('node:child_process').spawn('sleep', ['20'], { detached: true, stdio: 'inherit' });",
+      'holder.unref();',
+      'process.stdout.write(String(holder.pid));',
+      'setInterval(() => {}, 1000);',
+    ].join('');
+    const startedAt = Date.now();
+
+    const outcome = await runSpawnOutcome(process.execPath, ['-e', script], {
+      timeoutMs: 1_000,
+      killGraceMs: 100,
+    });
+    const elapsed = Date.now() - startedAt;
+    const holderPid = Number(outcome.stdout);
+    if (Number.isInteger(holderPid) && holderPid > 0) {
+      try {
+        process.kill(holderPid, 'SIGKILL');
+      } catch {
+        // The descendant already exited.
+      }
+    }
+
+    expect(holderPid).toBeGreaterThan(0);
+    expect(outcome.exitCode).toBeNull();
+    expect(outcome.error).toContain('timeout');
+    expect(elapsed).toBeLessThan(5_000);
+  });
+});
+
+describe('runSpawnOutcome NUL refusal', () => {
+  it('refuses a NUL byte in command, args, cwd, or env with spawn-error', async () => {
+    const outcomes = await Promise.all([
+      runSpawnOutcome('/bin/\0true', []),
+      runSpawnOutcome('/bin/true', ['a\0b']),
+      runSpawnOutcome('/bin/true', [], { cwd: '/tmp\0' }),
+      runSpawnOutcome('/bin/true', [], { env: { 'NAME\0': 'value' } }),
+      runSpawnOutcome('/bin/true', [], { env: { NAME: 'val\0ue' } }),
+    ]);
+
+    for (const outcome of outcomes) {
+      expect(outcome.exitCode).toBeNull();
+      expect(outcome.errorCode).toBe('spawn-error');
+      expect(outcome.error).toContain('NUL byte');
+    }
+  });
+});
+
 describe('defaultSpawn', () => {
   it('forwards the review budget, output cap and kill grace to runSpawnOutcome', async () => {
     const received: SpawnRunOptions[] = [];

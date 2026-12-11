@@ -10,6 +10,7 @@
  * reservation in the journal authorizes later dispatch.
  */
 
+import { decideHostPlacement, type HostPlacementCandidate } from '../../domain/host-placement.js';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 
 import type { AttemptStateValue } from '../../domain/value-objects/AttemptState.vo.js';
@@ -328,7 +329,25 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
     // H9a2: the worktree path is allocated from the attempt id's digest, so
     // no caller text ever reaches a path. The chosen host's root is prepended
     // inside the lock, after the host is selected.
-    const worktreeDigest = (deps.computeDigest ?? simpleDeterministicHexDigest)(request.attemptId).slice(0, 32);
+    const digestOf = (attemptId: string): string =>
+      (deps.computeDigest ?? simpleDeterministicHexDigest)(attemptId).slice(0, 32);
+    const worktreeDigest = digestOf(request.attemptId);
+
+    /**
+     * The host of the newest first reservation (released ones included) on an
+     * available host. A first reservation's path ends in its own attempt's
+     * digest; a fix round reuses the first attempt's path, so it never matches.
+     */
+    const cursorFrom = (records: readonly CapacityReservationRecord[]): string | undefined => {
+      for (let index = records.length - 1; index >= 0; index -= 1) {
+        const record = records[index];
+        const host = available.find((candidate) => candidate.name === record.hostName);
+        if (host !== undefined && record.worktreePath?.endsWith(`/${digestOf(record.attemptId)}`)) {
+          return host.name;
+        }
+      }
+      return undefined;
+    };
 
     type ChosenHost = {
       hostName: string;
@@ -341,17 +360,17 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
 
     /**
      * The in-lock selection (H9a2, AB-TP3B): count held reservations per host
-     * name, keep the `available` candidates with a free slot, and pick the
-     * lowest `rank` first (equal rank: most free slots; equal rank and free
-     * slots: lowest name). No candidate with a free slot is `no-capacity`.
-     * The busy-worktree check below reads `chosen` for the (host name, path)
-     * pair, so it always arbitrates the host this claim would actually land
-     * on.
+     * name and let `decideHostPlacement` give the turn to the next lowest-rank
+     * `available` candidate with a free slot, in declared order. No candidate
+     * with a free slot is `no-capacity`. The busy-worktree check below reads
+     * `chosen` for the (host name, path) pair, so it always arbitrates the
+     * host this claim would actually land on.
      */
     const selectRecord =
       candidatesGiven && claim === null
         ? async (
             held: readonly CapacityReservationRecord[],
+            allReservations?: readonly CapacityReservationRecord[],
           ): Promise<SelectRecordUnderLockVerdict> => {
             const heldPerHostName = new Map<string, number>();
             for (const reservation of held) {
@@ -359,25 +378,28 @@ export class ReserveExecutionCapacityUseCase implements ReserveExecutionCapacity
               const key = reservation.hostName ?? reservation.hostId;
               heldPerHostName.set(key, (heldPerHostName.get(key) ?? 0) + 1);
             }
-            let best: (typeof available)[number] | null = null;
-            let bestFreeSlots = 0;
-            for (const candidate of available) {
-              const freeSlots = candidate.maxLanes - (heldPerHostName.get(candidate.name) ?? 0);
-              if (freeSlots <= 0) continue;
-              if (
-                best === null ||
-                candidate.rank < best.rank ||
-                (candidate.rank === best.rank && freeSlots > bestFreeSlots) ||
-                (candidate.rank === best.rank &&
-                  freeSlots === bestFreeSlots &&
-                  candidate.name < best.name)
-              ) {
-                best = candidate;
-                bestFreeSlots = freeSlots;
-              }
-            }
-            if (best === null) {
+            const placementHosts: HostPlacementCandidate[] = available.map((candidate) => ({
+              hostId: candidate.name,
+              maxSlots: candidate.maxLanes,
+              // An over-held host reads as full, not as invalid input.
+              usedSlots: Math.min(heldPerHostName.get(candidate.name) ?? 0, candidate.maxLanes),
+              schedulable: true,
+              rank: candidate.rank,
+            }));
+            const cursor = cursorFrom(allReservations ?? held);
+            const decision = decideHostPlacement(placementHosts, {
+              runId: request.attemptId,
+              ...(cursor !== undefined ? { cursor } : {}),
+            });
+            if (decision.outcome === 'parked') {
               return { outcome: 'no-capacity' };
+            }
+            if (decision.outcome === 'refused') {
+              return { outcome: 'refused', reason: decision.reason };
+            }
+            const best = available.find((candidate) => candidate.name === decision.hostId);
+            if (best === undefined) {
+              return { outcome: 'refused', reason: 'placement:unknown-host' };
             }
             const worktreePath = `${best.worktreeRoot.replace(/\/+$/, '')}/${worktreeDigest}`;
             const hostFields: ChosenHost = {

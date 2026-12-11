@@ -8,12 +8,12 @@ import { main, parseArgs } from '../bin.js';
 import { createAuditLog, type AuditSink } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createHostProbeHandler } from '../handlers/host-probe.js';
-import { runSession, type VerbHandler } from '../session.js';
+import { runSession, type VerbHandler, type VerbHandlerOutcome } from '../session.js';
 
 const AGENT = '0.1.0';
 const CONFIG_OK: ConfigLoadResult = {
   ok: true,
-  config: { worktreeRoots: ['/srv/wt'], auditLogPath: '/state/audit.jsonl' },
+  config: { worktreeRoots: ['/srv/wt'], auditLogPath: '/state/audit.jsonl', gateStateDir: '/state/gate-jobs' },
 };
 const TMP_ROOT = '/tmp/opencode';
 
@@ -31,7 +31,17 @@ function harness(options: HarnessOptions = {}) {
   const config = options.config ?? CONFIG_OK;
   const handlers =
     options.handlers ??
-    new Map<string, VerbHandler>([['host.probe', createHostProbeHandler({ agentVersion: AGENT, config })]]);
+    new Map<string, VerbHandler>([
+      [
+        'host.probe',
+        {
+          handle: async (args: unknown): Promise<VerbHandlerOutcome> => ({
+            ok: true,
+            result: createHostProbeHandler({ agentVersion: AGENT, config }).handle(args),
+          }),
+        },
+      ],
+    ]);
   const audit = options.audit ?? {
     append: async (line: string) => {
       auditLines.push(line);
@@ -92,7 +102,7 @@ function blockingHandler(): { handler: VerbHandler; calls: Array<(value: JsonObj
     handle: () =>
       new Promise<JsonObject>((resolve) => {
         calls.push(resolve);
-      }),
+      }).then((result): VerbHandlerOutcome => ({ ok: true, result })),
   };
   return { handler, calls };
 }
@@ -159,7 +169,7 @@ describe('hostd stdio session', () => {
     const handlers = new Map<string, VerbHandler>([
       [
         'worktree.inspect',
-        { handle: () => ({ head: 'abc123', status: { bytes: 0, b64: '' }, exists: [true] }) },
+        { handle: () => ({ ok: true, result: { head: 'abc123', status: { bytes: 0, b64: '' }, exists: [true] } as JsonObject }) },
       ],
     ]);
     const local = harness({ handlers });
@@ -396,7 +406,7 @@ describe('hostd stdio session', () => {
 
   it('a handler failure returns internal error without corrupting stdout', async () => {
     const handlers = new Map<string, VerbHandler>([
-      ['host.probe', { handle: () => ({ broken: 1n as unknown as number }) }],
+      ['host.probe', { handle: () => ({ ok: true, result: { broken: 1n as unknown as number } }) }],
     ]);
     const h = harness({ handlers });
     h.send(request('bad'));
@@ -408,6 +418,42 @@ describe('hostd stdio session', () => {
       expect(chunk.endsWith('\n')).toBe(true);
       expect(() => JSON.parse(chunk)).not.toThrow();
     }
+  });
+
+  it('a typed handler error outcome is answered with its code and audited as that outcome', async () => {
+    const codes: Array<VerbHandlerOutcome & { ok: false }> = [
+      { ok: false, code: 'path-refused' },
+      { ok: false, code: 'invalid-args' },
+      { ok: false, code: 'internal' },
+    ];
+    for (const outcome of codes) {
+      const handlers = new Map<string, VerbHandler>([['worktree.inspect', { handle: () => outcome }]]);
+      const h = harness({ handlers });
+      h.send(request('r1', 'worktree.inspect', { worktree: '/srv/wt/a', existsPaths: [] }));
+      await h.until(() => h.responsesFor('r1').length === 1);
+      expect(h.responsesFor('r1')[0]).toEqual({ v: 1, id: 'r1', ok: false, error: { code: outcome.code } });
+      expect(h.auditLines).toHaveLength(1);
+      expect(JSON.parse(h.auditLines[0])).toMatchObject({ id: 'r1', verb: 'worktree.inspect', outcome: outcome.code });
+      h.input.end();
+      expect(await h.done).toBe(0);
+    }
+  });
+
+  it('a handler error outcome leaves the session usable for a later success', async () => {
+    let refuse = true;
+    const handlers = new Map<string, VerbHandler>([
+      ['worktree.inspect', { handle: async () => (refuse ? { ok: false, code: 'path-refused' as const } : { ok: true, result: { head: 'abc', status: { bytes: 0, b64: '' }, exists: [] } }) }],
+    ]);
+    const h = harness({ handlers });
+    h.send(request('r1', 'worktree.inspect', { worktree: '/srv/wt/a', existsPaths: [] }));
+    await h.until(() => h.responsesFor('r1').length === 1);
+    expect(h.responsesFor('r1')[0]).toMatchObject({ ok: false, error: { code: 'path-refused' } });
+    refuse = false;
+    h.send(request('r2', 'worktree.inspect', { worktree: '/srv/wt/a', existsPaths: [] }));
+    await h.until(() => h.responsesFor('r2').length === 1);
+    expect(h.responsesFor('r2')[0]).toMatchObject({ ok: true });
+    h.input.end();
+    expect(await h.done).toBe(0);
   });
 
   it('exits 2 on unknown or missing cli arguments and writes nothing to stdout', async () => {
