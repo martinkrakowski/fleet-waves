@@ -153,8 +153,8 @@ const VALID_RECORDS: Record<string, () => unknown[]> = {
   'lane-runs.json': () => [laneRunRecord(RUN_0), laneRunRecord(RUN_1)],
   'run-journal.json': () => [runJournalEntry('01JB0000000000000000000001'), runJournalEntry('01JB0000000000000000000002')],
   'journal.json': () => [
-    { id: 'je-1', attemptId: 'a' },
-    { id: 'je-2', attemptId: 'a' },
+    { id: 'je-1', attemptId: 'a', action: 'dispatch' },
+    { id: 'je-2', attemptId: 'a', action: 'dispatch' },
   ],
   'reservations.json': () => [
     reservationRecord('rs-1', 'a'),
@@ -497,6 +497,7 @@ describe('fast-check round-trips stamp schemaVersion 1', () => {
   const journalEntryArb = fc.record({
     id: fc.stringMatching(/^je-[a-z0-9-]+$/),
     attemptId: fc.constant('a'),
+    action: fc.constant('dispatch'),
   });
 
   it('LaneRunJournalAdapter', async () => {

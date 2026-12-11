@@ -360,7 +360,7 @@ describe('fleet-v2 state', () => {
     );
     await fs.writeFile(
       path.join(dir, 'journal.json'),
-      JSON.stringify([stampIf({ id: 'je-1', attemptId: 'a' }), stampIf({ id: 'je-2', attemptId: 'a' })]),
+      JSON.stringify([stampIf({ id: 'je-1', attemptId: 'a', action: 'dispatch' }), stampIf({ id: 'je-2', attemptId: 'a', action: 'dispatch' })]),
     );
     await fs.writeFile(
       path.join(dir, 'reservations.json'),
