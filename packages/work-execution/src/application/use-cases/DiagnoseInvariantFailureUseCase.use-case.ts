@@ -734,65 +734,15 @@ export function presentDoctorFindings(rows: unknown, nowIso: unknown): Presented
     if (!Array.isArray(rows) || Number.isNaN(nowMs)) {
       return { outcome: 'unreadable' };
     }
-    interface Parsed {
-      readonly row: Record<string, unknown>;
-      readonly invariantId: string;
-      readonly recordedAtIso: string;
-      readonly atMs: number;
-      readonly pending: boolean;
-      readonly digest: unknown;
+    const parsed = parseFindingRows(rows);
+    if (parsed === null) {
+      return { outcome: 'unreadable' };
     }
-    const parsed: Parsed[] = [];
-    for (let index = 0; index < rows.length; index += 1) {
-      if (!Object.hasOwn(rows, index)) {
-        return { outcome: 'unreadable' };
-      }
-      const row: unknown = rows[index];
-      if (!isRecord(row)) {
-        return { outcome: 'unreadable' };
-      }
-      const { invariantId, recordedAtIso } = row;
-      const atMs = typeof recordedAtIso === 'string' ? Date.parse(recordedAtIso) : Number.NaN;
-      if (typeof invariantId !== 'string' || invariantId.length === 0 || typeof recordedAtIso !== 'string' || Number.isNaN(atMs)) {
-        return { outcome: 'unreadable' };
-      }
-      parsed.push({ row, invariantId, recordedAtIso, atMs, pending: row.reasonCode === 'diagnosis-pending', digest: row.evidenceDigest });
-    }
-    const consumed = new Set<Parsed>();
-    const completions = parsed.filter((entry) => !entry.pending).sort((a, b) => a.atMs - b.atMs);
-    for (const completion of completions) {
-      let best: Parsed | undefined;
-      for (const claim of parsed) {
-        if (
-          claim.pending &&
-          !consumed.has(claim) &&
-          claim.invariantId === completion.invariantId &&
-          typeof claim.digest === 'string' &&
-          claim.digest === completion.digest &&
-          claim.atMs <= completion.atMs &&
-          (best === undefined || claim.atMs >= best.atMs)
-        ) {
-          best = claim;
-        }
-      }
-      if (best !== undefined) {
-        consumed.add(best);
-      }
-    }
+    const consumed = consumeAnsweredClaims(parsed);
     const items: { readonly at: number; readonly item: DoctorFindingsItem }[] = [];
     for (const entry of parsed) {
-      if (consumed.has(entry)) {
-        continue;
-      }
-      if (entry.pending) {
-        const kind = nowMs - entry.atMs >= PENDING_CLAIM_LEASE_MS ? 'not-completed' : 'in-progress';
-        items.push({ at: entry.atMs, item: { kind, invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso } });
-      } else {
-        const { category, action, confidence, escalated, reasonCode } = entry.row;
-        items.push({
-          at: entry.atMs,
-          item: { kind: 'finding', invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso, category, action, confidence, escalated, reasonCode },
-        });
+      if (!consumed.has(entry)) {
+        items.push({ at: entry.atMs, item: itemOf(entry, nowMs) });
       }
     }
     items.sort((a, b) => b.at - a.at);
@@ -800,4 +750,65 @@ export function presentDoctorFindings(rows: unknown, nowIso: unknown): Presented
   } catch {
     return { outcome: 'unreadable' };
   }
+}
+
+interface ParsedFindingRow {
+  readonly row: Record<string, unknown>;
+  readonly invariantId: string;
+  readonly recordedAtIso: string;
+  readonly atMs: number;
+  readonly pending: boolean;
+  readonly digest: unknown;
+}
+
+/** Every row classified, or null when any row is a hole, not an object, or lacks a usable id or time. */
+function parseFindingRows(rows: readonly unknown[]): ParsedFindingRow[] | null {
+  const parsed: ParsedFindingRow[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row: unknown = Object.hasOwn(rows, index) ? rows[index] : undefined;
+    if (!isRecord(row)) {
+      return null;
+    }
+    const { invariantId, recordedAtIso } = row;
+    const atMs = typeof recordedAtIso === 'string' ? Date.parse(recordedAtIso) : Number.NaN;
+    if (typeof invariantId !== 'string' || invariantId.length === 0 || typeof recordedAtIso !== 'string' || Number.isNaN(atMs)) {
+      return null;
+    }
+    parsed.push({ row, invariantId, recordedAtIso, atMs, pending: row.reasonCode === 'diagnosis-pending', digest: row.evidenceDigest });
+  }
+  return parsed;
+}
+
+/** True when this pending claim could have been answered by that completion. */
+function answers(claim: ParsedFindingRow, completion: ParsedFindingRow): boolean {
+  return (
+    claim.invariantId === completion.invariantId &&
+    typeof claim.digest === 'string' &&
+    claim.digest === completion.digest &&
+    claim.atMs <= completion.atMs
+  );
+}
+
+/** One to one: each completion, oldest first, consumes the latest unconsumed claim that could have answered it. */
+function consumeAnsweredClaims(parsed: readonly ParsedFindingRow[]): Set<ParsedFindingRow> {
+  const consumed = new Set<ParsedFindingRow>();
+  const claims = parsed.filter((entry) => entry.pending);
+  const completions = parsed.filter((entry) => !entry.pending).sort((a, b) => a.atMs - b.atMs);
+  for (const completion of completions) {
+    const candidates = claims.filter((claim) => !consumed.has(claim) && answers(claim, completion));
+    const best = candidates.reduce<ParsedFindingRow | undefined>((latest, claim) => (latest === undefined || claim.atMs >= latest.atMs ? claim : latest), undefined);
+    if (best !== undefined) {
+      consumed.add(best);
+    }
+  }
+  return consumed;
+}
+
+function itemOf(entry: ParsedFindingRow, nowMs: number): DoctorFindingsItem {
+  if (entry.pending) {
+    const kind = nowMs - entry.atMs >= PENDING_CLAIM_LEASE_MS ? 'not-completed' : 'in-progress';
+    return { kind, invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso };
+  }
+  const { category, action, confidence, escalated, reasonCode } = entry.row;
+  return { kind: 'finding', invariantId: entry.invariantId, recordedAtIso: entry.recordedAtIso, category, action, confidence, escalated, reasonCode };
 }
