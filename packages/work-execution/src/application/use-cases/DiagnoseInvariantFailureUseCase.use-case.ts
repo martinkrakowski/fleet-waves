@@ -51,7 +51,7 @@ const NORMAL_TIMEOUT_MS = 30_000;
 const PENDING_CLAIM_LEASE_MS = 2 * NORMAL_TIMEOUT_MS;
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
-const REQUEST_LIMITS = { maxDepth: 5, maxKeys: 16, maxArrayLength: 16, maxNodes: 1024, maxStringLength: 16_384 } as const;
+const REQUEST_LIMITS = { maxDepth: 5, maxKeys: INVARIANT_IDS.length, maxArrayLength: INVARIANT_IDS.length, maxNodes: 1024, maxStringLength: 16_384 } as const;
 const NO_DETECTOR: IsProxy = () => false;
 const ATTENTION_OK: readonly string[] = ['raised', 'refreshed', 'reopened'];
 

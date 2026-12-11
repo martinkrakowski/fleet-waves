@@ -509,7 +509,6 @@ async function defaultBranchCiReading(options: SentinelCliOptions, timeoutMs: nu
   try {
     const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
     // A missing (`absent`) or invalid installation is an unconfigured forge: unavailable, never inspected.
-    // A missing (`absent`) or invalid installation is an unconfigured forge: unavailable, never inspected.
     if (loaded.status !== 'loaded') return UNAVAILABLE_PROBE;
     const installation = loaded.installation as { forge?: unknown; policy?: unknown };
     const mode = ownData(installation.forge, 'mode');
@@ -971,19 +970,12 @@ function coFailureExcerpts(results: RunInvariantChecksResult['results']): Readon
 }
 
 /**
- * The doctor's request validator snapshots the request under a sixteen-entry bound on arrays and
- * records, one fewer than the invariant count, so a full pass no longer fits once INV17 exists.
- * The diagnosis reads only the failed and unknown checks, so send those — failures first, then
- * unknowns, capped at that bound — and keep the per-id maps only for the ids actually sent.
+ * The diagnosis reads only the failed and unknown checks, so send those, failures first. The request
+ * validator bounds results by the invariant count, so every failing or unknown check is carried.
  */
-const DOCTOR_REQUEST_RESULT_LIMIT = 16;
-
 function doctorableResults(results: RunInvariantChecksResult['results']): NonNullable<RunInvariantChecksResult['results']> {
   const all = results ?? [];
-  return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')].slice(
-    0,
-    DOCTOR_REQUEST_RESULT_LIMIT,
-  );
+  return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')];
 }
 
 async function runDoctor(

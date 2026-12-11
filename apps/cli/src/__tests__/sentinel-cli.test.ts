@@ -893,11 +893,25 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     });
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
-    // The doctor request carries the failed and unknown checks (failures first), not the passes: the
-    // request validator's sixteen-entry bound no longer fits a full pass once INV17 exists.
+    // The doctor request carries the failed and unknown checks (failures first), not the passes.
     expect(seen[0].results.map((r) => r.id)).toEqual(['INV15', 'INV16']);
     expect(seen[0].results.find((r) => r.id === 'INV15')).toMatchObject({ verdict: 'fail', evidence: ['code=INV15'] });
     expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
+  });
+
+  it('a pass with every check failing sends all seventeen results, INV17 last, to the doctor request', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const every = Object.fromEntries(IDS.map((id) => [id, 'fail'])) as Record<string, 'fail'>;
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun(every),
+      doctor: doctorStub(seen),
+      env: {},
+    });
+    expect(code).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    expect(seen[0].results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
   });
 });
 
