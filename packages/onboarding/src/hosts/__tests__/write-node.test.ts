@@ -41,11 +41,27 @@ const renameDouble = vi.hoisted(() => ({ fail: false }));
 const readOpens = vi.hoisted(
   () => [] as { path: string; synced: boolean }[],
 );
+/** When on, opening a directory with flag "r" fails with EACCES. */
+const directoryOpenDouble = vi.hoisted(() => ({
+  fail: false,
+  refused: [] as string[],
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>) => {
+      if (
+        directoryOpenDouble.fail &&
+        args[1] === "r" &&
+        (await actual.stat(args[0])).isDirectory()
+      ) {
+        directoryOpenDouble.refused.push(String(args[0]));
+        throw Object.assign(
+          new Error("directory open blocked by the test double"),
+          { code: "EACCES" },
+        );
+      }
       const handle = await actual.open(...args);
       if (args[1] === "r") {
         const record = { path: String(args[0]), synced: false };
@@ -661,6 +677,29 @@ describe("writeInstallation acceptance and model check", () => {
       expect(readOpens).toContainEqual({ path: dirname(file), synced: true });
       await expect(readdir(dir)).resolves.toEqual(["fleet.json"]);
     } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small write.
+  it("reports the write as done when the parent directory cannot be synced", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      directoryOpenDouble.refused.length = 0;
+      directoryOpenDouble.fail = true;
+      const result = await writeInstallation({
+        file,
+        candidate: candidateFile(),
+        expectedHash: "absent",
+      });
+      expect(directoryOpenDouble.refused).toEqual([dirname(file)]);
+      expect(result.status).toBe("written");
+      const written = await readFile(file, "utf8");
+      expect(result).toMatchObject({ hash: sha256Of(written) });
+      await expect(readdir(dir)).resolves.toEqual(["fleet.json"]);
+    } finally {
+      directoryOpenDouble.fail = false;
       await remove(dir);
     }
   });

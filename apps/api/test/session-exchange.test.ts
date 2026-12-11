@@ -973,6 +973,17 @@ describe("T3b session exchange", () => {
     expect(stderr()).not.toContain(codeOnDisk());
   });
 
+  it("accepts a web login code at exactly its time limit", async () => {
+    configuredApi();
+    captureStderr();
+    const start = 1_000_000;
+    advanceClockTo(start);
+    const code = issueWebLoginCode(tempDir)!;
+
+    advanceClockTo(start + WEB_LOGIN_CODE_TTL_MS);
+    expect((await login(code)).status).toBe(200);
+  });
+
   it("throttles POST /sessions/login with 429 after consecutive failed attempts", async () => {
     configuredApi();
     const start = 1_000_000;
