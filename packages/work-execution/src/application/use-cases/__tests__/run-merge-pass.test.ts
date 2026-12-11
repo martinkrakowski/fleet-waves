@@ -1510,3 +1510,144 @@ describe('RunMergePassUseCase killall halt and train-pause guards (KA3-1)', () =
     expect(result.entries[0].reasonCode).toBe('halted');
   });
 });
+
+describe('RunMergePassUseCase run-owned entries', () => {
+  const RUN_ID = 'run-01JB0000000000000000000000';
+  const conduct = (state: string) =>
+    ({ kind: 'conduct', runId: RUN_ID, state }) as unknown as LaneRunJournalEntryRecord;
+
+  function setup(
+    forge: ReadForgeMergeResult,
+    listForRun: unknown,
+    entryOverrides: Partial<MergeQueueEntryRecord> = {},
+    extras: { halt?: Pick<ConductorHaltPort, 'read'>; nowIso?: () => string } = {},
+  ) {
+    const writer = queueWriterSpy();
+    const notifier = notifierSpy();
+    const made = makeUseCase(
+      [makeEntry({ runId: RUN_ID, ...entryOverrides })],
+      forge,
+      {},
+      extras.halt ?? haltFake,
+      {
+        queueWriter: writer.adapter,
+        notifier: notifier.adapter as unknown as Pick<MergeNotificationPort, 'notifyMergeEvent'>,
+        ...(extras.nowIso === undefined ? {} : { nowIso: extras.nowIso }),
+      } as never,
+    );
+    (made.deps.journal as unknown as { listForRun: unknown }).listForRun = listForRun;
+    return { ...made, writer, notifier };
+  }
+
+  it('skips entry with run-stopped when the lane run is stopped', async () => {
+    const f = setup(greenForge, async () => [conduct('working'), conduct('stopped')]);
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'run-stopped' });
+    expect(f.writer.calls).toBe(0);
+    expect(f.notifier.calls).toBe(0);
+    expect(await journalOf(f.deps.journal)).toHaveLength(0);
+  });
+
+  it("drops a closed pull request's entry even when its run is stopped", async () => {
+    const f = setup(
+      { ...greenForge, prState: 'closed' } as ReadForgeMergeResult,
+      async () => [conduct('stopped')],
+    );
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0].reasonCode).toBe('would-drop');
+  });
+
+  it('notes an already merged pull request even when its run is stopped', async () => {
+    const f = setup(
+      { ...greenForge, prState: 'merged' } as ReadForgeMergeResult,
+      async () => [conduct('stopped')],
+    );
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0].reasonCode).toBe('would-already-merged');
+  });
+
+  it('keeps acting on an entry whose run is merging', async () => {
+    const f = setup(greenForge, async () => [conduct('merging')]);
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0].reasonCode).toBe('would-merge');
+  });
+
+  it('never reads a run state for an entry without a run', async () => {
+    let reads = 0;
+    const f = setup(greenForge, async () => {
+      reads += 1;
+      return [conduct('stopped')];
+    }, { runId: null });
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0].reasonCode).toBe('would-merge');
+    expect(reads).toBe(0);
+  });
+
+  it('returns run-state-unknown when journal.listForRun is missing for a run-owned entry', async () => {
+    const f = setup(greenForge, undefined);
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'run-state-unknown' });
+    expect(f.deps.forgeRead.calls).toBe(0);
+  });
+
+  it('returns run-state-unknown when journal.listForRun throws', async () => {
+    const f = setup(greenForge, async () => {
+      throw new Error('journal down');
+    });
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'run-state-unknown' });
+    expect(f.writer.calls).toBe(0);
+  });
+
+  it.each([
+    ['null', () => null],
+    ['a non-array', () => ({ length: 0 })],
+    ['a Proxy array', () => new Proxy([], {})],
+    ['a Proxy element', () => [new Proxy({}, {})]],
+    ['a null element', () => [null]],
+    ['a throwing getter', () => [{ get kind(): never { throw new Error('boom'); } }]],
+  ])('returns run-state-unknown on hostile listForRun output (%s)', async (_label, output) => {
+    const f = setup(greenForge, async () => output());
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'run-state-unknown' });
+    expect(f.deps.forgeRead.calls).toBe(0);
+    expect(f.writer.calls).toBe(0);
+  });
+
+  it('never acts on an entry whose runId is malformed and reads no run state', async () => {
+    let reads = 0;
+    const f = setup(greenForge, async () => {
+      reads += 1;
+      return [];
+    }, { runId: 'not-a-run' as unknown as string });
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.entries.every((e) => e.decision === 'no-action')).toBe(true);
+    expect(f.deps.forgeRead.calls).toBe(0);
+    expect(reads).toBe(0);
+  });
+
+  it('returns budget-exhausted when deadline is reached before reading run state', async () => {
+    let late = false;
+    let reads = 0;
+    const f = setup(
+      greenForge,
+      async () => {
+        reads += 1;
+        return [];
+      },
+      {},
+      {
+        halt: {
+          async read() {
+            late = true;
+            return haltClear;
+          },
+        },
+        nowIso: () => (late ? '2026-11-01T12:09:59.000Z' : NOW),
+      },
+    );
+    const result = await f.useCase.runMergePass(f.request);
+    expect(result.outcome).toBe('budget-exhausted');
+    expect(reads).toBe(0);
+  });
+});

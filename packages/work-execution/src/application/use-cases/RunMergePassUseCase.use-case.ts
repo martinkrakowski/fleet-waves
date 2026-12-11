@@ -74,8 +74,10 @@ import {
 import { buildMergeKey, head12Of, type MergeKeyAction } from '../../domain/lane-run-keys.js';
 import {
   LANE_RUN_JOURNAL_ENTRY_VERSION,
+  laneRunJournalState,
   type LaneRunJournalEntryRecord,
 } from '../../domain/lane-run-journal.js';
+import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 
 export interface RunMergePassDependencies {
   readonly queue: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
@@ -88,7 +90,8 @@ export interface RunMergePassDependencies {
   readonly notifier?: MergeNotificationPort;
   readonly forgeRead: ForgeMergeReadPort;
   readonly verification: MergeVerificationPort;
-  readonly journal: Pick<LaneRunJournalPort, 'append' | 'listForKey' | 'listForKeyPrefix'>;
+  readonly journal: Pick<LaneRunJournalPort, 'append' | 'listForKey' | 'listForKeyPrefix'> &
+    Partial<Pick<LaneRunJournalPort, 'listForRun'>>;
   readonly halt: Pick<ConductorHaltPort, 'read'>;
   /** KA3-1: the killall halt marker; absent reads as not halted. */
   readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
@@ -442,6 +445,11 @@ function observedBaseFact(read: ReadForgeMergeResult): { readonly observedBaseBr
   return { observedBaseBranch: read.baseRef };
 }
 
+/** The only decisions a stopped run's entry may still take: leave the queue, or note it already merged. */
+function leavesQueueOnly(decision: MergeStepDecision): boolean {
+  return decision.kind === 'drop' || (decision.kind === 'wait' && decision.reason === 'already-merged');
+}
+
 export class RunMergePassUseCase implements RunMergePassPort {
   constructor(private readonly deps: RunMergePassDependencies) {}
 
@@ -592,9 +600,18 @@ export class RunMergePassUseCase implements RunMergePassPort {
     halted: boolean,
     repoRecords: readonly MergeQueueEntryRecord[],
   ): Promise<MergePassEntryReport> {
+    // A run-owned entry is read against its run: an unreadable state refuses, and a stopped
+    // run only lets the entry leave the queue (a closed pull request, an already merged one).
+    const runState = entry.runId === null ? 'other' : await this.readRunState(request, entry.runId);
+    if (runState === 'unknown') {
+      return this.report(entry, 'no-action', 'run-state-unknown', null);
+    }
     const facts = await this.gatherFacts(request, entry, head, halted, repoRecords);
     let current = entry;
     let decision = decideMergeStep(current, facts, request.policy, this.deps.nowIso());
+    if (runState === 'stopped' && !leavesQueueOnly(decision)) {
+      return this.report(entry, 'no-action', 'run-stopped', null);
+    }
 
     // The decider's `enter` is the only proof the contexts are green. The
     // verification audit is written to the entry (plan §3.6) and the decider
@@ -680,6 +697,37 @@ export class RunMergePassUseCase implements RunMergePassPort {
       }
     }
     return this.actOnDecision(request, current, decision, facts);
+  }
+
+  /**
+   * The state of a run-owned entry's run: `stopped`, `other`, or `unknown` when the run id,
+   * the journal port or its answer cannot be read safely. Total apart from the budget guard.
+   */
+  private async readRunState(
+    request: RunMergePassRequest,
+    runId: string,
+  ): Promise<'stopped' | 'other' | 'unknown'> {
+    const listForRun = this.deps.journal.listForRun;
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId) || typeof listForRun !== 'function') {
+      return 'unknown';
+    }
+    this.ensureBudget(request); // D-DT9: guard before the journal read
+    try {
+      const raw: unknown = await listForRun.call(this.deps.journal, runId);
+      if (
+        !Array.isArray(raw) ||
+        this.deps.isProxy(raw) ||
+        raw.length > MAX_QUEUE_RECORDS ||
+        raw.some((el: unknown) => typeof el !== 'object' || el === null || this.deps.isProxy(el))
+      ) {
+        return 'unknown';
+      }
+      return laneRunJournalState(raw as readonly LaneRunJournalEntryRecord[], runId) === 'stopped'
+        ? 'stopped'
+        : 'other';
+    } catch {
+      return 'unknown';
+    }
   }
 
   /** The shadow action this decision journals now, if any (its own open intent is completed, not closed). */
