@@ -5,7 +5,7 @@
  * refused.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   HOST_NAME_SECRET_REFUSAL,
@@ -506,6 +506,53 @@ describe('applyHostDraft', () => {
         'hosts.here: already in the installation file; editing is a separate mode',
       ]);
     }
+  });
+
+  describe('hostd on edit', () => {
+    const sshHost = {
+      transport: 'ssh',
+      sshAlias: 'lanehost',
+      worktreeRoot: '/srv/w',
+      roles: ['lane-runner'],
+    };
+    const fileWith = (host: object) => ({
+      schemaVersion: 2,
+      hosts: { lanehost: host },
+      forge: { mode: 'none' },
+    });
+    const redraft: HostDraft = { name: 'lanehost', host: sshHost as HostDraft['host'] };
+
+    it('preserves hostd, including sshAlias, on an ssh host', () => {
+      const current = fileWith({ ...sshHost, hostd: { mode: 'shadow', sshAlias: 'agent-box' } });
+      const result = applyHostDraft(current, redraft, 'edit');
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.candidate.hosts['lanehost'].hostd).toEqual({ mode: 'shadow', sshAlias: 'agent-box' });
+      }
+    });
+
+    it('drops hostd when the host is edited to local', () => {
+      const current = fileWith({ ...sshHost, hostd: { mode: 'on' } });
+      const local: HostDraft = {
+        name: 'lanehost',
+        host: { transport: 'local', worktreeRoot: '/srv/w', roles: ['lane-runner'] } as HostDraft['host'],
+      };
+      const result = applyHostDraft(current, local, 'edit');
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.candidate.hosts['lanehost'].hostd).toBeUndefined();
+      }
+    });
+
+    it('never invokes a getter on existing.hostd', () => {
+      const getter = vi.fn(() => ({ mode: 'on' }));
+      const current = fileWith(Object.defineProperty({ ...sshHost }, 'hostd', { get: getter, enumerable: true }));
+      const result = applyHostDraft(current, redraft, 'edit');
+      expect(getter).not.toHaveBeenCalled();
+      if (result.ok) {
+        expect(result.candidate.hosts['lanehost'].hostd).toBeUndefined();
+      }
+    });
   });
 
   it('edit refuses a name that is not in the file as missing', () => {

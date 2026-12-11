@@ -954,12 +954,51 @@ function mergeDraftedHost(
     guardedRunner,
   );
 
+  const hostd = mergeHostd(
+    drafted,
+    guardedExisting === undefined
+      ? undefined
+      : copyOwnData(ownDataValue(guardedExisting, 'hostd')),
+  );
+  const { hostd: _draftedHostd, ...draftedWithoutHostd } = drafted;
+  void _draftedHostd;
+
   return {
-    ...drafted,
+    ...draftedWithoutHostd,
     ...(container !== undefined ? { container } : {}),
     ...(roleAliases !== undefined ? { roleAliases } : {}),
     ...(runner !== undefined ? { runner } : {}),
+    ...(hostd !== undefined ? { hostd } : {}),
   };
+}
+
+/**
+ * The host agent setting an edit carries: only an `ssh` host holds one; the
+ * draft's own wins, else the existing one read through a copied own-data
+ * record (a getter is never invoked, an unexpected shape is dropped).
+ */
+function mergeHostd(
+  drafted: HostSection,
+  existing: Record<string, unknown> | undefined,
+): HostSection['hostd'] {
+  if (drafted.transport !== 'ssh') {
+    return undefined;
+  }
+  if (drafted.hostd !== undefined) {
+    return drafted.hostd;
+  }
+  if (existing === undefined) {
+    return undefined;
+  }
+  const mode = existing['mode'];
+  if (mode !== 'off' && mode !== 'shadow' && mode !== 'on') {
+    return undefined;
+  }
+  const sshAlias = existing['sshAlias'];
+  if (sshAlias !== undefined && typeof sshAlias !== 'string') {
+    return undefined;
+  }
+  return { mode, ...(sshAlias !== undefined ? { sshAlias } : {}) };
 }
 
 /**
