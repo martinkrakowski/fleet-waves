@@ -674,17 +674,38 @@ describe('ReapLaneWorktreesUseCase', () => {
     expect(h.journal.entries).toHaveLength(0);
   });
 
-  it.each([
+  it.each(([
     ['non-terminal run', { journalStates: new Map([[RUN_1, 'running']]) }, 'run-not-terminal'],
     ['active work order', { workOrders: [makeWorkOrder('wo-a', { state: 'approved' })] }, 'work-order-active'],
     ['missing work order', { workOrders: [] }, 'work-order-active'],
     ['live attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'running' })] }, 'attempt-live'],
-    ['missing attempt record', { attempts: [] }, 'attempt-live'],
+    ['missing attempt record', { attempts: [] }, 'attempt-missing'],
+    ['dispatching attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'dispatching' })] }, 'attempt-live'],
+    ['reconciling attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'reconciling' })] }, 'attempt-live'],
+    ['blocked attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'blocked' })] }, 'attempt-live'],
+    ['intent-recorded attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'intent-recorded' })] }, 'attempt-live'],
+    ['ended uncollected attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'ended' })] }, 'attempt-uncollected'],
+    [
+      'ended attempt beside a collected attempt',
+      {
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2'] })],
+        attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'collected', artifacts: sealedArtifacts() }), attemptFixture('wo-a', 'attempt-2', { state: 'ended' })],
+      },
+      'attempt-uncollected',
+    ],
+    [
+      'running attempt beside an ended attempt',
+      {
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2'] })],
+        attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'running' }), attemptFixture('wo-a', 'attempt-2', { state: 'ended' })],
+      },
+      'attempt-live',
+    ],
     ['held slot', { reservations: [{ id: 'r1', attemptId: 'attempt-1', hostId: 'h', slotIndex: 0, held: true, seatTool: 'opencode' as const, reservedAtIso: NOW, releasedAtIso: null }] }, 'slot-held'],
     ['no recorded host', { attempts: [attemptFixture('wo-a', 'attempt-1', { runner: { ...RECORDED_HOST, hostName: null } })] }, 'no-recorded-host'],
     ['no clone for host', { profiles: [{ ...makeProfile(), clones: {} }] }, 'no-clone'],
     ['missing profile', { profiles: [null] }, 'no-clone'],
-  ])('skips a %s with %s', async (_label, seed, reason) => {
+  ] as [string, Partial<ReturnType<typeof eligibleSeed>> & Record<string, unknown>, string][]).map(([label, seed, reason]) => [label, reason, seed] as const))('skips a %s with %s', async (_label, reason, seed) => {
     const h = harness({ ...eligibleSeed(), ...seed });
     const result = await reap(h, { dryRun: false });
     expect(result).toEqual({
