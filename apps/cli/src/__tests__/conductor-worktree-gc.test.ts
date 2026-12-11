@@ -694,8 +694,25 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
     await settle();
     expect(out).toEqual([
-      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, skippedByReason: { 'run-not-terminal': 1 }, memoSkipped: 0, gateJobs: 'not-run' } }),
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, alreadyRemoved: 0, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, skippedByReason: { 'run-not-terminal': 1 }, memoSkipped: 0, gateJobs: 'not-run' } }),
     ]);
+  });
+
+  it('the driver gc log line carries alreadyRemoved 670 when removed is 0, and still carries refusedByCode and skippedByReason', async () => {
+    const { io, out } = lines();
+    const result = {
+      ...reaped([]),
+      removed: [],
+      refused: [],
+      skipped: [{ runId: 'run-parked', reason: 'attempt-uncollected' }],
+      alreadyRemoved: Array.from({ length: 670 }, (_, i) => ({ runId: `run-${i}` })),
+    };
+    await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => result) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
+    await settle();
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0] as string)).toEqual({
+      worktreeGc: { decision: 'ran', removed: 0, alreadyRemoved: 670, skipped: 1, refused: 0, capped: false, idle: 'disabled', refusedByCode: {}, skippedByReason: { 'attempt-uncollected': 1 }, memoSkipped: 0, gateJobs: 'not-run' },
+    });
   });
 
   it('logs a dry-run skip, an in-flight skip and a deadline', async () => {
@@ -717,6 +734,15 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     expect(
       decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] }),
     ).toMatchObject({ decision: 'ran', problem: 'store-unreadable' });
+  });
+
+  it('decisionOfSummary omits alreadyRemoved for a null summary and for a reap that did not run', () => {
+    const deadline = decisionOfSummary(null);
+    expect(deadline).toEqual({ decision: 'deadline' });
+    expect(Object.hasOwn(deadline, 'alreadyRemoved')).toBe(false);
+    const decision = decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] });
+    expect(decision).toMatchObject({ decision: 'ran', problem: 'store-unreadable', removed: 0 });
+    expect(Object.hasOwn(decision, 'alreadyRemoved')).toBe(false);
   });
 
   it('a sweep that hit its deadline is retried at the retry spacing, saved for the next process', async () => {

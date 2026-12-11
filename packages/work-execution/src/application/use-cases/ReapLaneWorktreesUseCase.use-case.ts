@@ -972,14 +972,20 @@ async function evaluateRunCandidate(
     }
     runAttempts.push(attempt);
   }
-  // A run records an attempt the store does not have: it cannot be proven
-  // cancelled or collected, so it is never a candidate.
+  // A run records an attempt the store does not have (attempt-missing): it
+  // cannot be proven cancelled or collected, so it is never a candidate.
   if (missingAttempt) {
-    skipped.push({ runId: run.runId, reason: 'attempt-live' });
+    skipped.push({ runId: run.runId, reason: 'attempt-missing' });
     return { outcome: 'skipped' };
   }
-  if (runAttempts.some((attempt) => attempt.state !== 'cancelled' && attempt.state !== 'collected')) {
-    skipped.push({ runId: run.runId, reason: 'attempt-live' });
+  const unsettledAttempts = runAttempts.filter(
+    (attempt) => attempt.state !== 'cancelled' && attempt.state !== 'collected',
+  );
+  if (unsettledAttempts.length > 0) {
+    // Any unsettled attempt that is not yet ended is live; only when every one
+    // has ended is the run waiting for collection.
+    const live = unsettledAttempts.some((attempt) => attempt.state !== 'ended');
+    skipped.push({ runId: run.runId, reason: live ? 'attempt-live' : 'attempt-uncollected' });
     return { outcome: 'skipped' };
   }
   if (runAttempts.some((attempt) => heldAttemptIds.has(attempt.id))) {

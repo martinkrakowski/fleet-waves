@@ -1681,7 +1681,9 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
     expect(dry.outcome === 'reaped' && dry.removed).toEqual([]);
     expect(listWorktrees).toHaveBeenCalledTimes(1);
     expect(inspectWorktreeForRemoval).not.toHaveBeenCalled();
-    expect(await runtime.execution.executionJournal.listJournalEntriesForAttempt('attempt-0')).toEqual([]);
+    for (const attemptId of ['attempt-0', 'attempt-1']) {
+      expect(await runtime.execution.executionJournal.listJournalEntriesForAttempt(attemptId)).toEqual([]);
+    }
     const without = await useCaseWith(runtime, { inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
       .reapLaneWorktrees({ dryRun: false, nowIso: NOW });
     expect(inspectWorktreeForRemoval).toHaveBeenCalledTimes(2);
