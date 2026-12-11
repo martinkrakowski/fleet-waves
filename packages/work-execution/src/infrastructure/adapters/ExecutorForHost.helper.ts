@@ -26,19 +26,22 @@ import type { AttemptRunnerRecord } from "../../domain/execution-records.js";
 import { runnerHasHostName } from "../../domain/execution-records.js";
 import type { CommandExecutorPort } from "../../application/ports/out/CommandExecutorPort.out-port.js";
 import { LocalExecutor } from "./LocalExecutor.adapter.js";
-import { SshExecutor } from "./SshExecutor.adapter.js";
+import { sshOrHostdExecutor, type HostdHostSpec } from "./ExecutorSelector.adapter.js";
 import {
   confirmRecordedHost,
   hasRecordedHostName,
   type RunnerForAttemptHostSpec,
 } from "./ConfirmRecordedHost.js";
 
+/** A confirmed host plus its optional host agent setting. */
+type ExecutorForHostSpec = RunnerForAttemptHostSpec & { readonly hostd?: HostdHostSpec };
+
 export interface ExecutorForHostOptions {
   /**
    * The current installation's hosts by name (the loader-validated host-map
    * keys). An omitted or empty record means every recorded host is gone.
    */
-  readonly hosts?: Readonly<Record<string, RunnerForAttemptHostSpec>>;
+  readonly hosts?: Readonly<Record<string, ExecutorForHostSpec>>;
   /**
    * The single legacy executor the composition root built (today's
    * worktree-role executor); used for attempts recorded without a
@@ -114,7 +117,7 @@ export class ExecutorForHost {
     }
     return this.executorForConfirmedHost(
       confirmed.name,
-      confirmed.spec,
+      confirmed.spec as ExecutorForHostSpec,
       confirmed.transport,
     );
   }
@@ -122,14 +125,14 @@ export class ExecutorForHost {
   /** Build (or reuse the cached) executor for a resolved installation host. */
   private executorForConfirmedHost(
     name: string,
-    spec: RunnerForAttemptHostSpec,
+    spec: ExecutorForHostSpec,
     transport: "local" | "ssh",
   ): ExecutorForRecordedHostResult {
     const cached = this.executors.get(name);
     const executor =
       cached ??
       (transport === "ssh"
-        ? new SshExecutor({ host: spec.sshAlias?.trim() ?? "" })
+        ? sshOrHostdExecutor(spec.sshAlias?.trim() ?? "", spec.hostd)
         : new LocalExecutor());
     if (cached === undefined) this.executors.set(name, executor);
     return { ok: true, executor, hostSpec: spec };

@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   ExecutorForHost,
+  HostdExecutor,
   LocalExecutor,
   type AttemptRunnerRecord,
 } from "@fleet/work-execution";
@@ -60,6 +61,13 @@ describe("the recorded host decides the git route", () => {
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;
     expect(headRouteForExecutor(resolved.executor)).toEqual({
+      route: "ssh",
+      alias: "lane.example",
+    });
+  });
+
+  it("a host agent executor for an ssh host still routes HEAD reads through its alias", () => {
+    expect(headRouteForExecutor(new HostdExecutor({ host: "lane.example", sessionHost: "agent.example" }))).toEqual({
       route: "ssh",
       alias: "lane.example",
     });

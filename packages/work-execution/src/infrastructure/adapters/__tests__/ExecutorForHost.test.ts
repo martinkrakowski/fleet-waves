@@ -12,6 +12,10 @@ import type {
 import type { AttemptRunnerRecord } from "../../../domain/execution-records.js";
 import type { RunnerForAttemptHostSpec } from "../ConfirmRecordedHost.js";
 import { ExecutorForHost } from "../ExecutorForHost.helper.js";
+import { HostdExecutor } from "../HostdExecutor.adapter.js";
+import { LocalExecutor } from "../LocalExecutor.adapter.js";
+import { resolveRoleExecutors } from "../ExecutorSelector.adapter.js";
+import { SshExecutor } from "../SshExecutor.adapter.js";
 
 class RecordingExecutor implements CommandExecutorPort {
   async run(): Promise<CommandRunResult> {
@@ -99,3 +103,80 @@ describe("ExecutorForHost", () => {
     }
   });
 });
+
+describe("ExecutorForHost host agent setting", () => {
+  function sshHosts(hostd?: { mode?: "off" | "shadow" | "on"; sshAlias?: string }) {
+    return {
+      remote: {
+        transport: "ssh" as const,
+        sshAlias: "lane.example",
+        roles: ["lane-runner"],
+        runner: { kind: "opencode" as const, port: 46000 },
+        ...(hostd === undefined ? {} : { hostd }),
+      },
+    };
+  }
+
+  function sshRunner(): AttemptRunnerRecord {
+    return { ...recordedRunner(), host: "lane.example", hostName: "remote" };
+  }
+
+  function executorOf(hosts: ReturnType<typeof sshHosts>) {
+    const result = new ExecutorForHost({ hosts, legacyExecutor: LEGACY_EXECUTOR }).executorForRecordedHost(
+      sshRunner(),
+    );
+    if (!result.ok) throw new Error(result.reason);
+    return result.executor;
+  }
+
+  it("a host without a hostd section or with mode off keeps the plain ssh executor", () => {
+    for (const hosts of [sshHosts(), sshHosts({ mode: "off" }), sshHosts({ mode: "off", sshAlias: "x.example" })]) {
+      const executor = executorOf(hosts);
+      expect(executor).toBeInstanceOf(SshExecutor);
+      expect(executor).not.toBeInstanceOf(HostdExecutor);
+      expect((executor as SshExecutor).sshHost).toBe("lane.example");
+    }
+    const local = new ExecutorForHost({ hosts: HOSTS, legacyExecutor: LEGACY_EXECUTOR }).executorForRecordedHost(
+      recordedRunner(),
+    );
+    expect(local.ok && local.executor).toBeInstanceOf(LocalExecutor);
+  });
+
+  it("shadow and on select a host agent executor that keeps argv on the host alias", () => {
+    for (const mode of ["shadow", "on"] as const) {
+      const executor = executorOf(sshHosts({ mode, sshAlias: "agent.example" }));
+      expect(executor).toBeInstanceOf(HostdExecutor);
+      expect((executor as HostdExecutor).sshHost).toBe("lane.example");
+    }
+    expect(executorOf(sshHosts({ mode: "on" }))).toBeInstanceOf(HostdExecutor);
+  });
+
+  it("one host agent executor is built and cached per host name", () => {
+    const forHost = new ExecutorForHost({ hosts: sshHosts({ mode: "on" }), legacyExecutor: LEGACY_EXECUTOR });
+    const first = forHost.executorForRecordedHost(sshRunner());
+    const second = forHost.executorForRecordedHost(sshRunner());
+    expect(first.ok && second.ok && second.executor === first.executor).toBe(true);
+  });
+
+  it("explicit worktree and verifier overrides stay a plain ssh executor", () => {
+    const roles = resolveRoleExecutors(
+      {
+        hosts: {
+          remote: { transport: "ssh", sshAlias: "lane.example", roles: ["lane-runner", "verifier"], hostd: { mode: "on" } },
+        },
+      },
+      { worktreeSshHost: "wt.example", verifierSshHost: "vf.example" },
+    );
+    for (const executor of [roles.worktree, roles.verifier]) {
+      expect(executor).toBeInstanceOf(SshExecutor);
+      expect(executor).not.toBeInstanceOf(HostdExecutor);
+    }
+    const selected = resolveRoleExecutors({
+      hosts: {
+        remote: { transport: "ssh", sshAlias: "lane.example", roles: ["lane-runner", "verifier"], hostd: { mode: "on" } },
+      },
+    });
+    expect(selected.worktree).toBeInstanceOf(HostdExecutor);
+  });
+});
+
