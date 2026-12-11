@@ -846,106 +846,30 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   async releaseHeldWorkOrders(nowIso: string): Promise<ReleaseHeldWorkOrdersResult> {
     const deps = this.deps;
     const heldRepo = deps?.heldWorkOrderRepo;
-    const none: ReleaseHeldWorkOrdersResult = { outcome: 'completed', released: [], reheld: [] };
     if (deps === undefined || heldRepo === undefined || deps.recordHeldRelease === undefined) {
-      return none;
+      return { outcome: 'completed', released: [], reheld: [] };
     }
     if (this.releaseInFlight) {
-      return none;
+      return { outcome: 'completed', released: [], reheld: [] };
     }
     this.releaseInFlight = true;
     try {
-      let records: unknown;
-      try {
-        const listed = await heldRepo.listHeldWorkOrders();
-        records = listed.outcome === 'ok' ? listed.records : undefined;
-      } catch {
-        records = undefined;
-      }
-      if (!Array.isArray(records)) {
+      const records = await this.readHeldRecordsForRelease(heldRepo);
+      if (records === null) {
         return { outcome: 'unreadable' };
       }
       const clock = deps.clock ?? Date.now;
-      const rawDeadline = deps.releaseForgeDeadlineMs ?? DEFAULT_RELEASE_FORGE_DEADLINE_MS;
-      const rawInterval = deps.releaseForgeIntervalMs ?? DEFAULT_RELEASE_FORGE_INTERVAL_MS;
-      const deadlineValid = typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0;
-      const intervalValid = typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval >= 0;
-      const deadlineMs = deadlineValid
-        ? Math.min(MAX_OVERLAP_CHECK_BUDGET_MS, Math.max(1, rawDeadline))
-        : DEFAULT_RELEASE_FORGE_DEADLINE_MS;
-      const passDeadline = clock() + deadlineMs;
-      this.releasePassDeadlineMs = passDeadline;
-      // Decided once per pass: the stamp taken at the first forge-backed record must not
-      // starve the later records of the same pass.
-      const forgeAllowed =
-        deadlineValid &&
-        intervalValid &&
-        (this.lastForgeReleaseCheckMs === null || clock() - this.lastForgeReleaseCheckMs >= rawInterval);
-      let stamped = false;
+      const gate = this.openForgeReleaseGate(deps, clock);
+      this.releasePassDeadlineMs = gate.passDeadline;
       const released: string[] = [];
       const reheld: string[] = [];
-      for (const element of records as readonly unknown[]) {
+      for (const element of records) {
         try {
-          if (!isPlainRecordObject(element)) {
-            continue;
-          }
-          const record = element as unknown as HeldWorkOrderRecord;
-          if (record.stage !== 'held') {
-            continue;
-          }
-          const existing = await deps.workOrderRepo.findWorkOrderById(record.workOrderId);
-          if (existing !== null && existing !== undefined) {
-            const journalled = await this.journalHeldRelease({
-              workOrderId: record.workOrderId,
-              requestDigest: record.requestDigest,
-              baseCommit: existing.baseCommit,
-              releasedAtIso: nowIso,
-              blockerKind: record.blockerKind,
-              blockerId: record.blockerId,
-            });
-            if (journalled) {
-              await heldRepo.deleteHeldWorkOrder(record.workOrderId, record.requestDigest);
-              released.push(record.workOrderId);
-            }
-            continue;
-          }
-          const snapshot = record.request;
-          if (snapshot === undefined || snapshot === null || typeof snapshot !== 'object') {
-            continue;
-          }
-          if (deps.forgeRead !== undefined || record.blockerKind === 'open-pr') {
-            if (!forgeAllowed || !(clock() < passDeadline)) {
-              continue;
-            }
-            if (!stamped) {
-              stamped = true;
-              this.lastForgeReleaseCheckMs = clock();
-            }
-          }
-          if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
-            continue;
-          }
-          const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
-          if (result.outcome === 'registered') {
-            released.push(record.workOrderId);
-          } else if (
-            result.outcome === 'refused' &&
-            (result.reason === 'active-work-order-overlap' || result.reason === 'open-pr-overlap')
-          ) {
-            reheld.push(record.workOrderId);
-            if (
-              result.blockerKind !== record.blockerKind ||
-              result.blockerId !== record.blockerId ||
-              result.pathCode !== record.pathCode
-            ) {
-              await heldRepo.updateHeldBlocker?.({
-                workOrderId: record.workOrderId,
-                requestDigest: record.requestDigest,
-                blockerKind: result.blockerKind,
-                blockerId: result.blockerId,
-                pathCode: result.pathCode,
-              });
-            }
+          const outcome = await this.releaseOneHeldRecord(element, nowIso, gate, heldRepo, clock);
+          if (outcome === 'released' && isPlainRecordObject(element)) {
+            released.push((element as unknown as HeldWorkOrderRecord).workOrderId);
+          } else if (outcome === 'reheld' && isPlainRecordObject(element)) {
+            reheld.push((element as unknown as HeldWorkOrderRecord).workOrderId);
           }
         } catch {
           // This record stays held; the loop continues.
@@ -955,6 +879,160 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     } finally {
       this.releasePassDeadlineMs = null;
       this.releaseInFlight = false;
+    }
+  }
+
+  private async readHeldRecordsForRelease(
+    heldRepo: HeldWorkOrderRepositoryPort,
+  ): Promise<readonly unknown[] | null> {
+    try {
+      const listed = await heldRepo.listHeldWorkOrders();
+      return listed.outcome === 'ok' && Array.isArray(listed.records) ? listed.records : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Decided once per pass: the stamp taken at the first forge-backed record must not
+   * starve the later records of the same pass.
+   */
+  private openForgeReleaseGate(
+    deps: RegisterWorkOrderDependencies,
+    clock: () => number,
+  ): { allowed: boolean; stamped: boolean; passDeadline: number } {
+    const rawDeadline = deps.releaseForgeDeadlineMs ?? DEFAULT_RELEASE_FORGE_DEADLINE_MS;
+    const rawInterval = deps.releaseForgeIntervalMs ?? DEFAULT_RELEASE_FORGE_INTERVAL_MS;
+    const deadlineValid = typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0;
+    const intervalValid = typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval >= 0;
+    const deadlineMs = deadlineValid
+      ? Math.min(MAX_OVERLAP_CHECK_BUDGET_MS, Math.max(1, rawDeadline))
+      : DEFAULT_RELEASE_FORGE_DEADLINE_MS;
+    const passDeadline = clock() + deadlineMs;
+    const allowed =
+      deadlineValid &&
+      intervalValid &&
+      (this.lastForgeReleaseCheckMs === null || clock() - this.lastForgeReleaseCheckMs >= rawInterval);
+    return { allowed, stamped: false, passDeadline };
+  }
+
+  /** Whether this record may spend a forge read now; stamps the interval at the first one. */
+  private takeForgeSlot(
+    record: HeldWorkOrderRecord,
+    gate: { allowed: boolean; stamped: boolean; passDeadline: number },
+    clock: () => number,
+  ): boolean {
+    if (this.deps?.forgeRead === undefined && record.blockerKind !== 'open-pr') {
+      return true;
+    }
+    if (!gate.allowed || !(clock() < gate.passDeadline)) {
+      return false;
+    }
+    if (!gate.stamped) {
+      gate.stamped = true;
+      this.lastForgeReleaseCheckMs = clock();
+    }
+    return true;
+  }
+
+  private async releaseOneHeldRecord(
+    element: unknown,
+    nowIso: string,
+    gate: { allowed: boolean; stamped: boolean; passDeadline: number },
+    heldRepo: HeldWorkOrderRepositoryPort,
+    clock: () => number,
+  ): Promise<'released' | 'reheld' | 'held'> {
+    if (!isPlainRecordObject(element)) {
+      return 'held';
+    }
+    const record = element as unknown as HeldWorkOrderRecord;
+    if (record.stage !== 'held') {
+      return 'held';
+    }
+    const existing = await this.deps?.workOrderRepo.findWorkOrderById(record.workOrderId);
+    if (existing !== null && existing !== undefined) {
+      return this.clearAlreadyRegistered(record, existing.baseCommit, nowIso, heldRepo);
+    }
+    const snapshot = record.request;
+    if (snapshot === undefined || snapshot === null || typeof snapshot !== 'object') {
+      return 'held';
+    }
+    if (!this.takeForgeSlot(record, gate, clock)) {
+      return 'held';
+    }
+    if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
+      return 'held';
+    }
+    const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
+    if (result.outcome === 'registered') {
+      return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
+    }
+    if (
+      result.outcome === 'refused' &&
+      (result.reason === 'active-work-order-overlap' || result.reason === 'open-pr-overlap')
+    ) {
+      await this.updateReheldBlocker(heldRepo, record, result);
+      return 'reheld';
+    }
+    return 'held';
+  }
+
+  /** The work order is already registered: journal, then delete. `not-found` counts as already released. */
+  private async clearAlreadyRegistered(
+    record: HeldWorkOrderRecord,
+    baseCommit: string,
+    nowIso: string,
+    heldRepo: HeldWorkOrderRepositoryPort,
+  ): Promise<'released' | 'held'> {
+    const journalled = await this.journalHeldRelease({
+      workOrderId: record.workOrderId,
+      requestDigest: record.requestDigest,
+      baseCommit,
+      releasedAtIso: nowIso,
+      blockerKind: record.blockerKind,
+      blockerId: record.blockerId,
+    });
+    if (!journalled) {
+      return 'held';
+    }
+    const deleted = await heldRepo.deleteHeldWorkOrder(record.workOrderId, record.requestDigest);
+    return deleted.outcome === 'deleted' || deleted.outcome === 'not-found' ? 'released' : 'held';
+  }
+
+  private async heldRecordGone(heldRepo: HeldWorkOrderRepositoryPort, workOrderId: string): Promise<boolean> {
+    try {
+      return (await heldRepo.findByWorkOrderId(workOrderId)).outcome === 'not-found';
+    } catch {
+      return false;
+    }
+  }
+
+  private async updateReheldBlocker(
+    heldRepo: HeldWorkOrderRepositoryPort,
+    record: HeldWorkOrderRecord,
+    result: {
+      readonly blockerKind: OverlapBlockerKind;
+      readonly blockerId: string;
+      readonly pathCode: string;
+    },
+  ): Promise<void> {
+    if (
+      result.blockerKind === record.blockerKind &&
+      result.blockerId === record.blockerId &&
+      result.pathCode === record.pathCode
+    ) {
+      return;
+    }
+    try {
+      await heldRepo.updateHeldBlocker?.({
+        workOrderId: record.workOrderId,
+        requestDigest: record.requestDigest,
+        blockerKind: result.blockerKind,
+        blockerId: result.blockerId,
+        pathCode: result.pathCode,
+      });
+    } catch {
+      // The record stays held with its old blocker.
     }
   }
 

@@ -294,7 +294,7 @@ describe('releaseHeldWorkOrders', () => {
     await registerA(state);
     await holdB(state);
     await state.setState('wo-a', 'stopped');
-    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toMatchObject({ outcome: 'completed' });
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
     expect(state.log).toEqual(['journal:wo-b']);
     expect(await heldRecord(state)).not.toBeNull();
     expect((await state.workOrderRepo.findWorkOrderById('wo-b'))?.state).toBe('approved');
@@ -304,6 +304,37 @@ describe('releaseHeldWorkOrders', () => {
     expect(await heldRecord(state)).toBeNull();
     expect(state.saved.filter((id) => id === 'wo-b')).toHaveLength(1);
   });
+
+  it.each([
+    ['deleted', true],
+    ['not-found', true],
+    ['refused', false],
+  ] as const)(
+    'on an already registered work order counts the held delete outcome %s as released=%s',
+    async (outcome, counted) => {
+      const state = setup(
+        {},
+        {
+          heldOverride: (base) => ({
+            ...base,
+            deleteHeldWorkOrder: async (workOrderId, digest) => {
+              await base.deleteHeldWorkOrder(workOrderId, digest);
+              return { outcome };
+            },
+          }),
+        },
+      );
+      await registerA(state);
+      await holdB(state);
+      const orderA = (await state.workOrderRepo.findWorkOrderById('wo-a'))!;
+      await state.workOrderRepo.saveWorkOrder({ ...orderA, id: 'wo-b' });
+      expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({
+        outcome: 'completed',
+        released: counted ? ['wo-b'] : [],
+        reheld: [],
+      });
+    },
+  );
 
   it('does nothing when recordHeldRelease is not configured', async () => {
     const state = setup({}, { recorder: false });
@@ -539,7 +570,7 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     ['a negative interval', { releaseForgeIntervalMs: -1 }],
     ['a zero deadline', { releaseForgeDeadlineMs: 0 }],
     ['a NaN deadline', { releaseForgeDeadlineMs: Number.NaN }],
-  ])('keeps held order when forge overlap check times out or interval has not elapsed (%s)', async (_name, deps) => {
+  ])('keeps held order when the forge interval or deadline is invalid (%s)', async (_name, deps) => {
     const world = prWorld();
     const state = setup({ forgeRead: world.forge, ...deps });
     await holdBehindPr(state, 'wo-b', 42, world);
@@ -547,6 +578,19 @@ describe('releaseHeldWorkOrders forge-backed records', () => {
     const calls = world.calls.total;
     expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
     expect(world.calls.total).toBe(calls);
+    expect(await heldRecord(state, 'wo-b')).not.toBeNull();
+  });
+
+  it('keeps held order when the forge read times out, writing nothing', async () => {
+    const world = prWorld();
+    const state = setup({ forgeRead: world.forge });
+    await holdBehindPr(state, 'wo-b', 42, world);
+    world.prs.get(42)!.state = 'merged';
+    state.saved.length = 0;
+    world.forge.readPullRequest = async () => ({ outcome: 'unavailable', reason: 'timeout' }) as never;
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(state.saved).toEqual([]);
+    expect(state.log).toEqual([]);
     expect(await heldRecord(state, 'wo-b')).not.toBeNull();
   });
 
