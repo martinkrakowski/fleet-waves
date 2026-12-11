@@ -76,12 +76,23 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
     for (;;) {
       const chunk = await nextChunk(reader);
       if (chunk === null) break;
-      total += chunk.byteLength;
+      let size: number;
+      try {
+        size = chunk.byteLength;
+      } catch {
+        // a hostile byteLength getter must not leak its message
+        throw httpFailed();
+      }
+      total += size;
       if (total > limit) {
         try {
-          await reader.cancel();
+          // not awaited: a cancel that never settles must not hold the
+          // response-too-large rejection hostage
+          void reader.cancel().catch(() => {
+            // the refusal stands whether or not the cancel succeeds
+          });
         } catch {
-          // the refusal stands whether or not the cancel succeeds
+          // the refusal stands whether or not the cancel fails synchronously
         }
         throw new Error(TOO_LARGE);
       }

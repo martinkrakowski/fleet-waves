@@ -68,6 +68,44 @@ describe('createFetchHttpClient', () => {
     expect(body.pulls()).toBeLessThanOrEqual(2);
   });
 
+  it('a chunk whose byteLength getter throws gives http-failed without leaking the getter message', async () => {
+    const hostile = new (class extends Uint8Array {
+      override get byteLength(): number {
+        throw new Error(CANARY);
+      }
+    })(3);
+    const body = chunkedBody([bytes(10), hostile]);
+    const fetch = stubFetch(() => ({ status: 200, body: body.stream }));
+    const client = createFetchHttpClient({ fetch });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('http-failed');
+    expect(message).not.toContain(CANARY);
+  });
+
+  it('preserves response-too-large even when reader.cancel() never settles', async () => {
+    const never = new Promise<never>(() => undefined);
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(bytes(60));
+        },
+        cancel() {
+          return never;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const fetch = stubFetch(() => ({ status: 200, body: stream }));
+    const client = createFetchHttpClient({ fetch });
+
+    const message = await Promise.race([
+      messageOf(client.request(httpRequest())),
+      new Promise<string>((resolve) => setTimeout(() => resolve('timed-out'), 1_000)),
+    ]);
+    expect(message).toBe('response-too-large');
+  });
+
   it('a body of exactly maxResponseBytes is accepted and one byte more is refused', async () => {
     const exact = chunkedBody([bytes(50), bytes(50)]);
     const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: exact.stream })) });
