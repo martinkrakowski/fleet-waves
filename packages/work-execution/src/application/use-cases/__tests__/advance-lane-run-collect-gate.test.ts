@@ -1089,6 +1089,23 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     expect(await advance(hUnknown)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'gate' });
   });
 
+  it('LINTARCH2: an unknown gate for a linter that could not run is ambiguous gate-unknown and enters no fix round', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'linter could not run (exit 2)' });
+    const result = await advance(h);
+    expect(result).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'ambiguous',
+      reasonCode: 'gate-unknown',
+    });
+    expect(result).not.toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
   it('GC2: an unknown gate journals a code-only detail, never the free text reason', async () => {
     const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
     const h = await makeHarness(runRecord(), [collected]);

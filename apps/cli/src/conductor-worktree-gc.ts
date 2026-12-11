@@ -1049,6 +1049,8 @@ export async function sweepInBatches(input: {
   readonly nowIso: () => string;
   readonly gate: WorktreeGcGate;
   readonly maxBatches?: number;
+  /** GCW4: true once the command was signalled; no further batch or candidate starts. */
+  readonly shouldStop?: () => boolean;
 }): Promise<WorktreeGcSummary> {
   const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
   let total: WorktreeGcSummary | null = null;
@@ -1057,6 +1059,9 @@ export async function sweepInBatches(input: {
   let cursor: string | null = input.gate.currentCursor();
   const memoSkips = input.gate.skipList(Date.parse(input.nowIso()));
   for (let batch = 0; batch < (input.maxBatches ?? 1000); batch += 1) {
+    if (input.shouldStop?.() === true) {
+      break;
+    }
     const summary: WorktreeGcSummary = await sweepWorktrees({
       runtime: input.runtime,
       reaper: input.reaper,
@@ -1067,6 +1072,10 @@ export async function sweepInBatches(input: {
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
       cursor,
       renew: async () => {
+        if (input.shouldStop?.() === true) {
+          leaseLost = true;
+          return false;
+        }
         const ok = await input.gate.renew(Date.parse(input.nowIso()), leaseMs);
         leaseLost = !ok;
         return ok;
@@ -1086,5 +1095,15 @@ export async function sweepInBatches(input: {
     }
     cursor = next;
   }
-  return total as WorktreeGcSummary;
+  return (
+    total ?? {
+      dryRun: false,
+      runWorktrees: { outcome: 'unknown', reason: 'interrupted' },
+      idleWorktrees: null,
+      orphanWorktrees: null,
+      gateJobs: null,
+      retrySoon: true,
+      refusedRunIds: [],
+    }
+  );
 }

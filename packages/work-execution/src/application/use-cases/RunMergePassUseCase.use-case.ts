@@ -46,6 +46,7 @@ import { parseBaseBranch } from '../../domain/base-branch.js';
 import type { IsProxy } from '@fleet/shared';
 import { isKillallHalted, isKillallTrainPaused, isRequiredPassHalted } from './chain-pass-halt.js';
 import { readJournaledWouldAlreadyMerged, withoutJournaledAlreadyMerged } from './shadow-merge-skip.js';
+import { scopeJournalForPass } from './merge-pass/journal-snapshot.js';
 import {
   findMergeQueueHead,
   orderMergeQueue,
@@ -91,7 +92,7 @@ export interface RunMergePassDependencies {
   readonly forgeRead: ForgeMergeReadPort;
   readonly verification: MergeVerificationPort;
   readonly journal: Pick<LaneRunJournalPort, 'append' | 'listForKey' | 'listForKeyPrefix'> &
-    Partial<Pick<LaneRunJournalPort, 'listForRun'>>;
+    Partial<Pick<LaneRunJournalPort, 'listForRun' | 'listAll'>>;
   readonly halt: Pick<ConductorHaltPort, 'read'>;
   /** KA3-1: the killall halt marker; absent reads as not halted. */
   readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
@@ -456,7 +457,11 @@ export class RunMergePassUseCase implements RunMergePassPort {
   async runMergePass(request: RunMergePassRequest): Promise<RunMergePassResult> {
     // The pass never throws on runtime input: any escape is a typed refusal.
     try {
-      return await this.runPass(request);
+      const scoped = scopeJournalForPass(this.deps.journal, this.deps.isProxy);
+      if (scoped === this.deps.journal) {
+        return await this.runPass(request);
+      }
+      return await new RunMergePassUseCase({ ...this.deps, journal: scoped }).runPass(request);
     } catch {
       return { outcome: 'refused', reasonCode: 'pass-failed', entries: [] };
     }

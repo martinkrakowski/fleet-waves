@@ -70,7 +70,7 @@ export interface ReapLaneWorktreesDependencies {
   readonly runJournal: RunJournalRunReads;
   readonly executionJournal: Pick<
     ExecutionJournalPort,
-    'listActiveReservations' | 'appendJournalEntry' | 'listJournalEntriesForAttempt'
+    'listActiveReservations' | 'appendJournalEntry' | 'listJournalEntriesForAttempt' | 'listAllJournalEntries'
   >;
   /** Absent: any candidate that needs a clone is refused `not-configured`. */
   readonly profileRead?: ProjectProfileReadPort;
@@ -99,6 +99,12 @@ export interface ReapLaneWorktreesDependencies {
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
+
+/** The one whole-journal read may legitimately take longer than one per-attempt call. */
+const SWEEP_JOURNAL_READ_TIMEOUT_MS = 120_000;
+
+/** The largest whole-journal entry list one sweep may index before it is refused. */
+const MAX_ALL_JOURNAL_ENTRIES = 1_000_000;
 
 /** A stopped run's unpublished work is archived and removed only after this much idleness (seven days). */
 const STOPPED_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -477,12 +483,14 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     const startIndex = cursorIndex >= 0 ? cursorIndex + 1 : 0;
     let lastVisitedRunId: string | null = null;
     let stoppedEarly = false;
+    let sweepIndex: SweepJournalIndex | undefined;
     for (let index = startIndex; index < runs.length; index += 1) {
       const run = runs[index] as LaneRunRecord;
       if (removed.length >= maxRemovals || (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs)) {
         stoppedEarly = true;
         break;
       }
+      const previousVisitedRunId: string | null = lastVisitedRunId;
       lastVisitedRunId = run.runId;
       if (skipRunIds.has(run.runId)) {
         memoSkipped += 1;
@@ -503,6 +511,22 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         if (evaluation.outcome !== 'candidate') {
           continue;
         }
+        if (!dryRun && sweepIndex === undefined) {
+          const cap = deps.storeCallTimeoutMs ?? SWEEP_JOURNAL_READ_TIMEOUT_MS;
+          const remaining = request.deadlineAtMs === undefined ? cap : request.deadlineAtMs - Date.now();
+          if (remaining < 1) {
+            // The deadline passed while this run was evaluated: stop as the loop-top check does, cursor not past this run.
+            stoppedEarly = true;
+            lastVisitedRunId = previousVisitedRunId;
+            break;
+          }
+          const loadBudget = Math.min(cap, remaining);
+          const loaded = await SweepJournalIndex.load(deps.executionJournal, loadBudget);
+          if (!loaded.ok) {
+            return { outcome: 'unknown', reason: 'store-unreadable' };
+          }
+          sweepIndex = loaded.index;
+        }
         await reapCandidateWorktree({
           deps,
           run,
@@ -519,6 +543,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           refused,
           journalFailed,
           listedPathsByClone,
+          journalIndex: sweepIndex ?? SweepJournalIndex.perAttempt(),
         });
       } catch {
         // No single run may abort the pass or discard what the others reported.
@@ -998,6 +1023,96 @@ async function evaluateRunCandidate(
   return { outcome: 'candidate', latestAttempt, workOrder, clone: cloneRead.clone, recordedHost };
 }
 
+/**
+ * One sweep's view of the action journal: the whole journal is read once and
+ * grouped by attempt, so a candidate costs no further whole-file read. An
+ * attempt whose append failed is marked stale and read per attempt from then
+ * on, because a timed-out append may still have landed. Foreign writes made
+ * mid-sweep are unseen; that is bounded by one sweep.
+ */
+export class SweepJournalIndex {
+  private readonly stale = new Set<string>();
+
+  private constructor(private readonly byAttempt: Map<string, unknown[]> | null) {}
+
+  static async load(
+    journal: Pick<ExecutionJournalPort, 'listAllJournalEntries'>,
+    budgetMs: number,
+  ): Promise<{ readonly ok: true; readonly index: SweepJournalIndex } | { readonly ok: false }> {
+    if (typeof journal.listAllJournalEntries !== 'function') {
+      return { ok: true, index: new SweepJournalIndex(null) };
+    }
+    try {
+      const answer: unknown = await withBudget(journal.listAllJournalEntries.call(journal), budgetMs);
+      const answerSnap = snapshotPlainDataRecord(answer);
+      if (answerSnap === null) {
+        return { ok: false };
+      }
+      const outcome = answerSnap['outcome'];
+      if (outcome === 'per-attempt-only') {
+        return { ok: true, index: new SweepJournalIndex(null) };
+      }
+      if (outcome !== 'listed') {
+        return { ok: false };
+      }
+      const entries = answerSnap['entries'];
+      const dense = readDenseArray(entries, MAX_ALL_JOURNAL_ENTRIES);
+      if (dense.kind !== 'ok') {
+        return { ok: false };
+      }
+      const byAttempt = new Map<string, unknown[]>();
+      for (const item of dense.items) {
+        const itemSnap = snapshotPlainDataRecord(item);
+        const attemptId = itemSnap?.['attemptId'];
+        if (itemSnap === null || typeof attemptId !== 'string') {
+          return { ok: false };
+        }
+        const list = byAttempt.get(attemptId);
+        if (list === undefined) {
+          byAttempt.set(attemptId, [item]);
+        } else {
+          list.push(item);
+        }
+      }
+      return { ok: true, index: new SweepJournalIndex(byAttempt) };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async entriesFor(
+    attemptId: string,
+    journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
+    budgetMs: number,
+  ): Promise<unknown> {
+    if (this.byAttempt === null || this.stale.has(attemptId)) {
+      return withBudget(journal.listJournalEntriesForAttempt(attemptId), budgetMs);
+    }
+    return [...(this.byAttempt.get(attemptId) ?? [])];
+  }
+
+  recordAppended(entry: ActionJournalEntryRecord): void {
+    if (this.byAttempt === null) {
+      return;
+    }
+    const list = this.byAttempt.get(entry.attemptId);
+    if (list === undefined) {
+      this.byAttempt.set(entry.attemptId, [entry]);
+    } else {
+      list.push(entry);
+    }
+  }
+
+  markStale(attemptId: string): void {
+    this.stale.add(attemptId);
+  }
+
+  /** An index that always reads per attempt (a dry run never uses it). */
+  static perAttempt(): SweepJournalIndex {
+    return new SweepJournalIndex(null);
+  }
+}
+
 interface ReapCandidateWorktreeParams {
   readonly deps: ReapLaneWorktreesDependencies;
   readonly run: LaneRunRecord;
@@ -1015,6 +1130,8 @@ interface ReapCandidateWorktreeParams {
   readonly journalFailed: ReapWorktreeJournalFailureEntry[];
   /** One sweep's per-clone listing cache, shared across runs. */
   readonly listedPathsByClone: Map<string, ClonePathListing>;
+  /** One sweep's whole-journal view, loaded once at the first non-dry candidate. */
+  readonly journalIndex: SweepJournalIndex;
 }
 
 /**
@@ -1044,6 +1161,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     refused,
     journalFailed,
     listedPathsByClone,
+    journalIndex,
   } = params;
   if (dryRun) {
     removed.push({ runId: run.runId, branchTip: null });
@@ -1054,10 +1172,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   // `alreadyRemoved`, never a second removal and never a manifest refusal.
   let rawPrior: unknown;
   try {
-    rawPrior = await withBudget(
-      deps.executionJournal.listJournalEntriesForAttempt(latestAttempt.id),
-      budget,
-    );
+    rawPrior = await journalIndex.entriesFor(latestAttempt.id, deps.executionJournal, budget);
   } catch {
     refused.push({ runId: run.runId, reason: 'unknown' });
     return;
@@ -1138,6 +1253,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
         nowIso,
         GONE_WORKTREE_BRANCH_TIP,
         budget,
+        journalIndex,
       );
       if (failureReason !== null) {
         journalFailed.push({
@@ -1370,6 +1486,7 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       nowIso,
       result.branchTip,
       budget,
+      journalIndex,
       approvalReference,
       archiveNote,
     );
@@ -1592,7 +1709,7 @@ async function authorizeUnsealedRemoval(
   priorEntries: readonly ActionJournalEntryRecord[],
   expectedHeadSha: string,
 ): Promise<UnsealedAuthorizationOutcome> {
-  const { deps, run, latestAttempt, workOrder, clone, nowIso, budget } = params;
+  const { deps, run, latestAttempt, workOrder, clone, nowIso, budget, journalIndex } = params;
   const authorize = deps.actionAuthorization?.authorizeUnsealedWorktreeRemoval;
   if (authorize === undefined) {
     return { outcome: 'refused', reason: 'not-configured' };
@@ -1639,22 +1756,26 @@ async function authorizeUnsealedRemoval(
     }
   } else {
     try {
-      await withBudget(
-        deps.executionJournal.appendJournalEntry({
-          id: intentId,
-          attemptId: latestAttempt.id,
-          workOrderId: latestAttempt.workOrderId,
-          action: 'collect',
-          baseCommit: latestAttempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'intent-recorded',
-          sessionId: null,
-          detail:
-            `Authorizing unsealed worktree removal for attempt ${latestAttempt.id} ` +
-            `on branch ${branchForRun(run.runId)}; requestDigest=${requestDigest}`,
-        }),
-        budget,
-      );
+      const intentEntry: ActionJournalEntryRecord = {
+        id: intentId,
+        attemptId: latestAttempt.id,
+        workOrderId: latestAttempt.workOrderId,
+        action: 'collect',
+        baseCommit: latestAttempt.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'intent-recorded',
+        sessionId: null,
+        detail:
+          `Authorizing unsealed worktree removal for attempt ${latestAttempt.id} ` +
+          `on branch ${branchForRun(run.runId)}; requestDigest=${requestDigest}`,
+      };
+      try {
+        await withBudget(deps.executionJournal.appendJournalEntry(intentEntry), budget);
+      } catch (error) {
+        journalIndex.markStale(latestAttempt.id);
+        throw error;
+      }
+      journalIndex.recordAppended(intentEntry);
     } catch {
       return { outcome: 'refused', reason: 'unknown' };
     }
@@ -1718,6 +1839,7 @@ async function recordRemovalJournalEntry(
   nowIso: string,
   branchTip: string,
   budget: number,
+  journalIndex: SweepJournalIndex,
   approvalReference?: string,
   archiveNote = '',
 ): Promise<string | null> {
@@ -1727,10 +1849,7 @@ async function recordRemovalJournalEntry(
     (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '') +
     archiveNote;
   try {
-    const rawEntries: unknown = await withBudget(
-      deps.executionJournal.listJournalEntriesForAttempt(attempt.id),
-      budget,
-    );
+    const rawEntries: unknown = await journalIndex.entriesFor(attempt.id, deps.executionJournal, budget);
     const dense = readDenseArray(rawEntries, MAX_ATTEMPT_JOURNAL_ENTRIES);
     if (dense.kind !== 'ok') {
       throw new Error('journal entries unreadable');
@@ -1754,42 +1873,51 @@ async function recordRemovalJournalEntry(
     if (listed.some((entry) => entry['id'] === id)) {
       id = `${attempt.id}:collect:completed:${runId}`;
     }
-    await withBudget(
-      deps.executionJournal.appendJournalEntry({
-        id,
-        attemptId: attempt.id,
-        workOrderId: attempt.workOrderId,
-        action: 'collect',
-        baseCommit: attempt.baseCommit,
-        recordedAtIso: nowIso,
-        status: 'completed',
-        sessionId: null,
-        detail,
-      }),
-      budget,
-    );
+    const entry: ActionJournalEntryRecord = {
+      id,
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'collect',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'completed',
+      sessionId: null,
+      detail,
+    };
+    try {
+      await withBudget(deps.executionJournal.appendJournalEntry(entry), budget);
+    } catch (appendError) {
+      // A timed-out append may still have landed: read this attempt per attempt from now on.
+      journalIndex.markStale(attempt.id);
+      throw appendError;
+    }
+    journalIndex.recordAppended(entry);
     return null;
   } catch (error) {
     const reason = sanitizeJournalFailureReason(error);
     // Best-effort fallback: record the failed append as ambiguous evidence.
     try {
-      await withBudget(
-        deps.executionJournal.appendJournalEntry({
-          id: `${attempt.id}:collect:reap-journal-failed:${runId}:${nowIso}`,
-          attemptId: attempt.id,
-          workOrderId: attempt.workOrderId,
-          action: 'collect',
-          baseCommit: attempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'ambiguous',
-          sessionId: null,
-          detail:
-            `Removed the lane worktree for attempt ${attempt.id} ` +
-            `(branch ${branchForRun(runId)} kept at ${branchTip}); ` +
-            `journal append failed: ${reason}`,
-        }),
-        budget,
-      );
+      const fallback: ActionJournalEntryRecord = {
+        id: `${attempt.id}:collect:reap-journal-failed:${runId}:${nowIso}`,
+        attemptId: attempt.id,
+        workOrderId: attempt.workOrderId,
+        action: 'collect',
+        baseCommit: attempt.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'ambiguous',
+        sessionId: null,
+        detail:
+          `Removed the lane worktree for attempt ${attempt.id} ` +
+          `(branch ${branchForRun(runId)} kept at ${branchTip}); ` +
+          `journal append failed: ${reason}`,
+      };
+      try {
+        await withBudget(deps.executionJournal.appendJournalEntry(fallback), budget);
+      } catch (fallbackError) {
+        journalIndex.markStale(attempt.id);
+        throw fallbackError;
+      }
+      journalIndex.recordAppended(fallback);
     } catch {
       // Even the fallback append failed; the failure still surfaces via `journalFailed`.
     }

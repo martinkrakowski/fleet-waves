@@ -91,6 +91,7 @@ import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.j
 import {
   isCiOrderedGateCommandList,
   invokesPackageScript,
+  gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
@@ -536,25 +537,19 @@ function environmentNotInstalledResult(
 /**
  * TP5A1: a `lint:arch` command whose executor classified the run as a typed
  * timeout (`errorCode: 'timeout'`) is the architecture budget expiring, not a
- * finding. The classification comes only from the typed signal — free-text
- * error output is never matched — and it is a hard `fail` with the typed
- * cause, so the attempt's owner sees the budget, not a red herring finding.
+ * finding. The classification comes only from the typed signal (free-text
+ * error output is never matched). It is `unknown` with a fixed detail and no
+ * cause: the run retries once and then parks, and never starts a fix round.
  */
-function lintArchTimeoutResult(
-  name: string,
-  run: CommandRunResult,
-  command: GateCommand,
-  durationMs: number,
-): GatePredicateResult {
+function lintArchTimeoutResult(name: string, run: CommandRunResult, durationMs: number): GatePredicateResult {
   const outputTail = boundedRedactedOutputTail(run.stdout, run.stderr);
   return {
     name,
     kind: 'command',
-    verdict: 'fail',
+    verdict: 'unknown',
     exitCode: run.exitCode,
     durationMs,
-    detail: detailForCommand(run, command, undefined),
-    cause: 'lint-arch-timeout',
+    detail: 'lint:arch timed out before it finished',
     ...(outputTail === undefined ? {} : { outputTail }),
   };
 }
@@ -2342,8 +2337,29 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return resourceExhaustedResult(name, run.exitCode, this.nowMs() - started);
     }
 
+    // LINTARCH2: `lint:arch` exits 2 when the linter could not run (missing
+    // binary, unparseable output, crash), never when it found violations (1).
+    // That is an infrastructure outcome, so it is `unknown` (retry, then park)
+    // and never `fail` (which sends a fix round). Matched on the frozen argv
+    // of the command alone, never on output text; no cause is attached.
+    if (
+      run.error === undefined &&
+      run.exitCode === 2 &&
+      gateArgvEquals(command.argv, ['yarn', 'lint:arch'])
+    ) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs: this.nowMs() - started,
+        detail: 'linter could not run (exit 2)',
+      };
+    }
+
     // TP5A1: `lint:arch` whose executor classified the run as a typed timeout
-    // is the architecture budget expiring, never a finding. Only the typed
+    // is the architecture budget expiring, never a finding: unknown, retry
+    // then park, never a fix round. Only the typed
     // signal classifies it, and only on a run that honours the port contract:
     // a timeout is a run that never reported its own exit code (`null`) and
     // carries the executor's error, never a completed run with an exit code.
@@ -2358,7 +2374,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       run.error !== undefined &&
       ownDataProperty(run, 'errorCode').value === 'timeout'
     ) {
-      return lintArchTimeoutResult(name, run, command, this.nowMs() - started);
+      return lintArchTimeoutResult(name, run, this.nowMs() - started);
     }
 
     const raw = rawVerdict(run, this.isRemote(executor));
