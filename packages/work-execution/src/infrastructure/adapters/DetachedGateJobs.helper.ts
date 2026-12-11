@@ -607,6 +607,24 @@ function sameListing(a: GateJobListResult, b: GateJobListResult): boolean {
   });
 }
 
+/** How long a shadow comparison waits for the verb after the ssh answer is in hand. */
+const SHADOW_VERB_WAIT_MS = 5_000;
+
+/** The verb's outcome, or `undefined` when it throws or takes longer than the bound; never rejects. */
+async function boundedShadowWait<T>(pending: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending.catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), SHADOW_VERB_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /** The coarse outcome of an ssh poll, for the shadow comparison. */
 function sshPollClass(result: DetachedPollResult): string {
   if (result.state !== 'done') return result.state;
@@ -841,10 +859,11 @@ export class DetachedGateJobs {
     const verbs = request.mode === 'read' && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
     if (verbs === undefined) return this.pollOverSsh(request);
     try {
-      const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
-      if (verbs.mode === 'on') return await this.answerPollFromVerb(request, outcome);
+      if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
+      // Shadow: the ssh answer is read first and is returned; a stalled agent only loses its comparison.
       const viaSsh = await this.pollOverSsh(request);
-      if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
+      const outcome = await boundedShadowWait(pollGateJobOverVerb(verbs, request.jobRef));
+      if (outcome !== undefined && verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
       return viaSsh;
     } catch {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };

@@ -10,7 +10,7 @@ import type { CommandRunResult } from '../../../application/ports/out/CommandExe
 import { DetachedGateJobs, type DetachedPollRequest } from '../DetachedGateJobs.helper.js';
 import { sshOrHostdExecutor } from '../ExecutorSelector.adapter.js';
 import { HostdExecutor } from '../HostdExecutor.adapter.js';
-import type { HostVerbResult, HostdVerbMode } from '../HostVerbs.helper.js';
+import type { HostVerbResult, HostdMode } from '../HostVerbs.helper.js';
 import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 
 const HASH = 'a'.repeat(24);
@@ -55,7 +55,7 @@ interface Setup {
 }
 
 function setup(
-  mode: HostdVerbMode | undefined,
+  mode: HostdMode | undefined,
   verbAnswer: HostVerbResult | (() => HostVerbResult),
   sshAnswer: string | CommandRunResult = 'RUNNING 1999000 2001000',
   root?: string,
@@ -191,6 +191,29 @@ describe('listJobs over the verb', () => {
       throw new Error('boom');
     });
     expect(await thrown.jobs.listJobs()).toEqual({ ok: true, jobs: [] });
+  });
+
+  it('in mode shadow, poll returns the ssh answer promptly when the verb never resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      const s = setup('shadow', poll({}), 'RUNNING 1999000 2001000');
+      s.verb.mockImplementation(() => new Promise(() => undefined));
+      const order: string[] = [];
+      s.ssh.mockImplementation(async () => {
+        order.push('ssh');
+        return sshOk('RUNNING 1999000 2001000');
+      });
+      s.verb.mockImplementation(() => {
+        order.push('verb');
+        return new Promise(() => undefined);
+      });
+      const pending = s.jobs.poll(request());
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(pending).resolves.toMatchObject({ state: 'running' });
+      expect(order).toEqual(['ssh', 'verb']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('in mode shadow, a differing verb state or listing counts one mismatch and ssh answers', async () => {

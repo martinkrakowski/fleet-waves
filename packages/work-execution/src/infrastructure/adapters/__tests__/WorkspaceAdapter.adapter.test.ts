@@ -9,6 +9,26 @@ import {
 } from '../WorkspaceAdapter.adapter.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { RECOVERY_GIT_CONFIG } from '../WorkspaceAdapter.adapter.js';
+import { pinnedLocalGitArgv } from '../GitClonePinning.helper.js';
+
+const CONFIG_READ_ARGS = ['config', '-z', '--local', '--includes', '--name-only', '--list'];
+
+/** A pinned `env ... git -C <path> ...` call, or a bare `git` call. */
+function isGit(argv: readonly string[]): boolean {
+  return argv[0] === 'git' || (argv[0] === 'env' && argv.includes('git'));
+}
+
+/** The git arguments after `git -C <path>`. */
+function gitArgsOf(argv: readonly string[]): string[] {
+  return argv.slice(argv.indexOf('git') + 3);
+}
+
+function isConfigRead(argv: readonly string[]): boolean {
+  return isGit(argv) && CONFIG_READ_ARGS.every((word, i) => argv[argv.length - CONFIG_READ_ARGS.length + i] === word);
+}
+
+const CONFIG_TRUSTED = { exitCode: 0, stdout: '', stderr: '' };
 
 describe('resetWouldDestroyUntracked (Findings 3 & 5)', () => {
   it('detects collision when an untracked directory obstructs a staged addition', () => {
@@ -215,7 +235,7 @@ describe('WorkspaceAdapter verifySavedPatch', () => {
   it('returns true when git apply --check -R succeeds', async () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
-        if (argv[0] === 'git' && argv.includes('apply') && argv.includes('--check') && argv.includes('-R')) {
+        if (isGit(argv) && argv.includes('apply') && argv.includes('--check') && argv.includes('-R')) {
           return { exitCode: 0, stdout: '', stderr: '' };
         }
         return { exitCode: 0, stdout: '', stderr: '' };
@@ -233,7 +253,7 @@ describe('WorkspaceAdapter verifySavedPatch', () => {
   it('returns false when git apply --check -R fails', async () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
-        if (argv[0] === 'git' && argv.includes('apply')) {
+        if (isGit(argv) && argv.includes('apply')) {
           return { exitCode: 1, stdout: '', stderr: 'error: patch failed' };
         }
         return { exitCode: 0, stdout: '', stderr: '' };
@@ -254,8 +274,9 @@ describe('WorkspaceAdapter resetWorktreeToHead (Findings 3 & 5)', () => {
     const executedGitArgs: string[][] = [];
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
-        if (argv[0] === 'git') {
-          const gitArgs = argv.slice(3); // skip git, -C, worktreePath
+        if (isGit(argv)) {
+          if (isConfigRead(argv)) return CONFIG_TRUSTED;
+          const gitArgs = gitArgsOf(argv); // skip git, -C, worktreePath
           executedGitArgs.push(gitArgs);
           const cmd = argv.join(' ');
           if (cmd.includes('rev-parse HEAD')) {
@@ -318,8 +339,9 @@ describe('WorkspaceAdapter resetWorktreeToHead (Findings 3 & 5)', () => {
     const executedGitArgs: string[][] = [];
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
-        if (argv[0] === 'git') {
-          const gitArgs = argv.slice(3);
+        if (isGit(argv)) {
+          if (isConfigRead(argv)) return CONFIG_TRUSTED;
+          const gitArgs = gitArgsOf(argv);
           executedGitArgs.push(gitArgs);
           const cmd = argv.join(' ');
           if (cmd.includes('rev-parse HEAD')) {
@@ -361,6 +383,105 @@ describe('WorkspaceAdapter resetWorktreeToHead (Findings 3 & 5)', () => {
   });
 });
 
+describe('WorkspaceAdapter recovery configuration check', () => {
+  type ConfigMode = 'untrusted' | 'failed' | 'throws';
+
+  function configExecutor(mode: ConfigMode): { executor: CommandExecutorPort; argvs: string[][] } {
+    const argvs: string[][] = [];
+    const executor: CommandExecutorPort = {
+      run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
+        argvs.push([...argv]);
+        if (isConfigRead(argv)) {
+          if (mode === 'throws') throw new Error('boom');
+          return mode === 'untrusted'
+            ? { exitCode: 0, stdout: 'core.fsmonitor\0', stderr: '' }
+            : { exitCode: 128, stdout: '', stderr: 'bad' };
+        }
+        if (argv.join(' ').includes('pwd -P')) return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
+        if (argv[0] === 'test') return { exitCode: 1, stdout: '', stderr: '' };
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }),
+    };
+    return { executor, argvs };
+  }
+
+  const gitRuns = (argvs: readonly string[][]): string[][] => argvs.filter((argv) => isGit(argv));
+
+  it('preserveWorktreeEdits refuses an untrusted configuration before any temp file or git write', async () => {
+    const { executor, argvs } = configExecutor('untrusted');
+    const result = await new WorkspaceAdapter({ executor }).preserveWorktreeEdits({
+      worktreePath: '/var/lane/wt',
+      patchPath: '/patch/target.patch',
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(gitRuns(argvs)).toHaveLength(1);
+    expect(argvs.some((argv) => argv[0] === 'mktemp')).toBe(false);
+  });
+
+  it.each(['failed', 'throws'] as const)(
+    'preserveWorktreeEdits reports an error when the configuration read %s',
+    async (mode) => {
+      const { executor, argvs } = configExecutor(mode);
+      const result = await new WorkspaceAdapter({ executor }).preserveWorktreeEdits({
+        worktreePath: '/var/lane/wt',
+        patchPath: '/patch/target.patch',
+      });
+      expect(result).toEqual({ outcome: 'error', reason: 'worktree configuration could not be read' });
+      expect(gitRuns(argvs)).toHaveLength(1);
+      expect(argvs.some((argv) => argv[0] === 'mktemp')).toBe(false);
+    },
+  );
+
+  it.each(['untrusted', 'failed', 'throws'] as const)(
+    'verifySavedPatch returns false and runs no apply when the configuration is %s',
+    async (mode) => {
+      const { executor, argvs } = configExecutor(mode);
+      const result = await new WorkspaceAdapter({ executor }).verifySavedPatch({
+        worktreePath: '/var/lane/wt',
+        patchPath: '/patch/target.patch',
+      });
+      expect(result).toBe(false);
+      expect(argvs.some((argv) => argv.includes('apply'))).toBe(false);
+    },
+  );
+
+  it('verifySavedPatch runs the apply check as one pinned call', async () => {
+    const argvs: string[][] = [];
+    const executor: CommandExecutorPort = {
+      run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
+        argvs.push([...argv]);
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }),
+    };
+    expect(
+      await new WorkspaceAdapter({ executor }).verifySavedPatch({
+        worktreePath: '/var/lane/wt',
+        patchPath: '/patch/target.patch',
+      }),
+    ).toBe(true);
+    expect(argvs.at(-1)).toEqual(
+      pinnedLocalGitArgv('/var/lane/wt', [...RECOVERY_GIT_CONFIG, 'apply', '--check', '-R', '/patch/target.patch']),
+    );
+  });
+
+  it('resetWorktreeToHead refuses an untrusted configuration before reading HEAD or resetting', async () => {
+    const { executor, argvs } = configExecutor('untrusted');
+    const result = await new WorkspaceAdapter({ executor }).resetWorktreeToHead({ worktreePath: '/var/lane/wt' });
+    expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(gitRuns(argvs)).toHaveLength(1);
+  });
+
+  it.each(['failed', 'throws'] as const)(
+    'resetWorktreeToHead reports an error when the configuration read %s',
+    async (mode) => {
+      const { executor, argvs } = configExecutor(mode);
+      const result = await new WorkspaceAdapter({ executor }).resetWorktreeToHead({ worktreePath: '/var/lane/wt' });
+      expect(result).toEqual({ outcome: 'error', reason: 'worktree configuration could not be read' });
+      expect(gitRuns(argvs)).toHaveLength(1);
+    },
+  );
+});
+
 describe('topLevelTrackedPathspecs (GB3)', () => {
   it('extracts unique top-level directories and root files with literal prefix', () => {
     const tracked = [
@@ -392,8 +513,9 @@ describe('WorkspaceAdapter filter driver neutralization (GB3)', () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
         const cmd = argv.join(' ');
-        if (argv[0] === 'git') {
-          executedGitArgs.push(argv.slice(3));
+        if (isGit(argv)) {
+          if (isConfigRead(argv)) return CONFIG_TRUSTED;
+          executedGitArgs.push(gitArgsOf(argv));
           if (cmd.includes('rev-parse HEAD')) {
             return { exitCode: 0, stdout: 'abcdef0123456789abcdef0123456789abcdef01\n', stderr: '' };
           }
@@ -434,7 +556,8 @@ describe('WorkspaceAdapter filter driver neutralization (GB3)', () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
         const cmd = argv.join(' ');
-        if (argv[0] === 'git') {
+        if (isGit(argv)) {
+          if (isConfigRead(argv)) return CONFIG_TRUSTED;
           if (cmd.includes('rev-parse HEAD')) {
             return { exitCode: 0, stdout: 'abcdef0123456789abcdef0123456789abcdef01\n', stderr: '' };
           }

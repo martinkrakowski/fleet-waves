@@ -21,11 +21,11 @@ export type HostVerbResult =
   | { readonly ok: false; readonly kind: 'refusal'; readonly code: HostdErrorCode }
   | HostVerbTransportFailure;
 
-/** The host agent setting that routes a verb: `shadow` compares it with ssh, `on` answers from it. */
-export type HostdVerbMode = 'shadow' | 'on';
+/** `shadow` keeps the ssh answer authoritative; `on` makes the verb answer authoritative. */
+export type HostdMode = 'shadow' | 'on';
 
 export interface HostVerbs {
-  readonly mode: HostdVerbMode;
+  readonly mode: HostdMode;
   verb(name: VerbName, args: JsonObject): Promise<HostVerbResult>;
   close(): Promise<void>;
 }
