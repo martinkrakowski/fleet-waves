@@ -168,7 +168,7 @@ describe('gate.start handler', () => {
 
     const toolDir = path.join(bare.dir, 'tools');
     await mkdir(toolDir);
-    for (const name of ['sh', 'timeout', 'python3']) {
+    for (const name of ['sh', 'timeout', 'python3', 'date', 'mv']) {
       await copyFile(sourceOf(name), path.join(toolDir, name));
       await chmod(path.join(toolDir, name), 0o755);
     }
