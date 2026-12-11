@@ -19,7 +19,7 @@
     "sync": "hexagen sync",
     "sync:dry": "hexagen sync --dry-run",
     "sync:check": "hexagen sync --check --allow-dirty",
-    "lint:arch": "hexagen arch validate",
+    "lint:arch": "node scripts/lint-arch.mjs",
     "check:hostile-input": "node scripts/check-hostile-input-ratchet.mjs",
     "check:model-family-fixtures": "sh scripts/check-model-family-fixtures.sh",
     "check:turbo-env": "node scripts/check-turbo-env.mjs",
