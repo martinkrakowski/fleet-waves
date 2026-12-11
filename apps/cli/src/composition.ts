@@ -1536,7 +1536,7 @@ export function validateGateSettleMs(options: FleetCliRuntimeOptions | undefined
 }
 
 export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCliRuntime {
-  validateGateSettleMs(options);
+  const gateSettleMs = validateGateSettleMs(options);
   const stateDir = options?.stateDir;
   // Taken before any adapter is composed (some create the directory): the relaunch commands refuse
   // a state directory that did not exist as a directory instead of reading it as an empty installation.
@@ -1706,6 +1706,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const { execution } = composeExecution({
     stateDir,
     options,
+    ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
     installationModel,
     runnerHost,
     runnerProfile,

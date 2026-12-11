@@ -53,6 +53,21 @@ describe("gateSettleMs wiring", () => {
     expect(() => createFleetCliRuntime(throwing)).toThrow(CliUsageError);
   });
 
+  it("gateSettleMs is read once and the validated value is what reaches the adapter", () => {
+    let reads = 0;
+    const options = {};
+    Object.defineProperty(options, "gateSettleMs", {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return reads === 1 ? 500 : -1;
+      },
+    });
+    const runtime = createFleetCliRuntime(options);
+    expect(composedGateSettleMs(runtime)).toBe(500);
+    expect(reads).toBe(1);
+  });
+
   it("e2e fixture exports gateSettleMs of 500 ms", () => {
     expect(E2E_GATE_SETTLE_MS).toBe(500);
   });
