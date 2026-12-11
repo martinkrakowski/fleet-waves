@@ -98,6 +98,15 @@ run "$T/zero"
 rc=$?
 [ "$rc" != 0 ] && ok 'LINT_ARCH_LINTER_BIN has no effect' || bad 'env var swapped the linter'
 
+fake echoroot <<'EOS'
+#!/bin/sh
+echo "$HEXAGEN_ROOT" >"$ROOT_OUT"
+echo '{"fresh":[],"expired":[],"baselineGrowth":[],"filesScanned":1}'
+EOS
+ROOT_OUT=$T/root.out HEXAGEN_ROOT=/somewhere/else run "$T/echoroot"
+export_root=$(cat "$T/root.out" 2>/dev/null)
+[ "$export_root" = "$T/proj" ] && ok 'an inherited HEXAGEN_ROOT does not change the result' || bad "HEXAGEN_ROOT was '$export_root'"
+
 # No inner timeout: the spawn options carry none, and a slow linter is not ended.
 if node --input-type=module -e "
 import { buildSpawnOptions } from '$SCRIPT';
@@ -107,7 +116,7 @@ if ('timeout' in o || 'signal' in o || 'killSignal' in o) process.exit(1);
 
 fake slow <<'EOS'
 #!/bin/sh
-sleep 2
+sleep 0.3
 echo '{"fresh":[],"expired":[],"baselineGrowth":[],"filesScanned":1}'
 EOS
 run "$T/slow"

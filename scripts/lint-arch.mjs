@@ -11,8 +11,10 @@ import { fileURLToPath } from 'node:url';
 export const MAX_BUFFER = 32 * 1024 * 1024;
 
 // The spawn options carry no `timeout`: that is the whole point of this script.
+// HEXAGEN_ROOT is pinned to the project root found here, so an inherited value that points
+// at another project cannot change what is checked.
 export function buildSpawnOptions(cwd) {
-  return { cwd, maxBuffer: MAX_BUFFER };
+  return { cwd, maxBuffer: MAX_BUFFER, env: { ...process.env, HEXAGEN_ROOT: cwd } };
 }
 
 export function findProjectRoot(from) {
