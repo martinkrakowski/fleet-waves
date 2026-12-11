@@ -7,6 +7,14 @@ export interface HttpRequest {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: Uint8Array;
   readonly signal: AbortSignal;
+  /**
+   * Port contract: the adapter MUST stop reading and fail with an Error whose message is
+   * `response-too-large` once the response body exceeds this many bytes, counting the bytes it
+   * actually reads and never trusting Content-Length. The transport passes it on every request.
+   */
+  readonly maxResponseBytes: number;
+  /** Frames a response may carry; informational for the adapter, enforced again by the transport. */
+  readonly maxResponseFrames: number;
 }
 
 export interface HttpResponse {
@@ -96,6 +104,11 @@ async function readCredentialHeaders(auth: RunnerAuth, use: CredentialUse): Prom
 const DEFAULT_MAX_RESPONSE_FRAMES = 64;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
+/** A limit is used only as a positive safe integer; anything else (Infinity, NaN, negative, fractional) is the default. */
+function limitOrDefault(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
 /** A 200 body is newline-delimited frames; any malformed line, or a body past the bounds, refuses the whole body. */
 function decodeBody(body: Uint8Array, maxFrames: number, maxBytes: number): JobProtocolFrame[] {
   if (body.byteLength === 0) return [];
@@ -133,8 +146,9 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
   let closed = false;
   let failed = false;
   let pumping = false;
-  const maxResponseFrames = options.maxResponseFrames ?? DEFAULT_MAX_RESPONSE_FRAMES;
-  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const maxResponseFrames = limitOrDefault(options.maxResponseFrames, DEFAULT_MAX_RESPONSE_FRAMES);
+  const maxResponseBytes = limitOrDefault(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES);
+  const inflight = new Set<() => void>();
 
   const assertUsable = (): void => {
     if (closed) throw new Error('transport-closed');
@@ -153,21 +167,25 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
   const exchange = async (url: string, headers: Record<string, string>, body: Uint8Array): Promise<HttpResponse> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let abort: () => void = () => undefined;
     const cutoff = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
+      abort = () => {
         controller.abort();
         reject(new Error('http-failed'));
-      }, options.requestTimeoutMs);
+      };
+      timer = setTimeout(abort, options.requestTimeoutMs);
     });
+    inflight.add(abort);
     try {
       const answer: unknown = await Promise.race([
-        options.client.request({ method: 'POST', url, headers, body, signal: controller.signal }),
+        options.client.request({ method: 'POST', url, headers, body, signal: controller.signal, maxResponseBytes, maxResponseFrames }),
         cutoff,
       ]);
       return asResponse(answer);
-    } catch {
-      throw new Error('http-failed');
+    } catch (error) {
+      throw new Error(error instanceof Error && error.message === 'response-too-large' ? 'response-too-large' : 'http-failed');
     } finally {
+      inflight.delete(abort);
       clearTimeout(timer);
     }
   };
@@ -233,6 +251,7 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
     close() {
       closed = true;
       queue.length = 0;
+      for (const abort of [...inflight]) abort();
     },
   };
 }

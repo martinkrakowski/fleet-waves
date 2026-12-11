@@ -302,8 +302,12 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
         return false;
       }
     };
-    const concludeResult = async (end: JobEndCode): Promise<JobEndCode> =>
-      (await journal('result', end)) ? end : 'audit-failed';
+    const concludeResult = async (end: JobEndCode): Promise<JobEndCode> => {
+      lease.sealed = end;
+      if (await journal('result', end)) return end;
+      lease.sealed = 'audit-failed';
+      return 'audit-failed';
+    };
 
     if (definition === undefined || definition.verbClass !== 'read' || !registered.has(frame.verb)) {
       return concludeResult('refused-verb');

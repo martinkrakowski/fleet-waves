@@ -196,6 +196,61 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect((await ok.next()).done).toBe(false);
   });
 
+  it('every request carries the response limits, and a client that enforces them while streaming ends receive with response-too-large', async () => {
+    const f = fixture((request) => {
+      expect(request.maxResponseBytes).toBe(100);
+      expect(request.maxResponseFrames).toBe(3);
+      let read = 0;
+      for (const chunk of [new Uint8Array(60), new Uint8Array(60), new Uint8Array(60)]) {
+        read += chunk.byteLength;
+        if (read > request.maxResponseBytes) throw new Error('response-too-large');
+      }
+      return reply(200);
+    });
+    const transport = f.make({ maxResponseBytes: 100, maxResponseFrames: 3 });
+    expect(await nextError(transport.receive()[Symbol.asyncIterator]())).toBe('response-too-large');
+    expect(f.requests.length).toBeGreaterThan(0);
+    expect(f.requests.every((request) => request.maxResponseBytes === 100 && request.maxResponseFrames === 3)).toBe(true);
+  });
+
+  it('frame posts also carry the limits', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    await settle();
+    await settle();
+    expect(f.requests.length).toBeGreaterThanOrEqual(2);
+    expect(f.requests.every((request) => request.maxResponseBytes === 4 * 1024 * 1024 && request.maxResponseFrames === 64)).toBe(true);
+  });
+
+  it.each([Infinity, NaN, -1, 0, 1.5])('an invalid limit (%s) falls back to the default bound, never unbounded', async (bad) => {
+    const many = text(Array.from({ length: 65 }, () => grantLine));
+    const f = fixture(route(() => reply(200, many)));
+    const transport = f.make({ maxResponseFrames: bad, maxResponseBytes: bad });
+    expect(await nextError(transport.receive()[Symbol.asyncIterator]())).toBe('response-too-large');
+    expect(f.requests[0]?.maxResponseBytes).toBe(4 * 1024 * 1024);
+    expect(f.requests[0]?.maxResponseFrames).toBe(64);
+  });
+
+  it('close aborts the in-flight request so a pending read ends promptly', async () => {
+    let signal: AbortSignal | undefined;
+    const f = fixture(
+      (request) =>
+        new Promise<HttpResponse>((_resolve, reject) => {
+          signal = request.signal;
+          request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    );
+    const transport = f.make({ requestTimeoutMs: 60_000 });
+    const pending = nextError(transport.receive()[Symbol.asyncIterator]());
+    await settle();
+    transport.close();
+    expect(signal?.aborted).toBe(true);
+    await expect(pending).resolves.toBe('http-failed');
+  });
+
   it('a non-200 and non-204 status ends receive', async () => {
     for (const status of [500, 404]) {
       const f = fixture(route(() => reply(status)));

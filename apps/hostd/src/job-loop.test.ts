@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createAuditLog, type AuditEntry, type AuditLog, type AuditWriteResult } from './audit-log.js';
 import { handlerExecutor, runJobLoop, type JobEnd, type JobExecutor } from './job-loop.js';
 import { createProcessGroup } from './process-group.js';
+import { createPullTransport, type HttpRequest, type HttpResponse } from './pull-transport.js';
 import type { VerbHandler, VerbHandlerOutcome } from './session.js';
 import type { HostdTransport } from './transport.js';
 
@@ -754,5 +755,86 @@ describe('runJobLoop outcome artifact', () => {
     await s.loop;
     expect(s.h.state.closed).toBe(true);
     expect(s.h.state.finalized).toBe(true);
+  });
+
+  it.each([
+    ['refused-verb', { verb: 'gate.start' }],
+    ['invalid-args', { args: { unexpected: 1 } }],
+  ])('a cancel while the %s result audit write is pending leaves the record and the reported end in agreement', async (code, over) => {
+    let release: () => void = () => undefined;
+    let held = false;
+    const s = setup(handlerExecutor(probeMap([])), {
+      registered: ['host.probe', 'gate.start'],
+      hold: (entry) => {
+        if (entry.id !== 'job-1/result') return undefined;
+        held = true;
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now(), over));
+    await waitUntil(() => held);
+    s.h.push(cancel('operator'));
+    await flush();
+    release();
+    await flush();
+    s.h.end();
+    const ends = await s.loop;
+    expect(s.entries.find((entry) => entry.id === 'job-1/result')?.outcome).toBe(code);
+    expect(ends.map((end) => end.end)).toEqual([code]);
+  });
+
+  it('runJobLoop returns promptly at maxJobs while a pull request is in flight, because close aborts it', async () => {
+    const c = clock();
+    const encoded = (frames: readonly object[]): Uint8Array =>
+      new TextEncoder().encode(frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''));
+    let pulls = 0;
+    let aborted = false;
+    const client = {
+      request: (request: HttpRequest): Promise<HttpResponse> => {
+        if (!request.url.endsWith('/v1/runner/pull')) return Promise.resolve({ status: 200, body: new Uint8Array() });
+        pulls += 1;
+        if (pulls === 1) return Promise.resolve({ status: 200, body: encoded([grant(c.now()), job(c.now())]) });
+        return new Promise<HttpResponse>((_resolve, reject) => {
+          request.signal.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              reject(new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+      },
+    };
+    const transport = createPullTransport({
+      client,
+      auth: { credentialHeaders: () => ({ authorization: 'Bearer x' }) },
+      baseUrl: 'https://runner.example.test',
+      verbs: ['host.probe'],
+      pollIntervalMs: 10,
+      requestTimeoutMs: 60_000,
+      sleep: async () => undefined,
+      maxQueued: 8,
+    });
+    const audit: AuditLog = { record: async () => ({ ok: true }) as AuditWriteResult };
+    const started = Date.now();
+    const ends = await runJobLoop({
+      transport,
+      executor: handlerExecutor(probeMap([])),
+      registered: new Set(['host.probe']),
+      audit,
+      group: createProcessGroup(),
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+      maxJobs: 1,
+      killGraceMs: 200,
+    });
+    expect(ends.map((end) => end.end)).toEqual(['ok']);
+    expect(aborted).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
