@@ -79,8 +79,9 @@ export interface ReserveExecutionCapacityRequest {
    * The lane-runner hosts the reserve may choose among (H9a2). When given,
    * the choice happens inside the journal's locked read-modify-write: hosts
    * whose `kind` differs from `seatTool` are dropped, held reservations are
-   * counted per host name, and the host with the most free slots wins (ties
-   * by name). No free slot on any candidate is `no-capacity`; no candidate
+   * counted per host name, and the lowest-rank hosts with a free slot take
+   * turns in declared order, starting after the host of the previous first
+   * reservation. No free slot on any candidate is `no-capacity`; no candidate
    * matching the tool is a refusal that never falls back to another kind.
    * When absent, the legacy `hostId`/`maxSlots`/`worktreePath` path applies.
    */

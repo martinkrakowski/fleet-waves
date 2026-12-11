@@ -33,6 +33,12 @@ export interface ConductorPassPhaseTiming {
   readonly ms: number;
   /** Remote executor calls made while this phase was active. */
   readonly remoteCalls: number;
+  /** Host agent verb calls made while this phase was active; absent in older stored timings, which read as 0. */
+  readonly verbCalls?: number;
+  /** Verb calls that fell back to the older command path; absent reads as 0. */
+  readonly verbFallbacks?: number;
+  /** Verb answers that differed from the older command path's; absent reads as 0. */
+  readonly shadowMismatches?: number;
   /** Wall-time summary of those calls; sums per-call wall time (overlapping calls can exceed the phase ms); absent when none recorded. */
   readonly remoteCallMs?: RemoteCallDurationSummary;
 }
@@ -130,7 +136,36 @@ function readStateReads(value: unknown, round: boolean): readonly ConductorState
 interface PhaseReading {
   readonly ms: number;
   readonly remoteCalls: number;
+  readonly verbCalls?: number;
+  readonly verbFallbacks?: number;
+  readonly shadowMismatches?: number;
   readonly remoteCallMs?: RemoteCallDurationSummary;
+}
+
+interface VerbCounts {
+  readonly verbCalls: number;
+  readonly verbFallbacks: number;
+  readonly shadowMismatches: number;
+}
+
+/** Live verb counts of one reading: absent is 0, fractions round, anything negative, non-numeric or over the cap is undefined. */
+function liveVerbCounts(reading: PhaseReading | undefined): VerbCounts | undefined {
+  const one = (value: unknown): number | undefined => {
+    if (value === undefined) {
+      return 0;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return undefined;
+    }
+    const rounded = Math.round(value);
+    return rounded >= 0 && isCount(rounded) ? rounded : undefined;
+  };
+  const verbCalls = one(reading?.verbCalls);
+  const verbFallbacks = one(reading?.verbFallbacks);
+  const shadowMismatches = one(reading?.shadowMismatches);
+  return verbCalls === undefined || verbFallbacks === undefined || shadowMismatches === undefined
+    ? undefined
+    : { verbCalls, verbFallbacks, shadowMismatches };
 }
 
 /**
@@ -157,7 +192,7 @@ export function conductorPassTimingOf(
     let accounted = 0;
     for (const phase of CONDUCTOR_PASS_PHASES) {
       if (phase === 'decide') {
-        phases.push({ phase, ms: 0, remoteCalls: 0 });
+        phases.push({ phase, ms: 0, remoteCalls: 0, verbCalls: 0, verbFallbacks: 0, shadowMismatches: 0 });
         continue;
       }
       const reading = snapped[phase];
@@ -166,16 +201,25 @@ export function conductorPassTimingOf(
       if (!isCount(ms) || !isCount(calls)) {
         return null;
       }
+      const verbs = liveVerbCounts(reading);
+      if (verbs === undefined) {
+        return null;
+      }
       const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
       accounted += ms;
-      phases.push({ phase, ms, remoteCalls: calls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+      phases.push({ phase, ms, remoteCalls: calls, ...verbs, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
     const decideReading = snapped.decide;
     const decideRemoteCallMs = decideReading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(decideReading.remoteCallMs);
+    const decideVerbs = liveVerbCounts(decideReading);
+    if (decideVerbs === undefined) {
+      return null;
+    }
     phases[0] = {
       phase: 'decide',
       ms: Math.max(0, total - accounted),
       remoteCalls: decideReading === undefined ? 0 : Math.max(0, Math.round(decideReading.remoteCalls)),
+      ...decideVerbs,
       ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
     };
     let readStates: readonly ConductorStateReadTiming[] | undefined;
@@ -223,8 +267,16 @@ export function readConductorPassTiming(raw: unknown, isProxy: IsProxy = () => f
       if (!isPhase(phase.phase) || !isCount(phase.ms) || !isCount(phase.remoteCalls)) {
         return null;
       }
+      const storedVerbs: number[] = [];
+      for (const value of [phase.verbCalls, phase.verbFallbacks, phase.shadowMismatches]) {
+        if (value !== undefined && !isCount(value)) {
+          return null;
+        }
+        storedVerbs.push(value ?? 0);
+      }
+      const [verbCalls = 0, verbFallbacks = 0, shadowMismatches = 0] = storedVerbs;
       const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
-      phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+      phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
     }
     // An unreadable stateReads costs only itself: the phase timing is still valid.
     const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
