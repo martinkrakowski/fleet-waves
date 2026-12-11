@@ -23,7 +23,7 @@ fake() { # $1 name, body via stdin
 }
 
 run() { # $1 = linter path; sets rc, out, err
-  (cd "$T/proj" && LINT_ARCH_LINTER_BIN=$1 node "$SCRIPT" >"$T/out" 2>"$T/err")
+  (cd "$T/proj" && node --input-type=module -e "import {main} from '$SCRIPT'; process.exitCode = await main(process.cwd(), {linterBin: process.argv[1]})" "$1" >"$T/out" 2>"$T/err")
   rc=$?
   out=$(cat "$T/out")
   err=$(cat "$T/err")
@@ -70,6 +70,33 @@ run "$T/sig"
 
 run "$T/does-not-exist"
 [ "$rc" = 2 ] && ok 'exits 2 when the linter cannot be spawned' || bad "spawn error: rc=$rc"
+
+fake nojson1 <<'EOS'
+#!/bin/sh
+echo 'boom' >&2
+exit 1
+EOS
+run "$T/nojson1"
+[ "$rc" = 2 ] && ok 'exits 2 on exit 1 without JSON' || bad "exit 1 no json: rc=$rc"
+
+fake trunc <<'EOS'
+#!/bin/sh
+echo '{"fresh":[],"expired":[],"baselineGr'
+EOS
+run "$T/trunc"
+[ "$rc" = 2 ] && ok 'exits 2 on a truncated JSON line' || bad "truncated: rc=$rc"
+
+fake zero <<'EOS'
+#!/bin/sh
+echo '{"fresh":[],"expired":[],"baselineGrowth":[],"filesScanned":0}'
+EOS
+run "$T/zero"
+[ "$rc" = 2 ] && ok 'exits 2 when filesScanned is 0' || bad "filesScanned 0: rc=$rc"
+
+# The environment cannot swap the linter on the production path.
+(cd "$T/proj" && LINT_ARCH_LINTER_BIN="$T/compliant" node "$SCRIPT" >"$T/out" 2>"$T/err")
+rc=$?
+[ "$rc" != 0 ] && ok 'LINT_ARCH_LINTER_BIN has no effect' || bad 'env var swapped the linter'
 
 # No inner timeout: the spawn options carry none, and a slow linter is not ended.
 if node --input-type=module -e "

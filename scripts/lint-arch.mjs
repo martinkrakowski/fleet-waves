@@ -25,9 +25,7 @@ export function findProjectRoot(from) {
   }
 }
 
-export function resolveLinterBin(startDir, env = process.env) {
-  const override = env.LINT_ARCH_LINTER_BIN;
-  if (override !== undefined && override !== '') return override;
+export function resolveLinterBin(startDir) {
   let dir = resolve(startDir);
   for (;;) {
     const candidate = join(dir, 'node_modules', '.bin', 'hexagen-lint');
@@ -99,7 +97,7 @@ function numbered(lines, write) {
     .forEach((line, i) => write(`  ${i + 1}. ${line}`));
 }
 
-export async function main(cwd = process.cwd(), env = process.env) {
+export async function main(cwd = process.cwd(), { linterBin } = {}) {
   const root = findProjectRoot(cwd);
   let outcome;
   let stderr = '';
@@ -107,7 +105,7 @@ export async function main(cwd = process.cwd(), env = process.env) {
     outcome = couldNot(`no .architecture/manifest.yaml found from ${cwd}`);
   } else {
     console.log('Running architecture validation...\n');
-    const bin = resolveLinterBin(root, env);
+    const bin = linterBin ?? resolveLinterBin(root);
     if (bin === null) {
       outcome = couldNot('arch-linter not found — install @hexagen-monaco/arch-linter');
     } else {
