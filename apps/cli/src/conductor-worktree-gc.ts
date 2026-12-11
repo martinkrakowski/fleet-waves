@@ -923,6 +923,7 @@ export type WorktreeGcDecision =
   | {
       readonly decision: 'ran';
       readonly removed: number;
+      readonly alreadyRemoved?: number;
       readonly skipped: number;
       readonly refused: number;
       readonly capped: boolean;
@@ -974,6 +975,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
   return {
     decision: 'ran',
     removed: r.removed,
+    alreadyRemoved: r.alreadyRemoved,
     skipped: r.skipped,
     refused: r.refused,
     capped: r.capped,
