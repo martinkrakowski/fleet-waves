@@ -1040,10 +1040,7 @@ async function collectFilterDriverOverrides(
   worktreePath: string,
 ): Promise<string[] | null> {
   const result = await executor.run(
-    [
-      'git',
-      '-C',
-      worktreePath,
+    pinnedLocalGitArgv(worktreePath, [
       ...RECOVERY_GIT_CONFIG,
       'config',
       '-z',
@@ -1051,7 +1048,7 @@ async function collectFilterDriverOverrides(
       '--name-only',
       '--get-regexp',
       '^filter\\..*\\.(clean|smudge|process)$',
-    ],
+    ]),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (result.exitCode === 1) {
@@ -1152,10 +1149,12 @@ export async function writeAndVerifyPatch(
   }
   const indexGit = (...args: readonly string[]): string[] => [
     'env',
+    ...CLONE_LOCAL_GIT_ENV_VARS,
     `GIT_INDEX_FILE=${tempIndex}`,
     'git',
     '-C',
     worktreePath,
+    ...CLONE_GIT_CONFIG_PINS,
     ...RECOVERY_GIT_CONFIG,
     ...filterOverrides,
     ...args,
@@ -1196,7 +1195,7 @@ export async function writeAndVerifyPatch(
     return 'destination-exists';
   }
   const verify = await executor.run(
-    ['git', '-C', worktreePath, ...RECOVERY_GIT_CONFIG, 'apply', '--check', '-R', patchPath],
+    pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', '--check', '-R', patchPath]),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (verify.exitCode !== 0 || verify.error !== undefined) {
@@ -1710,7 +1709,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     worktreePath: string,
     args: readonly string[],
   ): Promise<{ ok: true; stdout: string } | { ok: false; reason: string }> {
-    const result = await executor.run(['git', '-C', worktreePath, ...COMMIT_GIT_CONFIG, ...args], {
+    const result = await executor.run(pinnedLocalGitArgv(worktreePath, [...COMMIT_GIT_CONFIG, ...args]), {
       timeoutMs: GIT_TIMEOUT_MS,
     });
     if (result.exitCode !== 0 || result.error !== undefined) {
@@ -1841,7 +1840,7 @@ export class WorkspaceAdapter implements WorkspacePort {
   ): Promise<CommitLaneOutputResult | null> {
     for (const ref of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
       const probe = await executor.run(
-        ['git', '-C', worktreePath, ...COMMIT_GIT_CONFIG, 'rev-parse', '--verify', '-q', ref],
+        pinnedLocalGitArgv(worktreePath, [...COMMIT_GIT_CONFIG, 'rev-parse', '--verify', '-q', ref]),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
       if (probe.error !== undefined || probe.exitCode === null) {
@@ -1917,6 +1916,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     const executor = executorStep.data;
 
     const { worktreePath } = request;
+
+    // 2b. Read the clone's own configuration before any staging or commit.
+    const configCheck = await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused') {
+      return { outcome: 'error', reason: 'worktree configuration is untrusted' };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { outcome: 'error', reason: 'worktree configuration could not be read' };
+    }
 
     // 3–4. Read HEAD and the checked-out branch.
     const headAndBranch = await this.laneCommitHeadAndBranch(executor, worktreePath);
@@ -2240,6 +2248,15 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: savedPatch ? 'destination-exists' : 'git-refused' };
     }
 
+    // 4b. Read the worktree's own configuration before any git command or temp file.
+    const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused') {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { outcome: 'error', reason: 'worktree configuration could not be read' };
+    }
+
     // 5-6. Write the binary-safe diff directly via git into a fresh temp file,
     //      move it without clobbering, verify it against the worktree with
     //      `git apply --check -R`, and read the byte count.
@@ -2276,8 +2293,18 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return false;
     }
+    const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome !== 'trusted') {
+      return false;
+    }
     const result = await executor.run(
-      ['git', '-C', request.worktreePath, ...RECOVERY_GIT_CONFIG, 'apply', '--check', '-R', request.patchPath],
+      pinnedLocalGitArgv(request.worktreePath, [
+        ...RECOVERY_GIT_CONFIG,
+        'apply',
+        '--check',
+        '-R',
+        request.patchPath,
+      ]),
       { timeoutMs: GIT_TIMEOUT_MS },
     );
     return result.exitCode === 0 && result.error === undefined;
@@ -2302,9 +2329,23 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return { outcome: 'error', reason: 'worktree host could not be resolved' };
     }
+    const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused') {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+    if (configCheck.outcome === 'unknown') {
+      return { outcome: 'error', reason: 'worktree configuration could not be read' };
+    }
     try {
-      const runGitInWorktree = (args: readonly string[]): Promise<string> =>
-        this.runGit(request.worktreePath, args, executor);
+      const runGitInWorktree = async (args: readonly string[]): Promise<string> => {
+        const result = await executor.run(pinnedLocalGitArgv(request.worktreePath, args), {
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        if (result.exitCode !== 0 || result.error !== undefined) {
+          throw new Error('git ' + String(args[0]) + ' failed');
+        }
+        return result.stdout;
+      };
 
       // 2. Read the head to report, and list the tracked paths reset would
       //    restore or clear: HEAD's tree AND the index — a staged addition is
@@ -2379,8 +2420,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     // escape aborts normalization before the untracked files are removed.
     let result: Awaited<ReturnType<CommandExecutorPort['run']>>;
     try {
+      const configCheck = await checkCloneConfigTrusted(executor, snap.worktreePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'error', reason: 'worktree configuration could not be read' };
+      }
       result = await executor.run(
-        ['git', '-C', snap.worktreePath, ...RECOVERY_GIT_CONFIG, 'clean', '-fd'],
+        pinnedLocalGitArgv(snap.worktreePath, [...RECOVERY_GIT_CONFIG, 'clean', '-fd']),
         { timeoutMs: GIT_TIMEOUT_MS },
       );
     } catch {
