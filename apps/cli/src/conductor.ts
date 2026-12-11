@@ -3312,9 +3312,27 @@ async function conductorHaltExit(
           outcome: 'recorded',
           halted: result.record.halted,
           changed: result.outcome === 'changed',
+          // A lift reports the runs still parked `halted`; the driver's next pass moves them.
+          ...(lift ? { haltedParkedRuns: await countHaltedParkedRuns(conductor, nowIso) } : {}),
         };
   io.stdout(`${JSON.stringify(printed)}\n`);
   return result.outcome === 'refused' ? 1 : 0;
+}
+
+/** Read-only count of the live runs parked `halted`; `null` when the listing is not available. */
+async function countHaltedParkedRuns(
+  conductor: FleetCliRuntime['conductor'],
+  nowIso: string,
+): Promise<number | null> {
+  try {
+    const inspected = await conductor.inspectLaneRuns.inspectLaneRuns({ nowIso, live: true });
+    if (inspected.outcome !== 'listed' || !Array.isArray(inspected.runs)) {
+      return null;
+    }
+    return inspected.runs.filter((run) => run.state === 'parked' && run.parked?.reason === 'halted').length;
+  } catch {
+    return null;
+  }
 }
 
 /**

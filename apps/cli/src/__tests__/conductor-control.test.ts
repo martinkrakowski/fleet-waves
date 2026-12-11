@@ -274,7 +274,78 @@ describe('fleet-v2 conductor (K7-4)', () => {
     expect(parseDocument(status.stdout)).toMatchObject({ halt: 'halted' });
     const lift = await runConductor(runtime, ['halt', '--lift']);
     expect(lift.code).toBe(0);
-    expect(parseDocument(lift.stdout)).toEqual({ outcome: 'recorded', halted: false, changed: true });
+    expect(parseDocument(lift.stdout)).toEqual({
+      outcome: 'recorded',
+      halted: false,
+      changed: true,
+      haltedParkedRuns: 0,
+    });
+  });
+
+  it('halt --lift reports the runs parked halted and leaves their records alone', async () => {
+    const runtime = makeRuntime(tempStateDir());
+    await seedParkedRun(runtime);
+    expect((await runConductor(runtime, ['halt'])).code).toBe(0);
+    const before = await runtime.conductor.laneRunRepository.get(RUN_ID);
+    const lift = await runConductor(runtime, ['halt', '--lift']);
+    expect(lift.code).toBe(0);
+    expect(parseDocument(lift.stdout)).toEqual({
+      outcome: 'recorded',
+      halted: false,
+      changed: true,
+      haltedParkedRuns: 1,
+    });
+    expect(await runtime.conductor.laneRunRepository.get(RUN_ID)).toEqual(before);
+  });
+
+  it('halt --lift returns exit 1 on refused marker write without reading runs', async () => {
+    const runtime = makeRuntime(tempStateDir());
+    let reads = 0;
+    const refusing: FleetCliRuntime = {
+      ...runtime,
+      conductor: {
+        ...runtime.conductor,
+        halt: {
+          set: async () => ({ outcome: 'refused', reason: 'write-failed' }),
+        } as unknown as FleetCliRuntime['conductor']['halt'],
+        inspectLaneRuns: {
+          inspectLaneRuns: async () => {
+            reads += 1;
+            throw new Error('x');
+          },
+        } as unknown as FleetCliRuntime['conductor']['inspectLaneRuns'],
+      },
+    };
+    const lift = await runConductor(refusing, ['halt', '--lift']);
+    expect(lift.code).toBe(1);
+    expect(parseDocument(lift.stdout)).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(reads).toBe(0);
+  });
+
+  it('halt --lift reports haltedParkedRuns null when inspectLaneRuns fails or returns non-array runs', async () => {
+    const runtime = makeRuntime(tempStateDir());
+    const listings: ReadonlyArray<() => Promise<unknown>> = [
+      async () => {
+        throw new Error('x');
+      },
+      async () => ({ outcome: 'not-found', runId: RUN_ID }),
+      async () => ({ outcome: 'listed', runs: null }),
+      async () => ({ outcome: 'listed', runs: 'none' }),
+    ];
+    for (const listing of listings) {
+      const unlisted: FleetCliRuntime = {
+        ...runtime,
+        conductor: {
+          ...runtime.conductor,
+          inspectLaneRuns: {
+            inspectLaneRuns: listing,
+          } as unknown as FleetCliRuntime['conductor']['inspectLaneRuns'],
+        },
+      };
+      const lift = await runConductor(unlisted, ['halt', '--lift']);
+      expect(lift.code).toBe(0);
+      expect(parseDocument(lift.stdout)).toMatchObject({ outcome: 'recorded', haltedParkedRuns: null });
+    }
   });
 
   it('stop records graceful, then force; a graceful stop after a force is refused', async () => {
