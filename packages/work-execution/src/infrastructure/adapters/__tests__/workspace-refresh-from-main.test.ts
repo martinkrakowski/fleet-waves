@@ -327,7 +327,7 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     expect(() => git(worktree, 'rev-parse', '--verify', '-q', 'CHERRY_PICK_HEAD')).toThrow();
   }, 30_000);
 
-  it('returns refreshed when origin/main is already an ancestor of HEAD', async () => {
+  it('returns the recorded result when a completed refresh is re-run after a crash', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
     const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
     const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
@@ -337,9 +337,14 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       throw new Error('expected the first refresh to land');
     }
 
-    // The replay (the run's record still holds the pre-refresh head) lands on the same answer and moves nothing.
+    // The replay (the journalled result names the new head) lands on the same answer and moves nothing.
     expect(
-      await adapter.refreshFromMain({ worktreePath: worktree, oldBaseCommit: baseCommit, headCommit: laneHead }),
+      await adapter.refreshFromMain({
+        worktreePath: worktree,
+        oldBaseCommit: baseCommit,
+        headCommit: laneHead,
+        refreshedHeadCommit: first.newHeadCommit,
+      }),
     ).toEqual({ outcome: 'refreshed', newBaseCommit: newMain, newHeadCommit: first.newHeadCommit });
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(first.newHeadCommit);
   }, 30_000);
@@ -359,6 +364,25 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       }),
     ).toEqual({ outcome: 'refused', reason: 'head-moved' });
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(newMain);
+    expect(git(worktree, 'cat-file', '-t', recorded)).toBe('commit');
+  }, 30_000);
+
+  it('refuses a tip on a descendant of origin/main that lacks the recorded head, keeping it reachable', async () => {
+    const { origin, worktree, baseCommit } = makeRepos();
+    const recorded = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+    const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+    git(worktree, 'fetch', '--quiet', 'origin');
+    git(worktree, 'reset', '--quiet', '--hard', newMain);
+    const other = commitFile(worktree, 'other.txt', 'x\n', 'unrelated');
+
+    expect(
+      await new WorkspaceAdapter({ executor: realExecutor }).refreshFromMain({
+        worktreePath: worktree,
+        oldBaseCommit: baseCommit,
+        headCommit: recorded,
+      }),
+    ).toEqual({ outcome: 'refused', reason: 'head-moved' });
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(other);
     expect(git(worktree, 'cat-file', '-t', recorded)).toBe('commit');
   }, 30_000);
 

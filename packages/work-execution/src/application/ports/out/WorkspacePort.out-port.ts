@@ -171,6 +171,8 @@ export interface RefreshFromMainRequest {
   readonly oldBaseCommit: string;
   /** The head the branch is expected to hold (40 lowercase hex); when given, a different head is refused. */
   readonly headCommit?: string;
+  /** The new head a completed refresh recorded; a branch tip equal to it on top of `origin/main` reads `refreshed` (crash recovery). */
+  readonly refreshedHeadCommit?: string;
   /** Routes the executor to the host that owns the worktree. */
   readonly recordedHost?: AttemptRunnerRecord | null;
 }
@@ -681,7 +683,7 @@ export interface WorkspacePort {
    * BASE1b: replay the lane's commits onto the fetched tip of `origin/main`
    * (never a rebase, never a merge commit). A conflict aborts the pick and
    * restores the branch; success moves the branch ref by compare-and-swap.
-   * Idempotent: a head that already contains `origin/main` reads `refreshed`.
+   * A tip other than the recorded head is `head-moved`, except the recorded refreshed head.
    */
   refreshFromMain?(request: RefreshFromMainRequest): Promise<RefreshFromMainResult>;
 

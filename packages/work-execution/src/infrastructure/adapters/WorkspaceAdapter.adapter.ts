@@ -1265,7 +1265,7 @@ function snapshotRefreshFromMainRequest(request: unknown): RefreshFromMainReques
   if (snap === null) {
     return null;
   }
-  const { worktreePath, oldBaseCommit, headCommit, recordedHost } = snap;
+  const { worktreePath, oldBaseCommit, headCommit, recordedHost, refreshedHeadCommit } = snap;
   if (typeof worktreePath !== 'string' || !isBoundedAbsolutePath(worktreePath)) {
     return null;
   }
@@ -1273,6 +1273,9 @@ function snapshotRefreshFromMainRequest(request: unknown): RefreshFromMainReques
     return null;
   }
   if (headCommit !== undefined && (typeof headCommit !== 'string' || !BASE_COMMIT_PATTERN.test(headCommit))) {
+    return null;
+  }
+  if (refreshedHeadCommit !== undefined && (typeof refreshedHeadCommit !== 'string' || !BASE_COMMIT_PATTERN.test(refreshedHeadCommit))) {
     return null;
   }
   if (recordedHost !== undefined && recordedHost !== null && typeof recordedHost !== 'object') {
@@ -2319,34 +2322,18 @@ export class WorkspaceAdapter implements WorkspacePort {
         return { outcome: 'refused', reason: 'git-refused' };
       }
 
-      // 3. Already refreshed (a replay after a crash): origin/main is an ancestor of the head.
-      const contained = await git(['merge-base', '--is-ancestor', newBase, oldHead]);
-      if (contained === null) {
-        return unknown('git merge-base did not answer');
-      }
-      if (contained.exitCode === 0) {
-        if (expectedHead !== undefined && expectedHead !== oldHead) {
-          // A replay head carries the replayed lane commits above origin/main; a branch that sits on
-          // origin/main (or behind it) does not, and the recorded lane commits would be lost.
-          const behind = await git(['merge-base', '--is-ancestor', oldHead, newBase]);
-          if (behind === null) {
+      // 3. The branch tip must be the recorded lane head exactly. The one exception is crash
+      // recovery: the run's own journalled refresh result names the new head and the tip equals it.
+      if (expectedHead !== undefined && expectedHead !== oldHead) {
+        if (snap.refreshedHeadCommit !== undefined && snap.refreshedHeadCommit === oldHead) {
+          const onMain = await git(['merge-base', '--is-ancestor', newBase, oldHead]);
+          if (onMain === null) {
             return unknown('git merge-base did not answer');
           }
-          if (behind.exitCode === 0) {
-            return { outcome: 'refused', reason: 'head-moved' };
-          }
-          if (behind.exitCode !== 1) {
-            return { outcome: 'refused', reason: 'git-refused' };
+          if (onMain.exitCode === 0) {
+            return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: oldHead };
           }
         }
-        return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: oldHead };
-      }
-      if (contained.exitCode !== 1) {
-        return { outcome: 'refused', reason: 'git-refused' };
-      }
-      // The head the caller recorded must still be the head (checked only after the replay case,
-      // where the recorded head is the pre-refresh one by design).
-      if (expectedHead !== undefined && expectedHead !== oldHead) {
         return { outcome: 'refused', reason: 'head-moved' };
       }
 
