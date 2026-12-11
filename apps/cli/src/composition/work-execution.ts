@@ -598,6 +598,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       ...(options?.detachedGateJobOptions !== undefined
         ? { detachedGateJobOptions: options.detachedGateJobOptions }
         : {}),
+      ...(options?.gateSettleMs !== undefined ? { gateSettleMs: options.gateSettleMs } : {}),
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
