@@ -63,6 +63,12 @@ export interface ResumeLaneRunDependencies {
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'findAttemptById'>;
   /** CE1 (this change): the worktree read that decides a `fix-no-progress` park's escalation. */
   readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree'>;
+  /**
+   * BASE1b: refresh a `base-refresh-needed` park's branch from `origin/main` as
+   * the resume's one write; absent → that resume is refused and the run stays
+   * parked (wiring it into the `apps/cli` composition is BASE1c).
+   */
+  readonly workspaceRefresh?: Pick<WorkspacePort, 'refreshFromMain'>;
 }
 
 interface ResumeFacts {
@@ -582,6 +588,17 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       return this.settleAmbiguousOpenPrPark(record, firstPendingKey, facts.pendingIntent, facts.state, facts.stopMode, snapshot);
     }
 
+    // BASE1b: a `base-refresh-needed` park resumes to `ready` through a refresh from main. A crash
+    // after the `ready` conduct leaves the record parked from `gating`, so that state finishes the exit.
+    if (record.parked.reason === 'base-refresh-needed') {
+      if (facts.state === 'ready') {
+        return this.finishConductedResumeExit(record, 'ready', pending, facts, null, snapshot);
+      }
+      if (facts.state === 'parked') {
+        return this.refreshAndConductResume(record, pending, facts, snapshot);
+      }
+    }
+
     const resumeDetail = await this.prepareResumeDetail(record, record.parked, nowIso);
 
     // A crash after the escalation conduct (state `fixing`, record still
@@ -632,6 +649,134 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
 
     return this.conductAndSaveResume(record, pending, facts, resumeDetail, snapshot, retryKey);
+  }
+
+  /**
+   * BASE1b: the latest attempt's worktree, base and collected head as plain
+   * data, for the refresh; null when anything is unwired, missing or not a
+   * plain record with 40-hex commits (fail closed).
+   */
+  private async refreshInputsOf(record: LaneRunRecord): Promise<{
+    readonly worktreePath: string;
+    readonly oldBaseCommit: string;
+    readonly headCommit: string;
+    readonly recordedHost: AttemptRecord['runner'];
+  } | null> {
+    const attemptRepo = this.deps.attemptRepo;
+    const attemptId = record.attemptIds[record.attemptIds.length - 1];
+    if (attemptRepo?.findAttemptById === undefined || typeof attemptId !== 'string' || attemptId === '') {
+      return null;
+    }
+    try {
+      const attempt = await attemptRepo.findAttemptById(attemptId);
+      const fields = safeSnapshotPlainDataRecord(attempt);
+      const artifacts = safeSnapshotPlainDataRecord(fields?.artifacts);
+      const { worktreePath, baseCommit, runner } = fields ?? {};
+      const headCommit = artifacts?.headCommit;
+      if (
+        typeof worktreePath !== 'string' ||
+        typeof baseCommit !== 'string' || !LANE_HEAD_SHA_PATTERN.test(baseCommit) ||
+        typeof headCommit !== 'string' || !LANE_HEAD_SHA_PATTERN.test(headCommit)
+      ) {
+        return null;
+      }
+      return { worktreePath, oldBaseCommit: baseCommit, headCommit, recordedHost: (runner ?? null) as AttemptRecord['runner'] };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * BASE1b: the resume of a `base-refresh-needed` park. A stop wins before
+   * anything runs; the resume check runs next. The one write is
+   * `refreshFromMain`: a conflict parks `base-refresh-conflict` (the park
+   * record changes, the run stays parked); a refusal or an unwired port
+   * settles `refused` and stays parked; an unanswered refresh is `ambiguous`
+   * (the next pass retries, the refresh being idempotent); a refresh that
+   * landed conducts to `ready` with the round preserved, so no fix round is
+   * consumed.
+   */
+  private async refreshAndConductResume(
+    record: LaneRunRecord,
+    pending: readonly LaneRunJournalEntryRecord[],
+    facts: ResumeFacts,
+    snapshot: ApplyPendingResumeRequest,
+  ): Promise<ApplyPendingResumeResult> {
+    const { runId, lease, nowIso } = snapshot;
+    const firstKey = pending[0].key as string;
+    if (facts.stopMode !== null) {
+      return this.refuseResumeStopPending(firstKey, snapshot);
+    }
+    const check = checkLaneRunResume({
+      record,
+      state: facts.state,
+      stopMode: facts.stopMode,
+      expectedRevision: pending[0].expectedRevision ?? record.revision,
+    });
+    if (!check.ok) {
+      await this.appendResult(runId, firstKey, 'refused', check.reason, nowIso);
+      return { outcome: 'refused', key: firstKey, reason: check.reason };
+    }
+    const inputs = await this.refreshInputsOf(record);
+    const refresh = this.deps.workspaceRefresh;
+    if (inputs === null || refresh === undefined || typeof refresh.refreshFromMain !== 'function') {
+      await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
+    }
+    let answer: Awaited<ReturnType<NonNullable<typeof refresh.refreshFromMain>>>;
+    try {
+      answer = await refresh.refreshFromMain(inputs);
+    } catch {
+      answer = { outcome: 'unknown', reason: 'refresh did not complete' };
+    }
+    if (answer.outcome === 'unknown') {
+      const existing = await this.deps.runJournal.listForKey(firstKey);
+      if (!existing.some((entry) => entry.kind === 'result') && !(await this.appendResult(runId, firstKey, 'ambiguous', 'base-refresh-needed', nowIso))) {
+        return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+      }
+      return { outcome: 'refused', key: firstKey, reason: 'forge-ambiguous' };
+    }
+    if (answer.outcome === 'conflict') {
+      const saved = await this.deps.runRepo.save(
+        { ...record, parked: { ...record.parked!, reason: 'base-refresh-conflict', qualifier: null }, revision: record.revision + 1 },
+        { holderId: lease.holderId, fence: lease.fence, nowIso },
+      );
+      if (saved.outcome !== 'saved') {
+        return { outcome: 'refused', key: firstKey, reason: 'save-refused' };
+      }
+      await this.appendResult(runId, firstKey, 'refused', 'base-refresh-conflict', nowIso);
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-conflict' };
+    }
+    if (answer.outcome !== 'refreshed') {
+      await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
+    }
+    if (!canEnterLaneRunState('parked', 'ready', record.parked!.parkedFrom, false, undefined, false, true)) {
+      await this.appendResult(runId, firstKey, 'refused', 'base-refresh-needed', nowIso);
+      return { outcome: 'refused', key: firstKey, reason: 'base-refresh-needed' };
+    }
+    if (!(await this.abandonAmbiguousPendingIntent(runId, facts.pendingIntent, nowIso))) {
+      return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+    }
+    const conduct = await this.deps.runJournal.append(
+      laneRunConductEntry(this.deps.newUlid(), runId, 'ready', nowIso, null),
+    );
+    if (conduct.outcome !== 'appended') {
+      return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+    }
+    const saved = await this.deps.runRepo.save(
+      { ...record, parked: null, revision: record.revision + 1, ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}) },
+      { holderId: lease.holderId, fence: lease.fence, nowIso },
+    );
+    if (saved.outcome !== 'saved') {
+      // The conduct stays; the next apply finishes this exit from state `ready`.
+      return { outcome: 'refused', key: firstKey, reason: 'save-refused' };
+    }
+    if (!(await this.appendResult(runId, firstKey, 'completed', 'base-refreshed-from-main', nowIso, answer.newBaseCommit))) {
+      return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+    }
+    await this.refuseRemainingPendingResumes(runId, pending, nowIso);
+    return { outcome: 'resumed', to: 'ready', key: firstKey };
   }
 
   /**
@@ -750,12 +895,13 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     // must leave the same `park-escalated` marker the normal path does, or the
     // once-per-run history check would miss this escalation.
     const escalated = record.parked !== null && record.parked.reason === 'fix-no-progress';
+    const refreshed = record.parked !== null && record.parked.reason === 'base-refresh-needed';
     if (
       !(await this.appendResult(
         runId,
         firstPendingKey,
         'reconciled',
-        escalated ? 'park-escalated' : 'resumed',
+        escalated ? 'park-escalated' : refreshed ? 'base-refreshed-from-main' : 'resumed',
         nowIso,
         escalated ? 'commit-pending' : resumeDetail,
       ))

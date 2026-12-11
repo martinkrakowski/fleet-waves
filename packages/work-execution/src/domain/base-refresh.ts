@@ -1,6 +1,6 @@
 /**
- * BASE1a: whether a lane branch may be refreshed from `origin/main` (a merge of
- * `origin/main`, never a rebase or force-push) without consuming a fix round.
+ * BASE1a: whether a lane branch may be refreshed from `origin/main` (its own commits replayed onto the fetched
+ * main tip, never a merge, rebase or force-push) without consuming a fix round.
  * Pure: no I/O, no clock, never throws. Every refusal is a typed result.
  */
 
@@ -34,7 +34,7 @@ export type BaseRefreshRefusalReason =
 export type BaseRefreshDecision =
   | {
       readonly kind: 'refresh';
-      readonly strategy: 'merge-origin-main';
+      readonly strategy: 'redispatch-from-main';
       readonly fromBaseSha: string;
       readonly toMainSha: string;
       readonly journalReasonCode: typeof BASE_REFRESH_REASON_CODE;
@@ -244,7 +244,7 @@ export function decideBaseRefresh(input: unknown, isProxy: IsProxy): BaseRefresh
   }
   return {
     kind: 'refresh',
-    strategy: 'merge-origin-main',
+    strategy: 'redispatch-from-main',
     fromBaseSha: runBaseSha,
     toMainSha: currentMainSha,
     journalReasonCode: BASE_REFRESH_REASON_CODE,

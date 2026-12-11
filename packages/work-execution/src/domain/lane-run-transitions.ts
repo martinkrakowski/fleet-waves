@@ -123,6 +123,7 @@ export function canEnterLaneRunState(
   settledOpenPrPark?: boolean,
   provenance?: unknown,
   escalatedPark?: boolean,
+  baseRefreshPark?: boolean,
 ): boolean {
   if (!(LANE_RUN_STATES as readonly string[]).includes(from)) {
     return false;
@@ -160,6 +161,10 @@ export function canEnterLaneRunState(
     // CE1: an escalated `fix-no-progress` park re-enters `fixing` (the fix
     // round of the `commit-pending` escalation) without its parkedFrom.
     if (to === 'fixing' && escalatedPark === true) {
+      return true;
+    }
+    // BASE1b: a `base-refresh-needed` park re-enters `ready` once the branch is refreshed from main.
+    if (to === 'ready' && baseRefreshPark === true) {
       return true;
     }
     return parkedFrom !== null && parkedFrom !== undefined && to === parkedFrom;
@@ -494,7 +499,7 @@ export function laneRunHaltLiftExit(input: {
 
 // GU2: `gate-retry-cap-reached` is never returned by `checkLaneRunResume`; only
 // ResumeLaneRun's bounded gate-retry minting refuses a resume with it.
-export type LaneRunResumeRefusal = 'run-stopped' | 'stale-revision' | 'not-parked' | 'stop-pending' | 'one-way-door' | 'fix-no-progress' | 'gate-retry-cap-reached';
+export type LaneRunResumeRefusal = 'run-stopped' | 'stale-revision' | 'not-parked' | 'stop-pending' | 'one-way-door' | 'fix-no-progress' | 'gate-retry-cap-reached' | 'base-refresh-conflict' | 'base-refresh-needed';
 export type LaneRunResumeCheck =
   | { readonly ok: true; readonly to: LaneRunStateValue }
   | { readonly ok: false; readonly reason: LaneRunResumeRefusal };
@@ -539,6 +544,10 @@ export function checkLaneRunResume(input: {
   // under a new work order (KF-21c, KF-36a).
   if (record.parked.reason === 'fix-no-progress') {
     return { ok: false, reason: 'fix-no-progress' };
+  }
+  // BASE1b: a failed refresh stays parked until the owner resolves the conflict.
+  if (record.parked.reason === 'base-refresh-conflict') {
+    return { ok: false, reason: 'base-refresh-conflict' };
   }
   return { ok: true, to: record.parked.parkedFrom };
 }

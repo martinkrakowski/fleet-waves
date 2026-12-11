@@ -30,6 +30,8 @@ import {
   type RemoveUntrackedFilesResult,
   type ResolveBaseTipRequest,
   type ResolveBaseTipResult,
+  type RefreshFromMainRequest,
+  type RefreshFromMainResult,
   type WorktreeInspection,
   type WorktreeInspectionRequest,
   type WorkspacePort,
@@ -1246,6 +1248,41 @@ function snapshotInspectRequest(request: unknown): InspectWorktreeForRemovalRequ
   return snap as unknown as InspectWorktreeForRemovalRequest;
 }
 
+/**
+ * BASE1b: a descriptor-safe snapshot of one `refreshFromMain` request. A null,
+ * a non-object, a throwing getter, a relative or root worktree path, or a
+ * commit that is not 40 lowercase hex reads as null; the caller answers
+ * `invalid-request` before any command runs.
+ */
+function snapshotRefreshFromMainRequest(request: unknown): RefreshFromMainRequest | null {
+  let snap: Record<string, unknown> | null;
+  try {
+    snap = snapshotPlainDataRecord(request);
+  } catch {
+    return null;
+  }
+  if (snap === null) {
+    return null;
+  }
+  const { worktreePath, oldBaseCommit, headCommit, recordedHost, refreshedHeadCommit } = snap;
+  if (typeof worktreePath !== 'string' || !isBoundedAbsolutePath(worktreePath)) {
+    return null;
+  }
+  if (typeof oldBaseCommit !== 'string' || !BASE_COMMIT_PATTERN.test(oldBaseCommit)) {
+    return null;
+  }
+  if (headCommit !== undefined && (typeof headCommit !== 'string' || !BASE_COMMIT_PATTERN.test(headCommit))) {
+    return null;
+  }
+  if (refreshedHeadCommit !== undefined && (typeof refreshedHeadCommit !== 'string' || !BASE_COMMIT_PATTERN.test(refreshedHeadCommit))) {
+    return null;
+  }
+  if (recordedHost !== undefined && recordedHost !== null && typeof recordedHost !== 'object') {
+    return null;
+  }
+  return snap as unknown as RefreshFromMainRequest;
+}
+
 function parseWorktreeStatusCounts(stdout: string): WorktreeStatusCounts {
   let tracked = 0;
   let untracked = 0;
@@ -2211,6 +2248,217 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'resolved', tip };
     } catch {
       return { outcome: 'unknown' };
+    }
+  }
+
+  /**
+   * BASE1b: refresh one lane branch from `origin/main` by replaying the lane's
+   * own commits (`oldBaseCommit..head`, merges excluded) onto the fetched tip,
+   * never a rebase and never a merge commit. The branch ref moves only at the
+   * end, by compare-and-swap (`update-ref` with the old head); every earlier
+   * failure restores the branch checkout. A head that already contains
+   * `origin/main` is already refreshed (a replay after a crash), whatever
+   * head the caller recorded. Every git
+   * argv is explicit and pinned (no hooks, no signing); an unanswered command
+   * is `unknown`, never a guess; no stderr reaches the result.
+   */
+  async refreshFromMain(request: RefreshFromMainRequest): Promise<RefreshFromMainResult> {
+    const snap = snapshotRefreshFromMainRequest(request);
+    if (snap === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const { worktreePath, oldBaseCommit } = snap;
+    const expectedHead = snap.headCommit;
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(snap.recordedHost);
+    } catch {
+      return { outcome: 'unknown', reason: 'worktree host could not be resolved' };
+    }
+    const git = async (
+      args: readonly string[],
+      remote = false,
+    ): Promise<{ readonly exitCode: number; readonly stdout: string } | null> => {
+      const argv = remote
+        ? pinnedRemoteGitArgv(worktreePath, 'fetch', args)
+        : pinnedLocalGitArgv(worktreePath, ['-c', 'commit.gpgSign=false', ...args]);
+      const run = await executor.run(argv, { timeoutMs: remote ? GIT_FETCH_TIMEOUT_MS : GIT_TIMEOUT_MS });
+      if (run.exitCode === null || run.error !== undefined) {
+        return null;
+      }
+      return { exitCode: run.exitCode, stdout: run.stdout };
+    };
+    const unknown = (reason: string): RefreshFromMainResult => ({ outcome: 'unknown', reason });
+    try {
+      // 1. Preconditions: clean tree, no operation in progress, a checked-out branch, the expected head.
+      const status = await git(['status', '--porcelain']);
+      if (status === null) {
+        return unknown('git status did not answer');
+      }
+      if (status.exitCode !== 0) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+      if (status.stdout.trim() !== '') {
+        return { outcome: 'refused', reason: 'dirty-worktree' };
+      }
+      for (const ref of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
+        const probe = await git(['rev-parse', '--verify', '-q', ref]);
+        if (probe === null) {
+          return unknown('git rev-parse did not answer');
+        }
+        if (probe.exitCode === 0) {
+          return { outcome: 'refused', reason: 'merge-state-present' };
+        }
+        if (probe.exitCode !== 1) {
+          return { outcome: 'refused', reason: 'git-refused' };
+        }
+      }
+      const symbolic = await git(['symbolic-ref', '-q', 'HEAD']);
+      if (symbolic === null) {
+        return unknown('git symbolic-ref did not answer');
+      }
+      const branchRef = symbolic.stdout.trim();
+      if (symbolic.exitCode === 1 || (symbolic.exitCode === 0 && !branchRef.startsWith('refs/heads/'))) {
+        return { outcome: 'refused', reason: 'detached-head' };
+      }
+      if (symbolic.exitCode !== 0) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+      const branch = branchRef.slice('refs/heads/'.length);
+      const headRun = await git(['rev-parse', '--verify', 'HEAD^{commit}']);
+      if (headRun === null) {
+        return unknown('git rev-parse did not answer');
+      }
+      const oldHead = headRun.stdout.trim();
+      if (headRun.exitCode !== 0 || !BASE_COMMIT_PATTERN.test(oldHead)) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+
+      // 2. The new base: the fetched tip of origin/main.
+      const fetched = await git(['--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main'], true);
+      if (fetched === null) {
+        return unknown('git fetch did not answer');
+      }
+      if (fetched.exitCode !== 0) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+      const baseRun = await git(['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}']);
+      if (baseRun === null) {
+        return unknown('git rev-parse did not answer');
+      }
+      const newBase = baseRun.stdout.trim();
+      if (baseRun.exitCode !== 0 || !BASE_COMMIT_PATTERN.test(newBase)) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+
+      // 3. The branch tip must be the recorded lane head exactly. The one exception is crash
+      // recovery: the run's own journalled refresh result names the new head and the tip equals it.
+      if (expectedHead !== undefined && expectedHead !== oldHead) {
+        if (snap.refreshedHeadCommit !== undefined && snap.refreshedHeadCommit === oldHead) {
+          const onMain = await git(['merge-base', '--is-ancestor', newBase, oldHead]);
+          if (onMain === null) {
+            return unknown('git merge-base did not answer');
+          }
+          if (onMain.exitCode === 0) {
+            return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: oldHead };
+          }
+        }
+        return { outcome: 'refused', reason: 'head-moved' };
+      }
+
+      // 4. The lane's own commits, oldest first, merges excluded.
+      const owns = await git(['merge-base', '--is-ancestor', oldBaseCommit, oldHead]);
+      if (owns === null) {
+        return unknown('git merge-base did not answer');
+      }
+      if (owns.exitCode !== 0) {
+        return { outcome: 'refused', reason: owns.exitCode === 1 ? 'head-moved' : 'git-refused' };
+      }
+      const listed = await git(['rev-list', '--reverse', '--no-merges', `${oldBaseCommit}..${oldHead}`]);
+      if (listed === null) {
+        return unknown('git rev-list did not answer');
+      }
+      const commits = listed.stdout.split('\n').filter((line) => line !== '');
+      if (listed.exitCode !== 0 || commits.some((commit) => !BASE_COMMIT_PATTERN.test(commit))) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+
+      // 5. Replay on a detached checkout of the new base; the branch ref is untouched until the end.
+      const detached = await git(['checkout', '--quiet', '--detach', newBase]);
+      if (detached === null) {
+        return unknown('git checkout did not answer');
+      }
+      if (detached.exitCode !== 0) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+      // Back on the branch; one retry, and the answer says whether HEAD is attached again.
+      const restore = async (): Promise<boolean> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const back = await git(['checkout', '--quiet', branch, '--']);
+          if (back !== null && back.exitCode === 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const detachedUnknown = (): RefreshFromMainResult => unknown('branch checkout did not complete');
+      for (const commit of commits) {
+        const picked = await git(['cherry-pick', commit]);
+        if (picked === null) {
+          await git(['cherry-pick', '--abort']);
+          await restore();
+          return unknown('git cherry-pick did not answer');
+        }
+        if (picked.exitCode === 0) {
+          continue;
+        }
+        const unmerged = await git(['diff', '--name-only', '--diff-filter=U']);
+        const staged = await git(['diff', '--cached', '--quiet']);
+        const aborted = await git(['cherry-pick', '--abort']);
+        if (unmerged === null || staged === null || aborted === null) {
+          await restore();
+          return unknown('git cherry-pick did not answer');
+        }
+        if (unmerged.exitCode !== 0 || aborted.exitCode !== 0) {
+          return (await restore()) ? { outcome: 'refused', reason: 'git-refused' } : detachedUnknown();
+        }
+        if (unmerged.stdout.trim() !== '') {
+          return (await restore()) ? { outcome: 'conflict' } : detachedUnknown();
+        }
+        if (staged.exitCode === 0) {
+          // An empty pick (the change is already in main): skip it, never a conflict.
+          continue;
+        }
+        // Anything else (a missing committer identity, a refused hook): refused, not a conflict.
+        return (await restore()) ? { outcome: 'refused', reason: 'git-refused' } : detachedUnknown();
+      }
+      const newHeadRun = await git(['rev-parse', '--verify', 'HEAD^{commit}']);
+      const newHead = newHeadRun === null ? '' : newHeadRun.stdout.trim();
+      if (newHeadRun === null || newHeadRun.exitCode !== 0 || !BASE_COMMIT_PATTERN.test(newHead)) {
+        if (!(await restore())) {
+          return detachedUnknown();
+        }
+        return newHeadRun === null ? unknown('git rev-parse did not answer') : { outcome: 'refused', reason: 'git-refused' };
+      }
+
+      // 6. Move the branch by compare-and-swap, then check it out.
+      const moved = await git(['update-ref', branchRef, newHead, oldHead]);
+      if (moved === null || moved.exitCode !== 0) {
+        if (!(await restore())) {
+          return detachedUnknown();
+        }
+        return moved === null ? unknown('git update-ref did not answer') : { outcome: 'refused', reason: 'head-moved' };
+      }
+      if (!(await restore())) {
+        // The branch moved but cannot be checked out: put the ref back (compare-and-swap) so a
+        // resume finds the branch at the head it recorded, then try once more to attach HEAD.
+        await git(['update-ref', branchRef, oldHead, newHead]);
+        await restore();
+        return detachedUnknown();
+      }
+      return { outcome: 'refreshed', newBaseCommit: newBase, newHeadCommit: newHead };
+    } catch {
+      return unknown('git command could not run');
     }
   }
 
