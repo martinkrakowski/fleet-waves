@@ -106,6 +106,10 @@ export interface InvariantSnapshotAdapterOptions {
     readonly seatChains?: InvariantProbeReader;
     readonly worktreeGc?: InvariantProbeReader;
     readonly activeRunsBacklog?: InvariantProbeReader;
+    /** INV15: the Tier 2 runs waiting on the pre-merge review, oldest first; an absent reader is unavailable. */
+    readonly premergePendingRuns?: InvariantProbeReader;
+    /** INV16: the parked runs, oldest first; an absent reader is unavailable. */
+    readonly parkedRuns?: InvariantProbeReader;
   };
 }
 
@@ -255,7 +259,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'premergePendingRuns', 'parkedRuns']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -335,6 +339,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         seatChains,
         worktreeGc,
         activeRunsBacklog,
+        premergePendingRuns,
+        parkedRuns,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -350,6 +356,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('seatChains'),
         injected('worktreeGc'),
         injected('activeRunsBacklog'),
+        injected('premergePendingRuns'),
+        injected('parkedRuns'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -366,6 +374,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         seatChains,
         worktreeGc,
         activeRunsBacklog,
+        premergePendingRuns,
+        parkedRuns,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -520,6 +530,8 @@ function allUnavailable(): InvariantSnapshot {
     seatChains: UNAVAILABLE,
     worktreeGc: UNAVAILABLE,
     activeRunsBacklog: UNAVAILABLE,
+    premergePendingRuns: UNAVAILABLE,
+    parkedRuns: UNAVAILABLE,
   };
 }
 

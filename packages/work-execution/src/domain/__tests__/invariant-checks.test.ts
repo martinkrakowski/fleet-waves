@@ -33,6 +33,8 @@ function healthy(): Record<string, unknown> {
     seatChains: [{ role: "fix", steps: 2, usable: 2, unavailable: [] }],
     worktreeGc: { state: "enabled" },
     activeRunsBacklog: { activeRuns: 2, lastActiveRunAtIso: minutesAgo(1), parked: 0, held: 0, queued: 0 },
+    premergePendingRuns: [],
+    parkedRuns: [],
   };
 }
 
@@ -1300,5 +1302,243 @@ describe("INV14 active-runs-nonzero-while-backlog", () => {
   it("is bounded: an oversized snapshot is refused as hostile input instead of being walked", () => {
     const r = run({ activeRunsBacklog: backlog(), gatingStalls: Array.from({ length: 100_000 }, () => 1) });
     expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input")).toBe(true);
+  });
+});
+
+describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
+  const pending = (ageMin: number, extraMs = 0) => ({ sinceIso: minutesAgo(ageMin, extraMs) });
+  const parked = (ageMin: number, extraMs = 0) => ({ parkedSinceIso: minutesAgo(ageMin, extraMs) });
+  const inv15 = (premergePendingRuns: unknown, thresholds?: unknown) =>
+    run({ premergePendingRuns }, thresholds).find((r) => r.id === "INV15")!;
+  const inv16 = (parkedRuns: unknown, thresholds?: unknown) =>
+    run({ parkedRuns }, thresholds).find((r) => r.id === "INV16")!;
+
+  it("INV15 is ok at exactly the threshold age and fails one millisecond past it", () => {
+    expect(inv15([pending(30)])).toMatchObject({ verdict: "ok", evidence: ["premergePending=1", "thresholdMin=30"] });
+    expect(inv15([pending(30, 1)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["check=premerge-pending-stall", "stalled=1", "thresholdMin=30", "oldestMin=30"],
+    });
+  });
+
+  it("INV15 counts only the stalled runs and names the oldest in whole minutes", () => {
+    const r = inv15([pending(10), pending(45), pending(31, 59_999), pending(29)]);
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual(["check=premerge-pending-stall", "stalled=2", "thresholdMin=30", "oldestMin=45"]);
+  });
+
+  it("INV15 is ok with the pending count when no run is over the threshold, and with none at all", () => {
+    expect(inv15([]).evidence).toEqual(["premergePending=0", "thresholdMin=30"]);
+    expect(inv15([pending(1), pending(29)])).toMatchObject({ verdict: "ok", evidence: ["premergePending=2", "thresholdMin=30"] });
+  });
+
+  it("INV15 honours a configured premergePendingMinutes", () => {
+    expect(inv15([pending(11)], { premergePendingMinutes: 10 }).verdict).toBe("fail");
+    expect(inv15([pending(9)], { premergePendingMinutes: 10 })).toMatchObject({
+      verdict: "ok",
+      evidence: ["premergePending=1", "thresholdMin=10"],
+    });
+  });
+
+  it("INV16 is ok with up to parkedRunsMaxCount old parked runs and fails one more", () => {
+    expect(inv16([parked(40), parked(40), parked(40)])).toMatchObject({
+      verdict: "ok",
+      evidence: ["parked=3", "maxCount=3", "thresholdMin=30"],
+    });
+    expect(inv16([parked(40), parked(40), parked(40), parked(50)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["check=parked-runs-threshold", "parked=4", "maxCount=3", "thresholdMin=30", "oldestMin=50"],
+    });
+  });
+
+  it("INV16 counts only runs parked strictly longer than the threshold", () => {
+    expect(inv16([parked(30), parked(30), parked(30), parked(30)])).toMatchObject({
+      verdict: "ok",
+      evidence: ["parked=0", "maxCount=3", "thresholdMin=30"],
+    });
+    expect(inv16([parked(30, 1), parked(30, 1), parked(30, 1)])).toMatchObject({
+      verdict: "ok",
+      evidence: ["parked=3", "maxCount=3", "thresholdMin=30"],
+    });
+    expect(inv16([parked(30, 1), parked(30, 1), parked(30, 1), parked(30, 1)]).verdict).toBe("fail");
+  });
+
+  it("INV16 with a zero maximum fails on one old parked run and ignores young ones", () => {
+    expect(inv16([parked(40)], { parkedRunsMaxCount: 0 })).toMatchObject({
+      verdict: "fail",
+      evidence: ["check=parked-runs-threshold", "parked=1", "maxCount=0", "thresholdMin=30", "oldestMin=40"],
+    });
+    expect(inv16([parked(5), parked(5)], { parkedRunsMaxCount: 0 })).toMatchObject({
+      verdict: "ok",
+      evidence: ["parked=0", "maxCount=0", "thresholdMin=30"],
+    });
+  });
+
+  it("INV16 honours a configured parkedRunsMinutes", () => {
+    expect(inv16([parked(12)], { parkedRunsMinutes: 10, parkedRunsMaxCount: 0 }).verdict).toBe("fail");
+    expect(inv16([parked(8)], { parkedRunsMinutes: 10, parkedRunsMaxCount: 0 }).verdict).toBe("ok");
+  });
+
+  it("is unknown with refusal:probe-unavailable when the probe is unavailable", () => {
+    expect(inv15(UNAVAILABLE)).toMatchObject({ verdict: "unknown", evidence: ["refusal:probe-unavailable"] });
+    expect(inv16(UNAVAILABLE)).toMatchObject({ verdict: "unknown", evidence: ["refusal:probe-unavailable"] });
+  });
+
+  it("is unknown with refusal:invalid-snapshot when a probe is null and only that check", () => {
+    for (const [key, id] of [
+      ["premergePendingRuns", "INV15"],
+      ["parkedRuns", "INV16"],
+    ] as const) {
+      const r = run({ [key]: null });
+      expect(r.find((x) => x.id === id)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+      expect(r.filter((x) => x.id !== id).every((x) => x.verdict === "ok")).toBe(true);
+    }
+  });
+
+  it("is unknown with refusal:malformed-field for non-arrays, bad types, and invalid timestamps", () => {
+    const badSince: unknown[] = [
+      "not-an-array",
+      7,
+      true,
+      {},
+      { length: 1, 0: pending(40) },
+      { length: 2 ** 31, 0: pending(40) },
+      [null],
+      ["x"],
+      [[pending(40)]],
+      [{ sinceIso: 5 }],
+      [{ sinceIso: "yesterday" }],
+      [{ sinceIso: "2026-12-02T11:00:00" }],
+      [{ runId: "a" }],
+      [pending(1), { sinceIso: 5 }],
+    ];
+    for (const probe of badSince) {
+      expect(inv15(probe), JSON.stringify(probe)).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+      expect(inv16(probe), JSON.stringify(probe)).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+    }
+    const badParked: unknown[] = [
+      "not-an-array",
+      { length: 2 ** 31, 0: parked(40) },
+      [null],
+      [{ parkedSinceIso: 5 }],
+      [{ parkedSinceIso: "yesterday" }],
+      [{ parkedSinceIso: "2026-12-02T11:00:00" }],
+      [parked(40), { runId: "a" }],
+    ];
+    for (const probe of badParked) {
+      expect(inv16(probe), JSON.stringify(probe)).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+    }
+  });
+
+  it("reads only own fields: an inherited __proto__ payload is never a reading", () => {
+    const polluted = JSON.parse(`[{"__proto__":{"sinceIso":"${minutesAgo(90)}"}}]`);
+    expect(inv15(polluted)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+    const pollutedParked = JSON.parse(`[{"__proto__":{"parkedSinceIso":"${minutesAgo(90)}"}}]`);
+    expect(inv16(pollutedParked)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+    expect(Object.prototype).not.toHaveProperty("sinceIso");
+    expect(Object.prototype).not.toHaveProperty("parkedSinceIso");
+  });
+
+  it("is unknown with refusal:future-run-timestamp when sinceIso or parkedSinceIso is after now", () => {
+    const after = new Date(NOW_MS + 1).toISOString();
+    expect(inv15([{ sinceIso: after }])).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:future-run-timestamp"],
+    });
+    expect(inv16([{ parkedSinceIso: after }])).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:future-run-timestamp"],
+    });
+    expect(inv15([{ sinceIso: NOW }])).toMatchObject({ verdict: "ok", evidence: ["premergePending=1", "thresholdMin=30"] });
+    expect(inv16([{ parkedSinceIso: NOW }])).toMatchObject({ verdict: "ok", evidence: ["parked=0", "maxCount=3", "thresholdMin=30"] });
+  });
+
+  it("refuses every check as unknown with refusal:invalid-thresholds for invalid INV15/INV16 thresholds", () => {
+    for (const bad of [
+      { premergePendingMinutes: 0 },
+      { premergePendingMinutes: 10_081 },
+      { premergePendingMinutes: 1.5 },
+      { premergePendingMinutes: "30" },
+      { parkedRunsMaxCount: -1 },
+      { parkedRunsMaxCount: 256 },
+      { parkedRunsMaxCount: 2.5 },
+      { parkedRunsMinutes: 0 },
+      { parkedRunsMinutes: 10_081 },
+      { parkedRunsMinutes: "x" },
+    ]) {
+      const r = run({}, bad);
+      expect(r.map((x) => x.verdict), JSON.stringify(bad)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
+      expect(r[0]!.evidence, JSON.stringify(bad)).toEqual(["refusal:invalid-thresholds"]);
+    }
+  });
+
+  it("refuses a NaN INV15/INV16 threshold as hostile input, since the snapshot copy rejects non-finite numbers first", () => {
+    for (const bad of [{ premergePendingMinutes: Number.NaN }, { parkedRunsMinutes: Number.NaN }]) {
+      const r = run({}, bad);
+      expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
+      expect(r[0]!.evidence).toEqual(["refusal:hostile-input"]);
+    }
+  });
+
+  it("refuses hostile inputs on INV15 and INV16 without invoking getters or Proxy traps", () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const trap = {
+      get: () => {
+        trapRuns += 1;
+        return undefined;
+      },
+      ownKeys: () => {
+        trapRuns += 1;
+        return [];
+      },
+      getOwnPropertyDescriptor: () => {
+        trapRuns += 1;
+        return undefined;
+      },
+    };
+    const throwingItem = (key: string) => ({
+      get [key](): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    });
+    const sparse = (): unknown[] => {
+      const holey = new Array(3);
+      holey[2] = pending(40);
+      return holey;
+    };
+    const oversized = (make: (i: number) => unknown) => Array.from({ length: 513 }, (_, i) => make(i));
+    for (const key of ["premergePendingRuns", "parkedRuns"] as const) {
+      const item = key === "parkedRuns" ? "parkedSinceIso" : "sinceIso";
+      const cases: [string, unknown][] = [
+        ["undefined probe", undefined],
+        ["sparse array", sparse()],
+        ["throwing getter", [throwingItem(item)]],
+        ["proxy array", new Proxy([{ [item]: minutesAgo(40) }], trap)],
+        ["proxy item", [new Proxy({ [item]: minutesAgo(40) }, trap)]],
+        ["oversized array", oversized(() => ({ [item]: minutesAgo(40) }))],
+        ["enormous array", new Array(2 ** 31)],
+      ];
+      for (const [label, probe] of cases) {
+        const r = run({ [key]: probe });
+        expect(r.map((x) => x.id), `${key} ${label}`).toEqual([...INVARIANT_IDS]);
+        expect(
+          r.every((x) => x.verdict === "unknown" && x.evidence.length === 1 && x.evidence[0] === "refusal:hostile-input"),
+          `${key} ${label}`,
+        ).toBe(true);
+      }
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
   });
 });

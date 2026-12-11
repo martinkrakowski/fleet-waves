@@ -8,6 +8,7 @@ import {
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
+  laneRunPremergeKey,
   overlapPathCode,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
@@ -22,7 +23,7 @@ import { SENTINEL_DEADLINE_MS, driverUnitEnv, sentinelCommand, sentinelHelpReque
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -237,7 +238,7 @@ describe('sentinel driver-unit probe environment', () => {
   });
 });
 
-describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only stores', () => {
+describe('sentinel INV14 to INV16 over real read-only stores', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -267,21 +268,26 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
 
   let entrySeq = 0;
   let runSeq = 0;
-  async function seedRun(dir: string, workOrderId: string, conducts: readonly { state: string; at: string }[]): Promise<void> {
+  async function seedRun(
+    dir: string,
+    workOrderId: string,
+    conducts: readonly { state: string; at: string }[],
+    options: { tier?: number; parked?: unknown } = {},
+  ): Promise<string> {
     runSeq += 1;
     const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
     const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
       version: 1,
       runId,
       workOrderId,
-      tier: 1,
+      tier: options.tier ?? 1,
       seatPlanRef: 'a'.repeat(64),
       cursors: { 'first-pass': 0, fix: null, review: null },
       round: 0,
       attemptIds: [],
       prNumber: null,
-      parked: null,
-      parkCount: 0,
+      parked: options.parked ?? null,
+      parkCount: options.parked === undefined ? 0 : 1,
       lease: null,
       revision: 1,
       runPolicyRevision: 'rev-1',
@@ -308,6 +314,31 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
       } as never);
       expect(appended.outcome).toBe('appended');
     }
+    return runId;
+  }
+
+  async function seedPremergeSuccess(dir: string, runId: string, at: string): Promise<void> {
+    const key = (laneRunPremergeKey(runId, 0, 'abc123abc123') as { key: string }).key;
+    const journal = new LaneRunJournalAdapter({ stateDir: dir });
+    const base = { version: 1, key, runId, mode: null, expectedRevision: null, mintedId: null, outcome: null, reasonCode: null, detail: null, grantId: null, state: null };
+    entrySeq += 1;
+    const intent = await journal.append({
+      ...base,
+      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+      kind: 'intent',
+      recordedAtIso: new Date(Date.parse(at) - 60_000).toISOString(),
+    } as never);
+    expect(intent.outcome).toBe('appended');
+    entrySeq += 1;
+    const result = await journal.append({
+      ...base,
+      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+      kind: 'result',
+      outcome: 'completed',
+      reasonCode: 'premerge-success',
+      recordedAtIso: at,
+    } as never);
+    expect(result.outcome).toBe('appended');
   }
 
   async function seedHeld(dir: string, workOrderId: string): Promise<void> {
@@ -533,9 +564,95 @@ describe('sentinel INV14 (active-runs-nonzero-while-backlog) over real read-only
   it('is unknown with refusal:probe-unavailable when no state directory is configured', async () => {
     const c = capture();
     const code = await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env: { ...PROBE_ENV } });
-    const row = (JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] }).results.find((x) => x.id === 'INV14');
+    const rows = (JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] }).results;
     expect(code).toBe(1);
-    expect(row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(rows.find((x) => x.id === 'INV14')).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(rows.find((x) => x.id === 'INV15')).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(rows.find((x) => x.id === 'INV16')).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  async function invRow(dir: string, id: string, env: Record<string, string> = {}): Promise<{ code: number; verdict: string; evidence: string[] }> {
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--json'], c.io, { stateDir: dir, now: () => NOW, env: { ...PROBE_ENV, ...env } });
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    const row = parsed.results.find((r) => r.id === id);
+    expect(row).toBeDefined();
+    return { code, verdict: row!.verdict, evidence: row!.evidence };
+  }
+
+  it('INV15 fails for a Tier 2 run awaiting pre-merge longer than 30 minutes', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-premerge-1', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 2 });
+    const r = await invRow(dir, 'INV15');
+    expect(r.code).toBe(1);
+    expect(r).toMatchObject({
+      verdict: 'fail',
+      evidence: ['check=premerge-pending-stall', 'stalled=1', 'thresholdMin=30', 'oldestMin=45'],
+    });
+  });
+
+  it('INV15 fails for a Tier 2 run in merging with no premerge-success result after that entry', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-premerge-2', [{ state: 'merging', at: minutesAgo(45) }], { tier: 2 });
+    expect(await invRow(dir, 'INV15')).toMatchObject({
+      verdict: 'fail',
+      evidence: ['check=premerge-pending-stall', 'stalled=1', 'thresholdMin=30', 'oldestMin=45'],
+    });
+  });
+
+  it('INV15 is ok when a premerge-success result is journalled after the merging entry', async () => {
+    const dir = newDir();
+    const runId = await seedRun(dir, 'wo-premerge-3', [{ state: 'merging', at: minutesAgo(45) }], { tier: 2 });
+    await seedPremergeSuccess(dir, runId, minutesAgo(40));
+    expect(await invRow(dir, 'INV15')).toMatchObject({ verdict: 'ok', evidence: ['premergePending=0', 'thresholdMin=30'] });
+  });
+
+  it('INV15 ignores a Tier 1 run in awaiting-premerge and a Tier 2 run that is only running', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-premerge-4', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 1 });
+    await seedRun(dir, 'wo-premerge-5', [{ state: 'running', at: minutesAgo(45) }], { tier: 2 });
+    expect(await invRow(dir, 'INV15')).toMatchObject({ verdict: 'ok', evidence: ['premergePending=0', 'thresholdMin=30'] });
+  });
+
+  it('INV16 is ok with three runs parked 40 minutes ago', async () => {
+    const dir = newDir();
+    for (const wo of ['wo-parked-a', 'wo-parked-b', 'wo-parked-c']) {
+      await seedRun(dir, wo, [{ state: 'parked', at: minutesAgo(40) }]);
+    }
+    expect(await invRow(dir, 'INV16')).toMatchObject({ verdict: 'ok', evidence: ['parked=3', 'maxCount=3', 'thresholdMin=30'] });
+  });
+
+  it('INV16 fails with four runs parked longer than the threshold, naming the oldest', async () => {
+    const dir = newDir();
+    for (const [wo, age] of [['wo-parked-d', 40], ['wo-parked-e', 40], ['wo-parked-f', 40], ['wo-parked-g', 50]] as const) {
+      await seedRun(dir, wo, [{ state: 'parked', at: minutesAgo(age) }]);
+    }
+    expect(await invRow(dir, 'INV16')).toMatchObject({
+      verdict: 'fail',
+      evidence: ['check=parked-runs-threshold', 'parked=4', 'maxCount=3', 'thresholdMin=30', 'oldestMin=50'],
+    });
+  });
+
+  it('is unknown with refusal:probe-unavailable when a parked run has no journaled conduct timestamp', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-parked-h', [], { parked: { reason: 'owner-merge', qualifier: null, parkedFrom: 'merging', questionId: null } });
+    for (const id of ['INV15', 'INV16']) {
+      expect(await invRow(dir, id), id).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    }
+  });
+
+  it('is unknown with refusal:probe-unavailable when run-journal.json or lane-runs.json is corrupt', async () => {
+    const journalDir = newDir();
+    await seedRun(journalDir, 'wo-corrupt-1', [{ state: 'parked', at: minutesAgo(40) }]);
+    writeFileSync(join(journalDir, 'run-journal.json'), '{ not json');
+    const runsDir = newDir();
+    await seedRun(runsDir, 'wo-corrupt-2', [{ state: 'parked', at: minutesAgo(40) }]);
+    writeFileSync(join(runsDir, 'lane-runs.json'), '{ not json');
+    for (const dir of [journalDir, runsDir]) {
+      for (const id of ['INV15', 'INV16']) {
+        expect(await invRow(dir, id), `${id} ${dir}`).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+      }
+    }
   });
 
   it('reads FLEET_SENTINEL_STALL_MINUTES: 120 keeps a 90-minute idle ok, 30 fails it, and the threshold is echoed', async () => {
@@ -675,5 +792,20 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     expect(code).toBe(1);
     expect(calls).toHaveLength(0);
     expect(JSON.stringify(seen[0].excerptsByInvariant ?? {})).not.toMatch(/census/);
+  });
+
+  it('sends failing INV15 and INV16 results to the doctor request with their verdicts', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun({ INV15: 'fail', INV16: 'fail' }),
+      doctor: doctorStub(seen),
+      env: {},
+    });
+    expect(code).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    expect(seen[0].results.find((r) => r.id === 'INV15')).toMatchObject({ verdict: 'fail', evidence: ['code=INV15'] });
+    expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
   });
 });
