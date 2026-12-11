@@ -313,6 +313,32 @@ describe('conductor reap --worktrees (EX-2b)', () => {
   it('--dry-run lists the candidate, removes nothing and exits 0', async () => {
     const runtime = createFleetCliRuntime({ stateDir: tempStateDir() });
     await seedMergedRun(runtime);
+    // A dry run now runs the real read-only checks, so the candidate must be one a real run would remove:
+    // a clean, idle worktree on the run's branch, answered by a fake workspace and runner.
+    const deps = (runtime.conductor.reapLaneWorktrees as unknown as { deps: Record<string, unknown> }).deps;
+    const removeWorktree = vi.fn();
+    deps['workspace'] = {
+      inspectWorktreeForRemoval: async () => ({
+        outcome: 'inspected',
+        facts: {
+          path: '/srv/fleet/worktrees/wt1',
+          head: COMMIT,
+          branch: `fleet/${RUN_ID}`,
+          detached: false,
+          headOnDefault: true,
+          status: { tracked: 0, untracked: 0, unmerged: 0 },
+          locked: false,
+          inProgressOperations: [],
+          lastActivity: { iso: NOW, unknown: false },
+          sizeBytes: 1,
+        },
+      }),
+      archiveWorktreeHead: async () => ({ outcome: 'published' }),
+      removeWorktree,
+    };
+    deps['runnerForAttempt'] = {
+      runnerForAttempt: () => ({ ok: true, runner: { inspectWorktreeRun: async () => ({ state: 'idle' }) } }),
+    };
     const result = await runConductor(runtime, ['reap', '--worktrees', '--dry-run']);
     expect(result.code).toBe(0);
     expect(result.stdout).toHaveLength(1);
@@ -330,6 +356,17 @@ describe('conductor reap --worktrees (EX-2b)', () => {
     expect(doc.alreadyRemoved).toEqual([]);
     expect(doc.refused).toEqual([]);
     expect(doc.skipped).toEqual([]);
+    expect(removeWorktree).not.toHaveBeenCalled();
+  });
+
+  it('--dry-run reports a candidate whose worktree cannot be inspected as refused, as a real run does, and exits 1', async () => {
+    const runtime = createFleetCliRuntime({ stateDir: tempStateDir() });
+    await seedMergedRun(runtime);
+    const result = await runConductor(runtime, ['reap', '--worktrees', '--dry-run']);
+    const doc = JSON.parse(result.stdout[0]!) as { removed: unknown[]; refused: { runId: string }[] };
+    expect(doc.removed).toEqual([]);
+    expect(doc.refused[0]!.runId).toBe(RUN_ID);
+    expect(result.code).toBe(1);
   });
 
   it('--dry-run lists a non-terminal run as skipped', async () => {
@@ -1632,15 +1669,18 @@ describe('ReapLaneWorktreesUseCase clone listing and cursor (GCU1)', () => {
     expect(result.outcome === 'reaped' && result.alreadyRemoved).toEqual([{ runId: runIdAt(2) }]);
   });
 
-  it('a dry run lists nothing and writes nothing; a missing listWorktrees keeps the per-run inspection', async () => {
+  it('a dry run reads the listing but writes nothing; a missing listWorktrees keeps the per-run inspection', async () => {
     const runtime = createFleetCliRuntime({});
     await seedRuns(runtime, 2);
-    const listWorktrees = vi.fn(async () => listed([]));
+    const listWorktrees = vi.fn(async () => listed([pathAt(5)]));
     const inspectWorktreeForRemoval = vi.fn(async () => ({ outcome: 'unknown' as const }));
     const dry = await useCaseWith(runtime, { listWorktrees, inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
       .reapLaneWorktrees({ dryRun: true, nowIso: NOW });
-    expect(dry.outcome === 'reaped' && dry.removed).toHaveLength(2);
-    expect(listWorktrees).not.toHaveBeenCalled();
+    // Both worktrees are absent from the listing: a real run would record them gone, so the dry run reports them so.
+    expect(dry.outcome === 'reaped' && dry.alreadyRemoved).toHaveLength(2);
+    expect(dry.outcome === 'reaped' && dry.removed).toEqual([]);
+    expect(listWorktrees).toHaveBeenCalledTimes(1);
+    expect(inspectWorktreeForRemoval).not.toHaveBeenCalled();
     expect(await runtime.execution.executionJournal.listJournalEntriesForAttempt('attempt-0')).toEqual([]);
     const without = await useCaseWith(runtime, { inspectWorktreeForRemoval, removeWorktree: vi.fn(), archiveWorktreeHead: vi.fn() })
       .reapLaneWorktrees({ dryRun: false, nowIso: NOW });
