@@ -10,6 +10,7 @@ import {
 
 const NOW = "2026-12-02T12:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const minutesAgo = (m: number, extraMs = 0): string =>
   new Date(NOW_MS - m * 60_000 - extraMs).toISOString();
 
@@ -35,6 +36,7 @@ function healthy(): Record<string, unknown> {
     activeRunsBacklog: { activeRuns: 2, lastActiveRunAtIso: minutesAgo(1), parked: 0, held: 0, queued: 0 },
     premergePendingRuns: [],
     parkedRuns: [],
+    defaultBranchCi: { baseBranch: "main", headSha: HEAD, state: "green" },
   };
 }
 
@@ -1540,5 +1542,123 @@ describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
     }
     expect(getterRuns).toBe(0);
     expect(trapRuns).toBe(0);
+  });
+});
+
+describe("INV17 default-branch required CI", () => {
+  const ci = (state: unknown, extra: Record<string, unknown> = {}) => ({ baseBranch: "main", headSha: HEAD, state, ...extra });
+  const inv17 = (probe: unknown) => run({ defaultBranchCi: probe }).find((r) => r.id === "INV17")!;
+
+  it("is ok on green and on pending, with the branch, the head prefix and the state as evidence", () => {
+    expect(inv17(ci("green"))).toMatchObject({
+      id: "INV17",
+      verdict: "ok",
+      evidence: ["branch=main", "head=0123456789ab", "state=green"],
+    });
+    expect(inv17(ci("pending"))).toMatchObject({
+      verdict: "ok",
+      evidence: ["branch=main", "head=0123456789ab", "state=pending"],
+    });
+  });
+
+  it("fails on red with the check code, the branch, the head prefix and state=red", () => {
+    expect(inv17(ci("red"))).toMatchObject({
+      verdict: "fail",
+      evidence: ["check=default-branch-required-ci", "branch=main", "head=0123456789ab", "state=red"],
+    });
+  });
+
+  it("is unknown with refusal:probe-unavailable when the forge reading is unavailable", () => {
+    expect(inv17({ unavailable: true, reason: "ci-failed" })).toMatchObject({
+      verdict: "unknown",
+      evidence: ["refusal:probe-unavailable"],
+    });
+  });
+
+  it("inv17-unknown-malformed-and-null: a malformed INV17 probe is unknown with malformed-field, and a null probe with invalid-snapshot", () => {
+    const malformed: unknown[] = [
+      { baseBranch: 5, headSha: HEAD, state: "green" },
+      { baseBranch: "", headSha: HEAD, state: "green" },
+      { baseBranch: "main", headSha: 123, state: "green" },
+      { baseBranch: "main", headSha: HEAD.toUpperCase(), state: "green" },
+      { baseBranch: "main", headSha: "a".repeat(39), state: "green" },
+      { baseBranch: "main", headSha: HEAD, state: "blue" },
+      { baseBranch: "main", headSha: HEAD, state: 1 },
+      { baseBranch: "main", state: "green" },
+      ci("green", { constructor: "x" }),
+      [],
+      5,
+    ];
+    for (const probe of malformed) {
+      const r = run({ defaultBranchCi: probe });
+      expect(r.find((x) => x.id === "INV17"), JSON.stringify(probe)).toMatchObject({
+        verdict: "unknown",
+        evidence: ["refusal:malformed-field"],
+      });
+      expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
+    }
+    expect(inv17(null)).toMatchObject({ verdict: "unknown", evidence: ["refusal:invalid-snapshot"] });
+  });
+
+  it("inv17-unknown-hostile-input: a throwing getter, a Proxy, an enormous array, an over-wide record or an array hole refuses every check as hostile input without running it", () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const trap = {
+      get: () => {
+        trapRuns += 1;
+        return undefined;
+      },
+      ownKeys: () => {
+        trapRuns += 1;
+        return [];
+      },
+      getOwnPropertyDescriptor: () => {
+        trapRuns += 1;
+        return undefined;
+      },
+      getPrototypeOf: () => {
+        trapRuns += 1;
+        return null;
+      },
+    };
+    const getterProbe = {
+      baseBranch: "main",
+      state: "green",
+      get headSha(): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    };
+    const wide = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, 1]));
+    const holey = new Array(2);
+    holey[1] = { id: "x" };
+    const cases: [string, unknown][] = [
+      ["defaultBranchCi", getterProbe],
+      ["defaultBranchCi", new Proxy(ci("green"), trap)],
+      ["defaultBranchCi", new Array(2 ** 31)],
+      ["defaultBranchCi", ci("green", wide)],
+      ["gatingStalls", holey],
+    ];
+    for (const [key, value] of cases) {
+      const r = run({ [key]: value });
+      expect(r.map((x) => x.id), key).toEqual([...INVARIANT_IDS]);
+      expect(
+        r.every((x) => x.verdict === "unknown" && x.evidence.length === 1 && x.evidence[0] === "refusal:hostile-input"),
+        key,
+      ).toBe(true);
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+  });
+
+  it("a prototype-polluting key or an array-like with a lying length is malformed for INV17 alone and never reaches Object.prototype", () => {
+    const polluted = JSON.parse(`{"baseBranch":"main","headSha":"${HEAD}","state":"green","__proto__":{"polluted":true}}`);
+    const probes: unknown[] = [polluted, ci("green", { constructor: "x" }), ci("green", { prototype: "x" }), { length: 2 ** 31 }];
+    for (const probe of probes) {
+      const r = run({ defaultBranchCi: probe });
+      expect(r.find((x) => x.id === "INV17")).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+      expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

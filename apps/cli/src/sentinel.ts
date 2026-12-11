@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV16.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -61,14 +61,20 @@ import {
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
   type BlindCheck,
+  type ForgeReadPort,
   type InvariantProbeReader,
   type InvariantThresholds,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
+  classifyBaseCi,
+  DEFAULT_BASE_BRANCH,
+  ForgeReadAdapter,
 } from '@fleet/work-execution';
 
-import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
+import { runGhSubprocess } from './composition.js';
+import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import type { CliIo } from './index.js';
 
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
@@ -111,6 +117,8 @@ export interface SentinelCliOptions {
   readonly worktreeExistence?: WorktreeExistencePort;
   /** The gate-host census transport (tests only); production reads FLEET_SENTINEL_GATE_HOST. */
   readonly gateHostExecutor?: CommandExecutorPort;
+  /** INV17's forge read (tests only); production reads the installation's GitHub forge through the reviewed gh binary. */
+  readonly forgeRead?: Pick<ForgeReadPort, 'readBaseBranchCiState'>;
 }
 
 function isValidArgv(argv: unknown): argv is readonly string[] {
@@ -489,6 +497,42 @@ async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<Activ
   };
 }
 
+const UNAVAILABLE_PROBE = { unavailable: true } as const;
+
+/**
+ * INV17's reading: the default branch's head state under the installation's required checks, read through the
+ * forge's read-only CI query. Any gap (no GitHub forge, no required checks, a refused or unknown answer, a timeout
+ * or a missing method) is unavailable, never a pass. The token never reaches a command line: the gh binary is spawned
+ * from its fixed absolute path with the inherited environment.
+ */
+async function defaultBranchCiReading(options: SentinelCliOptions, timeoutMs: number): Promise<unknown> {
+  try {
+    const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+    if (loaded.status === 'invalid') return UNAVAILABLE_PROBE;
+    const installation = loaded.installation as { forge?: unknown; policy?: unknown };
+    const mode = ownData(installation.forge, 'mode');
+    const owner = ownData(installation.forge, 'owner');
+    const repo = ownData(installation.forge, 'repo');
+    if (mode !== 'github' || typeof owner !== 'string' || typeof repo !== 'string') return UNAVAILABLE_PROBE;
+    const policy = resolveMergePolicy(installation.policy as PolicySection | undefined);
+    if (policy.outcome !== 'resolved') return UNAVAILABLE_PROBE;
+    const repository = policy.repositories.find((entry) => entry.repositoryKey === `${owner}/${repo}`);
+    const requiredChecks = repository?.requiredContexts ?? [];
+    if (requiredChecks.length === 0) return UNAVAILABLE_PROBE;
+    const forgeRead =
+      options.forgeRead ??
+      new ForgeReadAdapter({ owner, repo, runGh: (args, ghTimeoutMs) => runGhSubprocess(args, GH_BINARY_CANDIDATES, undefined, ghTimeoutMs) });
+    if (typeof forgeRead.readBaseBranchCiState !== 'function') return UNAVAILABLE_PROBE;
+    const baseBranch = DEFAULT_BASE_BRANCH;
+    const answer = await forgeRead.readBaseBranchCiState({ baseBranch, requiredChecks, repository: { owner, repo }, timeoutMs });
+    const classified = classifyBaseCi(answer, types.isProxy, baseBranch);
+    if (classified.state === 'unknown' || classified.headSha === null) return UNAVAILABLE_PROBE;
+    return { baseBranch, headSha: classified.headSha, state: classified.state };
+  } catch {
+    return UNAVAILABLE_PROBE;
+  }
+}
+
 /** Composes the real pass over read-only stores. Never takes the driver lease. */
 export function composeSentinelRun(
   options: SentinelCliOptions,
@@ -674,6 +718,7 @@ export function composeSentinelRun(
       return unavailable;
     }
   };
+  readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
 
   const unit = envValue(env, 'FLEET_SENTINEL_DRIVER_UNIT');
   const fsPath = envValue(env, 'FLEET_SENTINEL_WORKTREE_FS') ?? clone;

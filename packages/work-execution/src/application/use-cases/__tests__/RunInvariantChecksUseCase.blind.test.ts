@@ -25,6 +25,7 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     activeRunsBacklog: { activeRuns: 1, lastActiveRunAtIso: '2026-12-02T11:59:00.000Z', parked: 0, held: 0, queued: 0 },
     premergePendingRuns: [],
     parkedRuns: [],
+    defaultBranchCi: { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'green' },
   };
 }
 
