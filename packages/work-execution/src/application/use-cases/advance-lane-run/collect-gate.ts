@@ -10,7 +10,9 @@ import type { ProjectProfileReadPort } from '../../ports/out/ProjectProfileReadP
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
-import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
@@ -572,8 +574,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
     }
     const diffRefusal = isProxy === undefined ? null : diffCheckRefusalOf(verdict.results ?? [], isProxy);
+    const gateFailure = await firstGateFailureOf(ctx, verdict.results);
     const resultRefusal = await appendRunResult(
-      ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? undefined : diffRefusal.code,
+      ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? null : diffRefusal.code, gateFailure,
     );
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -621,6 +624,66 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+/**
+ * GATEDETAIL: the first failing gate predicate as the bounded structured
+ * detail of a `gate-failed` result: its id, exit code or cause, duration, the
+ * evidence-archive digest of its (already redacted) output tail and the last
+ * 512 bytes of that tail. Never throws; any unreadable field omits the whole
+ * record (null), because the reason code alone is still a valid result.
+ */
+async function firstGateFailureOf(
+  ctx: AdvanceStepContext,
+  results: readonly GatePredicateResult[] | undefined,
+): Promise<LaneRunGateFailure | null> {
+  try {
+    const first = (results ?? []).find((result) => result.verdict === 'fail');
+    if (first === undefined || typeof first.name !== 'string') {
+      return null;
+    }
+    const fullTail = typeof first.outputTail === 'string' && first.outputTail.length > 0 ? first.outputTail : null;
+    let outputDigest: string | null = null;
+    if (fullTail !== null && ctx.deps.evidenceArchive !== undefined) {
+      try {
+        const archived = await ctx.deps.evidenceArchive.archiveEvidence({
+          artifactId: 'gate-failure:output-tail',
+          candidateHeadSha: '',
+          content: fullTail,
+        });
+        outputDigest = typeof archived?.digest === 'string' && /^[0-9a-f]{64}$/.test(archived.digest) ? archived.digest : null;
+      } catch {
+        outputDigest = null;
+      }
+    }
+    const tail = fullTail === null || containsSecretShape(fullTail) ? null : lastBytesOf(fullTail, LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES);
+    const candidate: LaneRunGateFailure = {
+      name: first.name.slice(0, 160),
+      exitCode: typeof first.exitCode === 'number' && Number.isInteger(first.exitCode) ? first.exitCode : null,
+      cause: typeof first.cause === 'string' ? first.cause : null,
+      durationMs: typeof first.durationMs === 'number' && Number.isFinite(first.durationMs) && first.durationMs >= 0
+        ? Math.trunc(first.durationMs)
+        : 0,
+      outputDigest,
+      outputTail: tail,
+    };
+    return readLaneRunGateFailure(candidate);
+  } catch {
+    return null;
+  }
+}
+
+/** The last `maxBytes` UTF-8 bytes of `text`, cut on a character boundary. */
+function lastBytesOf(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) {
+    return text;
+  }
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return bytes.subarray(start).toString('utf8');
 }
 
 /**

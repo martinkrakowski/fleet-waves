@@ -67,6 +67,7 @@ import type {
   CancelPreparedAttemptResult,
 } from '../../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
+import { boundedRedactedOutputTail } from '../../../infrastructure/adapters/GatePredicateAdapter.adapter.js';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
@@ -3474,5 +3475,91 @@ describe('GUX1a: fixed detached-gate cause codes reach the run journal', () => {
     await conduct(harness, 'gating', NOW);
     expect(await advance(harness)).toEqual({ outcome: 'not-wired', step: 'gate' });
     expect(await harness.runJournal.listForRun(RUN_ID)).toHaveLength(1);
+  });
+});
+
+describe('GATEDETAIL: the first failing gate predicate is journalled as structured detail', () => {
+  const DIGEST = 'ab'.repeat(32);
+  const COMMIT_PASS: GatePredicateResult = {
+    name: 'commit', kind: 'commit', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'HEAD is the candidate commit',
+  };
+  const DIFF_PASS: GatePredicateResult = {
+    name: 'diff-check', kind: 'diff-check', verdict: 'pass', exitCode: null, durationMs: 1, detail: 'no findings',
+  };
+
+  function failing(extra: Partial<GatePredicateResult>): GatePredicateResult {
+    return {
+      name: 'command 2: yarn test', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 42, detail: 'exit 1',
+      ...extra,
+    };
+  }
+
+  async function gateFailedHarness(results: GatePredicateResult[]) {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    const archived: string[] = [];
+    Object.assign(harness.deps as { evidenceArchive?: unknown }, {
+      evidenceArchive: {
+        archiveEvidence: async (request: { content: string }) => {
+          archived.push(request.content);
+          return { evidenceRef: 'evidence://x@' + DIGEST, digest: DIGEST };
+        },
+        readArchivedEvidence: async () => null,
+      },
+    });
+    harness.setGateAnswer({ verdict: 'failed', reason: 'gate failed', results });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-failed' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const entry = entries.find((e) => e.kind === 'result' && e.key === gateKey() && e.reasonCode === 'gate-failed');
+    return { entry, archived };
+  }
+
+  it('gate-failed journals command, exit, duration, pointer', async () => {
+    const { entry, archived } = await gateFailedHarness([
+      COMMIT_PASS, DIFF_PASS,
+      { name: 'command 1: yarn build', kind: 'command', verdict: 'pass', exitCode: 0, durationMs: 5, detail: 'exit 0' },
+      failing({ outputTail: 'FAIL src/a.test.ts\nexpected 1 got 2' }),
+    ]);
+    expect(entry?.detail).toBeNull();
+    expect(entry?.gateFailure).toEqual({
+      name: 'command 2: yarn test',
+      exitCode: 1,
+      cause: null,
+      durationMs: 42,
+      outputDigest: DIGEST,
+      outputTail: 'FAIL src/a.test.ts\nexpected 1 got 2',
+    });
+    expect(archived).toEqual(['FAIL src/a.test.ts\nexpected 1 got 2']);
+  });
+
+  it('tail is bounded to 512 bytes and redacted', async () => {
+    const secret = 'gh' + 'p_' + 'A'.repeat(30);
+    const tail = boundedRedactedOutputTail('noise '.repeat(2000) + 'token ' + secret + ' end', '');
+    expect(tail).toBeDefined();
+    expect(tail).not.toContain(secret);
+    const { entry } = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: tail })]);
+    const journalled = entry?.gateFailure?.outputTail ?? '';
+    expect(journalled.length).toBeGreaterThan(0);
+    expect(Buffer.byteLength(journalled, 'utf8')).toBeLessThanOrEqual(512);
+    expect(journalled).not.toContain(secret);
+    // A tail that is somehow still secret-shaped is dropped, never journalled.
+    const leaked = await gateFailedHarness([COMMIT_PASS, DIFF_PASS, failing({ outputTail: 'x ' + secret })]);
+    expect(leaked.entry?.gateFailure?.outputTail).toBeNull();
+    expect(JSON.stringify(leaked.entry)).not.toContain(secret);
+  });
+
+  it('diff-check refusal code is preserved', async () => {
+    const { entry } = await gateFailedHarness([
+      COMMIT_PASS,
+      {
+        name: 'diff-check', kind: 'diff-check', verdict: 'fail', exitCode: null, durationMs: 1,
+        detail: '1 finding(s): outside/file.ts outside-allowed-paths',
+      },
+      { name: 'command 1: yarn build', kind: 'command', verdict: 'skipped', exitCode: null, durationMs: 0, detail: 'skipped (diff-check)' },
+    ]);
+    expect(entry?.detail).toBe('diff-check-outside-allowed-paths');
+    expect(entry?.gateFailure).toMatchObject({ name: 'diff-check', exitCode: null });
   });
 });

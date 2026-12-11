@@ -8,7 +8,7 @@ import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -535,13 +535,14 @@ export async function appendRunResult(ctx: AdvanceStepContext,
   outcome: LaneRunJournalOutcome,
   reasonCode: LaneRunResultReasonCode | null,
   detail: string | null = null,
+  gateFailure: LaneRunGateFailure | null = null,
 ): Promise<AdvanceStepRefusal | null> {
   const lease = request.lease;
   const fence = lease === null || typeof lease !== 'object'
     ? null
     : fenceTokenOf(lease);
   const appended = await ctx.deps.runJournal.append(
-    laneRunResultEntry(ctx.deps.newUlid(), request.runId, key, outcome, reasonCode, request.nowIso, detail),
+    laneRunResultEntry(ctx.deps.newUlid(), request.runId, key, outcome, reasonCode, request.nowIso, detail, gateFailure),
     fence ?? undefined,
   );
   return appended.outcome === 'appended' ? null

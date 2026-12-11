@@ -7,7 +7,7 @@
  */
 
 import { isNonFinalLaneRunOutcome, laneRunJournalDispatchResult } from './lane-run-journal.js';
-import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from './lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome } from './lane-run-journal.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from './lane-run-journal.js';
 import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane-run-keys.js';
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
@@ -117,6 +117,7 @@ export function laneRunResultEntry(
   entryId: string, runId: string, key: string, outcome: LaneRunJournalOutcome,
   reasonCode: LaneRunResultReasonCode | null, nowIso: string,
   detail: string | null = null,
+  gateFailure: LaneRunGateFailure | null = null,
 ): LaneRunJournalEntryRecord {
   return Object.freeze({
     version: LANE_RUN_JOURNAL_ENTRY_VERSION,
@@ -133,6 +134,7 @@ export function laneRunResultEntry(
     detail,
     grantId: null,
     state: null,
+    ...(gateFailure === null ? {} : { gateFailure }),
   });
 }
 

@@ -7,7 +7,7 @@
  * rules under their own guard.
  */
 
-import { isCalendarDateTime, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
+import { isCalendarDateTime, readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import {
   INITIAL_RECORD_SCHEMA_VERSION,
   isPlainRecordObject,
@@ -114,6 +114,61 @@ export interface LaneRunJournalEntryRecord {
    * carry's `toHeadSha`; absent reads as null.
    */
   readonly carry?: PremergeCarry | null;
+  /**
+   * A `completed` / `gate-failed` result: the first failing gate predicate as
+   * structured, bounded data (GATEDETAIL); only on such a result, absent reads
+   * as null. `detail` keeps its reason-code meaning.
+   */
+  readonly gateFailure?: LaneRunGateFailure | null;
+}
+
+/** The first failing gate predicate, journalled on a `gate-failed` result. */
+export interface LaneRunGateFailure {
+  /** The predicate id, e.g. `command 2: yarn test`. */
+  readonly name: string;
+  /** The command's exit code; null when it ran to no exit code. */
+  readonly exitCode: number | null;
+  /** The classified failure cause token, or null for the command's own failure. */
+  readonly cause: string | null;
+  readonly durationMs: number;
+  /** The sha256 digest of the archived output tail, or null when none was archived. */
+  readonly outputDigest: string | null;
+  /** The redacted output tail, at most `LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES` bytes, or null. */
+  readonly outputTail: string | null;
+}
+
+export const LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES = 512;
+const GATE_FAILURE_NAME_MAX = 160;
+const GATE_FAILURE_KEYS: readonly string[] = ['name', 'exitCode', 'cause', 'durationMs', 'outputDigest', 'outputTail'];
+
+/** Read a stored gate failure back as typed data; null on any deviation. Exact keys, bounded fields. */
+export function readLaneRunGateFailure(value: unknown): LaneRunGateFailure | null {
+  try {
+    const record = readExactPlainRecord(value, GATE_FAILURE_KEYS);
+    if (record === null) {
+      return null;
+    }
+    const { name, exitCode, cause, durationMs, outputDigest, outputTail } = record;
+    if (
+      typeof name !== 'string' || name.length === 0 || name.length > GATE_FAILURE_NAME_MAX ||
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]/.test(name) || containsSecretShape(name) ||
+      !(exitCode === null || (typeof exitCode === 'number' && Number.isInteger(exitCode))) ||
+      !(cause === null || (typeof cause === 'string' && LANE_RUN_JOURNAL_REASON_CODE_PATTERN.test(cause))) ||
+      typeof durationMs !== 'number' || !Number.isInteger(durationMs) || durationMs < 0 ||
+      !(outputDigest === null || (typeof outputDigest === 'string' && ENTRY_DIGEST_PATTERN.test(outputDigest))) ||
+      !(outputTail === null || (
+        typeof outputTail === 'string' &&
+        Buffer.byteLength(outputTail, 'utf8') <= LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES &&
+        !containsSecretShape(outputTail)
+      ))
+    ) {
+      return null;
+    }
+    return Object.freeze({ name, exitCode, cause, durationMs, outputDigest, outputTail });
+  } catch {
+    return null;
+  }
 }
 
 export type LaneRunJournalEntryRead =
@@ -152,6 +207,7 @@ function readJournalEntryWithVersion(input: unknown, currentVersion: number): Jo
     'reasonKind',
     'linkedId',
     'carry',
+    'gateFailure',
   ]);
   if (snapshot === null) {
     return journalEntryBodyError('LaneRunJournal entry must be a record with exactly the entry keys');
@@ -161,6 +217,7 @@ function readJournalEntryWithVersion(input: unknown, currentVersion: number): Jo
   const hasReasonKind = Object.hasOwn(snapshot, 'reasonKind');
   const hasLinkedId = Object.hasOwn(snapshot, 'linkedId');
   const hasCarry = Object.hasOwn(snapshot, 'carry');
+  const hasGateFailure = Object.hasOwn(snapshot, 'gateFailure');
   const headError = entryHeadError(snapshot);
   if (headError !== null) {
     return journalEntryBodyError(headError);
@@ -195,6 +252,10 @@ function readJournalEntryWithVersion(input: unknown, currentVersion: number): Jo
   if (payloadError !== null) {
     return journalEntryBodyError(payloadError);
   }
+  const gateFailureError = entryGateFailureError(snapshot, hasGateFailure);
+  if (gateFailureError !== null) {
+    return journalEntryBodyError(gateFailureError);
+  }
   const entry = buildJournalEntry(
     snapshot,
     hasDetail,
@@ -202,6 +263,7 @@ function readJournalEntryWithVersion(input: unknown, currentVersion: number): Jo
     hasReasonKind,
     hasLinkedId,
     hasCarry,
+    hasGateFailure,
     versionRead.explicit ? versionRead.schemaVersion : null,
   );
   return { ok: true, entry, schemaVersion: versionRead.schemaVersion };
@@ -220,6 +282,7 @@ function buildJournalEntry(
   hasReasonKind: boolean,
   hasLinkedId: boolean,
   hasCarry: boolean,
+  hasGateFailure: boolean,
   schemaVersion: number | null,
 ): LaneRunJournalEntryRecord {
   return Object.freeze({
@@ -242,6 +305,9 @@ function buildJournalEntry(
     ...(hasReasonKind ? { reasonKind: snapshot.reasonKind as string | null } : {}),
     ...(hasLinkedId ? { linkedId: snapshot.linkedId as string | null } : {}),
     ...(hasCarry ? { carry: snapshot.carry === null ? null : readPremergeCarry(snapshot.carry) } : {}),
+    ...(hasGateFailure
+      ? { gateFailure: snapshot.gateFailure === null ? null : readLaneRunGateFailure(snapshot.gateFailure) }
+      : {}),
   });
 }
 
@@ -564,6 +630,18 @@ function entryCarryError(
     return message;
   }
   return null;
+}
+
+/** A gate failure (GATEDETAIL): null, or a valid record on a `completed` / `gate-failed` result only. */
+function entryGateFailureError(snapshot: Record<string, unknown>, present: boolean): string | null {
+  if (!present || snapshot.gateFailure === null) {
+    return null;
+  }
+  const message = 'LaneRunJournal gateFailure must be null or a valid record on a completed gate-failed result';
+  if (snapshot.kind !== 'result' || snapshot.outcome !== 'completed' || snapshot.reasonCode !== 'gate-failed') {
+    return message;
+  }
+  return readLaneRunGateFailure(snapshot.gateFailure) === null ? message : null;
 }
 
 function entryLinkedIdError(snapshot: Record<string, unknown>, present: boolean): string | null {
