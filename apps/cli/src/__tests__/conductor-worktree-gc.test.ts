@@ -2,6 +2,7 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -15,7 +16,7 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, maybeSweepWorktrees } from '../conductor.js';
 import { lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
@@ -1296,5 +1297,210 @@ describe('GCU4: the log keeps the orphan counts when the run pass failed', () =>
     const reap = vi.fn(async () => ({ outcome: 'refused' as const, reason: 'invalid-request' }));
     const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), reap), reaper: REAPER, nowIso: NOW, dryRun: false });
     expect(decisionOfSummary(summary)).toMatchObject({ problem: 'invalid-request', orphans: { removed: 4, eligible: 4 } });
+  });
+});
+
+describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
+  const tmpDir = (): string => mkdtempSync(join(tmpdir(), 'gcw4-'));
+  const OTHER = { nextDueMs: 1, lastRunMs: 1, runningUntilMs: Date.parse(NOW) + 10 * 24 * 3600 * 1000, ownerToken: 'other-holder' };
+  const sink = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    return { out, err, io: { stdout: (t: string) => void out.push(t), stderr: (t: string) => void err.push(t) } };
+  };
+  function deferredReap() {
+    let resolve: (value: unknown) => void = () => undefined;
+    const pending = new Promise((r) => {
+      resolve = r;
+    });
+    const reap = vi.fn(() => pending);
+    return { reap, finish: () => resolve({ ...reaped([]), nextCursor: 'c1' }) };
+  }
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !check(); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(check()).toBe(true);
+  }
+  const run = (dir: string, emitter: EventEmitter, reap: ReturnType<typeof vi.fn>, args: string[] = ['worktrees', 'gc']) => {
+    const s = sink();
+    const result = conductorCommand(args, s.io as never, fakeRuntime({ reap }), {
+      stateDir: dir,
+      now: () => NOW,
+      signalSource: emitter as never,
+      signalGraceMs: 0,
+    });
+    return { ...s, result };
+  };
+
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) {
+    it(
+      signal === 'SIGTERM'
+        ? 'SIGTERM mid-sweep releases the lease exactly once, starts no further candidate, and exits 143'
+        : 'SIGINT exits 130 and releases the lease',
+      async () => {
+        const dir = tmpDir();
+        const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release');
+        try {
+          const store = fileWorktreeGcScheduleStore(dir);
+          const emitter = new EventEmitter();
+          const { reap, finish } = deferredReap();
+          const r = run(dir, emitter, reap);
+          await until(() => reap.mock.calls.length === 1);
+          const held = store.load();
+          expect(held?.runningUntilMs ?? 0).toBeGreaterThan(0);
+          expect(held?.ownerToken ?? '').not.toBe('');
+          emitter.emit(signal);
+          expect(await r.result).toBe(code);
+          const after = store.load();
+          expect(after?.runningUntilMs).toBe(0);
+          expect(after?.ownerToken).toBe('');
+          expect(r.out).toEqual([]);
+          expect(r.err.join('')).toContain(`interrupted by ${signal}; the lease was released`);
+          finish();
+          await new Promise((res) => setTimeout(res, 20));
+          expect(reap).toHaveBeenCalledTimes(1);
+          expect(releaseSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          releaseSpy.mockRestore();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+
+  it('a signalled sweep starts no second batch even while the lease is still held', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release').mockResolvedValue(undefined);
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(fileWorktreeGcScheduleStore(dir).load()?.runningUntilMs).toBeGreaterThan(0);
+      finish();
+      await new Promise((res) => setTimeout(res, 50));
+      expect(reap).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a second signal after the first is a no-op: the release still ran once and the exit code is the first signal\'s', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release');
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      emitter.emit('SIGINT');
+      expect(await r.result).toBe(143);
+      finish();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(fileWorktreeGcScheduleStore(dir).load()?.runningUntilMs).toBe(0);
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a lease now held by another holder is never released or overwritten on a signal', async () => {
+    const dir = tmpDir();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify(OTHER));
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(store.load()).toEqual(OTHER);
+      finish();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the signal listeners are removed when the sweep ends normally, and the lease is released', async () => {
+    const dir = tmpDir();
+    try {
+      const emitter = new EventEmitter();
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: null }));
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      expect(await r.result).toBe(0);
+      expect(emitter.listenerCount('SIGTERM')).toBe(0);
+      expect(emitter.listenerCount('SIGINT')).toBe(0);
+      const after = fileWorktreeGcScheduleStore(dir).load();
+      expect(after?.runningUntilMs).toBe(0);
+      expect(after?.ownerToken).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a dry run and a refused claim install no signal listener', async () => {
+    const dir = tmpDir();
+    try {
+      const emitter = new EventEmitter();
+      const seen: number[] = [];
+      const on = emitter.on.bind(emitter);
+      emitter.on = ((event: string, fn: (...a: unknown[]) => void) => {
+        seen.push(1);
+        return on(event, fn);
+      }) as never;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: null }));
+      const dry = run(dir, emitter, reap, ['worktrees', 'gc', '--dry-run']);
+      await dry.result;
+      expect(seen).toEqual([]);
+      expect(emitter.listenerCount('SIGTERM') + emitter.listenerCount('SIGINT')).toBe(0);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify(OTHER));
+      const refused = run(dir, emitter, reap);
+      expect(await refused.result).toBe(1);
+      expect(seen).toEqual([]);
+      expect(emitter.listenerCount('SIGTERM') + emitter.listenerCount('SIGINT')).toBe(0);
+      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual(OTHER);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a signal before the first batch returns an interrupted unknown summary with retrySoon, never null', async () => {
+    const dir = tmpDir();
+    try {
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const reap = vi.fn(async () => reaped([]));
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: () => NOW, gate, shouldStop: () => true });
+      expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'interrupted' });
+      expect(summary.retrySoon).toBe(true);
+      expect(reap).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a release that rejects still returns the interrupted exit code', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release').mockRejectedValue(new Error('x'));
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      finish();
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
