@@ -1,5 +1,5 @@
 /**
- * Reading-verb schema tests. Every title states what its body asserts; each
+ * Verb schema tests. Every title states what its body asserts; each
  * refusal is checked against its exact `DecodeErrorCode`.
  */
 
@@ -15,6 +15,8 @@ import {
   decodeGateListResult,
   decodeGatePollArgs,
   decodeGatePollResult,
+  decodeGateStartArgs,
+  decodeGateStartResult,
   decodeHostProbeArgs,
   decodeHostProbeResult,
   decodeWorktreeInspectArgs,
@@ -51,6 +53,8 @@ const DECODERS: readonly (readonly [string, Decoder])[] = [
   ['gate.poll result', decodeGatePollResult],
   ['gate.list args', decodeGateListArgs],
   ['gate.list result', decodeGateListResult],
+  ['gate.start args', decodeGateStartArgs],
+  ['gate.start result', decodeGateStartResult],
 ];
 
 function refused(result: { ok: boolean; code?: string }, code: string): void {
@@ -65,12 +69,12 @@ function holey(items: unknown[], index: number): unknown[] {
 }
 
 describe('verb registry', () => {
-  it('registers exactly the four reading verbs, each of class read', () => {
+  it('registers the four reading verbs as read and gate.start as write', () => {
     expect([...VERB_REGISTRY.keys()].sort()).toEqual([...VERB_NAMES].sort());
     for (const name of VERB_NAMES) {
       const definition = lookupVerb(name);
       expect(definition?.name).toBe(name);
-      expect(definition?.verbClass).toBe('read');
+      expect(definition?.verbClass).toBe(name === 'gate.start' ? 'write' : 'read');
       expect(typeof definition?.decodeArgs).toBe('function');
       expect(typeof definition?.decodeResult).toBe('function');
     }
@@ -266,7 +270,7 @@ describe('gate.list', () => {
 });
 
 describe('shared decoder refusals', () => {
-  it('refuses null and primitive inputs for all four verb decoders', () => {
+  it('refuses null and primitive inputs for every verb decoder', () => {
     for (const [, decode] of DECODERS) {
       for (const input of [null, undefined, 1, 'x', true, 1n, Symbol('s')]) {
         refused(decode(input), 'not-an-object');
