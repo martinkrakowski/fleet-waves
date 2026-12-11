@@ -4,6 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import { encodeFrame } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import type { HostdSpawner } from '../HostdSession.helper.js';
 import { hostVerbsOf } from '../HostVerbs.helper.js';
@@ -158,5 +159,31 @@ describe('HostdExecutor', () => {
     for (const other of [new SshExecutor({ host: 'runner' }), new LocalExecutor(), null, undefined, lookalike, trapped]) {
       expect(hostVerbsOf(other)).toBeUndefined();
     }
+  });
+});
+
+describe('HostdExecutor pass timing', () => {
+  async function decideOf(executor: HostdExecutor, work: () => Promise<unknown>) {
+    const recorder = new PassPhaseRecorder(() => 0);
+    const { timing } = await recorder.measure(work);
+    await executor.close();
+    return timing?.phases.find((p) => p.phase === 'decide');
+  }
+
+  it('remoteCalls is unchanged by a verb call', async () => {
+    const answered = harness('answer');
+    const one = await decideOf(answered.executor, () => answered.executor.verb('gate.list', ARGS));
+    expect(one).toMatchObject({ verbCalls: 1, remoteCalls: 0 });
+    expect(one).not.toHaveProperty('remoteCallMs');
+
+    const retried = harness('exit-on-request', 'answer');
+    const two = await decideOf(retried.executor, () => retried.executor.verb('gate.list', ARGS));
+    expect(two).toMatchObject({ verbCalls: 2, remoteCalls: 0 });
+    expect(two).not.toHaveProperty('remoteCallMs');
+
+    const unsafe = { executor: new HostdExecutor({ host: '-oProxyCommand=x', spawner: vi.fn<HostdSpawner>() }) };
+    const none = await decideOf(unsafe.executor, () => unsafe.executor.verb('gate.list', ARGS));
+    expect(none).toMatchObject({ verbCalls: 0, remoteCalls: 0 });
+    expect(none).not.toHaveProperty('remoteCallMs');
   });
 });
