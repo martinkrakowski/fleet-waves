@@ -22,7 +22,7 @@ import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-k
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
-import { manifestExpectedArtifacts, readFrozenManifestVerified, readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { classifyCollectManifestRead, manifestExpectedArtifacts, readFrozenManifestVerified } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
@@ -102,10 +102,15 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   // manifest, a manifest that does not verify against the attempt's recorded
   // digest (SEC-5b), or an unreadable expectedArtifacts refuses the collect
   // before the edit-only commit touches git.
-  const manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
-  const expectedArtifacts = manifest === null ? null : manifestExpectedArtifacts(manifest);
+  const classified = await classifyCollectManifestRead(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  // Only a throwing or null read (`manifest-unreadable`) is transient and
+  // resumable; a digest mismatch is permanent. The detail token tells the
+  // resume which, and the digest check is never weakened.
+  const expectedArtifacts = classified.kind === 'verified' ? manifestExpectedArtifacts(classified.manifest) : null;
   if (expectedArtifacts === null) {
-    const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused');
+    const refusalDetail =
+      classified.kind === 'manifest-unreadable' || classified.kind === 'digest-mismatch' ? classified.kind : null;
+    const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused', refusalDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
