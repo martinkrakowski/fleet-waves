@@ -184,6 +184,18 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     }
   });
 
+  it('a response over the frame or byte bound is refused whole, yielding nothing', async () => {
+    const many = text(Array.from({ length: 5 }, () => grantLine));
+    const f = fixture(route(() => reply(200, many)));
+    const iterator = f.make({ maxResponseFrames: 4 }).receive()[Symbol.asyncIterator]();
+    expect(await nextError(iterator)).toBe('response-too-large');
+    const big = fixture(route(() => reply(200, many)));
+    expect(await nextError(big.make({ maxResponseBytes: many.byteLength - 1 }).receive()[Symbol.asyncIterator]())).toBe('response-too-large');
+    const within = fixture(route(() => reply(200, many)));
+    const ok = within.make({ maxResponseFrames: 5 }).receive()[Symbol.asyncIterator]();
+    expect((await ok.next()).done).toBe(false);
+  });
+
   it('a non-200 and non-204 status ends receive', async () => {
     for (const status of [500, 404]) {
       const f = fixture(route(() => reply(status)));

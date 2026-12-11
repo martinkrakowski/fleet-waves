@@ -80,6 +80,9 @@ interface Lease {
   reason: JobEndCode | undefined;
   /** What the executor produced, when it settled; read once when the job's single outcome artifact is sent. */
   produced: VerbHandlerOutcome | undefined;
+  /** The end written to the result audit entry; once set, the reported end is this one. */
+  sealed: JobEndCode | undefined;
+  sendFailed: boolean;
   outcomeSent: boolean;
   readonly controller: AbortController;
   readonly woken: Promise<void>;
@@ -106,6 +109,8 @@ function newLease(frame: LeaseGrantFrame): Lease {
     degraded: false,
     reason: undefined,
     produced: undefined,
+    sealed: undefined,
+    sendFailed: false,
     outcomeSent: false,
     controller: new AbortController(),
     woken,
@@ -192,7 +197,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       // No job frame arrived, but the grant names the job: still report one typed outcome.
       if (reason !== 'transport-failed') sendOutcome(lease, reason);
       release(lease);
-      record({ jobId: lease.jobId, epoch: lease.epoch, end: reason });
+      record({ jobId: lease.jobId, epoch: lease.epoch, end: lease.sendFailed ? 'transport-failed' : reason });
     }
   };
 
@@ -201,6 +206,7 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       transport.send({ ...build() });
       return true;
     } catch {
+      lease.sendFailed = true;
       finish(lease, 'transport-failed');
       return false;
     }
@@ -328,18 +334,22 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     }
     killGroup(lease);
     const end = lease.reason ?? (outcome === undefined ? 'internal' : endOf(outcome, lease.degraded));
-    if (!(await journal('result', end))) return 'audit-failed';
     lease.produced = outcome;
-    return lease.reason ?? end;
+    lease.sealed = end;
+    if (!(await journal('result', end))) {
+      lease.sealed = 'audit-failed';
+      return 'audit-failed';
+    }
+    return end;
   };
 
   const complete = (lease: Lease, end: JobEndCode): void => {
     killGroup(lease);
-    let final = lease.reason ?? end;
+    let final = lease.sealed ?? lease.reason ?? end;
     if (final !== 'transport-failed') {
       sendOutcome(lease, final);
       // A failed send ends the lease as transport-failed; the record must say so.
-      final = lease.reason ?? end;
+      if (lease.sendFailed) final = 'transport-failed';
     }
     release(lease);
     record({ jobId: lease.jobId, epoch: lease.epoch, end: final });
@@ -385,7 +395,8 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
       return;
     }
     if (frame.jobId !== lease.jobId || frame.leaseId !== lease.leaseId) {
-      record({ jobId: frame.jobId, epoch: frame.epoch, end: 'lease-stale' });
+      // A same-epoch job frame for another lease violates the held grant: end the held lease.
+      finish(lease, 'lease-stale');
       return;
     }
     if (lease.started) return;
@@ -446,5 +457,13 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
   }
   const last = current();
   if (last?.done !== undefined) await last.done;
+  // Nothing may outlive the loop: close the transport, then settle the outstanding read and the iterator.
+  try {
+    transport.close();
+  } catch {
+    // closing is best effort
+  }
+  const returned = Promise.resolve(iterator.return?.()).catch(() => undefined);
+  await Promise.all([pending, returned]);
   return ends;
 }

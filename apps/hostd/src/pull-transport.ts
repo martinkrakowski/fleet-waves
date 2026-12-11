@@ -35,6 +35,10 @@ export interface PullTransportOptions {
   readonly sleep: (ms: number) => Promise<void>;
   /** Frames accepted by `send` and not yet posted, counting the one in flight. */
   readonly maxQueued: number;
+  /** Most frames one pull response may carry; a larger response is refused whole. Default 64. */
+  readonly maxResponseFrames?: number;
+  /** Most bytes one pull response may carry; a larger response is refused whole. Default 4 MiB. */
+  readonly maxResponseBytes?: number;
 }
 
 const NEWLINE = 0x0a;
@@ -89,9 +93,17 @@ async function readCredentialHeaders(auth: RunnerAuth, use: CredentialUse): Prom
   }
 }
 
-/** A 200 body is newline-delimited frames; any malformed line refuses the whole body. */
-function decodeBody(body: Uint8Array): JobProtocolFrame[] {
+const DEFAULT_MAX_RESPONSE_FRAMES = 64;
+const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+/** A 200 body is newline-delimited frames; any malformed line, or a body past the bounds, refuses the whole body. */
+function decodeBody(body: Uint8Array, maxFrames: number, maxBytes: number): JobProtocolFrame[] {
   if (body.byteLength === 0) return [];
+  if (body.byteLength > maxBytes) throw new Error('response-too-large');
+  let lines = 0;
+  for (const byte of body) {
+    if (byte === NEWLINE && (lines += 1) > maxFrames) throw new Error('response-too-large');
+  }
   const result = new FrameDecoder().push(body);
   if (result.error !== undefined || body[body.byteLength - 1] !== NEWLINE) throw new Error('bad-frame');
   return result.frames.map((raw) => {
@@ -121,6 +133,8 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
   let closed = false;
   let failed = false;
   let pumping = false;
+  const maxResponseFrames = options.maxResponseFrames ?? DEFAULT_MAX_RESPONSE_FRAMES;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 
   const assertUsable = (): void => {
     if (closed) throw new Error('transport-closed');
@@ -191,7 +205,7 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
             continue;
           }
           if (response.status !== 200) throw statusError(response.status);
-          const frames = decodeBody(response.body);
+          const frames = decodeBody(response.body, maxResponseFrames, maxResponseBytes);
           if (frames.length === 0) {
             await options.sleep(options.pollIntervalMs);
             continue;

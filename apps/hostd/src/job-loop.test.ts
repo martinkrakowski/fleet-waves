@@ -59,6 +59,7 @@ function isAlive(pid: number): boolean {
 interface Harness {
   readonly transport: HostdTransport;
   readonly sent: Record<string, unknown>[];
+  readonly state: { closed: boolean; finalized: boolean };
   push(frame: object): void;
   end(): void;
 }
@@ -68,8 +69,10 @@ function harness(): Harness {
   const sent: Record<string, unknown>[] = [];
   let wake: (() => void) | undefined;
   let ended = false;
+  const state = { closed: false, finalized: false };
   const transport: HostdTransport = {
     async *receive() {
+      try {
       for (;;) {
         const next = inbox.shift();
         if (next !== undefined) {
@@ -82,11 +85,15 @@ function harness(): Harness {
         });
         wake = undefined;
       }
+      } finally {
+        state.finalized = true;
+      }
     },
     send(frame) {
       sent.push(frame);
     },
     close() {
+      state.closed = true;
       ended = true;
       wake?.();
     },
@@ -94,6 +101,7 @@ function harness(): Harness {
   return {
     transport,
     sent,
+    state,
     push(frame) {
       inbox.push({ ...frame });
       wake?.();
@@ -147,7 +155,7 @@ interface Setup {
 
 function setup(
   executor: JobExecutor,
-  options: { readonly registered?: readonly string[]; readonly refuse?: (entry: AuditEntry) => boolean; readonly events?: string[] } = {},
+  options: { readonly registered?: readonly string[]; readonly refuse?: (entry: AuditEntry) => boolean; readonly events?: string[]; readonly hold?: (entry: AuditEntry) => Promise<void> | undefined; readonly maxJobs?: number } = {},
 ): Setup {
   const h = harness();
   const c = clock();
@@ -161,6 +169,7 @@ function setup(
   const audit: AuditLog = {
     record: async (entry): Promise<AuditWriteResult> => {
       entries.push(entry);
+      await options.hold?.(entry);
       options.events?.push(entry.outcome === 'intent' ? 'intent' : 'result');
       if (options.refuse?.(entry)) return { ok: false, reason: 'write-failed' };
       return writer.record(entry);
@@ -175,7 +184,7 @@ function setup(
     now: c.now,
     setTimer: c.setTimer,
     clearTimer: c.clearTimer,
-    maxJobs: 10,
+    maxJobs: options.maxJobs ?? 10,
     killGraceMs: 200,
   });
   return { h, c, entries, lines, loop };
@@ -308,13 +317,9 @@ describe('runJobLoop lease rules', () => {
     await flush();
     expect(log).toEqual(['run']);
     expect(s.entries.some((entry) => entry.id === 'job-2/intent')).toBe(false);
-    g.complete();
     await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
     s.h.end();
-    expect(await s.loop).toEqual([
-      { jobId: 'job-2', epoch: 1, end: 'lease-stale' },
-      { jobId: 'job-1', epoch: 1, end: 'ok' },
-    ]);
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'lease-stale' }]);
   });
 
   it('a job frame that does not match the held grant is never executed', async () => {
@@ -326,7 +331,7 @@ describe('runJobLoop lease rules', () => {
     await flush();
     s.h.end();
     expect(log).toEqual([]);
-    expect(endsOf(await s.loop)).toEqual(['lease-stale', 'transport-failed']);
+    expect(endsOf(await s.loop)).toEqual(['lease-stale']);
   });
 
   it('a missed renewal ends the job as lease-lost and kills the group', async () => {
@@ -687,5 +692,67 @@ describe('runJobLoop outcome artifact', () => {
     expect((await late)?.ok).toBe(false);
     s.h.end();
     await s.loop;
+  });
+
+  it('a same-epoch job frame for another lease ends the held job, kills its group and reports it', async () => {
+    const s = setup(sleepingTree);
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await waitUntil(() => logText(s.h.sent).includes('\n'));
+    const pid = Number(logText(s.h.sent).trim());
+    s.h.push(job(s.c.now(), { leaseId: 'lease-9' }));
+    await waitUntil(() => !isAlive(pid));
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'lease-stale' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'lease-stale' }]);
+  });
+
+  it('a cancel that arrives while the result audit write is pending leaves the record and the reported end in agreement', async () => {
+    let release: () => void = () => undefined;
+    let held = false;
+    const s = setup(handlerExecutor(probeMap([])), {
+      hold: (entry) => {
+        if (entry.id !== 'job-1/result') return undefined;
+        held = true;
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await waitUntil(() => held);
+    s.h.push(cancel('operator'));
+    await flush();
+    release();
+    await flush();
+    s.h.end();
+    const ends = await s.loop;
+    const recorded = s.entries.find((entry) => entry.id === 'job-1/result')?.outcome;
+    expect(ends.map((end) => end.end)).toEqual([recorded]);
+  });
+
+  it('an outcome send that fails for a lease cancelled before its job frame is reported as transport-failed', async () => {
+    const s = setup(handlerExecutor(probeMap([])));
+    const transport = s.h.transport as { send: (frame: Record<string, unknown>) => void };
+    transport.send = () => {
+      throw new Error('queue-full');
+    };
+    s.h.push(grant(s.c.now()));
+    await flush();
+    s.h.push(cancel('operator'));
+    await flush();
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'transport-failed' }]);
+  });
+
+  it('when maxJobs stops the loop the transport is closed and the read iterator is finished', async () => {
+    const s = setup(handlerExecutor(probeMap([])), { maxJobs: 1 });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await s.loop;
+    expect(s.h.state.closed).toBe(true);
+    expect(s.h.state.finalized).toBe(true);
   });
 });
