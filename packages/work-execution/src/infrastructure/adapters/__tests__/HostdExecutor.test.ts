@@ -1,11 +1,11 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 
-import { encodeFrame } from '@fleet/hostd-protocol';
+import { encodeFrame, MAX_FRAME_BYTES } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
-import { HostdExecutor } from '../HostdExecutor.adapter.js';
+import { HostdExecutor, sshHostOf } from '../HostdExecutor.adapter.js';
 import type { HostdSpawner } from '../HostdSession.helper.js';
 import { hostVerbsOf } from '../HostVerbs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -38,7 +38,7 @@ function harness(...behaviours: Behaviour[]) {
       stdin: new FakePipe((text) => {
         const { id } = JSON.parse(text) as { id: string };
         queueMicrotask(() => {
-          if (behaviour === 'exit-on-request') child.emit('exit', 255, null);
+          if (behaviour === 'exit-on-request') child.emit('close', 255, null);
           else if (behaviour === 'refuse') {
             stdout.emit('data', encodeFrame({ v: 1, id, ok: false, error: { code: 'path-refused' } }));
           } else stdout.emit('data', encodeFrame({ v: 1, id, ok: true, result: { entries: [] } }));
@@ -50,7 +50,7 @@ function harness(...behaviours: Behaviour[]) {
     });
     children.push(child);
     queueMicrotask(() => {
-      if (behaviour === 'exit-on-hello') child.emit('exit', 255, null);
+      if (behaviour === 'exit-on-hello') child.emit('close', 255, null);
       else stdout.emit('data', encodeFrame({ hello: 'fleet-hostd', protocol: 1, agent: 'test', verbs: [] }));
     });
     return child as unknown as ChildProcess;
@@ -120,12 +120,83 @@ describe('HostdExecutor', () => {
   it('after the child exits the next verb starts one new session, and a second failure is not retried', async () => {
     const { executor, spawner, children } = harness('answer', 'exit-on-request', 'answer');
     await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(OK);
-    children[0].emit('exit', 255, null);
+    children[0].emit('close', 255, null);
     await expect(executor.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
     expect(spawner).toHaveBeenCalledTimes(2);
     await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(OK);
     expect(spawner).toHaveBeenCalledTimes(3);
     await executor.close();
+  });
+
+  it('an oversize argument leaves one spawn and the next verb succeeds on the same session', async () => {
+    const { executor, spawner } = harness('answer');
+    const oversize = { prefixes: ['a'.repeat(MAX_FRAME_BYTES)] };
+    await expect(executor.verb('gate.list', oversize)).resolves.toMatchObject(TRANSPORT);
+    expect(spawner).toHaveBeenCalledTimes(1);
+    await expect(executor.verb('gate.list', ARGS)).resolves.toEqual(OK);
+    expect(spawner).toHaveBeenCalledTimes(1);
+    await executor.close();
+  });
+
+  it('a session host moves only the session, never the argv transport', async () => {
+    const outcome = { exitCode: 0, signal: null, stdout: '', stderr: '' };
+    const run = vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(outcome);
+    const spawner = vi.fn<HostdSpawner>(() => {
+      throw new Error('no ssh');
+    });
+    const executor = new HostdExecutor({ host: 'runner', sessionHost: 'agent.example', spawner });
+    await executor.run(['true']);
+    expect((run.mock.contexts[0] as SshExecutor).sshHost).toBe('runner');
+    await executor.verb('gate.list', ARGS);
+    expect(spawner.mock.lastCall?.[1]).toContain('agent.example');
+    expect(spawner.mock.lastCall?.[1]).not.toContain('runner');
+    const unsafe = new HostdExecutor({ host: 'runner', sessionHost: '-oProxyCommand=x', spawner });
+    spawner.mockClear();
+    await expect(unsafe.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
+    expect(spawner).not.toHaveBeenCalled();
+  });
+
+  it('sshHostOf reports the argv host of an ssh or host agent executor and nothing else', () => {
+    expect(sshHostOf(new SshExecutor({ host: 'runner' }))).toBe('runner');
+    expect(sshHostOf(new HostdExecutor({ host: 'runner', sessionHost: 'agent.example' }))).toBe('runner');
+    expect(sshHostOf(new LocalExecutor())).toBeUndefined();
+    expect(sshHostOf(undefined)).toBeUndefined();
+  });
+
+  it('a write verb that fails in transport is not retried and counts one verb call', async () => {
+    const real = await vi.importActual<typeof import('@fleet/hostd-protocol')>('@fleet/hostd-protocol');
+    vi.resetModules();
+    vi.doMock('@fleet/hostd-protocol', () => ({
+      ...real,
+      lookupVerb: (name: Parameters<typeof real.lookupVerb>[0]) => {
+        const definition = real.lookupVerb(name);
+        return definition === undefined ? undefined : { ...definition, verbClass: 'write' as const };
+      },
+    }));
+    try {
+      const { HostdExecutor: Mocked } = await import('../HostdExecutor.adapter.js');
+      const recorder = await import('../PassPhaseRecorder.adapter.js');
+      const noted = vi.spyOn(recorder, 'noteVerbCall');
+      const spawner = vi.fn<HostdSpawner>(() => {
+        const child = Object.assign(new EventEmitter(), {
+          stdin: new FakePipe(() => queueMicrotask(() => child.emit('close', 255, null))),
+          stdout: new FakePipe(),
+          stderr: new FakePipe(),
+          kill: () => true,
+        });
+        queueMicrotask(() =>
+          child.stdout.emit('data', encodeFrame({ hello: 'fleet-hostd', protocol: 1, agent: 'test', verbs: [] })),
+        );
+        return child as unknown as ChildProcess;
+      });
+      const executor = new Mocked({ host: 'runner', spawner });
+      await expect(executor.verb('gate.list', ARGS)).resolves.toMatchObject(TRANSPORT);
+      expect(spawner).toHaveBeenCalledTimes(1);
+      expect(noted).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('@fleet/hostd-protocol');
+      vi.resetModules();
+    }
   });
 
   it('close during a verb fails it and starts no new session', async () => {

@@ -239,6 +239,16 @@ export interface CiRunnerSlotSection {
   readonly unit: string;
 }
 
+/** Whether a host's typed verbs go through its host agent: `off` keeps plain ssh. */
+export type HostdMode = 'off' | 'shadow' | 'on';
+
+/** The optional host agent setting of one ssh host. */
+export interface HostdSection {
+  readonly mode: HostdMode;
+  /** Optional ssh destination used only for the host agent session. */
+  readonly sshAlias?: string;
+}
+
 /** One named v2 host (plan section 1). */
 export interface HostSection {
   readonly transport: HostTransport;
@@ -257,6 +267,7 @@ export interface HostSection {
   /** Optional systemd CI runner slots the host declares (OG-28a). */
   readonly ciRunnerSlots?: readonly CiRunnerSlotSection[];
   readonly runner?: HostRunnerSection;
+  readonly hostd?: HostdSection;
 }
 
 /** One v2 seat (plan section 3). */
@@ -1044,6 +1055,7 @@ export interface HostModel {
   /** Optional systemd CI runner slots carried over from a v2 host (OG-28b). */
   readonly ciRunnerSlots?: readonly CiRunnerSlotSection[];
   readonly runner?: HostRunnerModel;
+  readonly hostd?: HostdSection;
 }
 
 /** A host model with writable properties, used while the mapping builds one. */
