@@ -4,6 +4,7 @@ import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.ou
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 /**
  * A conducted attempt's frozen brief manifest read with its digest verified
@@ -179,6 +180,59 @@ export async function classifyCollectManifestRead(
     }
   } catch {
     return { kind: 'other' };
+  }
+}
+
+/** The bound on dispatch waits for an unreadable frozen manifest (two passes, then park). */
+export const FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES = 2;
+
+/** The execution-journal detail of one counted wait for an unreadable frozen manifest. */
+export const FROZEN_MANIFEST_UNREADABLE_DETAIL = 'frozen-manifest-unreadable';
+
+const RETRY_ENTRIES_LIMITS = {
+  maxDepth: 4,
+  maxKeys: 32,
+  maxArrayLength: 4096,
+  maxNodes: 65536,
+  maxStringLength: 65536,
+} as const;
+
+/**
+ * Whether an unreadable frozen manifest may wait one more pass. Counts the
+ * journalled waits (`refused` entries of `action` carrying
+ * `FROZEN_MANIFEST_UNREADABLE_DETAIL`, under `idPrefix` when given) in a
+ * journal list read ONCE through `snapshotPlainData`. A list that is not a
+ * plain array, or a count already at the bound, answers `park`. Never throws.
+ */
+export function frozenManifestUnreadableRetryOf(
+  entries: unknown,
+  action: 'dispatch' | 'collect',
+  isProxy: IsProxy,
+  idPrefix?: string,
+): { readonly kind: 'wait'; readonly count: number } | { readonly kind: 'park' } {
+  try {
+    const snapshot = snapshotPlainData(entries, isProxy, RETRY_ENTRIES_LIMITS);
+    if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+      return { kind: 'park' };
+    }
+    let count = 0;
+    for (const entry of snapshot.value as readonly unknown[]) {
+      if (typeof entry !== 'object' || entry === null) {
+        continue;
+      }
+      const record = entry as Record<string, unknown>;
+      if (
+        record.action === action &&
+        record.status === 'refused' &&
+        record.detail === FROZEN_MANIFEST_UNREADABLE_DETAIL &&
+        (idPrefix === undefined || (typeof record.id === 'string' && record.id.startsWith(idPrefix)))
+      ) {
+        count += 1;
+      }
+    }
+    return count >= FROZEN_MANIFEST_UNREADABLE_MAX_RETRIES ? { kind: 'park' } : { kind: 'wait', count };
+  } catch {
+    return { kind: 'park' };
   }
 }
 
