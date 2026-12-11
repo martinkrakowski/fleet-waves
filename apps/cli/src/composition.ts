@@ -196,6 +196,7 @@ import {
   type StallAttentionAdapter,
   type ReconcileOrphanPullRequestsUseCase as ReconcileOrphanPullRequestsUseCaseType,
   type ExportRunTelemetryUseCase,
+  type ExportRunTelemetrySelection,
   type TelemetryDispositionAdapter,
   type TelemetryResourceInput,
   type RunTelemetryMarkPort,
@@ -1324,7 +1325,7 @@ export interface FleetCliRuntime {
     /** The OTLP resource input for dry-run encoding (plan §3.2); frozen. */
     readonly resource: TelemetryResourceInput;
     /** The redaction canary values of the real state directory's records (OT4b-3). */
-    readonly canaryValues: () => Promise<readonly string[]>;
+    readonly canaryValues: (selection: ExportRunTelemetrySelection, nowIso: string) => Promise<readonly string[]>;
     /**
      * The driver's mark port (OT5): the no-op mark when telemetry is
      * unconfigured, else the driver exporter's `mark`. The driver calls this
