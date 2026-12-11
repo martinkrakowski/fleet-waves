@@ -51,18 +51,25 @@ function parseManifestObject(manifestRaw: string): Record<string, unknown> | nul
 }
 
 /**
- * Reads an attempt's frozen brief (prose and `-manifest.json` sibling) through
- * the supplied `recordedHost` and verifies `computeDigest(prose + '\n' +
- * manifestRaw) === attempt.briefDigest` before parsing the manifest object
- * (SEC-5b-3). Shared by conducted readers (after `conductedRunnerOf`) and
- * `resolveImplementerSeat` (which passes `attempt.runner ?? null`).
+ * The classified read of a frozen brief: `verified` carries the bytes the
+ * digest covered; `absent` means nothing is recorded to read; `manifest-unreadable`
+ * means a read threw or returned null (transient: the same read may succeed
+ * later); `digest-mismatch` means both reads returned strings whose digest is
+ * not the recorded one (permanent); `other` is every remaining failure.
  */
-export async function readFrozenBriefAtHostVerified(
+type ClassifiedBriefRead =
+  | { readonly kind: 'verified'; readonly prose: string; readonly manifestRaw: string; readonly manifest: Record<string, unknown> }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null' }
+  | { readonly kind: 'digest-mismatch' }
+  | { readonly kind: 'other' };
+
+async function classifyFrozenBriefAtHost(
   attempt: AttemptRecord,
   artifactPort: FrozenBriefArtifactPort | undefined,
   recordedHost: AttemptRunnerRecord | null,
-  computeDigest: (content: string) => string = simpleDeterministicHexDigest,
-): Promise<FrozenBriefRead> {
+  computeDigest: (content: string) => string,
+): Promise<ClassifiedBriefRead> {
   // Fail closed: a missing or empty brief path (the exact no-trim test of
   // today, so a whitespace-only path is attempted and fails unverified, never
   // skipped as absent), or a port without the manifest reader, reads "absent"
@@ -75,7 +82,7 @@ export async function readFrozenBriefAtHostVerified(
     return { kind: 'absent' };
   }
   if (!hasNonEmptyText(attempt.briefDigest) || artifactPort.readBriefFile === undefined) {
-    return { kind: 'unverified' };
+    return { kind: 'other' };
   }
   let prose: string | null;
   let manifestRaw: string | null;
@@ -87,21 +94,92 @@ export async function readFrozenBriefAtHostVerified(
       recordedHost,
     );
   } catch {
-    return { kind: 'unverified' };
+    return { kind: 'manifest-unreadable', cause: 'threw' };
   }
   if (prose === null || manifestRaw === null) {
-    return { kind: 'unverified' };
+    return { kind: 'manifest-unreadable', cause: 'null' };
   }
   if (computeDigest(prose + '\n' + manifestRaw) !== attempt.briefDigest) {
-    return { kind: 'unverified' };
+    return { kind: 'digest-mismatch' };
   }
   const manifest = parseManifestObject(manifestRaw);
   if (manifest === null) {
-    return { kind: 'unverified' };
+    return { kind: 'other' };
   }
   // BL04: the raw manifest bytes travel with the prose so the caller can bind
   // the brief text to the frozen package digest without a second read.
   return { kind: 'verified', prose, manifestRaw, manifest };
+}
+
+/**
+ * Reads an attempt's frozen brief (prose and `-manifest.json` sibling) through
+ * the supplied `recordedHost` and verifies `computeDigest(prose + '\n' +
+ * manifestRaw) === attempt.briefDigest` before parsing the manifest object
+ * (SEC-5b-3). Shared by conducted readers (after `conductedRunnerOf`) and
+ * `resolveImplementerSeat` (which passes `attempt.runner ?? null`).
+ */
+export async function readFrozenBriefAtHostVerified(
+  attempt: AttemptRecord,
+  artifactPort: FrozenBriefArtifactPort | undefined,
+  recordedHost: AttemptRunnerRecord | null,
+  computeDigest: (content: string) => string = simpleDeterministicHexDigest,
+): Promise<FrozenBriefRead> {
+  const read = await classifyFrozenBriefAtHost(attempt, artifactPort, recordedHost, computeDigest);
+  if (read.kind === 'verified') {
+    return read;
+  }
+  return read.kind === 'absent' ? { kind: 'absent' } : { kind: 'unverified' };
+}
+
+/**
+ * The classification of a conducted attempt's frozen manifest read for the
+ * collect step. `manifest-unreadable` (a read threw, or returned null, which
+ * an ssh exit 255 does) is transient: the same read may succeed later.
+ * `digest-mismatch` (both reads returned strings whose digest is not the
+ * recorded one) is permanent. `other` covers every remaining failure
+ * (nothing recorded to read, no reader, no digest, no recorded host, a
+ * manifest that is not a JSON object). The digest check is the same compare
+ * as the verified readers. Never throws.
+ */
+export type CollectManifestClassification =
+  | { readonly kind: 'verified'; readonly manifest: Record<string, unknown> }
+  | { readonly kind: 'manifest-unreadable'; readonly cause: 'threw' | 'null' }
+  | { readonly kind: 'digest-mismatch' }
+  | { readonly kind: 'other' };
+
+export async function classifyCollectManifestRead(
+  attempt: AttemptRecord,
+  artifactPort: AdvanceLaneRunDependencies['artifactPort'],
+  computeDigest: (content: string) => string = simpleDeterministicHexDigest,
+): Promise<CollectManifestClassification> {
+  try {
+    if (
+      typeof attempt.briefPackagePath !== 'string' ||
+      attempt.briefPackagePath.length === 0 ||
+      artifactPort.readBriefManifest === undefined ||
+      !hasNonEmptyText(attempt.briefDigest) ||
+      artifactPort.readBriefFile === undefined
+    ) {
+      return { kind: 'other' };
+    }
+    const recordedHost = conductedRunnerOf(attempt);
+    if (recordedHost === null) {
+      return { kind: 'other' };
+    }
+    const read = await classifyFrozenBriefAtHost(attempt, artifactPort, recordedHost, computeDigest);
+    switch (read.kind) {
+      case 'verified':
+        return { kind: 'verified', manifest: read.manifest };
+      case 'manifest-unreadable':
+        return { kind: 'manifest-unreadable', cause: read.cause };
+      case 'digest-mismatch':
+        return { kind: 'digest-mismatch' };
+      default:
+        return { kind: 'other' };
+    }
+  } catch {
+    return { kind: 'other' };
+  }
 }
 
 /**
