@@ -1313,6 +1313,33 @@ describe('GatePredicateAdapter typed gate causes (TP5A1)', () => {
     expect(otherResults[2]).not.toHaveProperty('cause');
   });
 
+  it('treats a lint:arch exit 2 as unknown with no cause, exit 1 as fail, and another command exit 2 as fail', async () => {
+    const withExit = (code: number) =>
+      makeRawAdapter((argv) =>
+        argv[0] === 'sh' ? { exitCode: code, signal: null, stdout: '', stderr: '' } : happyGit(argv),
+      );
+    const two = evaluatedResults(
+      await withExit(2).adapter.evaluateGatePredicates(commandRequest(['yarn', 'lint:arch'])),
+    );
+    expect(two[2]).toMatchObject({
+      kind: 'command',
+      verdict: 'unknown',
+      exitCode: 2,
+      detail: 'linter could not run (exit 2)',
+    });
+    expect(two[2]).not.toHaveProperty('cause');
+
+    const one = evaluatedResults(
+      await withExit(1).adapter.evaluateGatePredicates(commandRequest(['yarn', 'lint:arch'])),
+    );
+    expect(one[2]).toMatchObject({ kind: 'command', verdict: 'fail', exitCode: 1 });
+
+    const other = evaluatedResults(
+      await withExit(2).adapter.evaluateGatePredicates(commandRequest(['yarn', 'lint'])),
+    );
+    expect(other[2]).toMatchObject({ kind: 'command', verdict: 'fail', exitCode: 2 });
+  });
+
   it('does not emit lint-arch-timeout when lint:arch is only an argument of another command', async () => {
     // `node ./scripts/check.js lint:arch` carries lint:arch as a mere argument:
     // a typed timeout of that command is an ordinary unknown result, never

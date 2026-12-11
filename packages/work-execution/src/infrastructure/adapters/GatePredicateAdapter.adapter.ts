@@ -91,6 +91,7 @@ import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.j
 import {
   isCiOrderedGateCommandList,
   invokesPackageScript,
+  gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult } from './DetachedGateJobs.helper.js';
@@ -2340,6 +2341,26 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // an executor error or no exit code stays `unknown` with no cause.
     if (run.error === undefined && run.exitCode !== null && RESOURCE_EXHAUSTED_EXIT_CODES.has(run.exitCode)) {
       return resourceExhaustedResult(name, run.exitCode, this.nowMs() - started);
+    }
+
+    // LINTARCH2: `lint:arch` exits 2 when the linter could not run (missing
+    // binary, unparseable output, crash), never when it found violations (1).
+    // That is an infrastructure outcome, so it is `unknown` (retry, then park)
+    // and never `fail` (which sends a fix round). Matched on the frozen argv
+    // of the command alone, never on output text; no cause is attached.
+    if (
+      run.error === undefined &&
+      run.exitCode === 2 &&
+      gateArgvEquals(command.argv, ['yarn', 'lint:arch'])
+    ) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs: this.nowMs() - started,
+        detail: 'linter could not run (exit 2)',
+      };
     }
 
     // TP5A1: `lint:arch` whose executor classified the run as a typed timeout
