@@ -6,10 +6,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   computeRegisterWorkOrderRequestDigest,
+  MAX_OWNED_PATHS,
+  MAX_REPO_REL_PATH_LENGTH,
   overlapPathCode,
   type HeldWorkOrderRecord,
   type HeldWorkOrderRequestSnapshot,
 } from "../../../domain/held-work-order.js";
+import { STORE_FILE_MAX_BYTES } from "../file-store.js";
 import {
   HELD_WORK_ORDERS_FILE,
   HeldWorkOrderRepositoryAdapter,
@@ -250,5 +253,70 @@ describe("HeldWorkOrderRepositoryAdapter.updateHeldBlocker", () => {
       });
       expect(await listOne(adapter)).toEqual(before);
     }
+  });
+
+  it('refuses an update that would leave the file past the read limit, and the store stays readable', { timeout: 60_000 }, async () => {
+    const heldRow = (index: number, blockerId: string, pathCount = MAX_OWNED_PATHS, lastLength = MAX_REPO_REL_PATH_LENGTH): Record<string, unknown> => {
+      const request: HeldWorkOrderRequestSnapshot = {
+        ...REQUEST,
+        ownedPaths: Array.from({ length: pathCount }, (_, n) =>
+          `${index}-${n}-`.padEnd(n === pathCount - 1 ? lastLength : MAX_REPO_REL_PATH_LENGTH, 'a'),
+        ),
+      };
+      const workOrderId = `wo-${index}`;
+      const requestDigest = computeRegisterWorkOrderRequestDigest(workOrderId, request, 'brief-req-01');
+      return {
+        ...intentRecord({ workOrderId, requestDigest, request, blockerKind: 'active-work-order', blockerId }),
+        stage: 'held',
+        schemaVersion: 1,
+      };
+    };
+    const size = (rows: Record<string, unknown>[]): number =>
+      Buffer.byteLength(`${JSON.stringify(rows, null, 2)}\n`, 'utf8');
+    const target = STORE_FILE_MAX_BYTES - 100;
+    const perRow = size([heldRow(0, 'a')]);
+    const rows: Record<string, unknown>[] = Array.from({ length: Math.floor(target / perRow) - 3 }, (_, index) =>
+      heldRow(index, 'a'),
+    );
+    for (;;) {
+      const row = heldRow(rows.length, 'a');
+      if (size([...rows, row]) > target) break;
+      rows.push(row);
+    }
+    // One shorter tuner row brings the file to within a few bytes of the target; its size is linear in the last path length.
+    const tunerIndex = rows.length;
+    let count = MAX_OWNED_PATHS;
+    while (size([...rows, heldRow(tunerIndex, 'a', count, 8)]) > target) count -= 1;
+    const probe = size([...rows, heldRow(tunerIndex, 'a', count, 8)]);
+    const tunerLength = 8 + (target - probe);
+    expect(tunerLength).toBeLessThanOrEqual(MAX_REPO_REL_PATH_LENGTH);
+    rows.push(heldRow(tunerIndex, 'a', count, tunerLength));
+    // Pad other rows' blocker ids so the file sits exactly 100 bytes under the cap.
+    let slack = target - size(rows);
+    for (let index = 1; index < rows.length - 1 && slack > 0; index += 1) {
+      const add = Math.min(127, slack);
+      rows[index] = heldRow(index, 'a'.repeat(1 + add));
+      slack -= add;
+    }
+    expect(slack).toBe(0);
+    expect(size(rows)).toBe(STORE_FILE_MAX_BYTES - 100);
+    const file = path.join(stateDir, HELD_WORK_ORDERS_FILE);
+    await fs.writeFile(file, `${JSON.stringify(rows, null, 2)}\n`, 'utf8');
+    const bytes = await fs.readFile(file);
+
+    const adapter = new HeldWorkOrderRepositoryAdapter({ stateDir });
+    const before = await adapter.listHeldWorkOrders();
+    expect(before.outcome === 'ok' && before.records.length).toBe(rows.length);
+    const first = rows[0]!;
+    const result = await adapter.updateHeldBlocker({
+      workOrderId: first.workOrderId,
+      requestDigest: first.requestDigest,
+      blockerKind: 'active-work-order',
+      blockerId: 'b'.repeat(128),
+      pathCode: first.pathCode,
+    } as never);
+    expect(result).toEqual({ outcome: 'refused' });
+    expect((await fs.readFile(file)).equals(bytes)).toBe(true);
+    expect(await new HeldWorkOrderRepositoryAdapter({ stateDir }).listHeldWorkOrders()).toEqual(before);
   });
 });

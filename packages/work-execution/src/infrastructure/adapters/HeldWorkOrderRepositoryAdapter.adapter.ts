@@ -297,7 +297,11 @@ export class HeldWorkOrderRepositoryAdapter implements HeldWorkOrderRepositoryPo
       if (validated === null) {
         return { result: { outcome: 'refused' } };
       }
-      return { result: { outcome: 'updated' }, next: records.map((record) => (record === found ? validated : record)) };
+      const next = records.map((record) => (record === found ? validated : record));
+      if (storedFileBytes(next) > STORE_FILE_MAX_BYTES) {
+        return { result: { outcome: 'refused' } };
+      }
+      return { result: { outcome: 'updated' }, next };
     });
     return result === UNAVAILABLE ? { outcome: 'refused' } : result;
   }
