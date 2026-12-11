@@ -84,3 +84,4 @@ lefthook\.yml	1	1
 jest\.config\.*	1	1
 playwright\.config\.*	1	1
 vite\.config\.*	1	1
+\.architecture/layout\.yaml	1	1
