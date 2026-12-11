@@ -246,12 +246,16 @@ describe("HeldWorkOrderRepositoryAdapter.updateHeldBlocker", () => {
       ),
       { ...valid, constructor: "x" },
       { ...valid, prototype: "x" },
+      { ...valid, [Symbol("x")]: 1 },
     ];
+    const file = path.join(stateDir, HELD_WORK_ORDERS_FILE);
+    const bytes = await fs.readFile(file);
     for (const input of hostile) {
       expect(await adapter.updateHeldBlocker(input as never)).toEqual({
         outcome: "refused",
       });
       expect(await listOne(adapter)).toEqual(before);
+      expect((await fs.readFile(file)).equals(bytes)).toBe(true);
     }
   });
 
