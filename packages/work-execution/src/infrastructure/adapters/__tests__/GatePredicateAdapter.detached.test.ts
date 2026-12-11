@@ -119,6 +119,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
       laneDiffCheckFor: () => new CleanDiff(),
       detachedGateJobs: over.detached ?? true,
+      gateSettleMs: 0,
       detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       ...(over.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: over.commandTimeoutMs }),
     });
@@ -413,6 +414,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
       laneDiffCheckFor: () => counting,
       detachedGateJobs: true,
+      gateSettleMs: 0,
       detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
     });
     const command = ['sh', '-c', 'sleep 2; exit 0'];
@@ -438,6 +440,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
         laneDiffCheckFor: () => counting,
         detachedGateJobs: true,
+        gateSettleMs: 0,
         maxConcurrentPredicates: 1,
         detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       });
@@ -547,6 +550,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
           executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
           laneDiffCheckFor: () => port,
           detachedGateJobs: true,
+          gateSettleMs: 0,
           maxConcurrentPredicates: 1,
           detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
           receiptReuse: {
@@ -975,6 +979,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         }),
         laneDiffCheckFor: () => new CleanDiff(),
         detachedGateJobs: true,
+        gateSettleMs: 0,
         detachedGateJobOptions: { root: jobsDir(), ptraceScopeFile: ptraceFile },
       });
       const result = await subject.evaluateGatePredicates(
