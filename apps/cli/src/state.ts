@@ -17,15 +17,19 @@ import {
   LaneRunJournalAdapter,
   isLeaseLapsed,
   LaneRunRepositoryAdapter,
+  classifyJournalStore,
   inspectVersionedRecordListBytes,
   liveRunAttemptIds,
+  migrateJournalToSegments,
   parseVersionedAttemptStateRecord,
   parseVersionedJournalEntryStateRecord,
   parseVersionedReservationStateRecord,
   planAttemptScopedCompaction,
+  rollbackJournalSegments,
   type ActionJournalEntryRecord,
   type AttemptRecord,
   type CapacityReservationRecord,
+  type JournalMigrationResult,
   type RestoreStateFileOutcome,
   type StateFileCheck,
   type StateFileDescriptor,
@@ -53,7 +57,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes]
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes]
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -77,9 +81,18 @@ journal entries and released reservations. It runs state check first, refuses
 writes under each store's lock, keeps the last five pre-compaction copies in
 <state dir>/quarantine and runs state check again. Exit codes for compact: 0
 compacted or nothing to compact; 1 refused, declined or failed; 2 usage. It
-refuses with driver-live while the conductor driver lease is live. It locks one store at a time, so a lane run
+refuses with driver-live while the conductor driver lease is live. A segmented
+journal is refused: compaction of segmented journals is not supported. It locks one store at a time, so a lane run
 saved while it works is only caught by a second read of the lane runs just
 before the stores are rewritten.
+
+migrate-journal converts the legacy journal.json array into the segmented
+journal: journal/ holds sealed and active segments and MANIFEST.json, and
+journal.json becomes a sentinel beside a hard-linked backup of the legacy file.
+--rollback restores the legacy array, keeps every entry appended since, and moves
+journal/ aside. It refuses with driver-live while the conductor driver lease is
+live, asks y/N unless --yes, and changes nothing when refused. Exit codes for
+migrate-journal: 0 migrated or rolled back; 1 refused, declined or failed; 2 usage.
 
 Exit codes: 0 every store file is readable or missing, 1 any store file is
 unreadable or holds an unsupported schemaVersion, 2 usage error (including
@@ -779,6 +792,9 @@ async function stateCompact(
   if (await driverLeaseLive(stateDir)) {
     return compactRefusal(io, 'driver-live');
   }
+  if ((await classifyJournalStore(stateDir)).kind !== 'legacy') {
+    return compactRefusal(io, 'journal is segmented');
+  }
   let before: StateFileCheck[];
   try {
     before = await checkStateDirectory(stateDir);
@@ -822,6 +838,91 @@ async function stateCompact(
   return failed ? 1 : 0;
 }
 
+interface MigrateJournalArgs {
+  readonly rollback: boolean;
+  readonly yes: boolean;
+}
+
+const MIGRATE_JOURNAL_QUESTION = 'migrate journal.json to the segmented journal layout? [y/N]';
+const ROLLBACK_JOURNAL_QUESTION = 'roll the segmented journal back to journal.json? [y/N]';
+
+function parseMigrateJournalArgs(argv: readonly string[], io: CliIo): MigrateJournalArgs | null {
+  let rollback = false;
+  let yes = false;
+  for (const token of argv) {
+    if (token === '--rollback') {
+      rollback = true;
+    } else if (token === '--yes') {
+      yes = true;
+    } else if (token.startsWith('--')) {
+      io.stderr(`Unknown state migrate-journal option: ${token}\n${STATE_HELP}\n`);
+      return null;
+    } else {
+      io.stderr(`Unexpected state migrate-journal argument\n${STATE_HELP}\n`);
+      return null;
+    }
+  }
+  return { rollback, yes };
+}
+
+function migrateJournalRefusal(io: CliIo, reason: string): number {
+  io.stderr(`state migrate-journal refused: ${reason}\n`);
+  io.stdout('nothing changed\n');
+  return 1;
+}
+
+async function confirmJournalChange(io: CliIo, options: StateCliOptions, question: string): Promise<boolean> {
+  try {
+    const confirm = options.confirm ?? confirmFromStdin(io);
+    return await confirm(question);
+  } catch {
+    return false;
+  }
+}
+
+/** `fleet-v2 state migrate-journal [--rollback] [--yes]`: convert the journal layout, or roll it back. */
+async function stateMigrateJournal(
+  argv: readonly string[],
+  io: CliIo,
+  stateDir: string,
+  options: StateCliOptions,
+): Promise<number> {
+  const args = parseMigrateJournalArgs(argv, io);
+  if (args === null) {
+    return 2;
+  }
+  if (await driverLeaseLive(stateDir)) {
+    return migrateJournalRefusal(io, 'driver-live');
+  }
+  const question = args.rollback ? ROLLBACK_JOURNAL_QUESTION : MIGRATE_JOURNAL_QUESTION;
+  if (!args.yes && !(await confirmJournalChange(io, options, question))) {
+    io.stdout('nothing changed\n');
+    return 1;
+  }
+  let result: JournalMigrationResult;
+  try {
+    const nowIso = new Date().toISOString();
+    result = args.rollback
+      ? await rollbackJournalSegments(stateDir, { nowIso })
+      : await migrateJournalToSegments(stateDir, { nowIso });
+  } catch {
+    io.stderr('state migrate-journal failed; run state check to see the journal state\n');
+    return 1;
+  }
+  if (result.status === 'refused') {
+    return migrateJournalRefusal(io, result.reason);
+  }
+  if (result.status === 'rolled-back') {
+    io.stdout(`rolled back journal: ${result.entryCount} entries, ${result.attemptCount} attempts\n`);
+  } else {
+    io.stdout(`migrated journal to segments: ${result.entryCount} entries, ${result.attemptCount} attempts\n`);
+    if (result.backupName !== undefined) {
+      io.stdout(`legacy journal kept as ${path.basename(result.backupName)}\n`);
+    }
+  }
+  return 0;
+}
+
 /** The doctor's state line: PASS, FAIL naming the bad files, or UNKNOWN. */
 export async function stateDoctorLine(stateDir: string): Promise<DoctorLine> {
   const base = { scope: 'state' as const, subject: stateDir, check: 'state-files' };
@@ -858,7 +959,12 @@ export async function stateCommand(
     io.stdout(`${STATE_HELP}\n`);
     return 0;
   }
-  if (subcommand !== 'check' && subcommand !== 'restore' && subcommand !== 'compact') {
+  if (
+    subcommand !== 'check' &&
+    subcommand !== 'restore' &&
+    subcommand !== 'compact' &&
+    subcommand !== 'migrate-journal'
+  ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
     return 2;
   }
@@ -871,6 +977,9 @@ export async function stateCommand(
   }
   if (subcommand === 'compact') {
     return stateCompact(argv.slice(1), io, options.stateDir, options);
+  }
+  if (subcommand === 'migrate-journal') {
+    return stateMigrateJournal(argv.slice(1), io, options.stateDir, options);
   }
   return stateRestore(argv.slice(1), io, options.stateDir, options);
 }

@@ -126,12 +126,36 @@ const GIT_READ_PREFIX = [
   '-c',
   'core.fsmonitor=false',
   '-c',
+  'core.sshCommand=ssh',
+  '-c',
   'protocol.allow=never',
 ] as const;
 
 /** One hardened git read argv, as the adapter must issue it. */
 function hardenedRead(atPath: string, ...args: string[]): string[] {
   return [...GIT_READ_PREFIX, '-C', atPath, ...args];
+}
+
+/** The removal itself, with the fixed environment and config pins. */
+function pinnedRemove(): string[] {
+  return [
+    'env',
+    'GIT_ALLOW_PROTOCOL=none',
+    'GIT_NO_LAZY_FETCH=1',
+    'GIT_TERMINAL_PROMPT=0',
+    'git',
+    '-C',
+    CLONE,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.sshCommand=ssh',
+    'worktree',
+    'remove',
+    WORKTREE,
+  ];
 }
 
 function makeRequest(overrides: Partial<RemoveWorktreeRequest> = {}): RemoveWorktreeRequest {
@@ -265,13 +289,13 @@ describe('removeWorktree over a fake executor', () => {
       hardenedRead(WORKTREE, 'rev-parse', '--git-path', 'index'),
       ['stat', '-c', '%Y %y', `${WORKTREE}/.git/index`],
       ['find', WORKTREE, '-name', '.git', '-prune', '-o', '-type', 'f', '-exec', 'stat', '-c', '%Y %y', '{}', '+'],
-      ['git', '-C', CLONE, 'worktree', 'remove', WORKTREE],
+      pinnedRemove(),
       ['test', '-e', WORKTREE],
       hardenedRead(CLONE, 'worktree', 'list', '--porcelain'),
     ]);
     const removeCalls = calls.filter((call) => call.argv.includes('remove'));
     expect(removeCalls).toHaveLength(1);
-    expect(removeCalls[0]?.argv).toEqual(['git', '-C', CLONE, 'worktree', 'remove', WORKTREE]);
+    expect(removeCalls[0]?.argv).toEqual(pinnedRemove());
     // No argv token is a banned git operation or flag; the in-progress probe
     // path `rebase-merge` is a file name, not a git command, so the check is
     // per token, never a substring of a path.
@@ -279,6 +303,27 @@ describe('removeWorktree over a fake executor', () => {
     for (const banned of ['--force', 'prune', 'branch', 'checkout', 'fetch', 'push', 'reset', 'clean', 'update-ref', 'merge', 'rm']) {
       expect(allArgvTokens).not.toContain(banned);
     }
+  });
+
+  it('`removeWorktree` runs reads and worktree remove with the clone pins', async () => {
+    const { calls } = await removeWith({
+      [LIST_MARKER]: ({ callIndex }) =>
+        callIndex === 0 ? { stdout: worktreeList() } : { stdout: listWithoutWorktree() },
+      [HEAD_MARKER]: { stdout: `${HEAD}\n` },
+      [STATUS_MARKER]: { stdout: '' },
+      [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+      [TEST_E_MARKER]: { exitCode: 1 },
+      ...quietActivityCanned(),
+      [REMOVE_MARKER]: { exitCode: 0 },
+    });
+    const gitCalls = calls.map((call) => call.argv).filter((argv) => argv.includes('git'));
+    const reads = gitCalls.filter((argv) => !argv.includes('remove'));
+    // list, HEAD, status, git-dir, reflog, index path, re-list.
+    expect(reads).toHaveLength(7);
+    for (const argv of reads) {
+      expect(argv.slice(0, GIT_READ_PREFIX.length)).toEqual(GIT_READ_PREFIX);
+    }
+    expect(gitCalls.filter((argv) => argv.includes('remove'))).toEqual([pinnedRemove()]);
   });
 
   it('refuses head-moved when the live HEAD differs from expectedHead and issues no remove', async () => {
@@ -962,10 +1007,10 @@ describe('removeWorktree manifest gate and hardening (C2\')', () => {
       expect(call.argv.slice(0, GIT_READ_PREFIX.length)).toEqual([...GIT_READ_PREFIX]);
       expect(call.argv).toContain('-C');
     }
-    // The one write stays the plain five-argv remove, without the prefix.
+    // The one write carries the clone pins, not the read prefix.
     const removes = calls.filter((call) => call.argv.includes('remove'));
     expect(removes).toHaveLength(1);
-    expect(removes[0]!.argv).toEqual(['git', '-C', CLONE, 'worktree', 'remove', WORKTREE]);
+    expect(removes[0]!.argv).toEqual(pinnedRemove());
   });
 });
 

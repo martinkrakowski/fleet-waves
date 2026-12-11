@@ -1,6 +1,6 @@
 /**
  * MR1D: a v2 installation with two `ssh` `opencode` lane-runner hosts composes,
- * reserves across both (most-free-slots), and dispatches the second host's
+ * reserves across both (taking turns), and dispatches the second host's
  * reservation through that host's own runner — its own port, alias and auth
  * file in the runner subprocess environment, never the first host's. No live
  * dispatch: every runner subprocess runs through an injected `runSubprocess`
@@ -8,9 +8,9 @@
  *
  * For each new test below, the single production line whose change would make
  * it fail (the PR-notes lines):
- * - capacity spread over both hosts (reservations 1-2 on runner-a, 3 on
+ * - capacity spread over both hosts (reservations 1 and 3 on runner-a, 2 on
  *   runner-b, 4th refused): `ReserveExecutionCapacityUseCase.use-case.ts`
- *   line 292 (`const freeSlots = candidate.maxLanes - (heldPerHostName.get(candidate.name) ?? 0);`).
+ *   (`const cursor = cursorFrom(allReservations ?? held);`).
  * - second-host dispatch uses runner-b's own runner (port 4266, alias
  *   `runner-b.example`, auth file `/run/fleet/runner-b-auth`):
  *   `composition.ts` line ~721 (`runnerForHost: (hostName) => { const resolved = runnerForAttempt.runnerForHostName(hostName); ...`).
@@ -243,7 +243,7 @@ describe('MR1D: second runner host registry, capacity and dispatch', () => {
     return createFleetCliRuntime({ stateDir, installation });
   }
 
-  it('reserves across both hosts by most free slots and refuses a fourth reservation', async () => {
+  it('alternates reservations across both hosts and refuses a fourth reservation', async () => {
     const runtime = compose(twoHostInstallation());
     await runtime.execution.workOrderRepository.saveWorkOrder(storedWorkOrder());
     const [first, second, third, fourth] = (await reserve(
@@ -255,11 +255,11 @@ describe('MR1D: second runner host registry, capacity and dispatch', () => {
     expect(first?.reservation?.hostName).toBe('runner-a');
     expect(first?.reservation?.port).toBe(4166);
     expect(second?.outcome).toBe('reserved');
-    expect(second?.reservation?.hostName).toBe('runner-a');
-    expect(second?.reservation?.port).toBe(4166);
+    expect(second?.reservation?.hostName).toBe('runner-b');
+    expect(second?.reservation?.port).toBe(4266);
     expect(third?.outcome).toBe('reserved');
-    expect(third?.reservation?.hostName).toBe('runner-b');
-    expect(third?.reservation?.port).toBe(4266);
+    expect(third?.reservation?.hostName).toBe('runner-a');
+    expect(third?.reservation?.port).toBe(4166);
     expect(fourth).toEqual({ outcome: 'no-capacity' });
   });
 
@@ -276,13 +276,13 @@ describe('MR1D: second runner host registry, capacity and dispatch', () => {
     const reservations = (await reserve(runtime, 3, 'attempt-b')) as Array<
       { outcome: string; reservation?: { hostName: string; worktreePath: string } }
     >;
-    const runnerBReservation = reservations[2]?.reservation;
+    const runnerBReservation = reservations[1]?.reservation;
     expect(runnerBReservation?.hostName).toBe('runner-b');
-    const worktreePath = worktreePathFor('/srv/fleet/runner-b', 'attempt-b-3');
+    const worktreePath = worktreePathFor('/srv/fleet/runner-b', 'attempt-b-2');
     expect(runnerBReservation?.worktreePath).toBe(worktreePath);
 
     const dispatch = manualDispatch(runtime, fakeWorkspace(worktreePath));
-    const result = await dispatch.dispatchAttempt(dispatchRequest('attempt-b-3', worktreePath));
+    const result = await dispatch.dispatchAttempt(dispatchRequest('attempt-b-2', worktreePath));
     expect(result.outcome).toBe('started');
 
     expect(runSubprocess).toHaveBeenCalled();
@@ -302,7 +302,7 @@ describe('MR1D: second runner host registry, capacity and dispatch', () => {
       expect(env?.OPENCODE_AUTH_FILE).not.toBe('/run/fleet/runner-a-auth');
     }
 
-    const stored = await runtime.execution.attemptRepository.findAttemptById('attempt-b-3');
+    const stored = await runtime.execution.attemptRepository.findAttemptById('attempt-b-2');
     expect(stored?.runner?.hostName).toBe('runner-b');
     expect(stored?.runner?.remotePort).toBe(4266);
   });
@@ -318,10 +318,10 @@ describe('MR1D: second runner host registry, capacity and dispatch', () => {
     const reservations = (await reserve(runtime, 3, 'attempt-iso')) as Array<
       { outcome: string; reservation?: { hostName: string } }
     >;
-    expect(reservations[2]?.reservation?.hostName).toBe('runner-b');
-    const worktreePath = worktreePathFor('/srv/fleet/runner-b', 'attempt-iso-3');
+    expect(reservations[1]?.reservation?.hostName).toBe('runner-b');
+    const worktreePath = worktreePathFor('/srv/fleet/runner-b', 'attempt-iso-2');
     const result = await runtime.execution.dispatchAttempt.dispatchAttempt(
-      dispatchRequest('attempt-iso-3', worktreePath),
+      dispatchRequest('attempt-iso-2', worktreePath),
     );
     expect(result).toEqual({
       outcome: 'refused',

@@ -450,7 +450,7 @@ function storedFailingFiles(entries: readonly unknown[]): string[] {
  * in the id's numeric `n` order. A later retry run's non-passing predicates
  * replace an earlier run's (KF-30c2) — a fix handover names the real failing
  * predicate, never a congestion an earlier retry already recovered from.
- * `detail` and `durationMs` are dropped.
+ * `durationMs` is dropped; `detail` is kept for a `diff-check` predicate only.
  */
 export function nonPassingGatePredicatesOf(
   entries: readonly ActionJournalEntryRecord[],
@@ -462,6 +462,8 @@ export function nonPassingGatePredicatesOf(
   verdict: 'fail' | 'unknown';
   exitCode: number | null;
   outputEvidenceRef?: string;
+  failingFiles?: readonly string[];
+  detail?: string;
 }> {
   for (let run = GATE_RUN_MAX; run >= 0; run -= 1) {
     const prefix = gateRunPrefix(attemptId, headSha, run);
@@ -473,6 +475,8 @@ export function nonPassingGatePredicatesOf(
         verdict: 'fail' | 'unknown';
         exitCode: number | null;
         outputEvidenceRef?: string;
+        failingFiles?: readonly string[];
+        detail?: string;
       };
     }> = [];
     let stored = false;
@@ -499,6 +503,10 @@ export function nonPassingGatePredicatesOf(
           verdict: parsed.verdict,
           exitCode: parsed.exitCode,
           ...(parsed.outputEvidenceRef === undefined ? {} : { outputEvidenceRef: parsed.outputEvidenceRef }),
+          ...(parsed.failingFiles === undefined || parsed.failingFiles.length === 0
+            ? {}
+            : { failingFiles: parsed.failingFiles }),
+          ...(parsed.kind === 'diff-check' && parsed.detail.length > 0 ? { detail: parsed.detail } : {}),
         },
       });
     }

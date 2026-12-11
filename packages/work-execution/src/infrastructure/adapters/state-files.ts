@@ -2,15 +2,32 @@
  * The JSON state stores work-execution owns, described for `fleet-v2 state`
  * (E1b). Each parser is the one the store's reader uses.
  */
+import { promises as fs } from 'node:fs';
+import { join } from 'node:path';
+
 import {
   describeJsonlProjection,
   describeRecordGlob,
   describeRecordListStore,
   describeSingleRecordStore,
   describeVersionedRecordListStore,
+  UNKNOWN_SCHEMA_VERSION_REASON,
+  type RestoreStateFileOutcome,
   type SingleRecordInspection,
+  type StateFileCheck,
   type StateFileDescriptor,
+  type StateFileInspection,
 } from './file-store.js';
+import {
+  detectJournalMode,
+  JournalModeError,
+  JournalSegmentError,
+  readSegment,
+  type JournalMode,
+  type JournalManifest,
+  type SealedSegmentRef,
+  type SegmentRead,
+} from './journal-segments/index.js';
 import {
   readDaemonLeaseRecord,
   readDaemonPauseRecord,
@@ -101,10 +118,182 @@ function duplicateSeatTicketKeyListError(records: readonly SeatTicketRecord[]): 
   return undefined;
 }
 
+export type JournalStoreMode =
+  | { readonly kind: 'legacy' }
+  | { readonly kind: 'segmented'; readonly journalDir: string; readonly manifest: JournalManifest }
+  | { readonly kind: 'conflict'; readonly detail: string };
+
+const SEGMENTED_RESTORE_REFUSAL = 'journal is segmented; use state migrate-journal --rollback instead of state restore';
+const SEGMENTED_COMPACT_REFUSAL = 'journal is segmented; compaction of segmented journals is not supported';
+
+const PROTOTYPE_POLLUTING_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Read-only: classify the journal of `stateDir`. A `journal/` directory beside a legacy `journal.json`
+ * is a conflict, never legacy; so is any refusal of the mode detector, and a `journal/` that cannot
+ * be inspected. Never writes, locks, creates or quarantines anything.
+ */
+export async function classifyJournalStore(stateDir: string): Promise<JournalStoreMode> {
+  let mode: JournalMode;
+  try {
+    mode = await detectJournalMode(stateDir);
+  } catch (error: unknown) {
+    if (error instanceof JournalModeError) {
+      return { kind: 'conflict', detail: `journal mode refused: ${error.code}` };
+    }
+    return { kind: 'conflict', detail: 'journal mode could not be read' };
+  }
+  if (mode.kind === 'segmented') {
+    return mode;
+  }
+  try {
+    await fs.lstat(join(stateDir, 'journal'));
+    return { kind: 'conflict', detail: 'journal/ sits beside a legacy journal.json' };
+  } catch (error: unknown) {
+    const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+    if (code === 'ENOENT') {
+      return { kind: 'legacy' };
+    }
+    return { kind: 'conflict', detail: 'journal/ could not be inspected' };
+  }
+}
+
+/** True when any object or array inside a parsed JSON value has an own key that would pollute a prototype. */
+function hasPrototypePollutingKey(root: unknown): boolean {
+  const pending: unknown[] = [root];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (typeof value !== 'object' || value === null) {
+      continue;
+    }
+    for (const key of Object.keys(value)) {
+      if (PROTOTYPE_POLLUTING_KEYS.has(key)) {
+        return true;
+      }
+      pending.push((value as Record<string, unknown>)[key]);
+    }
+  }
+  return false;
+}
+
+interface SegmentTally {
+  count: number;
+  readonly versions: Set<number>;
+}
+
+/** Validate one segment's raw records in order; a failure names the record's index in the whole journal. */
+function tallySegmentEntries(entries: readonly unknown[], tally: SegmentTally): StateFileInspection | null {
+  for (const raw of entries) {
+    const index = tally.count;
+    if (hasPrototypePollutingKey(raw)) {
+      return { status: 'unreadable', detail: 'record has a prototype-polluting key', recordIndex: index };
+    }
+    const parsed = parseVersionedJournalEntryStateRecord(raw);
+    if (parsed.status === 'unknown-version') {
+      return {
+        status: 'unknown-version',
+        detail: `record ${index} has an unsupported schemaVersion (${UNKNOWN_SCHEMA_VERSION_REASON})`,
+        recordIndex: index,
+      };
+    }
+    if (parsed.status === 'invalid') {
+      return { status: 'unreadable', detail: `record ${index} failed validation`, recordIndex: index };
+    }
+    tally.versions.add(parsed.schemaVersion);
+    tally.count += 1;
+  }
+  return null;
+}
+
+/** A segment read failure as a typed result: the error's code, never its message or path. */
+function segmentReadFailure(error: unknown): StateFileInspection {
+  const cause = error instanceof JournalSegmentError ? error.cause : error;
+  const causeCode = typeof cause === 'object' && cause !== null ? (cause as { code?: unknown }).code : undefined;
+  if (causeCode === 'ENOENT') {
+    return { status: 'unreadable', detail: 'segment is missing', recordIndex: null };
+  }
+  if (error instanceof JournalSegmentError) {
+    return { status: 'unreadable', detail: `segment could not be read (${error.code})`, recordIndex: null };
+  }
+  return { status: 'unreadable', detail: 'segment could not be read (unknown)', recordIndex: null };
+}
+
+/**
+ * Read-only: validate the sealed segments in manifest order, then the active segment, in one linear
+ * pass over every line. A truncated, malformed, mismatched or unreadable segment refuses as
+ * `unreadable`, and an unsupported `schemaVersion` as `unknown-version`.
+ */
+async function inspectSegmentedJournal(journalDir: string, manifest: JournalManifest): Promise<StateFileInspection> {
+  const tally: SegmentTally = { count: 0, versions: new Set<number>() };
+  const segments: { readonly path: string; readonly sealed: SealedSegmentRef | null }[] = [
+    ...manifest.sealed.map((ref) => ({ path: join(journalDir, ref.file), sealed: ref })),
+    { path: join(journalDir, manifest.active), sealed: null },
+  ];
+  for (const segment of segments) {
+    let read: SegmentRead;
+    try {
+      read = await readSegment(segment.path);
+    } catch (error: unknown) {
+      return segmentReadFailure(error);
+    }
+    if (read.tornTailBytes > 0) {
+      return { status: 'unreadable', detail: 'segment is truncated', recordIndex: tally.count + read.entries.length };
+    }
+    if (segment.sealed !== null && (read.scannedBytes !== segment.sealed.byteLength || read.entries.length !== segment.sealed.entryCount)) {
+      return { status: 'unreadable', detail: 'sealed segment does not match MANIFEST.json', recordIndex: null };
+    }
+    const failure = tallySegmentEntries(read.entries, tally);
+    if (failure !== null) {
+      return failure;
+    }
+  }
+  return {
+    status: 'ok',
+    recordCount: tally.count,
+    schemaVersions: [...tally.versions].sort((left, right) => left - right),
+  };
+}
+
+/**
+ * The `journal.json` descriptor: the legacy record list, plus the segmented layout. Segmented and
+ * conflicting journals never report `ok` as a legacy array, and `restore` and `compact` refuse them.
+ */
+function describeJournalJsonStore(): StateFileDescriptor {
+  const legacy = describeVersionedRecordListStore('journal.json', parseVersionedJournalEntryStateRecord);
+  const legacyCompact = legacy.compact;
+  return {
+    ...legacy,
+    check: async (stateDir: string): Promise<StateFileCheck> => {
+      const base = await legacy.check(stateDir);
+      const mode = await classifyJournalStore(stateDir);
+      if (mode.kind === 'legacy') {
+        return base;
+      }
+      if (mode.kind === 'conflict') {
+        return { ...base, result: { status: 'unreadable', detail: mode.detail, recordIndex: null } };
+      }
+      return { ...base, result: await inspectSegmentedJournal(mode.journalDir, mode.manifest) };
+    },
+    restore: async (request): Promise<RestoreStateFileOutcome> => {
+      const mode = await classifyJournalStore(request.stateDir);
+      return mode.kind === 'legacy' ? legacy.restore(request) : { status: 'refused', reason: SEGMENTED_RESTORE_REFUSAL };
+    },
+    compact:
+      legacyCompact === undefined
+        ? undefined
+        : async (request) => {
+            const mode = await classifyJournalStore(request.stateDir);
+            return mode.kind === 'legacy'
+              ? legacyCompact(request)
+              : { status: 'refused', reason: SEGMENTED_COMPACT_REFUSAL };
+          },
+  };
+}
+
 export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeRecordListStore('work-orders.json', parseWorkOrderStateRecord),
   describeVersionedRecordListStore('attempts.json', parseVersionedAttemptStateRecord),
-  describeVersionedRecordListStore('journal.json', parseVersionedJournalEntryStateRecord),
+  describeJournalJsonStore(),
   describeVersionedRecordListStore('reservations.json', parseVersionedReservationStateRecord),
   describeVersionedRecordListStore('lane-runs.json', parseVersionedLaneRunStateRecord),
   describeRecordListStore('conductor-driver-lease.json', parseConductorDriverLeaseStateRecord),

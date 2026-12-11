@@ -246,9 +246,10 @@ describe('forge head verification resolves the recorded host through the helper'
         'git',
         [
           'fetch',
+          '--force',
+          '--',
           `lane.example:${WORKTREE_PATH}`,
           `${EXPECTED_HEAD}:refs/heads/${BRANCH}`,
-          '--force',
         ],
         expect.any(Function),
       ],
@@ -472,9 +473,10 @@ describe('forge head verification resolves the recorded host through the helper'
         'git',
         [
           'fetch',
+          '--force',
+          '--',
           `lane.example:${WORKTREE_PATH}`,
           `${EXPECTED_HEAD}:refs/heads/${BRANCH}`,
-          '--force',
         ],
         expect.any(Function),
       ],
