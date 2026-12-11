@@ -8,7 +8,7 @@ import { types } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
-import { buildDoctorEvidenceBundle } from '../../../domain/invariant-doctor.js';
+import { buildDoctorEvidenceBundle, DOCTOR_NEXT_CHECKS } from '../../../domain/invariant-doctor.js';
 import {
   createFetchDoctorGenerate,
   DOCTOR_ANSWER_SCHEMA,
@@ -20,7 +20,7 @@ import {
 
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
 const DEADLINE = '2026-12-02T12:05:00.000Z';
-const ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', summary: 'Gating runs have no job.' };
+const ANSWER = { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume', nextCheck: 'none', summary: 'Gating runs have no job.' };
 
 function bundle(excerpts: readonly string[] = ['3 runs gating']) {
   const built = buildDoctorEvidenceBundle({ id: 'INV1', observedAt: '2026-12-02T11:59:00.000Z', evidence: excerpts }, types.isProxy);
@@ -325,7 +325,7 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
       expect(input.system).toContain(`${id}: `);
     }
     expect(input.system).toContain('INV7: Checks the driver lease');
-    for (const action of ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-dup-driver', 'none']) {
+    for (const action of ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-dup-driver', 'DA-inspect-host', 'none']) {
       expect(input.system).toContain(`${action}: `);
     }
     expect(input.system).toContain('Preconditions:');
@@ -335,7 +335,7 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
   it('tells the seat which actions this failure allows, and only none when blind-driven', async () => {
     const normal = JSON.parse((await seenPrompt(bundle())).prompt) as { allowedActions: string[]; blindDriven: boolean };
     expect(normal.blindDriven).toBe(false);
-    expect(normal.allowedActions).toEqual(['DA-resume', 'DA-orphan-label', 'none']);
+    expect(normal.allowedActions).toEqual(['DA-resume', 'DA-orphan-label', 'DA-inspect-host', 'none']);
     const blind = JSON.parse((await seenPrompt(bundle(['kind:probe-unavailable', 'sentinel-blind']))).prompt) as { allowedActions: string[]; blindDriven: boolean };
     expect(blind.blindDriven).toBe(true);
     expect(blind.allowedActions).toEqual(['none']);
@@ -416,5 +416,29 @@ describe('LunaDoctorDiagnosisAdapter prompt content', () => {
   it('exposes its model and a prompt version for the findings row, and constrains the category in the schema', () => {
     expect(adapter(async () => ({ object: ANSWER })).identity).toEqual({ model: 'openrouter/openai/gpt-6-luna', promptVersion: DOCTOR_PROMPT_VERSION });
     expect(DOCTOR_ANSWER_SCHEMA.properties.category.enum).toContain('probe-unavailable');
+  });
+
+  it('is prompt version v4 and requires a nextCheck constrained to the closed enum in the answer schema', () => {
+    expect(DOCTOR_PROMPT_VERSION).toBe('doctor-prompt-v4');
+    expect(DOCTOR_ANSWER_SCHEMA.required).toContain('nextCheck');
+    expect(DOCTOR_ANSWER_SCHEMA.properties.nextCheck).toEqual({ type: 'string', enum: [...DOCTOR_NEXT_CHECKS] });
+    expect(DOCTOR_ANSWER_SCHEMA.properties.nextCheck.enum).toContain('check-host-load');
+    expect(DOCTOR_ANSWER_SCHEMA.properties.nextCheck.enum).toContain('none');
+    expect(Object.keys(DOCTOR_ANSWER_SCHEMA.properties).sort()).toEqual([...DOCTOR_ANSWER_SCHEMA.required].sort());
+  });
+
+  it('asks for an excerpt-grounded hypothesis and a nextCheck, and explains DA-inspect-host for INV1 and INV11', async () => {
+    const { system } = await seenPrompt(bundle());
+    expect(system).toContain(`nextCheck (exactly one of ${DOCTOR_NEXT_CHECKS.join(', ')})`);
+    expect(system).toContain('hypothesis grounded in the excerpts');
+    expect(system).toContain('For INV1 and INV11, choose DA-inspect-host');
+    expect(system).toContain('nextCheck may still name a check');
+  });
+
+  it('lists DA-inspect-host and none as the allowed actions of an INV11 failure in the prompt', async () => {
+    const built = buildDoctorEvidenceBundle({ id: 'INV11', observedAt: '2026-12-02T11:59:00.000Z', evidence: ['slowest phase gate'] }, types.isProxy);
+    if (!built.ok) throw new Error('fixture');
+    const prompt = JSON.parse((await seenPrompt(built.bundle)).prompt) as { allowedActions: string[] };
+    expect(prompt.allowedActions).toEqual(['DA-inspect-host', 'none']);
   });
 });

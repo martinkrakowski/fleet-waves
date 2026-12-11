@@ -31,6 +31,7 @@ import {
   parseDoctorDiagnosisAnswer,
   shouldTriggerDoctorDiagnosis,
   type DoctorEvidenceBundle,
+  type DoctorNextCheck,
   type DoctorVerdictCode,
   type DoctorSuggestedAction,
 } from '../../domain/invariant-doctor.js';
@@ -137,11 +138,18 @@ function stringList(value: unknown, max: number): readonly string[] | null {
 }
 
 /** Cuts a plain one-line summary; the diagnosis text is already screened by the domain. */
-function attentionSummary(invariantId: string, action: DoctorSuggestedAction, escalated: boolean, text: string): string {
+function attentionSummary(
+  invariantId: string,
+  action: DoctorSuggestedAction,
+  escalated: boolean,
+  text: string,
+  nextCheck: DoctorNextCheck,
+): string {
   const head = escalated
     ? `Lane Doctor escalation for ${invariantId}: suggested action none`
     : `Lane Doctor suggestion for ${invariantId}: ${action}`;
-  return `${head}. ${text}`.slice(0, 600);
+  const next = escalated || nextCheck === 'none' ? '' : ` Next check: ${nextCheck}.`;
+  return `${head}.${next} ${text}`.slice(0, 600);
 }
 
 export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailurePort {
@@ -405,7 +413,13 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     validated: ValidatedRequest,
     bundle: DoctorEvidenceBundle,
     counters: Counters,
-    diagnosis: { readonly category: string; readonly confidence: number; readonly action: DoctorSuggestedAction; readonly summary: string } | null,
+    diagnosis: {
+      readonly category: string;
+      readonly confidence: number;
+      readonly action: DoctorSuggestedAction;
+      readonly nextCheck: DoctorNextCheck;
+      readonly summary: string;
+    } | null,
     reasonCode: string | null,
     append = true,
     repeatOfNone = false,
@@ -446,7 +460,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       kind: `invariant-doctor-${bundle.invariantId.toLowerCase()}` as DoctorAttentionBody['kind'],
       subject: { kind: 'project', ref: validated.projectId },
       workOrderId: null,
-      summary: attentionSummary(bundle.invariantId, action, escalated, text),
+      summary: attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
     };
     const raised = await this.call(validated.deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {

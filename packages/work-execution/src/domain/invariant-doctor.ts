@@ -22,7 +22,7 @@ import { isZonedIsoDateTime } from './conductor-halt.js';
 import { INVARIANT_IDS, type InvariantId } from './invariant-checks.js';
 
 /** The closed menu of actions the diagnosis may suggest. Nothing here executes any of them. */
-export const DOCTOR_ACTION_MENU = ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-dup-driver', 'none'] as const;
+export const DOCTOR_ACTION_MENU = ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-dup-driver', 'DA-inspect-host', 'none'] as const;
 
 export type DoctorSuggestedAction = (typeof DOCTOR_ACTION_MENU)[number];
 
@@ -47,6 +47,10 @@ export const DOCTOR_ACTION_GLOSSARY: Readonly<Record<DoctorSuggestedAction, { re
     'DA-dup-driver': Object.freeze({
       definition: 'Stop a conductor driver that is not the systemd unit, gracefully.',
       preconditions: "The unit is healthy and the target is not the unit's main process.",
+    }),
+    'DA-inspect-host': Object.freeze({
+      definition: 'Ask a person to inspect the lane host (load, gate slots, remote-call latency); nothing is run.',
+      preconditions: 'None; a person decides.',
     }),
     none: Object.freeze({
       definition: 'Suggest nothing: the failure needs a person, or no listed action clearly fits.',
@@ -79,7 +83,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
 export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly DoctorSuggestedAction[]>> = Object.freeze({
-  INV1: Object.freeze(['DA-resume', 'DA-orphan-label', 'none'] as const),
+  INV1: Object.freeze(['DA-resume', 'DA-orphan-label', 'DA-inspect-host', 'none'] as const),
   INV2: Object.freeze(['DA-gc', 'none'] as const),
   INV3: Object.freeze(['DA-gc', 'none'] as const),
   INV4: Object.freeze(['none'] as const),
@@ -89,7 +93,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV8: Object.freeze(['none'] as const),
   INV9: Object.freeze(['none'] as const),
   INV10: Object.freeze(['none'] as const),
-  INV11: Object.freeze(['none'] as const),
+  INV11: Object.freeze(['DA-inspect-host', 'none'] as const),
   INV12: Object.freeze(['none'] as const),
   INV13: Object.freeze(['none'] as const),
   INV14: Object.freeze(['none'] as const),
@@ -131,6 +135,21 @@ export const DOCTOR_CATEGORIES = [
 
 export type DoctorCategory = (typeof DOCTOR_CATEGORIES)[number];
 
+/** The closed set of read-only checks a person may be pointed at next; the seat must choose one. */
+export const DOCTOR_NEXT_CHECKS = [
+  'none',
+  'check-gate-slots',
+  'check-host-load',
+  'check-ssh-latency',
+  'check-forge-status',
+  'check-worktrees',
+  'check-driver-lease',
+  'check-seat-health',
+  'check-disk-space',
+] as const;
+
+export type DoctorNextCheck = (typeof DOCTOR_NEXT_CHECKS)[number];
+
 export const MAX_VERDICT_HISTORY = 12;
 
 export const DEFAULT_DOCTOR_DEBOUNCE_MINUTES = 30;
@@ -160,6 +179,7 @@ export type DoctorRefusalReason =
   | 'disallowed-action'
   | 'invalid-confidence'
   | 'invalid-category'
+  | 'invalid-next-check'
   | 'invalid-summary'
   | 'invalid-debounce-window';
 
@@ -190,6 +210,7 @@ export interface DoctorDiagnosis {
   readonly category: DoctorCategory;
   readonly confidence: number;
   readonly action: DoctorSuggestedAction;
+  readonly nextCheck: DoctorNextCheck;
   readonly summary: string;
 }
 
@@ -560,11 +581,11 @@ export function parseDoctorDiagnosisAnswer(
   isProxy?: IsProxy,
 ): DoctorAnswerResult {
   try {
-    const read = readRecord(rawAnswer, isProxy, ANSWER_LIMITS, ['category', 'confidence', 'action', 'summary'], []);
+    const read = readRecord(rawAnswer, isProxy, ANSWER_LIMITS, ['category', 'confidence', 'action', 'summary'], ['nextCheck']);
     if (!read.ok) {
       return { ok: false, escalate: true, reason: read.reason };
     }
-    const { category, confidence, action, summary } = read.record;
+    const { category, confidence, action, summary, nextCheck } = read.record;
     if (
       typeof category !== 'string' ||
       category.length === 0 ||
@@ -595,6 +616,9 @@ export function parseDoctorDiagnosisAnswer(
     if (!allowedDoctorActions(context.invariantId, context.blindDriven === true).includes(action as DoctorSuggestedAction)) {
       return { ok: false, escalate: true, reason: 'disallowed-action' };
     }
+    if (typeof nextCheck !== 'string' || !(DOCTOR_NEXT_CHECKS as readonly string[]).includes(nextCheck)) {
+      return { ok: false, escalate: true, reason: 'invalid-next-check' };
+    }
     if (context.blindDriven === true && category !== 'probe-unavailable') {
       return { ok: false, escalate: true, reason: 'invalid-category' };
     }
@@ -618,6 +642,7 @@ export function parseDoctorDiagnosisAnswer(
         category: category as DoctorCategory,
         confidence,
         action: action as DoctorSuggestedAction,
+        nextCheck: nextCheck as DoctorNextCheck,
         summary: cleanSummary,
       }),
     };
