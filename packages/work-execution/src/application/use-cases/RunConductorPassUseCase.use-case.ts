@@ -122,6 +122,14 @@ export interface RunConductorPassDependencies {
   readonly orphanReservations?: Pick<ReapOrphanReservationsPort, 'reapOrphanReservations'>;
   /** ORR1: how long a pass waits for the orphan reservation reaper; default 30000. */
   readonly orphanReservationsDeadlineMs?: number;
+  /**
+   * HLD1b3: the held work-order release, run once on every completed pass that is not halted.
+   * Awaited only up to `releaseHeldDeadlineMs`; the answer is advisory and never read, and a
+   * throw, a rejection or a timeout never fails the pass. Absent: the pass releases nothing.
+   */
+  readonly releaseHeldWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
+  readonly releaseHeldDeadlineMs?: number;
   /** PT1a: reads the stalled run's project id for its attention item; a run whose work order is unreadable raises nothing. */
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   /** PT1a: `policy.daemon.stallAfterMinutes`; absent reads as the default (30). */
@@ -545,6 +553,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     await this.resolveTerminalRunAttention();
     await this.reconcileOrphanPullRequests();
     await this.reapOrphanReservations(this.nowIso());
+    if (!control.sawHalted()) {
+      await this.runReleaseHeldWorkOrders(this.nowIso());
+    }
     return {
       outcome: 'completed',
       halted: control.sawHalted(),
@@ -712,6 +723,33 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       await Promise.race([port.reconcileOrphanPullRequests().then(() => undefined), deadline]);
     } catch {
       // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * HLD1b3: run the held work-order release up to the deadline. Every throw (synchronous or
+   * not), rejection and timeout is swallowed and the next pass repeats it.
+   */
+  private async runReleaseHeldWorkOrders(nowIso: string): Promise<void> {
+    const release = this.deps.releaseHeldWorkOrders;
+    if (release === undefined) {
+      return;
+    }
+    const configured = this.deps.releaseHeldDeadlineMs;
+    const deadlineMs =
+      typeof configured === 'number' && Number.isFinite(configured) && configured > 0 ? configured : 30_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, deadlineMs);
+      });
+      await Promise.race([Promise.resolve(release(nowIso)).then(() => undefined), deadline]);
+    } catch {
+      // Swallowed on purpose: the release is advisory and the next pass repeats it.
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);

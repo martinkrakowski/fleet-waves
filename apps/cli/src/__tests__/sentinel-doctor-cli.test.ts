@@ -470,3 +470,107 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(c.out.join('')).toContain('doctor refused doctor-busy');
   });
 });
+
+describe('fleet-v2 sentinel findings', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const DIGEST = '0123456789abcdef';
+  const finding = (over: Record<string, unknown>) => ({
+    invariantId: 'INV1',
+    evidenceDigest: DIGEST,
+    recordedAtIso: '2026-12-02T11:00:00.000Z',
+    category: 'stalled-gate',
+    confidence: 0.7,
+    action: 'DA-inspect-host',
+    summary: 'Gating runs have no job.',
+    escalated: false,
+    reasonCode: null,
+    ...over,
+  });
+  const claim = (iso: string) =>
+    finding({ recordedAtIso: iso, category: 'pending', confidence: 0, action: 'none', summary: 'Diagnosis requested.', reasonCode: 'diagnosis-pending' });
+  function seeded(lines: readonly string[]): string {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-findings-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'sentinel'));
+    writeFileSync(join(dir, 'sentinel', 'findings.jsonl'), `${lines.join('\n')}\n`);
+    return dir;
+  }
+
+  it('never prints a claim row that a later completed row completed', async () => {
+    const stateDir = seeded([JSON.stringify(claim('2026-12-02T11:00:00.000Z')), JSON.stringify(finding({ recordedAtIso: '2026-12-02T11:00:04.000Z' }))]);
+    const c = capture();
+    const code = await sentinelCommand(['findings'], c.io, { stateDir, now: () => NOW });
+    const text = c.out.join('');
+    expect(code).toBe(0);
+    expect(text).not.toContain('diagnosis-pending');
+    expect(text).not.toContain('Diagnosis requested');
+    // Not an empty printer: the completed finding is listed and the hidden claim is counted.
+    expect(text).toContain('finding 2026-12-02T11:00:04.000Z INV1 stalled-gate DA-inspect-host confidence=0.7 escalated=false');
+    expect(text).toContain('findings shown=1 hidden-claims=1');
+    expect(text).not.toContain('Gating runs have no job');
+  });
+
+  it('prints diagnosis did not complete for an expired unanswered claim', async () => {
+    const stateDir = seeded([JSON.stringify(claim('2026-12-02T11:00:00.000Z')), JSON.stringify(claim('2026-12-02T11:59:50.000Z'))]);
+    const c = capture();
+    const code = await sentinelCommand(['findings'], c.io, { stateDir, now: () => NOW });
+    expect(code).toBe(0);
+    const text = c.out.join('');
+    expect(text).toContain('finding 2026-12-02T11:00:00.000Z INV1 diagnosis did not complete');
+    expect(text).toContain('finding 2026-12-02T11:59:50.000Z INV1 diagnosis in progress');
+    expect(text).toContain('findings shown=2 hidden-claims=0');
+  });
+
+  it('--json lists findings and the hidden claim count', async () => {
+    const stateDir = seeded([JSON.stringify(claim('2026-12-02T11:00:00.000Z')), JSON.stringify(finding({ recordedAtIso: '2026-12-02T11:00:04.000Z' }))]);
+    const c = capture();
+    const code = await sentinelCommand(['findings', '--json'], c.io, { stateDir, now: () => NOW });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(c.out.join(''));
+    expect(parsed).toMatchObject({ outcome: 'listed', exitCode: 0, hiddenClaims: 1 });
+    expect(parsed.findings).toHaveLength(1);
+    expect(parsed.findings[0]).toMatchObject({ kind: 'finding', invariantId: 'INV1', category: 'stalled-gate', action: 'DA-inspect-host', escalated: false });
+    expect(JSON.stringify(parsed)).not.toContain('summary');
+  });
+
+  it('exits 1 with findings unreadable for a malformed findings row', async () => {
+    const stateDir = seeded([JSON.stringify(finding({})), 'SECRET-LOOKING {not json']);
+    const c = capture();
+    const code = await sentinelCommand(['findings'], c.io, { stateDir, now: () => NOW });
+    expect(code).toBe(1);
+    expect(c.out.join('')).toBe('findings unreadable malformed-row\n');
+    expect(c.out.join('') + c.err.join('')).not.toContain('SECRET-LOOKING');
+    expect(c.out.join('')).not.toContain('Gating runs');
+  });
+
+  it('exits 1 with state-dir-missing when no state directory is given', async () => {
+    const c = capture();
+    const code = await sentinelCommand(['findings'], c.io, { now: () => NOW });
+    expect(code).toBe(1);
+    expect(c.out.join('')).toBe('findings refused state-dir-missing\n');
+  });
+
+  it('exits 2 and prints no state for an unknown flag', async () => {
+    const stateDir = seeded([JSON.stringify(finding({}))]);
+    const c = capture();
+    const code = await sentinelCommand(['findings', '--secret-flag'], c.io, { stateDir, now: () => NOW });
+    expect(code).toBe(2);
+    expect(c.out.join('')).toBe('');
+    expect(c.err.join('')).toContain('Invalid sentinel arguments');
+    expect(c.err.join('')).not.toContain('--secret-flag');
+    expect(c.err.join('')).not.toContain('stalled-gate');
+    expect(await sentinelCommand(['findings', '--json', '--json'], capture().io, { stateDir, now: () => NOW })).toBe(2);
+  });
+
+  it('exits 0 with shown=0 when no findings file exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-findings-'));
+    dirs.push(dir);
+    const c = capture();
+    const code = await sentinelCommand(['findings'], c.io, { stateDir: dir, now: () => NOW });
+    expect(code).toBe(0);
+    expect(c.out.join('')).toBe('findings shown=0 hidden-claims=0\n');
+  });
+});

@@ -24,6 +24,7 @@ import {
   MAX_HELD_WORK_ORDERS,
   validateHeldWorkOrderRecord,
   type HeldWorkOrderRecord,
+  type OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import {
@@ -102,6 +103,14 @@ export interface HeldWorkOrderRepositoryAdapterOptions {
 }
 
 type Mutation<T> = { readonly result: T; readonly next?: readonly HeldWorkOrderRecord[] };
+
+const UPDATE_BLOCKER_KEYS: readonly string[] = [
+  'workOrderId',
+  'requestDigest',
+  'blockerKind',
+  'blockerId',
+  'pathCode',
+];
 
 const UNAVAILABLE = Symbol('held-work-order-store-unavailable');
 
@@ -238,6 +247,61 @@ export class HeldWorkOrderRepositoryAdapter implements HeldWorkOrderRepositoryPo
         return { result: { outcome: 'refused' } };
       }
       return { result: { outcome: 'deleted' }, next: records.filter((record) => record !== found) };
+    });
+    return result === UNAVAILABLE ? { outcome: 'refused' } : result;
+  }
+
+  async updateHeldBlocker(input: {
+    readonly workOrderId: string;
+    readonly requestDigest: string;
+    readonly blockerKind: OverlapBlockerKind;
+    readonly blockerId: string;
+    readonly pathCode: string;
+  }): Promise<{ readonly outcome: 'updated' | 'not-found' | 'refused' }> {
+    if (types.isProxy(input)) {
+      return { outcome: 'refused' };
+    }
+    const snapshot = snapshotPlainDataRecord(input);
+    if (snapshot === null) {
+      return { outcome: 'refused' };
+    }
+    if (Object.keys(snapshot).some((key) => !UPDATE_BLOCKER_KEYS.includes(key))) {
+      return { outcome: 'refused' };
+    }
+    const { workOrderId, requestDigest, blockerKind, blockerId, pathCode } = snapshot;
+    if (
+      typeof workOrderId !== 'string' ||
+      typeof requestDigest !== 'string' ||
+      typeof blockerKind !== 'string' ||
+      typeof blockerId !== 'string' ||
+      typeof pathCode !== 'string'
+    ) {
+      return { outcome: 'refused' };
+    }
+    const checked = { workOrderId, requestDigest, blockerKind, blockerId, pathCode };
+    const result = await this.mutate<{ readonly outcome: 'updated' | 'not-found' | 'refused' }>((records) => {
+      const found = records.find((record) => record.workOrderId === checked.workOrderId);
+      if (found === undefined) {
+        return { result: { outcome: 'not-found' } };
+      }
+      if (found.requestDigest !== checked.requestDigest) {
+        return { result: { outcome: 'refused' } };
+      }
+      if (found.stage !== 'held') {
+        return { result: { outcome: 'refused' } };
+      }
+      const validated = validateHeldWorkOrderRecord(
+        { ...found, blockerKind: checked.blockerKind, blockerId: checked.blockerId, pathCode: checked.pathCode },
+        types.isProxy,
+      );
+      if (validated === null) {
+        return { result: { outcome: 'refused' } };
+      }
+      const next = records.map((record) => (record === found ? validated : record));
+      if (storedFileBytes(next) > STORE_FILE_MAX_BYTES) {
+        return { result: { outcome: 'refused' } };
+      }
+      return { result: { outcome: 'updated' }, next };
     });
     return result === UNAVAILABLE ? { outcome: 'refused' } : result;
   }

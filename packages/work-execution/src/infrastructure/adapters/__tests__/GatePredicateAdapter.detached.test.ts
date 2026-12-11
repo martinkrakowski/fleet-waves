@@ -85,6 +85,9 @@ class CleanDiff implements LaneDiffCheckPort {
   }
 }
 
+/** Remote calls of one per-job poll of a decided job: the poll verb plus its two output tail reads. */
+const POLLS_PER_JOB_PASS = 3;
+
 describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
   let worktree: string;
   let stateRoot: string;
@@ -116,6 +119,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
       laneDiffCheckFor: () => new CleanDiff(),
       detachedGateJobs: over.detached ?? true,
+      gateSettleMs: 0,
       detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       ...(over.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: over.commandTimeoutMs }),
     });
@@ -410,6 +414,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
       laneDiffCheckFor: () => counting,
       detachedGateJobs: true,
+      gateSettleMs: 0,
       detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
     });
     const command = ['sh', '-c', 'sleep 2; exit 0'];
@@ -435,6 +440,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
         laneDiffCheckFor: () => counting,
         detachedGateJobs: true,
+        gateSettleMs: 0,
         maxConcurrentPredicates: 1,
         detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       });
@@ -544,6 +550,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
           executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096 } } }),
           laneDiffCheckFor: () => port,
           detachedGateJobs: true,
+          gateSettleMs: 0,
           maxConcurrentPredicates: 1,
           detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
           receiptReuse: {
@@ -659,7 +666,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       return HybridExecutor.prototype.run.call(executor, argv, options);
     };
 
-    it('ten decided jobs and one running job read their statuses in ONE batched call and answer pending', async () => {
+    it('ten decided jobs and one running job cost one batched call and no per-job poll, and answer pending', async () => {
       const hash = gateJobKeyHash('run-batch11');
       const known: GateJobRecord[] = [];
       for (let i = 0; i < 10; i += 1) {
@@ -671,10 +678,190 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         request(Array.from({ length: 11 }, () => ['sh', '-c', 'exit 0']), { jobKey: 'run-batch11', knownJobs: known }),
       );
       expect(done.outcome).toBe('pending');
-      // Exactly one batched read for the whole pass; every per-job poll belongs to a finished job
-      // (10 × one poll + two tails), never to the batch-detected running job.
+      // Exactly one batched read for the whole pass; a batch-FINISHED job is not polled in the hold and
+      // the batch-detected running job is never polled, so no per-job poll runs at all.
       expect(executor.statusCalls).toBe(1);
-      expect(executor.pollCalls).toBe(30);
+      expect(executor.pollCalls).toBe(0);
+    }, 20_000);
+
+    const elevenJobs = (jobKey: string): GateJobRecord[] => {
+      const hash = gateJobKeyHash(jobKey);
+      const known: GateJobRecord[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        known.push(finishedRecord(hash, 'c' + String(i), randomBytes(32).toString('hex')));
+      }
+      known.push(runningRecord(hash, 'c10').record);
+      return known;
+    };
+
+    it('N finished jobs plus one running job cost exactly one remote call per pass over two passes', async () => {
+      const known = elevenJobs('run-twopass');
+      const subject = adapter();
+      const commands = Array.from({ length: 11 }, () => ['sh', '-c', 'exit 0']);
+      for (let pass = 1; pass <= 2; pass += 1) {
+        const done = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-twopass', knownJobs: known }));
+        expect(done.outcome).toBe('pending');
+        expect(executor.statusCalls).toBe(pass);
+        expect(executor.pollCalls).toBe(0);
+        expect(executor.gitCalls).toBe(0);
+        expect(executor.syncCommandRuns).toBe(0);
+      }
+    }, 20_000);
+
+    it('a finished job that disappears is reported exactly as a fresh adapter reports it', async () => {
+      const hash = gateJobKeyHash('run-vanish');
+      const record = finishedRecord(hash, 'c0', randomBytes(32).toString('hex'));
+      const command = [['sh', '-c', 'exit 0']];
+      const subject = adapter();
+      const first = await subject.evaluateGatePredicates(request(command, { jobKey: 'run-vanish', knownJobs: [record] }));
+      expect(first.outcome).toBe('evaluated');
+      rmSync(join(jobsDir(), record.jobRef), { recursive: true, force: true });
+      const pollsBefore = executor.pollCalls;
+      const second = await subject.evaluateGatePredicates(request(command, { jobKey: 'run-vanish', knownJobs: [record] }));
+      expect(executor.pollCalls - pollsBefore).toBe(1);
+      const fresh = await adapter().evaluateGatePredicates(request(command, { jobKey: 'run-vanish', knownJobs: [record] }));
+      expect(second.outcome).toBe('evaluated');
+      if (second.outcome === 'evaluated') {
+        expect(second.results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      }
+      expect(second).toMatchObject({ outcome: fresh.outcome });
+      if (second.outcome === 'evaluated' && fresh.outcome === 'evaluated') {
+        expect(second.results.map((r) => [r.verdict, r.exitCode])).toEqual(fresh.results.map((r) => [r.verdict, r.exitCode]));
+      }
+    }, 20_000);
+
+    it('a job polled in the hold is not polled again in the same pass', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter({ commandTimeoutMs: 1000 });
+      const command = ['sh', '-c', 'sleep 60'];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-poll-once' })));
+      const ref = jobs[0]!.jobRef;
+      await sleep(2300);
+      executor = Object.assign(real, { run: statusAnswer(`J ${ref} RUNNING 100 100\nEND 1\n`) });
+      const pollsBefore = real.pollCalls;
+      const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-poll-once', knownJobs: jobs }));
+      expect(done.outcome).toBe('evaluated');
+      if (done.outcome === 'evaluated') {
+        expect(done.results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      }
+      // One per-job poll for the pass (the poll plus its tail reads), not two.
+      expect(real.pollCalls - pollsBefore).toBe(POLLS_PER_JOB_PASS);
+    }, 20_000);
+
+    it('a failed batch polls every known job once per pass', async () => {
+      const hash = gateJobKeyHash('run-failbatch');
+      const known = [
+        finishedRecord(hash, 'c0', randomBytes(32).toString('hex')),
+        finishedRecord(hash, 'c1', randomBytes(32).toString('hex')),
+      ];
+      const real = new HybridExecutor();
+      executor = real;
+      executor = Object.assign(new HybridExecutor(), {
+        run: statusAnswerRef(real, { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' }),
+      });
+      const subject = adapter();
+      const commands = [['sh', '-c', 'exit 0'], ['sh', '-c', 'exit 0']];
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-failbatch', knownJobs: known }));
+      expect(real.pollCalls).toBe(6);
+      await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-failbatch', knownJobs: known }));
+      expect(real.pollCalls).toBe(12);
+    }, 20_000);
+
+    it('an unreachable per-job poll is read again on the next pass', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const command = ['sh', '-c', 'sleep 1; exit 0'];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-unreach' })));
+      const ref = jobs[0]!.jobRef;
+      let failedPolls = 0;
+      executor = Object.assign(real, {
+        run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+            return { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\nEND 1\n`, stderr: '' };
+          }
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
+            failedPolls += 1;
+            return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
+          }
+          return HybridExecutor.prototype.run.call(real, argv, options);
+        },
+      });
+      const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-unreach', knownJobs: jobs }));
+      expect(first.outcome).toBe('pending');
+      const afterFirst = failedPolls;
+      expect(afterFirst).toBe(1);
+      const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-unreach', knownJobs: jobs }));
+      expect(second.outcome).toBe('pending');
+      expect(failedPolls - afterFirst).toBe(1);
+      await sleep(1500);
+    }, 20_000);
+
+    it('a known job whose batch status is FINISHED and whose per-job poll is unreachable is polled exactly once in the pass', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const commands = [['sh', '-c', 'sleep 1; exit 0']];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-once-unreach' })));
+      expect(jobs).toHaveLength(1);
+      real.head = 'f'.repeat(40);
+      let failedPolls = 0;
+      executor = Object.assign(real, {
+        run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+            const lines = jobs.map((job) => `J ${job.jobRef} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\n`).join('');
+            return { exitCode: 0, signal: null, stdout: `${lines}END ${jobs.length}\n`, stderr: '' };
+          }
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
+            failedPolls += 1;
+            return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
+          }
+          return HybridExecutor.prototype.run.call(real, argv, options);
+        },
+      });
+      const result = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-once-unreach', knownJobs: jobs }));
+      expect(result.outcome).toBe('pending');
+      expect(failedPolls).toBe(1);
+      await sleep(1500);
+    }, 20_000);
+
+    it('a batch FINISHED job on a sequential gate with a still-running job answers pending', async () => {
+      const hash = gateJobKeyHash('run-seqfin');
+      const finished = finishedRecord(hash, 'c0', randomBytes(32).toString('hex'));
+      const running = runningRecord(hash, 'c1');
+      const result = await adapter().evaluateGatePredicates(
+        request([['sh', '-c', 'exit 0'], ['sh', '-c', 'exit 0']], { jobKey: 'run-seqfin', knownJobs: [finished, running.record] }),
+      );
+      expect(result.outcome).toBe('pending');
+      expect(result.outcome === 'pending' && result.jobs.map((job) => job.jobRef)).toEqual([running.record.jobRef]);
+    }, 20_000);
+
+    it('the second hold still polls a FINISHED job, so an ssh drop after commit/diff failure keeps the gate pending', async () => {
+      const real = new HybridExecutor();
+      executor = real;
+      const subject = adapter();
+      const command = ['sh', '-c', 'sleep 1; exit 0'];
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-secondhold' })));
+      const ref = jobs[0]!.jobRef;
+      real.head = 'f'.repeat(40);
+      let droppedPolls = 0;
+      executor = Object.assign(real, {
+        run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-status') {
+            return { exitCode: 0, signal: null, stdout: `J ${ref} FINISHED 100 2000 0 200 ${'a'.repeat(64)}\nEND 1\n`, stderr: '' };
+          }
+          if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
+            droppedPolls += 1;
+            return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
+          }
+          return HybridExecutor.prototype.run.call(real, argv, options);
+        },
+      });
+      const result = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-secondhold', knownJobs: jobs }));
+      expect(result.outcome).toBe('pending');
+      expect(droppedPolls).toBe(1);
+      await sleep(1500);
     }, 20_000);
 
     it('a malformed, truncated, overflow-sentinel or failed batch never yields a pass and starts no job', async () => {
@@ -718,7 +905,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const pollsBefore = real.pollCalls;
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-missing', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
-      expect(real.pollCalls).toBeGreaterThan(pollsBefore);
+      expect(real.pollCalls - pollsBefore).toBe(1);
       await expectCounterLines(counter, 1);
     }, 20_000);
 
@@ -792,6 +979,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         }),
         laneDiffCheckFor: () => new CleanDiff(),
         detachedGateJobs: true,
+        gateSettleMs: 0,
         detachedGateJobOptions: { root: jobsDir(), ptraceScopeFile: ptraceFile },
       });
       const result = await subject.evaluateGatePredicates(

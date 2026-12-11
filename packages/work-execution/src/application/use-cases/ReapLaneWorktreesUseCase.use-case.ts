@@ -70,7 +70,7 @@ export interface ReapLaneWorktreesDependencies {
   readonly runJournal: RunJournalRunReads;
   readonly executionJournal: Pick<
     ExecutionJournalPort,
-    'listActiveReservations' | 'appendJournalEntry' | 'listJournalEntriesForAttempt'
+    'listActiveReservations' | 'appendJournalEntry' | 'listJournalEntriesForAttempt' | 'listAllJournalEntries'
   >;
   /** Absent: any candidate that needs a clone is refused `not-configured`. */
   readonly profileRead?: ProjectProfileReadPort;
@@ -99,6 +99,12 @@ export interface ReapLaneWorktreesDependencies {
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
+
+/** The one whole-journal read may legitimately take longer than one per-attempt call. */
+const SWEEP_JOURNAL_READ_TIMEOUT_MS = 120_000;
+
+/** The largest whole-journal entry list one sweep may index before it is refused. */
+const MAX_ALL_JOURNAL_ENTRIES = 1_000_000;
 
 /** A stopped run's unpublished work is archived and removed only after this much idleness (seven days). */
 const STOPPED_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -477,12 +483,14 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     const startIndex = cursorIndex >= 0 ? cursorIndex + 1 : 0;
     let lastVisitedRunId: string | null = null;
     let stoppedEarly = false;
+    let sweepIndex: SweepJournalIndex | undefined;
     for (let index = startIndex; index < runs.length; index += 1) {
       const run = runs[index] as LaneRunRecord;
       if (removed.length >= maxRemovals || (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs)) {
         stoppedEarly = true;
         break;
       }
+      const previousVisitedRunId: string | null = lastVisitedRunId;
       lastVisitedRunId = run.runId;
       if (skipRunIds.has(run.runId)) {
         memoSkipped += 1;
@@ -503,6 +511,22 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
         if (evaluation.outcome !== 'candidate') {
           continue;
         }
+        if (sweepIndex === undefined) {
+          const cap = deps.storeCallTimeoutMs ?? SWEEP_JOURNAL_READ_TIMEOUT_MS;
+          const remaining = request.deadlineAtMs === undefined ? cap : request.deadlineAtMs - Date.now();
+          if (remaining < 1) {
+            // The deadline passed while this run was evaluated: stop as the loop-top check does, cursor not past this run.
+            stoppedEarly = true;
+            lastVisitedRunId = previousVisitedRunId;
+            break;
+          }
+          const loadBudget = Math.min(cap, remaining);
+          const loaded = await SweepJournalIndex.load(deps.executionJournal, loadBudget);
+          if (!loaded.ok) {
+            return { outcome: 'unknown', reason: 'store-unreadable' };
+          }
+          sweepIndex = loaded.index;
+        }
         await reapCandidateWorktree({
           deps,
           run,
@@ -519,6 +543,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           refused,
           journalFailed,
           listedPathsByClone,
+          journalIndex: sweepIndex ?? SweepJournalIndex.perAttempt(),
         });
       } catch {
         // No single run may abort the pass or discard what the others reported.
@@ -998,6 +1023,96 @@ async function evaluateRunCandidate(
   return { outcome: 'candidate', latestAttempt, workOrder, clone: cloneRead.clone, recordedHost };
 }
 
+/**
+ * One sweep's view of the action journal: the whole journal is read once and
+ * grouped by attempt, so a candidate costs no further whole-file read. An
+ * attempt whose append failed is marked stale and read per attempt from then
+ * on, because a timed-out append may still have landed. Foreign writes made
+ * mid-sweep are unseen; that is bounded by one sweep.
+ */
+export class SweepJournalIndex {
+  private readonly stale = new Set<string>();
+
+  private constructor(private readonly byAttempt: Map<string, unknown[]> | null) {}
+
+  static async load(
+    journal: Pick<ExecutionJournalPort, 'listAllJournalEntries'>,
+    budgetMs: number,
+  ): Promise<{ readonly ok: true; readonly index: SweepJournalIndex } | { readonly ok: false }> {
+    if (typeof journal.listAllJournalEntries !== 'function') {
+      return { ok: true, index: new SweepJournalIndex(null) };
+    }
+    try {
+      const answer: unknown = await withBudget(journal.listAllJournalEntries.call(journal), budgetMs);
+      const answerSnap = snapshotPlainDataRecord(answer);
+      if (answerSnap === null) {
+        return { ok: false };
+      }
+      const outcome = answerSnap['outcome'];
+      if (outcome === 'per-attempt-only') {
+        return { ok: true, index: new SweepJournalIndex(null) };
+      }
+      if (outcome !== 'listed') {
+        return { ok: false };
+      }
+      const entries = answerSnap['entries'];
+      const dense = readDenseArray(entries, MAX_ALL_JOURNAL_ENTRIES);
+      if (dense.kind !== 'ok') {
+        return { ok: false };
+      }
+      const byAttempt = new Map<string, unknown[]>();
+      for (const item of dense.items) {
+        const itemSnap = snapshotPlainDataRecord(item);
+        const attemptId = itemSnap?.['attemptId'];
+        if (itemSnap === null || typeof attemptId !== 'string') {
+          return { ok: false };
+        }
+        const list = byAttempt.get(attemptId);
+        if (list === undefined) {
+          byAttempt.set(attemptId, [item]);
+        } else {
+          list.push(item);
+        }
+      }
+      return { ok: true, index: new SweepJournalIndex(byAttempt) };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async entriesFor(
+    attemptId: string,
+    journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
+    budgetMs: number,
+  ): Promise<unknown> {
+    if (this.byAttempt === null || this.stale.has(attemptId)) {
+      return withBudget(journal.listJournalEntriesForAttempt(attemptId), budgetMs);
+    }
+    return [...(this.byAttempt.get(attemptId) ?? [])];
+  }
+
+  recordAppended(entry: ActionJournalEntryRecord): void {
+    if (this.byAttempt === null) {
+      return;
+    }
+    const list = this.byAttempt.get(entry.attemptId);
+    if (list === undefined) {
+      this.byAttempt.set(entry.attemptId, [entry]);
+    } else {
+      list.push(entry);
+    }
+  }
+
+  markStale(attemptId: string): void {
+    this.stale.add(attemptId);
+  }
+
+  /** An index that always reads per attempt (a sweep that has not loaded the whole journal). */
+  static perAttempt(): SweepJournalIndex {
+    return new SweepJournalIndex(null);
+  }
+}
+
 interface ReapCandidateWorktreeParams {
   readonly deps: ReapLaneWorktreesDependencies;
   readonly run: LaneRunRecord;
@@ -1015,6 +1130,8 @@ interface ReapCandidateWorktreeParams {
   readonly journalFailed: ReapWorktreeJournalFailureEntry[];
   /** One sweep's per-clone listing cache, shared across runs. */
   readonly listedPathsByClone: Map<string, ClonePathListing>;
+  /** One sweep's whole-journal view, loaded once (a read, so a dry run loads it too) at the first candidate. */
+  readonly journalIndex: SweepJournalIndex;
 }
 
 /**
@@ -1028,44 +1145,84 @@ interface ReapCandidateWorktreeParams {
  * signed grant.
  */
 async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promise<void> {
-  const {
-    deps,
-    run,
-    latestAttempt,
-    workOrder,
-    clone,
-    recordedHost,
-    dryRun,
-    forceUnsealed,
-    nowIso,
-    budget,
-    removed,
-    alreadyRemoved,
-    refused,
-    journalFailed,
-    listedPathsByClone,
-  } = params;
-  if (dryRun) {
-    removed.push({ runId: run.runId, branchTip: null });
-    return;
-  }
-
+  const { deps, run, latestAttempt, dryRun, removed, alreadyRemoved, refused } = params;
   // Keyed idempotence first: a repeat reap of an already-reaped attempt is
   // `alreadyRemoved`, never a second removal and never a manifest refusal.
+  const priorEntries = await readPriorJournalEntries(params);
+  if (priorEntries === null) {
+    return;
+  }
+  if (hasCompletedRemovalMarker(priorEntries, run.runId)) {
+    alreadyRemoved.push({ runId: run.runId });
+    return;
+  }
+  const workspace = deps.workspace;
+  if (!isConfiguredWorkspace(workspace)) {
+    refused.push({ runId: run.runId, reason: 'not-configured' });
+    return;
+  }
+  if (await listingShowsWorktreeGone(params, workspace)) {
+    return;
+  }
+  const ready = await inspectRemovableWorktree(params, workspace);
+  if (ready === null || !(await runnerIsIdle(params))) {
+    return;
+  }
+  const archiveNote = await checkArchiveStep(params, workspace, ready);
+  if (archiveNote === null) {
+    return;
+  }
+  // C2': where the sealed manifest lives, read from the attempt's record.
+  const coords = attemptManifestCoordinates(latestAttempt.artifacts);
+  if (dryRun) {
+    if (await dryRunManifestAccepted(params, coords)) {
+      // Refusals made inside removeWorktree itself cannot be predicted without removing.
+      removed.push({ runId: run.runId, branchTip: null });
+    }
+    return;
+  }
+  const manifest = await resolveRemovalManifest(params, coords, priorEntries, ready.head);
+  if (manifest === null) {
+    return;
+  }
+  await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote);
+}
+
+type ReapWorkspace = NonNullable<ReapLaneWorktreesDependencies['workspace']>;
+type ConfiguredReapWorkspace = ReapWorkspace &
+  Required<Pick<ReapWorkspace, 'inspectWorktreeForRemoval' | 'removeWorktree'>>;
+
+function isConfiguredWorkspace(workspace: ReapWorkspace | undefined): workspace is ConfiguredReapWorkspace {
+  return workspace?.inspectWorktreeForRemoval !== undefined && workspace.removeWorktree !== undefined;
+}
+
+/** The facts of a worktree that passed every read-only refusal check, with the narrowed values a removal needs. */
+interface ReadyWorktree {
+  readonly head: string;
+  readonly lastActivityIso: string;
+}
+
+type RemovalManifestResolution = {
+  readonly manifest: RemoveWorktreeManifestInput;
+  readonly approvalReference?: string;
+};
+
+/** The attempt's journal entries, read and validated; null when a refusal was reported. */
+async function readPriorJournalEntries(
+  params: ReapCandidateWorktreeParams,
+): Promise<ActionJournalEntryRecord[] | null> {
+  const { deps, run, latestAttempt, budget, refused, journalIndex } = params;
   let rawPrior: unknown;
   try {
-    rawPrior = await withBudget(
-      deps.executionJournal.listJournalEntriesForAttempt(latestAttempt.id),
-      budget,
-    );
+    rawPrior = await journalIndex.entriesFor(latestAttempt.id, deps.executionJournal, budget);
   } catch {
     refused.push({ runId: run.runId, reason: 'unknown' });
-    return;
+    return null;
   }
   const densePrior = readDenseArray(rawPrior, MAX_ATTEMPT_JOURNAL_ENTRIES);
   if (densePrior.kind !== 'ok') {
     refused.push({ runId: run.runId, reason: densePrior.kind === 'not-array' ? 'unknown' : 'record-malformed' });
-    return;
+    return null;
   }
   // A malformed journal entry could be a completed removal or an intent this
   // reap cannot see: refuse before any inspection, approval or removal.
@@ -1074,85 +1231,130 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     const entryRead = readActionJournalEntryRecord(item);
     if (!entryRead.ok) {
       refused.push({ runId: run.runId, reason: 'record-malformed' });
-      return;
+      return null;
     }
     priorEntries.push(entryRead.record);
   }
-  const completedMarker = removalCompletedMarker(run.runId);
-  if (
-    priorEntries.some(
-      (entry) =>
-        isRecordObject(entry) &&
-        entry['action'] === 'collect' &&
-        entry['status'] === 'completed' &&
-        typeof entry['detail'] === 'string' &&
-        (entry['detail'] as string).includes(completedMarker),
-    )
-  ) {
-    alreadyRemoved.push({ runId: run.runId });
-    return;
-  }
+  return priorEntries;
+}
 
-  const workspace = deps.workspace;
-  if (
-    workspace?.inspectWorktreeForRemoval === undefined ||
-    workspace.removeWorktree === undefined
-  ) {
-    refused.push({ runId: run.runId, reason: 'not-configured' });
-    return;
-  }
+function hasCompletedRemovalMarker(priorEntries: readonly ActionJournalEntryRecord[], runId: string): boolean {
+  const completedMarker = removalCompletedMarker(runId);
+  return priorEntries.some(
+    (entry) =>
+      isRecordObject(entry) &&
+      entry['action'] === 'collect' &&
+      entry['status'] === 'completed' &&
+      typeof entry['detail'] === 'string' &&
+      (entry['detail'] as string).includes(completedMarker),
+  );
+}
 
-  // One listing per clone answers "is it still registered" for every run of
-  // that clone, so the runs whose worktrees are long gone cost no per-run
-  // inspection. Any doubt falls through to the per-run inspection below.
-  if (typeof workspace.listWorktrees === 'function') {
-    const cacheKey = `${clone.path}\0${recordedHost.hostName ?? ''}`;
-    let listing = listedPathsByClone.get(cacheKey);
-    if (listing === undefined) {
-      try {
-        listing = readClonePathListing(
-          await withBudget(
-            workspace.listWorktrees.call(workspace, { repositoryRoot: clone.path, recordedHost }),
-            budget,
-          ),
-          clone.worktreeRoot,
-          clone.path,
-        );
-      } catch {
-        listing = 'unavailable';
-      }
-      listedPathsByClone.set(cacheKey, listing);
-    }
-    const recordedPath = normalisePathForCompare(latestAttempt.worktreePath);
-    if (
-      listing !== 'unavailable' &&
-      recordedPath.startsWith(normalisePathForCompare(clone.worktreeRoot) + '/') &&
-      !listing.has(recordedPath)
-    ) {
-      // The worktree is gone. Record it under the same keyed marker a removal
-      // writes (no path in the detail), so later sweeps skip it before any read.
-      const failureReason = await recordRemovalJournalEntry(
+/** The sweep's per-clone listing for this candidate's clone, read once per clone. */
+async function readCloneListing(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace & Required<Pick<ReapWorkspace, 'listWorktrees'>>,
+): Promise<ClonePathListing> {
+  const { clone, recordedHost, budget, listedPathsByClone } = params;
+  const cacheKey = `${clone.path}\0${recordedHost.hostName ?? ''}`;
+  const cached = listedPathsByClone.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let listing: ClonePathListing;
+  try {
+    listing = readClonePathListing(
+      await withBudget(workspace.listWorktrees.call(workspace, { repositoryRoot: clone.path, recordedHost }), budget),
+      clone.worktreeRoot,
+      clone.path,
+    );
+  } catch {
+    listing = 'unavailable';
+  }
+  listedPathsByClone.set(cacheKey, listing);
+  return listing;
+}
+
+/**
+ * One listing per clone answers "is it still registered" for every run of
+ * that clone, so the runs whose worktrees are long gone cost no per-run
+ * inspection. Any doubt falls through to the per-run inspection. Returns true
+ * when the worktree is gone and the outcome was reported.
+ */
+async function listingShowsWorktreeGone(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+): Promise<boolean> {
+  const { deps, run, latestAttempt, clone, dryRun, nowIso, budget, alreadyRemoved, journalFailed, journalIndex } = params;
+  if (typeof workspace.listWorktrees !== 'function') {
+    return false;
+  }
+  const listing = await readCloneListing(params, workspace as ConfiguredReapWorkspace & Required<Pick<ReapWorkspace, 'listWorktrees'>>);
+  const recordedPath = normalisePathForCompare(latestAttempt.worktreePath);
+  if (
+    listing === 'unavailable' ||
+    !recordedPath.startsWith(normalisePathForCompare(clone.worktreeRoot) + '/') ||
+    listing.has(recordedPath)
+  ) {
+    return false;
+  }
+  // The worktree is gone. Record it under the same keyed marker a removal
+  // writes (no path in the detail), so later sweeps skip it before any read.
+  // A dry run appends nothing to the journal.
+  const failureReason = dryRun
+    ? null
+    : await recordRemovalJournalEntry(
         deps,
         latestAttempt,
         run.runId,
         nowIso,
         GONE_WORKTREE_BRANCH_TIP,
         budget,
+        journalIndex,
       );
-      if (failureReason !== null) {
-        journalFailed.push({
-          runId: run.runId,
-          attemptId: latestAttempt.id,
-          branchTip: GONE_WORKTREE_BRANCH_TIP,
-          reason: failureReason,
-        });
-      }
-      alreadyRemoved.push({ runId: run.runId });
-      return;
-    }
+  if (failureReason !== null) {
+    journalFailed.push({
+      runId: run.runId,
+      attemptId: latestAttempt.id,
+      branchTip: GONE_WORKTREE_BRANCH_TIP,
+      reason: failureReason,
+    });
   }
+  alreadyRemoved.push({ runId: run.runId });
+  return true;
+}
 
-  // The facts, read under the caller's hold; an unreadable read is unknown.
+/** The first refusal code the inspected facts call for, or null when the worktree is clean, unlocked and quiet. */
+function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts): string | null {
+  if (facts.branch === null) {
+    return 'detached';
+  }
+  if (facts.branch !== branchForRun(runId)) {
+    return 'branch-mismatch';
+  }
+  if (facts.status.tracked + facts.status.untracked + facts.status.unmerged > 0) {
+    return 'dirty';
+  }
+  if (facts.locked !== false) {
+    return 'locked';
+  }
+  if (
+    facts.head === null ||
+    facts.inProgressOperations.length > 0 ||
+    facts.lastActivity.unknown ||
+    facts.lastActivity.iso === null
+  ) {
+    return 'busy';
+  }
+  return null;
+}
+
+/** Reads the facts under the caller's hold (an unreadable read is unknown); null when an outcome was reported. */
+async function inspectRemovableWorktree(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+): Promise<(ReadyWorktree & { readonly facts: ValidatedRemovalFacts }) | null> {
+  const { run, latestAttempt, clone, recordedHost, budget, alreadyRemoved, refused } = params;
   let rawInspect: unknown;
   try {
     rawInspect = await withBudget(
@@ -1166,47 +1368,33 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     );
   } catch {
     refused.push({ runId: run.runId, reason: 'unknown' });
-    return;
+    return null;
   }
   const inspect = readInspectResult(rawInspect);
   if (inspect.kind === 'unknown') {
     refused.push({ runId: run.runId, reason: 'unknown' });
-    return;
+    return null;
   }
   if (inspect.kind === 'not-a-linked-worktree') {
     // Not listed at all: the worktree is already gone.
     alreadyRemoved.push({ runId: run.runId });
-    return;
+    return null;
   }
   const facts = inspect.facts;
-  if (facts.branch === null) {
-    refused.push({ runId: run.runId, reason: 'detached' });
-    return;
+  const reason = inspectRefusalReason(run.runId, facts);
+  if (reason !== null || facts.head === null || facts.lastActivity.iso === null) {
+    refused.push({ runId: run.runId, reason: reason ?? 'busy' });
+    return null;
   }
-  if (facts.branch !== branchForRun(run.runId)) {
-    refused.push({ runId: run.runId, reason: 'branch-mismatch' });
-    return;
-  }
-  if (facts.status.tracked + facts.status.untracked + facts.status.unmerged > 0) {
-    refused.push({ runId: run.runId, reason: 'dirty' });
-    return;
-  }
-  if (facts.locked !== false) {
-    refused.push({ runId: run.runId, reason: 'locked' });
-    return;
-  }
-  if (
-    facts.head === null ||
-    facts.inProgressOperations.length > 0 ||
-    facts.lastActivity.unknown ||
-    facts.lastActivity.iso === null
-  ) {
-    refused.push({ runId: run.runId, reason: 'busy' });
-    return;
-  }
+  return { facts, head: facts.head, lastActivityIso: facts.lastActivity.iso };
+}
 
-  // C2': the runner must prove the worktree idle before any approval is
-  // consumed or any removal runs; unprovable liveness is never idle.
+/**
+ * C2': the runner must prove the worktree idle before any approval is
+ * consumed or any removal runs; unprovable liveness is never idle.
+ */
+async function runnerIsIdle(params: ReapCandidateWorktreeParams): Promise<boolean> {
+  const { deps, run, latestAttempt, recordedHost, budget, refused } = params;
   const runnerForAttempt: unknown = deps.runnerForAttempt;
   const resolveRunner =
     typeof runnerForAttempt === 'object' &&
@@ -1216,26 +1404,37 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       : undefined;
   if (resolveRunner === undefined) {
     refused.push({ runId: run.runId, reason: 'not-configured' });
-    return;
+    return false;
   }
   const liveness = await worktreeRunnerLiveness(resolveRunner, latestAttempt, recordedHost, budget);
   if (liveness !== 'idle') {
     refused.push({ runId: run.runId, reason: liveness });
-    return;
+    return false;
   }
+  return true;
+}
 
-  // The archive rule: a merged run, or a stopped run idle for seven days, may
-  // be removed with its unpublished work archived under refs/archive/<runId>;
-  // work already on the default branch (or patch-equivalent to it) needs no
-  // ref; any other stopped run is kept. The ref is written and read back
-  // BEFORE any approval is consumed or any removal runs.
-  const activityMs = Date.parse(facts.lastActivity.iso);
-  const idleLongEnough = !facts.lastActivity.unknown && Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
+/**
+ * The archive rule: a merged run, or a stopped run idle for seven days, may
+ * be removed with its unpublished work archived under refs/archive/<runId>;
+ * work already on the default branch (or patch-equivalent to it) needs no
+ * ref; any other stopped run is kept. The ref is written and read back
+ * BEFORE any approval is consumed or any removal runs. A dry run only asks
+ * the port, read-only, what a real run would do. Returns the journal note
+ * ('' when no ref is written), or null when a refusal was reported.
+ */
+async function checkArchiveStep(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+  ready: ReadyWorktree,
+): Promise<string | null> {
+  const { run, workOrder, clone, recordedHost, dryRun, nowIso, budget, refused } = params;
+  const activityMs = Date.parse(ready.lastActivityIso);
+  const idleLongEnough = Number.isFinite(activityMs) && Date.parse(nowIso) - activityMs >= STOPPED_IDLE_MS;
   const mayArchive = workOrder.state === 'merged' || idleLongEnough;
-  let archiveNote = '';
   if (workspace.archiveWorktreeHead === undefined) {
     refused.push({ runId: run.runId, reason: 'not-configured' });
-    return;
+    return null;
   }
   let rawArchive: unknown;
   try {
@@ -1243,101 +1442,157 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       workspace.archiveWorktreeHead.call(workspace, {
         repositoryRoot: clone.path,
         runId: run.runId,
-        head: facts.head,
+        head: ready.head,
         defaultRef: 'refs/remotes/origin/main',
-        writeRef: mayArchive,
+        // A dry run is read-only: it never asks the port to write a ref.
+        writeRef: dryRun ? false : mayArchive,
         recordedHost,
       }),
       budget,
     );
   } catch {
     refused.push({ runId: run.runId, reason: 'archive-unknown' });
-    return;
+    return null;
   }
-  const archiveOutcome = readOutcomeOf(rawArchive);
-  if (archiveOutcome === 'archived') {
+  const verdict = archiveVerdict(readOutcomeOf(rawArchive), rawArchive, dryRun, mayArchive);
+  if (verdict.kind === 'refuse') {
+    refused.push({ runId: run.runId, reason: verdict.reason });
+    return null;
+  }
+  return verdict.note;
+}
+
+type ArchiveVerdict =
+  | { readonly kind: 'continue'; readonly note: string }
+  | { readonly kind: 'refuse'; readonly reason: string };
+
+/** Maps the archive port's answer to a continue or a refusal code. */
+function archiveVerdict(outcome: unknown, rawArchive: unknown, dryRun: boolean, mayArchive: boolean): ArchiveVerdict {
+  if (outcome === 'published' || outcome === 'patch-equivalent') {
+    return { kind: 'continue', note: '' };
+  }
+  if (outcome === 'unpublished') {
+    // A dry run of a run that may archive continues: a real run would archive and remove.
+    return dryRun && mayArchive
+      ? { kind: 'continue', note: '' }
+      : { kind: 'refuse', reason: 'unpublished-work-recent' };
+  }
+  if (outcome === 'archived' && !dryRun) {
     const writtenRef = readRefOf(rawArchive);
-    if (writtenRef === null) {
-      refused.push({ runId: run.runId, reason: 'archive-unknown' });
-      return;
-    }
-    archiveNote = `; archived ${writtenRef}`;
-  } else if (archiveOutcome === 'unpublished') {
-    refused.push({ runId: run.runId, reason: 'unpublished-work-recent' });
-    return;
-  } else if (archiveOutcome !== 'published' && archiveOutcome !== 'patch-equivalent') {
-    refused.push({ runId: run.runId, reason: archiveOutcome === 'refused' ? 'archive-refused' : 'archive-unknown' });
-    return;
+    return writtenRef === null
+      ? { kind: 'refuse', reason: 'archive-unknown' }
+      : { kind: 'continue', note: `; archived ${writtenRef}` };
   }
+  // A read-only call cannot have archived anything, so a dry run's `archived` is unknown.
+  return { kind: 'refuse', reason: outcome === 'refused' ? 'archive-refused' : 'archive-unknown' };
+}
 
-  // C2': where the sealed manifest lives, read from the attempt's record.
-  const coords = attemptManifestCoordinates(latestAttempt.artifacts);
-  let manifest: RemoveWorktreeManifestInput;
-  let approvalReference: string | undefined;
-  if (forceUnsealed) {
-    if (coords.kind === 'sealed') {
-      // A genuinely sealed worktree needs no owner approval: verify it first.
-      const check = deps.attemptArtifact?.checkArtifactManifestForRemoval;
-      if (check === undefined) {
-        refused.push({ runId: run.runId, reason: 'unknown' });
-        return;
-      }
-      let rawVerdict: unknown;
-      const request: VerifyArtifactManifestRequest = {
-        attemptId: latestAttempt.id,
-        worktreePath: latestAttempt.worktreePath,
-        manifestPath: coords.manifestPath,
-        expectedManifestSha256: coords.expectedManifestSha256,
-        recordedHost,
-      };
-      try {
-        rawVerdict = await withBudget(check.call(deps.attemptArtifact as object, request), budget);
-      } catch {
-        refused.push({ runId: run.runId, reason: 'unknown' });
-        return;
-      }
-      const verdictOutcome = readOutcomeOf(rawVerdict);
-      if (verdictOutcome === 'sealed') {
-        manifest = {
-          kind: 'sealed',
-          attemptId: latestAttempt.id,
-          manifestPath: coords.manifestPath,
-          expectedManifestSha256: coords.expectedManifestSha256,
-        };
-      } else if (verdictOutcome !== 'missing' && verdictOutcome !== 'mismatch') {
-        // An unreadable, unknown or unrecognised verdict is never a reason to ask for approval.
-        refused.push({ runId: run.runId, reason: 'unknown' });
-        return;
-      } else {
-        // Missing or mismatched: fall through to the unsealed authorization.
-        const unsealed = await authorizeUnsealedRemoval(params, priorEntries, facts.head);
-        if (unsealed.outcome === 'refused') {
-          refused.push({ runId: run.runId, reason: unsealed.reason });
-          return;
-        }
-        manifest = unsealed.manifest;
-        approvalReference = unsealed.approvalReference;
-      }
-    } else {
-      const unsealed = await authorizeUnsealedRemoval(params, priorEntries, facts.head);
-      if (unsealed.outcome === 'refused') {
-        refused.push({ runId: run.runId, reason: unsealed.reason });
-        return;
-      }
-      manifest = unsealed.manifest;
-      approvalReference = unsealed.approvalReference;
-    }
-  } else if (coords.kind === 'sealed') {
-    manifest = {
-      kind: 'sealed',
-      attemptId: latestAttempt.id,
-      manifestPath: coords.manifestPath,
-      expectedManifestSha256: coords.expectedManifestSha256,
-    };
-  } else {
-    manifest = { kind: 'uncollected' };
+/**
+ * A dry run never consumes an owner approval, so under `--force-unsealed` it
+ * accepts only a manifest verified `sealed` (a read). Reports the refusal and
+ * returns false otherwise.
+ */
+async function dryRunManifestAccepted(
+  params: ReapCandidateWorktreeParams,
+  coords: ReturnType<typeof attemptManifestCoordinates>,
+): Promise<boolean> {
+  const { run, forceUnsealed, refused } = params;
+  if (!forceUnsealed) {
+    return true;
   }
+  const verdict = coords.kind === 'sealed' ? await verifySealedManifest(params, coords) : 'unavailable';
+  if (verdict !== 'sealed') {
+    refused.push({ runId: run.runId, reason: 'unknown' });
+    return false;
+  }
+  return true;
+}
 
+/** The manifest check's verdict; `unavailable` when the check is missing, throws or answers something unreadable. */
+async function verifySealedManifest(
+  params: ReapCandidateWorktreeParams,
+  coords: { readonly manifestPath: string; readonly expectedManifestSha256: string },
+): Promise<'sealed' | 'missing' | 'mismatch' | 'unavailable'> {
+  const { deps, latestAttempt, recordedHost, budget } = params;
+  const check = deps.attemptArtifact?.checkArtifactManifestForRemoval;
+  if (check === undefined) {
+    return 'unavailable';
+  }
+  const request: VerifyArtifactManifestRequest = {
+    attemptId: latestAttempt.id,
+    worktreePath: latestAttempt.worktreePath,
+    manifestPath: coords.manifestPath,
+    expectedManifestSha256: coords.expectedManifestSha256,
+    recordedHost,
+  };
+  let rawVerdict: unknown;
+  try {
+    rawVerdict = await withBudget(check.call(deps.attemptArtifact as object, request), budget);
+  } catch {
+    return 'unavailable';
+  }
+  const outcome = readOutcomeOf(rawVerdict);
+  // An unreadable, unknown or unrecognised verdict is never a reason to ask for approval.
+  return outcome === 'sealed' || outcome === 'missing' || outcome === 'mismatch' ? outcome : 'unavailable';
+}
+
+/** Authorises an unsealed removal (consuming an owner approval); null when a refusal was reported. */
+async function authorizeUnsealed(
+  params: ReapCandidateWorktreeParams,
+  priorEntries: readonly ActionJournalEntryRecord[],
+  head: string,
+): Promise<RemovalManifestResolution | null> {
+  const unsealed = await authorizeUnsealedRemoval(params, priorEntries, head);
+  if (unsealed.outcome === 'refused') {
+    params.refused.push({ runId: params.run.runId, reason: unsealed.reason });
+    return null;
+  }
+  return { manifest: unsealed.manifest, approvalReference: unsealed.approvalReference };
+}
+
+/** The manifest input a real removal passes, or null when a refusal was reported. */
+async function resolveRemovalManifest(
+  params: ReapCandidateWorktreeParams,
+  coords: ReturnType<typeof attemptManifestCoordinates>,
+  priorEntries: readonly ActionJournalEntryRecord[],
+  head: string,
+): Promise<RemovalManifestResolution | null> {
+  const { latestAttempt, forceUnsealed, refused, run } = params;
+  if (coords.kind !== 'sealed') {
+    return forceUnsealed ? authorizeUnsealed(params, priorEntries, head) : { manifest: { kind: 'uncollected' } };
+  }
+  const sealed: RemoveWorktreeManifestInput = {
+    kind: 'sealed',
+    attemptId: latestAttempt.id,
+    manifestPath: coords.manifestPath,
+    expectedManifestSha256: coords.expectedManifestSha256,
+  };
+  if (!forceUnsealed) {
+    return { manifest: sealed };
+  }
+  // A genuinely sealed worktree needs no owner approval: verify it first.
+  const verdict = await verifySealedManifest(params, coords);
+  if (verdict === 'sealed') {
+    return { manifest: sealed };
+  }
+  if (verdict === 'unavailable') {
+    refused.push({ runId: run.runId, reason: 'unknown' });
+    return null;
+  }
+  // Missing or mismatched: fall through to the unsealed authorization.
+  return authorizeUnsealed(params, priorEntries, head);
+}
+
+/** Removes the worktree and journals it; a failed append never aborts the scan. */
+async function removeWorktreeAndRecord(
+  params: ReapCandidateWorktreeParams,
+  workspace: ConfiguredReapWorkspace,
+  ready: ReadyWorktree,
+  resolution: RemovalManifestResolution,
+  archiveNote: string,
+): Promise<void> {
+  const { deps, run, latestAttempt, clone, recordedHost, nowIso, budget, removed, refused, journalFailed, journalIndex } =
+    params;
   // The call keeps the workspace as its receiver: extracting the method
   // would lose `this`, and the adapter reads `this.options`.
   let rawResult: unknown;
@@ -1347,11 +1602,11 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
         repositoryRoot: clone.path,
         worktreeRoot: clone.worktreeRoot,
         worktreePath: latestAttempt.worktreePath,
-        expectedHead: facts.head,
+        expectedHead: ready.head,
         expectedBranch: branchForRun(run.runId),
-        expectedLastActivityIso: facts.lastActivity.iso,
+        expectedLastActivityIso: ready.lastActivityIso,
         recordedHost,
-        manifest,
+        manifest: resolution.manifest,
       }),
       budget,
     );
@@ -1370,7 +1625,8 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       nowIso,
       result.branchTip,
       budget,
-      approvalReference,
+      journalIndex,
+      resolution.approvalReference,
       archiveNote,
     );
     if (failureReason !== null) {
@@ -1592,7 +1848,7 @@ async function authorizeUnsealedRemoval(
   priorEntries: readonly ActionJournalEntryRecord[],
   expectedHeadSha: string,
 ): Promise<UnsealedAuthorizationOutcome> {
-  const { deps, run, latestAttempt, workOrder, clone, nowIso, budget } = params;
+  const { deps, run, latestAttempt, workOrder, clone, nowIso, budget, journalIndex } = params;
   const authorize = deps.actionAuthorization?.authorizeUnsealedWorktreeRemoval;
   if (authorize === undefined) {
     return { outcome: 'refused', reason: 'not-configured' };
@@ -1639,22 +1895,26 @@ async function authorizeUnsealedRemoval(
     }
   } else {
     try {
-      await withBudget(
-        deps.executionJournal.appendJournalEntry({
-          id: intentId,
-          attemptId: latestAttempt.id,
-          workOrderId: latestAttempt.workOrderId,
-          action: 'collect',
-          baseCommit: latestAttempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'intent-recorded',
-          sessionId: null,
-          detail:
-            `Authorizing unsealed worktree removal for attempt ${latestAttempt.id} ` +
-            `on branch ${branchForRun(run.runId)}; requestDigest=${requestDigest}`,
-        }),
-        budget,
-      );
+      const intentEntry: ActionJournalEntryRecord = {
+        id: intentId,
+        attemptId: latestAttempt.id,
+        workOrderId: latestAttempt.workOrderId,
+        action: 'collect',
+        baseCommit: latestAttempt.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'intent-recorded',
+        sessionId: null,
+        detail:
+          `Authorizing unsealed worktree removal for attempt ${latestAttempt.id} ` +
+          `on branch ${branchForRun(run.runId)}; requestDigest=${requestDigest}`,
+      };
+      try {
+        await withBudget(deps.executionJournal.appendJournalEntry(intentEntry), budget);
+      } catch (error) {
+        journalIndex.markStale(latestAttempt.id);
+        throw error;
+      }
+      journalIndex.recordAppended(intentEntry);
     } catch {
       return { outcome: 'refused', reason: 'unknown' };
     }
@@ -1718,6 +1978,7 @@ async function recordRemovalJournalEntry(
   nowIso: string,
   branchTip: string,
   budget: number,
+  journalIndex: SweepJournalIndex,
   approvalReference?: string,
   archiveNote = '',
 ): Promise<string | null> {
@@ -1727,10 +1988,7 @@ async function recordRemovalJournalEntry(
     (approvalReference !== undefined ? `; approvalRef=${approvalReference}` : '') +
     archiveNote;
   try {
-    const rawEntries: unknown = await withBudget(
-      deps.executionJournal.listJournalEntriesForAttempt(attempt.id),
-      budget,
-    );
+    const rawEntries: unknown = await journalIndex.entriesFor(attempt.id, deps.executionJournal, budget);
     const dense = readDenseArray(rawEntries, MAX_ATTEMPT_JOURNAL_ENTRIES);
     if (dense.kind !== 'ok') {
       throw new Error('journal entries unreadable');
@@ -1754,42 +2012,51 @@ async function recordRemovalJournalEntry(
     if (listed.some((entry) => entry['id'] === id)) {
       id = `${attempt.id}:collect:completed:${runId}`;
     }
-    await withBudget(
-      deps.executionJournal.appendJournalEntry({
-        id,
-        attemptId: attempt.id,
-        workOrderId: attempt.workOrderId,
-        action: 'collect',
-        baseCommit: attempt.baseCommit,
-        recordedAtIso: nowIso,
-        status: 'completed',
-        sessionId: null,
-        detail,
-      }),
-      budget,
-    );
+    const entry: ActionJournalEntryRecord = {
+      id,
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'collect',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'completed',
+      sessionId: null,
+      detail,
+    };
+    try {
+      await withBudget(deps.executionJournal.appendJournalEntry(entry), budget);
+    } catch (appendError) {
+      // A timed-out append may still have landed: read this attempt per attempt from now on.
+      journalIndex.markStale(attempt.id);
+      throw appendError;
+    }
+    journalIndex.recordAppended(entry);
     return null;
   } catch (error) {
     const reason = sanitizeJournalFailureReason(error);
     // Best-effort fallback: record the failed append as ambiguous evidence.
     try {
-      await withBudget(
-        deps.executionJournal.appendJournalEntry({
-          id: `${attempt.id}:collect:reap-journal-failed:${runId}:${nowIso}`,
-          attemptId: attempt.id,
-          workOrderId: attempt.workOrderId,
-          action: 'collect',
-          baseCommit: attempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'ambiguous',
-          sessionId: null,
-          detail:
-            `Removed the lane worktree for attempt ${attempt.id} ` +
-            `(branch ${branchForRun(runId)} kept at ${branchTip}); ` +
-            `journal append failed: ${reason}`,
-        }),
-        budget,
-      );
+      const fallback: ActionJournalEntryRecord = {
+        id: `${attempt.id}:collect:reap-journal-failed:${runId}:${nowIso}`,
+        attemptId: attempt.id,
+        workOrderId: attempt.workOrderId,
+        action: 'collect',
+        baseCommit: attempt.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'ambiguous',
+        sessionId: null,
+        detail:
+          `Removed the lane worktree for attempt ${attempt.id} ` +
+          `(branch ${branchForRun(runId)} kept at ${branchTip}); ` +
+          `journal append failed: ${reason}`,
+      };
+      try {
+        await withBudget(deps.executionJournal.appendJournalEntry(fallback), budget);
+      } catch (fallbackError) {
+        journalIndex.markStale(attempt.id);
+        throw fallbackError;
+      }
+      journalIndex.recordAppended(fallback);
     } catch {
       // Even the fallback append failed; the failure still surfaces via `journalFailed`.
     }

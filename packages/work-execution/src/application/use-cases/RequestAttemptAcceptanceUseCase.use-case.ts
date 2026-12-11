@@ -71,6 +71,7 @@ import {
   GATE_JOB_RECORD_APPEND_BUDGET_MS,
   type ExecutionJournalPort,
 } from '../ports/out/ExecutionJournalPort.out-port.js';
+import { gateProgressEntryFor } from './gate-progress.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 
@@ -1526,6 +1527,31 @@ export class RequestAttemptAcceptanceUseCase
             if (!(error instanceof DuplicateJournalEntryError)) {
               return await this.recordNotWritten(journal, attempt, candidateHeadSha, effectiveRun);
             }
+          }
+        }
+        // Best-effort progress marker for the status view; it never changes the verdict. It is stored
+        // `completed` (a terminal status, like a predicate result) so a pending intent never pins the
+        // attempt against compaction or extends the zombie reaper's young-intent grace.
+        const progress = gateProgressEntryFor({
+          prefix,
+          jobRefs: gateResult.jobs.map((job) => job.jobRef),
+          commandNames: expected.filter((p) => p.kind === 'command').map((p) => p.name),
+        });
+        if (progress !== null) {
+          try {
+            await journal.appendJournalEntry({
+              id: progress.id,
+              attemptId: id,
+              workOrderId: attempt.workOrderId,
+              action: 'accept',
+              baseCommit: attempt.baseCommit,
+              recordedAtIso: deps.now?.() ?? new Date().toISOString(),
+              sessionId: attempt.sessionId,
+              status: 'completed',
+              detail: progress.detail,
+            }, { lockTimeoutMs: 2_000 });
+          } catch {
+            // A duplicate, a timeout or any other failure leaves the pass pending.
           }
         }
         return { verdict: 'pending', reason: 'gate jobs are running for head ' + candidateHeadSha };

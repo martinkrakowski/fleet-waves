@@ -1536,6 +1536,7 @@ describe('RunMergePassUseCase run-owned entries', () => {
       } as never,
     );
     (made.deps.journal as unknown as { listForRun: unknown }).listForRun = listForRun;
+    (made.deps.journal as unknown as { listAll: unknown }).listAll = undefined;
     return { ...made, writer, notifier };
   }
 

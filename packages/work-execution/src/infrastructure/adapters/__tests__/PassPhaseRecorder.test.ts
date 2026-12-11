@@ -448,7 +448,8 @@ describe('PassMetrics', () => {
 
 describe('verb transport counters', () => {
   it('noteVerbCall, noteVerbFallback and noteShadowMismatch count in the active phase and are no-ops outside a pass', async () => {
-    expect(noteVerbCall()).toBeUndefined();
+    expect(typeof noteVerbCall()).toBe('function');
+    expect(() => noteVerbCall()()).not.toThrow();
     expect(noteVerbFallback()).toBeUndefined();
     expect(noteShadowMismatch()).toBeUndefined();
     const recorder = new PassPhaseRecorder(() => 0);
@@ -473,33 +474,96 @@ describe('verb transport counters', () => {
     expect(again.timing?.phases.every((p) => p.verbCalls === 0 && p.remoteCalls === 0)).toBe(true);
   });
 
+  it('noteVerbCall finisher records the duration once and leaves remoteCalls at zero', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        const finish = noteVerbCall();
+        clock.advance(30);
+        finish();
+        clock.advance(70);
+        finish();
+      });
+    });
+    const gatePoll = timing?.phases.find((p) => p.phase === 'gate-poll');
+    expect(gatePoll?.remoteCallMs).toEqual({ sumMs: 30, p50Ms: 30, maxMs: 30 });
+    expect(gatePoll?.verbCalls).toBe(1);
+    expect(gatePoll?.remoteCalls).toBe(0);
+  });
+
+  it('noteVerbCall counts the call but records no duration when the clock throws on the start read', async () => {
+    const clock = fakeClock();
+    let calls = 0;
+    const recorder = new PassPhaseRecorder(() => {
+      calls += 1;
+      if (calls === 3) {
+        throw new Error('clock');
+      }
+      return clock.now();
+    });
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        const finish = noteVerbCall();
+        expect(() => finish()).not.toThrow();
+      });
+    });
+    const gatePoll = timing?.phases.find((p) => p.phase === 'gate-poll');
+    expect(gatePoll?.verbCalls).toBe(1);
+    expect('remoteCallMs' in (gatePoll ?? {})).toBe(false);
+  });
+
+  it('noteVerbCall records nothing when the clock throws on the finish read', async () => {
+    const clock = fakeClock();
+    let calls = 0;
+    const recorder = new PassPhaseRecorder(() => {
+      calls += 1;
+      if (calls === 4) {
+        throw new Error('clock');
+      }
+      return clock.now();
+    });
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('gate-poll', async () => {
+        const finish = noteVerbCall();
+        expect(() => finish()).not.toThrow();
+      });
+    });
+    const gatePoll = timing?.phases.find((p) => p.phase === 'gate-poll');
+    expect(gatePoll?.verbCalls).toBe(1);
+    expect('remoteCallMs' in (gatePoll ?? {})).toBe(false);
+  });
+
   it('noteVerbCall, noteVerbFallback and noteShadowMismatch never throw or alter a phase error', async () => {
     const recorder = new PassPhaseRecorder(() => 0);
     const spy = vi.spyOn(AsyncLocalStorage.prototype, 'getStore');
     const failure = new Error('phase failed');
     let counted: ReturnType<typeof recorder.timing> = null;
-    await expect(
-      recorder.measure(async () => {
-        await recorder.inPhase('collect', async () => {
-          spy.mockImplementationOnce(() => {
-            throw new Error('als');
+    try {
+      await expect(
+        recorder.measure(async () => {
+          await recorder.inPhase('collect', async () => {
+            spy.mockImplementationOnce(() => {
+              throw new Error('als');
+            });
+            expect(() => noteVerbCall()).not.toThrow();
+            spy.mockImplementationOnce(() => {
+              throw new Error('als');
+            });
+            expect(() => noteVerbFallback()).not.toThrow();
+            spy.mockImplementationOnce(() => {
+              throw new Error('als');
+            });
+            expect(() => noteShadowMismatch()).not.toThrow();
+            noteVerbCall();
+            counted = recorder.timing();
+            throw failure;
           });
-          expect(() => noteVerbCall()).not.toThrow();
-          spy.mockImplementationOnce(() => {
-            throw new Error('als');
-          });
-          expect(() => noteVerbFallback()).not.toThrow();
-          spy.mockImplementationOnce(() => {
-            throw new Error('als');
-          });
-          expect(() => noteShadowMismatch()).not.toThrow();
-          noteVerbCall();
-          counted = recorder.timing();
-          throw failure;
-        });
-      }),
-    ).rejects.toBe(failure);
-    spy.mockRestore();
+        }),
+      ).rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
     const collect = (counted as ReturnType<typeof recorder.timing>)?.phases.find((p) => p.phase === 'collect');
     expect(collect).toMatchObject({ verbCalls: 1, verbFallbacks: 0, shadowMismatches: 0 });
   });
