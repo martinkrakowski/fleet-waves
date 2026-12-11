@@ -83,7 +83,7 @@ function dataValue(descriptor: PropertyDescriptor | undefined): { readonly value
  * traps. A version key, when named, is judged before any other refusal so a
  * later protocol revision with new keys reports `unsupported-version`.
  */
-function readShape(
+export function readShape(
   input: unknown,
   allowed: readonly string[],
   versionKey?: string,
@@ -112,7 +112,7 @@ function readShape(
 }
 
 /** A nested object that is not a plain object is a wrong-typed field, not a wrong frame. */
-function asNestedFailure(code: DecodeErrorCode): DecodeErrorCode {
+export function asNestedFailure(code: DecodeErrorCode): DecodeErrorCode {
   return code === 'not-an-object' ? 'invalid-field' : code;
 }
 
@@ -215,7 +215,7 @@ function snapshotOpaque(root: object): JsonObject {
   return rootCopy as JsonObject;
 }
 
-function decodeOpaque(value: unknown): DecodeResult<JsonObject> {
+export function decodeOpaque(value: unknown): DecodeResult<JsonObject> {
   if (!isPlainObject(value)) return fail('invalid-field');
   const code = checkOpaque(value);
   return code === undefined ? succeed(snapshotOpaque(value)) : fail(code);
