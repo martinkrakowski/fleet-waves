@@ -67,6 +67,8 @@ const RUNTIME_ONLY = new Set([
   "HTTPS_PROXY",
   "LD_PRELOAD",
   "NODE_OPTIONS",
+  // Canary the hostd job-loop test sets on process.env and deletes again, to prove the credential never reaches a child; no build or test output depends on it.
+  "FLEET_TEST_CANARY",
   // Set per gh call by the merge path, and read back only by tests; never a build input.
   "GH_CONFIG_DIR",
   // Fleet installation and routing, read by the CLI/API composition roots at runtime.
