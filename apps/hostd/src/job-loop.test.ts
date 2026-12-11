@@ -638,4 +638,54 @@ describe('runJobLoop outcome artifact', () => {
     await s.loop;
     expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: PROBE_RESULT }]);
   });
+
+  it('a send that throws on an outcome chunk ends the job as transport-failed', async () => {
+    const data = 'x'.repeat(MAX_ARTIFACT_CHUNK_BYTES + 100);
+    const s = setup(async () => ({ ok: true, result: { data } }));
+    const transport = s.h.transport as { send: (frame: Record<string, unknown>) => void };
+    const original = transport.send;
+    transport.send = (frame) => {
+      if (frame['type'] === 'artifact') throw new Error('queue-full');
+      original(frame);
+    };
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'transport-failed' }]);
+  });
+
+  it('a lease cancelled before its job frame sends one typed outcome.json', async () => {
+    const s = setup(handlerExecutor(probeMap([])));
+    s.h.push(grant(s.c.now()));
+    await flush();
+    s.h.push(cancel('operator'));
+    await flush();
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'cancelled' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'cancelled' }]);
+  });
+
+  it('an executor abandoned after its lease ended cannot start a new child', async () => {
+    let release: () => void = () => undefined;
+    let late: Promise<{ ok: boolean }> | undefined;
+    const executor: JobExecutor = async (_job, ctx) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      late = ctx.group.run('sh', ['-c', 'exit 0'], { cwd: '/', timeoutMs: 5_000, maxOutputBytes: 64 });
+      return { ok: true, result: {} };
+    };
+    const s = setup(executor);
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await flush();
+    s.h.push(cancel('operator'));
+    await flush();
+    await s.c.advance(200);
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    release();
+    await waitUntil(() => late !== undefined);
+    expect((await late)?.ok).toBe(false);
+    s.h.end();
+    await s.loop;
+  });
 });

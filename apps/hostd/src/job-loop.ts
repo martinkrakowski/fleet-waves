@@ -189,6 +189,8 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     lease.controller.abort();
     lease.wake();
     if (!lease.started) {
+      // No job frame arrived, but the grant names the job: still report one typed outcome.
+      if (reason !== 'transport-failed') sendOutcome(lease, reason);
       release(lease);
       record({ jobId: lease.jobId, epoch: lease.epoch, end: reason });
     }
@@ -266,6 +268,10 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
 
   const guarded = (lease: Lease): ProcessGroup => ({
     run: async (file, args, runOptions) => {
+      if (lease.closed || lease.reason !== undefined) {
+        lease.degraded = true;
+        return { ok: false, exitCode: null, signal: null, timedOut: false, truncated: false };
+      }
       const result = await group.run(file, args, runOptions);
       if (!result.ok) lease.degraded = true;
       return result;
@@ -329,8 +335,12 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
 
   const complete = (lease: Lease, end: JobEndCode): void => {
     killGroup(lease);
-    const final = lease.reason ?? end;
-    if (final !== 'transport-failed') sendOutcome(lease, final);
+    let final = lease.reason ?? end;
+    if (final !== 'transport-failed') {
+      sendOutcome(lease, final);
+      // A failed send ends the lease as transport-failed; the record must say so.
+      final = lease.reason ?? end;
+    }
     release(lease);
     record({ jobId: lease.jobId, epoch: lease.epoch, end: final });
   };
