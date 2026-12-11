@@ -5,6 +5,7 @@
  * never a pass; only a well-formed hello with a different protocol is `fail`.
  */
 
+import { Buffer } from 'node:buffer';
 import { types } from 'node:util';
 
 import { isSafeSshHost } from '@fleet/installation';
@@ -20,6 +21,7 @@ export const HOSTD_HELLO_NAME = 'fleet-hostd';
 const DEFAULT_HOSTD_TIMEOUT_MS = 10_000;
 const SSH_CONNECT_TIMEOUT_S = 10;
 const MAX_HELLO_LINE_CHARS = 4096;
+const MAX_HELLO_STDOUT_BYTES = 65_536;
 const MAX_AGENT_CHARS = 100;
 
 /** The remote script is constant: stdin is closed so the agent sees end of input after its hello. */
@@ -127,6 +129,9 @@ function isUsableExecutor(executor: unknown): executor is DoctorCommandExecutor 
 
 function readHelloFrame(stdout: string): HostdProbeResult {
   const unknown = (reason: string): HostdProbeResult => ({ outcome: 'unknown', reason });
+  if (stdout.length > MAX_HELLO_STDOUT_BYTES || Buffer.byteLength(stdout, 'utf8') > MAX_HELLO_STDOUT_BYTES) {
+    return unknown('the host agent output is too large');
+  }
   const firstLine = stdout.split('\n').find((line) => line.trim() !== '');
   if (firstLine === undefined) {
     return unknown('the host agent printed no hello frame');
@@ -151,12 +156,6 @@ function readHelloFrame(stdout: string): HostdProbeResult {
   if (typeof protocol !== 'number' || !Number.isFinite(protocol)) {
     return unknown('the host agent hello frame carries no protocol number');
   }
-  if (protocol !== HOSTD_PROTOCOL_VERSION) {
-    return {
-      outcome: 'fail',
-      reason: `hostd protocol mismatch: expected ${HOSTD_PROTOCOL_VERSION}, got ${protocol}`,
-    };
-  }
   const agent = fields['agent'];
   if (
     typeof agent !== 'string' ||
@@ -166,6 +165,12 @@ function readHelloFrame(stdout: string): HostdProbeResult {
     /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(agent)
   ) {
     return unknown('the host agent hello frame carries no usable agent version');
+  }
+  if (protocol !== HOSTD_PROTOCOL_VERSION) {
+    return {
+      outcome: 'fail',
+      reason: `hostd protocol mismatch: expected ${HOSTD_PROTOCOL_VERSION}, got ${protocol}`,
+    };
   }
   return {
     outcome: 'pass',
