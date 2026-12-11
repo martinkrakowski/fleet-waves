@@ -45,7 +45,7 @@ export function hostdEnabled(hostd: HostdHostSpec | undefined): hostd is HostdHo
 /** The ssh executor for `host`, wrapped in the host agent executor when the setting asks. */
 export function sshOrHostdExecutor(host: string, hostd: HostdHostSpec | undefined): CommandExecutorPort {
   return hostdEnabled(hostd)
-    ? new HostdExecutor({ host, ...(hostd.sshAlias?.trim() ? { sessionHost: hostd.sshAlias.trim() } : {}) })
+    ? new HostdExecutor({ host, mode: hostd.mode === 'on' ? 'on' : 'shadow', ...(hostd.sshAlias?.trim() ? { sessionHost: hostd.sshAlias.trim() } : {}) })
     : new SshExecutor({ host });
 }
 

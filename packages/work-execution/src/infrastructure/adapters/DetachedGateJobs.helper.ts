@@ -46,6 +46,9 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
+import { listGateJobsOverVerb, pollGateJobOverVerb, type GatePollVerbOutcome } from './GateJobVerb.helper.js';
+import { hostVerbsOf } from './HostVerbs.helper.js';
+import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import type {
   CommandExecutorPort,
   CommandRunResult,
@@ -396,6 +399,8 @@ export interface DetachedGateJobsOptions {
   readonly root?: string;
   /** The ptrace-scope file the wrapper requires to read 1 or more; default the kernel's Yama file. */
   readonly ptraceScopeFile?: string;
+  /** The clock for the overdue check of a verb answer; default `Date.now`. */
+  readonly nowMs?: () => number;
 }
 
 export interface DetachedPollRequest {
@@ -584,6 +589,47 @@ export function gateResultMacValid(key: string, jobRef: string, code: number, en
   return timingSafeEqual(expected, Buffer.from(mac, 'hex'));
 }
 
+function sameListing(a: GateJobListResult, b: GateJobListResult): boolean {
+  if (!a.ok || !b.ok) return a.ok === b.ok;
+  if (a.jobs.length !== b.jobs.length) return false;
+  const byRef = (x: GateJobListing, y: GateJobListing): number => (x.jobRef < y.jobRef ? -1 : x.jobRef > y.jobRef ? 1 : 0);
+  const left = [...a.jobs].sort(byRef);
+  const right = [...b.jobs].sort(byRef);
+  return left.every((job, i) => {
+    const other = right[i] as GateJobListing;
+    return (
+      job.jobRef === other.jobRef &&
+      job.state === other.state &&
+      job.startedAtSec === other.startedAtSec &&
+      job.deadlineSec === other.deadlineSec &&
+      job.runId === other.runId
+    );
+  });
+}
+
+/** The coarse outcome of an ssh poll, for the shadow comparison. */
+function sshPollClass(result: DetachedPollResult): string {
+  if (result.state !== 'done') return result.state;
+  const error = result.run.error ?? '';
+  if (error.includes('exceeded its deadline')) return 'TIMEOUT';
+  if (error.includes('without an exit code')) return 'DIED';
+  if (error.includes('record is gone')) return 'LOST';
+  if (result.run.exitCode !== null || error.includes('not authenticated') || result.run.errorCode === 'max-buffer') {
+    return 'FINISHED';
+  }
+  return 'other';
+}
+
+/** The same classes, from a verb answer. */
+function verbPollClass(outcome: GatePollVerbOutcome): string {
+  if (outcome.kind !== 'ok') return `verb-${outcome.kind}`;
+  const { state } = outcome.result;
+  if (state === 'RUNNING') return 'running';
+  if (state === 'ERROR') return 'unreachable';
+  if (state === 'EXISTS' || state === 'NOTOOLS') return 'other';
+  return state;
+}
+
 export class DetachedGateJobs {
   constructor(
     private readonly executor: CommandExecutorPort,
@@ -612,6 +658,33 @@ export class DetachedGateJobs {
       if (hashes !== undefined && (hashes.length > LIST_MAX_JOBS || !hashes.every((hash) => /^[0-9a-f]{24}$/.test(hash)))) {
         return { ok: false };
       }
+      const verbs = this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
+      if (verbs === undefined) return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
+      const prefixes = hashes ?? [];
+      if (verbs.mode === 'on') {
+        const outcome = await listGateJobsOverVerb(verbs, prefixes);
+        if (outcome.kind === 'ok') return { ok: true, jobs: outcome.jobs };
+        if (outcome.kind === 'refusal') return { ok: false };
+        noteVerbFallback();
+        return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
+      }
+      const viaSsh = await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
+      const outcome = await listGateJobsOverVerb(verbs, prefixes);
+      if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
+        noteShadowMismatch();
+      }
+      return viaSsh;
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  private async listOverSsh(
+    hashes: readonly string[] | undefined,
+    timeoutMs: number,
+    maxBufferBytes: number,
+  ): Promise<GateJobListResult> {
+    try {
       const result = await this.executor.run(['sh', '-c', LIST_SCRIPT, 'fleet-gate-list', this.options.root ?? '', ...(hashes ?? [])], {
         timeoutMs,
         maxBufferBytes,
@@ -765,6 +838,58 @@ export class DetachedGateJobs {
     if (!isValidJobRef(request.jobRef)) {
       return { state: 'done', run: failedRun('invalid gate job reference', 'spawn-error'), elapsedMs: 0 };
     }
+    const verbs = request.mode === 'read' && this.options.root === undefined ? hostVerbsOf(this.executor) : undefined;
+    if (verbs === undefined) return this.pollOverSsh(request);
+    try {
+      const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
+      if (verbs.mode === 'on') return await this.answerPollFromVerb(request, outcome);
+      const viaSsh = await this.pollOverSsh(request);
+      if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
+      return viaSsh;
+    } catch {
+      return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
+    }
+  }
+
+  private async answerPollFromVerb(request: DetachedPollRequest, outcome: GatePollVerbOutcome): Promise<DetachedPollResult> {
+    if (outcome.kind === 'transport') {
+      noteVerbFallback();
+      return this.pollOverSsh(request);
+    }
+    if (outcome.kind === 'refusal') {
+      // `internal` is a job the agent cannot read (for example a ptrace-refused job); ssh answers that at once.
+      if (outcome.code === 'internal') return this.pollOverSsh(request);
+      return { state: 'unreachable', run: failedRun(`gate job poll refused by host agent: ${outcome.code}`, 'spawn-error') };
+    }
+    const { state, start, deadline, code, ended, mac } = outcome.result;
+    // An overdue job is handed to ssh, which kills it and writes `timed-out`; the agent only reads.
+    if (state === 'TIMEOUT') return this.pollOverSsh(request);
+    if (state === 'LOST') {
+      return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };
+    }
+    if (state === 'ERROR' || state === 'EXISTS' || state === 'NOTOOLS' || start === null || deadline === null) {
+      return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
+    }
+    if (state === 'RUNNING') {
+      const nowMs = this.options.nowMs ?? Date.now;
+      if (deadline * 1000 <= nowMs()) return this.pollOverSsh(request);
+      return { state: 'running', startedAtMs: start * 1000, deadlineMs: deadline * 1000 };
+    }
+    if (state === 'FINISHED' && (code === null || ended === null)) {
+      return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
+    }
+    return this.finishPoll(request, {
+      kind: state,
+      startedAtMs: start * 1000,
+      deadlineMs: deadline * 1000,
+      exitCode: code,
+      endedSeconds: ended ?? 0,
+      mac: mac ?? '',
+      elapsedMs: state === 'FINISHED' ? Math.max(0, (ended ?? 0) - start) * 1000 : Math.max(0, deadline - start) * 1000,
+    });
+  }
+
+  private async pollOverSsh(request: DetachedPollRequest): Promise<DetachedPollResult> {
     const seconds = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let status: CommandRunResult;
     try {
@@ -808,6 +933,11 @@ export class DetachedGateJobs {
     if (parsed.kind === 'NOTOOLS') {
       return { state: 'done', run: failedRun('gate host lacks timeout or python3; no job started', 'spawn-error'), elapsedMs: 0 };
     }
+    return this.finishPoll(request, parsed);
+  }
+
+  /** The terminal states, with the output tails read over ssh and the MAC checked. */
+  private async finishPoll(request: DetachedPollRequest, parsed: ParsedStatus): Promise<DetachedPollResult> {
     const tails = await this.readTails(request);
     if (parsed.kind === 'TIMEOUT') {
       return {
