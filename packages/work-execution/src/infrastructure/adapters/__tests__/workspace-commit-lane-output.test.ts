@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
+
 import {
   WorkspaceAdapter,
   editOnlyCommitMessage,
@@ -21,6 +23,19 @@ const BRANCH = 'refs/heads/lane-example';
 const COMMIT_CONFIG = [
   '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'core.fsmonitor=false',
 ];
+
+/** The git arguments after `git -C <path>` and the whole run of `-c key=value` pairs. */
+function afterPins(argv: readonly string[]): readonly string[] {
+  let index = argv.indexOf('git') + 3;
+  while (argv[index] === '-c') index += 2;
+  return argv.slice(index);
+}
+
+function subcommandOf(argv: readonly string[]): string | undefined {
+  return afterPins(argv)[0];
+}
+
+const CONFIG_READ_KEY = 'config -z --local --includes --name-only --list';
 
 const DEFAULT_ATTEMPT = 'attempt-example-1';
 const DEFAULT_MODEL = 'gemini-example-high';
@@ -45,14 +60,7 @@ function scripted(answers: Record<string, CommandRunResult>) {
   const executor: CommandExecutorPort = {
     async run(argv) {
       (recorded as string[][]).push([...argv]);
-      const args = argv.slice(3); // drop `git -C <worktree>`; the -c block follows
-      let rest: readonly string[];
-      if (args[0] === '-c') {
-        const configEnd = args.findIndex((a) => a !== '-c' && !a.includes('='));
-        rest = args.slice(configEnd);
-      } else {
-        rest = args;
-      }
+      const rest = afterPins(argv);
       const key = rest.join(' ');
       return answers[key] ?? answers[rest[0]] ?? { exitCode: 1, signal: null, stdout: '', stderr: 'missing' };
     },
@@ -61,6 +69,7 @@ function scripted(answers: Record<string, CommandRunResult>) {
 }
 
 const happyAnswers: Record<string, CommandRunResult> = {
+  [CONFIG_READ_KEY]: { exitCode: 0, signal: null, stdout: '', stderr: '' },
   'rev-parse --verify HEAD^{commit}': { exitCode: 0, signal: null, stdout: HEAD_A + '\n', stderr: '' },
   'symbolic-ref -q HEAD': { exitCode: 0, signal: null, stdout: BRANCH + '\n', stderr: '' },
   'add -A -- .': { exitCode: 0, signal: null, stdout: '', stderr: '' },
@@ -96,21 +105,28 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
       headCommit: NEW,
       branchRef: BRANCH,
     });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).toEqual([
-      'rev-parse', 'symbolic-ref', 'rev-parse', 'rev-parse', 'rev-parse', 'add', 'write-tree', 'rev-parse', 'diff-tree', 'commit-tree', 'update-ref',
+      'config', 'rev-parse', 'symbolic-ref', 'rev-parse', 'rev-parse', 'rev-parse', 'add', 'write-tree', 'rev-parse', 'diff-tree', 'commit-tree', 'update-ref',
     ]);
     for (const argv of recorded) {
-      expect(argv.slice(0, 3 + COMMIT_CONFIG.length)).toEqual(['git', '-C', WORKTREE, ...COMMIT_CONFIG]);
+      expect(argv.slice(0, 1 + CLONE_LOCAL_GIT_ENV_VARS.length + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
+        'env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS,
+      ]);
+      if (subcommandOf(argv) !== 'config') {
+        expect(argv.slice(argv.indexOf(WORKTREE) + 1 + CLONE_GIT_CONFIG_PINS.length)).toEqual(
+          expect.arrayContaining([...COMMIT_CONFIG]),
+        );
+      }
     }
-    const commitTree = recorded.find((argv) => argv[3 + COMMIT_CONFIG.length] === 'commit-tree')!;
+    const commitTree = recorded.find((argv) => subcommandOf(argv) === 'commit-tree')!;
     expect(commitTree).toContain('-p');
     expect(commitTree[commitTree.indexOf('-p') + 1]).toBe(HEAD_A);
     expect(commitTree).toContain('--no-gpg-sign');
     expect(commitTree[commitTree.indexOf('-m') + 1]).toBe(
       editOnlyCommitMessage(DEFAULT_ATTEMPT, DEFAULT_MODEL),
     );
-    const updateRef = recorded.find((argv) => argv[3 + COMMIT_CONFIG.length] === 'update-ref')!;
+    const updateRef = recorded.find((argv) => subcommandOf(argv) === 'update-ref')!;
     expect(updateRef.slice(-3)).toEqual([BRANCH, NEW, HEAD_A]);
   });
 
@@ -123,7 +139,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'nothing-to-commit' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
   });
@@ -139,7 +155,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'refused', reason: 'outside-allowed-paths' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
   });
@@ -166,7 +182,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const refuseResult = await new WorkspaceAdapter({ executor: refuse.executor })
       .commitLaneOutput!({ ...defaultRequest, allowedPathPrefixes: ['packages/example'] });
     expect(refuseResult).toEqual({ outcome: 'refused', reason: 'outside-allowed-paths' });
-    const subcommands = refuse.recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = refuse.recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
   });
@@ -208,7 +224,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'refused', reason: 'head-moved' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('add');
   });
 
@@ -230,7 +246,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'already-committed', headCommit: NEW, branchRef: BRANCH });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
   });
@@ -251,7 +267,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'refused', reason: 'head-moved' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('add');
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
@@ -275,7 +291,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'refused', reason: 'head-moved' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
   });
@@ -289,7 +305,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!(defaultRequest);
     expect(result).toEqual({ outcome: 'refused', reason: 'detached-head' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('add');
   });
 
@@ -348,6 +364,52 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     expect(recorded).toEqual([]);
   });
 
+  it('refuses before staging or committing when the worktree configuration is untrusted', async () => {
+    const { executor, recorded } = scripted({
+      ...happyAnswers,
+      [CONFIG_READ_KEY]: { exitCode: 0, signal: null, stdout: 'core.fsmonitor\0', stderr: '' },
+    });
+    const adapter = new WorkspaceAdapter({ executor });
+    const result = await adapter.commitLaneOutput!(defaultRequest);
+    expect(result).toEqual({ outcome: 'error', reason: 'worktree configuration is untrusted' });
+    expect(recorded.map((argv) => subcommandOf(argv))).toEqual(['config']);
+  });
+
+  it('reports an unreadable worktree configuration when the read fails or throws', async () => {
+    const failed = scripted({
+      ...happyAnswers,
+      [CONFIG_READ_KEY]: { exitCode: 128, signal: null, stdout: '', stderr: 'x' },
+    });
+    expect(await new WorkspaceAdapter({ executor: failed.executor }).commitLaneOutput!(defaultRequest)).toEqual({
+      outcome: 'error',
+      reason: 'worktree configuration could not be read',
+    });
+    expect(failed.recorded.map((argv) => subcommandOf(argv))).toEqual(['config']);
+    const throwing: CommandExecutorPort = {
+      async run() {
+        throw new Error('boom');
+      },
+    };
+    expect(await new WorkspaceAdapter({ executor: throwing }).commitLaneOutput!(defaultRequest)).toEqual({
+      outcome: 'error',
+      reason: 'worktree configuration could not be read',
+    });
+  });
+
+  it('runs every commit-path git call with the pinned environment and configuration', async () => {
+    const { executor, recorded } = scripted(happyAnswers);
+    await new WorkspaceAdapter({ executor }).commitLaneOutput!(defaultRequest);
+    expect(recorded.length).toBeGreaterThan(1);
+    for (const argv of recorded) {
+      expect(argv[0]).toBe('env');
+      expect(argv).toEqual(expect.arrayContaining([...CLONE_LOCAL_GIT_ENV_VARS]));
+      const at = argv.indexOf('git');
+      expect(argv.slice(at, at + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
+        'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS,
+      ]);
+    }
+  });
+
   it('runs every command on the recorded host executor and none on the default one', async () => {
     const recordedHost: AttemptRunnerRecord = {
       hostName: 'lane-example',
@@ -360,7 +422,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     });
     const result = await adapter.commitLaneOutput!({ ...defaultRequest, recordedHost });
     expect(result).toEqual({ outcome: 'committed', headCommit: NEW, branchRef: BRANCH });
-    expect(recordedScript.recorded.length).toBe(11);
+    expect(recordedScript.recorded.length).toBe(12);
     expect(defaultScript.recorded).toEqual([]);
   });
 
@@ -403,7 +465,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const { executor, recorded } = scripted(answers);
     const adapter = new WorkspaceAdapter({ executor });
     expect(await adapter.commitLaneOutput!(defaultRequest)).toEqual({ outcome: 'refused', reason: 'outside-allowed-paths' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
   });
 
@@ -421,7 +483,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const { executor, recorded } = scripted(answers);
     const adapter = new WorkspaceAdapter({ executor });
     expect(await adapter.commitLaneOutput!(defaultRequest)).toEqual({ outcome: 'refused', reason: 'outside-allowed-paths' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).not.toContain('commit-tree');
   });
 
@@ -448,7 +510,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
       const { executor, recorded } = scripted(answers);
       const adapter = new WorkspaceAdapter({ executor });
       expect(await adapter.commitLaneOutput!(defaultRequest)).toEqual({ outcome: 'refused', reason: 'merge-state-present' });
-      const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+      const subcommands = recorded.map((argv) => subcommandOf(argv));
       expect(subcommands).not.toContain('add');
       expect(subcommands).not.toContain('commit-tree');
     },
@@ -459,7 +521,7 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
     const adapter = new WorkspaceAdapter({ executor });
     const result = await adapter.commitLaneOutput!({ ...defaultRequest, verifyStagedContent: async () => 'findings' });
     expect(result).toEqual({ outcome: 'refused', reason: 'staged-content-findings' });
-    const subcommands = recorded.map((argv) => argv[3 + COMMIT_CONFIG.length]);
+    const subcommands = recorded.map((argv) => subcommandOf(argv));
     expect(subcommands).toContain('add');
     expect(subcommands).not.toContain('commit-tree');
     expect(subcommands).not.toContain('update-ref');
@@ -476,6 +538,6 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
       },
     });
     expect(result.outcome).toBe('error');
-    expect(recorded.map((argv) => argv[3 + COMMIT_CONFIG.length])).not.toContain('commit-tree');
+    expect(recorded.map((argv) => subcommandOf(argv))).not.toContain('commit-tree');
   });
 });

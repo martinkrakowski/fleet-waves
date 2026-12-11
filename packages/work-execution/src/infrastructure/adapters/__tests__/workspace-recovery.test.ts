@@ -21,6 +21,7 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -70,7 +71,7 @@ class RecordingExecutor implements CommandExecutorPort {
 }
 
 function gitCommands(recording: RecordingExecutor): string[][] {
-  return recording.commands.filter((argv) => argv[0] === 'git');
+  return recording.commands.filter((argv) => argv[0] === 'git' || (argv[0] === 'env' && argv.includes('git')));
 }
 
 describe('WorkspaceAdapter GB3 recovery', () => {
@@ -98,6 +99,31 @@ describe('WorkspaceAdapter GB3 recovery', () => {
     expect((await git(repoPath, ['rev-parse', 'HEAD'])).trim()).toBe(head);
     const status = await git(repoPath, ['status', '--porcelain', '--untracked-files=all']);
     expect(status.trim()).toBe('?? scratch.txt');
+  });
+
+  it('every git call of a dirty preserve and reset is pinned, including the temporary-index calls', { timeout: 20000 }, async () => {
+    const repoPath = await createGitRepo();
+    const patchesDir = await makeTempDir('fleet-patches-');
+    const patchPath = path.join(patchesDir, 'pinned.patch');
+    await fs.writeFile(path.join(repoPath, 'README.md'), '# changed\n', 'utf8');
+    await fs.writeFile(path.join(repoPath, 'scratch.txt'), 'scratch\n', 'utf8');
+    const recording = new RecordingExecutor(new LocalExecutor());
+    const adapter = new WorkspaceAdapter({ executor: recording });
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: repoPath, patchPath })).outcome).toBe('preserved');
+    expect((await adapter.resetWorktreeToHead({ worktreePath: repoPath })).outcome).toBe('reset');
+    const calls = gitCommands(recording);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.some((argv) => argv.some((word) => word.startsWith('GIT_INDEX_FILE=')))).toBe(true);
+    for (const argv of calls) {
+      expect(argv[0]).toBe('env');
+      for (const variable of CLONE_LOCAL_GIT_ENV_VARS) {
+        expect(argv).toContain(variable);
+      }
+      const at = argv.indexOf('git');
+      expect(argv.slice(at, at + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
+        'git', '-C', repoPath, ...CLONE_GIT_CONFIG_PINS,
+      ]);
+    }
   });
 
   it('preserve refuses a clean worktree with nothing-to-preserve and writes nothing', { timeout: 20000 }, async () => {

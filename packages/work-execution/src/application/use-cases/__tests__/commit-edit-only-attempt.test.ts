@@ -21,6 +21,10 @@ import type {
 } from '../../ports/out/WorkspacePort.out-port.js';
 import type { CommandExecutorPort } from '../../ports/out/CommandExecutorPort.out-port.js';
 import { WorkspaceAdapter } from '../../../infrastructure/adapters/WorkspaceAdapter.adapter.js';
+import {
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+} from '../../../infrastructure/adapters/GitClonePinning.helper.js';
 import type {
   LaneDiffCheckPort,
   LaneDiffCheckRequest,
@@ -818,7 +822,22 @@ describe('WorkspaceAdapter.removeUntrackedFiles (SN1)', () => {
     readonly timeoutMs: number;
   }
 
-  function fakeExecutor(result: { exitCode: number | null; error?: unknown }): {
+  interface ConfigAnswer {
+    readonly exitCode: number | null;
+    readonly stdout: string;
+    readonly throws?: boolean;
+  }
+
+  const CONFIG_READ = ['config', '-z', '--local', '--includes', '--name-only', '--list'];
+
+  function isConfigRead(argv: readonly string[]): boolean {
+    return CONFIG_READ.every((word, index) => argv[argv.length - CONFIG_READ.length + index] === word);
+  }
+
+  function fakeExecutor(
+    result: { exitCode: number | null; error?: unknown },
+    config: ConfigAnswer = { exitCode: 0, stdout: '' },
+  ): {
     readonly runs: RecordedRun[];
     readonly port: CommandExecutorPort;
   } {
@@ -826,6 +845,10 @@ describe('WorkspaceAdapter.removeUntrackedFiles (SN1)', () => {
     const port: CommandExecutorPort = {
       async run(argv: readonly string[], options: { timeoutMs: number }) {
         runs.push({ argv, timeoutMs: options.timeoutMs });
+        if (isConfigRead(argv)) {
+          if (config.throws === true) throw new Error('boom');
+          return { exitCode: config.exitCode, stdout: config.stdout, stderr: '' };
+        }
         return { exitCode: result.exitCode, stdout: '', stderr: '', error: result.error };
       },
     } as unknown as CommandExecutorPort;
@@ -839,13 +862,40 @@ describe('WorkspaceAdapter.removeUntrackedFiles (SN1)', () => {
     const adapter = new WorkspaceAdapter({ executor: port, executorForRecordedHost: () => ({ ok: true, executor: port }) });
     const result = await adapter.removeUntrackedFiles({ worktreePath: '/lanes/attempt-1', recordedHost: HOST });
     expect(result).toEqual({ outcome: 'removed' });
+    expect(runs).toHaveLength(2);
+    expect(isConfigRead(runs[0]!.argv)).toBe(true);
+    expect(runs[1]!.timeoutMs).toBe(60_000);
+    for (const run of runs) {
+      expect(run.argv[0]).toBe('env');
+      expect(run.argv).toEqual(expect.arrayContaining([...CLONE_LOCAL_GIT_ENV_VARS]));
+      const at = run.argv.indexOf('git');
+      expect(run.argv.slice(at, at + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
+        'git', '-C', '/lanes/attempt-1', ...CLONE_GIT_CONFIG_PINS,
+      ]);
+    }
+    expect(runs[1]!.argv).toContain('clean');
+    expect(runs[1]!.argv).toContain('-fd');
+  });
+
+  it('refuses before cleaning when the worktree configuration is untrusted', async () => {
+    const { runs, port } = fakeExecutor({ exitCode: 0 }, { exitCode: 0, stdout: 'core.fsmonitor\0' });
+    const adapter = new WorkspaceAdapter({ executor: port });
+    const result = await adapter.removeUntrackedFiles({ worktreePath: '/lanes/attempt-1' });
+    expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
     expect(runs).toHaveLength(1);
-    expect(runs[0]!.timeoutMs).toBe(60_000);
-    expect(runs[0]!.argv[0]).toBe('git');
-    expect(runs[0]!.argv).toContain('-C');
-    expect(runs[0]!.argv).toContain('/lanes/attempt-1');
-    expect(runs[0]!.argv).toContain('clean');
-    expect(runs[0]!.argv).toContain('-fd');
+    expect(runs.some((run) => run.argv.includes('clean'))).toBe(false);
+  });
+
+  it.each([
+    ['a failed read', { exitCode: 128, stdout: '' }],
+    ['a read without an exit code', { exitCode: null, stdout: '' }],
+    ['a throwing read', { exitCode: 0, stdout: '', throws: true }],
+  ])('reports an unreadable worktree configuration (%s) as an error and never cleans', async (_label, config) => {
+    const { runs, port } = fakeExecutor({ exitCode: 0 }, config);
+    const adapter = new WorkspaceAdapter({ executor: port });
+    const result = await adapter.removeUntrackedFiles({ worktreePath: '/lanes/attempt-1' });
+    expect(result).toEqual({ outcome: 'error', reason: 'worktree configuration could not be read' });
+    expect(runs.some((run) => run.argv.includes('clean'))).toBe(false);
   });
 
   it('a non-zero git exit is a git-refused, not an error', async () => {
@@ -853,7 +903,7 @@ describe('WorkspaceAdapter.removeUntrackedFiles (SN1)', () => {
     const adapter = new WorkspaceAdapter({ executor: port });
     const result = await adapter.removeUntrackedFiles({ worktreePath: '/lanes/attempt-1' });
     expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
-    expect(runs).toHaveLength(1);
+    expect(runs).toHaveLength(2);
   });
 
   it('a run without an exit code (a timeout) is an error, never a refusal or a pass', async () => {
