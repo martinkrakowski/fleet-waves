@@ -42,6 +42,8 @@ import {
   doctorExitCode,
   evaluateDiskQuotaHeadroom,
   probeHost,
+  probeHostd,
+  hostdVerdict,
   runDoctor,
 } from '@fleet/onboarding';
 
@@ -58,6 +60,7 @@ import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
 import { stateCommand, stateDoctorLine, type StateCliOptions } from './state.js';
 import { conductorCommand, installationTrustState, type ConductorCliOptions } from './conductor.js';
+import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
@@ -863,6 +866,17 @@ async function doctorHostCommand(
       : {}),
   };
   const lines = await probeHost(spec, executor);
+  if (hostEntry.hostd !== undefined) {
+    const hostdResult = await probeHostd(
+      {
+        host: hostEntry.sshAlias ?? hostName,
+        mode: hostEntry.hostd.mode,
+        ...(hostEntry.hostd.sshAlias !== undefined ? { sshAlias: hostEntry.hostd.sshAlias } : {}),
+      },
+      executor,
+    );
+    lines.push(hostdVerdict(hostName, hostdResult));
+  }
   if (hostEntry.roles.includes('lane-runner')) {
     lines.push(await containerDiskQuotaLine(hostName, hostEntry, options));
   }
@@ -1090,6 +1104,7 @@ Commands:
   conductor status|halt|stop|resume|start|run
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
+  hostd render-config --host <name>
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
@@ -1266,6 +1281,18 @@ export async function runCli(
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
       });
+    }
+    // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
+    if (group === 'hostd') {
+      if (hostdHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${HOSTD_HELP}\n`);
+        return 0;
+      }
+      return await hostdCommand(
+        restArgv.slice(1),
+        io,
+        doctorOptions?.loadResult !== undefined ? { loadResult: doctorOptions.loadResult } : {},
+      );
     }
     // The sentinel group never composes the runtime or takes the conductor driver lock; the invariant pass is read-only, and only the opt-in --doctor step records a finding and an attention item.
     if (group === 'sentinel') {
