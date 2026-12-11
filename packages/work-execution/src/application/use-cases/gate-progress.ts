@@ -80,7 +80,7 @@ function safeEntryOf(raw: unknown, attemptId: string): SafeEntry | null {
   }
 }
 
-function parseProgress(entry: SafeEntry, idIndex: number): LaneRunGatingView & { readonly index: number } | null {
+function parseProgress(entry: SafeEntry, idIndex: number): (LaneRunGatingView & { readonly index: number }) | null {
   if (entry.detail === null) {
     return null;
   }
@@ -109,47 +109,56 @@ function parseProgress(entry: SafeEntry, idIndex: number): LaneRunGatingView & {
   }
 }
 
-/** The running-command view from the stored journal entries; entries are untrusted. */
-export function readGateProgress(entries: unknown, attemptId: string, headSha: string): LaneRunGatingView | null {
-  if (!Array.isArray(entries)) {
-    return null;
-  }
+function safeEntriesOf(entries: unknown, attemptId: string): SafeEntry[] {
   const safe: SafeEntry[] = [];
+  if (!Array.isArray(entries)) {
+    return safe;
+  }
   for (let i = 0; i < entries.length; i += 1) {
     const entry = safeEntryOf(entries[i], attemptId);
     if (entry !== null) {
       safe.push(entry);
     }
   }
+  return safe;
+}
+
+type ParsedProgress = LaneRunGatingView & { readonly index: number };
+
+/** The best progress record of one run; 'ended' when a predicate result is stored. */
+function bestProgressOf(inRun: readonly SafeEntry[], prefix: string): ParsedProgress | null | 'ended' {
+  let best: ParsedProgress | null = null;
+  for (const entry of inRun) {
+    const suffix = entry.id.slice(prefix.length);
+    if (/^\d+$/.test(suffix)) {
+      if (Number.parseInt(suffix, 10) >= 1) {
+        return 'ended';
+      }
+      continue;
+    }
+    if (!suffix.startsWith('progress:')) {
+      continue;
+    }
+    const idIndex = parseDigits(suffix.slice('progress:'.length));
+    const parsed = idIndex === null ? null : parseProgress(entry, idIndex);
+    if (parsed !== null && (best === null || parsed.index > best.index)) {
+      best = parsed;
+    }
+  }
+  return best;
+}
+
+/** The running-command view from the stored journal entries; entries are untrusted. */
+export function readGateProgress(entries: unknown, attemptId: string, headSha: string): LaneRunGatingView | null {
+  const safe = safeEntriesOf(entries, attemptId);
   for (let run = GATE_RUN_SCAN_MAX; run >= 0; run -= 1) {
     const prefix = progressRunPrefix(attemptId, headSha, run);
     const inRun = safe.filter((entry) => entry.id.startsWith(prefix));
     if (inRun.length === 0) {
       continue;
     }
-    let best: (LaneRunGatingView & { readonly index: number }) | null = null;
-    for (const entry of inRun) {
-      const suffix = entry.id.slice(prefix.length);
-      const resultIndex = parseDigits(suffix);
-      if (resultIndex !== null && /^\d+$/.test(suffix)) {
-        if (resultIndex >= 1) {
-          return null;
-        }
-        continue;
-      }
-      if (!suffix.startsWith('progress:')) {
-        continue;
-      }
-      const idIndex = parseDigits(suffix.slice('progress:'.length));
-      if (idIndex === null) {
-        continue;
-      }
-      const parsed = parseProgress(entry, idIndex);
-      if (parsed !== null && (best === null || parsed.index > best.index)) {
-        best = parsed;
-      }
-    }
-    if (best === null) {
+    const best = bestProgressOf(inRun, prefix);
+    if (best === null || best === 'ended') {
       return null;
     }
     return {

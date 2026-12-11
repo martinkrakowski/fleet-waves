@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { containsSecretShape } from '@fleet/shared';
 import type { ActionJournalEntryRecord } from '../../domain/execution-records.js';
+import { LaneRun } from '../../domain/entities/LaneRun.js';
+import { laneRunConductEntry } from '../../domain/lane-run-step-facts.js';
+import { planAttemptScopedCompaction } from '../../domain/state-compaction.js';
+import { ConductorDriverLeaseAdapter } from '../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
+import { ConductorHaltAdapter } from '../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunRepositoryAdapter } from '../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { InspectLaneRunsUseCase } from './InspectLaneRunsUseCase.use-case.js';
+import { actionJournalHasYoungIntent } from './ReapZombiesUseCase.use-case.js';
 import { gatingViewOf, gateProgressEntryFor, readGateProgress } from './gate-progress.js';
 import { firstNonPassingGatePredicateOf, nonPassingGatePredicatesOf } from './RequestAttemptAcceptanceUseCase.use-case.js';
 
@@ -197,5 +206,68 @@ describe('verdict projections', () => {
     expect(firstNonPassingGatePredicateOf(withProgress, ATT, HEAD)).toEqual(firstNonPassingGatePredicateOf(base, ATT, HEAD));
     expect(nonPassingGatePredicatesOf(base, ATT, HEAD)).toHaveLength(1);
     expect(nonPassingGatePredicatesOf([progress(P0, ['h-c3'])], ATT, HEAD)).toEqual([]);
+  });
+});
+
+describe('progress entry storage status', () => {
+  it('a stored progress entry is terminal, so compaction and the reaper ignore it', () => {
+    const e = { ...progress(P0, ['h-c1']), status: 'completed' as const };
+    const plan = planAttemptScopedCompaction({
+      attempts: [{ id: ATT, state: 'collected', priorAttemptId: null } as never],
+      reservations: [],
+      journalEntries: [e],
+      liveRunAttemptIds: [],
+    });
+    expect(plan.removableAttemptIds).toEqual([ATT]);
+    expect(plan.removableJournalEntryIds).toEqual([e.id]);
+    const now = Date.parse(e.recordedAtIso) + 1000;
+    expect(actionJournalHasYoungIntent([e], now, 3_600_000)).toBe(false);
+    expect(actionJournalHasYoungIntent([{ ...e, status: 'intent-recorded' }], now, 3_600_000)).toBe(true);
+  });
+});
+
+describe('InspectLaneRunsUseCase gating wiring', () => {
+  const RUN = 'run-01JB0000000000000000000000';
+  const NOW = '2026-12-11T12:00:00.000Z';
+
+  async function statusOf(state: 'gating' | 'running', entries: unknown) {
+    const created = LaneRun.create({
+      version: 1, runId: RUN, workOrderId: 'wo', tier: 1, seatPlanRef: 'a'.repeat(64),
+      cursors: { 'first-pass': 0, fix: null, review: null }, round: 0, attemptIds: [ATT],
+      prNumber: null, parked: null, parkCount: 0, lease: null, revision: 1, runPolicyRevision: 'p',
+    });
+    if (!created.success) {
+      throw new Error('fixture');
+    }
+    const runRepo = new LaneRunRepositoryAdapter();
+    await runRepo.create(created.value.toRecord());
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    await runJournal.append(laneRunConductEntry('01JB0000000000000000000001', RUN, state, NOW));
+    const useCase = new InspectLaneRunsUseCase({
+      runRepo,
+      runJournal,
+      halt: new ConductorHaltAdapter(),
+      driverLease: new ConductorDriverLeaseAdapter(),
+      attemptRepo: { findAttemptById: async () => ({ artifacts: { headCommit: HEAD } }) as never },
+      executionJournal: {
+        listActiveReservations: async () => [],
+        listJournalEntriesForAttempt: async () => entries as never,
+      },
+    });
+    const result = await useCase.inspectLaneRuns({ nowIso: NOW });
+    if (result.outcome !== 'listed') {
+      throw new Error('expected listed');
+    }
+    return result.runs[0]!;
+  }
+
+  it('shows the gating line on the run view of a gating run', async () => {
+    const view = await statusOf('gating', [progress(P0, ['h-c2'])]);
+    expect(view.gating?.line).toBe('gating: command 3 of 5: three');
+  });
+
+  it('leaves the gating field off a non-gating run and a gating run without progress', async () => {
+    expect('gating' in (await statusOf('running', [progress(P0, ['h-c2'])]))).toBe(false);
+    expect('gating' in (await statusOf('gating', []))).toBe(false);
   });
 });

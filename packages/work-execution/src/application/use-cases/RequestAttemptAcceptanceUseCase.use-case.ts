@@ -1529,7 +1529,9 @@ export class RequestAttemptAcceptanceUseCase
             }
           }
         }
-        // Best-effort progress marker for the status view; it never changes the verdict.
+        // Best-effort progress marker for the status view; it never changes the verdict. It is stored
+        // `completed` (a terminal status, like a predicate result) so a pending intent never pins the
+        // attempt against compaction or extends the zombie reaper's young-intent grace.
         const progress = gateProgressEntryFor({
           prefix,
           jobRefs: gateResult.jobs.map((job) => job.jobRef),
@@ -1545,7 +1547,7 @@ export class RequestAttemptAcceptanceUseCase
               baseCommit: attempt.baseCommit,
               recordedAtIso: deps.now?.() ?? new Date().toISOString(),
               sessionId: attempt.sessionId,
-              status: 'intent-recorded',
+              status: 'completed',
               detail: progress.detail,
             }, { lockTimeoutMs: 2_000 });
           } catch {
