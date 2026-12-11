@@ -160,6 +160,39 @@ export type ResolveBaseTipResult =
     };
 
 /**
+ * BASE1b: the request to refresh one lane branch from `origin/main`: the lane's
+ * own commits (`oldBaseCommit..headCommit`) are replayed onto the fetched tip of
+ * `origin/main` and the branch ref moves by compare-and-swap.
+ */
+export interface RefreshFromMainRequest {
+  /** The lane run's worktree (absolute, normalised). */
+  readonly worktreePath: string;
+  /** The base commit the lane branch was cut from (40 lowercase hex). */
+  readonly oldBaseCommit: string;
+  /** The head the branch is expected to hold (40 lowercase hex); when given, a different head is refused. */
+  readonly headCommit?: string;
+  /** Routes the executor to the host that owns the worktree. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type RefreshFromMainResult =
+  | { readonly outcome: 'refreshed'; readonly newBaseCommit: string; readonly newHeadCommit: string }
+  /** A lane commit did not apply: the pick was aborted and the branch restored. */
+  | { readonly outcome: 'conflict' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'invalid-request'
+        | 'dirty-worktree'
+        | 'merge-state-present'
+        | 'detached-head'
+        | 'head-moved'
+        | 'git-refused';
+    }
+  /** The executor did not answer (timeout, transport): nothing is known. */
+  | { readonly outcome: 'unknown'; readonly reason: string };
+
+/**
  * EX-2a (D17): the request to remove one finished lane run's worktree. The
  * branch is the record of the run and is never touched; only the worktree
  * directory goes.
@@ -643,6 +676,14 @@ export interface WorkspacePort {
    * on the forge is `missing`, never a fallback to `main`.
    */
   resolveBaseTip?(request: ResolveBaseTipRequest): Promise<ResolveBaseTipResult>;
+
+  /**
+   * BASE1b: replay the lane's commits onto the fetched tip of `origin/main`
+   * (never a rebase, never a merge commit). A conflict aborts the pick and
+   * restores the branch; success moves the branch ref by compare-and-swap.
+   * Idempotent: a head that already contains `origin/main` reads `refreshed`.
+   */
+  refreshFromMain?(request: RefreshFromMainRequest): Promise<RefreshFromMainResult>;
 
   /**
    * EX-2a (D17): remove one finished lane run's clean worktree, keeping its

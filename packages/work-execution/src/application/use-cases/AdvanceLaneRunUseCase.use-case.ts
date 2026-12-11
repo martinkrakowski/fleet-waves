@@ -48,6 +48,7 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
 import type { DispatchAttemptPort } from '../ports/in/DispatchAttemptPort.in-port.js';
@@ -260,6 +261,15 @@ export interface AdvanceLaneRunDependencies {
    * Wiring this into the `apps/cli` composition is a later unit (GT4), not this one.
    */
   readonly targetedGateRerun?: TargetedGateRerunPort;
+  /**
+   * BASE1b: resolve the forge tip of `main` so a gate that failed only outside the
+   * owned paths while main moved parks `base-refresh-needed` instead of `gate-failed`;
+   * absent (with `profileRead`) → the ordinary `gate-failed` path. Wiring this into
+   * the `apps/cli` composition is a later unit (BASE1c), not this one.
+   */
+  readonly resolveBaseTip?: Pick<WorkspacePort, 'resolveBaseTip'>;
+  /** BASE1b: the project profile read that names the clone to resolve the base tip against; absent → no refresh park. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /**
    * AB-CB17B (fix): the trusted Proxy detector the gate-infrastructure
    * classifier requires (production: `types.isProxy` from `node:util`,

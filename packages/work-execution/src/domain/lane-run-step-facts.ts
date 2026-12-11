@@ -59,6 +59,9 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'observed-done', // UN1: the observation of an interrupted side effect proved it happened
   'observed-not-done', // UN1: the observation proved it did not happen; resolution stays with the owner
   'unobservable', // UN1: the side effect could not be observed either way
+  'base-refresh-needed', // BASE1b: the gate key closed without `gate-failed`; the run parks to refresh from main
+  'base-refresh-conflict', // BASE1b: the refresh from main conflicted on resume
+  'base-refreshed-from-main', // BASE1b: the refresh landed and the run returned to `ready`
 ] as const;
 export type LaneRunResultReasonCode = (typeof LANE_RUN_RESULT_REASON_CODES)[number];
 

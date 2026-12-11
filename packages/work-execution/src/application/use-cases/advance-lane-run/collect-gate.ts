@@ -5,11 +5,16 @@ import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckR
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
+import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
+import type { ProjectProfileReadPort } from '../../ports/out/ProjectProfileReadPort.out-port.js';
+import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.js';
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
+import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -559,6 +564,13 @@ export async function runGateBody(ctx: AdvanceStepContext,
       }
       return performPark(ctx, record, 'gate-infrastructure', null, gathered.facts.state, request);
     }
+    // BASE1b: a failure only outside the owned paths while main moved parks for a refresh from main.
+    if (infra !== null && infra.ok && isProxy !== undefined) {
+      const refreshPark = await tryBaseRefreshPark(ctx, record, latest, gathered, request, key, verdict.results ?? [], isProxy);
+      if (refreshPark !== null) {
+        return refreshPark;
+      }
+    }
     const diffRefusal = isProxy === undefined ? null : diffCheckRefusalOf(verdict.results ?? [], isProxy);
     const resultRefusal = await appendRunResult(
       ctx, request, key, 'completed', 'gate-failed', diffRefusal === null ? undefined : diffRefusal.code,
@@ -609,6 +621,116 @@ export async function runGateBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'gate-unknown' };
+}
+
+/**
+ * BASE1b: the park `base-refresh-needed`, or `null` when the ordinary
+ * `gate-failed` path must run. Fail-closed: only the first round of a run
+ * that has pushed nothing, on a `main` base with every port wired, a moved
+ * tip of `main`, one refresh decision per round and a failure that names
+ * only files outside the owned paths parks here; any unreadable fact, a
+ * throwing port or a refusal of the pure decision is `null`. The gate key
+ * closes `completed` / `base-refresh-needed`, so no fix round is consumed.
+ */
+async function tryBaseRefreshPark(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+  key: string,
+  results: readonly GatePredicateResult[],
+  isProxy: IsProxy,
+): Promise<AdvanceLaneRunResult | null> {
+  const { resolveBaseTip, profileRead, workOrderRepo } = ctx.deps;
+  if (
+    resolveBaseTip === undefined || profileRead === undefined || workOrderRepo === undefined
+    || record.round !== 0 || resolveLaneRunBaseBranch(record) !== 'main'
+    || typeof resolveBaseTip.resolveBaseTip !== 'function'
+  ) {
+    return null;
+  }
+  let inputs: Record<string, unknown> | null;
+  try {
+    inputs = await baseRefreshInputs(ctx, record, latest, results, resolveBaseTip, profileRead, workOrderRepo);
+  } catch {
+    return null;
+  }
+  if (inputs === null || decideBaseRefresh(inputs, isProxy).kind !== 'refresh') {
+    return null;
+  }
+  const closed = await appendRunResult(ctx, request, key, 'completed', 'base-refresh-needed');
+  if (closed !== null) {
+    return refusedResult(closed);
+  }
+  return performPark(ctx, record, 'base-refresh-needed', null, gathered.facts.state, request);
+}
+
+/** The input of `decideBaseRefresh` for a failed gate, or `null` when any fact is unreadable or the run is not eligible. */
+async function baseRefreshInputs(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  results: readonly GatePredicateResult[],
+  resolveBaseTip: Pick<WorkspacePort, 'resolveBaseTip'>,
+  profileRead: Pick<ProjectProfileReadPort, 'readProjectProfile'>,
+  workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>,
+): Promise<Record<string, unknown> | null> {
+  const failing = results.filter((result) => result.verdict === 'fail');
+  if (failing.length === 0 || failing.some((result) => result.kind !== 'command')) {
+    return null;
+  }
+  const failingFiles = [...new Set(failing.flatMap((result) => result.failingFiles ?? []))];
+  const truncated = failing.some((result) => result.failingFilesTruncated === true);
+  // The journal: no refresh once a push or a pull request exists (the rewrite would make the next
+  // push non-fast-forward), and one refresh park per round (the resume key carries no round).
+  const entries = await ctx.deps.runJournal.listForRun(record.runId);
+  const history: { readonly kind: string; readonly key: string; readonly reasonCode: string }[] = [];
+  for (const entry of entries) {
+    const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'step') {
+      if (parsed.step === 'push' || parsed.step === 'open-pr') {
+        return null;
+      }
+      if (parsed.step === 'gate' && parsed.round === record.round && entry.kind === 'result' && entry.reasonCode === 'base-refresh-needed') {
+        return null;
+      }
+    }
+    if (entry.kind === 'result' && entry.reasonCode === BASE_REFRESH_REASON_CODE && entry.key !== null) {
+      history.push({ kind: 'result', key: entry.key, reasonCode: BASE_REFRESH_REASON_CODE });
+    }
+  }
+  const workOrder = await workOrderRepo.findWorkOrderById(record.workOrderId);
+  const recordedHost = conductedRunnerOf(latest);
+  const hostName = recordedHost?.hostName;
+  if (workOrder === null || recordedHost === null || typeof hostName !== 'string') {
+    return null;
+  }
+  const profile = await profileRead.readProjectProfile(workOrder.projectId);
+  const clone = profile?.clones[hostName];
+  if (profile === null || clone === undefined) {
+    return null;
+  }
+  const tip = await resolveBaseTip.resolveBaseTip!({
+    clonePath: clone.path,
+    baseBranch: 'main',
+    recordedHost,
+    expectedRepository: profile.repository,
+  });
+  if (tip.outcome !== 'resolved') {
+    return null;
+  }
+  return {
+    trigger: 'gate-failed',
+    runId: record.runId,
+    round: record.round,
+    history,
+    runBaseSha: latest.baseCommit,
+    currentMainSha: tip.tip,
+    failingFiles,
+    failingFilesTruncated: truncated,
+    ownedPaths: [...workOrder.ownedPaths],
+  };
 }
 
 /**
