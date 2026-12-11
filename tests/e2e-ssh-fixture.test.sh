@@ -100,6 +100,29 @@ fi
 hop=$(PATH="$bin:$PATH" ssh -o BatchMode=yes "$alias" -- echo e2e-hello 2>&1)
 [ "$hop" = e2e-hello ] && ok 'the ssh hop through the wrapper prints e2e-hello' || bad "the ssh hop printed: $hop"
 
+# The forced-command alias must run only the host agent: the key is restricted,
+# so a plain remote command never runs. These checks run before the first
+# fixture is stopped below, because its dir is removed there.
+if [ -f "$d/hostd/config.json" ]; then
+  restricted=$(grep -c -- '^restrict,command="' "$d/authorized_keys")
+  if [ "$restricted" -eq 1 ] && grep -q -- '^restrict,command=".*--stdio' "$d/authorized_keys"; then
+    ok 'authorized_keys has one restricted host agent line'
+  else
+    bad "authorized_keys has $restricted restricted line(s), or the agent line lacks --stdio"
+  fi
+  grep -q -- '^Host fleet-e2e-hostd$' "$home/.ssh/config" && ok 'the client config names Host fleet-e2e-hostd' || bad 'the client config lacks Host fleet-e2e-hostd'
+  hostd_plain=$(PATH="$bin:$PATH" ssh -o BatchMode=yes fleet-e2e-hostd -- echo plain-ran 2>&1 </dev/null)
+  case "$hostd_plain" in
+    '') bad 'the forced-command alias printed nothing' ;;
+    *plain-ran*) bad 'the forced-command alias ran the plain command' ;;
+    *) ok 'the forced-command alias starts the agent instead of the plain command' ;;
+  esac
+  hop2=$(PATH="$bin:$PATH" ssh -o BatchMode=yes fleet-e2e -- echo e2e-hello 2>&1)
+  [ "$hop2" = e2e-hello ] && ok 'the fleet-e2e alias still prints e2e-hello' || bad "the fleet-e2e alias printed: $hop2"
+else
+  ok 'skipped: no forced-command alias (the built agent or node is absent)'
+fi
+
 out2=$(sh "$SCRIPT" start 2>&1)
 rc2=$?
 [ "$rc2" -eq 0 ] && ok 'a second start exits 0' || bad "second start exited $rc2"
