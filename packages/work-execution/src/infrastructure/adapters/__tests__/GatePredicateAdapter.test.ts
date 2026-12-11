@@ -6,7 +6,7 @@
  * declared coverage. Output never leaks into results.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   GatePredicateAdapter,
@@ -14,6 +14,7 @@ import {
   fixedNoExitCause,
   predicateCacheKey,
 } from '../GatePredicateAdapter.adapter.js';
+import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -529,6 +530,19 @@ describe('GatePredicateAdapter', () => {
     });
     const localResults = evaluatedResults(await localAdapter.evaluateGatePredicates(REQUEST));
     expect(localResults[2]).toMatchObject({ kind: 'command', verdict: 'fail' });
+  });
+
+  it('treats exit 255 as a transport failure for a host agent executor by default', async () => {
+    const executor = new HostdExecutor({ host: 'runner' });
+    const scripted = new ScriptedExecutor((argv) => (argv[0] === 'sh' ? { exitCode: 255 } : happyGit(argv)));
+    vi.spyOn(HostdExecutor.prototype, 'run').mockImplementation((argv, options) => scripted.run(argv, options));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: 'clean' }),
+    });
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
+    vi.restoreAllMocks();
   });
 
   it('applies declared coverage to a passing command', async () => {

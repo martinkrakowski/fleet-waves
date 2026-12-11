@@ -41,9 +41,26 @@ const HARDENED = [
   'GIT_CONFIG_PARAMETERS',
   'GIT_NO_REPLACE_OBJECTS=1',
   'GIT_GRAFT_FILE=/nonexistent/fleet-v2-ancestry-probe-no-grafts',
+  'GIT_ALLOW_PROTOCOL=none',
+  'GIT_NO_LAZY_FETCH=1',
+  'GIT_TERMINAL_PROMPT=0',
   'git',
   '--no-replace-objects',
 ];
+
+const CLONE_PINS = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.sshCommand=ssh',
+];
+
+/** The full argv of one ancestry git call. */
+function pinned(...args: string[]): string[] {
+  return [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, ...CLONE_PINS, ...args];
+}
 
 function scriptedExecutor(script: (argv: readonly string[]) => CommandRunResult): {
   port: CommandExecutorPort;
@@ -88,11 +105,17 @@ describe('WorkspaceAdapter.isStrictDescendant (SN2)', () => {
     const { port, calls } = healthyExecutor(0);
     const result = await makeAdapter(port).isStrictDescendant(validRequest());
     expect(result).toEqual({ outcome: 'strict-descendant' });
+    expect(calls).toHaveLength(4);
+  });
+
+  it('`isStrictDescendant` runs cat-file, merge-base and rev-list with the clone pins', async () => {
+    const { port, calls } = healthyExecutor(0);
+    await makeAdapter(port).isStrictDescendant(validRequest());
     expect(calls).toEqual([
-      [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, 'cat-file', '-t', ANCESTOR],
-      [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, 'cat-file', '-t', DESCENDANT],
-      [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, 'merge-base', '--is-ancestor', ANCESTOR, DESCENDANT],
-      [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, 'rev-list', '--min-parents=2', '--max-count=1', `${ANCESTOR}..${DESCENDANT}`],
+      pinned('cat-file', '-t', ANCESTOR),
+      pinned('cat-file', '-t', DESCENDANT),
+      pinned('merge-base', '--is-ancestor', ANCESTOR, DESCENDANT),
+      pinned('rev-list', '--min-parents=2', '--max-count=1', `${ANCESTOR}..${DESCENDANT}`),
     ]);
   });
 
