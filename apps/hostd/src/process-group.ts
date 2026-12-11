@@ -39,7 +39,7 @@ export interface ProcessGroup {
 
 export interface ProcessGroupPorts {
   readonly spawn?: (file: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
-  readonly kill?: (pid: number, signal: NodeJS.Signals) => void;
+  readonly kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -54,6 +54,21 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
   const spawnChild = ports.spawn ?? ((file, args, options) => nodeSpawn(file, args, options));
   const sendSignal = ports.kill ?? ((pid, signal) => process.kill(pid, signal));
   const live = new Set<number>();
+
+  /** True while any process remains in the group led by `pid`; a signal of 0 only probes. */
+  const groupAlive = (pid: number): boolean => {
+    try {
+      sendSignal(-pid, 0);
+      return true;
+    } catch (error) {
+      return !isErrno(error, 'ESRCH');
+    }
+  };
+
+  /** Forgets groups that have emptied, so a recycled pid is never signalled by a later killAll. */
+  const prune = (): void => {
+    for (const pid of live) if (!groupAlive(pid)) live.delete(pid);
+  };
 
   const killAll = (): void => {
     try {
@@ -84,6 +99,7 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
         resolve(UNRUN);
         return;
       }
+      prune();
       const pid = child.pid;
       if (pid !== undefined) live.add(pid);
       let forwarded = 0;
@@ -95,7 +111,8 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (pid !== undefined) live.delete(pid);
+        // The direct child is gone, but its descendants may not be: keep the group until it is empty or killed.
+        if (pid !== undefined && !groupAlive(pid)) live.delete(pid);
         resolve({ ok: exitCode === 0 && signal === null && !timedOut && !truncated, exitCode, signal, timedOut, truncated });
       };
 

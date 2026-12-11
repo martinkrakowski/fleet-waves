@@ -217,6 +217,19 @@ const logText = (sent: readonly Record<string, unknown>[]): string =>
     .map((frame) => Buffer.from((frame['data'] as { b64: string }).b64, 'base64').toString('utf8'))
     .join('');
 
+/** The `outcome.json` artifacts a loop sent, one decoded payload per final chunk. */
+function outcomesOf(sent: readonly Record<string, unknown>[]): unknown[] {
+  const parts: Buffer[] = [];
+  const outcomes: unknown[] = [];
+  for (const frame of sent.filter((entry) => entry['type'] === 'artifact' && entry['name'] === 'outcome.json')) {
+    parts.push(Buffer.from((frame['data'] as { b64: string }).b64, 'base64'));
+    if (frame['final'] === true) {
+      outcomes.push(JSON.parse(Buffer.concat(parts.splice(0)).toString('utf8')));
+    }
+  }
+  return outcomes;
+}
+
 const endsOf = (ends: readonly JobEnd[]) => ends.map((end) => end.end);
 
 describe('runJobLoop lease rules', () => {
@@ -369,20 +382,20 @@ describe('runJobLoop lease rules', () => {
   });
 });
 
-describe('runJobLoop verbs, journal and results', () => {
-  const probeMap = (events: string[], handle: () => VerbHandlerOutcome = () => ({ ok: true, result: PROBE_RESULT })) =>
-    new Map<string, VerbHandler>([
-      [
-        'host.probe',
-        {
-          handle: () => {
-            events.push('run');
-            return handle();
-          },
+const probeMap = (events: string[], handle: () => VerbHandlerOutcome = () => ({ ok: true, result: PROBE_RESULT })) =>
+  new Map<string, VerbHandler>([
+    [
+      'host.probe',
+      {
+        handle: () => {
+          events.push('run');
+          return handle();
         },
-      ],
-    ]);
+      },
+    ],
+  ]);
 
+describe('runJobLoop verbs, journal and results', () => {
   it('an unregistered or write verb is refused and never executed', async () => {
     const events: string[] = [];
     const handlers = new Map<string, VerbHandler>([
@@ -558,5 +571,71 @@ describe('runJobLoop verbs, journal and results', () => {
       parts.push(bytes);
     }
     expect(Buffer.concat(parts).toString('utf8')).toBe(JSON.stringify({ ok: true, result: { data } }));
+  });
+});
+
+describe('runJobLoop outcome artifact', () => {
+  it('a refused verb sends exactly one typed outcome.json', async () => {
+    const s = setup(handlerExecutor(new Map()), { registered: ['host.probe', 'gate.start'] });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now(), { verb: 'gate.start' }));
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'refused-verb' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'refused-verb' }]);
+  });
+
+  it('invalid args send exactly one typed outcome.json', async () => {
+    const s = setup(handlerExecutor(probeMap([])));
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now(), { args: { unexpected: 1 } }));
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'invalid-args' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'invalid-args' }]);
+  });
+
+  it('an intent audit failure sends exactly one typed outcome.json', async () => {
+    const s = setup(handlerExecutor(probeMap([])), { refuse: (entry) => entry.outcome === 'intent' });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await flush();
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'audit-failed' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'audit-failed' }]);
+  });
+
+  it('a result audit failure sends exactly one typed outcome.json', async () => {
+    const s = setup(handlerExecutor(probeMap([])), { refuse: (entry) => entry.outcome === 'ok' });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await flush();
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'audit-failed' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'audit-failed' }]);
+  });
+
+  it('a cancellation where the executor never settles sends exactly one typed outcome.json', async () => {
+    const s = setup(() => new Promise<VerbHandlerOutcome>(() => undefined));
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await flush();
+    s.h.push(cancel('operator'));
+    await flush();
+    await s.c.advance(200);
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    s.h.end();
+    expect(await s.loop).toEqual([{ jobId: 'job-1', epoch: 1, end: 'cancelled' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'cancelled' }]);
+  });
+
+  it('a normal result still sends exactly one outcome.json carrying the result', async () => {
+    const s = setup(handlerExecutor(probeMap([], () => ({ ok: true, result: PROBE_RESULT }))));
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await waitUntil(() => s.entries.some((entry) => entry.id === 'job-1/result'));
+    s.h.end();
+    await s.loop;
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: true, result: PROBE_RESULT }]);
   });
 });

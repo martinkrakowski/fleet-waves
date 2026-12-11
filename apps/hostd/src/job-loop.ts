@@ -78,6 +78,9 @@ interface Lease {
   closed: boolean;
   degraded: boolean;
   reason: JobEndCode | undefined;
+  /** What the executor produced, when it settled; read once when the job's single outcome artifact is sent. */
+  produced: VerbHandlerOutcome | undefined;
+  outcomeSent: boolean;
   readonly controller: AbortController;
   readonly woken: Promise<void>;
   readonly wake: () => void;
@@ -102,6 +105,8 @@ function newLease(frame: LeaseGrantFrame): Lease {
     closed: false,
     degraded: false,
     reason: undefined,
+    produced: undefined,
+    outcomeSent: false,
     controller: new AbortController(),
     woken,
     wake,
@@ -233,8 +238,12 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     }
   };
 
-  const sendOutcome = (lease: Lease, end: JobEndCode, outcome: VerbHandlerOutcome): void => {
-    const payload = end === 'ok' && outcome.ok ? { ok: true, result: outcome.result } : { ok: false, code: end };
+  /** Sends the job's one `outcome.json`; a second call for the same lease sends nothing. */
+  const sendOutcome = (lease: Lease, end: JobEndCode): void => {
+    if (lease.outcomeSent) return;
+    lease.outcomeSent = true;
+    const outcome = lease.produced;
+    const payload = end === 'ok' && outcome?.ok === true ? { ok: true, result: outcome.result } : { ok: false, code: end };
     const bytes = new TextEncoder().encode(JSON.stringify(payload));
     for (let offset = 0; ; ) {
       const data = bytes.subarray(offset, offset + MAX_ARTIFACT_CHUNK_BYTES);
@@ -314,14 +323,16 @@ export async function runJobLoop(options: JobLoopOptions): Promise<JobEnd[]> {
     killGroup(lease);
     const end = lease.reason ?? (outcome === undefined ? 'internal' : endOf(outcome, lease.degraded));
     if (!(await journal('result', end))) return 'audit-failed';
-    if (outcome !== undefined && lease.reason === undefined) sendOutcome(lease, end, outcome);
+    lease.produced = outcome;
     return lease.reason ?? end;
   };
 
   const complete = (lease: Lease, end: JobEndCode): void => {
     killGroup(lease);
+    const final = lease.reason ?? end;
+    if (final !== 'transport-failed') sendOutcome(lease, final);
     release(lease);
-    record({ jobId: lease.jobId, epoch: lease.epoch, end: lease.reason ?? end });
+    record({ jobId: lease.jobId, epoch: lease.epoch, end: final });
   };
 
   const onGrant = (frame: LeaseGrantFrame): void => {

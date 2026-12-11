@@ -55,6 +55,22 @@ describe('createProcessGroup', () => {
     await waitFor(() => !isAlive(pid));
   });
 
+  it('killAll still kills a grandchild after its parent has exited and the run has finished', async () => {
+    const group = createProcessGroup();
+    const output: string[] = [];
+    const result = await group.run('sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], {
+      cwd: '/',
+      timeoutMs: 20_000,
+      maxOutputBytes: 4096,
+      onOutput: (_stream, bytes) => output.push(Buffer.from(bytes).toString('utf8')),
+    });
+    const pid = Number(output.join('').trim());
+    expect(result.ok).toBe(true);
+    expect(isAlive(pid)).toBe(true);
+    group.killAll();
+    await waitFor(() => !isAlive(pid));
+  });
+
   it('run stops forwarding output past maxOutputBytes and marks it truncated', async () => {
     const group = createProcessGroup();
     let forwarded = 0;
