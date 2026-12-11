@@ -871,6 +871,152 @@ interface EvaluateRunCandidateParams {
   readonly refused: { readonly runId: string; readonly reason: string }[];
 }
 
+type RunVerdict = { readonly outcome: 'skipped' | 'refused' };
+type Sinks = Pick<EvaluateRunCandidateParams, 'skipped' | 'refused'>;
+
+function refuseRun(sinks: Sinks, run: LaneRunRecord, reason: string): RunVerdict {
+  sinks.refused.push({ runId: run.runId, reason });
+  return { outcome: 'refused' };
+}
+
+function skipRun(sinks: Sinks, run: LaneRunRecord, reason: string): RunVerdict {
+  sinks.skipped.push({ runId: run.runId, reason });
+  return { outcome: 'skipped' };
+}
+
+/** The run's journal state from its grouped entries, or a refusal. */
+function readRunJournalState(
+  params: EvaluateRunCandidateParams,
+): { readonly kind: 'ok'; readonly state: ReturnType<typeof laneRunJournalState> } | { readonly kind: 'verdict'; readonly verdict: RunVerdict } {
+  const { run, entriesByRun } = params;
+  const rawEntries = entriesByRun.has(run.runId) ? entriesByRun.get(run.runId) : [];
+  if (!Array.isArray(rawEntries)) {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+  }
+  const denseEntries = readDenseArray(rawEntries, MAX_RUN_JOURNAL_ENTRIES);
+  if (denseEntries.kind !== 'ok') {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'record-malformed') };
+  }
+  const runJournalEntries: LaneRunJournalEntryRecord[] = [];
+  for (const item of denseEntries.items) {
+    const entryRead = readLaneRunJournalEntry(item);
+    if (!entryRead.ok) {
+      return { kind: 'verdict', verdict: refuseRun(params, run, 'record-malformed') };
+    }
+    runJournalEntries.push(entryRead.entry);
+  }
+  return { kind: 'ok', state: laneRunJournalState(runJournalEntries, run.runId) };
+}
+
+/** The run's work order when it is terminal, or a skip or refusal. */
+async function readTerminalWorkOrder(
+  params: EvaluateRunCandidateParams,
+): Promise<{ readonly kind: 'ok'; readonly workOrder: WorkOrderRecord } | { readonly kind: 'verdict'; readonly verdict: RunVerdict }> {
+  const { run, findWorkOrder } = params;
+  let rawWorkOrder: unknown;
+  try {
+    rawWorkOrder = await findWorkOrder(run.workOrderId);
+  } catch {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+  }
+  if (rawWorkOrder === null) {
+    return { kind: 'verdict', verdict: skipRun(params, run, 'work-order-active') };
+  }
+  const workOrder = readValidWorkOrder(rawWorkOrder, run.workOrderId);
+  if (workOrder === null) {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'record-malformed') };
+  }
+  if (!isTerminalWorkOrder(workOrder.state)) {
+    return { kind: 'verdict', verdict: skipRun(params, run, 'work-order-active') };
+  }
+  return { kind: 'ok', workOrder };
+}
+
+/**
+ * The run's own attempts in the run's order, with whether one is missing from
+ * the store. Every attempt the work order lists is validated, not only the
+ * run's own: fix attempts share the worktree, so a corrupt sibling is never
+ * bypassed.
+ */
+async function readRunAttempts(
+  params: EvaluateRunCandidateParams,
+): Promise<{ readonly kind: 'ok'; readonly runAttempts: AttemptRecord[]; readonly missingAttempt: boolean } | { readonly kind: 'verdict'; readonly verdict: RunVerdict }> {
+  const { run, listAttempts } = params;
+  let rawAttempts: unknown;
+  try {
+    rawAttempts = await listAttempts(run.workOrderId);
+  } catch {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+  }
+  const denseAttempts = readDenseArray(rawAttempts, MAX_ATTEMPTS_PER_WORK_ORDER);
+  if (denseAttempts.kind !== 'ok') {
+    return { kind: 'verdict', verdict: refuseRun(params, run, denseAttempts.kind === 'not-array' ? 'unknown' : 'record-malformed') };
+  }
+  const attemptsById = new Map<string, AttemptRecord>();
+  for (const item of denseAttempts.items) {
+    const attempt = readValidAttemptForWorkOrder(item, run.workOrderId);
+    if (attempt === null || attemptsById.has(attempt.id)) {
+      return { kind: 'verdict', verdict: refuseRun(params, run, 'record-malformed') };
+    }
+    attemptsById.set(attempt.id, attempt);
+  }
+  const runAttempts: AttemptRecord[] = [];
+  for (const attemptId of run.attemptIds) {
+    const attempt = attemptsById.get(attemptId);
+    if (attempt === undefined) {
+      return { kind: 'ok', runAttempts, missingAttempt: true };
+    }
+    runAttempts.push(attempt);
+  }
+  return { kind: 'ok', runAttempts, missingAttempt: false };
+}
+
+/**
+ * The skip label for a run whose attempts are not all settled, or null when
+ * the run may go on. A missing attempt cannot be proven cancelled or
+ * collected (attempt-missing); an unsettled attempt not yet ended is live;
+ * only when every unsettled attempt has ended is the run uncollected.
+ */
+function attemptSkipReason(
+  runAttempts: readonly AttemptRecord[],
+  missingAttempt: boolean,
+): 'attempt-missing' | 'attempt-live' | 'attempt-uncollected' | null {
+  if (missingAttempt) {
+    return 'attempt-missing';
+  }
+  const unsettled = runAttempts.filter((attempt) => attempt.state !== 'cancelled' && attempt.state !== 'collected');
+  if (unsettled.length === 0) {
+    return null;
+  }
+  return unsettled.some((attempt) => attempt.state !== 'ended') ? 'attempt-live' : 'attempt-uncollected';
+}
+
+/** The project clone for the recorded host, or a skip, refusal or not-configured. */
+async function readCloneForHost(
+  params: EvaluateRunCandidateParams,
+  workOrder: WorkOrderRecord,
+  recordedHost: AttemptRunnerRecord,
+): Promise<{ readonly kind: 'ok'; readonly clone: CloneRecord } | { readonly kind: 'verdict'; readonly verdict: RunVerdict }> {
+  const { deps, run, budget } = params;
+  if (deps.profileRead === undefined) {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'not-configured') };
+  }
+  let profile: unknown;
+  try {
+    profile = await withBudget(deps.profileRead.readProjectProfile(workOrder.projectId), budget);
+  } catch {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'unknown') };
+  }
+  const cloneRead = readProfileClone(profile, recordedHost.hostName ?? '');
+  if (cloneRead.kind === 'no-clone') {
+    return { kind: 'verdict', verdict: skipRun(params, run, 'no-clone') };
+  }
+  if (cloneRead.kind === 'malformed') {
+    return { kind: 'verdict', verdict: refuseRun(params, run, 'record-malformed') };
+  }
+  return { kind: 'ok', clone: cloneRead.clone };
+}
+
 /**
  * Decide one run's eligibility and, for a candidate, return its latest attempt,
  * work order, clone and recorded host. Non-candidates push their own skip or
@@ -881,152 +1027,41 @@ interface EvaluateRunCandidateParams {
 async function evaluateRunCandidate(
   params: EvaluateRunCandidateParams,
 ): Promise<RunCandidateEvaluation> {
-  const {
-    deps,
-    run,
-    heldAttemptIds,
-    findWorkOrder,
-    listAttempts,
-    entriesByRun,
-    budget,
-    skipped,
-    refused,
-  } = params;
-  const rawEntries = entriesByRun.has(run.runId) ? entriesByRun.get(run.runId) : [];
-  if (!Array.isArray(rawEntries)) {
-    refused.push({ runId: run.runId, reason: 'unknown' });
-    return { outcome: 'refused' };
+  const { run, heldAttemptIds } = params;
+  const journal = readRunJournalState(params);
+  if (journal.kind === 'verdict') {
+    return journal.verdict;
   }
-  const denseEntries = readDenseArray(rawEntries, MAX_RUN_JOURNAL_ENTRIES);
-  if (denseEntries.kind !== 'ok') {
-    refused.push({ runId: run.runId, reason: 'record-malformed' });
-    return { outcome: 'refused' };
+  if (!isTerminalRun(journal.state)) {
+    return skipRun(params, run, 'run-not-terminal');
   }
-  const runJournalEntries: LaneRunJournalEntryRecord[] = [];
-  for (const item of denseEntries.items) {
-    const entryRead = readLaneRunJournalEntry(item);
-    if (!entryRead.ok) {
-      refused.push({ runId: run.runId, reason: 'record-malformed' });
-      return { outcome: 'refused' };
-    }
-    runJournalEntries.push(entryRead.entry);
+  const order = await readTerminalWorkOrder(params);
+  if (order.kind === 'verdict') {
+    return order.verdict;
   }
-  const state = laneRunJournalState(runJournalEntries, run.runId);
-  if (!isTerminalRun(state)) {
-    skipped.push({ runId: run.runId, reason: 'run-not-terminal' });
-    return { outcome: 'skipped' };
+  const attempts = await readRunAttempts(params);
+  if (attempts.kind === 'verdict') {
+    return attempts.verdict;
   }
-
-  let rawWorkOrder: unknown;
-  try {
-    rawWorkOrder = await findWorkOrder(run.workOrderId);
-  } catch {
-    refused.push({ runId: run.runId, reason: 'unknown' });
-    return { outcome: 'refused' };
-  }
-  if (rawWorkOrder === null) {
-    skipped.push({ runId: run.runId, reason: 'work-order-active' });
-    return { outcome: 'skipped' };
-  }
-  const workOrder = readValidWorkOrder(rawWorkOrder, run.workOrderId);
-  if (workOrder === null) {
-    refused.push({ runId: run.runId, reason: 'record-malformed' });
-    return { outcome: 'refused' };
-  }
-  if (!isTerminalWorkOrder(workOrder.state)) {
-    skipped.push({ runId: run.runId, reason: 'work-order-active' });
-    return { outcome: 'skipped' };
-  }
-
-  // The run's attempts: every id the run records, in the run's own order.
-  // Every attempt the work order lists is validated, not only the run's own:
-  // fix attempts share the worktree, so a corrupt sibling is never bypassed.
-  let rawAttempts: unknown;
-  try {
-    rawAttempts = await listAttempts(run.workOrderId);
-  } catch {
-    refused.push({ runId: run.runId, reason: 'unknown' });
-    return { outcome: 'refused' };
-  }
-  const denseAttempts = readDenseArray(rawAttempts, MAX_ATTEMPTS_PER_WORK_ORDER);
-  if (denseAttempts.kind !== 'ok') {
-    refused.push({ runId: run.runId, reason: denseAttempts.kind === 'not-array' ? 'unknown' : 'record-malformed' });
-    return { outcome: 'refused' };
-  }
-  const runAttempts: AttemptRecord[] = [];
-  const attemptsById = new Map<string, AttemptRecord>();
-  for (const item of denseAttempts.items) {
-    const attempt = readValidAttemptForWorkOrder(item, run.workOrderId);
-    if (attempt === null || attemptsById.has(attempt.id)) {
-      refused.push({ runId: run.runId, reason: 'record-malformed' });
-      return { outcome: 'refused' };
-    }
-    attemptsById.set(attempt.id, attempt);
-  }
-  let missingAttempt = false;
-  for (const attemptId of run.attemptIds) {
-    const attempt = attemptsById.get(attemptId);
-    if (attempt === undefined) {
-      missingAttempt = true;
-      break;
-    }
-    runAttempts.push(attempt);
-  }
-  // A run records an attempt the store does not have (attempt-missing): it
-  // cannot be proven cancelled or collected, so it is never a candidate.
-  if (missingAttempt) {
-    skipped.push({ runId: run.runId, reason: 'attempt-missing' });
-    return { outcome: 'skipped' };
-  }
-  const unsettledAttempts = runAttempts.filter(
-    (attempt) => attempt.state !== 'cancelled' && attempt.state !== 'collected',
-  );
-  if (unsettledAttempts.length > 0) {
-    // Any unsettled attempt that is not yet ended is live; only when every one
-    // has ended is the run waiting for collection.
-    const live = unsettledAttempts.some((attempt) => attempt.state !== 'ended');
-    skipped.push({ runId: run.runId, reason: live ? 'attempt-live' : 'attempt-uncollected' });
-    return { outcome: 'skipped' };
+  const { runAttempts } = attempts;
+  const attemptReason = attemptSkipReason(runAttempts, attempts.missingAttempt);
+  if (attemptReason !== null) {
+    return skipRun(params, run, attemptReason);
   }
   if (runAttempts.some((attempt) => heldAttemptIds.has(attempt.id))) {
-    skipped.push({ runId: run.runId, reason: 'slot-held' });
-    return { outcome: 'skipped' };
+    return skipRun(params, run, 'slot-held');
   }
-
+  // No attempt, no worktree to remove.
   const latestAttempt = runAttempts[runAttempts.length - 1];
-  if (latestAttempt === undefined) {
-    // No attempt, no worktree to remove.
-    skipped.push({ runId: run.runId, reason: 'no-recorded-host' });
-    return { outcome: 'skipped' };
+  const recordedHost = latestAttempt === undefined ? null : conductedRunnerOf(latestAttempt);
+  if (latestAttempt === undefined || recordedHost === null) {
+    return skipRun(params, run, 'no-recorded-host');
   }
-  const recordedHost = conductedRunnerOf(latestAttempt);
-  if (recordedHost === null) {
-    skipped.push({ runId: run.runId, reason: 'no-recorded-host' });
-    return { outcome: 'skipped' };
+  const cloneResult = await readCloneForHost(params, order.workOrder, recordedHost);
+  if (cloneResult.kind === 'verdict') {
+    return cloneResult.verdict;
   }
-
-  if (deps.profileRead === undefined) {
-    refused.push({ runId: run.runId, reason: 'not-configured' });
-    return { outcome: 'refused' };
-  }
-  let profile: unknown;
-  try {
-    profile = await withBudget(deps.profileRead.readProjectProfile(workOrder.projectId), budget);
-  } catch {
-    refused.push({ runId: run.runId, reason: 'unknown' });
-    return { outcome: 'refused' };
-  }
-  const cloneRead = readProfileClone(profile, recordedHost.hostName ?? '');
-  if (cloneRead.kind === 'no-clone') {
-    skipped.push({ runId: run.runId, reason: 'no-clone' });
-    return { outcome: 'skipped' };
-  }
-  if (cloneRead.kind === 'malformed') {
-    refused.push({ runId: run.runId, reason: 'record-malformed' });
-    return { outcome: 'refused' };
-  }
-
-  return { outcome: 'candidate', latestAttempt, workOrder, clone: cloneRead.clone, recordedHost };
+  return { outcome: 'candidate', latestAttempt, workOrder: order.workOrder, clone: cloneResult.clone, recordedHost };
 }
 
 /**
