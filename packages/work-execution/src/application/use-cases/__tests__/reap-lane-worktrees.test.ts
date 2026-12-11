@@ -8,7 +8,7 @@
  * keyed idempotence and crash recovery, the budget guard, and the redaction.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -167,7 +167,7 @@ function makeProfile(): ProjectProfileView {
 type JournalFake = Pick<
   ReturnType<typeof makeExecutionJournal>,
   'entries' | 'appendJournalEntry' | 'listJournalEntriesForAttempt' | 'listActiveReservations'
->;
+> & { listAllJournalEntries?: () => Promise<unknown> };
 
 function makeExecutionJournal() {
   const entries: ActionJournalEntryRecord[] = [];
@@ -332,6 +332,7 @@ function harness(options: {
   listForRun?: (runId: string) => Promise<unknown>;
   readProjectProfile?: (projectId: string) => Promise<unknown>;
   listActiveReservations?: () => Promise<unknown>;
+  listAll?: () => Promise<unknown>;
 } = {}): Harness {  const workOrders = new Map((options.workOrders ?? [makeWorkOrder('wo-a')]).map((r) => [r.id, r]));
   const attempts = options.attempts ?? [];
   const runs = options.runs ?? [];
@@ -371,13 +372,16 @@ function harness(options: {
         : [laneRunConductEntry('01JB0000000000000000000001', runId, state as LaneRunStateValue, NOW)];
     },
   };
-  const journal = makeExecutionJournal();
+  const journal: JournalFake & { setReservations(next: CapacityReservationRecord[]): void } = makeExecutionJournal();
   journal.setReservations(options.reservations ?? []);
   if (options.listActiveReservations !== undefined) {
     journal.listActiveReservations = options.listActiveReservations as JournalFake['listActiveReservations'];
   }
   if (options.appendJournalEntry !== undefined) {
     journal.appendJournalEntry = options.appendJournalEntry;
+  }
+  if (options.listAll !== undefined) {
+    journal.listAllJournalEntries = options.listAll;
   }
 
   const profileRead: ProjectProfileReadPort | undefined =
@@ -2177,5 +2181,271 @@ describe('the clone listing shortcut namespace guard', () => {
       { runId: RUN_1, attemptId: 'attempt-1', branchTip: GONE_TIP, reason: 'journal write failed' },
     ]);
     expect(h.inspectCalls()).toEqual([]);
+  });
+});
+
+describe('whole-journal read once per sweep', () => {
+  interface Counted {
+    h: Harness;
+    listAllCalls: () => number;
+    perAttemptCalls: () => number;
+    appended: () => string[];
+  }
+
+  /** A harness whose journal reads are counted; `listAll` defaults to answering every entry. */
+  function counted(
+    options: Parameters<typeof harness>[0] = {},
+    listAll?: ((entries: ActionJournalEntryRecord[]) => Promise<unknown>) | null,
+  ): Counted {
+    let listAllCount = 0;
+    let perAttemptCount = 0;
+    const self: { h?: Harness } = {};
+    const answer =
+      listAll === null
+        ? undefined
+        : async (): Promise<unknown> => {
+            listAllCount += 1;
+            const entries = [...(self.h as Harness).journal.entries];
+            return listAll === undefined ? { outcome: 'listed', entries } : listAll(entries);
+          };
+    const h = harness({ ...options, ...(answer !== undefined ? { listAll: answer } : {}) });
+    self.h = h;
+    const original = h.journal.listJournalEntriesForAttempt.bind(h.journal);
+    h.journal.listJournalEntriesForAttempt = async (attemptId: string) => {
+      perAttemptCount += 1;
+      return original(attemptId);
+    };
+    return {
+      h,
+      listAllCalls: () => listAllCount,
+      perAttemptCalls: () => perAttemptCount,
+      appended: () => h.journal.entries.map((entry) => entry.id),
+    };
+  }
+
+  /** `count` merged, collected runs with one attempt each. */
+  function manyRuns(count: number) {
+    const ids = Array.from({ length: count }, (_, i) => `run-01JB00000000000000000000${String(i).padStart(2, '0')}`);
+    return {
+      workOrders: [makeWorkOrder('wo-a')],
+      attempts: ids.map((_, i) =>
+        attemptFixture('wo-a', `attempt-${i + 1}`, { worktreePath: `/tmp/wt-${i + 1}`, artifacts: sealedArtifacts() }),
+      ),
+      runs: ids.map((id, i) => runRecord(id, 'wo-a', { attemptIds: [`attempt-${i + 1}`] })),
+      journalStates: new Map(ids.map((id) => [id, 'merged'] as const)),
+      ids,
+    };
+  }
+
+  /** Two runs that share `attempt-1`; the inspect fake names each run's branch in turn. */
+  function sharedAttemptSeed() {
+    let inspected = 0;
+    return {
+      workOrders: [makeWorkOrder('wo-a')],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { artifacts: sealedArtifacts() })],
+      runs: [
+        runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] }),
+        runRecord(RUN_2, 'wo-a', { attemptIds: ['attempt-1'] }),
+      ],
+      journalStates: new Map([[RUN_1, 'merged'], [RUN_2, 'merged']]),
+      inspect: (): InspectWorktreeForRemovalResult => {
+        inspected += 1;
+        return { outcome: 'inspected', facts: cleanFacts({ branch: `fleet/${inspected === 1 ? RUN_1 : RUN_2}` }) };
+      },
+    };
+  }
+
+  const refusedSweep = { outcome: 'unknown', reason: 'store-unreadable' };
+
+  it('reads the whole journal exactly once for a sweep of N candidates', async () => {
+    const seed = manyRuns(5);
+    const c = counted({
+      ...seed,
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({
+          path: request.worktreePath,
+          branch: `fleet/${seed.ids[Number(request.worktreePath.split('-')[1]) - 1]}`,
+        }),
+      }),
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.removed).toHaveLength(5);
+    expect(c.h.removeCalls()).toHaveLength(5);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.perAttemptCalls()).toBe(0);
+    expect(c.appended()).toHaveLength(5);
+  });
+
+  it('a removal journaled earlier in the same sweep numbers the next entry of the same attempt', async () => {
+    const c = counted(sharedAttemptSeed());
+    const result = await reap(c.h, { dryRun: false });
+    expect(c.h.removeCalls()).toHaveLength(2);
+    expect(c.appended()).toEqual(['attempt-1:collect:1', 'attempt-1:collect:2']);
+    expect(result.journalFailed).toEqual([]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('a sweep with no candidates reads the journal zero times', async () => {
+    const c = counted({ workOrders: [makeWorkOrder('wo-a')], runs: [], attempts: [] });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.removed).toEqual([]);
+    expect(c.listAllCalls()).toBe(0);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('an unreadable whole-journal read refuses the sweep with store-unreadable and removes nothing', async () => {
+    const c = counted(eligibleSeed(), async () => {
+      throw new Error('journal.json is corrupt');
+    });
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+    expect(c.appended()).toEqual([]);
+  });
+
+  it('a whole-journal read that times out refuses the sweep', async () => {
+    const c = counted({ ...eligibleSeed(), storeCallTimeoutMs: 20 }, () => new Promise<never>(() => {}));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a listed answer that is not an array refuses the sweep', async () => {
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: { length: 0 } }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('an array hole in the whole-journal answer refuses the sweep', async () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: [, ] }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('an entry with no string attemptId refuses the sweep', async () => {
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: [{ id: 'x:1' }] }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a dry run reads the journal zero times', async () => {
+    const c = counted(eligibleSeed());
+    const result = await reap(c.h, { dryRun: true });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(c.listAllCalls()).toBe(0);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('an attempt whose append threw is read per attempt afterwards', async () => {
+    const c = counted({
+      ...sharedAttemptSeed(),
+      appendJournalEntry: async () => {
+        throw new Error('append failed');
+      },
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(c.listAllCalls()).toBe(1);
+    // The second candidate reads attempt-1 twice: the idempotence read and the numbering read.
+    expect(c.perAttemptCalls()).toBe(2);
+    expect(result.journalFailed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+  });
+
+  it('without listAllJournalEntries the sweep reads per attempt and matches the indexed result', async () => {
+    const perAttempt = counted(sharedAttemptSeed(), null);
+    const indexed = counted(sharedAttemptSeed());
+    const a = await reap(perAttempt.h, { dryRun: false, nowIso: NOW });
+    const b = await reap(indexed.h, { dryRun: false, nowIso: NOW });
+    expect(perAttempt.listAllCalls()).toBe(0);
+    expect(perAttempt.perAttemptCalls()).toBe(4);
+    expect(indexed.listAllCalls()).toBe(1);
+    expect(a).toStrictEqual(b);
+    expect(perAttempt.h.journal.entries).toStrictEqual(indexed.h.journal.entries);
+    expect(perAttempt.appended()).toEqual(['attempt-1:collect:1', 'attempt-1:collect:2']);
+  });
+
+  it('per-attempt-only answers fall back to per-attempt reads and match the indexed result', async () => {
+    const fallback = counted(sharedAttemptSeed(), async () => ({ outcome: 'per-attempt-only' }));
+    const indexed = counted(sharedAttemptSeed());
+    const a = await reap(fallback.h, { dryRun: false, nowIso: NOW });
+    const b = await reap(indexed.h, { dryRun: false, nowIso: NOW });
+    expect(fallback.listAllCalls()).toBe(1);
+    expect(fallback.perAttemptCalls()).toBeGreaterThan(0);
+    expect(a).toStrictEqual(b);
+    expect(fallback.appended()).toEqual(indexed.appended());
+  });
+
+  it('a completed removal marker in the indexed journal reports alreadyRemoved without calling removeWorktree', async () => {
+    const c = counted(eligibleSeed());
+    c.h.journal.entries.push({
+      id: 'attempt-1:collect:1',
+      attemptId: 'attempt-1',
+      workOrderId: 'wo-a',
+      action: 'collect',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: `Removed the lane worktree for attempt attempt-1; branch fleet/${RUN_1} kept at ${COMMIT}`,
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(c.h.removeCalls()).toHaveLength(0);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.appended()).toEqual(['attempt-1:collect:1']);
+  });
+
+  it("a malformed indexed entry for the candidate's attempt refuses record-malformed", async () => {
+    const seed = manyRuns(2);
+    const c = counted({
+      ...seed,
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({
+          path: request.worktreePath,
+          branch: `fleet/${seed.ids[Number(request.worktreePath.split('-')[1]) - 1]}`,
+        }),
+      }),
+    });
+    c.h.journal.entries.push({ id: 42, attemptId: 'attempt-1' } as unknown as ActionJournalEntryRecord);
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.refused).toEqual([{ runId: seed.ids[0], reason: 'record-malformed' }]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([seed.ids[1]]);
+    expect(c.h.removeCalls()).toHaveLength(1);
+    expect(c.listAllCalls()).toBe(1);
+  });
+
+  it('a deadline that elapses while the first candidate is evaluated stops the sweep early without reading the journal', async () => {
+    const seed = eligibleSeed();
+    let elapsed = false;
+    const c = counted({
+      ...seed,
+      findWorkOrderById: async (id) => {
+        elapsed = true;
+        return seed.workOrders.find((w) => w.id === id) ?? null;
+      },
+    });
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => (elapsed ? 10_000 : 1_000));
+    try {
+      const result = await reap(c.h, { dryRun: false, deadlineAtMs: 5_000 });
+      expect(result.nextCursor).toBeUndefined();
+      expect(result.removed).toEqual([]);
+      expect(c.h.removeCalls()).toHaveLength(0);
+      expect(c.listAllCalls()).toBe(0);
+      expect(c.perAttemptCalls()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
