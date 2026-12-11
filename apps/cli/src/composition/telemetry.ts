@@ -221,12 +221,28 @@ async function boundedRead(read: () => Promise<unknown>, code: string): Promise<
   return result;
 }
 
-function isValidEntry(entry: unknown): entry is CanaryJournalEntry {
-  if (typeof entry !== 'object' || entry === null) {
-    return false;
+/** Read each field once into locals; any throw or invalid field is the fixed refusal. */
+function snapshotEntry(entry: unknown): CanaryJournalEntry {
+  try {
+    if (typeof entry !== 'object' || entry === null) {
+      throw new TypeError('journal-unreadable');
+    }
+    const record = entry as { runId?: unknown; key?: unknown; recordedAtIso?: unknown };
+    const runId = record.runId;
+    const key = record.key;
+    const recordedAtIso = record.recordedAtIso;
+    if (
+      typeof runId !== 'string' ||
+      !(key === null || typeof key === 'string') ||
+      typeof recordedAtIso !== 'string' ||
+      Number.isNaN(Date.parse(recordedAtIso))
+    ) {
+      throw new TypeError('journal-unreadable');
+    }
+    return { runId, key, recordedAtIso };
+  } catch {
+    throw new TypeError('journal-unreadable');
   }
-  const record = entry as { runId?: unknown; key?: unknown };
-  return typeof record.runId === 'string' && (record.key === null || typeof record.key === 'string');
 }
 
 function isCanaryRun(run: unknown): run is CanaryRun {
@@ -283,9 +299,14 @@ export async function computeCanaryValues(
     if (typeof attempt !== 'object' || attempt === null) {
       throw new TypeError('attempts-unreadable');
     }
-    const record = attempt as Parameters<typeof addAttemptCanaries>[1];
-    addAttemptCanaries(values, record);
-    workOrderIds.add(record.workOrderId);
+    try {
+      const record = attempt as Parameters<typeof addAttemptCanaries>[1];
+      const workOrderId = record.workOrderId;
+      addAttemptCanaries(values, record);
+      workOrderIds.add(workOrderId);
+    } catch {
+      throw new TypeError('attempts-unreadable');
+    }
   }
 
   const reader = budgetedJournalReader(ports.journal);
@@ -309,10 +330,8 @@ export async function computeCanaryValues(
       throw new TypeError('journal-unreadable');
     }
     const byRun = new Map<string, CanaryJournalEntry[]>();
-    for (const entry of everything) {
-      if (!isValidEntry(entry)) {
-        throw new TypeError('journal-unreadable');
-      }
+    for (const raw of everything) {
+      const entry = snapshotEntry(raw);
       const list = byRun.get(entry.runId) ?? [];
       list.push(entry);
       byRun.set(entry.runId, list);
@@ -336,16 +355,19 @@ export async function computeCanaryValues(
         ? run.runId === (selection as { runId: string }).runId
         : run.workOrderId === (selection as { workOrderId: string }).workOrderId,
     );
+    if (kind === 'run' && chosen.length === 0) {
+      throw new TypeError('canary-selection-invalid');
+    }
     const grouped = await reader.grouped(chosen.map((run) => run.runId));
     if (!(grouped instanceof Map)) {
       throw new TypeError('journal-unreadable');
     }
     for (const run of chosen) {
       const entries: unknown = grouped.get(run.runId);
-      if (!Array.isArray(entries) || !entries.every(isValidEntry)) {
+      if (!Array.isArray(entries)) {
         throw new TypeError('journal-unreadable');
       }
-      selected.push({ run, entries });
+      selected.push({ run, entries: entries.map(snapshotEntry) });
     }
   }
 

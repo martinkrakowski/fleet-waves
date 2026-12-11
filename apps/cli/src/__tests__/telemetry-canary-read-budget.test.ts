@@ -175,7 +175,7 @@ describe('telemetry canary value reads (TELEMCAN1)', () => {
     expect(values).toEqual(['lane-0', 'proj-0', 'r0/step-run-0', 'repo-0', 'task-0', 'wo-0']);
   });
 
-  it('a throwing getter on an attempt id rejects without carrying a value', async () => {
+  it('a throwing attempt id getter refuses with attempts-unreadable and never carries the getter value', async () => {
     const attempt = {
       get id(): string {
         throw new Error('getter-secret-value');
@@ -183,7 +183,74 @@ describe('telemetry canary value reads (TELEMCAN1)', () => {
       workOrderId: 'wo-0',
     };
     const { ports } = makePorts(1, { attempts: [attempt] });
-    await expect(computeCanaryValues(ports, WINDOW, NOW)).rejects.toThrow();
+    let caught: unknown;
+    try {
+      await computeCanaryValues(ports, WINDOW, NOW);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toBe('attempts-unreadable');
+    expect(JSON.stringify([(caught as Error).message, String(caught)])).not.toContain('getter-secret-value');
+  });
+
+  it('a throwing journal entry key getter refuses with journal-unreadable and never carries the getter value', async () => {
+    const entry = {
+      runId: 'run-0',
+      recordedAtIso: '2026-10-02T00:00:00.000Z',
+      get key(): string {
+        throw new Error('key-secret-value');
+      },
+    };
+    for (const selection of [WINDOW, { kind: 'run', runId: 'run-0' } as const]) {
+      const journal = {
+        listAll: async () => [entry],
+        listForRuns: async () => new Map([['run-0', [entry]]]),
+      };
+      const { ports } = makePorts(1, { journal });
+      let caught: unknown;
+      try {
+        await computeCanaryValues(ports, selection, NOW);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(TypeError);
+      expect((caught as Error).message).toBe('journal-unreadable');
+      expect(String(caught)).not.toContain('key-secret-value');
+    }
+  });
+
+  it('an entry whose key getter returns different values on each read is read once and uses the first value', async () => {
+    let reads = 0;
+    const entry = {
+      runId: 'run-0',
+      recordedAtIso: '2026-10-02T00:00:00.000Z',
+      get key(): string {
+        reads += 1;
+        return reads === 1 ? 'run-0/r0/first-read' : 'run-0/r0/later-read';
+      },
+    };
+    const { ports } = makePorts(1, { journal: { listAll: async () => [entry] } });
+    const values = await computeCanaryValues(ports, WINDOW, NOW);
+    expect(reads).toBe(1);
+    expect(values).toContain('r0/first-read');
+    expect(values).not.toContain('r0/later-read');
+  });
+
+  it('a run selection whose run id is absent from the run list refuses with canary-selection-invalid and reads no journal', async () => {
+    const { ports, counters } = makePorts(3);
+    expect(await refusal(computeCanaryValues(ports, { kind: 'run', runId: 'run-missing' }, NOW))).toBe(
+      'canary-selection-invalid',
+    );
+    expect(counters).toEqual({ grouped: 0, all: 0, perRun: 0 });
+  });
+
+  it('a window entry with a missing or unparseable recordedAtIso refuses with journal-unreadable instead of being skipped', async () => {
+    for (const recordedAtIso of ['not-a-date', undefined, 5]) {
+      const bad = { runId: 'run-0', key: 'run-0/r0/step-x', recordedAtIso };
+      const { ports } = makePorts(1, { journal: { listAll: async () => [bad] } });
+      expect(await refusal(computeCanaryValues(ports, WINDOW, NOW))).toBe('journal-unreadable');
+    }
   });
 
   it('a timed-out journal read rejects and yields no partial canary set', async () => {
