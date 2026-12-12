@@ -449,6 +449,11 @@ export class ReleaseParkedWorktreesUseCase {
       return refuse('state-changed');
     }
     const lastActivityIso = second.facts.lastActivityIso;
+    // The last step before the removal: the remote must still show the head just re-read.
+    const remoteNow = await this.remoteShows(context, second.facts.head, 'remote-moved', 'remote-unverified');
+    if (remoteNow !== null) {
+      return refuse(remoteNow);
+    }
     const removed = await this.call(() =>
       workspace.removeWorktree({
         repositoryRoot: clonePath,
@@ -590,8 +595,7 @@ export class ReleaseParkedWorktreesUseCase {
   private async pushAndVerify(context: RunContext, head: string): Promise<WorktreeReleaseRefusalReason | null> {
     const { remote } = this.deps;
     const push = remote?.pushBranch;
-    const read = remote?.readRemoteBranchHead;
-    if (remote === undefined || push === undefined || read === undefined) {
+    if (remote === undefined || push === undefined) {
       return 'not-configured';
     }
     const pushed = await this.call(() =>
@@ -606,11 +610,33 @@ export class ReleaseParkedWorktreesUseCase {
     if (!pushed.ok || this.record(pushed.value)?.['outcome'] !== 'pushed') {
       return 'push-failed';
     }
+    return this.remoteShows(context, head, 'origin-unverified', 'origin-unverified');
+  }
+
+  /**
+   * Read the remote branch back: null only when it equals `head`. `moved` is
+   * the refusal for a readable answer that differs (or no branch), `unverified`
+   * for an answer that could not be read.
+   */
+  private async remoteShows(
+    context: RunContext,
+    head: string,
+    moved: WorktreeReleaseRefusalReason,
+    unverified: WorktreeReleaseRefusalReason,
+  ): Promise<WorktreeReleaseRefusalReason | null> {
+    const { remote } = this.deps;
+    const read = remote?.readRemoteBranchHead;
+    if (remote === undefined || read === undefined) {
+      return 'not-configured';
+    }
     const remoteHead = await this.call(() =>
       read.call(remote, { repositoryRoot: context.clonePath, branchName: context.branchName, recordedHost: context.recordedHost }),
     );
     const answer = remoteHead.ok ? this.record(remoteHead.value) : null;
-    return answer?.['outcome'] === 'read' && answer['headSha'] === head ? null : 'origin-unverified';
+    if (answer?.['outcome'] !== 'read') {
+      return unverified;
+    }
+    return answer['headSha'] === head ? null : moved;
   }
 
   /** Save the tracked edits as a verified patch, then reset the worktree to HEAD. */

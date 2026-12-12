@@ -6,6 +6,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { types } from 'node:util';
 
 import type {
@@ -276,7 +280,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     const { useCase, calls, removeRequests, pushRequests, journal } = setup({ run: runRecord({ prNumber: 12 }) });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'inspect', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'inspect', 'ls-remote', 'remove', 'journal']);
     expect(pushRequests).toEqual([
       { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, recordedHost: HOST },
     ]);
@@ -323,7 +327,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'reset', 'inspect', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'reset', 'inspect', 'ls-remote', 'remove', 'journal']);
     expect(parseWorktreeReleasedDetail(journal[0]?.detail)?.patchPath).toBe(PATCH);
   });
 
@@ -383,6 +387,43 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     }
   });
 
+  it('re-reads the remote as the last step before the removal and keeps the worktree when it moved, vanished or cannot be read', async () => {
+    for (const [second, reason] of [
+      [() => ({ outcome: 'read', headSha: 'b'.repeat(40) }), 'remote-moved'],
+      [() => ({ outcome: 'read', headSha: null }), 'remote-moved'],
+      [() => ({ outcome: 'unknown', reason: 'ssh' }), 'remote-unverified'],
+      [
+        () => {
+          throw new Error('boom');
+        },
+        'remote-unverified',
+      ],
+    ] as const) {
+      let reads = 0;
+      const { useCase, calls, journal } = setup({
+        readRemote: () => {
+          reads += 1;
+          return reads === 1 ? { outcome: 'read', headSha: HEAD } : second();
+        },
+      });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls.filter((call) => call === 'ls-remote')).toHaveLength(2);
+      expect(calls).not.toContain('remove');
+      expect(journal).toEqual([]);
+    }
+    const ok = setup();
+    await ok.useCase.releaseParkedWorktrees(REAL);
+    expect(ok.calls[ok.calls.indexOf('remove') - 1]).toBe('ls-remote');
+  });
+
+  it('keeps the worktree when the local head changed between the two checks, even though the remote still matches the old head', async () => {
+    const { useCase, calls } = setup({
+      inspectSecond: () => ({ outcome: 'inspected', facts: facts({ head: 'c'.repeat(40) }) }),
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'state-changed' }] });
+    expect(calls).not.toContain('remove');
+  });
+
   it('keeps a dirty worktree when the patch cannot be saved and never resets or removes it', async () => {
     const dirty = () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
     for (const preserve of [
@@ -418,7 +459,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
       verify: () => true,
     });
     expect(await accepted.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ patchPath: PATCH }], refused: [] });
-    expect(accepted.calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'inspect', 'remove', 'journal']);
+    expect(accepted.calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'inspect', 'ls-remote', 'remove', 'journal']);
   });
 
   it('keeps the worktree when the reset fails', async () => {
@@ -738,5 +779,95 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     const { useCase, calls } = setup({ timeoutMs: 10, listAttempts: () => new Promise(() => undefined) });
     expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'timeout' }] });
     expect(calls).toEqual([]);
+  });
+});
+
+/** Real git against throwaway local repositories: a bare repository stands in for origin. */
+describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } }).trim();
+
+  function realSetup() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gcpark1a-'));
+    const bare = path.join(root, 'origin.git');
+    const clone = path.join(root, 'clone');
+    git(root, 'init', '--bare', '-q', bare);
+    git(root, 'init', '-q', clone);
+    git(clone, 'config', 'user.email', 'test@example.com');
+    git(clone, 'config', 'user.name', 'Test');
+    git(clone, 'remote', 'add', 'origin', bare);
+    fs.writeFileSync(path.join(clone, 'a.txt'), 'one\n');
+    git(clone, 'add', 'a.txt');
+    git(clone, 'commit', '-q', '-m', 'one');
+    git(clone, 'checkout', '-q', '-b', BRANCH);
+    const head = git(clone, 'rev-parse', 'HEAD');
+    const remote: ParkedWorktreeRemotePort = {
+      async pushBranch(request) {
+        // Never forced: a non-fast-forward is refused by git itself.
+        git(clone, 'push', '-q', 'origin', `${request.headSha}:refs/heads/${request.branchName}`);
+        return { outcome: 'pushed' };
+      },
+      async readRemoteBranchHead(request) {
+        const out = git(clone, 'ls-remote', 'origin', `refs/heads/${request.branchName}`);
+        return { outcome: 'read', headSha: out === '' ? null : (out.split(/\s+/)[0] ?? null) };
+      },
+    };
+    return { root, bare, clone, head, remote };
+  }
+
+  function useCaseFor(env: ReturnType<typeof realSetup>, onRemove: () => void, beforeRemoveCheck?: () => void) {
+    const base = setup({ inspect: () => ({ outcome: 'inspected', facts: facts({ head: env.head }) }) });
+    const deps = (base.useCase as unknown as { deps: ReleaseParkedWorktreesDependencies }).deps;
+    let inspections = 0;
+    return new ReleaseParkedWorktreesUseCase({
+      ...deps,
+      remote: env.remote,
+      workspace: {
+        ...(deps.workspace as ParkReleaseWorkspace),
+        async inspectWorktreeForRemoval() {
+          inspections += 1;
+          if (inspections === 2) {
+            beforeRemoveCheck?.();
+          }
+          return { outcome: 'inspected', facts: facts({ head: env.head }) } as InspectWorktreeForRemovalResult;
+        },
+        async archiveWorktreeHead() {
+          return { outcome: 'published' } as const;
+        },
+        async removeWorktree() {
+          onRemove();
+          return { outcome: 'removed', branchTip: env.head } as RemoveWorktreeResult;
+        },
+      },
+    });
+  }
+
+  it('releases a clean parked worktree after a real push, and keeps it when the bare remote branch is force-moved before the removal', async () => {
+    const released = realSetup();
+    try {
+      let removed = 0;
+      const result = await useCaseFor(released, () => (removed += 1)).releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [{ runId: RUN, headSha: released.head }], refused: [] });
+      expect(removed).toBe(1);
+      expect(git(released.bare, 'rev-parse', `refs/heads/${BRANCH}`)).toBe(released.head);
+    } finally {
+      fs.rmSync(released.root, { recursive: true, force: true });
+    }
+
+    const moved = realSetup();
+    try {
+      let removed = 0;
+      const forceMove = (): void => {
+        git(moved.clone, 'commit', '-q', '--allow-empty', '-m', 'other');
+        git(moved.clone, 'push', '-q', '--force', 'origin', `HEAD:refs/heads/${BRANCH}`);
+        git(moved.clone, 'reset', '-q', '--hard', moved.head);
+      };
+      const result = await useCaseFor(moved, () => (removed += 1), forceMove).releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'remote-moved' }] });
+      expect(removed).toBe(0);
+      expect(git(moved.bare, 'rev-parse', `refs/heads/${BRANCH}`)).not.toBe(moved.head);
+    } finally {
+      fs.rmSync(moved.root, { recursive: true, force: true });
+    }
   });
 });

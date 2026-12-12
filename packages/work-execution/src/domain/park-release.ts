@@ -41,6 +41,8 @@ export type WorktreeReleaseRefusalReason =
   | 'archive-unknown'
   | 'push-failed'
   | 'origin-unverified'
+  | 'remote-moved'
+  | 'remote-unverified'
   | 'patch-failed'
   | 'reset-failed'
   | 'state-changed'
