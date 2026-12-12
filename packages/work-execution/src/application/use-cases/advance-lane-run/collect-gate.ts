@@ -328,17 +328,17 @@ async function recordGateReceipts(
   key: string,
   request: AdvanceLaneRunRequest,
   results: readonly GatePredicateResult[],
-): Promise<boolean> {
+): Promise<string | null> {
   const gateReceipts = ctx.deps.gateReceipts;
   if (gateReceipts === undefined) {
-    return true;
+    return null;
   }
-  // Every read and write below is guarded: a throw is `false` (gate-unknown),
+  // Every read and write below is guarded: a throw is a fixed detail code (gate-unknown),
   // never an exception out of the gate step.
   try {
     return await recordGateReceiptsGuarded(ctx, record, latest, key, request, results, gateReceipts);
   } catch {
-    return false;
+    return 'receipt-store-error';
   }
 }
 
@@ -350,31 +350,31 @@ async function recordGateReceiptsGuarded(
   request: AdvanceLaneRunRequest,
   results: readonly GatePredicateResult[],
   gateReceipts: NonNullable<AdvanceStepContext['deps']['gateReceipts']>,
-): Promise<boolean> {
+): Promise<string | null> {
   // The manifest read verifies the digest itself (SEC-5b): the gate receipts
   // never depend on a check made in another step. An absent manifest (nothing
   // recorded to read) keeps today's skip; anything read but not verified
   // fails closed, never trusting a changed manifest.
   const read = await readFrozenManifestVerified(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
   if (read.kind === 'absent') {
-    return true;
+    return null;
   }
   if (read.kind === 'unverified') {
-    return false;
+    return 'manifest-unverified';
   }
   const manifest = read.manifest;
   const checks = manifestAcceptanceChecks(manifest);
   if (checks === null || latest.artifacts === null) {
-    return true;
+    return null;
   }
   const reviewAssessment = ctx.deps.reviewAssessment;
   const workOrderRepo = ctx.deps.workOrderRepo;
   if (reviewAssessment === undefined || workOrderRepo === undefined) {
-    return false;
+    return 'receipt-store-not-wired';
   }
   const workOrder = await workOrderRepo.findWorkOrderById(record.workOrderId);
   if (workOrder === null) {
-    return false;
+    return 'work-order-missing';
   }
   // The implementer of an attempt is the model that ran it — the same value
   // the review step opens the evidence assessment with — so a fix attempt
@@ -392,13 +392,13 @@ async function recordGateReceiptsGuarded(
   const recorded = runnerModel !== null && runnerModel.trim().length > 0 ? runnerModel : null;
   const implementerModel = recorded ?? (latest.kind === 'fix' ? null : manifestModel);
   if (typeof implementerModel !== 'string' || implementerModel.trim().length === 0) {
-    return false;
+    return 'implementer-unknown';
   }
   const commandResults = results.filter((result) => result.kind === 'command');
   // One result per check, and distinct names: a repeated name would let one
   // recorded receipt stand for two checks in the assessment.
   if (commandResults.length !== checks.length || new Set(checks).size !== checks.length) {
-    return false;
+    return 'receipt-checks-mismatch';
   }
   const opened = await reviewAssessment.openReviewAssessment({
     attemptId: latest.id,
@@ -409,7 +409,7 @@ async function recordGateReceiptsGuarded(
     requiredChecks: checks,
   });
   if (opened.outcome !== 'open') {
-    return false;
+    return opened.reason === 'unreadable' ? 'assessment-store-unreadable' : 'assessment-' + opened.reason;
   }
   const diffRefusal =
     ctx.deps.isProxy === undefined ? null : diffCheckRefusalOf(results, ctx.deps.isProxy);
@@ -440,7 +440,7 @@ async function recordGateReceiptsGuarded(
       })),
     });
   // A recorded answer counts only when every check got its receipt.
-  return outcome.outcome === 'recorded' && outcome.count === checks.length;
+  return outcome.outcome === 'recorded' && outcome.count === checks.length ? null : 'receipt-unrecorded';
 }
 
 /**
@@ -607,8 +607,8 @@ export async function runGateBody(ctx: AdvanceStepContext,
     // KF-13a: record one verification receipt per acceptance check before the
     // run-result is appended; any failure fails closed to `gate-unknown`.
     const recorded = await recordGateReceipts(ctx, record, latest, key, request, verdict.results ?? []);
-    if (!recorded) {
-      const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+    if (recorded !== null) {
+      const resultRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', recorded);
       if (resultRefusal !== null) {
         return refusedResult(resultRefusal);
       }
@@ -920,8 +920,8 @@ async function runTargetedRerun(
   if (plan === null) {
     return null;
   }
-  const unknown = async (): Promise<AdvanceLaneRunResult> => {
-    const unknownRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown');
+  const unknown = async (detail: string | null = null): Promise<AdvanceLaneRunResult> => {
+    const unknownRefusal = await appendRunResult(ctx, request, key, 'ambiguous', 'gate-unknown', detail);
     if (unknownRefusal !== null) {
       return refusedResult(unknownRefusal);
     }
@@ -955,8 +955,8 @@ async function runTargetedRerun(
   }
   if (answer.verdict === 'passed' && wellFormed && rerunResults.every((result) => result.verdict === 'pass')) {
     const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults);
-    if (!recorded) {
-      return unknown();
+    if (recorded !== null) {
+      return unknown(recorded);
     }
     const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', 'passed-after-targeted-rerun');
     if (passedRefusal !== null) {

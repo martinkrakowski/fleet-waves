@@ -27,6 +27,7 @@ import type { AttemptRecord, CapacityReservationRecord } from '../../domain/exec
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
 import { gatingViewOf } from './gate-progress.js';
+import { ambiguousGateParkDetail } from './run-journal-reads.js';
 import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -229,6 +230,9 @@ function latestHeadRefusalDetail(
  */
 function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): string | null {
   const parked = record.parked;
+  if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
+    return ambiguousGateParkDetail(record.runId, entries);
+  }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {
     return null;
   }
