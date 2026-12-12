@@ -79,6 +79,21 @@ describe('sparse blocker lists', () => {
   });
 });
 
+describe('sparse overlaps', () => {
+  it('omits overlaps when the array has a hole, never reading the entries around it', () => {
+    const sparse = new Array<unknown>(3);
+    sparse[0] = { kind: 'run', id: RUN_A, path: 'p' };
+    sparse[2] = { kind: 'attempt', id: ATT_A, path: 'q' };
+    expect(sanitizeAdmissionBlockersForOutput({ runIds: [RUN_A], attemptIds: [], overlaps: sparse })).toEqual({
+      runIds: [RUN_A],
+      attemptIds: [],
+    });
+    expect(formatAdmissionNoCapacityLog({ runIds: [RUN_A], attemptIds: [], overlaps: sparse })).toBe(
+      `blocked by 1 run(s) and 0 reservation(s): ${RUN_A}`,
+    );
+  });
+});
+
 describe('sanitizeAdmissionBlockersForOutput: overlaps', () => {
   it('maps overlap entries to closed path codes and never echoes raw paths', () => {
     const out = sanitizeAdmissionBlockersForOutput({

@@ -1139,7 +1139,11 @@ function readBlockerOverlaps(source: object): readonly BlockerOverlapRead[] | nu
   const scan = Math.min(length, ADMISSION_BLOCKER_ARRAY_SCAN_LIMIT);
   for (let index = 0; index < scan; index += 1) {
     const entry = safeOwnDataValue(field.value, String(index));
-    if (!entry.present || typeof entry.value !== 'object' || entry.value === null || safeIsArray(entry.value)) {
+    if (!entry.present) {
+      // A hole or an accessor: the list is not a dense array, so the field is omitted, never partly read.
+      return null;
+    }
+    if (typeof entry.value !== 'object' || entry.value === null || safeIsArray(entry.value)) {
       continue;
     }
     const kind = safeOwnDataValue(entry.value, 'kind');
