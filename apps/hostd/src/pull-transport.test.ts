@@ -120,6 +120,18 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect(f.requests.filter((request) => request.url.includes('/jobs/'))).toEqual([]);
   });
 
+  it('posts frames for every job id the guard accepts (vectors pinned by the guard-side test)', async () => {
+    for (const jobId of ['job-1', 'job:2.b', 'A', 'a.b_c-d', 'x'.repeat(128)]) {
+      const f = fixture(route(() => reply(200, text([{ ...grantLine, jobId }])), () => reply(200)));
+      const transport = f.make({ maxQueued: 8 });
+      const iterator = transport.receive()[Symbol.asyncIterator]();
+      await iterator.next();
+      transport.send({ ...frameLine, jobId });
+      await settle();
+      expect(f.requests.at(-1)?.url).toBe(`${BASE}/runner/v1/jobs/${jobId}/frames`);
+    }
+  });
+
   it('a grant token outside the guard pattern fails before the port is asked and before any post', async () => {
     const f = fixture(route(() => reply(200, text([{ ...grantLine, jobToken: 'tok-1' }])), () => reply(200)));
     const transport = f.make();
