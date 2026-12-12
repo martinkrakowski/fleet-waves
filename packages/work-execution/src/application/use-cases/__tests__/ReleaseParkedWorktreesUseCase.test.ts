@@ -1,0 +1,742 @@
+/**
+ * GCPARK1a: ReleaseParkedWorktreesUseCase. Fakes only: no real worktree, host,
+ * remote or state directory is touched. Each test asserts the call sequence
+ * (push, patch, remove, journal) as well as the verdict, so a check replaced by
+ * a constant fails one of a pair.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
+
+import type {
+  ActionJournalEntryRecord,
+  AttemptRecord,
+  CapacityReservationRecord,
+} from '../../../domain/execution-records.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import { parseWorktreeReleasedDetail } from '../../../domain/park-release.js';
+import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import type {
+  InspectWorktreeForRemovalResult,
+  RemoveWorktreeRequest,
+  RemoveWorktreeResult,
+} from '../../ports/out/WorkspacePort.out-port.js';
+import { ReleaseParkedWorktreesUseCase } from '../ReleaseParkedWorktreesUseCase.use-case.js';
+import type {
+  ParkReleaseWorkspace,
+  ParkedWorktreeRemotePort,
+  ReleaseParkedWorktreesDependencies,
+} from '../ReleaseParkedWorktreesUseCase.use-case.js';
+
+const RUN = 'run-01JB000000000000000000000A';
+const WORK_ORDER = 'wo-1';
+const ATTEMPT = 'attempt-1';
+const HEAD = 'a'.repeat(40);
+const BRANCH = `fleet/${RUN}`;
+const WORKTREE = '/srv/fleet/worktrees/example';
+const PATCH = `${WORKTREE}.${ATTEMPT}.park.patch`;
+const PARKED_AT = '2026-12-11T10:00:00.000Z';
+const NOW = '2026-12-11T12:00:00.000Z';
+const ACTIVITY = '2026-12-11T09:59:00.000Z';
+
+const HOST = {
+  kind: 'opencode' as const,
+  remotePort: 4166,
+  host: 'lane-host',
+  hostName: 'lane-host',
+  agent: null,
+  model: null,
+  variant: null,
+};
+
+function runRecord(overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
+  return {
+    version: 1,
+    runId: RUN,
+    workOrderId: WORK_ORDER,
+    tier: 2,
+    seatPlanRef: 'c'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: [ATTEMPT],
+    prNumber: null,
+    parked: { reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'gating', questionId: null },
+    parkCount: 1,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'policy-1',
+    ...overrides,
+  } as LaneRunRecord;
+}
+
+function attemptRecord(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
+  return {
+    id: ATTEMPT,
+    workOrderId: WORK_ORDER,
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: WORKTREE,
+    baseCommit: 'b'.repeat(40),
+    state: 'ended',
+    outcome: null,
+    briefDigest: 'b'.repeat(64),
+    briefPackagePath: '.lane/brief-package',
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: null,
+    runner: HOST,
+    createdAtIso: PARKED_AT,
+    updatedAtIso: PARKED_AT,
+    ...overrides,
+  };
+}
+
+type Facts = Extract<InspectWorktreeForRemovalResult, { outcome: 'inspected' }>['facts'];
+
+function facts(overrides: Partial<Facts> = {}): Facts {
+  return {
+    path: WORKTREE,
+    head: HEAD,
+    branch: BRANCH,
+    detached: false,
+    headOnDefault: false,
+    status: { tracked: 0, untracked: 0, unmerged: 0 },
+    locked: false,
+    inProgressOperations: [],
+    lastActivity: { iso: ACTIVITY, unknown: false },
+    sizeBytes: 1,
+    ...overrides,
+  };
+}
+
+interface Options {
+  run?: LaneRunRecord;
+  journalState?: LaneRunStateValue;
+  parkedAtIso?: string;
+  attempt?: AttemptRecord | null;
+  extraAttempts?: AttemptRecord[];
+  reservations?: unknown;
+  runs?: unknown;
+  listForRun?: () => Promise<unknown>;
+  listAttempts?: () => Promise<unknown>;
+  inspect?: () => Promise<unknown> | unknown;
+  inspectSecond?: () => unknown;
+  archive?: () => unknown;
+  push?: () => unknown;
+  readRemote?: () => unknown;
+  preserve?: () => unknown;
+  verify?: () => unknown;
+  reset?: () => unknown;
+  remove?: () => unknown;
+  append?: () => Promise<void>;
+  getRun?: () => Promise<unknown>;
+  withoutRemote?: 'push' | 'read' | 'all';
+  withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'reset';
+  timeoutMs?: number;
+}
+
+function setup(options: Options = {}) {
+  const calls: string[] = [];
+  const removeRequests: RemoveWorktreeRequest[] = [];
+  const pushRequests: unknown[] = [];
+  const journal: ActionJournalEntryRecord[] = [];
+  let inspectCount = 0;
+  const run = options.run ?? runRecord();
+  const attempts = [...(options.attempt === null ? [] : [options.attempt ?? attemptRecord()]), ...(options.extraAttempts ?? [])];
+
+  const workspace = {
+    async inspectWorktreeForRemoval() {
+      calls.push('inspect');
+      inspectCount += 1;
+      if (inspectCount > 1 && options.inspectSecond !== undefined) {
+        return options.inspectSecond();
+      }
+      return options.inspect !== undefined ? options.inspect() : { outcome: 'inspected', facts: facts() };
+    },
+    async removeWorktree(request: RemoveWorktreeRequest) {
+      calls.push('remove');
+      removeRequests.push(request);
+      return (options.remove !== undefined ? options.remove() : { outcome: 'removed', branchTip: HEAD }) as RemoveWorktreeResult;
+    },
+    async archiveWorktreeHead() {
+      calls.push('archive');
+      return options.archive !== undefined ? options.archive() : { outcome: 'archived', ref: `refs/archive/${RUN}` };
+    },
+    async preserveWorktreeEdits() {
+      calls.push('preserve');
+      return options.preserve !== undefined ? options.preserve() : { outcome: 'preserved', patchPath: PATCH, patchBytes: 10 };
+    },
+    async verifySavedPatch() {
+      calls.push('verify');
+      return options.verify !== undefined ? options.verify() : true;
+    },
+    async resetWorktreeToHead() {
+      calls.push('reset');
+      return options.reset !== undefined ? options.reset() : { outcome: 'reset', headCommit: HEAD };
+    },
+  } as unknown as Record<string, unknown>;
+  if (options.withoutWorkspace !== undefined) {
+    delete workspace[
+      { archive: 'archiveWorktreeHead', preserve: 'preserveWorktreeEdits', verify: 'verifySavedPatch', reset: 'resetWorktreeToHead' }[
+        options.withoutWorkspace
+      ]
+    ];
+  }
+
+  const remote: ParkedWorktreeRemotePort = {
+    async pushBranch(request) {
+      calls.push('push');
+      pushRequests.push(request);
+      return (options.push !== undefined ? options.push() : { outcome: 'pushed' }) as { outcome: 'pushed' };
+    },
+    async readRemoteBranchHead() {
+      calls.push('ls-remote');
+      return (options.readRemote !== undefined ? options.readRemote() : { outcome: 'read', headSha: HEAD }) as {
+        outcome: 'read';
+        headSha: string;
+      };
+    },
+  };
+  if (options.withoutRemote === 'push' || options.withoutRemote === 'all') {
+    delete remote.pushBranch;
+  }
+  if (options.withoutRemote === 'read' || options.withoutRemote === 'all') {
+    delete remote.readRemoteBranchHead;
+  }
+
+  const deps: ReleaseParkedWorktreesDependencies = {
+    runRepo: {
+      async list() {
+        return ('runs' in options ? options.runs : [run]) as readonly LaneRunRecord[];
+      },
+      async get() {
+        return (options.getRun !== undefined ? await options.getRun() : run) as LaneRunRecord | null;
+      },
+    },
+    runJournal: {
+      async listForRun() {
+        if (options.listForRun !== undefined) {
+          return (await options.listForRun()) as never;
+        }
+        return [
+          laneRunConductEntry('01JB0000000000000000000001', RUN, 'gating', '2026-12-11T09:00:00.000Z'),
+          laneRunConductEntry('01JB0000000000000000000002', RUN, options.journalState ?? 'parked', options.parkedAtIso ?? PARKED_AT),
+        ];
+      },
+    },
+    attemptRepo: {
+      async listAttemptsByWorkOrder() {
+        return (options.listAttempts !== undefined ? await options.listAttempts() : attempts) as never;
+      },
+    },
+    workOrderRepo: {
+      async findWorkOrderById() {
+        return { id: WORK_ORDER, projectId: 'project-a' } as never;
+      },
+    },
+    executionJournal: {
+      async listActiveReservations() {
+        return (options.reservations ?? []) as readonly CapacityReservationRecord[];
+      },
+      async appendJournalEntry(entry) {
+        calls.push('journal');
+        if (options.append !== undefined) {
+          await options.append();
+        }
+        journal.push(entry);
+      },
+    },
+    profileRead: {
+      async readProjectProfile() {
+        return {
+          projectId: 'project-a',
+          status: 'active',
+          repository: 'https://example.com/example.git',
+          clones: { 'lane-host': { path: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees' } },
+          gateProcedures: [],
+          revision: 1,
+        } as never;
+      },
+    },
+    workspace: workspace as unknown as ParkReleaseWorkspace,
+    remote,
+    isProxy: types.isProxy,
+    now: () => NOW,
+    ...(options.timeoutMs === undefined ? {} : { storeCallTimeoutMs: options.timeoutMs }),
+  };
+  return { useCase: new ReleaseParkedWorktreesUseCase(deps), calls, removeRequests, pushRequests, journal };
+}
+
+const REAL = { dryRun: false } as const;
+
+describe('ReleaseParkedWorktreesUseCase', () => {
+  it('pushes a clean parked worktree past grace, verifies origin, removes it and journals the fact last', async () => {
+    const { useCase, calls, removeRequests, pushRequests, journal } = setup({ run: runRecord({ prNumber: 12 }) });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'inspect', 'remove', 'journal']);
+    expect(pushRequests).toEqual([
+      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, recordedHost: HOST },
+    ]);
+    expect(removeRequests).toHaveLength(1);
+    expect(removeRequests[0]).toMatchObject({
+      repositoryRoot: '/srv/fleet/clone',
+      worktreeRoot: '/srv/fleet/worktrees',
+      worktreePath: WORKTREE,
+      expectedHead: HEAD,
+      expectedBranch: BRANCH,
+      expectedLastActivityIso: ACTIVITY,
+      manifest: { kind: 'force-unsealed', attemptId: ATTEMPT, approvalReference: 'archive-ref' },
+    });
+    expect(journal).toHaveLength(1);
+    expect(journal[0]).toMatchObject({ action: 'collect', status: 'completed', attemptId: ATTEMPT, workOrderId: WORK_ORDER });
+    expect(parseWorktreeReleasedDetail(journal[0]?.detail)).toEqual({
+      runId: RUN,
+      attemptId: ATTEMPT,
+      worktreePath: WORKTREE,
+      branchName: BRANCH,
+      headSha: HEAD,
+      patchPath: null,
+      releasedAtIso: NOW,
+    });
+  });
+
+  it('uses the run branch recorded on the run and pushes only to it', async () => {
+    const { useCase, pushRequests } = setup({
+      run: runRecord({ branchName: 'fleet/custom' }),
+      inspect: () => ({ outcome: 'inspected', facts: facts({ branch: 'fleet/custom' }) }),
+    });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ outcome: 'completed', released: [{ branchName: 'fleet/custom' }] });
+    expect(pushRequests).toMatchObject([{ branchName: 'fleet/custom' }]);
+  });
+
+  it('saves a dirty worktree as a patch, resets it, re-inspects clean, removes it and records the patch in the fact', async () => {
+    let inspected = 0;
+    const { useCase, calls, journal } = setup({
+      inspect: () => {
+        inspected += 1;
+        return { outcome: 'inspected', facts: facts({ status: { tracked: inspected === 1 ? 2 : 0, untracked: 0, unmerged: 0 } }) };
+      },
+    });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'reset', 'inspect', 'remove', 'journal']);
+    expect(parseWorktreeReleasedDetail(journal[0]?.detail)?.patchPath).toBe(PATCH);
+  });
+
+  it('keeps a worktree whose reset left it dirty and removes nothing', async () => {
+    const { useCase, calls, journal } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 2, untracked: 0, unmerged: 0 } }) }),
+    });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ outcome: 'completed', released: [], refused: [{ runId: RUN, reason: 'state-changed' }] });
+    expect(calls).not.toContain('remove');
+    expect(journal).toEqual([]);
+  });
+
+  it('keeps a worktree with untracked files, which the patch cannot save', async () => {
+    const { useCase, calls } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 0, untracked: 3, unmerged: 0 } }) }),
+    });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
+    expect(calls).toEqual(['inspect']);
+  });
+
+  it('keeps the worktree and returns a typed refusal when the push fails, throws or times out', async () => {
+    for (const push of [
+      () => ({ outcome: 'refused', reason: 'non-fast-forward' }),
+      () => ({ outcome: 'unknown', reason: 'ssh' }),
+      () => {
+        throw new Error('boom');
+      },
+      () => undefined,
+      () => ({ outcome: 'pushed', extra: true, hostile: new Proxy({}, {}) }),
+    ]) {
+      const { useCase, calls, journal } = setup({ push });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ outcome: 'completed', released: [], refused: [{ runId: RUN, reason: 'push-failed' }] });
+      expect(calls).not.toContain('remove');
+      expect(calls).not.toContain('ls-remote');
+      expect(journal).toEqual([]);
+    }
+  });
+
+  it('keeps the worktree when the remote does not show the pushed head (ls-remote disagrees, is absent or unknown)', async () => {
+    for (const readRemote of [
+      () => ({ outcome: 'read', headSha: 'b'.repeat(40) }),
+      () => ({ outcome: 'read', headSha: null }),
+      () => ({ outcome: 'unknown', reason: 'ssh' }),
+      () => {
+        throw new Error('boom');
+      },
+    ]) {
+      const { useCase, calls, journal } = setup({ readRemote });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'origin-unverified' }] });
+      expect(calls).toContain('push');
+      expect(calls).not.toContain('remove');
+      expect(journal).toEqual([]);
+    }
+  });
+
+  it('keeps a dirty worktree when the patch cannot be saved and never resets or removes it', async () => {
+    const dirty = () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
+    for (const preserve of [
+      () => ({ outcome: 'error', reason: 'disk' }),
+      () => ({ outcome: 'refused', reason: 'git-refused' }),
+      () => ({ outcome: 'refused', reason: 'nothing-to-preserve' }),
+      () => {
+        throw new Error('boom');
+      },
+    ]) {
+      const { useCase, calls, journal } = setup({ inspect: dirty, preserve });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
+      expect(calls).not.toContain('reset');
+      expect(calls).not.toContain('remove');
+      expect(journal).toEqual([]);
+    }
+  });
+
+  it('counts an existing patch as saved only when verifySavedPatch confirms it matches the worktree', async () => {
+    const dirty = () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
+    const exists = () => ({ outcome: 'refused', reason: 'destination-exists' });
+    const rejected = setup({ inspect: dirty, preserve: exists, verify: () => false });
+    expect(await rejected.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
+    expect(rejected.calls).toContain('verify');
+    expect(rejected.calls).not.toContain('reset');
+    expect(rejected.calls).not.toContain('remove');
+
+    const accepted = setup({
+      inspect: dirty,
+      inspectSecond: () => ({ outcome: 'inspected', facts: facts() }),
+      preserve: exists,
+      verify: () => true,
+    });
+    expect(await accepted.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ patchPath: PATCH }], refused: [] });
+    expect(accepted.calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'inspect', 'remove', 'journal']);
+  });
+
+  it('keeps the worktree when the reset fails', async () => {
+    const { useCase, calls } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      reset: () => ({ outcome: 'refused', reason: 'git-refused' }),
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'reset-failed' }] });
+    expect(calls).not.toContain('remove');
+  });
+
+  it('keeps a parked worktree within the grace period: skipped, no push, no patch, no removal', async () => {
+    const { useCase, calls } = setup({ parkedAtIso: '2026-12-11T11:45:00.000Z' });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [], refused: [], skipped: [{ runId: RUN, reason: 'within-grace' }] });
+    expect(calls).toEqual([]);
+  });
+
+  it('honours the requested grace: a park 15 minutes old is released at 10 minutes and kept at 20', async () => {
+    const parkedAtIso = '2026-12-11T11:45:00.000Z';
+    expect(await setup({ parkedAtIso }).useCase.releaseParkedWorktrees({ dryRun: false, graceMinutes: 20 })).toMatchObject({
+      released: [],
+      skipped: [{ reason: 'within-grace' }],
+    });
+    expect(await setup({ parkedAtIso }).useCase.releaseParkedWorktrees({ dryRun: false, graceMinutes: 10 })).toMatchObject({
+      released: [{ runId: RUN }],
+    });
+  });
+
+  it('keeps the worktree while an attempt of the work order is live', async () => {
+    for (const state of ['running', 'dispatching', 'reconciling', 'blocked', 'intent-recorded'] as const) {
+      const { useCase, calls } = setup({ extraAttempts: [attemptRecord({ id: 'attempt-2', state })] });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [], refused: [], skipped: [{ runId: RUN, reason: 'live-attempt' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('keeps the worktree while a reservation holds one of its attempts', async () => {
+    const reservation: CapacityReservationRecord = {
+      id: 'res-1',
+      attemptId: ATTEMPT,
+      hostId: 'lane-host',
+      slotIndex: 0,
+      held: true,
+      seatTool: null,
+      reservedAtIso: PARKED_AT,
+      releasedAtIso: null,
+    };
+    const { useCase, calls } = setup({ reservations: [reservation] });
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(result).toMatchObject({ released: [], skipped: [{ runId: RUN, reason: 'live-attempt' }] });
+    expect(calls).toEqual([]);
+  });
+
+  it('leaves active, terminal and unknown runs untouched', async () => {
+    for (const journalState of ['gating', 'merged', 'stopped', 'ready'] as const) {
+      const { useCase, calls } = setup({ journalState });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      expect(result).toMatchObject({ released: [], refused: [], skipped: [{ runId: RUN, reason: 'not-parked' }] });
+      expect(calls).toEqual([]);
+    }
+    const unparked = setup({ run: runRecord({ parked: null }) });
+    expect(await unparked.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [], skipped: [] });
+    expect(unparked.calls).toEqual([]);
+  });
+
+  it('refuses a run whose parked conduct entry is missing and keeps the worktree', async () => {
+    const { useCase, calls } = setup({
+      listForRun: async () => [laneRunConductEntry('01JB0000000000000000000001', RUN, 'parked', 'not a time')],
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN }] });
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses a branch-mismatched, detached, locked or busy worktree and keeps it', async () => {
+    const cases: [Partial<Facts>, string][] = [
+      [{ branch: 'fleet/other' }, 'branch-mismatch'],
+      [{ branch: null, detached: true }, 'detached'],
+      [{ locked: true }, 'locked'],
+      [{ inProgressOperations: ['rebase-merge'] }, 'busy'],
+      [{ lastActivity: { iso: null, unknown: false } }, 'busy'],
+      [{ lastActivity: { iso: ACTIVITY, unknown: true } }, 'busy'],
+      [{ processInside: true }, 'busy'],
+      [{ processInside: null }, 'busy'],
+    ];
+    for (const [override, reason] of cases) {
+      const { useCase, calls } = setup({ inspect: () => ({ outcome: 'inspected', facts: facts(override) }) });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls).toEqual(['inspect']);
+    }
+  });
+
+  it('skips a worktree git no longer lists, and refuses one the workspace cannot answer for', async () => {
+    const gone = setup({ inspect: () => ({ outcome: 'refused', reason: 'not-a-linked-worktree' }) });
+    expect(await gone.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [], skipped: [{ reason: 'already-gone' }] });
+    for (const inspect of [() => ({ outcome: 'unknown', reason: 'ssh' }), () => ({ outcome: 'inspected', facts: { head: 'x' } }), () => null]) {
+      const unknown = setup({ inspect });
+      expect(await unknown.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'store-unreadable' }] });
+      expect(unknown.calls).toEqual(['inspect']);
+    }
+  });
+
+  it('refuses not-configured when a port method is missing, and keeps the worktree', async () => {
+    const cases: Options[] = [
+      { withoutRemote: 'push' },
+      { withoutRemote: 'read' },
+      { withoutRemote: 'all' },
+      { withoutWorkspace: 'archive' },
+      {
+        withoutWorkspace: 'preserve',
+        inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      },
+      {
+        withoutWorkspace: 'verify',
+        inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      },
+      {
+        withoutWorkspace: 'reset',
+        inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      },
+    ];
+    for (const options of cases) {
+      const { useCase, calls, journal } = setup(options);
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'not-configured' }] });
+      expect(calls.filter((call) => call !== 'inspect')).toEqual([]);
+      expect(journal).toEqual([]);
+    }
+  });
+
+  it('refuses and keeps the worktree when archiveWorktreeHead refuses, is unknown or throws', async () => {
+    const cases: [() => unknown, string][] = [
+      [() => ({ outcome: 'refused', reason: 'unknown-commit' }), 'archive-refused'],
+      [() => ({ outcome: 'unpublished' }), 'archive-refused'],
+      [() => ({ outcome: 'unknown', reason: 'ssh' }), 'archive-unknown'],
+      [() => ({ outcome: 'archived', ref: 'refs/heads/x' }), 'archive-unknown'],
+      [
+        () => {
+          throw new Error('boom');
+        },
+        'archive-unknown',
+      ],
+    ];
+    for (const [archive, reason] of cases) {
+      const { useCase, calls } = setup({ archive });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls).toEqual(['inspect', 'archive']);
+    }
+    for (const outcome of ['published', 'patch-equivalent']) {
+      expect(await setup({ archive: () => ({ outcome }) }).useCase.releaseParkedWorktrees(REAL)).toMatchObject({
+        released: [{ runId: RUN }],
+      });
+    }
+  });
+
+  it('keeps the run when its parked state changed between the first read and the removal', async () => {
+    let reads = 0;
+    const { useCase, calls, journal } = setup({
+      listForRun: async () => {
+        reads += 1;
+        return [
+          laneRunConductEntry('01JB0000000000000000000001', RUN, 'parked', PARKED_AT),
+          ...(reads > 1 ? [laneRunConductEntry('01JB0000000000000000000002', RUN, 'gating', NOW)] : []),
+        ];
+      },
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'state-changed' }] });
+    expect(calls).not.toContain('remove');
+    expect(journal).toEqual([]);
+
+    const resumed = setup({ getRun: async () => runRecord({ parked: null }) });
+    expect(await resumed.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'state-changed' }] });
+    expect(resumed.calls).not.toContain('remove');
+  });
+
+  it('keeps the run when HEAD moved between the two inspections', async () => {
+    const { useCase, calls } = setup({
+      inspectSecond: () => ({ outcome: 'inspected', facts: facts({ head: 'c'.repeat(40) }) }),
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'state-changed' }] });
+    expect(calls).not.toContain('remove');
+  });
+
+  it('reports remove-refused when removeWorktree refuses, and journals nothing', async () => {
+    const { useCase, journal } = setup({ remove: () => ({ outcome: 'refused', reason: 'head-moved' }) });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'remove-refused' }] });
+    expect(journal).toEqual([]);
+  });
+
+  it('reports remove-unknown when removeWorktree is partial, unknown, throws or answers an unreadable tip', async () => {
+    for (const remove of [
+      () => ({ outcome: 'partial', detail: 'directory-present' }),
+      () => ({ outcome: 'unknown', reason: 'ssh' }),
+      () => ({ outcome: 'removed', branchTip: 'nope' }),
+      () => null,
+      () => {
+        throw new Error('boom');
+      },
+    ]) {
+      const { useCase, journal } = setup({ remove });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'remove-unknown' }] });
+      expect(journal).toEqual([]);
+    }
+  });
+
+  it('reports journal-failed when the fact cannot be journalled after the removal succeeded', async () => {
+    const { useCase, calls } = setup({
+      append: async () => {
+        throw new Error('disk full');
+      },
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'journal-failed' }] });
+    expect(calls.indexOf('remove')).toBeLessThan(calls.indexOf('journal'));
+  });
+
+  it('dry run reports the candidate and calls no push, patch, reset, removal or journal', async () => {
+    const { useCase, calls, journal } = setup();
+    expect(await useCase.releaseParkedWorktrees({ dryRun: true })).toMatchObject({
+      outcome: 'completed',
+      dryRun: true,
+      released: [],
+      skipped: [{ runId: RUN, reason: 'dry-run' }],
+    });
+    expect(calls).toEqual(['inspect']);
+    expect(journal).toEqual([]);
+  });
+
+  it('stops after the requested number of releases', async () => {
+    const second = RUN.replace(/A$/, 'B');
+    const { useCase } = setup({
+      runs: [runRecord(), runRecord({ runId: second })],
+    });
+    const result = await useCase.releaseParkedWorktrees({ dryRun: true, maxReleases: 1 });
+    expect(result).toMatchObject({ skipped: [{ runId: RUN, reason: 'dry-run' }] });
+    expect((result as unknown as { skipped: unknown[] }).skipped).toHaveLength(1);
+  });
+
+  it('refuses hostile requests with a typed result and reads nothing', async () => {
+    const { useCase, calls } = setup();
+    const throwing = {
+      dryRun: false,
+      get nowIso(): string {
+        throw new Error('boom');
+      },
+    };
+    for (const request of [
+      null,
+      undefined,
+      'x',
+      { dryRun: 'false' },
+      {},
+      { dryRun: false, graceMinutes: 0 },
+      { dryRun: false, graceMinutes: '30' },
+      { dryRun: false, nowIso: 'tomorrow' },
+      new Proxy({ dryRun: false }, {}),
+      throwing,
+      JSON.parse('{"dryRun":false,"__proto__":{}}'),
+    ]) {
+      expect(await useCase.releaseParkedWorktrees(request)).toEqual({ outcome: 'refused', reason: 'invalid-input' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('returns store-unreadable when the run list throws, is not an array, has a hole or lies about its length', async () => {
+    const sparse = new Array(2);
+    sparse[0] = runRecord();
+    const cases: Options[] = [
+      { runs: null },
+      { runs: 'x' },
+      { runs: { length: 1, 0: runRecord() } },
+      { runs: sparse },
+      { runs: Object.assign(new Array(2 ** 31), {}) },
+      { runs: new Proxy([runRecord()], {}) },
+    ];
+    for (const options of cases) {
+      const { useCase, calls } = setup(options);
+      expect(await useCase.releaseParkedWorktrees(REAL)).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+      expect(calls).toEqual([]);
+    }
+    const { useCase } = setup();
+    const throwing = new ReleaseParkedWorktreesUseCase({
+      ...(useCase as unknown as { deps: ReleaseParkedWorktreesDependencies }).deps,
+      runRepo: {
+        async list() {
+          throw new Error('boom');
+        },
+        async get() {
+          return null;
+        },
+      },
+    });
+    expect(await throwing.releaseParkedWorktrees(REAL)).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+  });
+
+  it('refuses a malformed run record, journal, attempt list or attempt and keeps every worktree', async () => {
+    const malformedRun = setup({ runs: [{ runId: RUN }] });
+    expect(await malformedRun.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'record-malformed' }] });
+    const cases: [Options, string][] = [
+      [{ listForRun: async () => [{ kind: 'conduct' }] }, 'record-malformed'],
+      [{ listForRun: async () => 'x' }, 'store-unreadable'],
+      [{ listForRun: async () => Promise.reject(new Error('boom')) }, 'store-unreadable'],
+      [{ listAttempts: async () => 'x' }, 'store-unreadable'],
+      [{ listAttempts: async () => [{ id: ATTEMPT }] }, 'record-malformed'],
+      [{ listAttempts: async () => Promise.reject(new Error('boom')) }, 'store-unreadable'],
+      [{ reservations: 'x' }, 'store-unreadable'],
+      [{ reservations: [{ id: 'r' }] }, 'record-malformed'],
+      [{ attempt: null }, 'no-worktree'],
+    ];
+    for (const [options, reason] of cases) {
+      const { useCase, calls } = setup(options);
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('times out a hung store read and keeps the worktree', async () => {
+    const { useCase, calls } = setup({ timeoutMs: 10, listAttempts: () => new Promise(() => undefined) });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'timeout' }] });
+    expect(calls).toEqual([]);
+  });
+});
