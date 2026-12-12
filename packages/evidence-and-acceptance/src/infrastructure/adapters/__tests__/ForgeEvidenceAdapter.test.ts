@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { GhCommandResult } from '../ForgeEvidenceAdapter.adapter.js';
+import { UNREADABLE_REQUIRED_CONTEXTS } from '../../../application/ports/out/ForgeEvidencePort.out-port.js';
 import { ForgeEvidenceAdapter } from '../ForgeEvidenceAdapter.adapter.js';
 
 const HEAD = '1111111111111111111111111111111111111111';
@@ -495,13 +496,25 @@ describe('ForgeEvidenceAdapter', () => {
       expect(status.ciState).toBe('fail');
     });
 
-    it('does not let a non-required unrecognised bucket or a prototype-named check change a required pass', async () => {
-      const status = await read(
-        namedChecks([['build', 'pass'], ['test', 'pass'], ['sonar', 'nonsense'], ['__proto__', 'fail']]),
-        REQUIRED,
-      );
+    it('returns unknown when any check, required or not, carries an unrecognised bucket', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['test', 'pass'], ['sonar', 'nonsense']]), REQUIRED);
+      expect(status.ciState).toBe('unknown');
+      const required = await read(namedChecks([['build', 'nonsense'], ['test', 'pass']]), REQUIRED);
+      expect(required.ciState).toBe('unknown');
+      const absent = await read(namedChecks([['build', 'pass'], ['sonar', 'nonsense']]));
+      expect(absent.ciState).toBe('unknown');
+    });
+
+    it('lists a prototype-named failing check as non-required without touching any prototype', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['test', 'pass'], ['__proto__', 'fail']]), REQUIRED);
       expect(status.ciState).toBe('pass');
       expect(status.nonRequiredFailingChecks).toEqual(['__proto__']);
+    });
+
+    it('reports requiredContextsStatus unreadable for the shared unreadable marker, and every failing check blocks', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['sonar', 'fail']]), UNREADABLE_REQUIRED_CONTEXTS);
+      expect(status.ciState).toBe('fail');
+      expect(status.requiredContextsStatus).toBe('unreadable');
     });
 
     it('returns unknown CI when gh pr checks exits 0 with empty stdout', async () => {

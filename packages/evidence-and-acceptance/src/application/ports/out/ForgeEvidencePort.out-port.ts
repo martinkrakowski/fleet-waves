@@ -10,6 +10,12 @@ import type { EvidenceResultValue } from '../../../domain/value-objects/Evidence
 export const REQUIRED_CONTEXTS_STATUSES = ['known', 'absent', 'empty', 'malformed', 'unreadable'] as const;
 export type RequiredContextsStatus = (typeof REQUIRED_CONTEXTS_STATUSES)[number];
 
+/**
+ * What a caller forwards as `requiredContexts` when it could not read the list at all (a throwing
+ * accessor): the adapter answers `requiredContextsStatus: 'unreadable'` and every failing check blocks.
+ */
+export const UNREADABLE_REQUIRED_CONTEXTS: readonly string[] = Object.freeze([]) as readonly string[];
+
 export interface ReadForgeCheckStatusRequest {
   readonly candidateHeadSha: string;
   /** Required check names (merge policy shape); absent, empty or malformed fails closed. */

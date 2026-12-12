@@ -8,6 +8,7 @@
 
 import {
   REQUIRED_CONTEXTS_STATUSES,
+  UNREADABLE_REQUIRED_CONTEXTS,
   type ForgeEvidencePort,
   type ForgeCheckStatus,
   type ReadForgeCheckStatusRequest,
@@ -100,7 +101,8 @@ function readContextsStatus(status: ForgeCheckStatus): ForgeCheckStatus['require
 
 /**
  * The request's `requiredContexts` when present as an own data property. A throwing getter is
- * `unreadable` (forwarded as a marker the adapter treats as unreadable, so every failing check blocks).
+ * `unreadable` (forwarded as the shared marker, which the adapter reports as `unreadable` so every failing
+ * check blocks).
  */
 function readRequiredContexts(request: object): { readonly forward: boolean; readonly value?: unknown } {
   try {
@@ -108,14 +110,13 @@ function readRequiredContexts(request: object): { readonly forward: boolean; rea
     if (descriptor === undefined) {
       return { forward: false };
     }
-    return 'value' in descriptor ? { forward: true, value: descriptor.value } : { forward: true, value: UNREADABLE_CONTEXTS };
+    return 'value' in descriptor
+      ? { forward: true, value: descriptor.value }
+      : { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS };
   } catch {
-    return { forward: true, value: UNREADABLE_CONTEXTS };
+    return { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS };
   }
 }
-
-/** Never a valid list: a Proxy-free sentinel object the adapter refuses as `malformed`. */
-const UNREADABLE_CONTEXTS: unknown = Object.freeze({ unreadable: true });
 
 export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
   constructor(private readonly deps?: InspectHeadCiStateDependencies) {}

@@ -9,6 +9,7 @@ import type {
   ForgeEvidencePort,
   ReadForgeCheckStatusRequest,
 } from '../../ports/out/ForgeEvidencePort.out-port.js';
+import { UNREADABLE_REQUIRED_CONTEXTS } from '../../ports/out/ForgeEvidencePort.out-port.js';
 import { InspectHeadCiStateUseCase } from '../InspectHeadCiStateUseCase.use-case.js';
 
 const HEAD = '1'.repeat(40);
@@ -186,7 +187,7 @@ describe('InspectHeadCiStateUseCase', () => {
     }
   });
 
-  it('forwards an unreadable marker, not a thrown error, when request.requiredContexts getter throws', async () => {
+  it('forwards the unreadable marker, not a thrown error, when request.requiredContexts getter throws', async () => {
     const fake = new FakeForgeEvidencePort(statusFor('fail'));
     const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
     const request = { candidateHeadSha: HEAD } as { candidateHeadSha: string; requiredContexts?: readonly string[] };
@@ -199,7 +200,7 @@ describe('InspectHeadCiStateUseCase', () => {
     const result = await useCase.inspectHeadCiState(request);
     expect(result.state).toBe('failed');
     expect(fake.calls).toHaveLength(1);
-    expect(Array.isArray(fake.calls[0]?.requiredContexts)).toBe(false);
+    expect(fake.calls[0]?.requiredContexts).toBe(UNREADABLE_REQUIRED_CONTEXTS);
   });
 
   it('answers invalid-head without throwing when candidateHeadSha is a throwing getter', async () => {

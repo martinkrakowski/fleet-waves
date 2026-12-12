@@ -11,11 +11,12 @@
 import { types } from 'node:util';
 
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
-import type {
-  ForgeCheckStatus,
-  ForgeEvidencePort,
-  ReadForgeCheckStatusRequest,
-  RequiredContextsStatus,
+import {
+  UNREADABLE_REQUIRED_CONTEXTS,
+  type ForgeCheckStatus,
+  type ForgeEvidencePort,
+  type ReadForgeCheckStatusRequest,
+  type RequiredContextsStatus,
 } from '../../application/ports/out/ForgeEvidencePort.out-port.js';
 
 export interface GhCommandResult {
@@ -68,6 +69,9 @@ function dataValue(source: object, key: string): { readonly ok: boolean; readonl
 function validateRequiredContexts(raw: unknown): RequiredContexts {
   if (raw === undefined) {
     return { status: 'absent', contexts: null };
+  }
+  if (raw === UNREADABLE_REQUIRED_CONTEXTS) {
+    return { status: 'unreadable', contexts: null };
   }
   try {
     if (!Array.isArray(raw) || types.isProxy(raw)) {
@@ -150,10 +154,8 @@ function ciStateFromBuckets(parsed: unknown, required: RequiredContexts): CiClas
       }
       continue;
     }
-    // An unrecognised bucket never counts as a pass; an unrecognised one on a non-required check is ignored.
-    if (blocking) {
-      unknown = true;
-    }
+    // An unrecognised bucket never counts as a pass, whichever check carries it.
+    unknown = true;
   }
   const extra = {
     ...(nonRequired.length === 0 ? {} : { nonRequiredFailingChecks: Object.freeze([...nonRequired]) }),
