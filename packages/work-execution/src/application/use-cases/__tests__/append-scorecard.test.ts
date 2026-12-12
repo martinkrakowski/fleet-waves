@@ -203,8 +203,11 @@ function harness(options: HarnessOptions = {}): Harness {
 
 const seat = (model: unknown) => ({ role: 'first-pass', seatIndex: 0, seatId: 'seat-1', model, tool: null, variant: null, agent: null });
 
-async function rowFor(attempts: readonly AttemptRecord[]): Promise<{ row: LaneScorecardRow; text: string }> {
-  const result = await new AppendScorecardUseCase(harness({ run: run({ attemptIds: attempts.map((a) => a.id) }), attempts, receipt: () => ({ outcome: 'none' }) }).deps).appendScorecard({ runId: RUN_ID, nowIso: NOW });
+async function rowFor(
+  attempts: readonly AttemptRecord[],
+  attemptIds: readonly string[] = attempts.map((a) => a.id),
+): Promise<{ row: LaneScorecardRow; text: string }> {
+  const result = await new AppendScorecardUseCase(harness({ run: run({ attemptIds: [...attemptIds] }), attempts, receipt: () => ({ outcome: 'none' }) }).deps).appendScorecard({ runId: RUN_ID, nowIso: NOW });
   expect(result.outcome).toBe('appended');
   return { row: (result as { row: LaneScorecardRow }).row, text: JSON.stringify(result) };
 }
@@ -263,8 +266,8 @@ describe('AppendScorecardUseCase firstPassModel', () => {
     const b = attempt('a2', { seatSelection: seat('rotated/second') as never });
     const forward = await rowFor([a, b]);
     expect(forward.row.firstPassModel).toBe('rotated/first');
-    const reversed = await rowFor([b, a]);
-    expect(reversed.row.firstPassModel).toBe('rotated/second');
+    const reordered = await rowFor([a, b], ['a2', 'a1']);
+    expect(reordered.row.firstPassModel).toBe('rotated/second');
     expect(deriveFirstPassModel([a, b])).toBe('rotated/first');
     expect(deriveFirstPassModel([b, a])).toBe('rotated/second');
   });
