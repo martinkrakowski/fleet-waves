@@ -441,7 +441,9 @@ describe('RSTPARK1c: a fix attempt on a non-opencode seat gets the same bounded 
     expect(await waitEntries(harness)).toEqual([]);
   });
 
-  it('on an unreadable manifest the endpoint stagger is not asked during the wait, and on the readable pass it is asked before the runner is called', async () => {
+  it('no endpoint stagger is consulted while the manifest is unreadable, and on the readable pass it is consulted before the runner is called', async () => {
+    // The stagger is only consulted when inputs are readable, so this does not pin the wait/stagger
+    // call order; it asserts the stagger is not consulted during a wait and precedes the runner call.
     const order: string[] = [];
     const startGate: SessionStartGate = {
       tryStart: () => ({ ok: true }),
