@@ -909,19 +909,22 @@ function ownDataValue(source: object, key: string): { readonly present: boolean;
 /** The blockers an admission refusal names (the shape `StartLaneRunResult` carries on `no-capacity`). */
 type LaneRunAdmissionBlockers = NonNullable<Extract<StartLaneRunResult, { readonly outcome: 'no-capacity' }>['blockedBy']>;
 
-/** `ownDataValue` that never throws: a throwing or revoked-Proxy descriptor trap reads as absent. */
+/** `ownDataValue` that never throws: a Proxy is refused before any trap can run, and a throwing descriptor reads as absent. */
 function safeOwnDataValue(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
   try {
+    if (types.isProxy(source)) {
+      return { present: false };
+    }
     return ownDataValue(source, key);
   } catch {
     return { present: false };
   }
 }
 
-/** `Array.isArray` that never throws: a revoked Proxy is not an array. */
+/** `Array.isArray` that never throws: a Proxy (revoked or not) is refused and is not an array. */
 function safeIsArray(value: unknown): value is readonly unknown[] {
   try {
-    return Array.isArray(value);
+    return !types.isProxy(value) && Array.isArray(value);
   } catch {
     return false;
   }
@@ -1048,8 +1051,10 @@ function overlapPathCode(path: string): 'whole-work-order' | 'path-overlap' {
 interface PendingDependencies {
   /** Valid, deduplicated id tokens, in order, bounded. */
   readonly ids: readonly string[];
-  /** The array's full length; larger than `ids.length` when entries were invalid, duplicate or truncated. */
+  /** The array's full length; larger than `validCount` when entries were invalid or duplicate. */
   readonly count: number;
+  /** How many valid unique ids the array held, before `ids` was bounded. */
+  readonly validCount: number;
 }
 
 /**
@@ -1066,16 +1071,20 @@ function readPendingDependencies(source: object): PendingDependencies | null {
     return null;
   }
   const ids: string[] = [];
+  const seen = new Set<string>();
   for (let index = 0; index < length; index += 1) {
     const entry = safeOwnDataValue(field.value, String(index));
     if (!entry.present) {
       return null;
     }
-    if (isAdmissionIdToken(entry.value) && !ids.includes(entry.value) && ids.length < ADMISSION_PENDING_OUTPUT_LIMIT) {
-      ids.push(entry.value);
+    if (isAdmissionIdToken(entry.value) && !seen.has(entry.value)) {
+      seen.add(entry.value);
+      if (ids.length < ADMISSION_PENDING_OUTPUT_LIMIT) {
+        ids.push(entry.value);
+      }
     }
   }
-  return { ids, count: length };
+  return { ids, count: length, validCount: seen.size };
 }
 
 interface BlockerStrings {
@@ -1141,7 +1150,7 @@ function readBlockerOverlaps(source: object): readonly BlockerOverlapRead[] | nu
 
 /** `blockedBy` as an object; `null` for a non-object, an array or a revoked Proxy (whose prototype read throws). */
 function blockersObject(blockedBy: unknown): object | null {
-  if (blockedBy === null || typeof blockedBy !== 'object' || safeIsArray(blockedBy)) {
+  if (blockedBy === null || typeof blockedBy !== 'object' || types.isProxy(blockedBy) || safeIsArray(blockedBy)) {
     return null;
   }
   try {
@@ -1299,7 +1308,7 @@ export function formatAdmissionNoCapacityLog(blockedBy: unknown): string | null 
       line +=
         shownIds.length === 0
           ? `; ${pendingCount} unnamed pending dependencies`
-          : `; pending dependencies: ${shownIds.join(', ')}${pending.ids.length > shownIds.length ? `, +${pending.ids.length - shownIds.length} more` : ''}`;
+          : `; pending dependencies: ${shownIds.join(', ')}${pending.validCount > shownIds.length ? `, +${pending.validCount - shownIds.length} more` : ''}`;
     }
     return line;
   } catch {

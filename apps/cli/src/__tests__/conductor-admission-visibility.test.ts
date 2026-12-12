@@ -120,6 +120,32 @@ describe('admission blockers refuse hostile input', () => {
     expect(counter.n).toBe(0);
   });
 
+  it('refuses a Proxy as blockedBy, a nested array or an overlap entry before any trap runs', () => {
+    let traps = 0;
+    const handler: ProxyHandler<object> = {
+      get() { traps += 1; throw new Error('trap'); },
+      getOwnPropertyDescriptor() { traps += 1; throw new Error('trap'); },
+      getPrototypeOf() { traps += 1; throw new Error('trap'); },
+      has() { traps += 1; throw new Error('trap'); },
+      ownKeys() { traps += 1; throw new Error('trap'); },
+    };
+    const valid = { runIds: [RUN_A], attemptIds: [], pendingDependencies: ['wo-1'] };
+    const whole = new Proxy(valid, handler);
+    expect(sanitizeAdmissionBlockersForOutput(whole)).toBeUndefined();
+    expect(formatAdmissionNoCapacityLog(whole)).toBeNull();
+    const nested = {
+      runIds: new Proxy([RUN_A], handler),
+      attemptIds: new Proxy([ATT_A], handler),
+      pendingDependencies: new Proxy(['wo-1'], handler),
+      overlaps: new Proxy([{ kind: 'run', id: RUN_A, path: 'p' }], handler),
+    };
+    expect(sanitizeAdmissionBlockersForOutput(nested)).toEqual({ runIds: [], attemptIds: [] });
+    expect(formatAdmissionNoCapacityLog(nested)).toBeNull();
+    const entry = { runIds: [RUN_A], attemptIds: [], overlaps: [new Proxy({ kind: 'run', id: RUN_A, path: 'p' }, handler)] };
+    expect(sanitizeAdmissionBlockersForOutput(entry)?.overlaps).toEqual([]);
+    expect(traps).toBe(0);
+  });
+
   it('ignores prototype-polluting keys and assigns nothing onto Object.prototype', () => {
     const source = JSON.parse('{"__proto__":{"polluted":true},"constructor":1,"prototype":2,"runIds":[],"attemptIds":[]}') as unknown;
     const out = sanitizeAdmissionBlockersForOutput(source);
@@ -138,6 +164,13 @@ describe('formatAdmissionNoCapacityLog: pending dependencies and closed codes', 
     expect(line).toBe(
       'blocked by 0 run(s) and 0 reservation(s); pending dependencies: wo-1, wo-2, wo-3, wo-4, wo-5, +2 more',
     );
+  });
+
+  it('counts every valid unique pending id in +N more, past the 64 kept for stdout', () => {
+    const ids = Array.from({ length: 70 }, (_, index) => `wo-${index}`);
+    const line = formatAdmissionNoCapacityLog({ runIds: [], attemptIds: [], pendingDependencies: [...ids, 'wo-0', 'bad id'] });
+    expect(line).toBe('blocked by 0 run(s) and 0 reservation(s); pending dependencies: wo-0, wo-1, wo-2, wo-3, wo-4, +65 more');
+    expect(sanitizeAdmissionBlockersForOutput({ runIds: [], attemptIds: [], pendingDependencies: ids })?.pendingDependencies).toHaveLength(64);
   });
 
   it('counts unnamed pending dependencies when every id fails validation', () => {
