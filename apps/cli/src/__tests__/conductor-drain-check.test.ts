@@ -91,4 +91,27 @@ describe('conductor drain-check', () => {
     expect(JSON.parse(idle.out[0]!).outcome).toBe('drained');
     expect(listing()).toEqual(before);
   });
+
+  it('on a real directory: corrupt stores are unreadable, exit 1, and the directory is unchanged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'drain-cli-'));
+    roots.push(root);
+    const stateDir = join(root, 'state');
+    mkdirSync(stateDir);
+    const env = { FLEET_CONDUCTOR_LOCK: join(root, 'conductor.lock') };
+    writeFileSync(join(stateDir, 'lane-runs.json'), '{not json');
+    writeFileSync(join(stateDir, 'run-journal.json'), '[]');
+    writeFileSync(join(stateDir, 'work-orders.json'), '\u0000garbage');
+    writeFileSync(join(root, 'conductor.lock'), '');
+    const listing = (): string[] =>
+      readdirSync(root, { recursive: true })
+        .map((n) => `${String(n)}:${statSync(join(root, String(n))).mtimeMs}:${statSync(join(root, String(n))).size}`)
+        .sort();
+    const before = listing();
+    const io = capture();
+    expect(await drainCheckCommand([], io, { stateDir, env })).toBe(1);
+    const blockers = JSON.parse(io.out[0]!).blockers as { kind: string; store?: string }[];
+    expect(blockers).toContainEqual({ kind: 'unreadable', store: 'lane-runs' });
+    expect(blockers).toContainEqual({ kind: 'unreadable', store: 'work-orders' });
+    expect(listing()).toEqual(before);
+  });
 });

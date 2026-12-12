@@ -49,6 +49,7 @@ interface Setup {
   readonly journal?: Error;
   readonly workOrders?: WorkOrderRecord[] | Error;
   readonly missing?: DrainStoreName[] | Error;
+  readonly missingAfter?: DrainStoreName[];
   readonly scan?: StateLockScan | Error;
   readonly conductor?: LockProbe | Error;
   readonly driver?: LockProbe;
@@ -56,9 +57,13 @@ interface Setup {
 
 function build(setup: Setup = {}): { useCase: CheckDrainUseCase; calls: string[] } {
   const calls: string[] = [];
+  let missingCalls = 0;
   const settle = <T>(value: T | Error): Promise<T> => (value instanceof Error ? Promise.reject(value) : Promise.resolve(value));
   const facts: DrainFactsPort = {
-    missingStores: () => settle(setup.missing ?? []),
+    missingStores: () => {
+      missingCalls += 1;
+      return settle(missingCalls > 1 && setup.missingAfter !== undefined ? setup.missingAfter : (setup.missing ?? []));
+    },
     scanStateLocks: () => settle(setup.scan ?? { status: 'ok', locks: [] }),
     probeConductorLock: () => settle(setup.conductor ?? 'free'),
     probeDriverLock: () => Promise.resolve(setup.driver ?? 'free'),
@@ -195,6 +200,13 @@ describe('CheckDrainUseCase', () => {
     expect(journal.blockers).toContainEqual({ kind: 'unreadable', store: 'run-journal' });
     const facts = await build({ missing: new Error('x') }).useCase.checkDrain({ nowIso: NOW });
     expect(facts.outcome).toBe('not-drained');
+  });
+
+  it('blocks on a store that vanished during the reads', async () => {
+    const { useCase } = build({ missingAfter: ['work-orders'] });
+    const result = await useCase.checkDrain({ nowIso: NOW });
+    expect(result.outcome).toBe('not-drained');
+    expect(result.blockers).toEqual([{ kind: 'unreadable', store: 'work-orders' }]);
   });
 
   it('reads the run list before the journal', async () => {

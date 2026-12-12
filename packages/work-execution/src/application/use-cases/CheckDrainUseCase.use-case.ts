@@ -119,6 +119,18 @@ export class CheckDrainUseCase implements CheckDrainPort {
       }
     }
 
+    // A store that vanished during the reads would have read as empty (ENOENT).
+    const missingAfter = await attempt(() => facts.missingStores());
+    if (missingAfter === null) {
+      blockers.push({ kind: 'unreadable', store: 'stores' });
+    } else {
+      for (const store of missingAfter) {
+        if (!missing.has(store)) {
+          blockers.push({ kind: 'unreadable', store });
+        }
+      }
+    }
+
     const scan = await attempt(() => facts.scanStateLocks());
     if (scan === null || scan.status === 'unknown') {
       blockers.push({ kind: 'probe-unknown', probe: 'state-locks' });
