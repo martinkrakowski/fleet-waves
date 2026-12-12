@@ -14,13 +14,11 @@
  * by a later slice and is never named in this file.
  */
 
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+
 import { RECEIPT_CARRY_MAX_PATHS } from './receipt-carry.js';
-import {
-  isCalendarDateTime,
-  readBoundedDenseArray,
-  readExactPlainRecord,
-  snapshotPlainDataRecord,
-} from './plain-record-reads.js';
+import { isCalendarDateTime, readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
+import { isPlainRecordObject } from './record-schema-version.js';
 
 export const LAND_ADOPTION_SCHEMA_VERSION = 1;
 export const LAND_ADOPTION_MAX_PATHS = RECEIPT_CARRY_MAX_PATHS;
@@ -29,9 +27,16 @@ export const LAND_ADOPTION_MAX_RESTRICTED_ENTRIES = 1024;
 export const LAND_ADOPTION_MAX_OWNER_OK = 8;
 const MAX_TEXT = 256;
 const MAX_PATH_CHARS = 4096;
+/** One bounded snapshot per input; a Proxy (transparent or not) is refused by the injected detector. */
+const SNAPSHOT_LIMITS = Object.freeze({
+  maxKeys: 64,
+  maxArrayLength: RECEIPT_CARRY_MAX_PATHS + 1,
+  maxNodes: 16_000,
+  maxStringLength: MAX_PATH_CHARS,
+});
 const SHA_40 = /^[0-9a-f]{40}$/;
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
-const TIER_LABEL = /^tier:([0-2])$/;
+const TIER_LABEL_PREFIX = 'tier:';
 const CONDUCTED_BRANCH_PREFIX = 'fleet/run-';
 
 export const LAND_ADOPTION_STATUSES = ['adopted', 'review-stale'] as const;
@@ -104,6 +109,17 @@ const OWNER_OK_KEYS = ['flag', 'reference', 'dateIso'] as const;
 
 const INVALID_READ: LandAdoptionRead = Object.freeze({ ok: false, reason: 'invalid-input' });
 
+/** A fresh plain copy of `value` (own descriptors only, Proxy refused), or null. Cost: O(nodes), capped. */
+function snapshotOf(value: unknown, isProxy: IsProxy): unknown {
+  const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
+  return snapshot.ok ? snapshot.value : null;
+}
+
+function snapshotRecord(value: unknown, isProxy: IsProxy): Record<string, unknown> | null {
+  const copy = snapshotOf(value, isProxy);
+  return isPlainRecordObject(copy) ? copy : null;
+}
+
 function isText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_TEXT;
 }
@@ -152,14 +168,14 @@ function ownerOkList(value: unknown): readonly LandOwnerOk[] | null {
 }
 
 /**
- * Read a stored or submitted adoption record. Fails closed: a wrong schema
+ * Read a stored or submitted adoption record. `isProxy` is required, never defaulted (infrastructure passes `types.isProxy`). Fails closed: a wrong schema
  * version, an unknown key, a Tier 2 record without a full receipt, a receipt
  * that is only partly present, a `review-stale` record without `reReviewKind`
  * or an `adopted` record with one all refuse `invalid-input`.
  */
-export function readLandAdoption(input: unknown): LandAdoptionRead {
+export function readLandAdoption(input: unknown, isProxy: IsProxy): LandAdoptionRead {
   try {
-    const snapshot = snapshotPlainDataRecord(input);
+    const snapshot = snapshotRecord(input, isProxy);
     if (snapshot === null) {
       return INVALID_READ;
     }
@@ -252,10 +268,10 @@ export type LandAdoptionVerdict =
 
 const INVALID_VERDICT: LandAdoptionVerdict = Object.freeze({ ok: false, reasons: Object.freeze(['invalid-input'] as const) });
 
-/** `a/b/` and `a//b` normalise to `a/b`; an entry that is empty or relative-escaping is unusable. */
+/** `a/b/` and `a//b` normalise to `a/b`; an entry that is empty, relative-escaping or a glob (`*`, `?`, `[`) is unusable: roots are literal. */
 function normaliseRestricted(entry: string): string | null {
   const parts = entry.split('/').filter((part) => part !== '');
-  if (parts.length === 0 || parts.some((part) => part === '.' || part === '..')) {
+  if (parts.length === 0 || parts.some((part) => part === '.' || part === '..') || /[*?[]/.test(entry)) {
     return null;
   }
   return parts.join('/');
@@ -272,23 +288,16 @@ function touchesRestricted(path: string, restricted: ReadonlySet<string>): boole
   return restricted.has(path);
 }
 
+/** Every label with the `tier:` prefix counts, canonical or not; one label must be exactly `tier:<declared>`. */
 function tierLabelCodes(labels: readonly string[], declared: LandTier): LandAdoptionRefusalCode[] {
-  const tiers = new Set<string>();
-  let tierLabels = 0;
-  for (const label of labels) {
-    const match = TIER_LABEL.exec(label);
-    if (match !== null) {
-      tierLabels += 1;
-      tiers.add(match[1] as string);
-    }
-  }
-  if (tierLabels === 0) {
+  const tierLabels = labels.filter((label) => label.startsWith(TIER_LABEL_PREFIX));
+  if (tierLabels.length === 0) {
     return ['tier-unlabelled'];
   }
-  if (tierLabels > 1) {
+  if (tierLabels.length > 1) {
     return ['tier-ambiguous'];
   }
-  return tiers.has(String(declared)) ? [] : ['tier-mismatch'];
+  return tierLabels[0] === `${TIER_LABEL_PREFIX}${declared}` ? [] : ['tier-mismatch'];
 }
 
 /**
@@ -298,9 +307,9 @@ function tierLabelCodes(labels: readonly string[], declared: LandTier): LandAdop
  * `restrictedPaths` is the private list of path roots that demand an
  * owner-OK flag; a root matches itself and anything below it on a `/` boundary.
  */
-export function evaluateAdoptionRefusals(facts: unknown, restrictedPaths: unknown): LandAdoptionVerdict {
+export function evaluateAdoptionRefusals(facts: unknown, restrictedPaths: unknown, isProxy: IsProxy): LandAdoptionVerdict {
   try {
-    const snapshot = snapshotPlainDataRecord(facts);
+    const snapshot = snapshotRecord(facts, isProxy);
     if (snapshot === null || Object.keys(snapshot).length !== FACT_KEYS.length ||
       !FACT_KEYS.every((key) => Object.hasOwn(snapshot, key))) {
       return INVALID_VERDICT;
@@ -308,7 +317,7 @@ export function evaluateAdoptionRefusals(facts: unknown, restrictedPaths: unknow
     const labels = stringList(snapshot.labels, LAND_ADOPTION_MAX_LABELS, MAX_TEXT);
     const paths = stringList(snapshot.changedPaths, LAND_ADOPTION_MAX_PATHS, MAX_PATH_CHARS);
     const flagsRead = stringList(snapshot.ownerOkFlags, LAND_ADOPTION_MAX_OWNER_OK, MAX_TEXT);
-    const restrictedRead = stringList(restrictedPaths, LAND_ADOPTION_MAX_RESTRICTED_ENTRIES, MAX_PATH_CHARS);
+    const restrictedRead = stringList(snapshotOf(restrictedPaths, isProxy), LAND_ADOPTION_MAX_RESTRICTED_ENTRIES, MAX_PATH_CHARS);
     const tier = snapshot.declaredTier;
     const tri = (value: unknown): value is boolean | 'unknown' => typeof value === 'boolean' || value === 'unknown';
     if (

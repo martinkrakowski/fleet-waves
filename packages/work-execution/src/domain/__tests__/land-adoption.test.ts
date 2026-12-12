@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -50,14 +52,16 @@ function facts(overrides: Record<string, unknown> = {}): Record<string, unknown>
 }
 
 function reasons(overrides: Record<string, unknown>, restricted: unknown = []): readonly string[] {
-  const verdict = evaluateAdoptionRefusals(facts(overrides), restricted);
+  const verdict = evaluateAdoptionRefusals(facts(overrides), restricted, isProxy);
   expect(verdict.ok).toBe(false);
   return verdict.ok ? [] : verdict.reasons;
 }
 
+const isProxy = (value: unknown): boolean => types.isProxy(value);
+
 describe('readLandAdoption', () => {
   it('reads a complete Tier 2 record', () => {
-    const read = readLandAdoption(record());
+    const read = readLandAdoption(record(), isProxy);
     expect(read.ok).toBe(true);
     if (read.ok) {
       expect(read.record.status).toBe('adopted');
@@ -67,46 +71,46 @@ describe('readLandAdoption', () => {
   });
 
   it('reads a Tier 0 record with no receipt', () => {
-    const read = readLandAdoption(record({ tier: 0, receiptDigest: null, receiptKind: null, receiptModelFamily: null }));
+    const read = readLandAdoption(record({ tier: 0, receiptDigest: null, receiptKind: null, receiptModelFamily: null }), isProxy);
     expect(read.ok).toBe(true);
   });
 
   it('refuses a Tier 2 record with no receipt', () => {
-    expect(readLandAdoption(record({ receiptDigest: null, receiptKind: null, receiptModelFamily: null }))).toEqual({
+    expect(readLandAdoption(record({ receiptDigest: null, receiptKind: null, receiptModelFamily: null }), isProxy)).toEqual({
       ok: false,
       reason: 'invalid-input',
     });
   });
 
   it('refuses a receipt that is only partly present', () => {
-    expect(readLandAdoption(record({ tier: 1, receiptKind: null })).ok).toBe(false);
+    expect(readLandAdoption(record({ tier: 1, receiptKind: null }), isProxy).ok).toBe(false);
   });
 
   it('requires reReviewKind exactly when the status is review-stale', () => {
-    expect(readLandAdoption(record({ status: 'review-stale' })).ok).toBe(false);
-    expect(readLandAdoption(record({ reReviewKind: 'luna-recheck' })).ok).toBe(false);
-    const stale = readLandAdoption(record({ status: 'review-stale', reReviewKind: 'fable-pass' }));
+    expect(readLandAdoption(record({ status: 'review-stale' }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ reReviewKind: 'luna-recheck' }), isProxy).ok).toBe(false);
+    const stale = readLandAdoption(record({ status: 'review-stale', reReviewKind: 'fable-pass' }), isProxy);
     expect(stale.ok && stale.record.reReviewKind).toBe('fable-pass');
-    expect(readLandAdoption(record({ status: 'review-stale', reReviewKind: 'other' })).ok).toBe(false);
+    expect(readLandAdoption(record({ status: 'review-stale', reReviewKind: 'other' }), isProxy).ok).toBe(false);
   });
 
   it('refuses a wrong schemaVersion, an unknown key and a missing key', () => {
-    expect(readLandAdoption(record({ schemaVersion: 2 })).ok).toBe(false);
-    expect(readLandAdoption(record({ extra: 1 })).ok).toBe(false);
+    expect(readLandAdoption(record({ schemaVersion: 2 }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ extra: 1 }), isProxy).ok).toBe(false);
     const missing = record();
     delete missing.adopter;
-    expect(readLandAdoption(missing).ok).toBe(false);
+    expect(readLandAdoption(missing, isProxy).ok).toBe(false);
   });
 
   it('refuses malformed fields', () => {
-    expect(readLandAdoption(record({ reviewedHeadOid: 'abc' })).ok).toBe(false);
-    expect(readLandAdoption(record({ pullRequest: 0 })).ok).toBe(false);
-    expect(readLandAdoption(record({ pullRequest: 1.5 })).ok).toBe(false);
-    expect(readLandAdoption(record({ tier: 3 })).ok).toBe(false);
-    expect(readLandAdoption(record({ adoptedAtIso: '2026-02-31T00:00:00Z' })).ok).toBe(false);
-    expect(readLandAdoption(record({ ownerOk: [{ flag: 'nope', reference: 'r', dateIso: '2026-12-12T10:00:00Z' }] })).ok).toBe(false);
-    expect(readLandAdoption(record({ ownerOk: [{ flag: 'one-way-door', reference: 'r' }] })).ok).toBe(false);
-    expect(readLandAdoption(record({ reviewedPaths: ['ok', ''] })).ok).toBe(false);
+    expect(readLandAdoption(record({ reviewedHeadOid: 'abc' }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ pullRequest: 0 }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ pullRequest: 1.5 }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ tier: 3 }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ adoptedAtIso: '2026-02-31T00:00:00Z' }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ ownerOk: [{ flag: 'nope', reference: 'r', dateIso: '2026-12-12T10:00:00Z' }] }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ ownerOk: [{ flag: 'one-way-door', reference: 'r' }] }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ reviewedPaths: ['ok', ''] }), isProxy).ok).toBe(false);
   });
 
   it('refuses hostile input with a typed result and never throws', () => {
@@ -118,13 +122,37 @@ describe('readLandAdoption', () => {
     const huge = record({ reviewedPaths: { length: 2 ** 31 } });
     const bigArray = record({ reviewedPaths: new Array(LAND_ADOPTION_MAX_PATHS + 1).fill('p') });
     for (const hostile of [null, undefined, 3, 'x', [], getter, polluted, hole, lying, huge, bigArray]) {
-      expect(readLandAdoption(hostile)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(readLandAdoption(hostile, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
     }
+  });
+
+  it('refuses a transparent Proxy around a valid record', () => {
+    expect(readLandAdoption(new Proxy(record(), {}), isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readLandAdoption(record({ reviewedPaths: new Proxy(['src/a.ts'], {}) }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ ownerOk: [new Proxy({ flag: 'one-way-door', reference: 'r', dateIso: '2026-12-12T10:00:00Z' }, {})] }), isProxy).ok).toBe(false);
+  });
+
+  it('refuses an own __proto__ key spliced into an otherwise valid record', () => {
+    const json = JSON.stringify(record()).replace('{', '{"__proto__":{"x":1},');
+    const parsed = JSON.parse(json) as unknown;
+    expect(Object.getOwnPropertyNames(parsed)).toContain('__proto__');
+    expect(readLandAdoption(parsed, isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(readLandAdoption(JSON.parse(JSON.stringify(record())), isProxy).ok).toBe(true);
+  });
+
+  it('refuses a string or zero schemaVersion, and a getter or extra key inside an ownerOk item', () => {
+    expect(readLandAdoption(record({ schemaVersion: '1' }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ schemaVersion: 0 }), isProxy).ok).toBe(false);
+    const item = { flag: 'one-way-door', reference: 'r', dateIso: '2026-12-12T10:00:00Z' };
+    const withGetter = { ...item };
+    Object.defineProperty(withGetter, 'reference', { enumerable: true, get: () => 'r' });
+    expect(readLandAdoption(record({ ownerOk: [withGetter] }), isProxy).ok).toBe(false);
+    expect(readLandAdoption(record({ ownerOk: [{ ...item, extra: 1 }] }), isProxy).ok).toBe(false);
   });
 
   it('does not alias the caller input', () => {
     const input = record();
-    const read = readLandAdoption(input);
+    const read = readLandAdoption(input, isProxy);
     (input.reviewedPaths as string[]).push('later.ts');
     expect(read.ok && read.record.reviewedPaths).toEqual(['src/a.ts']);
   });
@@ -132,7 +160,7 @@ describe('readLandAdoption', () => {
 
 describe('evaluateAdoptionRefusals', () => {
   it('adopts a clean Tier 2 pull request', () => {
-    expect(evaluateAdoptionRefusals(facts(), [])).toEqual({ ok: true });
+    expect(evaluateAdoptionRefusals(facts(), [], isProxy)).toEqual({ ok: true });
   });
 
   it('refuses a fork pull request', () => {
@@ -144,6 +172,10 @@ describe('evaluateAdoptionRefusals', () => {
     expect(reasons({ labels: ['tier:1', 'tier:2'] })).toEqual(['tier-ambiguous']);
     expect(reasons({ labels: ['tier:2', 'tier:2'] })).toEqual(['tier-ambiguous']);
     expect(reasons({ labels: ['tier:1'] })).toEqual(['tier-mismatch']);
+    expect(reasons({ labels: ['tier:2', 'tier:3'] })).toEqual(['tier-ambiguous']);
+    expect(reasons({ labels: ['tier:3'] })).toEqual(['tier-mismatch']);
+    expect(reasons({ declaredTier: 1, labels: ['tier:1', 'tier:x'] })).toEqual(['tier-ambiguous']);
+    expect(reasons({ labels: ['tier:'] })).toEqual(['tier-mismatch']);
   });
 
   it('refuses a conducted branch', () => {
@@ -169,7 +201,7 @@ describe('evaluateAdoptionRefusals', () => {
   it('requires the receipt Head line from Tier 2 only', () => {
     expect(reasons({ receiptHeadLinePresent: false })).toEqual(['receipt-head-missing']);
     expect(
-      evaluateAdoptionRefusals(facts({ declaredTier: 1, labels: ['tier:1'], receiptHeadLinePresent: false }), []),
+      evaluateAdoptionRefusals(facts({ declaredTier: 1, labels: ['tier:1'], receiptHeadLinePresent: false }), [], isProxy),
     ).toEqual({ ok: true });
   });
 
@@ -178,16 +210,16 @@ describe('evaluateAdoptionRefusals', () => {
     expect(reasons({ changedPaths: ['guarded/dir/x.ts'] }, list)).toEqual(['owner-ok-missing']);
     expect(reasons({ changedPaths: ['guarded/dir'] }, list)).toEqual(['owner-ok-missing']);
     expect(reasons({ changedPaths: ['one.ts'] }, list)).toEqual(['owner-ok-missing']);
-    expect(evaluateAdoptionRefusals(facts({ changedPaths: ['guarded/dir/x.ts'], ownerOkFlags: ['restricted-area'] }), list)).toEqual({ ok: true });
+    expect(evaluateAdoptionRefusals(facts({ changedPaths: ['guarded/dir/x.ts'], ownerOkFlags: ['restricted-area'] }), list, isProxy)).toEqual({ ok: true });
     // A sibling that merely shares a name prefix is not under the root.
-    expect(evaluateAdoptionRefusals(facts({ changedPaths: ['guarded/directory/x.ts'] }), list)).toEqual({ ok: true });
+    expect(evaluateAdoptionRefusals(facts({ changedPaths: ['guarded/directory/x.ts'] }), list, isProxy)).toEqual({ ok: true });
     // A different owner-OK flag does not stand in for the restricted-area one.
     expect(reasons({ changedPaths: ['guarded/dir/x.ts'], ownerOkFlags: ['one-way-door'] }, list)).toEqual(['owner-ok-missing']);
   });
 
   it('refuses a head that is neither the reviewed head nor a carry', () => {
     expect(reasons({ headCarryable: 'not-carryable' })).toEqual(['head-not-carryable']);
-    expect(evaluateAdoptionRefusals(facts({ headCarryable: 'carried' }), [])).toEqual({ ok: true });
+    expect(evaluateAdoptionRefusals(facts({ headCarryable: 'carried' }), [], isProxy)).toEqual({ ok: true });
   });
 
   it('treats every unknown fact as a refusal, never an adoption', () => {
@@ -206,13 +238,36 @@ describe('evaluateAdoptionRefusals', () => {
 
   it('refuses malformed facts and restricted lists as invalid-input', () => {
     const invalid = { ok: false, reasons: ['invalid-input'] };
-    expect(evaluateAdoptionRefusals(facts({ declaredTier: 5 }), [])).toEqual(invalid);
-    expect(evaluateAdoptionRefusals(facts({ ownerOkFlags: ['bogus'] }), [])).toEqual(invalid);
-    expect(evaluateAdoptionRefusals(facts({ labels: new Array(LAND_ADOPTION_MAX_LABELS + 1).fill('l') }), [])).toEqual(invalid);
-    expect(evaluateAdoptionRefusals(facts(), ['../escape'])).toEqual(invalid);
-    expect(evaluateAdoptionRefusals(facts(), [''])).toEqual(invalid);
-    expect(evaluateAdoptionRefusals(facts(), 'not a list')).toEqual(invalid);
-    expect(evaluateAdoptionRefusals({ ...facts(), extra: 1 }, [])).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts({ declaredTier: 5 }), [], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts({ ownerOkFlags: ['bogus'] }), [], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts({ labels: new Array(LAND_ADOPTION_MAX_LABELS + 1).fill('l') }), [], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts(), ['../escape'], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts(), [''], isProxy)).toEqual(invalid);
+    for (const glob of ['src/*', 'a?b', 'a[bc]/x']) {
+      expect(evaluateAdoptionRefusals(facts(), [glob], isProxy)).toEqual(invalid);
+    }
+    expect(evaluateAdoptionRefusals(facts(), 'not a list', isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals({ ...facts(), extra: 1 }, [], isProxy)).toEqual(invalid);
+  });
+
+  it('refuses a transparent Proxy as the facts, a nested list or the restricted list', () => {
+    const invalid = { ok: false, reasons: ['invalid-input'] };
+    expect(evaluateAdoptionRefusals(new Proxy(facts(), {}), [], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts({ labels: new Proxy(['tier:2'], {}) }), [], isProxy)).toEqual(invalid);
+    expect(evaluateAdoptionRefusals(facts(), new Proxy(['a'], {}), isProxy)).toEqual(invalid);
+  });
+
+  it('refuses an own __proto__ key spliced into otherwise valid facts', () => {
+    const parsed = JSON.parse(JSON.stringify(facts()).replace('{', '{"__proto__":{"x":1},')) as unknown;
+    expect(Object.getOwnPropertyNames(parsed)).toContain('__proto__');
+    expect(evaluateAdoptionRefusals(parsed, [], isProxy)).toEqual({ ok: false, reasons: ['invalid-input'] });
+  });
+
+  it('refuses a missing fact key and receiptHeadLinePresent unknown', () => {
+    const missing = facts();
+    delete missing.halted;
+    expect(evaluateAdoptionRefusals(missing, [], isProxy)).toEqual({ ok: false, reasons: ['invalid-input'] });
+    expect(evaluateAdoptionRefusals(facts({ receiptHeadLinePresent: 'unknown' }), [], isProxy)).toEqual({ ok: false, reasons: ['invalid-input'] });
   });
 
   it('refuses hostile facts with a typed result and never throws', () => {
@@ -222,7 +277,7 @@ describe('evaluateAdoptionRefusals', () => {
     const lyingList = facts({ changedPaths: { length: 2 ** 31 } });
     const bigPaths = facts({ changedPaths: new Array(LAND_ADOPTION_MAX_PATHS + 1).fill('p') });
     for (const hostile of [null, undefined, 1, getter, lying, lyingList, bigPaths]) {
-      expect(evaluateAdoptionRefusals(hostile, [])).toEqual({ ok: false, reasons: ['invalid-input'] });
+      expect(evaluateAdoptionRefusals(hostile, [], isProxy)).toEqual({ ok: false, reasons: ['invalid-input'] });
     }
   });
 });
