@@ -27,6 +27,16 @@ export interface WorktreeGcSchedule {
   readonly cursor?: string | null;
   /** Refused run ids and the epoch ms until which later sweeps skip them. */
   readonly refusedMemo?: Readonly<Record<string, number>>;
+  /** Per run: when gc first refused its worktree, when it last did, why, and the reason already raised to the owner. */
+  readonly refusedHistory?: Readonly<Record<string, RefusedWorktreeHistoryEntry>>;
+}
+
+/** One run's refusal history (keyed by run id in the schedule). */
+export interface RefusedWorktreeHistoryEntry {
+  readonly firstRefusedAtMs: number;
+  readonly lastRefusedAtMs: number;
+  readonly reason: string;
+  readonly alertedReason?: string | null;
 }
 
 /** The stored schedule exists but cannot be read or parsed: fail closed, never "never swept". */
@@ -67,6 +77,36 @@ export const WORKTREE_GC_MAX_MEMO_ENTRIES = 4096;
 function validCursor(value: unknown): value is string {
   // eslint-disable-next-line no-control-regex
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_KEY_CHARS && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function validHistoryEntry(key: string, raw: unknown): RefusedWorktreeHistoryEntry | null {
+  if (
+    key.length === 0 ||
+    key.length > MAX_STATE_KEY_CHARS ||
+    key === '__proto__' ||
+    key === 'constructor' ||
+    key === 'prototype' ||
+    typeof raw !== 'object' ||
+    raw === null ||
+    Array.isArray(raw)
+  ) {
+    return null;
+  }
+  const { firstRefusedAtMs, lastRefusedAtMs, reason, alertedReason } = raw as Record<string, unknown>;
+  if (
+    !finite(firstRefusedAtMs) ||
+    !finite(lastRefusedAtMs) ||
+    firstRefusedAtMs < 0 ||
+    lastRefusedAtMs < firstRefusedAtMs ||
+    typeof reason !== 'string' ||
+    reason.length === 0 ||
+    (alertedReason !== undefined &&
+      alertedReason !== null &&
+      (typeof alertedReason !== 'string' || alertedReason.length === 0 || alertedReason.length > 40))
+  ) {
+    return null;
+  }
+  return { firstRefusedAtMs, lastRefusedAtMs, reason, ...(alertedReason !== undefined ? { alertedReason } : {}) };
 }
 
 function finite(value: unknown): value is number {
@@ -178,7 +218,7 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         if (typeof parsed !== 'object' || parsed === null) {
           throw new WorktreeGcStateUnreadableError();
         }
-        const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo } = parsed as Record<string, unknown>;
+        const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo, refusedHistory } = parsed as Record<string, unknown>;
         if (!finite(nextDueMs) || !finite(lastRunMs)) {
           throw new WorktreeGcStateUnreadableError();
         }
@@ -210,6 +250,22 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
             }
           }
         }
+        let history: Record<string, RefusedWorktreeHistoryEntry> | undefined;
+        if (refusedHistory !== undefined) {
+          if (typeof refusedHistory !== 'object' || refusedHistory === null || Array.isArray(refusedHistory)) {
+            throw new WorktreeGcStateUnreadableError();
+          }
+          history = {};
+          for (const [key, raw] of Object.entries(refusedHistory)) {
+            if (Object.keys(history).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+              break;
+            }
+            const entry = validHistoryEntry(key, raw);
+            if (entry !== null) {
+              history[key] = entry;
+            }
+          }
+        }
         return {
           nextDueMs,
           lastRunMs,
@@ -217,6 +273,7 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
           ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
           ...(cursor !== undefined ? { cursor } : {}),
           ...(memo !== undefined ? { refusedMemo: memo } : {}),
+          ...(history !== undefined ? { refusedHistory: history } : {}),
         };
       } catch {
         throw new WorktreeGcStateUnreadableError();

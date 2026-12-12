@@ -1,0 +1,277 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createFetchHttpClient, type FetchLike } from './fetch-http-client.js';
+import { createPullTransport, type HttpRequest } from './pull-transport.js';
+
+type FetchInit = Parameters<FetchLike>[1];
+
+const CANARY = 'CRED-CANARY-93b1';
+const BASE = 'https://runner.example.test';
+
+const bytes = (length: number, fill = 1): Uint8Array => new Uint8Array(length).fill(fill);
+
+function httpRequest(overrides: Partial<HttpRequest> = {}): HttpRequest {
+  return {
+    method: 'POST',
+    url: `${BASE}/v1/runner/pull`,
+    headers: { authorization: `Bearer ${CANARY}` },
+    body: new Uint8Array([1, 2, 3]),
+    signal: new AbortController().signal,
+    maxResponseBytes: 100,
+    maxResponseFrames: 64,
+    ...overrides,
+  };
+}
+
+function chunkedBody(chunks: readonly unknown[]) {
+  let next = 0;
+  let pulls = 0;
+  const onCancel = vi.fn(() => undefined);
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1;
+        const chunk = chunks[next];
+        next += 1;
+        if (chunk === undefined) controller.close();
+        else controller.enqueue(chunk as Uint8Array);
+      },
+      cancel() {
+        onCancel();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, onCancel, pulls: () => pulls };
+}
+
+function stubFetch(respond: (url: string, init: FetchInit) => unknown) {
+  return vi.fn(async (url: string, init: FetchInit) => respond(url, init));
+}
+
+async function messageOf(pending: Promise<unknown>): Promise<string> {
+  try {
+    await pending;
+    return 'resolved';
+  } catch (error) {
+    return error instanceof Error ? error.message : 'not-an-error';
+  }
+}
+
+describe('createFetchHttpClient', () => {
+  it('counts bytes while reading and fails with response-too-large', async () => {
+    const body = chunkedBody([bytes(60), bytes(60), bytes(60)]);
+    const fetch = stubFetch(() => ({ status: 200, headers: { 'content-length': '1' }, body: body.stream }));
+    const client = createFetchHttpClient({ fetch });
+
+    expect(await messageOf(client.request(httpRequest()))).toBe('response-too-large');
+    expect(body.onCancel).toHaveBeenCalledTimes(1);
+    expect(body.pulls()).toBeLessThanOrEqual(2);
+  });
+
+  it('a chunk whose byteLength getter throws gives http-failed without leaking the getter message', async () => {
+    const hostile = new (class extends Uint8Array {
+      override get byteLength(): number {
+        throw new Error(CANARY);
+      }
+    })(3);
+    const body = chunkedBody([bytes(10), hostile]);
+    const fetch = stubFetch(() => ({ status: 200, body: body.stream }));
+    const client = createFetchHttpClient({ fetch });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('http-failed');
+    expect(message).not.toContain(CANARY);
+  });
+
+  it('preserves response-too-large even when reader.cancel() never settles', async () => {
+    const never = new Promise<never>(() => undefined);
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(bytes(60));
+        },
+        cancel() {
+          return never;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const fetch = stubFetch(() => ({ status: 200, body: stream }));
+    const client = createFetchHttpClient({ fetch });
+
+    const message = await Promise.race([
+      messageOf(client.request(httpRequest())),
+      new Promise<string>((resolve) => setTimeout(() => resolve('timed-out'), 1_000)),
+    ]);
+    expect(message).toBe('response-too-large');
+  });
+
+  it('a body of exactly maxResponseBytes is accepted and one byte more is refused', async () => {
+    const exact = chunkedBody([bytes(50), bytes(50)]);
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: exact.stream })) });
+    const response = await client.request(httpRequest());
+    expect(response.status).toBe(200);
+    expect(response.body.byteLength).toBe(100);
+
+    const oneMore = chunkedBody([bytes(50), bytes(51)]);
+    const tooMany = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: oneMore.stream })) });
+    expect(await messageOf(tooMany.request(httpRequest()))).toBe('response-too-large');
+    expect(oneMore.onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('a lying huge Content-Length with a small body is not trusted and succeeds', async () => {
+    const body = chunkedBody([bytes(3, 7)]);
+    const fetch = stubFetch(() => ({ status: 200, headers: { 'content-length': '99999999999' }, body: body.stream }));
+    const response = await createFetchHttpClient({ fetch }).request(httpRequest());
+    expect(response.status).toBe(200);
+    expect(Array.from(response.body)).toEqual([7, 7, 7]);
+  });
+
+  it('a null body (204) returns an empty body with the status', async () => {
+    const fetch = stubFetch(() => ({ status: 204, body: null }));
+    const response = await createFetchHttpClient({ fetch }).request(httpRequest());
+    expect(response.status).toBe(204);
+    expect(response.body).toEqual(new Uint8Array());
+  });
+
+  it('every malformed fetch result is http-failed and never echoes the canary', async () => {
+    const throwingReader = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error(CANARY);
+      },
+    });
+    const nonBytes = new ReadableStream<unknown>({
+      pull(controller) {
+        controller.enqueue(CANARY);
+      },
+    });
+    const proxy = new Proxy(
+      {},
+      {
+        get(_target, key) {
+          if (key === 'then') return undefined;
+          throw new Error(CANARY);
+        },
+      },
+    );
+    const throwingStatus = {
+      get status(): number {
+        throw new Error(CANARY);
+      },
+      body: null,
+    };
+    const cases: Array<[string, () => unknown]> = [
+      ['a fetch that throws', () => {
+        throw new Error(CANARY);
+      }],
+      ['a fetch that rejects', async () => {
+        throw new Error(CANARY);
+      }],
+      ['a non-integer status', () => ({ status: 200.5, body: null })],
+      ['an out-of-range status', () => ({ status: 700, body: null })],
+      ['a string status', () => ({ status: '200', body: null })],
+      ['a reader that throws', () => ({ status: 200, body: throwingReader })],
+      ['a non-Uint8Array chunk', () => ({ status: 200, body: nonBytes })],
+      ['a null response', () => null],
+      ['an undefined response', () => undefined],
+      ['a body without getReader', () => ({ status: 200, body: {} })],
+      ['a string body', () => ({ status: 200, body: CANARY })],
+      ['a status getter that throws', () => throwingStatus],
+      ['a Proxy response whose traps throw', () => proxy],
+    ];
+    for (const [label, respond] of cases) {
+      const client = createFetchHttpClient({ fetch: stubFetch(respond) });
+      const message = await messageOf(client.request(httpRequest()));
+      expect(message, label).toBe('http-failed');
+      expect(message, label).not.toContain(CANARY);
+    }
+  });
+
+  it('a maxResponseBytes of 0, NaN, -1, 1.5 or Infinity is refused before fetch is called', async () => {
+    const fetch = stubFetch(() => ({ status: 200, body: null }));
+    const client = createFetchHttpClient({ fetch });
+    for (const value of [0, Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(await messageOf(client.request(httpRequest({ maxResponseBytes: value }))), String(value)).toBe('http-failed');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('passes POST, redirect manual, the headers, the body and the signal to fetch, and returns a 302 as a status without following it', async () => {
+    const fetch = stubFetch(() => ({ status: 302, body: null }));
+    const client = createFetchHttpClient({ fetch });
+    const headers = { authorization: `Bearer ${CANARY}` };
+    const body = new Uint8Array([4, 5, 6]);
+    const signal = new AbortController().signal;
+
+    const response = await client.request(httpRequest({ url: `${BASE}/x`, headers, body, signal }));
+
+    expect(response).toEqual({ status: 302, body: new Uint8Array() });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, FetchInit];
+    expect(url).toBe(`${BASE}/x`);
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('manual');
+    expect(init.headers).toBe(headers);
+    expect(init.body).toBe(body);
+    expect(init.signal).toBe(signal);
+  });
+
+  it('an abort mid-body gives http-failed', async () => {
+    const abort = new AbortController();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let pulls = 0;
+    let resolveSecondPull: () => void = () => undefined;
+    const secondPull = new Promise<void>((resolve) => {
+      resolveSecondPull = resolve;
+    });
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          streamController = controller;
+        },
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) controller.enqueue(bytes(10));
+          else resolveSecondPull();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const fetch = stubFetch((_url, init) => {
+      init.signal.addEventListener('abort', () => streamController?.error(new Error(CANARY)));
+      return { status: 200, body: stream };
+    });
+    const client = createFetchHttpClient({ fetch });
+
+    const pending = client.request(httpRequest({ signal: abort.signal }));
+    await secondPull;
+    abort.abort();
+
+    const message = await messageOf(pending);
+    expect(message).toBe('http-failed');
+    expect(message).not.toContain(CANARY);
+  });
+
+  it('with createPullTransport an oversize pull response ends receive with response-too-large', async () => {
+    const body = chunkedBody([bytes(60), bytes(60)]);
+    const fetch = stubFetch(() => ({ status: 200, body: body.stream }));
+    const transport = createPullTransport({
+      client: createFetchHttpClient({ fetch }),
+      auth: { credentialHeaders: () => ({ authorization: `Bearer ${CANARY}` }) },
+      baseUrl: BASE,
+      verbs: ['host.probe'],
+      pollIntervalMs: 10,
+      requestTimeoutMs: 1_000,
+      sleep: async () => undefined,
+      maxQueued: 4,
+      maxResponseBytes: 100,
+    });
+
+    const message = await messageOf(transport.receive()[Symbol.asyncIterator]().next());
+
+    expect(message).toBe('response-too-large');
+    expect(message).not.toContain(CANARY);
+    expect(message).not.toContain('runner.example.test');
+    expect(body.onCancel).toHaveBeenCalledTimes(1);
+  });
+});
