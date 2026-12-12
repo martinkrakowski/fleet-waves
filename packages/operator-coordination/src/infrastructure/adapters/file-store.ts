@@ -33,7 +33,7 @@ export interface FileLockOptions {
    * Called after the lock of a gone holder has been removed. A throw is ignored. When absent, the
    * takeover is appended as one JSON line to `<lockPath>.takeovers.jsonl` instead.
    */
-  readonly onTakeover?: (info: LockTakeoverInfo) => void;
+  readonly onTakeover?: (info: LockTakeoverInfo) => void | Promise<void>;
   /** Probe override: whether a process with this pid exists on this host. */
   readonly isPidAlive?: (pid: number) => boolean;
   /** Probe override: the boot id. `null` or `''` disables takeover of new-format locks. */
@@ -141,6 +141,13 @@ function processExists(pid: number): boolean {
   }
 }
 
+/** Linux `pid_max` is at most 2^22; a larger recorded pid cannot name a real holder. */
+const MAX_PLAUSIBLE_PID = 4_194_304;
+
+function isPlausiblePid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PLAUSIBLE_PID;
+}
+
 interface LockRecord {
   readonly pid: number;
   readonly host: string;
@@ -158,7 +165,7 @@ function parseLockRecord(raw: string): LockRecord | null {
   }
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
   const { pid, host, bootId, time } = data as Record<string, unknown>;
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!isPlausiblePid(pid)) return null;
   if (typeof host !== 'string' || host === '') return null;
   if (typeof bootId !== 'string' || bootId === '') return null;
   return { pid, host, bootId, ...(typeof time === 'number' ? { time } : {}) };
@@ -171,7 +178,7 @@ function parseLegacyToken(
   const match = /^(\d{1,10})-[0-9a-f]{16}-(\d{10,15})(?:-([A-Za-z0-9._]{1,64}))?$/.exec(raw.trim());
   if (match === null) return null;
   const pid = Number(match[1]);
-  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!isPlausiblePid(pid)) return null;
   return { pid, time: Number(match[2]), host: match[3] };
 }
 
@@ -203,58 +210,68 @@ type Judgement =
     }
   | { readonly dead: false; readonly refusal: Refusal };
 
+const refuse = (reason: FileLockRefusalReason, pid?: number, ageMs?: number): Judgement => ({
+  dead: false,
+  refusal: { reason, ...(pid !== undefined ? { pid } : {}), ...(ageMs !== undefined ? { ageMs } : {}) },
+});
+
+function judgeJsonLock(recorded: LockRecord, mtimeMs: number, context: TakeoverContext): Judgement {
+  const ageMs = Math.max(0, Date.now() - (recorded.time ?? mtimeMs));
+  if (recorded.host !== context.hostTag) return refuse('other-host', recorded.pid, ageMs);
+  if (context.bootId === null) return refuse('no-boot-identity', recorded.pid, ageMs);
+  const dead = (reason: LockTakeoverInfo['reason']): Judgement => ({
+    dead: true,
+    pid: recorded.pid,
+    time: recorded.time,
+    reason,
+    format: 'json',
+  });
+  if (recorded.bootId !== context.bootId) return dead('earlier-boot');
+  if (context.isPidAlive(recorded.pid)) return refuse('live-holder', recorded.pid, ageMs);
+  return dead('dead-pid');
+}
+
+function judgeLegacyLock(
+  legacy: { pid: number; time: number; host: string | undefined },
+  context: TakeoverContext,
+): Judgement {
+  const ageMs = Math.max(0, Date.now() - legacy.time);
+  if (legacy.host === undefined) return refuse('unattributed-legacy', legacy.pid, ageMs);
+  if (legacy.host !== context.hostTag) return refuse('other-host', legacy.pid, ageMs);
+  // A forward clock step after boot can make a live holder's epoch look like an earlier boot's;
+  // LOCKTK1b revisits this rule.
+  const earlierBoot = legacy.time <= context.bootStartMs - LEGACY_BOOT_MARGIN_MS;
+  if (!earlierBoot && context.isPidAlive(legacy.pid)) return refuse('live-holder', legacy.pid, ageMs);
+  return {
+    dead: true,
+    pid: legacy.pid,
+    time: legacy.time,
+    reason: earlierBoot ? 'earlier-boot' : 'dead-pid',
+    format: 'legacy-host',
+  };
+}
+
 /**
  * Judge the bytes of a lock file. Only a lock that names its holder's host, and whose holder is
  * gone on that same host (or from an earlier boot), is dead. Everything else is refused with a
  * reason, never taken over.
  */
 function judgeLock(raw: string, mtimeMs: number, context: TakeoverContext): Judgement {
-  const now = Date.now();
-  if (raw.trim() === '') {
-    return { dead: false, refusal: { reason: 'empty-lock', ageMs: Math.max(0, now - mtimeMs) } };
-  }
+  const unknownAge = Math.max(0, Date.now() - mtimeMs);
+  if (raw.trim() === '') return refuse('empty-lock', undefined, unknownAge);
   const recorded = parseLockRecord(raw);
-  if (recorded !== null) {
-    const ageMs = Math.max(0, now - (recorded.time ?? mtimeMs));
-    if (recorded.host !== context.hostTag) {
-      return { dead: false, refusal: { reason: 'other-host', pid: recorded.pid, ageMs } };
-    }
-    if (context.bootId === null) {
-      return { dead: false, refusal: { reason: 'no-boot-identity', pid: recorded.pid, ageMs } };
-    }
-    if (recorded.bootId !== context.bootId) {
-      return { dead: true, pid: recorded.pid, time: recorded.time, reason: 'earlier-boot', format: 'json' };
-    }
-    if (context.isPidAlive(recorded.pid)) {
-      return { dead: false, refusal: { reason: 'live-holder', pid: recorded.pid, ageMs } };
-    }
-    return { dead: true, pid: recorded.pid, time: recorded.time, reason: 'dead-pid', format: 'json' };
-  }
+  if (recorded !== null) return judgeJsonLock(recorded, mtimeMs, context);
   const legacy = parseLegacyToken(raw);
-  if (legacy !== null) {
-    const ageMs = Math.max(0, now - legacy.time);
-    if (legacy.host === undefined) {
-      return { dead: false, refusal: { reason: 'unattributed-legacy', pid: legacy.pid, ageMs } };
-    }
-    if (legacy.host !== context.hostTag) {
-      return { dead: false, refusal: { reason: 'other-host', pid: legacy.pid, ageMs } };
-    }
-    if (legacy.time <= context.bootStartMs - LEGACY_BOOT_MARGIN_MS) {
-      return { dead: true, pid: legacy.pid, time: legacy.time, reason: 'earlier-boot', format: 'legacy-host' };
-    }
-    if (!context.isPidAlive(legacy.pid)) {
-      return { dead: true, pid: legacy.pid, time: legacy.time, reason: 'dead-pid', format: 'legacy-host' };
-    }
-    return { dead: false, refusal: { reason: 'live-holder', pid: legacy.pid, ageMs } };
-  }
-  return { dead: false, refusal: { reason: 'malformed-lock', ageMs: Math.max(0, now - mtimeMs) } };
+  if (legacy !== null) return judgeLegacyLock(legacy, context);
+  return refuse('malformed-lock', undefined, unknownAge);
 }
 
 /** Record a takeover: to the caller's observer, else as one line beside the lock. Never throws. */
 async function reportTakeover(info: LockTakeoverInfo, context: TakeoverContext): Promise<void> {
   if (context.onTakeover !== undefined) {
+    // A synchronous throw and an async rejection from the observer are both ignored.
     try {
-      context.onTakeover(info);
+      void Promise.resolve(context.onTakeover(info)).catch(() => undefined);
     } catch {
       // A failing observer must not stop the acquisition.
     }

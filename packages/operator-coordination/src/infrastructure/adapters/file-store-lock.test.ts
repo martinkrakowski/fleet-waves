@@ -48,7 +48,7 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     await fs.writeFile(lockPath, `${DEAD_PID}-${HEX}-${Date.now() - 5000}-${HOST}`, 'utf8');
     const seen: LockTakeoverInfo[] = [];
     await expect(
-      withFileLock(lockPath, () => 'in', { ...probes, onTakeover: (i) => seen.push(i) }),
+      withFileLock(lockPath, () => 'in', { ...probes, onTakeover: (i) => void seen.push(i) }),
     ).resolves.toBe('in');
     expect(seen).toEqual([
       expect.objectContaining({ deadPid: DEAD_PID, reason: 'dead-pid', format: 'legacy-host', lockPath }),
@@ -59,7 +59,7 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
   it('takes over a new-format lock of an earlier boot even if the pid is in use', async () => {
     await fs.writeFile(lockPath, json({ pid: 7, bootId: 'boot-earlier' }), 'utf8');
     const seen: LockTakeoverInfo[] = [];
-    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => seen.push(i) });
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => void seen.push(i) });
     expect(seen[0]).toMatchObject({ deadPid: 7, reason: 'earlier-boot', format: 'json' });
   });
 
@@ -77,13 +77,14 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     const early = probes.bootStartMs - 11 * 60_000;
     await fs.writeFile(lockPath, `7-${HEX}-${early}-${HOST}`, 'utf8');
     const seen: LockTakeoverInfo[] = [];
-    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => seen.push(i) });
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => void seen.push(i) });
     expect(seen[0]).toMatchObject({ deadPid: 7, reason: 'earlier-boot' });
   });
 
   // red-first
-  it('two contenders race on a dead lock: never overlapping, exactly one takeover', async () => {
-    await fs.writeFile(lockPath, json(), 'utf8');
+  it('two contenders race on a dead legacy-host lock: never overlapping, exactly one takeover', async () => {
+    // A legacy-host lock is taken over only by this code, so this test is red-first in every copy.
+    await fs.writeFile(lockPath, `${DEAD_PID}-${HEX}-${Date.now() - 5000}-${HOST}`, 'utf8');
     const onTakeover = vi.fn();
     let active = 0;
     let max = 0;
@@ -99,6 +100,20 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     ]);
     expect(onTakeover).toHaveBeenCalledTimes(1);
     expect(max).toBe(1);
+  });
+
+  // red-first
+  it('an observer that rejects asynchronously does not stop the acquisition or leave the lock', async () => {
+    await fs.writeFile(lockPath, json(), 'utf8');
+    const onTakeover = vi.fn(() => Promise.reject(new Error('observer failed')));
+    await expect(withFileLock(lockPath, () => 'in', { ...probes, onTakeover })).resolves.toBe('in');
+    expect(onTakeover).toHaveBeenCalledTimes(1);
+    await expect(fs.access(lockPath)).rejects.toThrow();
+  });
+
+  // red-first
+  it('refuses an implausible pid even from another boot', async () => {
+    await refused(json({ pid: 9007199254740991, bootId: 'boot-earlier' }), 'malformed-lock');
   });
 
   // regression guards below
