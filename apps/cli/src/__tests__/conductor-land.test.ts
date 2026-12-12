@@ -16,6 +16,7 @@ import type { FleetCliRuntime } from '../composition.js';
 import { createFleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import { landCommand, landRepositoryDigest, readLandAdoptFlags, type LandCommandDeps } from '../conductor-land.js';
+import * as landPorts from '../conductor-land-ports.js';
 import type { CliIo } from '../index.js';
 
 const NOW = '2026-12-12T11:00:00.000Z';
@@ -119,6 +120,8 @@ describe('readLandAdoptFlags', () => {
     [['--pr', '1', '--tier', '2', '--adopter', 'a', '--dry-run', '--git-dir', '/x']],
     [['--pr', '1', '--tier', '2', '--adopter', 'a', '--dry-run', '--owner-ok', 'bogus,r,2026-12-12T10:00:00Z']],
     [['--pr', '1', '--tier', '2', '--adopter', 'a', '--dry-run', 'extra']],
+    [['--pr', '1', '--tier', '2', '--adopter', 'a', '--dry-run', '--owner-ok', 'one-way-door,ref-1,2026-99-99T00:00:00Z']],
+    [['--pr', '1', '--tier', '2', '--adopter', 'a', '--dry-run', '--owner-ok', 'one-way-door,ref-1,yesterday']],
   ])('refuses %j as a usage error', (argv) => {
     const io = captureIo();
     expect(readLandAdoptFlags(argv, io)).toBeNull();
@@ -158,7 +161,7 @@ describe('landAdoption gate for --shadow', () => {
       const result = await run([...ARGS, '--shadow'], policy, deps);
       expect(result.code).toBe(1);
       expect(result.json.outcome).toBe('refused');
-      expect(result.json.reason).toBe(policy === 'off' || policy === 'absent' ? 'land-adoption-off' : 'policy-unreadable');
+      expect(result.json.reason).toBe('land-adoption-off');
       expect(put).not.toHaveBeenCalled();
       expect(read).not.toHaveBeenCalled();
     },
@@ -187,6 +190,50 @@ describe('landAdoption gate for --shadow', () => {
     expect(put).toHaveBeenCalledTimes(1);
     expect((put.mock.calls[0] as unknown as [{ record: { mode: string } }])[0].record.mode).toBe('shadow');
   });
+});
+
+describe('policy is read on every call', () => {
+  it('a runtime whose policy flips from shadow to off refuses the second call', async () => {
+    const { deps, put } = fakeDeps();
+    const { runtime, policyReads } = makeRuntime('shadow');
+    policyReads.mockResolvedValueOnce({ outcome: 'known', policyRevision: 'r', repositories: [{ ...REPO, landAdoption: 'shadow' }], daemon: {} } as never);
+    policyReads.mockResolvedValueOnce({ outcome: 'known', policyRevision: 'r', repositories: [{ ...REPO, landAdoption: 'off' }], daemon: {} } as never);
+    const options = { now: () => NOW, stateDir: '/state-dir-example' };
+    const first = captureIo();
+    expect(await landCommand([...ARGS, '--shadow'], first, runtime, options, deps)).toBe(0);
+    const second = captureIo();
+    expect(await landCommand([...ARGS, '--shadow'], second, runtime, options, deps)).toBe(1);
+    expect(JSON.parse(second.out.join(''))).toEqual({ outcome: 'refused', reason: 'land-adoption-off', wrote: false });
+    expect(policyReads).toHaveBeenCalledTimes(2);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('production bindings', () => {
+  it('every exported fact port answers unavailable, and the restricted reader rejects', async () => {
+    const key = { repositoryDigest: 'b'.repeat(64), pullRequest: 12 };
+    expect(await landPorts.unavailableLandMeta.read(key)).toEqual({ outcome: 'unavailable', reason: landPorts.LAND_NO_SOURCE_REASON });
+    expect(await landPorts.unavailableLandReceipt.read({ key, headOid: HEAD })).toEqual({ outcome: 'unavailable', reason: landPorts.LAND_NO_SOURCE_REASON });
+    expect(await landPorts.unavailableLandCarry.read(key)).toEqual({ outcome: 'unavailable', reason: landPorts.LAND_NO_SOURCE_REASON });
+    await expect(landPorts.unboundRestrictedPaths()).rejects.toThrow();
+  });
+
+  it.each(['--dry-run', '--shadow'] as const)(
+    'with only a restricted-path reader injected, %s refuses on the unavailable facts and writes nothing',
+    async (mode) => {
+      const dir = tempDir();
+      const io = captureIo();
+      const { runtime } = makeRuntime('shadow');
+      const code = await landCommand([...ARGS, mode], io, runtime, { now: () => new Date().toISOString(), stateDir: dir }, {
+        readRestrictedPaths: async () => ['restricted-root'],
+      });
+      expect(code).toBe(1);
+      const json = JSON.parse(io.out.join(''));
+      expect(json).toMatchObject({ outcome: 'verdict', ok: false, wrote: false });
+      expect(json.reasons).toEqual(expect.arrayContaining(['fork-pr', 'draft', 'receipt-head-missing', 'head-not-carryable']));
+      expect(existsSync(join(dir, 'land-adoptions'))).toBe(false);
+    },
+  );
 });
 
 describe('refusals and exit codes', () => {

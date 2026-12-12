@@ -18,6 +18,7 @@ import {
   AdoptLandingUseCase,
   LAND_OWNER_OK_FLAGS,
   LandAdoptionFileRepositoryAdapter,
+  isZonedIsoDateTime,
   type AdoptLandingDeps,
   type AdoptLandingMode,
   type AdoptLandingResult,
@@ -87,71 +88,89 @@ function readOwnerOk(text: string): LandOwnerOk | null {
   const parts = text.split(',');
   if (parts.length !== 3) return null;
   const [flag, reference, dateIso] = parts as [string, string, string];
-  if (!(LAND_OWNER_OK_FLAGS as readonly string[]).includes(flag) || !REFERENCE.test(reference) || dateIso.length === 0 || dateIso.length > 40) {
+  if (!(LAND_OWNER_OK_FLAGS as readonly string[]).includes(flag) || !REFERENCE.test(reference) || !isZonedIsoDateTime(dateIso)) {
     return null;
   }
   return { flag: flag as LandOwnerOkFlag, reference, dateIso };
 }
 
-/** The flag reader; a usage message on stderr and `null` for anything unusual. `--live` is not available. */
-export function readLandAdoptFlags(argv: readonly string[], io: CliIo): LandAdoptFlags | null {
-  const values: { pr?: string; tier?: string; adopter?: string } = {};
-  const ownerOk: LandOwnerOk[] = [];
-  let dryRun = false;
-  let shadow = false;
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index] as string;
-    const { name, inline } = splitFlag(token);
-    if (name === '--dry-run' || name === '--shadow') {
-      if (inline !== undefined) return usageError(io, `conductor land adopt: ${name} takes no value`);
-      if ((name === '--dry-run' && dryRun) || (name === '--shadow' && shadow)) {
-        return usageError(io, `conductor land adopt: ${name} given more than once`);
-      }
-      if (name === '--dry-run') dryRun = true; else shadow = true;
-      continue;
-    }
-    if (name === '--live') return usageError(io, 'conductor land adopt --live is not available');
-    if (!(VALUE_FLAGS as readonly string[]).includes(name)) {
-      return usageError(
-        io,
-        token.startsWith('--') ? 'conductor land adopt: unknown or unsupported flag' : 'conductor land adopt takes no positional arguments',
-      );
-    }
-    let value = inline;
-    if (value === undefined) {
-      index += 1;
-      value = argv[index];
-      if (value === undefined || value.startsWith('--')) return usageError(io, `conductor land adopt: ${name} requires a value`);
-    }
-    if (name === '--owner-ok') {
-      const entry = readOwnerOk(value);
-      if (entry === null || ownerOk.length >= MAX_OWNER_OK) {
-        return usageError(io, 'conductor land adopt: --owner-ok takes <flag,reference,iso> (at most 8)');
-      }
-      ownerOk.push(entry);
-      continue;
-    }
-    const key = name === '--pr' ? 'pr' : name === '--tier' ? 'tier' : 'adopter';
-    if (values[key] !== undefined) return usageError(io, `conductor land adopt: ${name} given more than once`);
-    values[key] = value;
+interface RawLandFlags {
+  pr?: string;
+  tier?: string;
+  adopter?: string;
+  dryRun: boolean;
+  shadow: boolean;
+  readonly ownerOk: LandOwnerOk[];
+}
+
+/** One flag token (and its value) folded into `raw`; a usage message, or `null` when it was accepted. */
+function takeLandFlag(raw: RawLandFlags, argv: readonly string[], index: number): { message: string | null; next: number } {
+  const token = argv[index] as string;
+  const { name, inline } = splitFlag(token);
+  if (name === '--dry-run' || name === '--shadow') {
+    const seen = name === '--dry-run' ? raw.dryRun : raw.shadow;
+    if (inline !== undefined) return { message: `conductor land adopt: ${name} takes no value`, next: index };
+    if (seen) return { message: `conductor land adopt: ${name} given more than once`, next: index };
+    if (name === '--dry-run') raw.dryRun = true; else raw.shadow = true;
+    return { message: null, next: index };
   }
-  if (dryRun === shadow) return usageError(io, 'conductor land adopt takes exactly one of --dry-run or --shadow');
-  if (values.pr === undefined || !/^[1-9][0-9]*$/.test(values.pr) || !Number.isSafeInteger(Number(values.pr))) {
-    return usageError(io, 'conductor land adopt requires --pr <positive integer>');
+  if (name === '--live') return { message: 'conductor land adopt --live is not available', next: index };
+  if (!(VALUE_FLAGS as readonly string[]).includes(name)) {
+    return {
+      message: token.startsWith('--') ? 'conductor land adopt: unknown or unsupported flag' : 'conductor land adopt takes no positional arguments',
+      next: index,
+    };
   }
-  if (values.tier !== '0' && values.tier !== '1' && values.tier !== '2') {
-    return usageError(io, 'conductor land adopt requires --tier 0, 1 or 2');
+  let value = inline;
+  let next = index;
+  if (value === undefined) {
+    next = index + 1;
+    value = argv[next];
+    if (value === undefined || value.startsWith('--')) return { message: `conductor land adopt: ${name} requires a value`, next };
   }
-  if (values.adopter === undefined || !ADOPTER.test(values.adopter)) {
-    return usageError(io, 'conductor land adopt requires --adopter <1-64 characters of A-Za-z0-9._:->');
+  if (name === '--owner-ok') {
+    const entry = readOwnerOk(value);
+    if (entry === null || raw.ownerOk.length >= MAX_OWNER_OK) {
+      return { message: 'conductor land adopt: --owner-ok takes <flag,reference,iso> with a valid date (at most 8)', next };
+    }
+    raw.ownerOk.push(entry);
+    return { message: null, next };
+  }
+  const key = name === '--pr' ? 'pr' : name === '--tier' ? 'tier' : 'adopter';
+  if (raw[key] !== undefined) return { message: `conductor land adopt: ${name} given more than once`, next };
+  raw[key] = value;
+  return { message: null, next };
+}
+
+/** The validated values of `raw`, or a usage message. */
+function checkLandFlags(raw: RawLandFlags): LandAdoptFlags | string {
+  if (raw.dryRun === raw.shadow) return 'conductor land adopt takes exactly one of --dry-run or --shadow';
+  if (raw.pr === undefined || !/^[1-9][0-9]*$/.test(raw.pr) || !Number.isSafeInteger(Number(raw.pr))) {
+    return 'conductor land adopt requires --pr <positive integer>';
+  }
+  if (raw.tier !== '0' && raw.tier !== '1' && raw.tier !== '2') return 'conductor land adopt requires --tier 0, 1 or 2';
+  if (raw.adopter === undefined || !ADOPTER.test(raw.adopter)) {
+    return 'conductor land adopt requires --adopter <1-64 characters of A-Za-z0-9._:->';
   }
   return {
-    pr: Number(values.pr),
-    tier: Number(values.tier) as LandTier,
-    adopter: values.adopter,
-    mode: shadow ? 'shadow' : 'dry-run',
-    ownerOk,
+    pr: Number(raw.pr),
+    tier: Number(raw.tier) as LandTier,
+    adopter: raw.adopter,
+    mode: raw.shadow ? 'shadow' : 'dry-run',
+    ownerOk: raw.ownerOk,
   };
+}
+
+/** The flag reader; a usage message on stderr and `null` for anything unusual. `--live` is not available. */
+export function readLandAdoptFlags(argv: readonly string[], io: CliIo): LandAdoptFlags | null {
+  const raw: RawLandFlags = { dryRun: false, shadow: false, ownerOk: [] };
+  for (let index = 0; index < argv.length; index += 1) {
+    const step = takeLandFlag(raw, argv, index);
+    if (step.message !== null) return usageError(io, step.message);
+    index = step.next;
+  }
+  const checked = checkLandFlags(raw);
+  return typeof checked === 'string' ? usageError(io, checked) : checked;
 }
 
 /** What the use case's answer prints: ids, booleans and closed codes only. */
@@ -222,7 +241,7 @@ export async function landCommand(
   if (flags.mode === 'shadow') {
     const policy = await readLandAdoptionMode(runtime, repository);
     if (policy !== 'shadow' && policy !== 'live') {
-      return emit({ outcome: 'refused', reason: policy === null ? 'policy-unreadable' : 'land-adoption-off', wrote: false }, 1);
+      return emit({ outcome: 'refused', reason: 'land-adoption-off', wrote: false }, 1);
     }
   }
   const isProxy: IsProxy = deps.isProxy ?? ((value) => types.isProxy(value));
