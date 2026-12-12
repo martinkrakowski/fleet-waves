@@ -34,6 +34,7 @@ import { randomBytes, createHash } from 'node:crypto';
 
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
 import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
+import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -184,28 +185,24 @@ function emitApiReviewTelemetry(
   if (typeof hook !== 'function') {
     return;
   }
-  try {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, TELEMETRY_HOOK_DEADLINE_MS);
-      timer.unref();
-    });
-    const invocation = new Promise<void>((resolve, reject) => {
-      const scheduled = setTimeout(() => {
-        try {
-          Promise.resolve(hook(event)).then(resolve, reject);
-        } catch (error) {
-          reject(error);
-        }
-      }, 0);
-      scheduled.unref();
-    });
-    void Promise.race([invocation, deadline])
-      .catch(() => {})
-      .finally(() => clearTimeout(timer));
-  } catch {
-    // A telemetry failure never fails the review.
-  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, TELEMETRY_HOOK_DEADLINE_MS);
+    timer.unref();
+  });
+  const invocation = new Promise<void>((resolve, reject) => {
+    const scheduled = setTimeout(() => {
+      try {
+        Promise.resolve(hook(event)).then(resolve, reject);
+      } catch (error) {
+        reject(error);
+      }
+    }, 0);
+    scheduled.unref();
+  });
+  void Promise.race([invocation, deadline])
+    .catch(() => {})
+    .finally(() => clearTimeout(timer));
 }
 
 export interface ApiReviewTransportOptions {
@@ -220,11 +217,12 @@ export interface ApiReviewTransportOptions {
   readonly makeNonce?: () => string;
   /** The provider call. `createSdkApiReviewGenerate` builds the real one. */
   readonly generate?: ApiReviewGenerate;
+  /** Observes each provider call with a closed, text-free event; fire-and-forget, a failure never changes the review. */
+  readonly onTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   /**
    * Receives the call's token usage once the provider has answered. A failure
    * here never fails the review: the verdict is returned regardless.
    */
-  readonly onTelemetry?: (event: ApiReviewTelemetryEvent) => void | Promise<void>;
   readonly onUsage?: (event: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
@@ -771,7 +769,8 @@ export function createApiReviewTransport(
     // Clamped: a clock step back must not make the span builder refuse the event.
     const wallSeconds = (): number => Math.max(0, (Date.now() - startedMs) / 1000);
     const telemetryBase = {
-      model: options.model,
+      // A credential-shaped model value never goes out, even as telemetry.
+      model: containsReviewSecretShape(options.model) ? 'redacted' : options.model,
       attemptId: request.attemptId,
       ...(kindPlan !== undefined ? { kind: kind as ReviewKind } : {}),
     };

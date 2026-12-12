@@ -1300,6 +1300,9 @@ describe('createApiReviewTransport: the telemetry event of one api review call',
       const { events } = await collect(generate, { locationOverrides });
       expect(events).toEqual([]);
     }
+    const unknownKind = await collect(generate, { kind: 'not-a-kind' as never });
+    expect(unknownKind.events).toEqual([]);
+    expect(unknownKind.outcome).toBeInstanceOf(ReviewTransportError);
     expect(generate).not.toHaveBeenCalled();
   });
 
@@ -1335,6 +1338,25 @@ describe('createApiReviewTransport: the telemetry event of one api review call',
       expect(text).not.toContain('10.0.0.1');
     }
     expect([...seen].sort()).toEqual(['empty', 'error', 'ok', 'timeout']);
+  });
+
+  it('a credential-shaped model value is replaced by a fixed marker in the event', async () => {
+    const events: ApiReviewTelemetryEvent[] = [];
+    const secretModel = 'example/sk-' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
+    const run = createApiReviewTransport({
+      baseURL: 'http://10.0.0.1:4176/inception/v1',
+      model: secretModel,
+      schemaEnforcement: 'native-json-schema',
+      location: location(),
+      makeNonce: () => '0123456789abcdef',
+      generate: answers({ result: 'pass', findings: [] }),
+      onTelemetry: (event) => void events.push(event),
+    });
+    await run(request);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toHaveLength(1);
+    expect(events[0]!.model).toBe('redacted');
+    expect(JSON.stringify(events[0])).not.toContain('a1B2c3D4');
   });
 
   it('wallSeconds is never negative when the clock steps back', async () => {
