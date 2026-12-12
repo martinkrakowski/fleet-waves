@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { encodeFrame, MAX_FRAME_BYTES, type JsonObject } from '@fleet/hostd-protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { main, parseArgs } from '../bin.js';
-import { createAuditLog, type AuditSink } from '../audit-log.js';
+import { createAuditLog, createFileAuditSink, type AuditSink } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createHostProbeHandler } from '../handlers/host-probe.js';
 import { runSession, type VerbHandler, type VerbHandlerOutcome } from '../session.js';
@@ -22,6 +22,7 @@ interface HarnessOptions {
   readonly handlers?: Map<string, VerbHandler>;
   readonly audit?: AuditSink;
   readonly maxInFlight?: number;
+  readonly hostState?: { highestEpoch: number };
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -60,6 +61,7 @@ function harness(options: HarnessOptions = {}) {
     audit: createAuditLog(audit),
     agentVersion: AGENT,
     ...(options.maxInFlight === undefined ? {} : { maxInFlight: options.maxInFlight }),
+    ...(options.hostState === undefined ? {} : { hostState: options.hostState }),
   });
   const frames = (): Record<string, unknown>[] =>
     written
@@ -105,6 +107,41 @@ function blockingHandler(): { handler: VerbHandler; calls: Array<(value: JsonObj
       }).then((result): VerbHandlerOutcome => ({ ok: true, result })),
   };
   return { handler, calls };
+}
+
+const GATE_KEY = '0123456789abcdef'.repeat(4);
+const GATE_START_ARGS: JsonObject = {
+  repository: 'repo',
+  worktree: '/srv/wt/a',
+  command: 'build',
+  jobRef: 'abcdef0123456789abcdef01-c1',
+  runId: 'run-1',
+  timeoutSeconds: 60,
+  key: GATE_KEY,
+};
+const GATE_RESULT: JsonObject = { state: 'RUNNING', start: 1, deadline: 2, code: null, ended: null, mac: null };
+
+function gateHandlers(calls: { count: number }): Map<string, VerbHandler> {
+  return new Map<string, VerbHandler>([
+    [
+      'host.probe',
+      {
+        handle: async (args: unknown): Promise<VerbHandlerOutcome> => ({
+          ok: true,
+          result: createHostProbeHandler({ agentVersion: AGENT, config: CONFIG_OK }).handle(args),
+        }),
+      },
+    ],
+    [
+      'gate.start',
+      {
+        handle: async (): Promise<VerbHandlerOutcome> => {
+          calls.count += 1;
+          return { ok: true, result: GATE_RESULT };
+        },
+      },
+    ],
+  ]);
 }
 
 describe('hostd stdio session', () => {
@@ -454,6 +491,106 @@ describe('hostd stdio session', () => {
     expect(h.responsesFor('r2')[0]).toMatchObject({ ok: true });
     h.input.end();
     expect(await h.done).toBe(0);
+  });
+
+  it('a write verb with an epoch below the highest seen is refused stale-epoch and does not invoke the handler', async () => {
+    const calls = { count: 0 };
+    const h = harness({ handlers: gateHandlers(calls) });
+    h.send(request('probe', 'host.probe', {}, { epoch: 5 }));
+    await h.until(() => h.responsesFor('probe').length === 1);
+    h.send(request('stale', 'gate.start', GATE_START_ARGS, { epoch: 3 }));
+    await h.until(() => h.responsesFor('stale').length === 1);
+    expect(h.responsesFor('stale')[0]).toEqual({ v: 1, id: 'stale', ok: false, error: { code: 'stale-epoch' } });
+    expect(calls.count).toBe(0);
+    expect(JSON.parse(h.auditLines[1])).toMatchObject({ id: 'stale', outcome: 'stale-epoch' });
+    h.send(request('fresh', 'gate.start', GATE_START_ARGS, { epoch: 5 }));
+    await h.until(() => h.responsesFor('fresh').length === 1);
+    expect(h.responsesFor('fresh')[0]).toMatchObject({ ok: true });
+    expect(calls.count).toBe(1);
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('a read verb with a lower epoch is still answered, and shared hostState propagates across sessions', async () => {
+    const hostState = { highestEpoch: -1 };
+    const calls = { count: 0 };
+    const first = harness({ handlers: gateHandlers(calls), hostState });
+    first.send(request('g1', 'gate.start', GATE_START_ARGS, { epoch: 9 }));
+    await first.until(() => first.responsesFor('g1').length === 1);
+    expect(first.responsesFor('g1')[0]).toMatchObject({ ok: true });
+    first.send(request('p1', 'host.probe', {}, { epoch: 1 }));
+    await first.until(() => first.responsesFor('p1').length === 1);
+    expect(first.responsesFor('p1')[0]).toMatchObject({ ok: true });
+    first.input.end();
+    expect(await first.done).toBe(0);
+    const second = harness({ handlers: gateHandlers(calls), hostState });
+    second.send(request('g2', 'gate.start', GATE_START_ARGS, { epoch: 1 }));
+    await second.until(() => second.responsesFor('g2').length === 1);
+    expect(second.responsesFor('g2')[0]).toEqual({ v: 1, id: 'g2', ok: false, error: { code: 'stale-epoch' } });
+    expect(calls.count).toBe(1);
+    second.input.end();
+    expect(await second.done).toBe(0);
+  });
+
+  it('an invalid-args request does not raise the highest epoch', async () => {
+    const hostState = { highestEpoch: -1 };
+    const calls = { count: 0 };
+    const h = harness({ handlers: gateHandlers(calls), hostState });
+    h.send(request('bad', 'gate.start', { ...GATE_START_ARGS, timeoutSeconds: 0 }, { epoch: 50 }));
+    await h.until(() => h.responsesFor('bad').length === 1);
+    expect(h.responsesFor('bad')[0]).toEqual({ v: 1, id: 'bad', ok: false, error: { code: 'invalid-args' } });
+    h.send(request('ok', 'gate.start', GATE_START_ARGS, { epoch: 1 }));
+    await h.until(() => h.responsesFor('ok').length === 1);
+    expect(h.responsesFor('ok')[0]).toMatchObject({ ok: true });
+    expect(calls.count).toBe(1);
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('a corrupt hostState refuses write verbs with internal and still answers read verbs', async () => {
+    for (const highestEpoch of [Number.NaN, -2, 1.5, Number.POSITIVE_INFINITY]) {
+      const calls = { count: 0 };
+      const h = harness({ handlers: gateHandlers(calls), hostState: { highestEpoch } });
+      h.send(request('w', 'gate.start', GATE_START_ARGS, { epoch: 0 }));
+      await h.until(() => h.responsesFor('w').length === 1);
+      expect(h.responsesFor('w')[0]).toEqual({ v: 1, id: 'w', ok: false, error: { code: 'internal' } });
+      expect(calls.count).toBe(0);
+      h.send(request('p', 'host.probe', {}, { epoch: 0 }));
+      await h.until(() => h.responsesFor('p').length === 1);
+      expect(h.responsesFor('p')[0]).toMatchObject({ ok: true });
+      h.input.end();
+      expect(await h.done).toBe(0);
+    }
+  });
+
+  it('the per-job key is absent from argv, environment, every file under state dir and the audit log, including invalid-args', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-key-'));
+    const calls = { count: 0 };
+    const h = harness({ handlers: gateHandlers(calls), audit: createFileAuditSink(path.join(dir, 'audit.jsonl')) });
+    h.send(request('ok', 'gate.start', GATE_START_ARGS, { epoch: 0 }));
+    await h.until(() => h.responsesFor('ok').length === 1);
+    h.send(request('bad', 'gate.start', { ...GATE_START_ARGS, timeoutSeconds: 0 }, { epoch: 0 }));
+    await h.until(() => h.responsesFor('bad').length === 1);
+    h.input.end();
+    expect(await h.done).toBe(0);
+    expect(h.responsesFor('ok')[0]).toMatchObject({ ok: true });
+    expect(h.responsesFor('bad')[0]).toEqual({ v: 1, id: 'bad', ok: false, error: { code: 'invalid-args' } });
+    const audit = (await readFile(path.join(dir, 'audit.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(audit.map((entry) => entry['outcome'])).toEqual(['ok', 'invalid-args']);
+    // The argv, environment and file assertions would also pass for a stub that never leaks:
+    // they guard the session layer only. The digest equality below is the assertion that fails without the fix.
+    for (const name of await readdir(dir, { recursive: true })) {
+      const full = path.join(dir, name);
+      if ((await stat(full)).isFile()) expect(await readFile(full, 'utf8'), name).not.toContain(GATE_KEY);
+    }
+    expect(process.argv.join(' ')).not.toContain(GATE_KEY);
+    expect(JSON.stringify(process.env)).not.toContain(GATE_KEY);
+    const canonicalBad = '{"command":"build","jobRef":"abcdef0123456789abcdef01-c1","repository":"repo","runId":"run-1","timeoutSeconds":0,"worktree":"/srv/wt/a"}';
+    expect(audit[1]['argsDigest']).toBe(createHash('sha256').update(canonicalBad, 'utf8').digest('hex'));
   });
 
   it('exits 2 on unknown or missing cli arguments and writes nothing to stdout', async () => {

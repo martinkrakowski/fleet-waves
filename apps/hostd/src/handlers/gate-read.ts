@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, type Dir } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
 import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
@@ -146,10 +146,33 @@ function refuseInternal(): VerbHandlerOutcome {
   return { ok: false, code: 'internal' };
 }
 
+function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === code;
+}
+
+function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
+  const pidRead = parsePid(jobDir);
+  if (!pidRead.ok) return refuseInternal();
+  if (pidRead.pid !== null && isAlive(pidRead.pid, jobDir)) {
+    try {
+      process.kill(-pidRead.pid, 'SIGKILL');
+    } catch (error) {
+      if (!hasErrorCode(error, 'ESRCH')) return refuseInternal();
+    }
+  }
+  try {
+    writeFileSync(`${jobDir}/timed-out`, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (!hasErrorCode(error, 'EEXIST')) return refuseInternal();
+  }
+  return { ok: true, result: pollResult('TIMEOUT', meta) };
+}
+
 /**
- * Read-only `gate.poll`: one job's state from its state directory. Never
- * signals a process, never writes `timed-out`, and returns the stored `mac`
- * unchanged — the key is never read because it is never present on this host.
+ * `gate.poll`: one job's state from its state directory. A poll past the
+ * deadline kills the verified process group and writes `timed-out`, while still
+ * returning the stored `mac` unchanged. The key is never read because it is
+ * never present on this host.
  */
 export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {
@@ -175,10 +198,7 @@ export function createGatePollHandler(options: GateReadOptions): { handle(args: 
       const exitRead = readGateExit(jobDir);
       if (!exitRead.ok && !exitRead.missing) return refuseInternal();
       if (exitRead.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, exitRead.exit) };
-      if (Date.now() / 1000 >= meta.meta.deadline) {
-        // Read-only: the timed-out side effect stays with the ssh path.
-        return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
-      }
+      if (Date.now() / 1000 >= meta.meta.deadline) return expireOverdueJob(jobDir, meta.meta);
       const pidRead = parsePid(jobDir);
       if (!pidRead.ok) return refuseInternal();
       if (pidRead.pid === null || isAlive(pidRead.pid, jobDir)) {
