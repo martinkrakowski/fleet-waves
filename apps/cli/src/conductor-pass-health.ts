@@ -129,9 +129,8 @@ function readClock(now: (() => string) | undefined): number | null {
  *
  * An `ok` record is stamped with the pass START time and a failure with the time it was recorded, so
  * an age is the age of the start for `ok` and of the failure for `failed`; the window is applied to
- * those stamps as recorded. A store that holds records but none inside the window is `unhealthy`
- * (the driver has stopped recording, for instance behind a stale lock that makes every append fail),
- * never "no data"; only a store that never held a record is `unknown`.
+ * those stamps as recorded. A store with nothing inside the window, empty or stale only, is
+ * `unknown` with `no-recent-pass`: there is no recent evidence either way, and unknown is never healthy.
  */
 export function evaluatePassHealth(
   records: readonly ConductorPassOutcomeRecord[],
@@ -176,7 +175,7 @@ export function evaluatePassHealth(
     newestAgeSeconds: newest === null ? null : Math.floor((nowMs - newest.atMs) / 1000),
   };
   if (recentCount === 0) {
-    return { outcome: records.length === 0 ? 'unknown' : 'unhealthy', reason: 'no-recent-pass', ...base };
+    return { outcome: 'unknown', reason: 'no-recent-pass', ...base };
   }
   if (okCount === 0) {
     return { outcome: 'unhealthy', reason: 'recent-pass-failures', ...base };
@@ -188,7 +187,9 @@ function ownData(record: Record<string, unknown>, key: string): unknown {
   return record[key];
 }
 
-/** `list()` bounded by a timeout; a rejection, a throw or a timeout is `store-unreadable` (as `null`). */
+const LIST_FAILED = Symbol('list-failed');
+
+/** `list()` bounded by a timeout; a rejection, a throw or a timeout is `store-unreadable` (as `LIST_FAILED`). */
 async function listStore(store: { readonly list?: unknown }, timeoutMs: number): Promise<unknown> {
   const list = (() => {
     try {
@@ -204,12 +205,12 @@ async function listStore(store: { readonly list?: unknown }, timeoutMs: number):
     }
   })();
   if (typeof list !== 'function') {
-    return null;
+    return LIST_FAILED;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const timeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
+    const timeout = new Promise<typeof LIST_FAILED>((resolve) => {
+      timer = setTimeout(() => resolve(LIST_FAILED), timeoutMs);
     });
     const answer: unknown = await Promise.race([
       Promise.resolve().then(() => (list as () => unknown).call(store)),
@@ -217,7 +218,7 @@ async function listStore(store: { readonly list?: unknown }, timeoutMs: number):
     ]);
     return answer;
   } catch {
-    return null;
+    return LIST_FAILED;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -233,10 +234,10 @@ async function judge(
 ): Promise<PassHealthDocument> {
   const checkedAt = new Date(nowMs).toISOString();
   const answer = await listStore(store, timeoutMs);
-  if (answer === null || answer === undefined) {
+  if (answer === LIST_FAILED) {
     return unknownDocument('store-unreadable', checkedAt);
   }
-  if (typeof answer !== 'object' || types.isProxy(answer)) {
+  if (answer === null || answer === undefined || typeof answer !== 'object' || types.isProxy(answer)) {
     return unknownDocument('invalid-store-record', checkedAt);
   }
   const snapshot = snapshotPlainDataRecord(answer);

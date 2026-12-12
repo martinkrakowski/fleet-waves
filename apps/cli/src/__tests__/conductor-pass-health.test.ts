@@ -138,14 +138,14 @@ describe('verdicts', () => {
     expect(doc).toMatchObject({ outcome: 'unhealthy', reason: 'recent-pass-failures', recentCount: 3, okCount: 0, failedCount: 3 });
   });
 
-  it('returns unknown no-recent-pass with exit 1 for an empty store, and unhealthy no-recent-pass with exit 1 when records exist but all are stale', async () => {
+  it('returns unknown no-recent-pass with exit 1 for an empty store, and unknown no-recent-pass with exit 1 when records exist but all are stale', async () => {
     const empty = await run([], withStore(listed([])));
     expect(empty.code).toBe(1);
     expect(empty.doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', recentCount: 0 });
     for (const outcomes of [[rec('ok', 31), rec('ok', 600)], [rec('failed', 31)]]) {
       const { code, doc } = await run([], withStore(listed(outcomes)));
       expect(code).toBe(1);
-      expect(doc).toMatchObject({ outcome: 'unhealthy', reason: 'no-recent-pass', recentCount: 0 });
+      expect(doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', recentCount: 0 });
     }
   });
 
@@ -153,7 +153,7 @@ describe('verdicts', () => {
     const manual = (code: string, minutes: number) => ({ ...rec('failed', minutes, `pass-${code}-${minutes}`), reasonCode: code });
     const only = await run([], withStore(listed([manual('driver-lease-held', 2), manual('usage-error', 1), manual('conductor-disabled', 3)])));
     expect(only.code).toBe(1);
-    expect(only.doc).toMatchObject({ outcome: 'unhealthy', reason: 'no-recent-pass', recentCount: 0, failedCount: 0, excludedCount: 3 });
+    expect(only.doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', recentCount: 0, failedCount: 0, excludedCount: 3 });
     const mixed = await run([], withStore(listed([rec('ok', 20), manual('driver-lease-held', 1)])));
     expect(mixed.code).toBe(0);
     expect(mixed.doc).toMatchObject({ outcome: 'healthy', okCount: 1, failedCount: 0, excludedCount: 1, newestOutcome: 'ok' });
@@ -164,7 +164,7 @@ describe('verdicts', () => {
   it('applies the window: a stale-only store never reads healthy, and the boundary minute is inside', async () => {
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 30)])))).doc).toMatchObject({ outcome: 'healthy' });
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 31)])))).doc).toMatchObject({
-      outcome: 'unhealthy',
+      outcome: 'unknown',
       reason: 'no-recent-pass',
     });
     expect((await run(['--max-age-minutes', '60'], withStore(listed([rec('ok', 31)])))).doc).toMatchObject({ outcome: 'healthy' });
@@ -209,13 +209,19 @@ describe('unreadable stores', () => {
       { store: { list: async () => { throw new Error('boom'); } } },
       { store: { list: () => { throw new Error('boom'); } } },
       { store: { list: () => new Promise(() => undefined) }, readTimeoutMs: 20 },
-      { store: { list: async () => null } },
-      { store: { list: async () => undefined } },
     ];
     for (const extra of stores) {
       const { code, doc } = await run([], { now: () => NOW, ...extra });
       expect(code).toBe(1);
       expect(doc, JSON.stringify(Object.keys(extra))).toMatchObject({ outcome: 'unknown', reason: 'store-unreadable' });
+    }
+  });
+
+  it('returns unknown invalid-store-record when list answers null or undefined', async () => {
+    for (const answer of [null, undefined]) {
+      const { code, doc } = await run([], { now: () => NOW, store: { list: async () => answer } });
+      expect(code).toBe(1);
+      expect(doc).toMatchObject({ outcome: 'unknown', reason: 'invalid-store-record' });
     }
   });
 
@@ -259,6 +265,8 @@ describe('hostile store input', () => {
   const proxyRecord = new Proxy(rec('ok', 1), {});
   const cases: readonly [string, unknown][] = [
     ['null result', null],
+    ['own constructor key', listed([{ ...rec('ok', 1), constructor: 'x' }])],
+    ['own prototype key', listed([{ ...rec('ok', 1), prototype: {} }])],
     ['non-array outcomes', listed('x')],
     ['null outcomes', listed(null)],
     ['undefined outcomes', listed(undefined)],
@@ -282,10 +290,7 @@ describe('hostile store input', () => {
       const { code, doc } = await run([], withStore(answer));
       expect(code, label).toBe(1);
       expect(doc, label).toMatchObject({ outcome: 'unknown' });
-      expect(['invalid-store-record', 'store-unreadable'], label).toContain(doc?.reason);
-      if (label !== 'null result') {
-        expect(doc?.reason, label).toBe('invalid-store-record');
-      }
+      expect(doc?.reason, label).toBe('invalid-store-record');
     }
   });
 
