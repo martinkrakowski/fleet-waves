@@ -491,7 +491,13 @@ export class JobLeaseStoreAdapter implements JobLeaseStorePort {
       ? [...load.rows, row]
       : load.rows.map((existing) => (existing.jobId === jobId ? row : existing));
     const nextTable = { schemaVersion: SCHEMA_VERSION, leases: nextRows };
-    if (Buffer.byteLength(JSON.stringify(nextTable), 'utf8') > MAX_TABLE_BYTES) {
+    // `writeJsonAtomically` writes indented JSON plus a trailing newline; measure
+    // those exact bytes, or a table could pass here and be refused as over-limit
+    // (store-unreadable) on the next read.
+    if (
+      Buffer.byteLength(`${JSON.stringify(nextTable, null, 2)}\n`, 'utf8') >
+      MAX_TABLE_BYTES
+    ) {
       return refused('table-full');
     }
     const intentEntry = this.journalEntry(op, 'intent', row, nowMs);
