@@ -293,7 +293,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
     expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(pushRequests).toEqual([
-      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, defaultBranch: null, recordedHost: HOST },
+      { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, defaultBranch: null, projectId: 'project-a', recordedHost: HOST },
     ]);
     expect(removeRequests).toHaveLength(1);
     expect(removeRequests[0]).toMatchObject({
@@ -743,11 +743,13 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(calls).toEqual(['inspect']);
   });
 
-  it('refuses a protected run branch, the profile default branch and release branches before any workspace or remote call', async () => {
+  it('refuses a protected run branch, a release branch and the profile default branch with exactly protected-branch, before any workspace or remote call', async () => {
     for (const [branch, defaultBranch] of [
       ['main', undefined],
       ['master', undefined],
+      ['trunk', undefined],
       ['release/1.0', undefined],
+      ['releases/x', undefined],
       ['refs/heads/x', undefined],
       ['fleet/custom', 'fleet/custom'],
     ] as const) {
@@ -756,12 +758,44 @@ describe('ReleaseParkedWorktreesUseCase', () => {
         ...(defaultBranch === undefined ? {} : { defaultBranch }),
       });
       const result = await useCase.releaseParkedWorktrees(REAL);
-      expect(result, branch).toMatchObject({ released: [], refused: [{ runId: RUN, reason: expect.stringMatching(/protected-branch|record-malformed/) }] });
+      expect(result, branch).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'protected-branch' }] });
       expect(calls, branch).toEqual([]);
       expect(journal, branch).toEqual([]);
     }
-    const main = setup({ run: runRecord({ branchName: 'main' } as Partial<LaneRunRecord>) });
-    expect(await main.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ refused: [{ reason: 'protected-branch' }] });
+  });
+
+  it('refuses an unsafe branch spelling as record-malformed, not as a protected branch', async () => {
+    for (const branchName of ['-x', 'a..b', 'x.lock']) {
+      const { useCase, calls } = setup({ run: runRecord({ branchName } as Partial<LaneRunRecord>) });
+      expect(await useCase.releaseParkedWorktrees(REAL), branchName).toMatchObject({ refused: [{ reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('refuses record-malformed when the profile carries a default branch that is not a string', async () => {
+    for (const defaultBranch of [7, true, {}, ['main']]) {
+      const { useCase, calls } = setup({ defaultBranch: defaultBranch as never });
+      expect(await useCase.releaseParkedWorktrees(REAL), JSON.stringify(defaultBranch)).toMatchObject({ refused: [{ reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('stops starting runs once the deadline has passed and says so', async () => {
+    const { useCase, calls } = setup();
+    const result = await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: Date.now() - 1 });
+    expect(result).toMatchObject({ outcome: 'completed', released: [], stoppedAtDeadline: true });
+    expect(calls).toEqual([]);
+    const later = await setup().useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: Date.now() + 60_000 });
+    expect(later).toMatchObject({ outcome: 'completed', released: [{ runId: RUN }] });
+    expect(later).not.toHaveProperty('stoppedAtDeadline');
+  });
+
+  it('refuses a deadline that is not a positive safe integer', async () => {
+    const { useCase, calls } = setup();
+    for (const bad of [0, -1, 1.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(await useCase.releaseParkedWorktrees({ ...REAL, deadlineAtMs: bad }), String(bad)).toEqual({ outcome: 'refused', reason: 'invalid-input' });
+    }
+    expect(calls).toEqual([]);
   });
 
   it('keeps the worktree and never resets when the saved patch is not byte-identical to the current diff', async () => {

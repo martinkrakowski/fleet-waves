@@ -195,6 +195,17 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
   });
 });
 
+describe('sweepWorktrees never runs the parked-worktree release (GCPARK1d part 1)', () => {
+  it('leaves the release use case untouched on a live sweep and on a dry run, and adds nothing to the summary', async () => {
+    for (const dryRun of [false, true]) {
+      const release = vi.fn(async () => ({ outcome: 'completed', dryRun, released: [], refused: [], skipped: [] }));
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun });
+      expect(release).not.toHaveBeenCalled();
+      expect(summary).not.toHaveProperty('parkedRelease');
+    }
+  });
+});
+
 describe('sweepWorktrees gate-job directories', () => {
   it('asks for the policy retention and the driver bound, and reports the counts', async () => {
     const gateSweep = vi.fn(async () => swept({ removed: 7, keptLive: 2, keptYoung: 5 }));

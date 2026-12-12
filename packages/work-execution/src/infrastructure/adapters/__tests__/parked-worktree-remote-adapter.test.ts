@@ -24,6 +24,8 @@ afterAll(() => {
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim();
 
+let recordedClone = '';
+
 function setup(): { base: string; clone: string; remote: string; head: string } {
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'gcpark1d-remote-')));
   roots.push(base);
@@ -36,6 +38,7 @@ function setup(): { base: string; clone: string; remote: string; head: string } 
   writeFileSync(path.join(clone, 'a.txt'), 'one\n');
   git(clone, 'add', '.');
   git(clone, 'commit', '-q', '-m', 'init');
+  recordedClone = clone;
   return { base, clone, remote, head: git(clone, 'rev-parse', 'HEAD') };
 }
 
@@ -48,10 +51,13 @@ class Recording implements CommandExecutorPort {
     return this.override?.(argv) ?? this.inner.run(argv, options);
   }
 }
-const over = (executor: CommandExecutorPort) => new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: () => ({ ok: true, executor }) });
+// The project's recorded clone for the recorded host is the one the latest setup() made.
+const profileRead = { readProjectProfile: async () => ({ clones: { h: { path: recordedClone } } }) as never };
+const over = (executor: CommandExecutorPort) =>
+  new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: () => ({ ok: true, executor }), profileRead });
 const ok = (stdout: string, exitCode = 0): CommandRunResult => ({ exitCode, signal: null, stdout, stderr: '' });
 const req = (env: { clone: string; head: string }, over2: Record<string, unknown> = {}) => ({
-  repositoryRoot: env.clone, worktreePath: env.clone + '-wt', headSha: env.head, branchName: BRANCH, recordedHost: HOST, ...over2,
+  repositoryRoot: env.clone, worktreePath: env.clone + '-wt', headSha: env.head, branchName: BRANCH, projectId: 'p1', recordedHost: HOST, ...over2,
 });
 
 describe('pushBranch', () => {
@@ -61,7 +67,7 @@ describe('pushBranch', () => {
     const adapter = over(rec);
     expect(await adapter.pushBranch(req(env))).toEqual({ outcome: 'pushed' });
     expect(git(env.remote, 'rev-parse', 'refs/heads/' + BRANCH)).toBe(env.head);
-    expect(await adapter.readRemoteBranchHead({ repositoryRoot: env.clone, branchName: BRANCH, recordedHost: HOST })).toEqual({ outcome: 'read', headSha: env.head });
+    expect(await adapter.readRemoteBranchHead({ repositoryRoot: env.clone, branchName: BRANCH, projectId: 'p1', recordedHost: HOST })).toEqual({ outcome: 'read', headSha: env.head });
   });
   it('uses one pinned push with the literal origin and one plain refspec: no force, no plus, no hooks', async () => {
     const env = setup();
@@ -69,7 +75,7 @@ describe('pushBranch', () => {
     await over(rec).pushBranch(req(env));
     const push = rec.calls.find((argv) => argv.includes('push'))!;
     const tail = push.slice(push.indexOf('push'));
-    expect(tail).toEqual(['push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', 'origin', env.head + ':refs/heads/' + BRANCH]);
+    expect(tail).toEqual(['push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed', 'origin', env.head + ':refs/heads/' + BRANCH]);
     expect(push.some((a) => a === '--force' || a === '-f' || a.startsWith('+') || a.startsWith('--force'))).toBe(false);
     expect(push).toContain('core.hooksPath=/dev/null');
   });
@@ -113,16 +119,47 @@ describe('pushBranch', () => {
   });
   it('answers unknown when the host does not resolve or git does not answer', async () => {
     const env = setup();
-    const none = new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: () => ({ ok: false, reason: 'x' }) as never });
+    const none = new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: () => ({ ok: false, reason: 'x' }) as never, profileRead });
     expect((await none.pushBranch(req(env))).outcome).toBe('unknown');
     const dead = over(new Recording((argv) => (argv.includes('push') ? { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x' } : null)));
     expect((await dead.pushBranch(req(env))).outcome).toBe('unknown');
   });
 });
 
+describe('the recorded clone binding', () => {
+  it('refuses a push or a read addressed to another trusted clone, and runs no command', async () => {
+    const mine = setup();
+    const other = setup();
+    recordedClone = mine.clone;
+    const rec = new Recording();
+    const adapter = over(rec);
+    expect(await adapter.pushBranch(req(other))).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
+    expect(await adapter.readRemoteBranchHead({ repositoryRoot: other.clone, branchName: BRANCH, projectId: 'p1', recordedHost: HOST })).toEqual({
+      outcome: 'unknown',
+      reason: 'not-the-recorded-clone',
+    });
+    expect(rec.calls).toHaveLength(0);
+    expect(await adapter.pushBranch(req(mine))).toEqual({ outcome: 'pushed' });
+  });
+  it('refuses when the project has no clone for the recorded host, an unreadable profile or no project id', async () => {
+    const env = setup();
+    const noClone = new ParkedWorktreeRemoteAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor: new Recording() }),
+      profileRead: { readProjectProfile: async () => ({ clones: { other: { path: env.clone } } }) as never },
+    });
+    expect(await noClone.pushBranch(req(env))).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
+    const broken = new ParkedWorktreeRemoteAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor: new Recording() }),
+      profileRead: { readProjectProfile: async () => { throw new Error('x'); } },
+    });
+    expect((await broken.pushBranch(req(env))).outcome).toBe('unknown');
+    expect(await over(new Recording()).pushBranch(req(env, { projectId: '' }))).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
+  });
+});
+
 describe('readRemoteBranchHead', () => {
   const read = (adapter: ParkedWorktreeRemoteAdapter, env: { clone: string }) =>
-    adapter.readRemoteBranchHead({ repositoryRoot: env.clone, branchName: BRANCH, recordedHost: HOST });
+    adapter.readRemoteBranchHead({ repositoryRoot: env.clone, branchName: BRANCH, projectId: 'p1', recordedHost: HOST });
   it('answers a null head for a branch the remote does not have', async () => {
     const env = setup();
     expect(await read(over(new Recording()), env)).toEqual({ outcome: 'read', headSha: null });

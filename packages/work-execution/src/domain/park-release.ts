@@ -79,10 +79,12 @@ export type ParkReleaseConfigRead =
       readonly nowIso: string | null;
       readonly dryRun: boolean;
       readonly maxReleases: number;
+      /** Epoch milliseconds after which no further run is started; null for none. */
+      readonly deadlineAtMs: number | null;
     }
   | { readonly ok: false; readonly reason: 'invalid-input' };
 
-const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases']);
+const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases', 'deadlineAtMs']);
 const INVALID = { ok: false, reason: 'invalid-input' } as const;
 
 /** True for a zoned ISO-8601 instant that parses. Never throws. */
@@ -102,7 +104,7 @@ function boundedInteger(value: unknown, min: number, max: number): value is numb
 /**
  * Read a release request once. `dryRun` is required and boolean; `graceMinutes`
  * (default 30, whole minutes 1 to 10080), `nowIso` (zoned instant) and
- * `maxReleases` (1 to 256, default 8) are optional; any other key, a Proxy, an
+ * `maxReleases` (1 to 256, default 8) and `deadlineAtMs` (a positive safe integer: no run starts after it) are optional; any other key, a Proxy, an
  * accessor, a non-plain object, `null` or `undefined` is refused.
  */
 export function parseParkReleaseConfig(input: unknown, isProxy: IsProxy): ParkReleaseConfigRead {
@@ -144,7 +146,14 @@ export function parseParkReleaseConfig(input: unknown, isProxy: IsProxy): ParkRe
     }
     maxReleases = record['maxReleases'];
   }
-  return { ok: true, graceMinutes, nowIso, dryRun: record['dryRun'], maxReleases };
+  let deadlineAtMs: number | null = null;
+  if (Object.hasOwn(record, 'deadlineAtMs')) {
+    if (!boundedInteger(record['deadlineAtMs'], 1, Number.MAX_SAFE_INTEGER)) {
+      return INVALID;
+    }
+    deadlineAtMs = record['deadlineAtMs'];
+  }
+  return { ok: true, graceMinutes, nowIso, dryRun: record['dryRun'], maxReleases, deadlineAtMs };
 }
 
 /**

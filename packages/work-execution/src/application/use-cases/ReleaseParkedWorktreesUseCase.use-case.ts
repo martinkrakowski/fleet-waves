@@ -104,6 +104,8 @@ export interface ReleaseParkedWorktreesRequest {
   readonly graceMinutes?: number;
   readonly nowIso?: string;
   readonly maxReleases?: number;
+  /** Epoch milliseconds: no further run is started once it has passed (a run already begun finishes). */
+  readonly deadlineAtMs?: number;
 }
 
 export type ReleaseParkedWorktreesResult =
@@ -113,6 +115,8 @@ export type ReleaseParkedWorktreesResult =
       readonly released: readonly WorktreeReleasedFact[];
       readonly refused: readonly ReleaseRefusal[];
       readonly skipped: readonly { readonly runId: string; readonly reason: WorktreeReleaseSkipReason }[];
+      /** True when the deadline stopped the sweep before every parked run was looked at. */
+      readonly stoppedAtDeadline?: true;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-input' }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
@@ -158,6 +162,7 @@ interface RunContext {
   readonly clonePath: string;
   readonly worktreeRoot: string;
   readonly branchName: string;
+  readonly projectId: string;
   readonly defaultBranch: string | null;
   readonly parkedAtIso: string;
   readonly nowIso: string;
@@ -189,8 +194,13 @@ export class ReleaseParkedWorktreesUseCase {
     const refused: ReleaseRefusal[] = [];
     const skipped: { runId: string; reason: WorktreeReleaseSkipReason }[] = [];
     let candidates = 0;
+    let stoppedAtDeadline = false;
     for (const item of items) {
       if (candidates >= config.maxReleases) {
+        break;
+      }
+      if (config.deadlineAtMs !== null && Date.now() >= config.deadlineAtMs) {
+        stoppedAtDeadline = true;
         break;
       }
       const read = readLaneRunRecord(item);
@@ -218,7 +228,7 @@ export class ReleaseParkedWorktreesUseCase {
         candidates += verdict.reason === 'dry-run' ? 1 : 0;
       }
     }
-    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped };
+    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped, ...(stoppedAtDeadline ? { stoppedAtDeadline: true as const } : {}) };
   }
 
   /** One run, start to finish. Never throws. */
@@ -314,6 +324,9 @@ export class ReleaseParkedWorktreesUseCase {
       return { kind: 'verdict', verdict: refuse(profile.reason) };
     }
     const defaultBranch = this.record(profile.value)?.['defaultBranch'];
+    if (defaultBranch !== undefined && defaultBranch !== null && typeof defaultBranch !== 'string') {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
     if (isProtectedParkBranchName(branch.branchName, typeof defaultBranch === 'string' ? defaultBranch : null)) {
       return { kind: 'verdict', verdict: refuse('protected-branch') };
     }
@@ -332,6 +345,7 @@ export class ReleaseParkedWorktreesUseCase {
         clonePath,
         worktreeRoot,
         branchName: branch.branchName,
+        projectId,
         defaultBranch: typeof defaultBranch === 'string' ? defaultBranch : null,
         parkedAtIso,
         nowIso,
@@ -630,6 +644,7 @@ export class ReleaseParkedWorktreesUseCase {
         headSha: head,
         branchName: context.branchName,
         defaultBranch: context.defaultBranch,
+        projectId: context.projectId,
         recordedHost: context.recordedHost,
       }),
     );
@@ -656,7 +671,12 @@ export class ReleaseParkedWorktreesUseCase {
       return 'not-configured';
     }
     const remoteHead = await this.call(() =>
-      read.call(remote, { repositoryRoot: context.clonePath, branchName: context.branchName, recordedHost: context.recordedHost }),
+      read.call(remote, {
+        repositoryRoot: context.clonePath,
+        branchName: context.branchName,
+        projectId: context.projectId,
+        recordedHost: context.recordedHost,
+      }),
     );
     const answer = remoteHead.ok ? this.record(remoteHead.value) : null;
     if (answer?.['outcome'] !== 'read') {
