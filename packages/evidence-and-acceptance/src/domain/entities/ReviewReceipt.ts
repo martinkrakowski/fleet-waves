@@ -9,14 +9,20 @@
 
 import type {
   ReceiptSubject,
+  ReviewFallbackCode,
+  ReviewFallbackSource,
   ReviewFindingRecord,
   ReviewReceiptRecord,
   ReviewKind,
+  ReviewTransport,
   ReviewUnknownReason,
 } from '../evidence-records.js';
 import {
+  REVIEW_FALLBACK_CODES,
+  REVIEW_FALLBACK_SOURCES,
   REVIEW_KINDS,
   REVIEW_REQUEST_ID_PATTERN,
+  REVIEW_TRANSPORTS,
   REVIEW_UNKNOWN_REASONS,
   assessmentIdForBrief,
   attemptIdForBrief,
@@ -50,6 +56,12 @@ export interface ReviewReceiptProps {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
+  readonly transport?: ReviewTransport;
+  /** Set only on a fell-back receipt: the transport it fell back from. */
+  readonly fallbackFrom?: ReviewFallbackSource;
+  /** Set only on a fell-back receipt: the typed transport failure that caused the fallback. */
+  readonly fallbackCode?: ReviewFallbackCode;
 }
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
@@ -149,10 +161,15 @@ function findingsAreValid(findings: unknown): boolean {
 
 /**
  * The later checks of `create`, in their order: the in-receipt duplicate finding
- * ids, then the optional kind, requestId and subject. Returns the refusal
- * message, or null when all hold.
+ * ids, then the optional kind, requestId and subject, then the optional
+ * transport and fallback. Returns the refusal message, or null when all hold.
  */
-function checkOptionalFields(props: ReviewReceiptProps): string | null {
+function checkOptionalFields(
+  props: ReviewReceiptProps,
+  transport: ReviewTransport | undefined,
+  fallbackFrom: ReviewFallbackSource | undefined,
+  fallbackCode: ReviewFallbackCode | undefined,
+): string | null {
   // Finding ids are numbered per receipt: one receipt may not raise two
   // findings under the same id, or dispositions could not name one finding.
   // The real transport never produces in-receipt duplicates (positional ids).
@@ -208,6 +225,25 @@ function checkOptionalFields(props: ReviewReceiptProps): string | null {
       return 'ReviewReceipt with a brief subject has an assessmentId that is not the brief assessment id';
     }
   }
+  if (transport !== undefined && !REVIEW_TRANSPORTS.includes(transport)) {
+    return 'ReviewReceipt has an invalid transport';
+  }
+  if (
+    fallbackFrom !== undefined &&
+    (!REVIEW_FALLBACK_SOURCES.includes(fallbackFrom) ||
+      transport !== 'opencode' ||
+      fallbackCode === undefined)
+  ) {
+    return 'ReviewReceipt has an invalid fallbackFrom';
+  }
+  if (
+    fallbackCode !== undefined &&
+    (!REVIEW_FALLBACK_CODES.includes(fallbackCode) ||
+      transport !== 'opencode' ||
+      fallbackFrom !== 'api')
+  ) {
+    return 'ReviewReceipt has an invalid fallbackCode';
+  }
   return null;
 }
 
@@ -230,6 +266,10 @@ export class ReviewReceipt {
           error: new Error('Invalid ReviewReceipt props'),
         };
       }
+      // The optional transport fields are read exactly once, here: a
+      // non-throwing Proxy may return a different value on every read, so
+      // validation and storage must observe the same snapshot.
+      const { unknownReason, transport, fallbackFrom, fallbackCode, ...rest } = props;
       if (
         !isNonEmptyTrimmedString(props.id) ||
         !isNonEmptyTrimmedString(props.assessmentId) ||
@@ -281,8 +321,8 @@ export class ReviewReceipt {
         };
       }
       if (
-        props.unknownReason !== undefined &&
-        (!(REVIEW_UNKNOWN_REASONS as readonly string[]).includes(props.unknownReason) ||
+        unknownReason !== undefined &&
+        (!(REVIEW_UNKNOWN_REASONS as readonly string[]).includes(unknownReason) ||
           props.result !== 'unknown')
       ) {
         return {
@@ -290,17 +330,20 @@ export class ReviewReceipt {
           error: new Error('ReviewReceipt has an invalid unknownReason'),
         };
       }
-      const optionalFieldsError = checkOptionalFields(props);
+      const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);
       if (optionalFieldsError !== null) {
         return { success: false, error: new Error(optionalFieldsError) };
       }
-      // The optional `unknownReason` key is omitted completely when absent, so
-      // existing receipt assertions without it stay identical.
-      const { unknownReason, ...rest } = props;
-      const storedProps: ReviewReceiptProps =
-        unknownReason === undefined
-          ? rest
-          : { ...rest, unknownReason };
+      // The snapshot taken above is what is stored: the optional keys are
+      // omitted completely when absent, so existing receipt assertions
+      // without them stay identical.
+      const storedProps: ReviewReceiptProps = {
+        ...rest,
+        ...(unknownReason === undefined ? {} : { unknownReason }),
+        ...(transport === undefined ? {} : { transport }),
+        ...(fallbackFrom === undefined ? {} : { fallbackFrom }),
+        ...(fallbackCode === undefined ? {} : { fallbackCode }),
+      };
       return {
         success: true,
         value: new ReviewReceipt({ ...storedProps, findings: [...storedProps.findings] }),
@@ -359,6 +402,18 @@ export class ReviewReceipt {
 
   getUnknownReason(): ReviewUnknownReason | undefined {
     return this.props.unknownReason;
+  }
+
+  getTransport(): ReviewTransport | undefined {
+    return this.props.transport;
+  }
+
+  getFallbackFrom(): ReviewFallbackSource | undefined {
+    return this.props.fallbackFrom;
+  }
+
+  getFallbackCode(): ReviewFallbackCode | undefined {
+    return this.props.fallbackCode;
   }
 
   /** A review only proves the head it was produced for. */

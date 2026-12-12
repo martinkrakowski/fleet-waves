@@ -19,6 +19,7 @@ import {
   LANE_SCORECARD_ID_PATTERN,
   LANE_SCORECARD_MAX_FILE_BYTES,
   LANE_SCORECARD_MAX_ROWS,
+  LANE_SCORECARD_MODEL_PATTERN,
   LANE_SCORECARD_VERIFICATION_RESULTS,
   type LaneScorecardAppendResult,
   type LaneScorecardFinalState,
@@ -46,6 +47,7 @@ const ROW_KEYS = [
   'runId', 'workOrderId', 'tier', 'finalState', 'fixRounds', 'attemptCount', 'parkCount', 'prNumber',
   'firstPassCompleted', 'reviewFindings', 'verificationResult', 'durationMs',
 ] as const;
+const FIRST_PASS_MODEL_KEY = 'firstPassModel';
 const FINDING_KEYS = ['blocker', 'major', 'minor', 'nit'] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -71,7 +73,15 @@ function isCount(value: unknown): value is number {
  */
 export function parseLaneScorecardRow(value: unknown): LaneScorecardRow | null {
   try {
-    if (!isPlainRecord(value) || !hasExactKeys(value, ROW_KEYS)) {
+    if (!isPlainRecord(value)) {
+      return null;
+    }
+    const hasFirstPassModel = Object.hasOwn(value, FIRST_PASS_MODEL_KEY);
+    if (!hasExactKeys(value, hasFirstPassModel ? [...ROW_KEYS, FIRST_PASS_MODEL_KEY] : ROW_KEYS)) {
+      return null;
+    }
+    const firstPassModel = value.firstPassModel;
+    if (hasFirstPassModel && (typeof firstPassModel !== 'string' || !LANE_SCORECARD_MODEL_PATTERN.test(firstPassModel))) {
       return null;
     }
     const findings = value.reviewFindings;
@@ -112,6 +122,7 @@ export function parseLaneScorecardRow(value: unknown): LaneScorecardRow | null {
       },
       verificationResult: verificationResult as LaneScorecardVerificationResult,
       durationMs,
+      ...(hasFirstPassModel ? { firstPassModel: firstPassModel as string } : {}),
     };
   } catch {
     return null;
