@@ -11,8 +11,12 @@
 import { types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
-import { CompareLandShadowUseCase, LandAdoptionListAdapter, type CompareLandShadowResult } from '@fleet/work-execution';
-import type { LandShadowLandingRowsPort } from '@fleet/work-execution';
+import {
+  CompareLandShadowUseCase,
+  LandAdoptionListAdapter,
+  type CompareLandShadowResult,
+  type LandShadowLandingRowsPort,
+} from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
