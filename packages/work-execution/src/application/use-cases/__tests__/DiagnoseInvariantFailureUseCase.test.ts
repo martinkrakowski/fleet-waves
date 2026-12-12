@@ -117,6 +117,14 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     expect(h.notified[0]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false });
   });
 
+  it('accepts a request carrying all seventeen invariant results, every one failing', async () => {
+    const h = harness({ notifier: 'ok' });
+    const ids = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17'];
+    const out = await h.useCase.diagnoseInvariantFailures(request(ids.map((id) => result(id, 'fail'))));
+    expect(out).toMatchObject({ outcome: 'completed', diagnosed: 1, escalated: 16 });
+    expect(h.bundles.map((b) => (b as { invariantId: string }).invariantId)).toEqual(ids);
+  });
+
   it('sends the seat only a redacted bundle, never a secret from the evidence or the excerpts', async () => {
     const h = harness();
     await h.useCase.diagnoseInvariantFailures(

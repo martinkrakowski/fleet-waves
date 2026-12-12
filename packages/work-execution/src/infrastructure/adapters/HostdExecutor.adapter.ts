@@ -4,7 +4,7 @@
  * carries typed verbs over one lazily started `HostdSession` that later verbs
  * reuse. A transport failure discards the session. A read verb is then retried
  * once on a new session, unless this call had already replaced an ended one.
- * Typed refusals are returned as they are.
+ * Typed refusals are returned as they are. Each verb attempt records its duration into the pass timing.
  */
 
 import { lookupVerb } from '@fleet/hostd-protocol';
@@ -85,8 +85,17 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
       ...sessionOptions,
       host: sessionHost ?? this.options.host,
     }));
-    noteVerbCall();
-    const result = await session.verb(name, args);
+    const finishVerbCall = noteVerbCall();
+    let result: HostVerbResult;
+    try {
+      result = await session.verb(name, args);
+    } finally {
+      try {
+        finishVerbCall();
+      } catch {
+        // Telemetry never changes the verb result.
+      }
+    }
     let discarded = false;
     if (!result.ok && result.kind === 'transport' && session.closed) {
       // Another verb may already have started a newer session; leave that one.

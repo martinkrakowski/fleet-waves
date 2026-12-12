@@ -21,6 +21,7 @@ import {
   WorkOrderRepositoryAdapter,
   createOtlpHttpRunTelemetryAdapter,
   telemetrySaltFingerprint,
+  type ExportRunTelemetrySelection,
   type RunTelemetryPort,
   type TelemetryHmac,
   type TelemetryResourceInput,
@@ -152,6 +153,241 @@ function addWorkOrderCanaries(
   }
 }
 
+/** The store reads `computeCanaryValues` needs, so a test can fake them without a filesystem. */
+export interface CanaryValuePorts {
+  readonly attempts: { listAllAttempts(): Promise<unknown> };
+  readonly runs: { list(): Promise<unknown> };
+  readonly workOrders: { listWorkOrdersByProject(): Promise<unknown> };
+  readonly journal: {
+    listForRuns?(runIds: readonly string[]): Promise<unknown>;
+    listAll?(): Promise<unknown>;
+  };
+}
+
+interface CanaryRun {
+  readonly runId: string;
+  readonly workOrderId: string;
+}
+
+interface CanaryJournalEntry {
+  readonly runId: string;
+  readonly key: string | null;
+  readonly recordedAtIso: string;
+}
+
+/** One journal read per command: a second read of either shape fails closed. */
+export function budgetedJournalReaderForTest(journal: CanaryValuePorts['journal']) {
+  return budgetedJournalReader(journal);
+}
+
+function budgetedJournalReader(journal: CanaryValuePorts['journal']) {
+  let reads = 0;
+  const spend = (): void => {
+    if (reads >= 1) {
+      throw new TypeError('journal-read-budget-exceeded');
+    }
+    reads += 1;
+  };
+  return {
+    async grouped(runIds: readonly string[]): Promise<unknown> {
+      spend();
+      if (typeof journal.listForRuns !== 'function') {
+        throw new TypeError('journal-unreadable');
+      }
+      return journal.listForRuns(runIds);
+    },
+    async all(): Promise<unknown> {
+      spend();
+      if (typeof journal.listAll !== 'function') {
+        throw new TypeError('journal-unreadable');
+      }
+      return journal.listAll();
+    },
+    hasGrouped: typeof journal.listForRuns === 'function',
+    hasAll: typeof journal.listAll === 'function',
+  };
+}
+
+async function boundedRead(read: () => Promise<unknown>, code: string): Promise<unknown[]> {
+  let result: unknown;
+  try {
+    result = await read();
+  } catch {
+    throw new TypeError(code);
+  }
+  if (!Array.isArray(result)) {
+    throw new TypeError(code);
+  }
+  return result;
+}
+
+/** Read each field once into locals; any throw or invalid field is the fixed refusal. */
+function snapshotEntry(entry: unknown): CanaryJournalEntry {
+  try {
+    if (typeof entry !== 'object' || entry === null) {
+      throw new TypeError('journal-unreadable');
+    }
+    const record = entry as { runId?: unknown; key?: unknown; recordedAtIso?: unknown };
+    const runId = record.runId;
+    const key = record.key;
+    const recordedAtIso = record.recordedAtIso;
+    if (
+      typeof runId !== 'string' ||
+      !(key === null || typeof key === 'string') ||
+      typeof recordedAtIso !== 'string' ||
+      Number.isNaN(Date.parse(recordedAtIso))
+    ) {
+      throw new TypeError('journal-unreadable');
+    }
+    return { runId, key, recordedAtIso };
+  } catch {
+    throw new TypeError('journal-unreadable');
+  }
+}
+
+function isCanaryRun(run: unknown): run is CanaryRun {
+  if (typeof run !== 'object' || run === null) {
+    return false;
+  }
+  const record = run as { runId?: unknown; workOrderId?: unknown };
+  return typeof record.runId === 'string' && typeof record.workOrderId === 'string';
+}
+
+function windowBounds(selection: { sinceIso: unknown; untilIso: unknown }, nowIso: string): [number, number] {
+  const since = typeof selection.sinceIso === 'string' ? Date.parse(selection.sinceIso) : Number.NaN;
+  const until = Date.parse(typeof selection.untilIso === 'string' ? selection.untilIso : nowIso);
+  if (Number.isNaN(since) || Number.isNaN(until)) {
+    throw new TypeError('canary-selection-invalid');
+  }
+  return [since, until];
+}
+
+/**
+ * The redaction canary values for one selection, reading the run journal
+ * exactly once. Any invalid read or selection throws one fixed TypeError; the
+ * command maps that to `canary-unreadable`.
+ */
+export async function computeCanaryValues(
+  ports: CanaryValuePorts,
+  selection: ExportRunTelemetrySelection,
+  nowIso: string,
+): Promise<readonly string[]> {
+  if (typeof selection !== 'object' || selection === null) {
+    throw new TypeError('canary-selection-invalid');
+  }
+  const kind = (selection as { kind?: unknown }).kind;
+  if (kind !== 'run' && kind !== 'work-order' && kind !== 'window') {
+    throw new TypeError('canary-selection-invalid');
+  }
+  if (kind === 'run' && typeof (selection as { runId?: unknown }).runId !== 'string') {
+    throw new TypeError('canary-selection-invalid');
+  }
+  if (kind === 'work-order' && typeof (selection as { workOrderId?: unknown }).workOrderId !== 'string') {
+    throw new TypeError('canary-selection-invalid');
+  }
+  const bounds = kind === 'window' ? windowBounds(selection as never, nowIso) : null;
+
+  const [attempts, runs, workOrders] = await Promise.all([
+    boundedRead(() => ports.attempts.listAllAttempts(), 'attempts-unreadable'),
+    boundedRead(() => ports.runs.list(), 'canary-selection-invalid'),
+    boundedRead(() => ports.workOrders.listWorkOrdersByProject(), 'work-orders-unreadable'),
+  ]);
+
+  const values = new Set<string>();
+  const workOrderIds = new Set<string>();
+  for (const attempt of attempts) {
+    if (typeof attempt !== 'object' || attempt === null) {
+      throw new TypeError('attempts-unreadable');
+    }
+    try {
+      const record = attempt as Parameters<typeof addAttemptCanaries>[1];
+      const workOrderId = record.workOrderId;
+      addAttemptCanaries(values, record);
+      workOrderIds.add(workOrderId);
+    } catch {
+      throw new TypeError('attempts-unreadable');
+    }
+  }
+
+  const reader = budgetedJournalReader(ports.journal);
+  const allRuns: CanaryRun[] = [];
+  for (const run of runs) {
+    if (!isCanaryRun(run)) {
+      throw new TypeError('canary-selection-invalid');
+    }
+    allRuns.push(run);
+  }
+
+  // Runs and their entries, selected from the selection only (never "all" on an unknown one).
+  const selected: Array<{ run: CanaryRun; entries: readonly CanaryJournalEntry[] }> = [];
+  if (kind === 'window') {
+    if (!reader.hasAll) {
+      throw new TypeError('journal-unreadable');
+    }
+    const [since, until] = bounds as [number, number];
+    const everything = await reader.all();
+    if (!Array.isArray(everything)) {
+      throw new TypeError('journal-unreadable');
+    }
+    const byRun = new Map<string, CanaryJournalEntry[]>();
+    for (const raw of everything) {
+      const entry = snapshotEntry(raw);
+      const list = byRun.get(entry.runId) ?? [];
+      list.push(entry);
+      byRun.set(entry.runId, list);
+    }
+    for (const run of allRuns) {
+      const entries = byRun.get(run.runId) ?? [];
+      const inWindow = entries.some((entry) => {
+        const at = Date.parse(entry.recordedAtIso);
+        return !Number.isNaN(at) && at >= since && at <= until;
+      });
+      if (inWindow) {
+        selected.push({ run, entries });
+      }
+    }
+  } else {
+    if (!reader.hasGrouped) {
+      throw new TypeError('journal-unreadable');
+    }
+    const chosen = allRuns.filter((run) =>
+      kind === 'run'
+        ? run.runId === (selection as { runId: string }).runId
+        : run.workOrderId === (selection as { workOrderId: string }).workOrderId,
+    );
+    if (kind === 'run' && chosen.length === 0) {
+      throw new TypeError('canary-selection-invalid');
+    }
+    const grouped = await reader.grouped(chosen.map((run) => run.runId));
+    if (!(grouped instanceof Map)) {
+      throw new TypeError('journal-unreadable');
+    }
+    for (const run of chosen) {
+      const entries: unknown = grouped.get(run.runId);
+      if (!Array.isArray(entries)) {
+        throw new TypeError('journal-unreadable');
+      }
+      selected.push({ run, entries: entries.map(snapshotEntry) });
+    }
+  }
+
+  for (const { run, entries } of selected) {
+    addIfNonEmpty(values, run.workOrderId);
+    workOrderIds.add(run.workOrderId);
+    addJournalKeyCanaries(values, run.runId, entries);
+  }
+  // One read of the work-order store, filtered to the collected ids.
+  for (const workOrder of workOrders) {
+    const record = workOrder as (Parameters<typeof addWorkOrderCanaries>[1]) ;
+    if (record !== null && workOrderIds.has(record.id)) {
+      addWorkOrderCanaries(values, record);
+    }
+  }
+  // Receipt ids are never collected: the receipt port exposes them only as
+  // opaque `TelemetryHashInput` tokens that are only ever hashed.
+  return [...values].sort(compareCodeUnits);
+}
+
 export function composeTelemetry({ stateDir, policy, env }: ComposeTelemetryOptions) {
   const repository = new EvidenceAssessmentRepositoryAdapter({ stateDir, readOnly: true });
   const inspector = new InspectAcceptanceEvidenceUseCase({ repo: repository });
@@ -256,37 +492,8 @@ export function composeTelemetry({ stateDir, policy, env }: ComposeTelemetryOpti
    * collected. A store read that throws rejects the whole call; the command
    * catches that and reports `canary-unreadable`.
    */
-  const canaryValues = async (): Promise<readonly string[]> => {
-    const values = new Set<string>();
-    const workOrderIds = new Set<string>();
-    const attempts = await attemptRepo.listAllAttempts();
-    for (const attempt of attempts) {
-      addAttemptCanaries(values, attempt);
-      workOrderIds.add(attempt.workOrderId);
-    }
-    const runs = await runRepo.list();
-    const journals = await Promise.all(runs.map((run) => journal.listForRun(run.runId)));
-    runs.forEach((run, index) => {
-      const entries = journals[index];
-      // A read that returns no list fails closed (canary-unreadable), as the sequential loop did.
-      if (!Array.isArray(entries)) {
-        throw new TypeError('journal-unreadable');
-      }
-      addIfNonEmpty(values, run.workOrderId);
-      workOrderIds.add(run.workOrderId);
-      addJournalKeyCanaries(values, run.runId, entries);
-    });
-    // One read of the work-order store, filtered to the collected ids.
-    const workOrders = await workOrderRepo.listWorkOrdersByProject();
-    for (const workOrder of workOrders) {
-      if (workOrderIds.has(workOrder.id)) {
-        addWorkOrderCanaries(values, workOrder);
-      }
-    }
-    // Receipt ids are never collected: the receipt port exposes them only as
-    // opaque `TelemetryHashInput` tokens that are only ever hashed.
-    return [...values].sort(compareCodeUnits);
-  };
+  const canaryValues = (selection: ExportRunTelemetrySelection, nowIso: string): Promise<readonly string[]> =>
+    computeCanaryValues({ attempts: attemptRepo, runs: runRepo, workOrders: workOrderRepo, journal }, selection, nowIso);
 
   return {
     telemetry: {

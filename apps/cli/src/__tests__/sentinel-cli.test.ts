@@ -1,8 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { types } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DiagnoseInvariantFailureUseCase,
+  FindingsLogJsonlAdapter,
   HeldWorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
@@ -23,7 +26,7 @@ import { SENTINEL_DEADLINE_MS, driverUnitEnv, readPendingRuns, sentinelCommand, 
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -890,8 +893,203 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     });
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
-    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    // The doctor request carries the failed and unknown checks (failures first), not the passes.
+    expect(seen[0].results.map((r) => r.id)).toEqual(['INV15', 'INV16']);
     expect(seen[0].results.find((r) => r.id === 'INV15')).toMatchObject({ verdict: 'fail', evidence: ['code=INV15'] });
     expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
+  });
+
+  it('a pass with every check failing sends all seventeen results, INV17 last, to the doctor request', async () => {
+    const seen: DiagnoseInvariantFailureRequest[] = [];
+    const every = Object.fromEntries(IDS.map((id) => [id, 'fail'])) as Record<string, 'fail'>;
+    const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
+      now: () => NOW,
+      run: okRun(every),
+      doctor: doctorStub(seen),
+      env: {},
+    });
+    expect(code).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    expect(seen[0].results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
+  });
+});
+
+describe('sentinel INV17 default-branch required CI', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const HEAD = '0123456789abcdef0123456789abcdef01234567';
+  const POLICY = { merge: { repos: { 'acme/fleet': { projectId: 'proj-1', requiredContexts: ['gate', 'premerge'] } } } };
+  const GITHUB = {
+    status: 'loaded',
+    installation: { forge: { mode: 'github', owner: 'acme', repo: 'fleet' }, policy: POLICY },
+    model: { policy: { ...POLICY, conductor: { reaper: { enabled: true } } } },
+  };
+  const forgeReturning = (answer: unknown, seen: unknown[] = []) =>
+    ({
+      readBaseBranchCiState: async (request: unknown) => {
+        seen.push(request);
+        return answer;
+      },
+    }) as never;
+
+  async function inv17(options: Record<string, unknown>): Promise<{ code: number; row: { verdict: string; evidence: string[] } | undefined; text: string }> {
+    const c = capture();
+    const code = await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env: { ...PROBE_ENV }, ...options } as never);
+    const text = c.out.join('') + c.err.join('');
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    const row = parsed.results.find((r) => r.id === 'INV17');
+    expect(row).toBeDefined();
+    return { code, row, text };
+  }
+
+  it('cli-sentinel-inv17-ok-and-fail-on-green-and-red: reads the default branch under the installation required checks', async () => {
+    const seen: unknown[] = [];
+    const green = await inv17({
+      loadInstallation: () => GITHUB,
+      forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' }, seen),
+    });
+    expect(green.row).toEqual({ id: 'INV17', verdict: 'ok', evidence: ['branch=main', 'head=0123456789ab', 'state=green'], observedAt: NOW });
+    expect(seen[0]).toEqual({ baseBranch: 'main', requiredChecks: ['gate', 'premerge'], repository: { owner: 'acme', repo: 'fleet' }, timeoutMs: expect.any(Number) });
+    const red = await inv17({
+      loadInstallation: () => GITHUB,
+      forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'red' }),
+    });
+    expect(red.code).toBe(1);
+    expect(red.row).toMatchObject({
+      verdict: 'fail',
+      evidence: ['check=default-branch-required-ci', 'branch=main', 'head=0123456789ab', 'state=red'],
+    });
+  });
+
+  it('cli-sentinel-inv17-unknown-unconfigured: an absent or invalid installation, a non-GitHub forge or no required checks is unknown and never reads the forge', async () => {
+    const seen: unknown[] = [];
+    const configs: unknown[] = [
+      { status: 'absent', installation: GITHUB.installation },
+      { status: 'invalid' },
+      { status: 'loaded', installation: { forge: { mode: 'none' } } },
+      { status: 'loaded', installation: { forge: { mode: 'github', owner: 'acme', repo: 'fleet' }, policy: {} } },
+    ];
+    for (const config of configs) {
+      const r = await inv17({
+        loadInstallation: () => config,
+        forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' }, seen),
+      });
+      expect(r.code, JSON.stringify(config)).toBe(1);
+      expect(r.row, JSON.stringify(config)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it('cli-sentinel-inv17-unwritten-required-checks: a policy repo entry with a projectId but no written requiredContexts is unknown and never reads the forge', async () => {
+    const seen: unknown[] = [];
+    const r = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { mode: 'github', owner: 'acme', repo: 'fleet' }, policy: { merge: { repos: { 'acme/fleet': { projectId: 'proj-1' } } } } } }),
+      forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' }, seen),
+    });
+    expect(r.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(seen).toEqual([]);
+  });
+
+  it('cli-sentinel-inv17-v1-forge: a v1 {owner, repo} forge is read as github, an unsupported mode is unknown and never reads the forge', async () => {
+    const answer = { outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'green' };
+    const seen: unknown[] = [];
+    const v1 = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { owner: 'acme', repo: 'fleet' }, policy: POLICY } }),
+      forgeRead: forgeReturning(answer, seen),
+    });
+    expect(v1.row).toMatchObject({ verdict: 'ok' });
+    expect(seen).toHaveLength(1);
+    const refusedSeen: unknown[] = [];
+    const bad = await inv17({
+      loadInstallation: () => ({ status: 'loaded', installation: { forge: { mode: 'gitlab', owner: 'acme', repo: 'fleet' }, policy: POLICY } }),
+      forgeRead: forgeReturning(answer, refusedSeen),
+    });
+    expect(bad.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(refusedSeen).toEqual([]);
+  });
+
+  it('cli-sentinel-inv17-unknown-forge-unavailable: a refused, not-found or mismatched forge answer is unknown with probe-unavailable and the pass exits 1', async () => {
+    const answers: unknown[] = [
+      { outcome: 'unavailable', reason: 'ci-timed-out' },
+      { outcome: 'unavailable', reason: 'ci-failed' },
+      { outcome: 'not-found' },
+      { outcome: 'found', baseBranch: 'release/x', headSha: HEAD, state: 'red' },
+      { outcome: 'found', baseBranch: 'main', headSha: 'not-a-sha', state: 'red' },
+    ];
+    for (const answer of answers) {
+      const r = await inv17({ loadInstallation: () => GITHUB, forgeRead: forgeReturning(answer) });
+      expect(r.code, JSON.stringify(answer)).toBe(1);
+      expect(r.row, JSON.stringify(answer)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    }
+  });
+
+  it('cli-sentinel-inv17-unknown-timeout-or-missing-method: a missing forge method or a rejected read is unknown, and the deadline path is pinned in the adapter test', async () => {
+    const missing = await inv17({ loadInstallation: () => GITHUB, forgeRead: {} });
+    expect(missing.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    const rejected = await inv17({
+      loadInstallation: () => GITHUB,
+      forgeRead: { readBaseBranchCiState: () => Promise.reject(new Error('boom-SECRET')) },
+    });
+    expect(rejected.row).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+    expect(rejected.text).not.toContain('SECRET');
+  });
+
+  it('cli-sentinel-inv17-fail-and-doctor-debounce: a red required check fails INV17, and --doctor raises one attention item and one notice, then debounces the repeat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv17-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'sentinel'), { recursive: true });
+    const attention: unknown[] = [];
+    const notices: unknown[] = [];
+    const useCase = new DiagnoseInvariantFailureUseCase({
+      now: () => NOW,
+      isProxy: types.isProxy,
+      diagnosis: {
+        diagnose: async () => ({
+          outcome: 'answered' as const,
+          answer: { category: 'default-branch-ci', confidence: 0.7, action: 'none', nextCheck: 'none', summary: 'Required check red on the default branch.' },
+        }),
+      },
+      attention: {
+        recordAttention: async (body) => {
+          attention.push(body);
+          return { outcome: 'raised' as const };
+        },
+      },
+      findingsLog: new FindingsLogJsonlAdapter({ stateDir: dir, retainMinutes: 30 }),
+      notifier: {
+        notify: async (notification) => {
+          notices.push(notification);
+          return { outcome: 'sent' as const };
+        },
+      },
+    });
+    const pass = async () => {
+      const c = capture();
+      const code = await sentinelCommand(['invariants', '--json', '--doctor'], c.io, {
+        stateDir: dir,
+        now: () => NOW,
+        env: { ...PROBE_ENV },
+        loadInstallation: () => GITHUB as never,
+        forgeRead: forgeReturning({ outcome: 'found', baseBranch: 'main', headSha: HEAD, state: 'red' }),
+        doctor: (request) => useCase.diagnoseInvariantFailures(request),
+      });
+      return { code, parsed: JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[]; doctor: { status: string; counts?: Record<string, unknown> } } };
+    };
+    const first = await pass();
+    expect(first.code).toBe(1);
+    expect(first.parsed.results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
+    expect(first.parsed.results.filter((r) => r.verdict === 'fail').map((r) => r.id)).toEqual(['INV17']);
+    expect(first.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 1, debounced: 0 } });
+    expect(attention).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ invariantId: 'INV17' });
+    const again = await pass();
+    expect(again.code).toBe(1);
+    expect(again.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
+    expect(attention).toHaveLength(1);
+    expect(notices).toHaveLength(1);
   });
 });
