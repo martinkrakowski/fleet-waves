@@ -86,6 +86,7 @@ export * from "./KillallDrillRecordAdapter.adapter.js";
 export * from "./KillallHaltMarkerAdapter.adapter.js";
 export * from "./KillallStopAgentUnavailableAdapter.adapter.js";
 export * from "./KillallTrainPauseAdapter.adapter.js";
+export * from "./LandAdoptionFileRepositoryAdapter.adapter.js";
 export * from "./LaneDiffCheckAdapter.adapter.js";
 export * from "./LaneDiffCheckBatch.helper.js";
 export * from "./LaneEditSaveAdapter.adapter.js";
