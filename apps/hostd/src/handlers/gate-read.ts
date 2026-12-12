@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, type Dir } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
 import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
@@ -146,10 +146,60 @@ function refuseInternal(): VerbHandlerOutcome {
   return { ok: false, code: 'internal' };
 }
 
+function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === code;
+}
+
+/** True while a process group led by `pid` still has at least one member. */
+function groupHasMember(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    // Any error other than ESRCH leaves the group's existence unknown, so it
+    // is treated as present rather than as gone.
+    return !hasErrorCode(error, 'ESRCH');
+  }
+}
+
+function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
+  const pidRead = parsePid(jobDir);
+  if (!pidRead.ok) return refuseInternal();
+  // No published pid means no process is live, so nothing is signalled and the
+  // marker is written below.
+  const pid = pidRead.pid;
+  if (pid === null) {
+    // fall through to the marker write
+  } else if (isAlive(pid, jobDir)) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (error) {
+      // ESRCH means the whole group is already gone.
+      if (!hasErrorCode(error, 'ESRCH')) return refuseInternal();
+    }
+  } else if (groupHasMember(pid)) {
+    // The recorded leader is gone but its group still has a member: the leader
+    // may have exited while descendants remain, or its pid may have been
+    // reused. The two cannot be told apart here, so the poll refuses rather
+    // than signalling an unverified group or reporting TIMEOUT while work may
+    // still be running.
+    return refuseInternal();
+  }
+  try {
+    writeFileSync(`${jobDir}/timed-out`, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (!hasErrorCode(error, 'EEXIST')) return refuseInternal();
+  }
+  return { ok: true, result: pollResult('TIMEOUT', meta) };
+}
+
 /**
- * Read-only `gate.poll`: one job's state from its state directory. Never
- * signals a process, never writes `timed-out`, and returns the stored `mac`
- * unchanged — the key is never read because it is never present on this host.
+ * `gate.poll`: one job's state from its state directory. A poll past the
+ * deadline kills the verified process group and writes `timed-out`, while still
+ * returning the stored `mac` unchanged. When the job's process state cannot be
+ * verified — a malformed pid file, or a dead leader whose group still has members —
+ * the poll refuses as `internal` without writing the marker, so a later poll
+ * retries. A missing pid file means no process is live: the marker is written. The key is never read because it is never present on this host.
  */
 export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {
@@ -175,10 +225,7 @@ export function createGatePollHandler(options: GateReadOptions): { handle(args: 
       const exitRead = readGateExit(jobDir);
       if (!exitRead.ok && !exitRead.missing) return refuseInternal();
       if (exitRead.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, exitRead.exit) };
-      if (Date.now() / 1000 >= meta.meta.deadline) {
-        // Read-only: the timed-out side effect stays with the ssh path.
-        return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
-      }
+      if (Date.now() / 1000 >= meta.meta.deadline) return expireOverdueJob(jobDir, meta.meta);
       const pidRead = parsePid(jobDir);
       if (!pidRead.ok) return refuseInternal();
       if (pidRead.pid === null || isAlive(pidRead.pid, jobDir)) {
