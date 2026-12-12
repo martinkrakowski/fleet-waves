@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { writeBytesAtomically, writeJsonAtomically } from './file-store.js';
@@ -9,6 +9,7 @@ import { StateFileUnknownVersionError, StateFileUnreadableError, StateFileUnread
 import {
   LaneRunJournalAdapter,
   resetRunJournalReadCache,
+  setRunJournalReadCacheMaxFileBytesForTest,
   setRunJournalReadCacheTotalBytesForTest,
 } from './LaneRunJournalAdapter.adapter.js';
 import { PassPhaseRecorder } from './PassPhaseRecorder.adapter.js';
@@ -53,6 +54,7 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     resetRunJournalReadCache();
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   });
@@ -317,5 +319,47 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
     await expect(readOnly.listAll()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
     await seed(entry(RUN_A));
     expect(await readOnly.listAll()).toHaveLength(1);
+  });
+  /** Makes the first positional read of the run journal see a longer file, as a concurrent writer would produce. */
+  function growDuringFirstRead(grown: LaneRunJournalEntryRecord[]): void {
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) !== file) {
+        return handle;
+      }
+      const realRead = handle.read.bind(handle) as (...a: unknown[]) => Promise<unknown>;
+      let grewOnce = false;
+      (handle as unknown as { read: unknown }).read = async (...a: unknown[]) => {
+        if (!grewOnce) {
+          grewOnce = true;
+          // Rewritten in place (same inode), longer than the size the stat saw.
+          await fs.writeFile(file, JSON.stringify(grown));
+        }
+        return realRead(...a);
+      };
+      return handle;
+    });
+  }
+
+  it('does not retain a file that grew during the read, and returns the grown content', async () => {
+    await seed(entry(RUN_A));
+    growDuringFirstRead([entry(RUN_A), entry(RUN_B), entry(RUN_B)]);
+    const adapter = cached();
+    expect(await adapter.listAll()).toHaveLength(3);
+    vi.restoreAllMocks();
+    // Not cached: the next read goes to disk again.
+    expect(await diskReads(async () => { await adapter.listAll(); })).toBe(1);
+  });
+
+  it('refuses a file that grew past the per-file bound during the read, as unreadable and without quarantine', async () => {
+    await seed(entry(RUN_A));
+    const size = (await fs.stat(file)).size;
+    setRunJournalReadCacheMaxFileBytesForTest(size + 16);
+    growDuringFirstRead([entry(RUN_A), entry(RUN_B), entry(RUN_B)]);
+    const adapter = cached();
+    await expect(adapter.listAll()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    vi.restoreAllMocks();
+    expect(await fs.readdir(dir)).toEqual(['run-journal.json']);
   });
 });

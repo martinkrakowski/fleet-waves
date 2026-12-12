@@ -36,6 +36,7 @@ import {
   readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
+  StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
   withFileLock,
   writeJsonAtomically,
@@ -111,7 +112,8 @@ const OTHER_STORE_FILE_NAMES = [
  * Local filesystems only.
  */
 const READ_CACHE_MAX_ENTRIES = 4;
-const READ_CACHE_MAX_FILE_BYTES = 64 * 1024 * 1024;
+const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
+let readCacheMaxFileBytes = READ_CACHE_DEFAULT_MAX_FILE_BYTES;
 let readCacheMaxTotalBytes = 96 * 1024 * 1024;
 const READ_CACHE_RACY_WINDOW_MS = 100;
 
@@ -140,6 +142,7 @@ const readCacheInflight = new Map<string, ReadCacheInflight>();
 /** Test-only: forget every retained snapshot and shared in-flight read, and restore the default total bound. */
 export function resetRunJournalReadCache(): void {
   readCacheMaxTotalBytes = 96 * 1024 * 1024;
+  readCacheMaxFileBytes = READ_CACHE_DEFAULT_MAX_FILE_BYTES;
   readCacheSnapshots.clear();
   readCacheInflight.clear();
 }
@@ -147,6 +150,11 @@ export function resetRunJournalReadCache(): void {
 /** Test-only: lower the total source-byte bound (restored by `resetRunJournalReadCache`). */
 export function setRunJournalReadCacheTotalBytesForTest(bytes: number): void {
   readCacheMaxTotalBytes = bytes;
+}
+
+/** Test-only: lower the per-file byte bound (restored by `resetRunJournalReadCache`). */
+export function setRunJournalReadCacheMaxFileBytesForTest(bytes: number): void {
+  readCacheMaxFileBytes = bytes;
 }
 
 function dropRunJournalReadSnapshot(target: string): void {
@@ -186,6 +194,24 @@ function freezeEntries(
     Object.freeze(record);
   }
   return Object.freeze([...records]);
+}
+
+/** Reads from offset 0 up to `limit` bytes; null when the file holds more than `limit`. */
+async function readUpTo(handle: Awaited<ReturnType<typeof fs.open>>, limit: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const chunk = Buffer.alloc(Math.min(1024 * 1024, limit + 1 - total));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+    if (bytesRead === 0) {
+      return Buffer.concat(chunks, total);
+    }
+    total += bytesRead;
+    if (total > limit) {
+      return null;
+    }
+    chunks.push(chunk.subarray(0, bytesRead));
+  }
 }
 
 /** A configured file name may not escape the state directory it belongs to. */
@@ -501,7 +527,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     try {
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile() || stat.size > BigInt(READ_CACHE_MAX_FILE_BYTES)) {
+      if (!stat.isFile() || stat.size > BigInt(readCacheMaxFileBytes)) {
         return await this.readEntriesFromDisk(target);
       }
       const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -522,7 +548,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const probe: ReadProbe = { bytes: 0, grew: false };
       const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), probe }).then((records) => {
         // A writer that grew the file after the stat: the identity no longer describes these bytes.
-        if (!trusted || probe.grew || probe.bytes > READ_CACHE_MAX_FILE_BYTES) {
+        if (!trusted || probe.grew || probe.bytes > readCacheMaxFileBytes) {
           return records;
         }
         const entries = freezeEntries(records);
@@ -580,7 +606,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
           }
           if (filled > bound.expectedSize) {
             bound.probe.grew = true;
-            buffer = await handle.readFile();
+            // The file grew after the stat: read it again, but never past the per-file bound.
+            const regrown = await readUpTo(handle, readCacheMaxFileBytes);
+            if (regrown === null) {
+              throw new StateFileUnreadableReadOnlyError(
+                target,
+                'the file grew past the read bound while it was being read',
+              );
+            }
+            buffer = regrown;
           } else {
             buffer = head.subarray(0, filled);
           }
