@@ -14,7 +14,7 @@ import {
   tallyReviews,
   ZERO_FINDING_PASS_DIFF_LINE_THRESHOLD,
 } from '../review-selection.js';
-import type { ReviewDiffFacts } from '../review-selection.js';
+import { REVIEW_DIFF_FACTS_UNREADABLE, type ReviewDiffFacts } from '../review-selection.js';
 
 function receipt(overrides?: Partial<ReviewReceiptRecord>): ReviewReceiptRecord {
   return {
@@ -444,7 +444,7 @@ describe('decideReviewReceiptOutcome diff-facts gate (U4a / D3)', () => {
     });
   });
 
-  it('hostile diffFacts values fail closed to today\u2019s behaviour rather than throwing', () => {
+  it('hostile diffFacts values read a zero-finding pass as unknown, never as a pass and never throwing', () => {
     class Hostile {
       get changedLines(): number {
         throw new Error('boom');
@@ -501,8 +501,8 @@ describe('decideReviewReceiptOutcome diff-facts gate (U4a / D3)', () => {
         decideReviewReceiptOutcome(receipt(), undefined, undefined, facts as unknown as ReviewDiffFacts),
       ).not.toThrow();
       expect(decideReviewReceiptOutcome(receipt(), undefined, undefined, facts as unknown as ReviewDiffFacts)).toEqual({
-        outcome: 'pass',
-        carriedMinors: [],
+        outcome: 'unknown',
+        unknownReason: 'unparseable-verdict',
       });
       const blocking = {
         findingId: 'rr-1:f-1',
@@ -518,6 +518,39 @@ describe('decideReviewReceiptOutcome diff-facts gate (U4a / D3)', () => {
         decideReviewReceiptOutcome(receipt({ result: 'fail', findings: [blocking] }), undefined, undefined, facts as unknown as ReviewDiffFacts),
       ).toEqual({ outcome: 'fail' });
     }
+  });
+});
+
+describe('decideReviewReceiptOutcome unreadable diff facts', () => {
+  it('reads a zero-finding pass as unknown when the facts are unreadable, even for a small diff', () => {
+    expect(decideReviewReceiptOutcome(receipt(), undefined, undefined, REVIEW_DIFF_FACTS_UNREADABLE)).toEqual({
+      outcome: 'unknown',
+      unknownReason: 'unparseable-verdict',
+    });
+  });
+
+  it('only an absent argument bypasses the rule; a measured small diff stays a pass', () => {
+    expect(decideReviewReceiptOutcome(receipt(), undefined, undefined, undefined)).toEqual({ outcome: 'pass', carriedMinors: [] });
+    expect(decideReviewReceiptOutcome(receipt(), undefined, undefined, { changedLines: 5, files: ['src/a.ts'] })).toEqual({
+      outcome: 'pass',
+      carriedMinors: [],
+    });
+  });
+
+  it('does not change a receipt that carries findings', () => {
+    const blocking = {
+      findingId: 'rr-1:f-1',
+      severity: 'major' as const,
+      summary: 's',
+      filePath: 'src/a.ts',
+      line: 1,
+      state: 'unresolved' as const,
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+    };
+    expect(
+      decideReviewReceiptOutcome(receipt({ result: 'fail', findings: [blocking] }), undefined, undefined, REVIEW_DIFF_FACTS_UNREADABLE),
+    ).toEqual({ outcome: 'fail' });
   });
 });
 

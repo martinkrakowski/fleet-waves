@@ -50,6 +50,7 @@ import {
   InspectWorkOrderUseCase,
   KillallHaltMarkerAdapter,
   KillallTrainPauseAdapter,
+  AttemptDiffFactsAdapter,
   LaneDiffCheckAdapter,
   LanePlanRepositoryAdapter,
   MergeRecordRepositoryAdapter,
@@ -111,6 +112,7 @@ import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
   isSameModelFamily,
   underlyingModelFamily,
+  type AttemptDiffFactsPort,
   type AttemptOwnerDecisionAdapter,
   type OwnerDecisionAdapter,
 } from '@fleet/evidence-and-acceptance';
@@ -153,7 +155,7 @@ export interface ComposeExecutionInput {
   readonly coordinationRequestRepository: CoordinationRequestRepositoryAdapter;
   readonly ownerDecision: OwnerDecisionAdapter;
   readonly attemptOwnerDecision: AttemptOwnerDecisionAdapter;
-  readonly attemptLookup: { inspectAttempt?: InspectAttemptUseCase };
+  readonly attemptLookup: { inspectAttempt?: InspectAttemptUseCase; attemptDiffFacts?: AttemptDiffFactsPort };
   readonly forgeRead: ForgeReadAdapter;
   readonly issuePolicyForgeGrantUseCase: IssuePolicyForgeGrantUseCase;
   /** The merge-pass grant adapter (DT6b), constructed by the host composition. */
@@ -997,7 +999,18 @@ export function composeExecution(input: ComposeExecutionInput) {
       }
     },
   };
+  // The one read-only diff-facts read, on the host that recorded the attempt;
+  // shared with the evidence context's assessment through the attempt lookup.
+  const attemptDiffFacts = new AttemptDiffFactsAdapter({
+    inspectAttempt: execution.inspectAttempt,
+    executorFor: (attempt) => {
+      const resolved = executorForHost.executorForRecordedHost(attempt.runner ?? null);
+      return resolved.ok ? resolved.executor : null;
+    },
+  });
+  attemptLookup.attemptDiffFacts = attemptDiffFacts;
   execution.autoMergeAttempt = new AutoMergeAttemptUseCase({
+    attemptDiffFacts,
     settings: autoMergeSettingsPort,
     attemptRepo: attemptRepository,
     workOrderRepo: workOrderRepository,

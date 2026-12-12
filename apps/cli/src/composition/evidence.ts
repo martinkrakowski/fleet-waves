@@ -30,6 +30,7 @@ import {
   RequestVerificationUseCase,
   VerificationExecutorAdapter,
 } from '@fleet/evidence-and-acceptance';
+import type { AttemptDiffFactsPort } from '@fleet/evidence-and-acceptance';
 import type {
   AttemptReviewLocator,
   GhInvocationResult,
@@ -238,7 +239,16 @@ export function composeEvidence(input: ComposeEvidenceInput) {
   // The doors an attempt must clear are read from its own record, which
   // dispatch wrote from the frozen brief package. The attempt lookup is
   // captured here and filled in once the work composition exists below.
-  const attemptLookup: { inspectAttempt?: InspectAttemptUseCase } = {};
+  const attemptLookup: { inspectAttempt?: InspectAttemptUseCase; attemptDiffFacts?: AttemptDiffFactsPort } = {};
+  // The diff-facts read is bound once the work composition exists (it needs the
+  // attempt records and the lane-host executors); until then it answers
+  // not-configured, which the assessment reads as unknown, never as an empty diff.
+  const attemptDiffFacts: AttemptDiffFactsPort = {
+    readAttemptDiffFacts: async (request) =>
+      attemptLookup.attemptDiffFacts !== undefined
+        ? attemptLookup.attemptDiffFacts.readAttemptDiffFacts(request)
+        : { outcome: 'unavailable', reason: 'not-configured' },
+  };
   const attemptOwnerDecision = new AttemptOwnerDecisionAdapter({
     readAttemptOwnerDecisionReferences: (request) => readOwnerDecisionReferencesFromAttempt(attemptLookup, request),
   });
@@ -283,6 +293,7 @@ export function composeEvidence(input: ComposeEvidenceInput) {
       ...(forgeMode === 'none' ? { forgeMode: 'none' as const } : {}),
       ownerDecisionPort: ownerDecision,
       attemptOwnerDecisionPort: attemptOwnerDecision,
+      attemptDiffFacts,
     }),
     inspectAcceptanceEvidence: new InspectAcceptanceEvidenceUseCase({
       repo: evidenceAssessmentRepository,

@@ -9,6 +9,7 @@ import type {
 import { assessmentIdForBrief } from '../../../domain/evidence-records.js';
 import type { EvidenceAssessmentRepositoryPort } from '../../ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
 import type { AttemptOwnerDecisionPort } from '../../ports/out/AttemptOwnerDecisionPort.out-port.js';
+import type { AttemptDiffFactsPort, AttemptDiffFactsResult } from '../../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { ForgeEvidencePort } from '../../ports/out/ForgeEvidencePort.out-port.js';
 import { AssessHeadAcceptanceUseCase } from '../AssessHeadAcceptanceUseCase.use-case.js';
 import { RecordFindingDispositionUseCase } from '../RecordFindingDispositionUseCase.use-case.js';
@@ -986,5 +987,63 @@ describe('fully dispositioned failing reviews (KF-33b3)', () => {
       expect(joined).toContain("review by 'seat-c/reviewer' failed");
       expect(joined).toContain("finding 'shared-f-1' is unresolved");
     }
+  });
+});
+
+describe('AssessHeadAcceptanceUseCase zero-finding pass and the attempt diff facts', () => {
+  const DOMAIN_FILE = 'packages/work-execution/src/domain/auto-merge.ts';
+
+  function portOf(answer: AttemptDiffFactsResult | Error): AttemptDiffFactsPort & { calls: unknown[] } {
+    const calls: unknown[] = [];
+    return {
+      calls,
+      readAttemptDiffFacts: async (request) => {
+        calls.push(request);
+        if (answer instanceof Error) {
+          throw answer;
+        }
+        return answer;
+      },
+    };
+  }
+
+  async function assess(port: AttemptDiffFactsPort | undefined, record = sampleRecord()) {
+    const repo = new InMemoryAssessmentRepo([record]);
+    const useCase = new AssessHeadAcceptanceUseCase({
+      repo,
+      attemptOwnerDecisionPort: NO_OWNER_DECISIONS,
+      ...(port !== undefined ? { attemptDiffFacts: port } : {}),
+    });
+    return useCase.assessHeadAcceptance({ assessmentId: record.id, candidateHeadSha: HEAD, policyRevision: 'pol-1' });
+  }
+
+  it('blocks a zero-finding pass on a large diff touching domain code', async () => {
+    const port = portOf({ outcome: 'read', changedLines: 448, files: [DOMAIN_FILE] });
+    const result = await assess(port);
+    expect(result.outcome).toBe('blocked');
+    expect(port.calls).toEqual([{ attemptId: 'att-1', headCommit: HEAD }]);
+  });
+
+  it('accepts the same pass on a diff just under the threshold or off domain paths', async () => {
+    expect((await assess(portOf({ outcome: 'read', changedLines: 199, files: [DOMAIN_FILE] }))).outcome).toBe('accepted');
+    expect((await assess(portOf({ outcome: 'read', changedLines: 5000, files: ['docs/readme.md'] }))).outcome).toBe('accepted');
+  });
+
+  it('reads an unreadable or throwing port as unknown, never as an empty diff', async () => {
+    for (const answer of [
+      { outcome: 'unavailable', reason: 'unreadable' } as const,
+      { outcome: 'unavailable', reason: 'too-large' } as const,
+      { outcome: 'unavailable', reason: 'not-configured' } as const,
+      new Error('boom'),
+    ]) {
+      expect((await assess(portOf(answer))).outcome).toBe('blocked');
+    }
+  });
+
+  it('keeps today\u2019s result when the port is not wired, and never reads it for a chain subject', async () => {
+    expect((await assess(undefined)).outcome).toBe('accepted');
+    const port = portOf({ outcome: 'unavailable', reason: 'unreadable' });
+    await assess(port, sampleRecord({ attemptId: 'chain:proj-1:c1' }));
+    expect(port.calls).toEqual([]);
   });
 });
