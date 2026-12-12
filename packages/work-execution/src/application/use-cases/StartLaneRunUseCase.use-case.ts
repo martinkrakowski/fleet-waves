@@ -283,6 +283,43 @@ function resolveDeclaredWorkOrderBaseBranch(workOrder: WorkOrderRecord): BaseBra
   }
 }
 
+/** An own data property, read through its descriptor; a getter, a missing key or a throwing trap reads as `undefined`. */
+function ownDataField(source: object, key: string): unknown {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The closed refusal code of a `no-capacity` answer: the capacity port's own `dependency-pending`, or
+ * `path-overlap` when `blockedBy` carries at least one overlap entry; anything else names no reason.
+ */
+function admissionReason(rawReason: unknown, blockedBy: unknown): 'dependency-pending' | 'path-overlap' | undefined {
+  if (rawReason === 'dependency-pending') {
+    return 'dependency-pending';
+  }
+  if (typeof blockedBy !== 'object' || blockedBy === null) {
+    return undefined;
+  }
+  try {
+    const overlaps = ownDataField(blockedBy, 'overlaps');
+    if (!Array.isArray(overlaps) || overlaps.length === 0) {
+      return undefined;
+    }
+    for (let index = 0; index < overlaps.length; index += 1) {
+      if (!Object.prototype.hasOwnProperty.call(overlaps, index)) {
+        return undefined;
+      }
+    }
+    return 'path-overlap';
+  } catch {
+    return undefined;
+  }
+}
+
 export class StartLaneRunUseCase implements StartLaneRunPort {
   constructor(private readonly deps?: StartLaneRunDependencies) {}
 
@@ -503,9 +540,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         nowIso: request.nowIso,
       });
       if (reserved.outcome === 'no-capacity') {
+        const blockedBy = ownDataField(reserved, 'blockedBy');
+        const reason = admissionReason(ownDataField(reserved, 'reason'), blockedBy);
         return {
           outcome: 'no-capacity',
-          ...(reserved.blockedBy === undefined ? {} : { blockedBy: reserved.blockedBy }),
+          ...(reason === undefined ? {} : { reason }),
+          ...(blockedBy === undefined ? {} : { blockedBy: blockedBy as NonNullable<typeof reserved.blockedBy> }),
         };
       }
       if (reserved.outcome === 'refused') {
