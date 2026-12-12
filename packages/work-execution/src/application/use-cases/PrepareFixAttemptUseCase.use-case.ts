@@ -29,6 +29,8 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { snapshotPlainData } from '@fleet/shared';
 import { recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
@@ -385,7 +387,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       if (holder === 'unreadable') {
         return { outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' };
       }
-      if (holder !== null) {
+      if (holder !== null && !(await this.runIsStopped(holder.runId))) {
         const result = await recreateReleasedWorktree(
           recreate,
           { runId: holder.runId, workOrderId: holder.workOrderId, attemptIds: holder.attemptIds },
@@ -400,6 +402,20 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     return { outcome: 'prepared', attempt: record };
   }
 
+  /** Whether the run's journal says it is stopped (a stopped run gets no recreate); false when unreadable or unwired. */
+  private async runIsStopped(runId: string): Promise<boolean> {
+    const runJournal = this.deps?.runJournal;
+    if (runJournal === undefined) {
+      return false;
+    }
+    try {
+      const entries = await runJournal.listForRun(runId);
+      return Array.isArray(entries) && laneRunJournalState(entries, runId) === 'stopped';
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * The lane run holding `attemptId`: null when no run store is wired or no run holds it (the
    * recreate is then skipped and DispatchAttempt's worktree check remains), 'unreadable' when the
@@ -410,16 +426,20 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     if (runRepo === undefined) {
       return null;
     }
-    let runs: unknown;
+    let listed: unknown;
     try {
-      runs = await runRepo.list();
+      listed = await runRepo.list();
     } catch {
       return 'unreadable';
     }
-    if (!Array.isArray(runs)) {
+    const snap = snapshotPlainData(listed, this.deps?.worktreeRecreate?.isProxy ?? (() => false), {
+      maxArrayLength: 100_000,
+      maxNodes: 5_000_000,
+    });
+    if (!snap.ok || !Array.isArray(snap.value)) {
       return 'unreadable';
     }
-    const run = (runs as LaneRunRecord[]).find(
+    const run = (snap.value as LaneRunRecord[]).find(
       (candidate) => Array.isArray(candidate.attemptIds) && candidate.attemptIds.includes(attemptId),
     );
     return run ?? null;

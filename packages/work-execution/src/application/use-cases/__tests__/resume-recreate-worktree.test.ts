@@ -25,7 +25,8 @@ import type { ProjectProfileView } from '../../ports/out/ProjectProfileReadPort.
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { PrepareFixAttemptDependencies } from '../PrepareFixAttemptUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
-import { recreateReleasedWorktree } from '../resume-recreate-worktree.js';
+import { DuplicateJournalEntryError } from '../../ports/out/ExecutionJournalPort.out-port.js';
+import { recreateEntryId, recreateReleasedWorktree } from '../resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies, ResumeRecreateWorkspace } from '../resume-recreate-worktree.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -149,7 +150,7 @@ class MemExecutionJournal {
       throw new Error('journal fault');
     }
     if (this.entries.some((existing) => existing.id === entry.id)) {
-      throw new Error('duplicate journal entry');
+      throw new DuplicateJournalEntryError(entry.id);
     }
     this.entries.push(entry);
   }
@@ -405,9 +406,50 @@ describe('recreateReleasedWorktree', () => {
     const retry = workspaceFake();
     expect(await recreateReleasedWorktree(depsFor({ journal, workspace: retry.ws }), RUN, LATER)).toEqual({
       kind: 'refused',
-      reason: 'recreate-failed',
+      reason: 'recreate-intent-unfinished',
     });
     expect(retry.calls).toEqual([]);
+  });
+
+  it('refuses while ANY recreate intent of the run is unfinished, even when a newer release fact has no patch', async () => {
+    const journal = new MemExecutionJournal([releaseEntry()]);
+    const first = workspaceFake({ patch: { outcome: 'refused', reason: 'conflict' } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: first.ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'patch-apply-failed' });
+    const newer = { ...FACT, patchPath: null, releasedAtIso: '2026-10-27T09:30:00.000Z' };
+    journal.entries.push(releaseEntry(newer));
+    const retry = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: retry.ws }), RUN, LATER)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(retry.calls).toEqual([]);
+  });
+
+  it('keys the intent entry deterministically per release fact and refuses a duplicate intent before any mutation', async () => {
+    const id = recreateEntryId('intent', FACT);
+    expect(id).toBe(recreateEntryId('intent', { ...FACT }));
+    expect(id).not.toBe(recreateEntryId('completed', FACT));
+    expect(id).not.toBe(recreateEntryId('intent', { ...FACT, releasedAtIso: '2026-10-27T09:30:00.000Z' }));
+    const journal = new MemExecutionJournal([releaseEntry()]);
+    journal.entries.push({ ...releaseEntry(), id, detail: 'a concurrent writer got there first' });
+    const { ws, calls } = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, LATER)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(calls).not.toContain('createWorktreeFromRef');
+    expect(calls).not.toContain('applySavedPatch');
+    expect(calls).not.toContain('installWorktreeDependencies');
+  });
+
+  it('reads each attempt journal under its own cap, so a long run is not refused for its total length', async () => {
+    const filler = (n: number): ActionJournalEntryRecord => ({ ...releaseEntry(), id: 'filler-' + String(n), detail: null });
+    const entries = Array.from({ length: 3000 }, (_, n) => filler(n));
+    const second = 'attempt-example-2';
+    const journal = new MemExecutionJournal([...entries, releaseEntry(), ...entries.map((e) => ({ ...e, id: e.id + 'b', attemptId: second }))]);
+    const { ws } = workspaceFake();
+    const result = await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), { ...RUN, attemptIds: [ATTEMPT, second] }, LATER);
+    expect(result.kind).toBe('recreated');
   });
 
   it('a failed completion append keeps the intent and the retry makes no workspace call', async () => {
@@ -577,6 +619,7 @@ async function resumeFixture(options: {
   readonly state?: LaneRunStateValue;
   readonly withRecreate?: boolean;
   readonly park?: LaneRunParkRecord;
+  readonly order?: string[];
 }): Promise<ResumeFixture> {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -608,6 +651,16 @@ async function resumeFixture(options: {
       },
     } as never,
     ...(recreate === undefined ? {} : { worktreeRecreate: recreate }),
+    ...(options.order === undefined
+      ? {}
+      : {
+          worktreeInspect: {
+            inspectWorktree: async () => {
+              options.order?.push('inspectWorktree');
+              return { checkedOutCommit: HEAD, uncommittedPaths: [] };
+            },
+          } as never,
+        }),
   });
   return { repo, journal, resume, executionJournal, calls, refreshes };
 }
@@ -761,6 +814,27 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
     expect(calls).toEqual([]);
   });
 
+  it('a fix-no-progress resume recreates the worktree before the escalation inspects it', async () => {
+    const order: string[] = [];
+    const { ws } = workspaceFake();
+    const recording = Object.fromEntries(
+      Object.entries(ws).map(([name, fn]) => [
+        name,
+        async (request: never) => {
+          order.push(name);
+          return (fn as (r: never) => Promise<unknown>)(request);
+        },
+      ]),
+    ) as unknown as ResumeRecreateWorkspace;
+    const fx = await resumeFixture({ workspace: recording, park: FIX_NO_PROGRESS_PARK, order });
+    await seedResume(fx);
+    await applyResume(fx);
+
+    expect(order).toContain('installWorktreeDependencies');
+    expect(order).toContain('inspectWorktree');
+    expect(order.indexOf('installWorktreeDependencies')).toBeLessThan(order.indexOf('inspectWorktree'));
+  });
+
   it('a refused recreate journals no result, so the resume intent stays pending', async () => {
     const { ws } = workspaceFake({ readRef: { outcome: 'read', headSha: null } });
     const fx = await resumeFixture({ workspace: ws });
@@ -777,6 +851,7 @@ async function fixHarness(options: {
   readonly workspace?: ResumeRecreateWorkspace;
   readonly journal?: MemExecutionJournal;
   readonly withRunRepo?: boolean;
+  readonly stopped?: boolean;
 }) {
   const attempts = new AttemptRepositoryAdapter();
   await attempts.saveAttempt(attemptRecord());
@@ -790,6 +865,13 @@ async function fixHarness(options: {
   const deps: PrepareFixAttemptDependencies = {
     attemptRepo: attempts,
     runRepo: runRepo as never,
+    ...(options.stopped === true
+      ? {
+          runJournal: {
+            listForRun: async () => [laneRunConductEntry(newUlid(), RUN_ID, 'stopped', NOW)],
+          } as never,
+        }
+      : {}),
     worktreeRecreate: depsFor({ journal, workspace }),
   };
   const useCase = new PrepareFixAttemptUseCase(deps);
@@ -831,6 +913,12 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
     const second = await fixHarness({ journal });
     expect((await second.useCase.prepareFixAttempt(FIX_REQUEST as never)).outcome).toBe('prepared');
     expect(second.calls).toEqual([]);
+  });
+
+  it('a fix round of a stopped run skips the recreate and calls no workspace method', async () => {
+    const fx = await fixHarness({ stopped: true });
+    expect((await fx.useCase.prepareFixAttempt(FIX_REQUEST as never)).outcome).toBe('prepared');
+    expect(fx.calls).toEqual([]);
   });
 
   it('a fix round whose prior attempt is held by no run continues unchanged', async () => {
