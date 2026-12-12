@@ -120,7 +120,6 @@ function start(answer: unknown) {
       get: (id: string) => runStore.get(id),
       list: () => runStore.list(),
       create: (record) => runStore.create(record),
-      acquireLease: (id, request) => runStore.acquireLease(id, request),
     },
     runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
     cancelPreparedAttempt: new CancelPreparedAttemptUseCase({ attemptRepo, journal: executionJournal }),
