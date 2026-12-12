@@ -150,7 +150,7 @@ describe('InspectHeadCiStateUseCase', () => {
 
   it('forwards requiredContexts only when the request carries the own property', async () => {
     const fake = new FakeForgeEvidencePort(statusFor('pass'));
-    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake, readOwnData: readOwnDataProperty });
     await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, requiredContexts: ['build'] });
     await useCase.inspectHeadCiState({ candidateHeadSha: HEAD });
     expect(fake.calls).toEqual([{ candidateHeadSha: HEAD, requiredContexts: ['build'] }, { candidateHeadSha: HEAD }]);
@@ -199,7 +199,7 @@ describe('InspectHeadCiStateUseCase', () => {
 
   it('forwards the unreadable marker, not a thrown error, when request.requiredContexts getter throws', async () => {
     const fake = new FakeForgeEvidencePort(statusFor('fail'));
-    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake, readOwnData: readOwnDataProperty });
     const request = { candidateHeadSha: HEAD } as { candidateHeadSha: string; requiredContexts?: readonly string[] };
     Object.defineProperty(request, 'requiredContexts', {
       enumerable: true,
@@ -240,5 +240,14 @@ describe('InspectHeadCiStateUseCase', () => {
       },
     });
     expect(await useCase.inspectHeadCiState(request)).toEqual({ candidateHeadSha: '', state: 'unknown', reason: 'invalid-head' });
+  });
+
+  it('forwards the unreadable marker, never the list, when no readOwnData dependency is supplied', async () => {
+    const fake = new FakeForgeEvidencePort(statusFor('fail'));
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+    await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, requiredContexts: ['build'] });
+    await useCase.inspectHeadCiState({ candidateHeadSha: HEAD });
+    expect(fake.calls[0]?.requiredContexts).toBe(UNREADABLE_REQUIRED_CONTEXTS);
+    expect(fake.calls[1]).toEqual({ candidateHeadSha: HEAD });
   });
 });

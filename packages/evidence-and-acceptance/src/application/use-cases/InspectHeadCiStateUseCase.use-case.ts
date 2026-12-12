@@ -26,7 +26,8 @@ export interface InspectHeadCiStateDependencies {
   readonly forgeEvidence?: ForgeEvidencePort;
   /**
    * Reads an own property of a request or answer without running a getter or a Proxy trap, and says when
-   * it is an accessor. Absent, a plain guarded read is used and a throwing getter reads as unreadable.
+   * it is an accessor. Absent, a `requiredContexts` list is never read and its presence reads as unreadable
+   * (every failing check blocks); other request fields are read plainly, a throwing getter reading as absent.
    */
   readonly readOwnData?: ReadOwnData;
 }
@@ -126,6 +127,12 @@ function readRequiredContexts(
   request: object,
   readOwnData: ReadOwnData | undefined,
 ): { readonly forward: boolean; readonly value?: unknown } {
+  if (readOwnData === undefined) {
+    // No accessor check is available, so a list is never read: its presence alone fails closed.
+    return Object.prototype.hasOwnProperty.call(request, 'requiredContexts')
+      ? { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS }
+      : { forward: false };
+  }
   const read = safeRead(request, 'requiredContexts', readOwnData);
   if (read.kind === 'absent') {
     return { forward: false };
