@@ -178,7 +178,11 @@ describe('reviewApiModel on v2 seats', () => {
   it('treats an own reviewApiModel property set to undefined as absent, and drops it through JSON', () => {
     const result = parseSeat({ ...BASE_SEAT, reviewApiModel: undefined });
     expect(result.ok).toBe(true);
-    if (!result.ok || result.installation.schemaVersion !== 2) {
+    if (!result.ok) {
+      return;
+    }
+    expect(result.installation.schemaVersion).toBe(2);
+    if (result.installation.schemaVersion !== 2) {
       return;
     }
     expect(Object.hasOwn(result.installation.seats?.[0] ?? {}, 'reviewApiModel')).toBe(false);
@@ -191,7 +195,11 @@ describe('reviewApiModel on v2 seats', () => {
     expect(Object.hasOwn(jsonSeat as object, 'reviewApiModel')).toBe(false);
     const jsonResult = parseSeat(jsonSeat);
     expect(jsonResult.ok).toBe(true);
-    if (!jsonResult.ok || jsonResult.installation.schemaVersion !== 2) {
+    if (!jsonResult.ok) {
+      return;
+    }
+    expect(jsonResult.installation.schemaVersion).toBe(2);
+    if (jsonResult.installation.schemaVersion !== 2) {
       return;
     }
     const parsedSeat = jsonResult.installation.seats?.[0];
