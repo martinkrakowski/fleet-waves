@@ -467,6 +467,19 @@ export interface ReviewTransportRouterOptions {
    * `api` seat refused with `transport-missing` instead of calling anything.
    */
   readonly apiGenerate?: ApiReviewGenerate;
+  /**
+   * Receives each `api` review call's token usage, with the attempt, seat and
+   * model it was spent on. A failure here never fails the review.
+   */
+  readonly onApiUsage?: (event: {
+    readonly attemptId: string;
+    readonly seatId: string;
+    readonly model: string;
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly recordedAtIso: string;
+    readonly nonce: string;
+  }) => Promise<void> | void;
 }
 
 export const DEFAULT_REVIEW_AGENT = 'reviewer';
@@ -616,6 +629,7 @@ function runApi(
       schemaEnforcement: options.apiSchemaEnforcement,
     });
 
+  const onApiUsage = options.onApiUsage;
   const transport = createApiReviewTransport({
     baseURL: options.apiBaseURL,
     model: seat.model,
@@ -624,6 +638,22 @@ function runApi(
     generate,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.makeNonce !== undefined ? { makeNonce: options.makeNonce } : {}),
+    ...(onApiUsage !== undefined
+      ? {
+          onUsage: (event: {
+            readonly inputTokens?: number;
+            readonly outputTokens?: number;
+            readonly recordedAtIso: string;
+            readonly nonce: string;
+          }) =>
+            onApiUsage({
+              ...event,
+              attemptId: request.attemptId,
+              seatId: seat.id,
+              model: seat.model,
+            }),
+        }
+      : {}),
   });
   return transport(request);
 }

@@ -32,6 +32,7 @@ interface SessionCommonOptions {
   readonly audit: AuditLog;
   readonly agentVersion: string;
   readonly maxInFlight?: number;
+  readonly hostState?: { highestEpoch: number };
 }
 
 /** A session runs over a given transport, or over a byte input and output framed as stdio. */
@@ -63,6 +64,7 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
   const transport =
     'transport' in options ? options.transport : createStdioTransport({ input: options.input, output: options.output });
   const maxInFlight = options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
+  const hostState = options.hostState ?? { highestEpoch: -1 };
   const inFlight = new Set<string>();
   const tasks = new Set<Promise<void>>();
   const verbs = [...handlers.keys()].filter((verb) => VERB_REGISTRY.has(verb));
@@ -160,11 +162,21 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
       refuse(request.id, 'unknown-verb');
       return true;
     }
+    const stateValid = Number.isSafeInteger(hostState.highestEpoch) && hostState.highestEpoch >= -1;
+    if (definition.verbClass === 'write' && !stateValid) {
+      track(() => conclude(request, 'internal'));
+      return true;
+    }
+    if (definition.verbClass === 'write' && request.epoch < hostState.highestEpoch) {
+      track(() => conclude(request, 'stale-epoch'));
+      return true;
+    }
     const args = definition.decodeArgs(request.args);
     if (!args.ok) {
       track(() => conclude(request, 'invalid-args'));
       return true;
     }
+    if (stateValid) hostState.highestEpoch = Math.max(hostState.highestEpoch, request.epoch);
     inFlight.add(request.id);
     track(() => execute(request, definition, handler, args.value));
     return true;
