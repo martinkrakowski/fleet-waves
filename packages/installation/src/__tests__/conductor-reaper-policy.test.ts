@@ -540,6 +540,23 @@ describe('policy.conductor.reaper park-release repair (GCPARK1d)', () => {
     }
   });
 
+  it('hashes into the conductor revision only when it is on, so installations that leave it off keep their revision', () => {
+    const off = resolveConductorPolicy({ conductor: { enabled: true, reaper: { enabled: true } } } as never);
+    const explicitOff = resolveConductorPolicy({
+      conductor: { enabled: true, reaper: { enabled: true, repairs: { 'park-release': false } } },
+    } as never);
+    const on = resolveConductorPolicy({
+      conductor: { enabled: true, reaper: { enabled: true, repairs: { 'park-release': true } } },
+    } as never);
+    expect(canonicalConductorJson(off)).not.toContain('park-release');
+    expect(canonicalConductorJson(explicitOff)).toBe(canonicalConductorJson(off));
+    expect(conductorRevision(explicitOff)).toBe(conductorRevision(off));
+    expect(canonicalConductorJson(on)).toContain('"merged-worktree":false,"park-release":true,"orphan-session":false');
+    expect(conductorRevision(on)).not.toBe(conductorRevision(off));
+    // The revision of the default-off policy is the one it had before the repair existed.
+    expect(conductorRevision(off)).toBe('ed656a35e15c');
+  });
+
   it('is destructive: it is listed with the opt-in-only kinds', () => {
     expect(CONDUCTOR_DESTRUCTIVE_REPAIR_KINDS).toContain('park-release');
   });

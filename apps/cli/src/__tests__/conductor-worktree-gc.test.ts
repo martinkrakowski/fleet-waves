@@ -30,6 +30,7 @@ import {
   clampRefusedMemo,
   decisionOfSummary,
   sweepErrorCode,
+  PARKED_RELEASE_LEASE_MS,
   sweepInBatches,
   passReachedTerminal,
   worktreeSweepIsNotable,
@@ -124,16 +125,49 @@ function released(over: Record<string, unknown> = {}) {
 }
 
 describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
-  it('does nothing when the park-release repair is off, even with the use case wired', async () => {
+  it('does nothing when the park-release repair is off: the whole summary equals the one of a runtime without the use case', async () => {
     const release = vi.fn(async () => released());
-    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun: false });
+    const withUseCase = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: REAPER, nowIso: NOW, dryRun: false, renewFor: async () => true });
+    const without = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: REAPER, nowIso: NOW, dryRun: false, renewFor: async () => true });
     expect(release).not.toHaveBeenCalled();
-    expect(summary.parkedRelease).toBeUndefined();
+    expect(withUseCase).toEqual(without);
+  });
+
+  it('claims the long lease first and never releases without it', async () => {
+    const order: string[] = [];
+    const release = vi.fn(async () => {
+      order.push('release');
+      return released();
+    });
+    const renewFor = vi.fn(async (ms: number) => {
+      order.push('renew:' + String(ms));
+      return true;
+    });
+    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor });
+    expect(order).toEqual(['renew:' + String(PARKED_RELEASE_LEASE_MS), 'release']);
+    for (const lease of [undefined, async () => false]) {
+      const blocked = vi.fn(async () => released());
+      const summary = await sweepWorktrees({
+        runtime: fakeRuntime({ release: blocked }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+        ...(lease === undefined ? {} : { renewFor: lease }),
+      });
+      expect(blocked).not.toHaveBeenCalled();
+      expect(summary.parkedRelease).toEqual({ outcome: 'unknown', reason: 'lease-unavailable' });
+      expect(summary.retrySoon).toBe(true);
+    }
+  });
+
+  it('a dry run needs no lease extension', async () => {
+    const release = vi.fn(async () => released({ dryRun: true }));
+    const renewFor = vi.fn(async () => true);
+    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: true, renewFor });
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(renewFor).not.toHaveBeenCalled();
   });
 
   it('does nothing when the reaper itself is off, even with the repair flag on', async () => {
     const release = vi.fn(async () => released());
-    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: { ...RELEASE_ON, enabled: false }, nowIso: NOW, dryRun: false });
+    await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: { ...RELEASE_ON, enabled: false }, nowIso: NOW, dryRun: false, renewFor: async () => true });
     expect(release).not.toHaveBeenCalled();
   });
 
@@ -145,8 +179,8 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
         skipped: [{ runId: 'run-c', reason: 'within-grace' }, { runId: 'run-d', reason: 'within-grace' }],
       }),
     );
-    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false });
-    expect(release).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxReleases: 4 });
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor: async () => true });
+    expect(release).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxReleases: 1 });
     expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [] });
     expect(summary.retrySoon).toBe(false);
   });
@@ -161,7 +195,7 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
     const release = vi.fn(async () =>
       released({ refused: [{ runId: 'run-a', reason: 'journal-failed', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }] }),
     );
-    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false });
+    const summary = await sweepWorktrees({ runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor: async () => true });
     expect(summary.parkedRelease).toMatchObject({
       outcome: 'completed',
       journalFailed: 1,
@@ -173,13 +207,13 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
   it('reports an unknown outcome and a throw as codes, never a message, and asks for a retry', async () => {
     const unknown = await sweepWorktrees({
       runtime: fakeRuntime({ release: vi.fn(async () => ({ outcome: 'unknown' as const, reason: 'store-unreadable' })) }),
-      reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+      reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor: async () => true,
     });
     expect(unknown.parkedRelease).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
     expect(unknown.retrySoon).toBe(true);
     const threw = await sweepWorktrees({
       runtime: fakeRuntime({ release: vi.fn(async () => { throw new Error('secret /srv/path'); }) }),
-      reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+      reaper: RELEASE_ON, nowIso: NOW, dryRun: false, renewFor: async () => true,
     });
     expect(JSON.stringify(threw.parkedRelease)).not.toContain('secret');
     expect(threw.parkedRelease).toMatchObject({ outcome: 'unknown' });
@@ -195,7 +229,7 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
   });
 });
 
-describe('sweepWorktrees never runs the parked-worktree release (GCPARK1d part 1)', () => {
+describe('sweepWorktrees leaves the parked-worktree release alone while the repair is off', () => {
   it('leaves the release use case untouched on a live sweep and on a dry run, and adds nothing to the summary', async () => {
     for (const dryRun of [false, true]) {
       const release = vi.fn(async () => ({ outcome: 'completed', dryRun, released: [], refused: [], skipped: [] }));
@@ -1006,6 +1040,30 @@ describe('GC1: one claim across concurrent processes', () => {
       expect(renew).toHaveBeenCalledTimes(2);
       expect(reap).toHaveBeenCalledTimes(1);
       expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped', removed: 20 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual sweep keeps the release pass of its first batch, including a journal-failed run, across the batches', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gcpark1d-batches-'));
+    try {
+      let page = 0;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: page++ === 0 ? 'more' : null }));
+      const release = vi.fn(async () =>
+        released({ refused: [{ runId: 'run-a', reason: 'journal-failed', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }] }),
+      );
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, release }), reaper: RELEASE_ON, nowIso: () => NOW, gate });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(summary.parkedRelease).toMatchObject({
+        outcome: 'completed',
+        journalFailed: 1,
+        journalFailedRuns: [{ runId: 'run-a', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }],
+      });
+      expect(summary.retrySoon).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

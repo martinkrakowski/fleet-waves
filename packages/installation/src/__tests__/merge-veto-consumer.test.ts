@@ -121,7 +121,7 @@ describe('decisions.consumers.merge-veto (OG16c1)', () => {
     const a = parseV2({ ...base, policy, decisions: jev });
     const b = parseV2({ ...base, policy, decisions: { ...jev, consumers: { 'merge-veto': veto } } });
     expect(conductorRevision(resolveConductorPolicy(b.policy))).toBe(conductorRevision(resolveConductorPolicy(a.policy)));
-    expect(conductorRevision(resolveConductorPolicy(b.policy))).toBe('d6e1dc12c759');
+    expect(conductorRevision(resolveConductorPolicy(b.policy))).toBe('ed656a35e15c');
     expect(resolveMergePolicy(b.policy)).toEqual(resolveMergePolicy(a.policy));
     expect(autoMergeRevision(resolveAutoMergePolicy(b.policy))).toBe(autoMergeRevision(resolveAutoMergePolicy(a.policy)));
   });

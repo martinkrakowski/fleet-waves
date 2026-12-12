@@ -188,6 +188,14 @@ export interface WorktreeGcInput {
   readonly hold?: (underlying: Promise<unknown>) => void;
   /** Extends the sweep's lease before each removal batch; false (lease gone) stops all removals. */
   readonly renew?: () => Promise<boolean>;
+  /**
+   * Extends the sweep's lease to `leaseMs` from now. The parked-run release needs more than a removal batch (it
+   * pushes, saves and removes), so it claims the longer lease through this before it starts; without it, or when it
+   * answers false, the release does not run.
+   */
+  readonly renewFor?: (leaseMs: number) => Promise<boolean>;
+  /** True for every batch after the first of a manual sweep: the release pass runs once per command. */
+  readonly skipParkedRelease?: boolean;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
   readonly deadlineAtMs?: number;
   /** Resume the terminal-run scan after this run id (the previous sweep's `nextCursor`); absent starts from the beginning. */
@@ -414,10 +422,11 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     reaper.enabled &&
     reaper.repairs['park-release'] === true &&
     !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
+    input.skipParkedRelease !== true &&
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
-    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.deadlineAtMs, input.hold);
+    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor);
   }
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
@@ -445,7 +454,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     (runWorktrees.nextCursor !== undefined && runWorktrees.nextCursor !== null) ||
     (idleWorktrees !== null && idleWorktrees.unknown > 0) ||
     (orphanWorktrees !== null && orphanWorktrees.outcome === 'unknown') ||
-    (parkedRelease !== null && (parkedRelease.outcome !== 'completed' || parkedRelease.journalFailed > 0));
+    parkedReleaseNeedsRetry(parkedRelease);
   return {
     dryRun,
     runWorktrees,
@@ -571,32 +580,40 @@ async function raiseRefusalAttention(
   return raised;
 }
 
-/** Most runs one sweep releases; a release pushes, saves and removes, so the bound keeps a sweep short. */
-export const PARKED_RELEASE_MAX_PER_SWEEP = 4;
+/**
+ * Most runs one sweep releases, and the lease claimed for them: one run pushes, saves and removes under about twelve
+ * calls of at most 150 s each, so the lease covers one run's worst case (35 minutes). The driver's own lease is 60 s,
+ * which is why the pass extends it first and never runs without that extension.
+ */
+export const PARKED_RELEASE_MAX_PER_SWEEP = 1;
+export const PARKED_RELEASE_LEASE_MS = 35 * 60_000;
 
 /**
  * GCPARK1d: one release pass over the parked runs past the grace. A dry run reports candidates and releases
- * nothing. Counts only, plus the three facts a `journal-failed` recovery needs. Never throws.
+ * nothing and needs no lease. Counts only, plus the three facts a `journal-failed` recovery needs. Never throws.
  */
 async function sweepParkedRelease(
   runtime: FleetCliRuntime,
   nowIso: string,
   dryRun: boolean,
-  deadlineAtMs: number | undefined,
   hold: ((underlying: Promise<unknown>) => void) | undefined,
+  renewFor: ((leaseMs: number) => Promise<boolean>) | undefined,
 ): Promise<NonNullable<WorktreeGcSummary['parkedRelease']> | null> {
   const port = (runtime.conductor as { readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown } }).releaseParkedWorktrees;
   if (port === undefined || typeof port.releaseParkedWorktrees !== 'function') {
     return null;
   }
   try {
+    if (!dryRun && (renewFor === undefined || !(await renewFor(PARKED_RELEASE_LEASE_MS)))) {
+      return { outcome: 'unknown', reason: 'lease-unavailable' };
+    }
     const result = await withTimeout(
       runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
         dryRun,
         nowIso,
         maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
       }),
-      deadlineAtMs === undefined ? WORKTREE_GC_CALL_TIMEOUT_MS * 240 : Math.max(1_000, deadlineAtMs - Date.now() + WORKTREE_GC_CALL_TIMEOUT_MS * 6),
+      PARKED_RELEASE_LEASE_MS - 2 * WORKTREE_GC_CALL_TIMEOUT_MS,
       hold,
     );
     if (result.outcome !== 'completed') {
@@ -1335,7 +1352,8 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     idleWorktrees: next.idleWorktrees,
     orphanWorktrees: next.orphanWorktrees ?? total.orphanWorktrees ?? null,
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
-    retrySoon: next.retrySoon,
+    ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
+    retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
     ...(total.refusedOutcomes !== undefined || next.refusedOutcomes !== undefined
       ? {
@@ -1343,6 +1361,43 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
           alertedRefusals: mergeOutcomes(total.alertedRefusals, next.alertedRefusals),
         }
       : {}),
+  };
+}
+
+/** A release pass that did not complete, or left a journal failure, asks for an early retry. */
+function parkedReleaseNeedsRetry(pass: WorktreeGcSummary['parkedRelease']): boolean {
+  return pass !== undefined && pass !== null && (pass.outcome !== 'completed' || pass.journalFailed > 0);
+}
+
+/**
+ * Combine the release passes of two batches of one manual sweep: counts add, the journal-failed list (the recovery
+ * facts) is kept whole, and a pass that did not complete is never replaced by a later one that did.
+ */
+function mergedParkedRelease(
+  a: WorktreeGcSummary['parkedRelease'],
+  b: WorktreeGcSummary['parkedRelease'],
+): { readonly parkedRelease?: NonNullable<WorktreeGcSummary['parkedRelease']> } {
+  if (a === undefined || a === null) {
+    return b === undefined || b === null ? {} : { parkedRelease: b };
+  }
+  if (b === undefined || b === null) {
+    return { parkedRelease: a };
+  }
+  if (a.outcome !== 'completed') {
+    return { parkedRelease: a };
+  }
+  if (b.outcome !== 'completed') {
+    return { parkedRelease: b };
+  }
+  return {
+    parkedRelease: {
+      outcome: 'completed',
+      released: a.released + b.released,
+      refused: a.refused + b.refused,
+      skipped: a.skipped + b.skipped,
+      journalFailed: a.journalFailed + b.journalFailed,
+      journalFailedRuns: [...a.journalFailedRuns, ...b.journalFailedRuns].slice(0, 8),
+    },
   };
 }
 
@@ -1391,6 +1446,8 @@ export async function sweepInBatches(input: {
       nowIso: input.nowIso(),
       dryRun: false,
       maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+      skipParkedRelease: batch > 0,
+      renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
       cursor,

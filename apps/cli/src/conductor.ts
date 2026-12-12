@@ -1937,6 +1937,7 @@ export async function maybeSweepWorktrees(
           dryRun: false,
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
           renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
+          renewFor: (ms) => gate.renew(Date.parse(nowIsoOf(options)), ms),
           checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
         }),
       (summary) => {
