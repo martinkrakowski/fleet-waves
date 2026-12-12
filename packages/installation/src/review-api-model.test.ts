@@ -157,12 +157,45 @@ describe('reviewApiModel on v2 seats', () => {
     }
   });
 
-  it('refuses padded reviewApiModel values', () => {
-    const result = parseSeat({ ...BASE_SEAT, reviewApiModel: ' openai/gpt-6-luna' });
-    expect(result).toEqual({
-      ok: false,
-      errors: ['seats[0].reviewApiModel: must not have leading or trailing whitespace'],
-    });
+  it('refuses leading and trailing whitespace including space, tab, newline, and non-breaking space on reviewApiModel', () => {
+    const padded = [
+      ' openai/gpt-6-luna',
+      'openai/gpt-6-luna ',
+      'openai/gpt-6-luna\t',
+      'openai/gpt-6-luna\n',
+      'openai/gpt-6-luna\u00a0',
+    ];
+    for (const value of padded) {
+      const result = parseSeat({ ...BASE_SEAT, reviewApiModel: value });
+      expect(result).toEqual({
+        ok: false,
+        errors: ['seats[0].reviewApiModel: must not have leading or trailing whitespace'],
+      });
+      expect(JSON.stringify(result)).not.toContain(value);
+    }
+  });
+
+  it('treats an own reviewApiModel property set to undefined as absent, and drops it through JSON', () => {
+    const result = parseSeat({ ...BASE_SEAT, reviewApiModel: undefined });
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.installation.schemaVersion !== 2) {
+      return;
+    }
+    expect(Object.hasOwn(result.installation.seats?.[0] ?? {}, 'reviewApiModel')).toBe(false);
+    const outcome = deriveInstallationModel(result.installation);
+    expect(Object.hasOwn(outcome.model.seats?.[0] ?? {}, 'reviewApiModel')).toBe(false);
+
+    const jsonSeat = JSON.parse(
+      JSON.stringify({ ...BASE_SEAT, reviewApiModel: undefined }),
+    ) as unknown;
+    expect(Object.hasOwn(jsonSeat as object, 'reviewApiModel')).toBe(false);
+    const jsonResult = parseSeat(jsonSeat);
+    expect(jsonResult.ok).toBe(true);
+    if (!jsonResult.ok || jsonResult.installation.schemaVersion !== 2) {
+      return;
+    }
+    const parsedSeat = jsonResult.installation.seats?.[0];
+    expect(Object.hasOwn(parsedSeat ?? {}, 'reviewApiModel')).toBe(false);
   });
 
   it('refuses reviewApiModel longer than 128 characters', () => {
@@ -262,7 +295,8 @@ describe('reviewApiModel on v2 seats', () => {
       },
     );
     const result = parseSeat(seat);
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, errors: ['installation: unreadable'] });
+    expect(JSON.stringify(result)).not.toContain('trap');
   });
 
   it('refuses an array-like seats value with a lying length', () => {
