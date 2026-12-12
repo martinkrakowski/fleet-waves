@@ -25,9 +25,13 @@ export interface LaneRunnerLauncher {
   launch(request: LaneDispatchLaunchRequest): Promise<LaneDispatchLaunchOutcome>;
 }
 
+/** Most jobs whose highest epoch is remembered; the oldest idle job is forgotten first, a job with a launch in flight never. */
+export const MAX_TRACKED_JOBS = 4096;
+
 export interface LaneDispatchOptions {
   readonly config: ConfigLoadResult;
   readonly registeredRepositories: ReadonlySet<string>;
+  /** Defaults to a private map, so an omitted option can never allow a replayed epoch. */
   readonly highestEpochByJob?: Map<string, number>;
   readonly launcher?: LaneRunnerLauncher;
 }
@@ -54,6 +58,20 @@ function validateOptions(options: LaneDispatchOptions): void {
 
 export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDispatchHandler {
   validateOptions(options);
+  const highestEpochByJob = options.highestEpochByJob ?? new Map<string, number>();
+  const launching = new Map<string, number>();
+  const settle = (jobId: string): void => {
+    const left = (launching.get(jobId) ?? 1) - 1;
+    if (left > 0) launching.set(jobId, left);
+    else launching.delete(jobId);
+  };
+  const makeRoom = (): boolean => {
+    for (const jobId of highestEpochByJob.keys()) {
+      if (highestEpochByJob.size < MAX_TRACKED_JOBS) return true;
+      if (!launching.has(jobId)) highestEpochByJob.delete(jobId);
+    }
+    return highestEpochByJob.size < MAX_TRACKED_JOBS;
+  };
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       const loaded = options.config;
@@ -67,12 +85,15 @@ export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDis
       const brief = probeWorktreePath(worktree.realPath, request.briefRef);
       if (!brief.ok) return { ok: false, code: brief.code };
       if (!brief.exists) return { ok: false, code: 'path-refused' };
-      const current = options.highestEpochByJob?.get(request.jobId);
+      const current = highestEpochByJob.get(request.jobId);
       if (current !== undefined && request.epoch <= current) return { ok: false, code: 'stale-epoch' };
       const launcher = options.launcher;
       if (launcher === undefined) return { ok: false, code: 'not-registered' };
+      if (current === undefined && !makeRoom()) return { ok: false, code: 'busy' };
       // Advanced before the launch is awaited, so a concurrent duplicate at this epoch is stale.
-      options.highestEpochByJob?.set(request.jobId, request.epoch);
+      highestEpochByJob.delete(request.jobId);
+      highestEpochByJob.set(request.jobId, request.epoch);
+      launching.set(request.jobId, (launching.get(request.jobId) ?? 0) + 1);
       let outcome: unknown;
       try {
         outcome = await launcher.launch({
@@ -88,8 +109,10 @@ export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDis
           baseCommit: request.baseCommit,
         });
       } catch {
+        settle(request.jobId);
         return { ok: true, result: { ...UNKNOWN_RESULT } };
       }
+      settle(request.jobId);
       const result = decodeLaneDispatchResult(outcome);
       if (!result.ok) return { ok: true, result: { ...UNKNOWN_RESULT } };
       return { ok: true, result: { ...result.value } };

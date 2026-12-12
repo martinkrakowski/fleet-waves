@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ConfigLoadResult } from '../config.js';
 import {
+  MAX_TRACKED_JOBS,
   createLaneDispatchHandler,
   type LaneDispatchLaunchRequest,
   type LaneRunnerLauncher,
@@ -174,6 +175,50 @@ describe('lane.dispatch handler', () => {
       expect(await handler.handle(args())).toEqual(UNKNOWN);
     }
   });
+
+  it('refuses a replayed epoch even when no highestEpochByJob option is given', async () => {
+    const launcher = { launch: vi.fn(async () => STARTED as never) };
+    const handler = createLaneDispatchHandler({ config, registeredRepositories: new Set(['org/repo']), launcher });
+    expect((await handler.handle(args({ epoch: 3 }))).ok).toBe(true);
+    expect(await handler.handle(args({ epoch: 3 }))).toEqual({ ok: false, code: 'stale-epoch' });
+    expect(await handler.handle(args({ epoch: 2 }))).toEqual({ ok: false, code: 'stale-epoch' });
+    expect(launcher.launch).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds the tracked jobs: forgets the oldest idle job, never one with a launch in flight', async () => {
+    const releases: (() => void)[] = [];
+    const launcher = {
+      launch: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            releases.push(() => resolve(STARTED));
+          }),
+      ),
+    };
+    const highestEpochByJob = new Map<string, number>();
+    const handler = createLaneDispatchHandler({
+      config,
+      registeredRepositories: new Set(['org/repo']),
+      highestEpochByJob,
+      launcher: launcher as never,
+    });
+    const pending = Array.from({ length: MAX_TRACKED_JOBS }, (_, i) => handler.handle(args({ jobId: `job-${i}` })));
+    await vi.waitFor(() => expect(launcher.launch).toHaveBeenCalledTimes(MAX_TRACKED_JOBS));
+    // Every tracked job is live: a new job is refused, nothing is evicted.
+    expect(await handler.handle(args({ jobId: 'job-new' }))).toEqual({ ok: false, code: 'busy' });
+    expect(highestEpochByJob.size).toBe(MAX_TRACKED_JOBS);
+    // One finishes: the new job evicts that idle one only.
+    releases[0]?.();
+    await pending[0];
+    const next = handler.handle(args({ jobId: 'job-new' }));
+    await vi.waitFor(() => expect(launcher.launch).toHaveBeenCalledTimes(MAX_TRACKED_JOBS + 1));
+    expect(highestEpochByJob.has('job-0')).toBe(false);
+    expect(highestEpochByJob.has('job-1')).toBe(true);
+    expect(highestEpochByJob.has('job-new')).toBe(true);
+    expect(highestEpochByJob.size).toBe(MAX_TRACKED_JOBS);
+    for (const release of releases) release();
+    await Promise.all([...pending, next]);
+  }, 60_000);
 
   it('validates its options', () => {
     const base = { config, registeredRepositories: new Set(['org/repo']) };
