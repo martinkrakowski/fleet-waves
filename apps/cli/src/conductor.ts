@@ -96,6 +96,7 @@ import {
   retireConductorOrchestrator,
 } from './conductor-orchestrator.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
+import { passHealthCommand } from './conductor-pass-health.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
 import {
@@ -174,6 +175,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
+       fleet-v2 conductor pass-health [--threshold-minutes <n>]
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is
@@ -181,6 +183,12 @@ run id, park class, age in minutes and work order, and a non-park row is run
 id, state, age in minutes, work order and last advanced time, with no park
 class; it is the view of the same stall rule that raises the conductor's
 stall:<runId> attention items.
+
+conductor pass-health is a read-only check that the runs the driver should
+advance have advanced within --threshold-minutes (default 15, 1 to 1440): it
+prints one JSON line (status, reason code, counts) and exits 0 healthy, 1
+unhealthy. Parked runs and legitimate idle waits are not expected to advance.
+A CLI stop or resume append counts as advancement; that is a known limit.
 
 conductor status --live lists only the runs whose journal-projected state is
 not terminal: it omits the terminal states stopped and merged and keeps every
@@ -3491,6 +3499,10 @@ export async function conductorCommand(
   // and be refused as a usage error rather than answered by the generic help.
   if (subcommand === 'premerge') {
     return await premergeCommand(argv.slice(1), io, runtime, options);
+  }
+  // Pass-health validates its own arguments, so `pass-health --help` is a usage error too.
+  if (subcommand === 'pass-health') {
+    return await passHealthCommand(argv.slice(1), io, runtime, options);
   }
   if (conductorHelpRequested(subcommand, argv)) {
     io.stdout(`${CONDUCTOR_HELP}\n`);
