@@ -24,9 +24,16 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor worktrees bundle
        fleet-v2 conductor worktrees orphans [--apply]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
+       fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
+
+conductor close-work-order closes a hand-merged work order as merged against a
+pull request the forge confirms, and records a graceful stop for its parked
+runs, all under the driver lease (a live driver lease refuses it). It prints
+one JSON document, exits 0 when closed, 1 when refused, not found or a stop
+is not recorded, and 2 on a usage error.
 
 conductor drain-check is read-only: it prints one JSON document, exits 0 when the
 state is drained, 1 when it is not drained or a store could not be read and

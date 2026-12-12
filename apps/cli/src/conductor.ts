@@ -416,7 +416,7 @@ async function liveDriverLeaseHeld(runtime: FleetCliRuntime, nowIso: string): Pr
  * stop or resume never lands while a live lease is held. An unreadable lease
  * or an un-lockable store fails closed.
  */
-async function recordUnderDriverLeaseGuard<T>(
+export async function recordUnderDriverLeaseGuard<T>(
   runtime: FleetCliRuntime,
   stateDir: string,
   nowIso: string,

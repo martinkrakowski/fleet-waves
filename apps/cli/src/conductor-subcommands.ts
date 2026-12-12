@@ -7,6 +7,7 @@
  */
 import type { FleetCliRuntime } from './composition.js';
 import type { ConductorCliOptions } from './conductor.js';
+import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { releaseDueCommand } from './conductor-release-due.js';
@@ -32,6 +33,16 @@ export interface ConductorSubcommand {
 }
 
 export const CONDUCTOR_SUBCOMMANDS: readonly ConductorSubcommand[] = [
+  {
+    name: 'close-work-order',
+    usage: ['fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> --yes'],
+    help: `conductor close-work-order closes a hand-merged work order as merged against a
+pull request the forge confirms, and records a graceful stop for its parked
+runs, all under the driver lease (a live driver lease refuses it). It prints
+one JSON document, exits 0 when closed, 1 when refused, not found or a stop
+is not recorded, and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => closeWorkOrderCommand(argv, io, runtime, options),
+  },
   {
     name: 'drain-check',
     usage: ['fleet-v2 conductor drain-check'],
