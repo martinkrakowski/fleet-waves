@@ -48,7 +48,7 @@ case $ps in 1|2|3) ;; *) fin 126 ""; exit 0;; esac
 ended=$("$dte" +%s)
 if [ "$rc" -eq 137 ] && [ "$ended" -ge "$dl" ]; then : > "$d/timed-out"; fi
 mac=$(printf "%s\n%s" "$key" "$id|$rc|$ended" | "$py3" -I -c "$py")
-echo "$rc $ended $mac" >"$d/exit.tmp" && mv "$d/exit.tmp" "$d/exit"`;
+echo "$rc $ended $mac" >"$d/exit.tmp" && "$mvc" -f "$d/exit.tmp" "$d/exit"`;
 
 function answer(state: 'NOTOOLS' | 'ERROR' | 'EXISTS'): VerbHandlerOutcome {
   return { ok: true, result: { state, start: null, deadline: null, code: null, ended: null, mac: null } };
@@ -133,29 +133,36 @@ function launch(setsid: string, argv: readonly string[], cwd: string, key: strin
       return;
     }
     let settled = false;
+    let abandoned = false;
     const settle = (started: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       resolve(started);
     };
-    const timer = setTimeout(() => {
-      settle(false);
-      // The spawn never signalled: the registered command must not keep running
-      // untracked, so the whole process is terminated.
-      if (child.pid !== undefined) {
+    const terminate = (): void => {
+      // The registered command must not keep running untracked, so the whole
+      // process group is terminated. A pid not yet known is handled on 'spawn'.
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
         try {
-          process.kill(-child.pid, 'SIGKILL');
+          child.kill('SIGKILL');
         } catch {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Already gone; nothing to terminate.
-          }
+          // Already gone; nothing to terminate.
         }
       }
+    };
+    const timer = setTimeout(() => {
+      abandoned = true;
+      settle(false);
+      terminate();
     }, SPAWN_WAIT_MS);
-    child.once('spawn', () => settle(true));
+    child.once('spawn', () => {
+      settle(true);
+      if (abandoned) terminate();
+    });
     child.once('error', () => settle(false));
     child.stdin?.on('error', () => undefined);
     child.stdin?.end(`${key}\n`);
