@@ -14,6 +14,7 @@ import {
   AppendScorecardUseCase,
   deriveDurationMs,
   deriveVerificationResult,
+  deriveFirstPassModel,
   keepRunAttempts,
   type AppendScorecardDependencies,
 } from '../AppendScorecardUseCase.use-case.js';
@@ -199,6 +200,87 @@ function harness(options: HarnessOptions = {}): Harness {
   state.deps = deps;
   return state;
 }
+
+const seat = (model: unknown) => ({ role: 'first-pass', seatIndex: 0, seatId: 'seat-1', model, tool: null, variant: null, agent: null });
+
+async function rowFor(attempts: readonly AttemptRecord[]): Promise<{ row: LaneScorecardRow; text: string }> {
+  const result = await new AppendScorecardUseCase(harness({ run: run({ attemptIds: attempts.map((a) => a.id) }), attempts, receipt: () => ({ outcome: 'none' }) }).deps).appendScorecard({ runId: RUN_ID, nowIso: NOW });
+  expect(result.outcome).toBe('appended');
+  return { row: (result as { row: LaneScorecardRow }).row, text: JSON.stringify(result) };
+}
+
+describe('AppendScorecardUseCase firstPassModel', () => {
+  it('records the first attempt seatSelection.model with every allowed punctuation character', async () => {
+    const { row } = await rowFor([attempt('a1', { seatSelection: seat('provider/model_1:fast@v2.a-b') as never })]);
+    expect(row.firstPassModel).toBe('provider/model_1:fast@v2.a-b');
+  });
+
+  it('omits firstPassModel when seatSelection is omitted or null', async () => {
+    for (const overrides of [{}, { seatSelection: null }]) {
+      const { row } = await rowFor([attempt('a1', overrides as never)]);
+      expect(Object.hasOwn(row, 'firstPassModel')).toBe(false);
+    }
+  });
+
+  it('omits firstPassModel without throwing or echoing when the model value is unsafe', async () => {
+    const throwing = {};
+    Object.defineProperty(throwing, 'model', { get() { throw new Error('LEAK-getter'); } });
+    const unsafe: unknown[] = ['', ' ', 'a b', 'a\\b', 'a\nb', 'x'.repeat(129), 42, null, { a: 'LEAK-obj' }];
+    for (const model of unsafe) {
+      const { row, text } = await rowFor([attempt('a1', { seatSelection: seat(model) as never })]);
+      expect(Object.hasOwn(row, 'firstPassModel')).toBe(false);
+      expect(text).not.toContain('LEAK');
+      expect(text).not.toContain('xxxxxxxx');
+    }
+    const { row, text } = await rowFor([attempt('a1', { seatSelection: throwing as never })]);
+    expect(Object.hasOwn(row, 'firstPassModel')).toBe(false);
+    expect(text).not.toContain('LEAK');
+    const throwingSelection = attempt('a1');
+    Object.defineProperty(throwingSelection, 'seatSelection', { get() { throw new Error('LEAK-sel'); } });
+    const thrown = await rowFor([throwingSelection]);
+    expect(Object.hasOwn(thrown.row, 'firstPassModel')).toBe(false);
+    expect(thrown.text).not.toContain('LEAK');
+  });
+
+  it('keeps the first attempt model when a later fix attempt names a different model', async () => {
+    const { row } = await rowFor([
+      attempt('a1', { seatSelection: seat('first/model') as never }),
+      attempt('a2', { fixNumber: 1, seatSelection: seat('later/model') as never }),
+    ]);
+    expect(row.firstPassModel).toBe('first/model');
+  });
+
+  it('does not use a later attempt model when the first attempt has no seatSelection', async () => {
+    const { row } = await rowFor([
+      attempt('a1'),
+      attempt('a2', { fixNumber: 1, seatSelection: seat('later/model') as never }),
+    ]);
+    expect(Object.hasOwn(row, 'firstPassModel')).toBe(false);
+  });
+
+  it('takes the earliest in attemptIds order when two fixNumber 0 attempts name different models', async () => {
+    const a = attempt('a1', { seatSelection: seat('rotated/first') as never });
+    const b = attempt('a2', { seatSelection: seat('rotated/second') as never });
+    const forward = await rowFor([a, b]);
+    expect(forward.row.firstPassModel).toBe('rotated/first');
+    const reversed = await rowFor([b, a]);
+    expect(reversed.row.firstPassModel).toBe('rotated/second');
+    expect(deriveFirstPassModel([a, b])).toBe('rotated/first');
+    expect(deriveFirstPassModel([b, a])).toBe('rotated/second');
+  });
+
+  it('omits firstPassModel when the runner model that ran differs from the planned seat model', async () => {
+    const { row } = await rowFor([attempt('a1', { seatSelection: seat('planned/model') as never, runner: { model: 'override/model' } as never })]);
+    expect(Object.hasOwn(row, 'firstPassModel')).toBe(false);
+  });
+
+  it('keeps firstPassModel when the runner model equals the plan, is null, or the runner is absent', async () => {
+    for (const runner of [{ model: 'planned/model' }, { model: null }, null, undefined]) {
+      const { row } = await rowFor([attempt('a1', { seatSelection: seat('planned/model') as never, runner: runner as never })]);
+      expect(row.firstPassModel).toBe('planned/model');
+    }
+  });
+});
 
 describe('AppendScorecardUseCase', () => {
   it('appends one row for a terminal run', async () => {

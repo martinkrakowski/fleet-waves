@@ -2,7 +2,8 @@
 /**
  * LaneScorecardPort stores lane-performance rows under `<stateDir>/scorecard/`
  * as versioned JSONL whose first line is `{"schemaVersion":1}`. A row is ids,
- * codes, counts and durations only. An append is atomic under the store's
+ * codes, counts and durations only, plus one optional bounded model name
+ * (`firstPassModel`). An append is atomic under the store's
  * lock and refuses a duplicate run id; a read returns the rows in append order
  * and names every line it cannot parse by its line number, never skipping or
  * guessing one. An absent file is known absence; an unreadable one is
@@ -11,7 +12,7 @@
 
 export const LANE_SCORECARD_SCHEMA_VERSION = 1 as const;
 
-/** The only id shape a row may carry: no path separator, no whitespace, bounded. */
+/** The only id shape a row may carry: no `/`, no `\\`, no whitespace, bounded (`firstPassModel` has its own pattern below). */
 export const LANE_SCORECARD_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
