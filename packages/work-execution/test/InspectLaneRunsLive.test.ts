@@ -2,8 +2,9 @@
  * `--live` tests for `InspectLaneRunsUseCase`: the whole-run listing projects
  * every run from its journal and, in live-only mode, omits the terminal
  * `stopped` and `merged` runs while keeping every other state. The journal
- * reads run in bounded batches (`DEFAULT_JOURNAL_READ_CONCURRENCY`) through
- * the grouped `listForRuns` when present, else bounded `listForRun`, the run
+ * is read by ONE grouped `listForRuns` call carrying every run id when
+ * present (projection stays in batches of `DEFAULT_JOURNAL_READ_CONCURRENCY`),
+ * else by bounded `listForRun`, the run
  * repository is listed once, and every failure propagates instead of reading
  * as empty.
  */
@@ -185,22 +186,54 @@ describe('InspectLaneRuns --live', () => {
     expect(repo.listCalls).toBe(2);
   });
 
-  it('reads journals in batches of at most DEFAULT_JOURNAL_READ_CONCURRENCY through listForRuns', async () => {
+  it('reads every run through ONE listForRuns call carrying all ids in record order', async () => {
     const records = Array.from({ length: 20 }, (_, index) => runRecord(index));
     const entries = new Map(records.map((record, index) => [record.runId, [conductEntry(index, 'running')]]));
     const repo = new CountingRunRepo(records);
     const journal = new ScriptedJournal(entries, true);
     const result = await buildUseCase(repo, journal).inspectLaneRuns({ nowIso: NOW, live: true });
-    expect(journal.listForRunsBatches.map((batch) => batch.length)).toEqual([
-      DEFAULT_JOURNAL_READ_CONCURRENCY,
-      records.length - DEFAULT_JOURNAL_READ_CONCURRENCY,
-    ]);
+    expect(journal.listForRunsBatches).toEqual([records.map((record) => record.runId)]);
     expect(journal.listForRunCalls).toEqual([]);
     expect(result.outcome).toBe('listed');
     if (result.outcome !== 'listed') {
       throw new Error('expected listed');
     }
     expect(result.runs).toHaveLength(records.length);
+  });
+
+  it('makes no journal read for zero runs', async () => {
+    const repo = new CountingRunRepo([]);
+    const journal = new ScriptedJournal(new Map(), true);
+    const result = await buildUseCase(repo, journal).inspectLaneRuns({ nowIso: NOW });
+    expect(result.outcome).toBe('listed');
+    expect(journal.listForRunsBatches).toEqual([]);
+    expect(journal.listForRunCalls).toEqual([]);
+  });
+
+  it('grouped path equals the per-run fallback on 40 mixed-state runs (live, default, runId)', async () => {
+    const states: readonly (LaneRunStateValue | null)[] = ['stopped', 'running', null, 'parked', 'merged', 'awaiting-premerge'];
+    const records: LaneRunRecord[] = [];
+    const entries = new Map<string, LaneRunJournalEntryRecord[]>();
+    for (let index = 0; index < 40; index += 1) {
+      const state = states[index % states.length]!;
+      const record = runRecord(index, state === 'parked' ? { parkCount: 1 } : {});
+      records.push(record);
+      entries.set(record.runId, state === null ? [] : [conductEntry(index, state)]);
+    }
+    const run = async (grouped: boolean, request: { live?: true; runId?: string }) => {
+      const journal = new ScriptedJournal(entries, grouped);
+      const result = await buildUseCase(new CountingRunRepo(records), journal).inspectLaneRuns({ nowIso: NOW, ...request });
+      return { result, journal };
+    };
+    for (const request of [{ live: true as const }, {}, { runId: records[7]!.runId }]) {
+      const viaGroup = await run(true, request);
+      const viaRun = await run(false, request);
+      expect(viaGroup.result).toEqual(viaRun.result);
+      expect(viaGroup.journal.listForRunsBatches).toHaveLength(1);
+      expect(viaRun.journal.listForRunCalls.length).toBeGreaterThan(0);
+    }
+    const all = await run(true, {});
+    expect(all.result.outcome === 'listed' && all.result.runs).toHaveLength(40);
   });
 
   it('falls back to bounded listForRun when listForRuns is absent', async () => {

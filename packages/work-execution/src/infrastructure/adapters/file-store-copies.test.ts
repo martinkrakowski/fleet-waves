@@ -28,4 +28,23 @@ describe('file-store.ts copies across contexts', () => {
     );
     expect(new Set(hashes).size).toBe(1);
   });
+
+  it('the file lock section is identical in work-execution and every peer context', async () => {
+    const begin = '// --- file lock: copy-parity section begins';
+    const end = '// --- file lock: copy-parity section ends ---';
+    const sections = await Promise.all(
+      ['work-execution', ...PEER_CONTEXTS].map(async (ctx) => {
+        const text = await fs.readFile(
+          path.join(packagesRoot, ctx, 'src/infrastructure/adapters/file-store.ts'),
+          'utf8',
+        );
+        const from = text.indexOf(begin);
+        const to = text.indexOf(end);
+        expect(from).toBeGreaterThanOrEqual(0);
+        expect(to).toBeGreaterThan(from);
+        return text.slice(from, to + end.length);
+      }),
+    );
+    expect(new Set(sections).size).toBe(1);
+  });
 });

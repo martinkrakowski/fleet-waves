@@ -67,6 +67,18 @@ export const REVIEW_UNKNOWN_REASONS = [
 ] as const;
 export type ReviewUnknownReason = (typeof REVIEW_UNKNOWN_REASONS)[number];
 
+/** The transport that produced a review; absent on receipts recorded before APIRV1a. */
+export const REVIEW_TRANSPORTS = ['api', 'opencode'] as const;
+export type ReviewTransport = (typeof REVIEW_TRANSPORTS)[number];
+
+/** The transport a review fell back from; only `api` falls back, to `opencode`. */
+export const REVIEW_FALLBACK_SOURCES = ['api'] as const;
+export type ReviewFallbackSource = (typeof REVIEW_FALLBACK_SOURCES)[number];
+
+/** The typed transport failures that justify one fallback from `api` to `opencode`. */
+export const REVIEW_FALLBACK_CODES = ['timeout', 'seat-busy', 'transport-failed', 'transport'] as const;
+export type ReviewFallbackCode = (typeof REVIEW_FALLBACK_CODES)[number];
+
 /**
  * The accepted chain-name set of work-execution's base-branch.ts `CHAIN_PATTERN` (the chain name after `chain/`), mirrored
  * locally (contexts never import across): one or more lowercase alphanumeric
@@ -138,6 +150,12 @@ export interface ReviewReceiptRecord {
   readonly subject?: ReceiptSubject;
   /** Fixed cause code when `result === 'unknown'`; absent on pass/fail and pre-RV2 receipts. */
   readonly unknownReason?: ReviewUnknownReason;
+  /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
+  readonly transport?: ReviewTransport;
+  /** Set only on a fell-back receipt: the transport it fell back from. */
+  readonly fallbackFrom?: ReviewFallbackSource;
+  /** Set only on a fell-back receipt: the typed transport failure that caused the fallback. */
+  readonly fallbackCode?: ReviewFallbackCode;
 }
 
 /** Serializable record of one fix or evidence-backed refutation of a finding. */
