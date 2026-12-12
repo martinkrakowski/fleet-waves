@@ -54,8 +54,23 @@ function isSafeBranchName(value: unknown): value is string {
     !value.endsWith('/') &&
     !value.endsWith('.') &&
     !BRANCH_FORBIDDEN.test(value) &&
-    !hasControlCharacter(value)
+    !hasControlCharacter(value) &&
+    !hasLoneSurrogate(value)
   );
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 type Fact = { readonly kind: 'strict' } | { readonly kind: 'not-strict' } | { readonly kind: 'unknown'; readonly reason: ForgeRulesetUnknownReason };
@@ -65,7 +80,7 @@ type CallOutcome =
   | { readonly kind: 'unknown'; readonly reason: ForgeRulesetUnknownReason };
 
 /** Active rules: any required_status_checks rule with strict true wins. */
-export function parseRules(stdout: string): Fact {
+function parseRules(stdout: string): Fact {
   let root: unknown;
   try {
     root = JSON.parse(stdout);
@@ -91,7 +106,7 @@ export function parseRules(stdout: string): Fact {
 }
 
 /** Classic protection: 404 body must be exactly "Branch not protected". */
-export function parseProtection(gh: GhInvocationResult): Fact {
+function parseProtection(gh: GhInvocationResult): Fact {
   let root: unknown;
   try {
     root = JSON.parse(gh.stdout);

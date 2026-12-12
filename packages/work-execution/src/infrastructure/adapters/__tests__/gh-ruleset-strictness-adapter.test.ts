@@ -89,6 +89,9 @@ describe('GhForgeRulesetReadAdapter strictness', () => {
     expect(await value(fail({ message: 'x' }), NOT_PROTECTED)).toBe('unknown');
     expect(await value(new Error('boom'), NOT_PROTECTED)).toBe('unknown');
   });
+  it('rules unreadable plus classic strict is true', async () => {
+    expect(await value(fail({ message: 'x' }), ok({ url: 'u', required_status_checks: { strict: true } }))).toBe(true);
+  });
   it('rules malformed, non-array, empty stdout, oversize are unknown', async () => {
     expect(await value({ exitCode: 0, stdout: '{nope', stderr: '' }, NOT_PROTECTED)).toBe('unknown');
     expect(await value(ok({ message: 'x' }), NOT_PROTECTED)).toBe('unknown');
@@ -119,6 +122,7 @@ describe('GhForgeRulesetReadAdapter refusals and shape', () => {
     ['repo', { ...REQUEST, repository: { owner: 'a', repo: 'a/b' } }],
     ['branch dots', { ...REQUEST, baseBranch: 'a..b' }],
     ['branch dash', { ...REQUEST, baseBranch: '-x' }],
+    ['branch lone surrogate', { ...REQUEST, baseBranch: 'a\ud800b' }],
     ['branch space', { ...REQUEST, baseBranch: 'a b' }],
     ['not an object', null],
   ])('refuses invalid %s without calling gh', async (_n, req) => {
