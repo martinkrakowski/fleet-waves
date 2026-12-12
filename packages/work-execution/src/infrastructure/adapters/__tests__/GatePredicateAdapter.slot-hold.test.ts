@@ -313,8 +313,9 @@ describe('GatePredicateAdapter slot hold (GATESLOTHOLD)', () => {
     h.host.startThrowsFor.add('c100');
     const result = await h.adapter.evaluateGatePredicates(h.request());
     expect(result.outcome).toBe('pending');
-    expect(h.host.starts).toContain('c0');
-    expect(h.host.starts).not.toContain('c200');
+    expect(result.outcome === 'pending' && result.jobs.map((j) => j.jobRef)).toContain(ref('c100'));
+    expect(h.host.starts).toEqual(['c0', 'c100']);
+    expect(h.records.map((r) => r.jobRef)).toContain(ref('c100'));
   });
 
   it('a knownJobs entry c400 is ignored and the slot-wait still starts c0 then c100', async () => {
@@ -325,12 +326,15 @@ describe('GatePredicateAdapter slot hold (GATESLOTHOLD)', () => {
     expect(h.host.starts).toEqual(['c0', 'c100']);
   });
 
-  it('a knownJobs jobRef ending c0r1 is dropped and the attempt stays 0', async () => {
+  it('a knownJobs jobRef ending c0r1 is dropped and only the valid c0 record is read', async () => {
     const h = harness({ gateSlots: 1 });
-    slotWait(h, 'c0');
-    h.host.script('c100', { kind: 'running' });
-    await h.adapter.evaluateGatePredicates(h.request({ knownJobs: [seeded(h, 'c0r1')] }));
-    expect(h.host.starts).toEqual(['c0', 'c100']);
+    h.host.script('c0', { kind: 'running' });
+    h.host.script('c0r1', { kind: 'running' });
+    const result = await h.adapter.evaluateGatePredicates(h.request({ knownJobs: [seeded(h, 'c0'), seeded(h, 'c0r1')] }));
+    expect(result.outcome).toBe('pending');
+    expect(h.host.reads).toContain('c0');
+    expect(h.host.reads).not.toContain('c0r1');
+    expect(result.outcome === 'pending' && result.jobs.map((j) => j.jobRef)).toEqual([ref('c0')]);
   });
 
   it('a null knownJobs is ignored and the slot-wait still starts c0 then c100', async () => {
@@ -345,9 +349,13 @@ describe('GatePredicateAdapter slot hold (GATESLOTHOLD)', () => {
     const h = harness({ gateSlots: 1 });
     slotWait(h, 'c0');
     h.host.script('c100', { kind: 'running' });
-    const many = Array.from({ length: 65 }, (_, i) => seeded(h, 'c' + String(i + 1)));
-    await h.adapter.evaluateGatePredicates(h.request({ knownJobs: many }));
+    const filler = Array.from({ length: 64 }, (_, i) => seeded(h, 'c' + String(i + 1)));
+    const many = [...filler, seeded(h, 'c100')];
+    expect(many).toHaveLength(65);
+    const result = await h.adapter.evaluateGatePredicates(h.request({ knownJobs: many }));
+    expect(result.outcome).toBe('pending');
     expect(h.host.starts).toEqual(['c0', 'c100']);
+    expect(h.records.map((r) => r.jobRef)).toContain(ref('c100'));
   });
 
   it('a died job whose stderr ends with the gate-slot line is unknown with no cause and starts no c100', async () => {
