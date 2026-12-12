@@ -52,7 +52,7 @@ export interface TelemetryAttributeRule {
 }
 
 export const TELEMETRY_TAGS = ['conducted', 'hand-run', 'dry-run', 'shadow', 'tier-1', 'tier-2'] as const;
-export const TELEMETRY_SEAT_TOOLS = ['opencode', 'agy', 'review-cli', 'grok', 'claude'] as const;
+export const TELEMETRY_SEAT_TOOLS = ['opencode', 'agy', 'review-cli', 'grok', 'claude', 'api'] as const;
 /** The closed set of plan-billed seat tools a seat-call span may name; metered tools are never in it. */
 export const TELEMETRY_PLAN_SEAT_TOOLS = ['agy', 'grok', 'claude'] as const;
 /** How one seat call ended. */

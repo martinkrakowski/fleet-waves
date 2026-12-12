@@ -13,7 +13,7 @@
  * row.
  */
 
-import { billingOf, containsSecretShape, type IsProxy, type SeatBilling } from '@fleet/shared';
+import { billingOf, containsSecretShape, snapshotPlainData, type IsProxy, type SeatBilling } from '@fleet/shared';
 
 import type { AttemptRecord, AttemptUsageRecord, RunnerKind } from './execution-records.js';
 import { LANE_USAGE_LOG_COST_BASES, type LaneUsageLogCostBasis } from './lane-usage-log.js';
@@ -347,6 +347,146 @@ export function buildSpendLedgerRow(input: {
       costBasis: costBasisOf(billing, costUsd),
       recordedAtIso: input.nowIso,
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The spend row for one `api` review call: the review's own attempt and
+ * work-order ids, the seat and model it ran on, and the provider's token usage.
+ * The input is snapshotted ONCE through `snapshotPlainData`; no raw property is
+ * read afterwards. `seatRole` is `review`. The token counts are `null` when the
+ * provider did not report them, never `0`; a non-number count is `null`, while a
+ * negative count refuses the row. Cost is recorded only for `metered` billing
+ * (the runner kind rule of `billingOf`, so `api` is `unknown` and never priced).
+ * `null` for any invalid, hostile or refused input. Pure: never throws.
+ */
+export function buildReviewSpendLedgerRow(input: unknown, isProxy: IsProxy): SpendLedgerRow | null {
+  try {
+    const snapshot = snapshotPlainData(input, isProxy);
+    if (!snapshot.ok) {
+      return null;
+    }
+    const record = snapshot.value;
+    if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+      return null;
+    }
+    const fields = record as Record<string, unknown>;
+    const attemptId = fields.attemptId;
+    const workOrderId = fields.workOrderId;
+    const runId = fields.runId === undefined ? null : fields.runId;
+    const seatId = fields.seatId === undefined ? null : fields.seatId;
+    const model = fields.model;
+    const nowIso = fields.nowIso;
+    if (!isIdentifier(attemptId) || !isIdentifier(workOrderId) || !isOptionalIdentifier(runId)) {
+      return null;
+    }
+    if (!isOptionalIdentifier(seatId) || typeof model !== 'string' || !isTelemetryModelId(model)) {
+      return null;
+    }
+    if (!isCanonicalIso(nowIso)) {
+      return null;
+    }
+    const month = monthKeyOf(nowIso);
+    if (month === null) {
+      return null;
+    }
+    const tokensInput = reviewTokenCount(fields.tokensInput);
+    const tokensOutput = reviewTokenCount(fields.tokensOutput);
+    if (tokensInput === 'invalid' || tokensOutput === 'invalid') {
+      return null;
+    }
+    const billing = billingOf(fields.tool);
+    const costUsd = billing === 'metered' && isNonNegativeNumber(fields.costUsd) ? fields.costUsd : null;
+    return {
+      attemptId,
+      workOrderId,
+      runId,
+      seatId,
+      seatRole: 'review',
+      provider: providerOfModel(model),
+      model,
+      month,
+      tokensInput,
+      tokensOutput,
+      tokensReasoning: null,
+      tokensCacheRead: null,
+      tokensCacheWrite: null,
+      costUsd,
+      costBasis: costBasisOf(billing, costUsd),
+      recordedAtIso: nowIso,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** A review token count: a number kept, a non-number `null`, a negative or non-finite number `'invalid'`. */
+function reviewTokenCount(value: unknown): number | null | 'invalid' {
+  if (typeof value !== 'number') {
+    return null;
+  }
+  return isNonNegativeNumber(value) ? value : 'invalid';
+}
+
+/** The attempt id bound a review-scoped ledger row never exceeds: the ledger identifier's own bound. */
+export const REVIEW_SPEND_ATTEMPT_ID_MAX_LENGTH = 128;
+
+/** The nonce's and the per-call token's character budget inside the review attempt id. */
+const REVIEW_NONCE_MAX_LENGTH = 32;
+const REVIEW_CALL_TOKEN_MAX_LENGTH = 32;
+
+/** The base used when an attempt id cannot start a ledger identifier at all. */
+const REVIEW_ATTEMPT_ID_FALLBACK_BASE = 'review';
+
+/** Only these characters may survive into a ledger identifier; everything else is dropped. */
+const NON_IDENTIFIER_CHARACTERS = /[^A-Za-z0-9._:-]/g;
+
+/**
+ * The review-scoped ledger attempt id for one `api` review call. The ledger
+ * deduplicates rows by `attemptId`, so the id carries two guarantees:
+ *
+ * - It always keeps a `:review:` suffix, so it is never equal to the
+ *   implementer's attempt id: an attempt id at the 128-character identifier
+ *   bound is truncated from the HEAD to make room for the suffix, so
+ *   truncation can never erase the review scope and make the review's row
+ *   deduplicate into the implementer's row.
+ * - It is unique per call. The api transport's default nonce is derived from
+ *   the candidate head, so repeated reviews of the same attempt and head
+ *   repeat the nonce and would deduplicate; the caller passes a fresh
+ *   per-call token (new entropy per transport invocation) and every call's
+ *   id differs.
+ *
+ * The nonce and the token are reduced to the ledger identifier's character
+ * set and to their character budgets, so the result always passes the
+ * ledger's identifier rule. `null` when no usable call token remains — the
+ * token is the per-call guarantee, and an id without one must not be
+ * recorded. Pure: never throws.
+ */
+export function buildReviewSpendAttemptId(
+  attemptId: unknown,
+  nonce: unknown,
+  callToken: unknown,
+): string | null {
+  try {
+    if (typeof attemptId !== 'string' || typeof nonce !== 'string' || typeof callToken !== 'string') {
+      return null;
+    }
+    const safeNonce = nonce.replace(NON_IDENTIFIER_CHARACTERS, '').slice(0, REVIEW_NONCE_MAX_LENGTH);
+    const safeToken = callToken
+      .replace(NON_IDENTIFIER_CHARACTERS, '')
+      .slice(0, REVIEW_CALL_TOKEN_MAX_LENGTH);
+    if (safeToken === '') {
+      return null;
+    }
+    const tail = `:review:${safeNonce}:${safeToken}`;
+    const head = attemptId.slice(0, REVIEW_SPEND_ATTEMPT_ID_MAX_LENGTH - tail.length);
+    // A ledger identifier must start alphanumeric; an attempt id that is
+    // empty or begins otherwise cannot start one, so the row keeps a fixed
+    // review base and stays recordable and review-scoped.
+    const base = /^[A-Za-z0-9]/.test(head) ? head : REVIEW_ATTEMPT_ID_FALLBACK_BASE;
+    return `${base}${tail}`;
   } catch {
     return null;
   }

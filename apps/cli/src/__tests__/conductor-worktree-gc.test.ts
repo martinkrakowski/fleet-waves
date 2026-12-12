@@ -1619,9 +1619,10 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
     get?: ReturnType<typeof vi.fn>;
     attempt?: unknown;
     noAttemptPort?: boolean;
+    gateSweep?: ReturnType<typeof vi.fn>;
   }) {
     const record = opts.record === undefined ? vi.fn(async () => ({ outcome: 'raised' })) : opts.record;
-    const runtime = fakeRuntime({ reap: opts.reap }) as unknown as {
+    const runtime = fakeRuntime({ reap: opts.reap, gateSweep: opts.gateSweep }) as unknown as {
       conductor: Record<string, unknown>;
       coordination: Record<string, unknown>;
       execution?: unknown;
@@ -1862,7 +1863,7 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
 
   it('an invalid nowIso leaves both outcome arrays empty, raises nothing and writes nothing to refusedHistory', async () => {
     await withDir(async (dir) => {
-      seed(dir, { 'run-old': old(8) });
+      seed(dir, { 'run-old': old(8, 'dirty', 72 * 60 * 60 * 1000) });
       const before = stored(dir);
       const record = vi.fn(async () => ({ outcome: 'raised' }));
       const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }, { runId: 'run-new', reason: 'dirty' }]);
@@ -1875,6 +1876,39 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
       expect(await gate.claim(NOW_MS, false, 60_000, true)).toBeNull();
       await gate.run(NOW_MS, 60_000, async () => summary);
       expect(stored(dir)).toEqual(before);
+      expect(JSON.stringify(stored(dir))).toBe(JSON.stringify(before));
+    });
+  });
+
+  it('raises attention items only after the gate-jobs pass completes', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const order: string[] = [];
+      const gateSweep = vi.fn(async () => {
+        order.push('gate-jobs');
+        return swept();
+      });
+      const record = vi.fn(async () => {
+        order.push('raise-attention');
+        return { outcome: 'raised' };
+      });
+      const runtime = alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, gateSweep });
+      const gate = gateFor(dir);
+      expect(await gate.claim(NOW_MS, false, 60_000, true)).toBeNull();
+      const summary = await gate.run(NOW_MS, 60_000, (deadlineAtMs, hold) =>
+        sweepWorktrees({
+          runtime,
+          reaper: REAPER,
+          nowIso: NOW_G,
+          dryRun: false,
+          maxRemovals: 20,
+          deadlineAtMs,
+          hold,
+          refusedHistory: gate.currentRefusedHistory(),
+        }),
+      );
+      expect(order).toEqual(['gate-jobs', 'raise-attention']);
+      expect(summary?.alertedRefusals).toEqual([{ runId: 'run-old', reason: 'dirty' }]);
     });
   });
 
