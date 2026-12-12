@@ -323,8 +323,14 @@ async function takeOverDeadLock(
   let originalRaw: string;
   let mtimeMs: number;
   try {
-    originalRaw = await fs.readFile(lockPath, 'utf8');
-    mtimeMs = (await fs.stat(lockPath)).mtimeMs;
+    // Content and age come from one open descriptor, so both describe the same inode.
+    const handle = await fs.open(lockPath, 'r');
+    try {
+      originalRaw = await handle.readFile('utf8');
+      mtimeMs = (await handle.stat()).mtimeMs;
+    } finally {
+      await handle.close();
+    }
   } catch (error: unknown) {
     const code = (error as { code?: unknown } | null)?.code;
     return { taken: false, ...(code === 'ENOENT' ? {} : { refusal: { reason: 'unreadable-lock' } }) };
