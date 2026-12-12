@@ -286,3 +286,277 @@ export function parseWorktreeReleasedDetail(raw: unknown): WorktreeReleasedFact 
   };
   return factIsValid(fact) ? fact : null;
 }
+
+/** Why a parked run's released worktree could not be recreated for a resume or a fix round. */
+export type WorktreeRecreateRefusalReason =
+  | 'not-configured'
+  | 'record-malformed'
+  | 'store-unreadable'
+  | 'timeout'
+  | 'ref-missing'
+  | 'head-mismatch'
+  | 'patch-apply-failed'
+  | 'install-failed'
+  | 'recreate-failed'
+  | 'recreate-intent-unfinished';
+
+/** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
+export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';
+/** The highest numbered sibling a park or release patch may take (`<worktree>.<attempt>.<n>.park.patch`). */
+export const PARK_RELEASE_MAX_PATCH_SIBLINGS = 8;
+/** The most journal entries one read takes into account. */
+export const WORKTREE_RECREATE_MAX_ENTRIES = 4096;
+const JOURNAL_SNAPSHOT_MAX_NODES = 2_000_000;
+
+export type WorktreeRecreatePhase = 'intent' | 'completed';
+
+/** A parsed `worktree-recreate/v1` detail: the identity of the release fact it consumed, and its phase. */
+export interface WorktreeRecreateRecord {
+  readonly phase: WorktreeRecreatePhase;
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly worktreePath: string;
+  readonly headSha: string;
+  readonly releasedAtIso: string;
+}
+
+/**
+ * The `worktree-recreate/v1` detail of an intent or a completion for `fact`.
+ * `null` when the fact is invalid, so a recreate is never journalled against a
+ * malformed fact.
+ */
+export function formatWorktreeRecreateDetail(phase: WorktreeRecreatePhase, fact: WorktreeReleasedFact): string | null {
+  if (!factIsValid(fact)) {
+    return null;
+  }
+  const fields: readonly (readonly [string, string])[] = [
+    ['phase', phase],
+    ['runId', fact.runId],
+    ['attemptId', fact.attemptId],
+    ['worktreePath', fact.worktreePath],
+    ['headSha', fact.headSha],
+    ['releasedAt', fact.releasedAtIso],
+  ];
+  return WORKTREE_RECREATE_DETAIL_VERSION + ' ' + fields.map(([k, v]) => k + '=' + encodeURIComponent(v)).join(' ');
+}
+
+const RECREATE_KEYS = ['phase', 'runId', 'attemptId', 'worktreePath', 'headSha', 'releasedAt'] as const;
+
+/** A `worktree-recreate/v1` detail read back; anything else, or any invalid field, is `null`. */
+export function parseWorktreeRecreateDetail(raw: unknown): WorktreeRecreateRecord | null {
+  if (typeof raw !== 'string' || raw.length > 20_000) {
+    return null;
+  }
+  const parts = raw.split(' ');
+  if (parts.length !== RECREATE_KEYS.length + 1 || parts[0] !== WORKTREE_RECREATE_DETAIL_VERSION) {
+    return null;
+  }
+  const values: string[] = [];
+  for (let index = 0; index < RECREATE_KEYS.length; index += 1) {
+    const part = parts[index + 1] ?? '';
+    const prefix = RECREATE_KEYS[index] + '=';
+    if (!part.startsWith(prefix)) {
+      return null;
+    }
+    try {
+      values.push(decodeURIComponent(part.slice(prefix.length)));
+    } catch {
+      return null;
+    }
+  }
+  const [phase, runId, attemptId, worktreePath, headSha, releasedAtIso] = values as [
+    string, string, string, string, string, string,
+  ];
+  if (
+    (phase !== 'intent' && phase !== 'completed') ||
+    !SAFE_ID.test(runId) ||
+    !SAFE_ID.test(attemptId) ||
+    !safeText(worktreePath, 4096) ||
+    !worktreePath.startsWith('/') ||
+    !HEX_SHA.test(headSha) ||
+    !isZonedInstant(releasedAtIso)
+  ) {
+    return null;
+  }
+  return { phase, runId, attemptId, worktreePath, headSha, releasedAtIso };
+}
+
+/** Whether a recreate record names the release fact `fact` (its identity, not its branch or patch). */
+export function worktreeRecreateNamesFact(record: WorktreeRecreateRecord, fact: WorktreeReleasedFact): boolean {
+  return (
+    record.runId === fact.runId &&
+    record.attemptId === fact.attemptId &&
+    record.worktreePath === fact.worktreePath &&
+    record.headSha === fact.headSha &&
+    record.releasedAtIso === fact.releasedAtIso
+  );
+}
+
+export type LatestWorktreeReleasedFact =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'found'; readonly fact: WorktreeReleasedFact }
+  | { readonly kind: 'refused'; readonly reason: 'record-malformed' };
+
+type JournalDetail =
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'malformed' }
+  | { readonly kind: 'detail'; readonly detail: string };
+
+/**
+ * One journal entry's detail, for a collect entry with one of `statuses`. A
+ * non-record entry, or one whose `action` or `status` is not a string, is
+ * malformed; a different action or status, or a `detail` that is not a string
+ * (including `null`), is skipped.
+ */
+function collectDetailOf(entry: unknown, statuses: readonly string[]): JournalDetail {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    return { kind: 'malformed' };
+  }
+  const record = entry as Record<string, unknown>;
+  if (typeof record['action'] !== 'string' || typeof record['status'] !== 'string') {
+    return { kind: 'malformed' };
+  }
+  if (record['action'] !== 'collect' || !statuses.includes(record['status'])) {
+    return { kind: 'skip' };
+  }
+  const detail = record['detail'];
+  return typeof detail === 'string' ? { kind: 'detail', detail } : { kind: 'skip' };
+}
+
+/** The journal entries read ONCE through `snapshotPlainData`: a dense plain array of at most 4096 entries, or null. */
+export function snapshotWorktreeJournal(entries: unknown, isProxy: IsProxy): readonly unknown[] | null {
+  const snap = snapshotPlainData(entries, isProxy, {
+    maxArrayLength: WORKTREE_RECREATE_MAX_ENTRIES,
+    maxNodes: JOURNAL_SNAPSHOT_MAX_NODES,
+  });
+  return snap.ok && Array.isArray(snap.value) ? (snap.value as readonly unknown[]) : null;
+}
+
+/**
+ * The newest `worktree-released/v1` fact of `runId` (by `releasedAtIso`, a
+ * later entry winning a tie). Refused `record-malformed` for a non-array or
+ * unreadable entries list, a non-record entry, a non-string `action` or
+ * `status`, a non-string `runId`, or a corrupt `worktree-released/v1` detail.
+ * A fact that already has a `worktree-recreate/v1` intent (finished or not) is `none`. The
+ * recreate use case reads `latestWorktreeReleasedFactOf` instead, so it can tell an unfinished
+ * intent (a refusal) from no release at all.
+ */
+export function findLatestWorktreeReleasedFact(entries: unknown, runId: unknown, isProxy: IsProxy): LatestWorktreeReleasedFact {
+  const items = snapshotWorktreeJournal(entries, isProxy);
+  if (items === null) {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  const latest = latestWorktreeReleasedFactOf(items, runId);
+  if (latest.kind !== 'found') {
+    return latest;
+  }
+  const state = worktreeRecreateStateOfItems(items, latest.fact);
+  if (state === 'refused') {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  // A fact with a recreate intent (finished or not) is never offered again.
+  return state === 'none' ? latest : { kind: 'none' };
+}
+
+/** `findLatestWorktreeReleasedFact` over entries already read once as a plain array (no length cap here). */
+export function latestWorktreeReleasedFactOf(items: readonly unknown[], runId: unknown): LatestWorktreeReleasedFact {
+  const refused = { kind: 'refused', reason: 'record-malformed' } as const;
+  if (typeof runId !== 'string' || !SAFE_ID.test(runId)) {
+    return refused;
+  }
+  const released = WORKTREE_RELEASED_DETAIL_VERSION + ' ';
+  let latest: WorktreeReleasedFact | null = null;
+  for (const entry of items) {
+    const read = collectDetailOf(entry, ['completed']);
+    if (read.kind === 'malformed') {
+      return refused;
+    }
+    if (read.kind === 'skip' || !read.detail.startsWith(released)) {
+      continue;
+    }
+    const fact = parseWorktreeReleasedDetail(read.detail);
+    if (fact === null) {
+      return refused;
+    }
+    if (fact.runId === runId && (latest === null || Date.parse(fact.releasedAtIso) >= Date.parse(latest.releasedAtIso))) {
+      latest = fact;
+    }
+  }
+  return latest === null ? { kind: 'none' } : { kind: 'found', fact: latest };
+}
+
+export type WorktreeRecreateState = 'none' | 'intent' | 'completed' | 'refused';
+
+/** The identity of the release fact a recreate record names. */
+function recreateRecordKey(record: WorktreeRecreateRecord): string {
+  return [record.runId, record.attemptId, record.worktreePath, record.headSha, record.releasedAtIso].join('\u0000');
+}
+
+/**
+ * The `worktree-recreate/v1` records of `items` (already a plain array) for `runId`, or null when
+ * an entry is malformed or a recreate detail is corrupt.
+ */
+function recreateRecordsOf(items: readonly unknown[], runId: string): readonly WorktreeRecreateRecord[] | null {
+  const records: WorktreeRecreateRecord[] = [];
+  for (const entry of items) {
+    const read = collectDetailOf(entry, ['completed']);
+    if (read.kind === 'malformed') {
+      return null;
+    }
+    if (read.kind === 'skip' || !read.detail.startsWith(WORKTREE_RECREATE_DETAIL_VERSION + ' ')) {
+      continue;
+    }
+    const record = parseWorktreeRecreateDetail(read.detail);
+    if (record === null) {
+      return null;
+    }
+    if (record.runId === runId) {
+      records.push(record);
+    }
+  }
+  return records;
+}
+
+/**
+ * Whether `fact` has a recreate intent and/or completion among `items`. A completion means the fact
+ * was consumed; an intent without a completion means an earlier recreate started and did not
+ * finish. A corrupt `worktree-recreate/v1` detail is `refused`.
+ */
+export function worktreeRecreateStateOfItems(items: readonly unknown[], fact: WorktreeReleasedFact): WorktreeRecreateState {
+  const records = recreateRecordsOf(items, fact.runId);
+  if (records === null) {
+    return 'refused';
+  }
+  let intent = false;
+  for (const record of records) {
+    if (!worktreeRecreateNamesFact(record, fact)) {
+      continue;
+    }
+    if (record.phase === 'completed') {
+      return 'completed';
+    }
+    intent = true;
+  }
+  return intent ? 'intent' : 'none';
+}
+
+/**
+ * Whether ANY recreate intent of `runId` lacks a completion, whichever release fact it names: an
+ * earlier recreate that started and did not finish may have left saved edits that a newer release
+ * fact (possibly with no patch) would silently drop. `refused` for a corrupt recreate detail or a
+ * malformed entry.
+ */
+export function unfinishedWorktreeRecreateOf(items: readonly unknown[], runId: string): boolean | 'refused' {
+  const records = recreateRecordsOf(items, runId);
+  if (records === null) {
+    return 'refused';
+  }
+  const completed = new Set(records.filter((r) => r.phase === 'completed').map(recreateRecordKey));
+  return records.some((r) => r.phase === 'intent' && !completed.has(recreateRecordKey(r)));
+}
+
+/** `worktreeRecreateStateOfItems` over untrusted entries, read ONCE through `snapshotPlainData`. */
+export function worktreeRecreateStateOf(entries: unknown, fact: WorktreeReleasedFact, isProxy: IsProxy): WorktreeRecreateState {
+  const items = snapshotWorktreeJournal(entries, isProxy);
+  return items === null ? 'refused' : worktreeRecreateStateOfItems(items, fact);
+}
