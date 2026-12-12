@@ -197,13 +197,20 @@ describe('invalid and hostile input', () => {
     const trap = new Proxy([], { getPrototypeOf() { throw new Error('trap'); } });
     expect(refuse({ landing: trap, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
   });
-  it('refuses an over-cap list before reading any element', () => {
+  it('refuses an over-cap list as invalid input without reading any element', () => {
     let touched = false;
     const big = new Array(LAND_SHADOW_MAX_ITEMS + 1);
     Object.defineProperty(big, '0', { get: () => { touched = true; return 1; } });
-    expect(compareLandShadow({ landing: big, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'too-many-items' });
-    expect(compareLandShadow({ landing: new Array(2 ** 32 - 1), shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'too-many-items' });
+    expect(compareLandShadow({ landing: big, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(compareLandShadow({ landing: new Array(2 ** 32 - 1), shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
     expect(touched).toBe(false);
+  });
+  it('runs no get trap of a Proxy list: zero reads, refused', () => {
+    let reads = 0;
+    const proxy = new Proxy([landing(1, 1, 2, 'carry')], { get() { reads += 1; return undefined; } });
+    expect(compareLandShadow({ landing: proxy, shell: [], parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(compareLandShadow({ landing: [], shell: proxy, parseHealth: HEALTH })).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(reads).toBe(0);
   });
   it('polluting keys are invalid items', () => {
     const polluted = JSON.parse('{"__proto__":{"x":1},"pullRequest":1}') as unknown;

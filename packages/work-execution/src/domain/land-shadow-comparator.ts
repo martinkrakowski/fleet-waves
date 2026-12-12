@@ -60,7 +60,7 @@ export interface LandShadowInput {
 }
 
 export type LandShadowReport =
-  | { readonly ok: false; readonly reason: 'invalid-input' | 'too-many-items' }
+  | { readonly ok: false; readonly reason: 'invalid-input' }
   | {
       readonly ok: true;
       readonly pairs: number;
@@ -87,13 +87,8 @@ const LANDING_KEYS = ['pullRequest', 'oldHeadOid', 'newHeadOid', 'verdict', 'rea
 const SHELL_KEYS = ['pullRequest', 'oldHeadOid', 'newHeadOid', 'atIso', 'shellCarry'];
 const HEALTH_KEYS = ['unknownLines', 'secretShapedLines', 'anomalyCount'];
 
-class TooMany extends Error {}
-
-/** Items of a genuine dense array through the shared reader; refused when over the cap before any element is read. */
+/** Items of a genuine dense array, read by the shared reader with no property access before it. */
 function readList(value: unknown): readonly unknown[] | null {
-  if (Array.isArray(value) && value.length > LAND_SHADOW_MAX_ITEMS) {
-    throw new TooMany();
-  }
   const read = readBoundedDenseArray(value, LAND_SHADOW_MAX_ITEMS);
   return read === null ? null : read.array;
 }
@@ -210,8 +205,8 @@ export function compareLandShadow(input: unknown): LandShadowReport {
       return { ok: false, reason: 'invalid-input' };
     }
     return classify(landingList, shellList, health);
-  } catch (error) {
-    return { ok: false, reason: error instanceof TooMany ? 'too-many-items' : 'invalid-input' };
+  } catch {
+    return { ok: false, reason: 'invalid-input' };
   }
 }
 
@@ -345,7 +340,7 @@ function classify(
   }
   const spanDays = t.barPairs === 0 ? null : (t.maxAt - t.minAt) / DAY_MS;
   const enough = t.barPrs.size >= LAND_SHADOW_BAR_PULL_REQUESTS || (spanDays !== null && spanDays >= LAND_SHADOW_BAR_DAYS);
-  t.unsafeKeys.sort();
+  t.unsafeKeys.sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
   return {
     ok: true,
     pairs: t.pairs,
