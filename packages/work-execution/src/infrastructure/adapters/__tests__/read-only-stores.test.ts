@@ -8,7 +8,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { AttemptRepositoryAdapter } from '../AttemptRepositoryAdapter.adapter.js';
-import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 import {
   ReadOnlyStateStoreError,
@@ -221,4 +221,9 @@ describe('LaneRunRepositoryAdapter read-only lease operations', () => {
 
     expect(await snapshot(tempDir)).toEqual(before);
   });
+});
+
+// STATUSCOST1b: no retained run-journal parse outlives a test that writes the file directly.
+afterEach(() => {
+  resetRunJournalReadCache();
 });
