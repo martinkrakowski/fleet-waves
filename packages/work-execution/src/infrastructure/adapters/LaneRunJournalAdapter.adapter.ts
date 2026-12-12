@@ -36,6 +36,7 @@ import {
   readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
+  StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
   withFileLock,
   writeJsonAtomically,
@@ -71,6 +72,8 @@ export interface LaneRunJournalAdapterOptions {
    * filesystem whose identity fields are not trustworthy) reads and validates the file every call.
    */
   readonly readCache?: boolean;
+  /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 64 MiB. */
+  readonly maxFileBytes?: number;
   /** Test seam: the clock the racy-window rule compares file times against; defaults to `Date.now`. */
   readonly nowMs?: () => number;
 }
@@ -111,7 +114,7 @@ const OTHER_STORE_FILE_NAMES = [
  * Local filesystems only.
  */
 const READ_CACHE_MAX_ENTRIES = 4;
-const READ_CACHE_MAX_FILE_BYTES = 64 * 1024 * 1024;
+const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 let readCacheMaxTotalBytes = 96 * 1024 * 1024;
 const READ_CACHE_RACY_WINDOW_MS = 100;
 
@@ -186,6 +189,24 @@ function freezeEntries(
     Object.freeze(record);
   }
   return Object.freeze([...records]);
+}
+
+/** Reads from offset 0 up to `limit` bytes; null when the file holds more than `limit`. */
+async function readUpTo(handle: Awaited<ReturnType<typeof fs.open>>, limit: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const chunk = Buffer.alloc(Math.min(1024 * 1024, limit + 1 - total));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+    if (bytesRead === 0) {
+      return Buffer.concat(chunks, total);
+    }
+    total += bytesRead;
+    if (total > limit) {
+      return null;
+    }
+    chunks.push(chunk.subarray(0, bytesRead));
+  }
 }
 
 /** A configured file name may not escape the state directory it belongs to. */
@@ -493,6 +514,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       return this.readEntriesFromDisk(target);
     }
     const key = path.resolve(target);
+    const maxFileBytes = this.options?.maxFileBytes ?? READ_CACHE_DEFAULT_MAX_FILE_BYTES;
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
@@ -501,7 +523,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     try {
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile() || stat.size > BigInt(READ_CACHE_MAX_FILE_BYTES)) {
+      if (!stat.isFile() || stat.size > BigInt(maxFileBytes)) {
         return await this.readEntriesFromDisk(target);
       }
       const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
@@ -520,9 +542,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const newestMs = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
       const trusted = newestMs <= clockMs && clockMs - newestMs >= READ_CACHE_RACY_WINDOW_MS;
       const probe: ReadProbe = { bytes: 0, grew: false };
-      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), probe }).then((records) => {
+      const promise = this.readEntriesFromDisk(target, handle, { expectedSize: Number(stat.size), maxBytes: maxFileBytes, probe }).then((records) => {
         // A writer that grew the file after the stat: the identity no longer describes these bytes.
-        if (!trusted || probe.grew || probe.bytes > READ_CACHE_MAX_FILE_BYTES) {
+        if (!trusted || probe.grew || probe.bytes > maxFileBytes) {
           return records;
         }
         const entries = freezeEntries(records);
@@ -557,7 +579,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   private async readEntriesFromDisk(
     target: string,
     handle?: Awaited<ReturnType<typeof fs.open>>,
-    bound?: { readonly expectedSize: number; readonly probe: ReadProbe },
+    bound?: { readonly expectedSize: number; readonly maxBytes: number; readonly probe: ReadProbe },
   ): Promise<LaneRunJournalEntryRecord[]> {
     const finishRead = noteStateRead('run-journal');
     try {
@@ -580,7 +602,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
           }
           if (filled > bound.expectedSize) {
             bound.probe.grew = true;
-            buffer = await handle.readFile();
+            // The file grew after the stat: read it again, but never past the per-file bound.
+            const regrown = await readUpTo(handle, bound.maxBytes);
+            if (regrown === null) {
+              throw new StateFileUnreadableReadOnlyError(
+                target,
+                'the file grew past the read bound while it was being read',
+              );
+            }
+            buffer = regrown;
           } else {
             buffer = head.subarray(0, filled);
           }
