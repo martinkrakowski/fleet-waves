@@ -6,6 +6,7 @@ import type { JsonObject } from '@fleet/hostd-protocol';
 import { createAuditLog, createFileAuditSink } from './audit-log.js';
 import { loadConfig } from './config.js';
 import { createGateListHandler, createGatePollHandler } from './handlers/gate-read.js';
+import { createGateStartHandler } from './handlers/gate-start.js';
 import { createHostProbeHandler } from './handlers/host-probe.js';
 import { createWorktreeInspectHandler } from './handlers/worktree-inspect.js';
 import { runSession, type VerbHandler, type VerbHandlerOutcome } from './session.js';
@@ -73,6 +74,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     ['worktree.inspect', createWorktreeInspectHandler({ config })],
     ['gate.poll', createGatePollHandler({ config })],
     ['gate.list', createGateListHandler({ config })],
+    ['gate.start', createGateStartHandler({ config })],
   ]);
   return runSession({
     transport: createStdioTransport({ input: process.stdin, output: process.stdout }),
