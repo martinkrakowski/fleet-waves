@@ -108,4 +108,20 @@ describe('gate.start', () => {
     bad({ mac: '' });
     bad({ mac: 'x'.repeat(65) });
   });
+
+  it('a worktree path with dot segments, a doubled slash or a control character is refused', () => {
+    const bad = (worktree: string) => refused(decodeGateStartArgs({ ...args(), worktree }), 'invalid-field');
+    for (const worktree of ['/a//b', '//a', '/.', '/..', '/a/..', '/a/./b', '/a/../b', '/a/.', '/a\n', '/a\u007f', '/a\u0000', `/${'a'.repeat(1024)}`]) {
+      bad(worktree);
+    }
+    for (const worktree of ['/a/.hidden', '/a/..b', '/a/b.c', `/${'a'.repeat(1023)}`]) {
+      expect(decodeGateStartArgs({ ...args(), worktree })).toEqual({ ok: true, value: { ...args(), worktree } });
+    }
+  });
+
+  it('a request carrying an argv field is refused', () => {
+    for (const key of ['argv', 'env', 'shell', 'cwd', 'cmd']) {
+      refused(decodeGateStartArgs({ ...args(), [key]: ['sh'] }), 'unknown-key');
+    }
+  });
 });
