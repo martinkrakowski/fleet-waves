@@ -10,7 +10,8 @@
 
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 
 export const RESTRICTED_MAX_BYTES = 262_144;
 export const RESTRICTED_MAX_ENTRIES = 1024;
@@ -25,15 +26,16 @@ const fail = (reason: string): RestrictedPathsRead => ({ ok: false, reason });
 /** One entry as a normalised literal root, or null when unusable (same rule as the domain matcher, stricter on spelling). */
 function normaliseEntry(entry: string): string | null {
   if (entry.length === 0 || entry.length > RESTRICTED_MAX_ENTRY_CHARS) return null;
+  // No whitespace anywhere, no C0/C1 controls, no line or paragraph separator, no backslash, no glob character.
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f\\]/.test(entry) || /^\s|\s$/.test(entry) || entry.startsWith('/') || /[*?[]/.test(entry)) return null;
+  if (/[\s\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/.test(entry) || entry.startsWith('/') || /[*?[]/.test(entry)) return null;
   const parts = entry.split('/').filter((part) => part !== '');
   if (parts.length === 0 || parts.some((part) => part === '.' || part === '..')) return null;
   return parts.join('/');
 }
 
 function parseList(text: string): RestrictedPathsRead {
-  if (text.startsWith('﻿')) return fail('restricted-entry-invalid');
+  if (text.startsWith('\uFEFF')) return fail('restricted-entry-invalid');
   const lines = text.split('\n').filter((line) => line !== '' && !line.startsWith('#'));
   if (lines.length > RESTRICTED_MAX_ENTRIES) return fail('restricted-too-many');
   const roots = new Set<string>();
@@ -48,7 +50,13 @@ function parseList(text: string): RestrictedPathsRead {
 /** One bounded, link-refusing read of the file; every failure is a fixed code. */
 export async function readRestrictedPathsFile(file: string | undefined): Promise<RestrictedPathsRead> {
   if (file === undefined || file === '') return fail('restricted-file-unset');
-  if (!isAbsolute(file) || file.includes('\0')) return fail('restricted-file-invalid');
+  if (!isAbsolute(file) || file.includes('\0') || file.endsWith('/')) return fail('restricted-file-invalid');
+  try {
+    // No link on any path component: the canonical path must equal the written one.
+    if (realpathSync(file) !== resolve(file)) return fail('restricted-not-regular');
+  } catch {
+    return fail('restricted-io-error');
+  }
   let handle;
   try {
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

@@ -43,8 +43,14 @@ describe('restricted paths file reader', () => {
     ['trailing space', 'a/b \n'],
     ['leading space', ' a/b\n'],
     ['whitespace-only line', '   \na/b\n'],
+    ['inner space', 'security/ keys\n'],
+    ['inner tab', 'security/\tkeys\n'],
+    ['no-break space', 'security/\u00a0keys\n'],
+    ['C1 control', 'security/\u0085keys\n'],
+    ['line separator', 'security/\u2028keys\n'],
+    ['paragraph separator', 'security/\u2029keys\n'],
     ['CRLF', 'a/b\r\nc/d\r\n'],
-    ['BOM-prefixed first line', '﻿a/b\n'],
+    ['BOM-prefixed first line', '\uFEFFa/b\n'],
     ['backslash', 'a\\b\n'],
     ['dot segment', './a\n'],
     ['dot-dot segment', 'a/../b\n'],
@@ -76,6 +82,12 @@ describe('restricted paths file reader', () => {
     expect(await reasonOf(join(dir, 'link.txt'))).toBe('restricted-not-regular');
     mkdirSync(join(dir, 'sub'));
     expect(await reasonOf(join(dir, 'sub'))).toBe('restricted-not-regular');
+    // A real file under a symlinked parent is refused, as is a trailing slash.
+    const real = tempDir();
+    writeFileSync(join(real, 'list.txt'), 'a/b\n');
+    symlinkSync(real, join(dir, 'parent-link'));
+    expect(await reasonOf(join(dir, 'parent-link', 'list.txt'))).toBe('restricted-not-regular');
+    expect(await reasonOf(`${join(real, 'list.txt')}/`)).toBe('restricted-file-invalid');
     execFileSync('mkfifo', [join(dir, 'fifo')]);
     expect(await reasonOf(join(dir, 'fifo'))).toBe('restricted-not-regular');
     expect(await reasonOf(fileWith(Buffer.alloc(RESTRICTED_MAX_BYTES + 1, 0x61)))).toBe('restricted-too-large');
@@ -113,7 +125,8 @@ describe('restricted paths through the command', () => {
   const RECEIPT = { outcome: 'found', headLinePresent: true, receiptDigest: null, receiptKind: null, receiptModelFamily: null };
   const CARRY = (paths: string[]) => ({ outcome: 'found', reviewedHeadOid: HEAD, carry: 'reviewed-head', reviewedPaths: paths });
 
-  const run = async (file: string | undefined, paths: string[], repositories = 1) => {
+  const putSpy = vi.fn();
+  const run = async (file: string | undefined, paths: string[], repositories = 1, flag: '--dry-run' | '--shadow' = '--dry-run') => {
     const policyReads = vi.fn(async () => ({
       outcome: 'known', policyRevision: 'r', daemon: {},
       repositories: Array.from({ length: repositories }, (_, index) => ({ owner: 'example', repo: index === 0 ? 'example' : `other${index}` })),
@@ -127,11 +140,11 @@ describe('restricted paths through the command', () => {
     const err: string[] = [];
     const io: CliIo = { stdout: (text) => void out.push(text), stderr: (text) => void err.push(text) };
     const options: ConductorCliOptions = { now: () => NOW, stateDir: tempDir() };
-    const code = await landCommand(ARGS, io, runtime, options, {
+    const code = await landCommand([...ARGS.slice(0, -1), flag], io, runtime, options, {
       meta: { read: async () => ({ outcome: 'found', meta: META }) },
       receipt: { read: async () => RECEIPT as never },
       carry: { read: async () => CARRY(paths) as never },
-      repository: { read: async () => ({ status: 'missing' as const }), put: vi.fn() } as never,
+      repository: { read: async () => ({ status: 'missing' as const }), put: putSpy } as never,
       env: file === undefined ? {} : { FLEET_LAND_RESTRICTED_PATHS_FILE: file },
     });
     return { code, text: out.join(''), err: err.join(''), policyReads };
@@ -148,6 +161,31 @@ describe('restricted paths through the command', () => {
     const result = await run(join(tempDir(), 'missing.txt'), ['src/a.ts']);
     expect(result.code).toBe(1);
     expect(JSON.parse(result.text)).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
+  });
+
+  it('a shadow adoption with an invalid entry refuses, writes nothing and prints no entry text', async () => {
+    const policy = { outcome: 'known', policyRevision: 'r', daemon: {}, repositories: [{ owner: 'example', repo: 'example', landAdoption: 'shadow' }] };
+    const file = fileWith('secret/ root\n');
+    const out: string[] = [];
+    const err: string[] = [];
+    const io: CliIo = { stdout: (text) => void out.push(text), stderr: (text) => void err.push(text) };
+    const runtime = {
+      installation: { forge: { mode: 'github', owner: 'example', repo: 'example' } },
+      daemon: { mergePolicy: { readMergePolicy: async () => policy }, killallTrainPause: { read: async () => ({ status: 'clear' }) } },
+      conductor: { halt: { read: async () => ({ state: 'clear', record: null }) } },
+    } as unknown as FleetCliRuntime;
+    putSpy.mockClear();
+    const code = await landCommand([...ARGS.slice(0, -1), '--shadow'], io, runtime, { now: () => NOW, stateDir: tempDir() }, {
+      meta: { read: async () => ({ outcome: 'found', meta: META }) },
+      receipt: { read: async () => RECEIPT as never },
+      carry: { read: async () => CARRY(['src/a.ts']) as never },
+      repository: { read: async () => ({ status: 'missing' as const }), put: putSpy } as never,
+      env: { FLEET_LAND_RESTRICTED_PATHS_FILE: file },
+    });
+    expect(code).toBe(1);
+    expect(JSON.parse(out.join(''))).toEqual({ outcome: 'refused', reason: 'invalid-input', wrote: false });
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(out.join('') + err.join('')).not.toMatch(/secret|root/);
   });
 
   it('a valid list that touches nothing lets the adoption through; a touched root refuses', async () => {

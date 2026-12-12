@@ -1,10 +1,9 @@
 /**
- * Stub bindings of the landing fact ports. The meta and receipt-head ports have
- * real read-only bindings (GhLandPullRequestMetaRead, conductor-land-receipt.ts);
- * the carry port and the restricted-path reader still have no source on main, so
- * they answer `unavailable` or reject, which the use case maps to an unknown
- * fact and a refusal. The unavailable constants stay exported as test doubles.
- * Nothing here reads or writes anything.
+ * Unavailable and unbound fact-port constants, kept as test doubles. The
+ * production bindings are real read-only readers (GhLandPullRequestMetaReadAdapter,
+ * conductor-land-receipt.ts, conductor-land-carry.ts, conductor-land-restricted.ts);
+ * an unavailable or rejecting port is mapped by the use case to an unknown fact
+ * and a refusal. Nothing here reads or writes anything.
  */
 
 import type {
@@ -28,9 +27,9 @@ export const unavailableLandCarry: LandCarryVerdictPort = {
 };
 
 /**
- * No restricted-path reader exists on main and this slice defines no path or
- * key for one: the binding rejects, which the use case reads as `invalid-input`.
- * It never answers an empty list.
+ * A restricted-path reader that always rejects, which the use case reads as
+ * `invalid-input`. It never answers an empty list. Test double only: the
+ * production reader is conductor-land-restricted.ts.
  */
 export const unboundRestrictedPaths = async (): Promise<readonly string[]> => {
   throw new Error('restricted-paths-unbound');
