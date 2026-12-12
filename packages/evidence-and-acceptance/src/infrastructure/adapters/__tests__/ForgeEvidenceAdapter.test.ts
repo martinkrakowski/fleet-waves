@@ -505,6 +505,13 @@ describe('ForgeEvidenceAdapter', () => {
       expect(absent.ciState).toBe('unknown');
     });
 
+    it('lets a blocking failure answer fail even when another check carries an unrecognised bucket', async () => {
+      const status = await read(namedChecks([['build', 'fail'], ['test', 'pass'], ['sonar', 'nonsense']]), REQUIRED);
+      expect(status.ciState).toBe('fail');
+      const unnamed = await read(namedChecks([['build', 'pass'], ['test', 'nonsense']]), REQUIRED);
+      expect(unnamed.ciState).toBe('unknown');
+    });
+
     it('lists a prototype-named failing check as non-required without touching any prototype', async () => {
       const status = await read(namedChecks([['build', 'pass'], ['test', 'pass'], ['__proto__', 'fail']]), REQUIRED);
       expect(status.ciState).toBe('pass');

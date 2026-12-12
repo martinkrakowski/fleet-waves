@@ -10,7 +10,17 @@ import type {
   ReadForgeCheckStatusRequest,
 } from '../../ports/out/ForgeEvidencePort.out-port.js';
 import { UNREADABLE_REQUIRED_CONTEXTS } from '../../ports/out/ForgeEvidencePort.out-port.js';
+import type { ReadOwnData } from '../../ports/in/InspectHeadCiStatePort.in-port.js';
 import { InspectHeadCiStateUseCase } from '../InspectHeadCiStateUseCase.use-case.js';
+
+/** A descriptor-based own-data reader, as the infrastructure supplies in production. */
+const readOwnDataProperty: ReadOwnData = (source, key) => {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined) {
+    return { kind: 'absent' };
+  }
+  return 'value' in descriptor ? { kind: 'data', value: descriptor.value } : { kind: 'accessor' };
+};
 
 const HEAD = '1'.repeat(40);
 const OTHER_HEAD = '2'.repeat(40);
@@ -200,6 +210,24 @@ describe('InspectHeadCiStateUseCase', () => {
     const result = await useCase.inspectHeadCiState(request);
     expect(result.state).toBe('failed');
     expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.requiredContexts).toBe(UNREADABLE_REQUIRED_CONTEXTS);
+  });
+
+  it('refuses an own requiredContexts accessor, even one that would answer a valid list, without running it', async () => {
+    const fake = new FakeForgeEvidencePort(statusFor('fail'));
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake, readOwnData: readOwnDataProperty });
+    let ran = 0;
+    const request = { candidateHeadSha: HEAD } as { candidateHeadSha: string; requiredContexts?: readonly string[] };
+    Object.defineProperty(request, 'requiredContexts', {
+      enumerable: true,
+      get() {
+        ran += 1;
+        return ['build'];
+      },
+    });
+    const result = await useCase.inspectHeadCiState(request);
+    expect(result.state).toBe('failed');
+    expect(ran).toBe(0);
     expect(fake.calls[0]?.requiredContexts).toBe(UNREADABLE_REQUIRED_CONTEXTS);
   });
 

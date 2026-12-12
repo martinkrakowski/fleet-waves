@@ -11,6 +11,15 @@ export type HeadCiReason = (typeof HEAD_CI_REASONS)[number];
 export const HEAD_REQUIRED_CONTEXTS_STATUSES = ['known', 'absent', 'empty', 'malformed', 'unreadable'] as const;
 export type HeadRequiredContextsStatus = (typeof HEAD_REQUIRED_CONTEXTS_STATUSES)[number];
 
+/** One own property read for what it is: a data value, nothing there, or an accessor (never run). */
+export type OwnDataRead =
+  | { readonly kind: 'data'; readonly value: unknown }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'accessor' };
+
+/** Reads one own property of `source` without running a getter or a Proxy trap. */
+export type ReadOwnData = (source: object, key: string) => OwnDataRead;
+
 export interface InspectHeadCiStateRequest {
   /** 40 lowercase hex. */
   readonly candidateHeadSha: string;

@@ -19,10 +19,16 @@ import type {
   InspectHeadCiStatePort,
   InspectHeadCiStateRequest,
   InspectHeadCiStateResult,
+  ReadOwnData,
 } from '../ports/in/InspectHeadCiStatePort.in-port.js';
 
 export interface InspectHeadCiStateDependencies {
   readonly forgeEvidence?: ForgeEvidencePort;
+  /**
+   * Reads an own property of a request or answer without running a getter or a Proxy trap, and says when
+   * it is an accessor. Absent, a plain guarded read is used and a throwing getter reads as unreadable.
+   */
+  readonly readOwnData?: ReadOwnData;
 }
 
 const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -41,14 +47,14 @@ function unknownResult(candidateHeadSha: string, reason: HeadCiReason): InspectH
   return { candidateHeadSha, state: 'unknown', reason };
 }
 
-function mapReadStatus(status: ForgeCheckStatus): InspectHeadCiStateResult {
+function mapReadStatus(status: ForgeCheckStatus, readOwnData: ReadOwnData | undefined): InspectHeadCiStateResult {
   const mapped = STATE_BY_CI.get(status.ciState);
   if (mapped === undefined) {
     // `unknown`, `not-applicable` and anything unrecognised are not a pass.
     return unknownResult(status.candidateHeadSha, UNREADABLE_REASON);
   }
-  const nonRequired = readNonRequiredFailingChecks(status);
-  const contextsStatus = readContextsStatus(status);
+  const nonRequired = readNonRequiredFailingChecks(status, readOwnData);
+  const contextsStatus = readContextsStatus(status, readOwnData);
   return {
     candidateHeadSha: status.candidateHeadSha,
     state: mapped,
@@ -58,33 +64,45 @@ function mapReadStatus(status: ForgeCheckStatus): InspectHeadCiStateResult {
   };
 }
 
-/** One property read that never throws: a throwing getter or trap reads as absent. */
-function safeRead(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
+type SafeRead =
+  | { readonly kind: 'data'; readonly value: unknown }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'accessor' };
+
+/** One property read that never throws: a throwing getter or trap reads as an accessor, a missing key as absent. */
+function safeRead(source: object, key: string, readOwnData: ReadOwnData | undefined): SafeRead {
   try {
-    if (!Object.prototype.hasOwnProperty.call(source, key)) {
-      return { present: false };
+    if (readOwnData !== undefined) {
+      return readOwnData(source, key);
     }
-    return { present: true, value: (source as Record<string, unknown>)[key] };
+    if (!Object.prototype.hasOwnProperty.call(source, key)) {
+      return { kind: 'absent' };
+    }
+    return { kind: 'data', value: (source as Record<string, unknown>)[key] };
   } catch {
-    return { present: false };
+    return { kind: 'accessor' };
   }
 }
 
-/** A dense array of non-empty strings; anything else (a hole, a throwing element, a non-array) is omitted. */
-function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string[] | undefined {
-  const field = safeRead(status, 'nonRequiredFailingChecks');
-  if (!field.present || !Array.isArray(field.value)) {
+function dataValue(read: SafeRead): unknown {
+  return read.kind === 'data' ? read.value : undefined;
+}
+
+/** A dense array of non-empty strings; anything else (a hole, an accessor, a non-array) is omitted. */
+function readNonRequiredFailingChecks(status: ForgeCheckStatus, readOwnData: ReadOwnData | undefined): readonly string[] | undefined {
+  const field = dataValue(safeRead(status, 'nonRequiredFailingChecks', readOwnData));
+  if (!Array.isArray(field)) {
     return undefined;
   }
   const names: string[] = [];
   try {
-    const length = field.value.length;
+    const length = field.length;
     for (let index = 0; index < length; index += 1) {
-      const entry = safeRead(field.value, String(index));
-      if (!entry.present || typeof entry.value !== 'string' || entry.value === '') {
+      const entry = dataValue(safeRead(field, String(index), readOwnData));
+      if (typeof entry !== 'string' || entry === '') {
         return undefined;
       }
-      names.push(entry.value);
+      names.push(entry);
     }
   } catch {
     return undefined;
@@ -92,26 +110,27 @@ function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string
   return names.length === 0 ? undefined : names;
 }
 
-function readContextsStatus(status: ForgeCheckStatus): ForgeCheckStatus['requiredContextsStatus'] {
-  const field = safeRead(status, 'requiredContextsStatus');
-  return field.present && REQUIRED_CONTEXTS_STATUSES.some((known) => known === field.value)
-    ? (field.value as ForgeCheckStatus['requiredContextsStatus'])
+function readContextsStatus(status: ForgeCheckStatus, readOwnData: ReadOwnData | undefined): ForgeCheckStatus['requiredContextsStatus'] {
+  const value = dataValue(safeRead(status, 'requiredContextsStatus', readOwnData));
+  return REQUIRED_CONTEXTS_STATUSES.some((known) => known === value)
+    ? (value as ForgeCheckStatus['requiredContextsStatus'])
     : undefined;
 }
 
 /**
- * The request's `requiredContexts` when it is an own property. A read that throws is forwarded as the
- * shared unreadable marker, which the adapter reports as `unreadable` so every failing check blocks.
+ * The request's `requiredContexts`: forwarded when it is an own data property. An accessor (or a read that
+ * throws) is forwarded as the shared unreadable marker, which the adapter reports as `unreadable` so every
+ * failing check blocks; the getter is never accepted as a value.
  */
-function readRequiredContexts(request: object): { readonly forward: boolean; readonly value?: unknown } {
-  if (!Object.prototype.hasOwnProperty.call(request, 'requiredContexts')) {
+function readRequiredContexts(
+  request: object,
+  readOwnData: ReadOwnData | undefined,
+): { readonly forward: boolean; readonly value?: unknown } {
+  const read = safeRead(request, 'requiredContexts', readOwnData);
+  if (read.kind === 'absent') {
     return { forward: false };
   }
-  try {
-    return { forward: true, value: (request as Record<string, unknown>).requiredContexts };
-  } catch {
-    return { forward: true, value: UNREADABLE_REQUIRED_CONTEXTS };
-  }
+  return { forward: true, value: read.kind === 'data' ? read.value : UNREADABLE_REQUIRED_CONTEXTS };
 }
 
 export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
@@ -122,8 +141,8 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
     let contexts: { readonly forward: boolean; readonly value?: unknown } = { forward: false };
     try {
       candidateHeadSha =
-        request === null || typeof request !== 'object' ? undefined : safeRead(request, 'candidateHeadSha').value;
-      contexts = request === null || typeof request !== 'object' ? contexts : readRequiredContexts(request);
+        request === null || typeof request !== 'object' ? undefined : dataValue(safeRead(request, 'candidateHeadSha', this.deps?.readOwnData));
+      contexts = request === null || typeof request !== 'object' ? contexts : readRequiredContexts(request, this.deps?.readOwnData);
     } catch {
       candidateHeadSha = undefined;
     }
@@ -159,6 +178,6 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
     if (status.observedHeadSha !== candidateHeadSha) {
       return unknownResult(candidateHeadSha, HEAD_MOVED_REASON);
     }
-    return mapReadStatus(status);
+    return mapReadStatus(status, this.deps?.readOwnData);
   }
 }
