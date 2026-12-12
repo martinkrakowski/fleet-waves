@@ -33,7 +33,12 @@ function openPull(number: number, headSha: string, state = 'open'): unknown {
 }
 
 function checksResponse(buckets: readonly string[], exitCode = 0): GhCommandResult {
-  return { exitCode, stdout: JSON.stringify(buckets.map((bucket) => ({ bucket }))) };
+  return { exitCode, stdout: JSON.stringify(buckets.map((bucket, index) => ({ name: `check-${index}`, bucket }))) };
+}
+
+/** Named checks, as `gh pr checks --json name,bucket` answers them. */
+function namedChecks(entries: readonly (readonly [string, string])[], exitCode = 0): GhCommandResult {
+  return { exitCode, stdout: JSON.stringify(entries.map(([name, bucket]) => ({ name, bucket }))) };
 }
 
 function threadsResponse(totalCount: number, unresolvedCount: number): GhCommandResult {
@@ -106,10 +111,11 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: 2,
       observedHeadSha: HEAD,
+      requiredContextsStatus: 'absent',
     });
     expect(calls).toEqual([
       ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
-      ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'bucket'],
+      ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'name,bucket'],
       ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
       [
         'api',
@@ -332,10 +338,11 @@ describe('ForgeEvidenceAdapter', () => {
       ciState: 'pass',
       unresolvedThreadCount: 0,
       observedHeadSha: OTHER_HEAD,
+      requiredContextsStatus: 'absent',
     });
     expect(calls).toEqual([
       ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
-      ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'bucket'],
+      ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'name,bucket'],
       ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
       [
         'api',
@@ -369,5 +376,139 @@ describe('ForgeEvidenceAdapter', () => {
     // The initial lookup plus exactly one extra head read.
     const pullLookups = calls.filter((args) => args[0] === 'api' && !args.includes('graphql'));
     expect(pullLookups.length).toBe(2);
+  });
+
+  describe('required contexts', () => {
+    const REQUIRED = ['build', 'test'] as const;
+    const read = async (checks: GhCommandResult, requiredContexts?: unknown) => {
+      const { adapter } = adapterWith({ checks, threads: threadsResponse(0, 0) });
+      return await adapter.readForgeCheckStatus({
+        candidateHeadSha: HEAD,
+        ...(requiredContexts === undefined ? {} : { requiredContexts }),
+      } as never);
+    };
+
+    it('treats all failing checks as blocking when requiredContexts is omitted', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['sonar', 'fail']]));
+      expect(status.ciState).toBe('fail');
+      expect(status.requiredContextsStatus).toBe('absent');
+      expect(status.nonRequiredFailingChecks).toBeUndefined();
+    });
+
+    it('fails closed when requiredContexts is empty', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['sonar', 'fail']]), []);
+      expect(status.ciState).toBe('fail');
+      expect(status.requiredContextsStatus).toBe('empty');
+    });
+
+    it('fails closed when requiredContexts is null, non-array, sparse, oversized, or contains invalid entries', async () => {
+      const failing = namedChecks([['build', 'pass'], ['sonar', 'fail']]);
+      const sparse = new Array<string>(2);
+      sparse[0] = 'build';
+      const cases: readonly unknown[] = [
+        null,
+        7,
+        'build',
+        { length: 1, 0: 'build' },
+        { length: 1_000_000 },
+        sparse,
+        Array.from({ length: 17 }, (_, i) => `c${i}`),
+        ['build', 5],
+        ['build', '  '],
+        ['build', 'build'],
+        [' build'],
+        ['x'.repeat(65)],
+        ['__proto__', 5],
+      ];
+      for (const bad of cases) {
+        const status = await read(failing, bad);
+        expect(status.ciState, JSON.stringify(bad)).toBe('fail');
+        expect(status.requiredContextsStatus, JSON.stringify(bad)).toBe('malformed');
+      }
+    });
+
+    it('fails closed without running getters or Proxy traps on hostile requiredContexts', async () => {
+      let ran = false;
+      const getter = ['build'];
+      Object.defineProperty(getter, '0', {
+        get() {
+          ran = true;
+          return 'build';
+        },
+      });
+      const trapped = new Proxy(['build'], {
+        get() {
+          ran = true;
+          throw new Error('trap');
+        },
+        getOwnPropertyDescriptor() {
+          ran = true;
+          throw new Error('trap');
+        },
+      });
+      for (const hostile of [getter, trapped]) {
+        const status = await read(namedChecks([['build', 'pass'], ['sonar', 'fail']]), hostile);
+        expect(status.ciState).toBe('fail');
+        expect(['malformed', 'unreadable']).toContain(status.requiredContextsStatus);
+      }
+      expect(ran).toBe(false);
+    });
+
+    it('passes and reports nonRequiredFailingChecks when only non-required checks fail', async () => {
+      const status = await read(
+        namedChecks([['build', 'pass'], ['test', 'skipping'], ['sonar', 'fail'], ['sonar', 'cancel'], ['lint', 'cancel']]),
+        REQUIRED,
+      );
+      expect(status.ciState).toBe('pass');
+      expect(status.requiredContextsStatus).toBe('known');
+      expect(status.nonRequiredFailingChecks).toEqual(['sonar', 'lint']);
+    });
+
+    it('fails and still reports nonRequiredFailingChecks when a required check fails', async () => {
+      const status = await read(namedChecks([['build', 'fail'], ['test', 'pass'], ['sonar', 'fail']]), REQUIRED);
+      expect(status.ciState).toBe('fail');
+      expect(status.nonRequiredFailingChecks).toEqual(['sonar']);
+      expect(status.requiredContextsStatus).toBe('known');
+    });
+
+    it('returns unknown when a required check is missing from the check list', async () => {
+      const status = await read(namedChecks([['build', 'pass'], ['sonar', 'fail']]), REQUIRED);
+      expect(status.ciState).toBe('unknown');
+    });
+
+    it('reports pending when a required check is pending and no required check failed', async () => {
+      const status = await read(namedChecks([['build', 'pending'], ['test', 'pass'], ['sonar', 'fail']], 8), REQUIRED);
+      expect(status.ciState).toBe('pending');
+    });
+
+    it('fails closed when a failing check entry has no valid name', async () => {
+      const unnamed: GhCommandResult = {
+        exitCode: 0,
+        stdout: JSON.stringify([{ name: 'build', bucket: 'pass' }, { name: 'test', bucket: 'pass' }, { bucket: 'fail' }, { name: '  ', bucket: 'cancel' }]),
+      };
+      const status = await read(unnamed, REQUIRED);
+      expect(status.ciState).toBe('fail');
+    });
+
+    it('does not let a non-required unrecognised bucket or a prototype-named check change a required pass', async () => {
+      const status = await read(
+        namedChecks([['build', 'pass'], ['test', 'pass'], ['sonar', 'nonsense'], ['__proto__', 'fail']]),
+        REQUIRED,
+      );
+      expect(status.ciState).toBe('pass');
+      expect(status.nonRequiredFailingChecks).toEqual(['__proto__']);
+    });
+
+    it('returns unknown CI when gh pr checks exits 0 with empty stdout', async () => {
+      const status = await read({ exitCode: 0, stdout: '' }, REQUIRED);
+      expect(status.ciState).toBe('unknown');
+    });
+
+    it('returns unknown CI when gh pr checks stdout is not JSON or not an array', async () => {
+      for (const stdout of ['not json', '{"a":1}', 'null']) {
+        const status = await read({ exitCode: 0, stdout }, REQUIRED);
+        expect(status.ciState, stdout).toBe('unknown');
+      }
+    });
   });
 });

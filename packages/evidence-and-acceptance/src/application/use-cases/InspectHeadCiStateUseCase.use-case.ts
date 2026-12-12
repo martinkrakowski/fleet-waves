@@ -6,7 +6,12 @@
  * checks or a not-applicable result all read as `unknown`.
  */
 
-import type { ForgeEvidencePort, ForgeCheckStatus } from '../ports/out/ForgeEvidencePort.out-port.js';
+import {
+  REQUIRED_CONTEXTS_STATUSES,
+  type ForgeEvidencePort,
+  type ForgeCheckStatus,
+  type ReadForgeCheckStatusRequest,
+} from '../ports/out/ForgeEvidencePort.out-port.js';
 import type {
   HeadCiReason,
   HeadCiState,
@@ -41,25 +46,105 @@ function mapReadStatus(status: ForgeCheckStatus): InspectHeadCiStateResult {
     // `unknown`, `not-applicable` and anything unrecognised are not a pass.
     return unknownResult(status.candidateHeadSha, UNREADABLE_REASON);
   }
-  return { candidateHeadSha: status.candidateHeadSha, state: mapped, reason: READ_REASON };
+  const nonRequired = readNonRequiredFailingChecks(status);
+  const contextsStatus = readContextsStatus(status);
+  return {
+    candidateHeadSha: status.candidateHeadSha,
+    state: mapped,
+    reason: READ_REASON,
+    ...(nonRequired === undefined ? {} : { nonRequiredFailingChecks: nonRequired }),
+    ...(contextsStatus === undefined ? {} : { requiredContextsStatus: contextsStatus }),
+  };
 }
+
+function ownValue(source: object, key: string): { readonly present: boolean; readonly value?: unknown } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined || !('value' in descriptor)) {
+      return { present: false };
+    }
+    return { present: true, value: descriptor.value };
+  } catch {
+    return { present: false };
+  }
+}
+
+/** A dense array of non-empty strings, read through own data descriptors; anything else is omitted. */
+function readNonRequiredFailingChecks(status: ForgeCheckStatus): readonly string[] | undefined {
+  const field = ownValue(status, 'nonRequiredFailingChecks');
+  if (!field.present || !Array.isArray(field.value)) {
+    return undefined;
+  }
+  const names: string[] = [];
+  try {
+    const length = field.value.length;
+    for (let index = 0; index < length; index += 1) {
+      const entry = ownValue(field.value, String(index));
+      if (!entry.present || typeof entry.value !== 'string' || entry.value === '') {
+        return undefined;
+      }
+      names.push(entry.value);
+    }
+  } catch {
+    return undefined;
+  }
+  return names.length === 0 ? undefined : names;
+}
+
+function readContextsStatus(status: ForgeCheckStatus): ForgeCheckStatus['requiredContextsStatus'] {
+  const field = ownValue(status, 'requiredContextsStatus');
+  return field.present && REQUIRED_CONTEXTS_STATUSES.some((known) => known === field.value)
+    ? (field.value as ForgeCheckStatus['requiredContextsStatus'])
+    : undefined;
+}
+
+/**
+ * The request's `requiredContexts` when present as an own data property. A throwing getter is
+ * `unreadable` (forwarded as a marker the adapter treats as unreadable, so every failing check blocks).
+ */
+function readRequiredContexts(request: object): { readonly forward: boolean; readonly value?: unknown } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(request, 'requiredContexts');
+    if (descriptor === undefined) {
+      return { forward: false };
+    }
+    return 'value' in descriptor ? { forward: true, value: descriptor.value } : { forward: true, value: UNREADABLE_CONTEXTS };
+  } catch {
+    return { forward: true, value: UNREADABLE_CONTEXTS };
+  }
+}
+
+/** Never a valid list: a Proxy-free sentinel object the adapter refuses as `malformed`. */
+const UNREADABLE_CONTEXTS: unknown = Object.freeze({ unreadable: true });
 
 export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
   constructor(private readonly deps?: InspectHeadCiStateDependencies) {}
 
   async inspectHeadCiState(request: InspectHeadCiStateRequest): Promise<InspectHeadCiStateResult> {
-    if (typeof request?.candidateHeadSha !== 'string' || !HEAD_SHA_PATTERN.test(request.candidateHeadSha)) {
-      const echoed = typeof request?.candidateHeadSha === 'string' ? request.candidateHeadSha : '';
-      return unknownResult(echoed, 'invalid-head');
+    let candidateHeadSha: unknown;
+    let contexts: { readonly forward: boolean; readonly value?: unknown } = { forward: false };
+    try {
+      candidateHeadSha =
+        request === null || typeof request !== 'object' ? undefined : ownValue(request, 'candidateHeadSha').value;
+      contexts = request === null || typeof request !== 'object' ? contexts : readRequiredContexts(request);
+    } catch {
+      candidateHeadSha = undefined;
     }
-    const candidateHeadSha = request.candidateHeadSha;
+    if (typeof candidateHeadSha !== 'string' || !HEAD_SHA_PATTERN.test(candidateHeadSha)) {
+      return unknownResult(typeof candidateHeadSha === 'string' ? candidateHeadSha : '', 'invalid-head');
+    }
     const forgeEvidence = this.deps?.forgeEvidence;
     if (forgeEvidence === undefined) {
       return unknownResult(candidateHeadSha, 'not-configured');
     }
     let status: ForgeCheckStatus;
     try {
-      status = await forgeEvidence.readForgeCheckStatus({ candidateHeadSha });
+      const forgeRequest = (
+        contexts.forward
+          ? { candidateHeadSha, requiredContexts: contexts.value }
+          : { candidateHeadSha }
+      ) as ReadForgeCheckStatusRequest;
+      status = await forgeEvidence.readForgeCheckStatus(forgeRequest);
     } catch {
       return unknownResult(candidateHeadSha, UNREADABLE_REASON);
     }

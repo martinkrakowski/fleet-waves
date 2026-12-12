@@ -136,4 +136,80 @@ describe('InspectHeadCiStateUseCase', () => {
       reason: 'unreadable',
     });
   });
+
+  it('forwards requiredContexts only when the request carries the own property', async () => {
+    const fake = new FakeForgeEvidencePort(statusFor('pass'));
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+    await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, requiredContexts: ['build'] });
+    await useCase.inspectHeadCiState({ candidateHeadSha: HEAD });
+    expect(fake.calls).toEqual([{ candidateHeadSha: HEAD, requiredContexts: ['build'] }, { candidateHeadSha: HEAD }]);
+  });
+
+  it('propagates nonRequiredFailingChecks and requiredContextsStatus on passed and failed', async () => {
+    for (const [ciState, expected] of [['pass', 'passed'], ['fail', 'failed']] as const) {
+      const fake = new FakeForgeEvidencePort({
+        ...statusFor(ciState),
+        nonRequiredFailingChecks: ['sonar'],
+        requiredContextsStatus: 'known',
+      });
+      const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+      expect(await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, requiredContexts: ['build'] })).toEqual({
+        candidateHeadSha: HEAD,
+        state: expected,
+        reason: 'read',
+        nonRequiredFailingChecks: ['sonar'],
+        requiredContextsStatus: 'known',
+      });
+    }
+  });
+
+  it('keeps a fail-closed requiredContextsStatus of empty, malformed or unreadable on the result', async () => {
+    for (const requiredContextsStatus of ['empty', 'malformed', 'unreadable'] as const) {
+      const fake = new FakeForgeEvidencePort({ ...statusFor('fail'), requiredContextsStatus });
+      const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+      const result = await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, requiredContexts: [] });
+      expect(result.state).toBe('failed');
+      expect(result.requiredContextsStatus).toBe(requiredContextsStatus);
+    }
+  });
+
+  it('omits malformed nonRequiredFailingChecks and unrecognised statuses from the result', async () => {
+    const bad = { ...statusFor('pass'), nonRequiredFailingChecks: ['ok', 5], requiredContextsStatus: 'bogus' } as unknown as ForgeCheckStatus;
+    const sparse = { ...statusFor('pass'), nonRequiredFailingChecks: new Array<string>(2) } as ForgeCheckStatus;
+    for (const answer of [bad, sparse]) {
+      const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: new FakeForgeEvidencePort(answer) });
+      expect(await useCase.inspectHeadCiState({ candidateHeadSha: HEAD })).toEqual({
+        candidateHeadSha: HEAD,
+        state: 'passed',
+        reason: 'read',
+      });
+    }
+  });
+
+  it('forwards an unreadable marker, not a thrown error, when request.requiredContexts getter throws', async () => {
+    const fake = new FakeForgeEvidencePort(statusFor('fail'));
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake });
+    const request = { candidateHeadSha: HEAD } as { candidateHeadSha: string; requiredContexts?: readonly string[] };
+    Object.defineProperty(request, 'requiredContexts', {
+      enumerable: true,
+      get() {
+        throw new Error('hostile');
+      },
+    });
+    const result = await useCase.inspectHeadCiState(request);
+    expect(result.state).toBe('failed');
+    expect(fake.calls).toHaveLength(1);
+    expect(Array.isArray(fake.calls[0]?.requiredContexts)).toBe(false);
+  });
+
+  it('answers invalid-head without throwing when candidateHeadSha is a throwing getter', async () => {
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: new FakeForgeEvidencePort(statusFor('pass')) });
+    const request = {} as { candidateHeadSha: string };
+    Object.defineProperty(request, 'candidateHeadSha', {
+      get() {
+        throw new Error('hostile');
+      },
+    });
+    expect(await useCase.inspectHeadCiState(request)).toEqual({ candidateHeadSha: '', state: 'unknown', reason: 'invalid-head' });
+  });
 });

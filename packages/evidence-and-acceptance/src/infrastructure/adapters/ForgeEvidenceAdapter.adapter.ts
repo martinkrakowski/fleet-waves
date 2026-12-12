@@ -8,11 +8,14 @@
  * a zero.
  */
 
+import { types } from 'node:util';
+
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
 import type {
   ForgeCheckStatus,
   ForgeEvidencePort,
   ReadForgeCheckStatusRequest,
+  RequiredContextsStatus,
 } from '../../application/ports/out/ForgeEvidencePort.out-port.js';
 
 export interface GhCommandResult {
@@ -45,17 +48,89 @@ function parseJson(raw: string): unknown {
   }
 }
 
-/**
- * `gh pr checks --json bucket` buckets to the evidence enum; an empty check
- * list is `unknown` because no checks is not a pass.
- */
-function ciStateFromBuckets(parsed: unknown): EvidenceResultValue {
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    return 'unknown';
+const MAX_REQUIRED_CONTEXTS = 16;
+const MAX_CONTEXT_LENGTH = 64;
+const MAX_NON_REQUIRED_REPORTED = 64;
+
+type RequiredContexts =
+  | { readonly status: 'known'; readonly contexts: ReadonlySet<string> }
+  | { readonly status: Exclude<RequiredContextsStatus, 'known'>; readonly contexts: null };
+
+function dataValue(source: object, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined || !('value' in descriptor)) {
+    return { ok: false };
   }
+  return { ok: true, value: descriptor.value };
+}
+
+/** Mirrors the merge policy's reader: empty or malformed is refused, never "nothing required". */
+function validateRequiredContexts(raw: unknown): RequiredContexts {
+  if (raw === undefined) {
+    return { status: 'absent', contexts: null };
+  }
+  try {
+    if (!Array.isArray(raw) || types.isProxy(raw)) {
+      return { status: 'malformed', contexts: null };
+    }
+    const length = raw.length;
+    if (length === 0) {
+      return { status: 'empty', contexts: null };
+    }
+    if (length > MAX_REQUIRED_CONTEXTS) {
+      return { status: 'malformed', contexts: null };
+    }
+    const names = new Set<string>();
+    for (let index = 0; index < length; index += 1) {
+      const entry = dataValue(raw, String(index));
+      if (!entry.ok || typeof entry.value !== 'string') {
+        return { status: 'malformed', contexts: null };
+      }
+      const name = entry.value;
+      if (name.trim() === '' || name.trim() !== name || name.length > MAX_CONTEXT_LENGTH || names.has(name)) {
+        return { status: 'malformed', contexts: null };
+      }
+      names.add(name);
+    }
+    return { status: 'known', contexts: names };
+  } catch {
+    return { status: 'unreadable', contexts: null };
+  }
+}
+
+interface CiClassification {
+  readonly ciState: EvidenceResultValue;
+  readonly nonRequiredFailingChecks?: readonly string[];
+  readonly requiredContextsStatus?: RequiredContextsStatus;
+}
+
+/**
+ * `gh pr checks --json name,bucket` buckets to the evidence enum; an empty
+ * check list is `unknown` because no checks is not a pass. Unless the required
+ * names are `known`, every failing check blocks (fail closed).
+ */
+function ciStateFromBuckets(parsed: unknown, required: RequiredContexts): CiClassification {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { ciState: 'unknown' };
+  }
+  const requiredSet = required.contexts;
+  const observed = new Set<string>();
+  const nonRequired: string[] = [];
   let pending = false;
+  let failed = false;
+  let unknown = false;
   for (const entry of parsed) {
-    const bucket = (entry as { bucket?: unknown }).bucket;
+    if (entry === null || typeof entry !== 'object' || types.isProxy(entry)) {
+      unknown = true;
+      continue;
+    }
+    const bucket = dataValue(entry, 'bucket').value;
+    const rawName = dataValue(entry, 'name').value;
+    const name = typeof rawName === 'string' && rawName.trim() !== '' ? rawName : null;
+    const blocking = requiredSet === null || name === null || requiredSet.has(name);
+    if (name !== null) {
+      observed.add(name);
+    }
     if (bucket === 'pass' || bucket === 'skipping') {
       continue;
     }
@@ -63,10 +138,42 @@ function ciStateFromBuckets(parsed: unknown): EvidenceResultValue {
       pending = true;
       continue;
     }
-    // 'fail', 'cancel' and anything unrecognised never count as a pass.
-    return bucket === 'fail' || bucket === 'cancel' ? 'fail' : 'unknown';
+    if (bucket === 'fail' || bucket === 'cancel') {
+      if (blocking) {
+        failed = true;
+      } else if (
+        name !== null &&
+        !nonRequired.includes(name) &&
+        nonRequired.length < MAX_NON_REQUIRED_REPORTED
+      ) {
+        nonRequired.push(name.slice(0, MAX_CONTEXT_LENGTH));
+      }
+      continue;
+    }
+    // An unrecognised bucket never counts as a pass; an unrecognised one on a non-required check is ignored.
+    if (blocking) {
+      unknown = true;
+    }
   }
-  return pending ? 'pending' : 'pass';
+  const extra = {
+    ...(nonRequired.length === 0 ? {} : { nonRequiredFailingChecks: Object.freeze([...nonRequired]) }),
+    requiredContextsStatus: required.status,
+  };
+  if (failed) {
+    return { ciState: 'fail', ...extra };
+  }
+  if (unknown) {
+    return { ciState: 'unknown', ...extra };
+  }
+  if (requiredSet !== null) {
+    for (const name of requiredSet) {
+      if (!observed.has(name)) {
+        // A required check missing from the list is never a pass.
+        return { ciState: 'unknown', ...extra };
+      }
+    }
+  }
+  return { ciState: pending ? 'pending' : 'pass', ...extra };
 }
 
 /**
@@ -145,6 +252,12 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
    */
   async readForgeCheckStatus(request: ReadForgeCheckStatusRequest): Promise<ForgeCheckStatus> {
     const candidateHeadSha = request.candidateHeadSha;
+    let requiredContexts: RequiredContexts;
+    try {
+      requiredContexts = validateRequiredContexts(dataValue(request, 'requiredContexts').value);
+    } catch {
+      requiredContexts = { status: 'unreadable', contexts: null };
+    }
     const unreadable = (): ForgeCheckStatus => ({
       candidateHeadSha,
       ciState: 'unknown',
@@ -201,12 +314,13 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
         '-R',
         `${owner}/${repo}`,
         '--json',
-        'bucket',
+        'name,bucket',
       ]);
-      const ciState: EvidenceResultValue =
+      const classified: CiClassification =
         checks.exitCode === 0 || checks.exitCode === 8
-          ? ciStateFromBuckets(parseJson(checks.stdout))
-          : 'unknown';
+          ? ciStateFromBuckets(parseJson(checks.stdout), requiredContexts)
+          : { ciState: 'unknown' };
+      const { ciState } = classified;
 
       // Step B': re-read the PR's head with the same lookup used to find it.
       // A head that moved between this read and the checks read is observed as
@@ -237,7 +351,18 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       const unresolvedThreadCount =
         threads.exitCode === 0 ? unresolvedThreadCountFrom(parseJson(threads.stdout)) : null;
 
-      return { candidateHeadSha, ciState, unresolvedThreadCount, observedHeadSha };
+      return {
+        candidateHeadSha,
+        ciState,
+        unresolvedThreadCount,
+        observedHeadSha,
+        ...(classified.nonRequiredFailingChecks === undefined
+          ? {}
+          : { nonRequiredFailingChecks: classified.nonRequiredFailingChecks }),
+        ...(classified.requiredContextsStatus === undefined
+          ? {}
+          : { requiredContextsStatus: classified.requiredContextsStatus }),
+      };
     } catch {
       // A rejecting transport is an unreadable forge, never a thrown error.
       return unreadable();
