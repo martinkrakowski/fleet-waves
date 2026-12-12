@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -294,6 +294,35 @@ describe('premergeCarryCommand against throwaway git repositories', () => {
     expect(run.json).toEqual({ carry: false, reason: 'first-parent-not-reviewed-head' });
   });
 
+  it('leaves the git directory objects unchanged for a carry and for a refusal', async () => {
+    // A fresh repository: no earlier test has already written the merge trees.
+    const fresh = buildFixture();
+    try {
+    const snapshot = (): string[] => {
+      const out: string[] = [];
+      const walk = (dir: string): void => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory()) walk(join(dir, entry.name));
+          else out.push(join(dir, entry.name));
+        }
+      };
+      walk(join(fresh.gitDir, 'objects'));
+      return out.sort();
+    };
+    const before = snapshot();
+    expect(before.length).toBeGreaterThan(0);
+    const carried = await runCarry(makeRuntime({ headSha: fresh.heads.n1 as string }).runtime, ['--pr', '7', '--reviewed-head', fresh.heads.reviewed as string, '--git-dir', fresh.gitDir]);
+    expect(carried.code).toBe(0);
+    expect(snapshot()).toEqual(before);
+    const refused = await runCarry(makeRuntime({ headSha: fresh.heads.n1 as string }).runtime, ['--pr', '7', '--reviewed-head', fresh.heads.push as string, '--git-dir', fresh.gitDir]);
+    // The automatic merge tree of the pushed head and main is new, so git has a tree to write.
+    expect(refused.json).toEqual({ carry: false, reason: 'first-parent-not-reviewed-head' });
+    expect(snapshot()).toEqual(before);
+  } finally {
+      rmSync(fresh.dir, { recursive: true, force: true });
+    }
+  });
+
   it('routes premerge carry through conductorCommand', async () => {
     const { runtime } = makeRuntime({ headSha: fixture.heads.n1 as string });
     const io = captureIo();
@@ -371,6 +400,11 @@ describe('premergeCarryCommand with scripted ports', () => {
       { headSha: SHA('b'), ci: undefined },
       { headSha: SHA('b'), omitCi: true },
     ];
+    const throwingCi = makeRuntime({ headSha: SHA('b') }).runtime;
+    (throwingCi.conductor.ciState as { readHeadCiState: unknown }).readHeadCiState = async () => { throw new Error('boom'); };
+    const thrown = await runCarry(throwingCi, SEAM_ARGS, seams(async () => cleanEvidence()));
+    expect(thrown.json).toEqual({ carry: false, reason: 'ci-not-ready' });
+    expect(thrown.code).toBe(1);
     for (const answers of notReady) {
       const run = await runCarry(makeRuntime(answers).runtime, SEAM_ARGS, seams(async () => cleanEvidence()));
       expect(run.json).toEqual({ carry: false, reason: 'ci-not-ready' });

@@ -12,15 +12,18 @@
  * Commits are read from a git directory (`--git-dir`, default the conductor
  * mirror `<stateDir>/mirrors/<digest>.git`). The command never fetches: the
  * caller fetches the PR head and the base branch first. It changes no ref, no
- * journal, no store and no worktree; the one object written by git is the
- * unreferenced clean-merge tree that `git merge-tree --write-tree` computes.
+ * journal, no store and no worktree. The clean-merge tree that `git merge-tree
+ * --write-tree` computes is written into a throwaway object store (the git
+ * directory's objects are an alternate), removed afterwards.
  *
  * Output is exactly one JSON document, `{ carry, reason }`, with a typed
  * reason code and no free text. Exit `0` carry, `1` refused or unknown, `2`
  * usage. Unknown evidence is never a carry.
  */
 
-import { resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { types } from 'node:util';
 
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
@@ -164,10 +167,15 @@ export interface PremergeCarryDeps {
 
 type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
 
-async function runGit(gitDir: string, args: readonly string[]): Promise<GitResult | null> {
+async function runGit(
+  gitDir: string,
+  args: readonly string[],
+  env?: Readonly<Record<string, string>>,
+): Promise<GitResult | null> {
   try {
     const outcome = await new LocalExecutor().run(['git', `--git-dir=${gitDir}`, ...args], {
       cwd: gitDir,
+      ...(env !== undefined ? { env } : {}),
       timeoutMs: GIT_TIMEOUT_MS,
       maxBufferBytes: MAX_GIT_OUTPUT_BYTES,
     });
@@ -221,6 +229,36 @@ async function isAncestor(gitDir: string, ancestor: string, ref: string): Promis
   return outcome.exitCode === 0 ? true : outcome.exitCode === 1 ? false : null;
 }
 
+/**
+ * The clean automatic merge tree of two commits, or '' when unknown. Git
+ * writes the tree objects into a throwaway object store that borrows the git
+ * directory's objects as an alternate, so the target is never written.
+ */
+async function automaticMergeTree(gitDir: string, first: string, second: string): Promise<string> {
+  let scratch: string | null = null;
+  try {
+    const path = await runGit(gitDir, ['rev-parse', '--git-path', 'objects']);
+    const relative = path !== null && path.clean && path.exitCode === 0 ? path.stdout.trim() : '';
+    if (relative === '') {
+      return '';
+    }
+    scratch = await mkdtemp(join(tmpdir(), 'carry-objects-'));
+    const merged = await runGit(gitDir, ['merge-tree', '--write-tree', first, second], {
+      PATH: process.env.PATH ?? '',
+      HOME: scratch,
+      GIT_OBJECT_DIRECTORY: scratch,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: resolve(gitDir, relative),
+    });
+    return merged !== null && merged.clean && merged.exitCode === 0 ? (merged.stdout.split('\n')[0] ?? '').trim() : '';
+  } catch {
+    return '';
+  } finally {
+    if (scratch !== null) {
+      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 /** The default evidence read: read-only git argv against one git directory; every failure is a `null` field. */
 async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
   const { gitDir, reviewedHeadSha, newHeadSha, baseBranch } = request;
@@ -233,8 +271,7 @@ async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknow
   if (second === null) {
     return { ...base, secondParentOnBase: null, mainRangeBaseSha: null, automaticMergeTreeSha: null };
   }
-  const merged = await runGit(gitDir, ['merge-tree', '--write-tree', reviewedHeadSha, second]);
-  const mergedLine = merged !== null && merged.clean && merged.exitCode === 0 ? (merged.stdout.split('\n')[0] ?? '').trim() : '';
+  const mergedLine = await automaticMergeTree(gitDir, reviewedHeadSha, second);
   return {
     ...base,
     secondParentOnBase: await isAncestor(gitDir, second, baseRef),
