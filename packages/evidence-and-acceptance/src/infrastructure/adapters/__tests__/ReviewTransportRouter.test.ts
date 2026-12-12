@@ -1257,13 +1257,19 @@ describe('ReviewTransportRouter', () => {
     });
 
     it('a brief-verify review goes straight to opencode with no api call and no fallback stamp', async () => {
-      const { router, spawns, generated } = harness(passes);
-      const result = await router({ ...OPTED_REQUEST, kind: 'brief-verify' } as RunIndependentReviewRequest).catch(
-        (error: unknown) => error,
-      );
+      const { router, spawns, generated } = harness(passes, {
+        locate: async () => ({ ...location(), baseCommit: OPTED_REQUEST.candidateHeadSha }),
+      });
+      const result = await router({
+        ...OPTED_REQUEST,
+        kind: 'brief-verify',
+        briefText: 'A brief.',
+      } as RunIndependentReviewRequest);
       expect(generated).toHaveLength(0);
-      expect(spawns.length + (result instanceof Error ? 1 : 0)).toBeGreaterThan(0);
-      expect(result).not.toHaveProperty('fallbackFrom');
+      expect(spawns.length).toBeGreaterThan(0);
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+      expect('fallbackCode' in result).toBe(false);
     });
 
     it('a reviewApiModel that is empty or over the length cap refuses the seat', async () => {
