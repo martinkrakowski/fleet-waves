@@ -1,40 +1,74 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
-import { hostname } from 'node:os';
+import { hostname, uptime } from 'node:os';
 import * as path from 'node:path';
 
 import type { DaemonEventLineRead } from '../../domain/daemon-events.js';
+
+// --- file lock: copy-parity section begins (kept identical across the four file-store copies) ---
+/** Why a lock was not taken, or why a takeover happened. */
+export type FileLockRefusalReason =
+  | 'live-holder'
+  | 'other-host'
+  | 'no-boot-identity'
+  | 'unattributed-legacy'
+  | 'empty-lock'
+  | 'malformed-lock'
+  | 'unreadable-lock'
+  | 'stale-takeover-guard';
+
+/** The facts of one takeover of a gone holder's lock. */
+export interface LockTakeoverInfo {
+  readonly lockPath: string;
+  readonly deadPid: number;
+  readonly lockAgeMs: number;
+  readonly reason: 'dead-pid' | 'earlier-boot';
+  readonly format: 'json' | 'legacy-host';
+}
 
 export interface FileLockOptions {
   /** Maximum wait time in milliseconds before timing out. Defaults to 10000ms. */
   readonly timeoutMs?: number;
   /** Stale lock threshold in milliseconds (unused, retained for compatibility). */
   readonly staleThresholdMs?: number;
-  /** Called after the lock of a gone holder has been removed. A throw is ignored. */
-  readonly onTakeover?: (info: { readonly deadPid: number; readonly lockAgeMs: number }) => void;
+  /**
+   * Called after the lock of a gone holder has been removed. A throw is ignored. When absent, the
+   * takeover is appended as one JSON line to `<lockPath>.takeovers.jsonl` instead.
+   */
+  readonly onTakeover?: (info: LockTakeoverInfo) => void;
   /** Probe override: whether a process with this pid exists on this host. */
   readonly isPidAlive?: (pid: number) => boolean;
-  /** Probe override: the boot id. `null` or `''` disables takeover. */
+  /** Probe override: the boot id. `null` or `''` disables takeover of new-format locks. */
   readonly readBootId?: () => Promise<string | null> | string | null;
   /** Probe override: the host tag recorded in, and matched against, lock files. */
   readonly hostTag?: string;
+  /** Probe override: this host's boot time in epoch milliseconds. */
+  readonly bootStartMs?: number;
 }
 
 export class FileLockTimeoutError extends Error {
   readonly lockPath: string;
   readonly holderPid?: number | string;
   readonly ageMs?: number;
+  readonly reason?: FileLockRefusalReason;
 
-  constructor(lockPath: string, holderPid?: number | string, ageMs?: number) {
+  constructor(
+    lockPath: string,
+    holderPid?: number | string,
+    ageMs?: number,
+    reason?: FileLockRefusalReason,
+  ) {
     const pidStr = holderPid !== undefined ? `${holderPid}` : 'unknown';
     const ageStr = ageMs !== undefined ? `${ageMs}ms` : 'unknown';
+    const reasonStr = reason !== undefined ? ` [${reason}]` : '';
     super(
-      `File lock timeout on ${lockPath}: held by pid ${pidStr} (age ${ageStr}). Remove the lock only after confirming that pid is gone.`,
+      `File lock timeout on ${lockPath}${reasonStr}: held by pid ${pidStr} (age ${ageStr}). Remove the lock only after confirming that pid is gone.`,
     );
     this.name = 'FileLockTimeoutError';
     this.lockPath = lockPath;
     this.holderPid = holderPid;
     this.ageMs = ageMs;
+    this.reason = reason;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -132,40 +166,166 @@ function parseLockRecord(raw: string): LockRecord | null {
   return { pid, host, bootId, ...(typeof time === 'number' ? { time } : {}) };
 }
 
+/** The older token `<pid>-<16 hex>-<epoch ms>[-<host tag>]`; the host part is absent in the oldest. */
+function parseLegacyToken(
+  raw: string,
+): { pid: number; time: number; host: string | undefined } | null {
+  const match = /^(\d{1,10})-[0-9a-f]{16}-(\d{10,15})(?:-([A-Za-z0-9._]{1,64}))?$/.exec(raw.trim());
+  if (match === null) return null;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  return { pid, time: Number(match[2]), host: match[3] };
+}
+
 interface TakeoverContext {
   readonly hostTag: string;
-  readonly bootId: string;
+  readonly bootId: string | null;
+  readonly bootStartMs: number;
   readonly isPidAlive: (pid: number) => boolean;
   readonly onTakeover: FileLockOptions['onTakeover'];
 }
 
+const LEGACY_BOOT_MARGIN_MS = 10 * 60 * 1000;
+const STALE_GUARD_MS = 30 * 1000;
+const TAKEOVER_LOG_MAX_BYTES = 64 * 1024;
+
+type Refusal = {
+  readonly reason: FileLockRefusalReason;
+  readonly pid?: number;
+  readonly ageMs?: number;
+};
+
+type Judgement =
+  | {
+      readonly dead: true;
+      readonly pid: number;
+      readonly time: number | undefined;
+      readonly reason: LockTakeoverInfo['reason'];
+      readonly format: LockTakeoverInfo['format'];
+    }
+  | { readonly dead: false; readonly refusal: Refusal };
+
 /**
- * Remove the lock at `lockPath` if its holder is gone: same host, and either an
- * earlier boot or no process with that pid. The removal happens under an
- * exclusive `${lockPath}.takeover` guard and only while the lock file still
- * holds the bytes that were judged. A guard that already exists is left alone.
- * Returns true when the lock was removed.
+ * Judge the bytes of a lock file. Only a lock that names its holder's host, and whose holder is
+ * gone on that same host (or from an earlier boot), is dead. Everything else is refused with a
+ * reason, never taken over.
  */
-async function takeOverDeadLock(lockPath: string, context: TakeoverContext): Promise<boolean> {
+function judgeLock(raw: string, mtimeMs: number, context: TakeoverContext): Judgement {
+  const now = Date.now();
+  if (raw.trim() === '') {
+    return { dead: false, refusal: { reason: 'empty-lock', ageMs: Math.max(0, now - mtimeMs) } };
+  }
+  const recorded = parseLockRecord(raw);
+  if (recorded !== null) {
+    const ageMs = Math.max(0, now - (recorded.time ?? mtimeMs));
+    if (recorded.host !== context.hostTag) {
+      return { dead: false, refusal: { reason: 'other-host', pid: recorded.pid, ageMs } };
+    }
+    if (context.bootId === null) {
+      return { dead: false, refusal: { reason: 'no-boot-identity', pid: recorded.pid, ageMs } };
+    }
+    if (recorded.bootId !== context.bootId) {
+      return { dead: true, pid: recorded.pid, time: recorded.time, reason: 'earlier-boot', format: 'json' };
+    }
+    if (context.isPidAlive(recorded.pid)) {
+      return { dead: false, refusal: { reason: 'live-holder', pid: recorded.pid, ageMs } };
+    }
+    return { dead: true, pid: recorded.pid, time: recorded.time, reason: 'dead-pid', format: 'json' };
+  }
+  const legacy = parseLegacyToken(raw);
+  if (legacy !== null) {
+    const ageMs = Math.max(0, now - legacy.time);
+    if (legacy.host === undefined) {
+      return { dead: false, refusal: { reason: 'unattributed-legacy', pid: legacy.pid, ageMs } };
+    }
+    if (legacy.host !== context.hostTag) {
+      return { dead: false, refusal: { reason: 'other-host', pid: legacy.pid, ageMs } };
+    }
+    if (legacy.time <= context.bootStartMs - LEGACY_BOOT_MARGIN_MS) {
+      return { dead: true, pid: legacy.pid, time: legacy.time, reason: 'earlier-boot', format: 'legacy-host' };
+    }
+    if (!context.isPidAlive(legacy.pid)) {
+      return { dead: true, pid: legacy.pid, time: legacy.time, reason: 'dead-pid', format: 'legacy-host' };
+    }
+    return { dead: false, refusal: { reason: 'live-holder', pid: legacy.pid, ageMs } };
+  }
+  return { dead: false, refusal: { reason: 'malformed-lock', ageMs: Math.max(0, now - mtimeMs) } };
+}
+
+/** Record a takeover: to the caller's observer, else as one line beside the lock. Never throws. */
+async function reportTakeover(info: LockTakeoverInfo, context: TakeoverContext): Promise<void> {
+  if (context.onTakeover !== undefined) {
+    try {
+      context.onTakeover(info);
+    } catch {
+      // A failing observer must not stop the acquisition.
+    }
+    return;
+  }
+  const logPath = `${info.lockPath}.takeovers.jsonl`;
+  try {
+    const size = await fs.stat(logPath).then(
+      (stat) => stat.size,
+      () => 0,
+    );
+    if (size >= TAKEOVER_LOG_MAX_BYTES) return;
+    await fs.appendFile(logPath, `${JSON.stringify({ ...info, atMs: Date.now() })}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch {
+    // The record is best effort; the takeover itself already happened.
+  }
+}
+
+/** A takeover guard left for longer than the stale window is reported, never removed here. */
+async function readStaleGuard(guardPath: string): Promise<Refusal | null> {
+  try {
+    const stat = await fs.stat(guardPath);
+    const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
+    if (ageMs < STALE_GUARD_MS) return null;
+    const holder = Number(/^(\d{1,10})-/.exec(await fs.readFile(guardPath, 'utf8'))?.[1]);
+    return {
+      reason: 'stale-takeover-guard',
+      ageMs,
+      ...(Number.isSafeInteger(holder) && holder > 0 ? { pid: holder } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remove the lock at `lockPath` if its holder is gone (see `judgeLock`). The removal happens under
+ * an exclusive `${lockPath}.takeover` guard and only while the lock file still holds the bytes that
+ * were judged. A guard that already exists is never removed: a young one means another contender
+ * is at work, an old one is reported as `stale-takeover-guard` for the operator to clear.
+ */
+async function takeOverDeadLock(
+  lockPath: string,
+  context: TakeoverContext,
+): Promise<{ readonly taken: boolean; readonly refusal?: Refusal }> {
   let originalRaw: string;
   let mtimeMs: number;
   try {
     originalRaw = await fs.readFile(lockPath, 'utf8');
     mtimeMs = (await fs.stat(lockPath)).mtimeMs;
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code;
+    return { taken: false, ...(code === 'ENOENT' ? {} : { refusal: { reason: 'unreadable-lock' } }) };
   }
-  const recorded = parseLockRecord(originalRaw);
-  if (recorded === null || recorded.host !== context.hostTag) return false;
-  if (recorded.bootId === context.bootId && context.isPidAlive(recorded.pid)) return false;
+  const judgement = judgeLock(originalRaw, mtimeMs, context);
+  if (!judgement.dead) return { taken: false, refusal: judgement.refusal };
 
   const guardPath = `${lockPath}.takeover`;
   const guardToken = `${process.pid}-${randomBytes(8).toString('hex')}`;
   let guard: fs.FileHandle;
   try {
     guard = await fs.open(guardPath, 'wx', 0o600);
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    const stale =
+      (error as { code?: unknown } | null)?.code === 'EEXIST' ? await readStaleGuard(guardPath) : null;
+    return { taken: false, ...(stale !== null ? { refusal: stale } : {}) };
   }
   try {
     try {
@@ -173,23 +333,25 @@ async function takeOverDeadLock(lockPath: string, context: TakeoverContext): Pro
     } catch {
       // The guard was created here, so it is removed even when half written.
       await fs.unlink(guardPath).catch(() => undefined);
-      return false;
+      return { taken: false };
     } finally {
       await guard.close();
     }
-    if ((await fs.readFile(lockPath, 'utf8')) !== originalRaw) return false;
+    if ((await fs.readFile(lockPath, 'utf8')) !== originalRaw) return { taken: false };
     await fs.unlink(lockPath);
-    try {
-      context.onTakeover?.({
-        deadPid: recorded.pid,
-        lockAgeMs: Math.max(0, Date.now() - (recorded.time ?? mtimeMs)),
-      });
-    } catch {
-      // A failing observer must not stop the acquisition.
-    }
-    return true;
+    await reportTakeover(
+      {
+        lockPath,
+        deadPid: judgement.pid,
+        lockAgeMs: Math.max(0, Date.now() - (judgement.time ?? mtimeMs)),
+        reason: judgement.reason,
+        format: judgement.format,
+      },
+      context,
+    );
+    return { taken: true };
   } catch {
-    return false;
+    return { taken: false };
   } finally {
     try {
       if ((await fs.readFile(guardPath, 'utf8')) === guardToken) {
@@ -205,11 +367,12 @@ async function takeOverDeadLock(lockPath: string, context: TakeoverContext): Pro
  * Acquire an exclusive lock on `lockPath` using `fs.open(path, 'wx')` holding
  * a unique JSON acquisition token (pid, random nonce, time, host tag and, on
  * Linux, boot id). On contention the lock is taken over only when its holder is
- * gone: same host tag, and either an earlier boot or no process with that pid.
- * Without a boot id, or with a token that does not name all of these, nothing
- * is taken over. Otherwise retries until timeoutMs, then throws
- * FileLockTimeoutError. The lock is released in `finally` only if the lock file
- * still contains this acquisition's token.
+ * gone: the same host tag, and either an earlier boot or no process with that pid.
+ * A lock that does not name its host (the oldest token), an empty or malformed
+ * one, one from another host, a live holder, or a stale takeover guard is never
+ * taken over: the wait ends in a FileLockTimeoutError carrying the reason.
+ * The lock is released in `finally` only if the lock file still contains
+ * this acquisition's token.
  */
 export async function withFileLock<T>(
   lockPath: string,
@@ -222,14 +385,13 @@ export async function withFileLock<T>(
   const host = options?.hostTag ?? lockHostTag();
   const bootId =
     options?.readBootId !== undefined ? await options.readBootId() : await readLinuxBootId();
-  const takeover: TakeoverContext | null = bootId
-    ? {
-        hostTag: host,
-        bootId,
-        isPidAlive: options?.isPidAlive ?? processExists,
-        onTakeover: options?.onTakeover,
-      }
-    : null;
+  const takeover: TakeoverContext = {
+    hostTag: host,
+    bootId: bootId ? bootId : null,
+    bootStartMs: options?.bootStartMs ?? Date.now() - uptime() * 1000,
+    isPidAlive: options?.isPidAlive ?? processExists,
+    onTakeover: options?.onTakeover,
+  };
   const token = JSON.stringify({
     pid: process.pid,
     nonce: randomBytes(8).toString('hex'),
@@ -237,6 +399,7 @@ export async function withFileLock<T>(
     host,
     ...(bootId ? { bootId } : {}),
   });
+  let lastRefusal: Refusal | undefined;
 
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
 
@@ -272,13 +435,20 @@ export async function withFileLock<T>(
         throw error;
       }
 
-      if (takeover !== null && (await takeOverDeadLock(lockPath, takeover))) {
+      const attempt = await takeOverDeadLock(lockPath, takeover);
+      if (attempt.taken) {
         continue;
       }
+      lastRefusal = attempt.refusal;
 
       if (Date.now() - startTime >= timeoutMs) {
         const { holderPid, ageMs } = await readLockHolderInfo(lockPath);
-        throw new FileLockTimeoutError(lockPath, holderPid, ageMs);
+        throw new FileLockTimeoutError(
+          lockPath,
+          lastRefusal?.pid ?? holderPid,
+          lastRefusal?.ageMs ?? ageMs,
+          lastRefusal?.reason,
+        );
       }
 
       const elapsed = Date.now() - startTime;
@@ -300,6 +470,7 @@ export async function withFileLock<T>(
     }
   }
 }
+// --- file lock: copy-parity section ends ---
 
 const TEMP_OPEN_ATTEMPTS = 8;
 

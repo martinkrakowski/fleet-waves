@@ -1,0 +1,158 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { FileLockTimeoutError, withFileLock, type LockTakeoverInfo } from './file-store.js';
+
+const DEAD_PID = 4242;
+const HOST = 'test.host';
+const BOOT = 'boot-current';
+const HEX = '0123456789abcdef';
+const probes = {
+  hostTag: HOST,
+  readBootId: (): string => BOOT,
+  isPidAlive: (pid: number): boolean => pid !== DEAD_PID,
+  bootStartMs: Date.now() - 3_600_000,
+  timeoutMs: 300,
+};
+
+describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
+  let dir: string;
+  let lockPath: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-lock-takeover-'));
+    lockPath = path.join(dir, 'store.json.lock');
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const json = (o: Record<string, unknown> = {}): string =>
+    JSON.stringify({ pid: DEAD_PID, nonce: 'n', time: Date.now() - 5000, host: HOST, bootId: BOOT, ...o });
+
+  async function refused(raw: string, reason: string, extra: Record<string, unknown> = {}): Promise<void> {
+    await fs.writeFile(lockPath, raw, 'utf8');
+    const critical = vi.fn();
+    const error = await withFileLock(lockPath, critical, { ...probes, ...extra }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FileLockTimeoutError);
+    expect((error as FileLockTimeoutError).reason).toBe(reason);
+    expect(critical).not.toHaveBeenCalled();
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(raw);
+  }
+
+  // red-first
+  it('takes over a legacy host-tagged lock whose pid is gone on this host, and reports it', async () => {
+    await fs.writeFile(lockPath, `${DEAD_PID}-${HEX}-${Date.now() - 5000}-${HOST}`, 'utf8');
+    const seen: LockTakeoverInfo[] = [];
+    await expect(
+      withFileLock(lockPath, () => 'in', { ...probes, onTakeover: (i) => seen.push(i) }),
+    ).resolves.toBe('in');
+    expect(seen).toEqual([
+      expect.objectContaining({ deadPid: DEAD_PID, reason: 'dead-pid', format: 'legacy-host', lockPath }),
+    ]);
+  });
+
+  // red-first
+  it('takes over a new-format lock of an earlier boot even if the pid is in use', async () => {
+    await fs.writeFile(lockPath, json({ pid: 7, bootId: 'boot-earlier' }), 'utf8');
+    const seen: LockTakeoverInfo[] = [];
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => seen.push(i) });
+    expect(seen[0]).toMatchObject({ deadPid: 7, reason: 'earlier-boot', format: 'json' });
+  });
+
+  // red-first
+  it('without an observer the takeover is appended to <lock>.takeovers.jsonl', async () => {
+    await fs.writeFile(lockPath, json(), 'utf8');
+    await withFileLock(lockPath, () => undefined, probes);
+    const lines = (await fs.readFile(`${lockPath}.takeovers.jsonl`, 'utf8')).trim().split('\n');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0] ?? '')).toMatchObject({ deadPid: DEAD_PID, reason: 'dead-pid' });
+  });
+
+  // red-first
+  it('a legacy host-tagged lock written before this boot is taken over even if its pid is in use', async () => {
+    const early = probes.bootStartMs - 11 * 60_000;
+    await fs.writeFile(lockPath, `7-${HEX}-${early}-${HOST}`, 'utf8');
+    const seen: LockTakeoverInfo[] = [];
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => seen.push(i) });
+    expect(seen[0]).toMatchObject({ deadPid: 7, reason: 'earlier-boot' });
+  });
+
+  // red-first
+  it('two contenders race on a dead lock: never overlapping, exactly one takeover', async () => {
+    await fs.writeFile(lockPath, json(), 'utf8');
+    const onTakeover = vi.fn();
+    let active = 0;
+    let max = 0;
+    const critical = async (): Promise<void> => {
+      active += 1;
+      max = Math.max(max, active);
+      await new Promise((r) => setTimeout(r, 40));
+      active -= 1;
+    };
+    await Promise.all([
+      withFileLock(lockPath, critical, { ...probes, timeoutMs: 3000, onTakeover }),
+      withFileLock(lockPath, critical, { ...probes, timeoutMs: 3000, onTakeover }),
+    ]);
+    expect(onTakeover).toHaveBeenCalledTimes(1);
+    expect(max).toBe(1);
+  });
+
+  // regression guards below
+  it('refuses a host-less legacy lock with reason unattributed-legacy, however old', async () => {
+    await refused(`${DEAD_PID}-${HEX}-${Date.now() - 86_400_000}`, 'unattributed-legacy');
+  });
+
+  it('refuses an empty lock with reason empty-lock', async () => {
+    await refused('', 'empty-lock');
+  });
+
+  it('refuses a live holder (new and legacy format) with reason live-holder', async () => {
+    await refused(json({ pid: 7 }), 'live-holder');
+    await fs.rm(lockPath);
+    await refused(`7-${HEX}-${Date.now() - 5000}-${HOST}`, 'live-holder');
+  });
+
+  it('refuses another host with reason other-host', async () => {
+    await refused(json({ host: 'other.host' }), 'other-host');
+    await fs.rm(lockPath);
+    await refused(`${DEAD_PID}-${HEX}-${Date.now() - 5000}-other.host`, 'other-host');
+  });
+
+  it('refuses a new-format lock when no boot id is available', async () => {
+    await refused(json(), 'no-boot-identity', { readBootId: () => null });
+  });
+
+  it('refuses malformed locks and leaves their bytes alone', async () => {
+    for (const raw of ['{ not json', 'null', '[1]', json({ pid: 0 }), json({ pid: 1.5 }), json({ host: '' }), `${DEAD_PID}-${HEX}-1`]) {
+      await refused(raw, 'malformed-lock');
+      await fs.rm(lockPath);
+    }
+  });
+
+  it('a stale takeover guard is refused with reason stale-takeover-guard and nothing is removed', async () => {
+    const raw = json();
+    await fs.writeFile(lockPath, raw, 'utf8');
+    const guard = `${lockPath}.takeover`;
+    await fs.writeFile(guard, `${DEAD_PID}-deadbeef`, 'utf8');
+    const old = new Date(Date.now() - 120_000);
+    await fs.utimes(guard, old, old);
+    const error = await withFileLock(lockPath, () => undefined, probes).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FileLockTimeoutError);
+    expect((error as FileLockTimeoutError).reason).toBe('stale-takeover-guard');
+    expect((error as FileLockTimeoutError).holderPid).toBe(DEAD_PID);
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(raw);
+    expect(await fs.readFile(guard, 'utf8')).toBe(`${DEAD_PID}-deadbeef`);
+  });
+
+  it('a stale temp file beside the store does not break the next write', async () => {
+    const { writeJsonAtomically } = await import('./file-store.js');
+    const target = path.join(dir, 'store.json');
+    await fs.writeFile(`${target}.${process.pid}-0123456789abcdef.tmp`, 'junk', 'utf8');
+    await writeJsonAtomically(target, { ok: true });
+    expect(JSON.parse(await fs.readFile(target, 'utf8'))).toEqual({ ok: true });
+  });
+});
