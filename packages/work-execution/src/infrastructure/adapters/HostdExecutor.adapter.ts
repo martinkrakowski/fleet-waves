@@ -52,7 +52,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     return this.ssh.run(argv, options);
   }
 
-  async verb(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
+  async verb(name: VerbName, args: JsonObject, epoch?: number): Promise<HostVerbResult> {
     const host = this.options.sessionHost ?? this.options.host;
     if (!isSafeSshHost(host)) {
       return { ok: false, kind: 'transport', reason: `Refusing to execute on unsafe SSH host: ${host}` };
@@ -61,12 +61,12 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     const replacing = this.session?.closed === true;
     if (replacing) this.session = undefined;
     const closeCount = this.closeCount;
-    const first = await this.attempt(name, args);
+    const first = await this.attempt(name, args, epoch);
     if (first.result.ok || first.result.kind === 'refusal') return first.result;
     // A request that only failed to encode leaves its session open and is not retried.
     if (!first.discarded) return first.result;
     if (replacing || closeCount !== this.closeCount || lookupVerb(name)?.verbClass !== 'read') return first.result;
-    return (await this.attempt(name, args)).result;
+    return (await this.attempt(name, args, epoch)).result;
   }
 
   async close(): Promise<void> {
@@ -79,6 +79,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
   private async attempt(
     name: VerbName,
     args: JsonObject,
+    epoch?: number,
   ): Promise<{ readonly result: HostVerbResult; readonly discarded: boolean }> {
     const { sessionHost, ...sessionOptions } = this.options;
     const session = (this.session ??= new HostdSession({
@@ -88,7 +89,7 @@ export class HostdExecutor implements CommandExecutorPort, HostVerbs {
     const finishVerbCall = noteVerbCall();
     let result: HostVerbResult;
     try {
-      result = await session.verb(name, args);
+      result = await session.verb(name, args, epoch);
     } finally {
       try {
         finishVerbCall();

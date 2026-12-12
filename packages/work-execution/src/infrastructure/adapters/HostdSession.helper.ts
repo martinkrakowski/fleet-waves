@@ -37,6 +37,8 @@ export interface HostdSessionOptions {
   readonly spawner?: HostdSpawner;
   readonly helloTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
+  /** Session epoch carried on every request; omitted means 0. */
+  readonly epoch?: number;
 }
 
 interface PendingRequest {
@@ -49,6 +51,11 @@ const spawnChild: HostdSpawner = (file, args, options) => spawn(file, [...args],
 
 /** Keeps a late `error` event on a discarded child or pipe from being thrown. */
 function ignoreLateError(): void {}
+
+/** A session epoch is a non-negative safe integer. */
+function isValidEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 function unref(target: unknown): void {
   (target as { unref?: () => void } | null | undefined)?.unref?.();
@@ -66,23 +73,43 @@ export class HostdSession {
   private readonly decoder = new FrameDecoder();
   private readonly pending = new Map<string, PendingRequest>();
 
-  constructor(private readonly options: HostdSessionOptions) {}
+  /** The highest epoch sent so far; starts at the configured session epoch, else 0. */
+  private highestEpoch = 0;
+  private readonly epochValid: boolean;
+
+  constructor(private readonly options: HostdSessionOptions) {
+    // The configured epoch is read exactly once; a throwing getter or bad value refuses every verb.
+    let valid = true;
+    try {
+      const configured: unknown = options.epoch;
+      if (configured !== undefined) {
+        if (isValidEpoch(configured)) this.highestEpoch = configured;
+        else valid = false;
+      }
+    } catch {
+      valid = false;
+    }
+    this.epochValid = valid;
+  }
 
   /** True once the session has failed or been closed; it cannot be reused. */
   get closed(): boolean {
     return this.failure !== undefined;
   }
 
-  async verb(name: VerbName, args: JsonObject): Promise<HostVerbResult> {
+  async verb(name: VerbName, args: JsonObject, epoch?: number): Promise<HostVerbResult> {
     if (this.failure !== undefined) return this.failure;
     const definition = lookupVerb(name);
     if (definition === undefined) return { ok: false, kind: 'transport', reason: 'unknown verb name' };
+    if (!this.epochValid || (epoch !== undefined && !isValidEpoch(epoch))) {
+      return { ok: false, kind: 'transport', reason: 'invalid session epoch' };
+    }
     this.ready ??= this.start();
     await this.ready;
     // Starting may have failed, or the session may have ended since.
     const failed = this.failure as HostVerbTransportFailure | undefined;
     if (failed !== undefined) return failed;
-    return this.send(definition, args);
+    return this.send(definition, args, epoch);
   }
 
   async close(): Promise<void> {
@@ -133,14 +160,19 @@ export class HostdSession {
     }, this.options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS);
   }
 
-  private send(definition: VerbDefinition, args: JsonObject): Promise<HostVerbResult> {
+  private send(definition: VerbDefinition, args: JsonObject, epoch?: number): Promise<HostVerbResult> {
     return new Promise((resolve) => {
+      const frameEpoch = epoch ?? this.highestEpoch;
+      if (!isValidEpoch(frameEpoch)) {
+        resolve({ ok: false, kind: 'transport', reason: 'invalid session epoch' });
+        return;
+      }
       this.requestCount += 1;
       const id = String(this.requestCount);
       // Encode first: a request that cannot be encoded refuses only itself.
       let frame: Uint8Array;
       try {
-        frame = encodeFrame({ v: 1, id, epoch: 0, verb: definition.name, args });
+        frame = encodeFrame({ v: 1, id, epoch: frameEpoch, verb: definition.name, args });
       } catch {
         resolve({ ok: false, kind: 'transport', reason: `the ${definition.name} request could not be encoded` });
         return;
@@ -151,6 +183,7 @@ export class HostdSession {
       this.pending.set(id, { definition, resolve, timer });
       try {
         this.child?.stdin?.write(frame);
+        if (frameEpoch > this.highestEpoch) this.highestEpoch = frameEpoch;
       } catch {
         this.fail(`the ${definition.name} request could not be sent`);
       }
