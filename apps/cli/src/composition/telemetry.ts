@@ -560,7 +560,11 @@ export function composeTelemetry({ stateDir, policy, env, telemetryPort: injecte
         if (sent === 'timeout') {
           return 'failed';
         }
-        if (sent.errorKind !== null || sent.dispositions.some((d) => d.disposition.state === 'rejected')) {
+        if (sent.errorKind !== null) {
+          // A network, timeout or other send error: the port tried and failed.
+          return 'failed';
+        }
+        if (sent.dispositions.some((d) => d.disposition.state === 'rejected')) {
           return 'refused';
         }
         // Only an exported span counts as sent; pending (no endpoint, no-op port) is not delivery.

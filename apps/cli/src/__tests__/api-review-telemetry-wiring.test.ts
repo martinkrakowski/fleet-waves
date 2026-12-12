@@ -122,14 +122,14 @@ describe('recordApiReviewSpan', () => {
     }
   });
 
-  it('refused for an event the span builder rejects, and for a port that reports an error', async () => {
+  it('refused for an event the span builder rejects, failed for a port that reports a send error', async () => {
     const rejecting = recordingPort();
     const a = composeTelemetry({ policy: policy(), env: {}, telemetryPort: rejecting.port });
     await expect(a.telemetry.recordApiReviewSpan(event({ wallSeconds: -1 }))).resolves.toBe('refused');
     expect(rejecting.spans).toEqual([]);
     const erroring = recordingPort({ dispositions: [], errorKind: 'network' as never });
     const b = composeTelemetry({ policy: policy(), env: {}, telemetryPort: erroring.port });
-    await expect(b.telemetry.recordApiReviewSpan(event())).resolves.toBe('refused');
+    await expect(b.telemetry.recordApiReviewSpan(event())).resolves.toBe('failed');
   });
 
   it('a pending disposition is skipped and a rejected one is refused, never sent', async () => {
