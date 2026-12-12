@@ -20,6 +20,8 @@
 
 export type MergePolicyVetoMode = 'off' | 'shadow' | 'live';
 
+export type MergePolicyLandAdoptionMode = 'off' | 'shadow' | 'live';
+
 export interface MergePolicyRepository {
   readonly owner: string;
   readonly repo: string;
@@ -36,6 +38,8 @@ export interface MergePolicyRepository {
   readonly checksGraceMinutes: number;
   /** EV1b: null means none; present only when the resolved source carries the key. */
   readonly premergePosterLogin?: string | null;
+  /** F223B-B2: present only when the resolved source carries the key; absent means off. */
+  readonly landAdoption?: MergePolicyLandAdoptionMode;
   readonly veto: { readonly mode: MergePolicyVetoMode; readonly holdConfidence: number };
 }
 

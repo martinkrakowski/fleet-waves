@@ -585,6 +585,9 @@ export interface BoardPolicySection {
 
 export type MergeVetoMode = 'off' | 'shadow' | 'live';
 
+/** F223B-B2: the per-repository landing-adoption switch; absent reads as `off`. */
+export type MergeLandAdoptionMode = 'off' | 'shadow' | 'live';
+
 /** The `veto` block of a `policy.merge.repos` entry. Every field optional. */
 export interface MergeVetoPolicy {
   readonly mode?: MergeVetoMode;
@@ -606,6 +609,8 @@ export interface MergeRepositoryPolicy {
    * hyphen; validated on parse.
    */
   readonly premergePosterLogin?: string;
+  /** F223B-B2: `off | shadow | live`; absent means off, any other value is refused on parse. */
+  readonly landAdoption?: MergeLandAdoptionMode;
   readonly checksGraceMinutes?: number;
   readonly veto?: MergeVetoPolicy;
   /**
@@ -669,6 +674,8 @@ export interface ResolvedMergeRepositoryPolicy {
    * like `prepare` and never appears as `null`.
    */
   readonly premergePosterLogin?: string;
+  /** F223B-B2: present only when the written entry carries the key; excluded from the policy revision digest. */
+  readonly landAdoption?: MergeLandAdoptionMode;
   readonly checksGraceMinutes: number;
   readonly veto: { readonly mode: MergeVetoMode; readonly holdConfidence: number };
   /**

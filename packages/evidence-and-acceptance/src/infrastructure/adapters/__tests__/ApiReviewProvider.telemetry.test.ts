@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerTelemetry } from 'ai';
 import {
   createSdkApiReviewGenerate,
@@ -39,6 +39,31 @@ async function startFakeModel(): Promise<FakeModel> {
           usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
         }),
       );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseURL: `http://127.0.0.1:${port}/v1`,
+    get requests() {
+      return requests;
+    },
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
+}
+
+async function startFakeModelWithResponse(status: number, body: string): Promise<FakeModel> {
+  let requests = 0;
+  const server: Server = createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      requests += 1;
+      response.writeHead(status, { 'Content-Type': 'application/json' });
+      response.end(body);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -164,32 +189,151 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
   });
 
   it('is unaffected by a hook that throws synchronously', async () => {
+    let hookCalled = false;
     const generate = createSdkApiReviewGenerate(
       reviewOptions(model.baseURL, {
         onTelemetry: () => {
+          hookCalled = true;
           throw new Error('synchronous hook failure');
         },
       }),
     );
 
     const result = await generate(CALL);
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
+    expect(hookCalled).toBe(true);
     expect(result.object).toEqual(VERDICT);
     expect(result.readOnly).toBe(true);
   });
 
   it('is unaffected by a hook that rejects asynchronously', async () => {
+    let hookCalled = false;
     const generate = createSdkApiReviewGenerate(
       reviewOptions(model.baseURL, {
         onTelemetry: async () => {
+          hookCalled = true;
           throw new Error('asynchronous hook failure');
         },
       }),
     );
 
     const result = await generate(CALL);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
 
+    expect(hookCalled).toBe(true);
     expect(result.object).toEqual(VERDICT);
     expect(result.readOnly).toBe(true);
+  });
+
+  it('delivers the no-object outcome event when the provider reply cannot be parsed as an object', async () => {
+    const malformed = await startFakeModelWithResponse(
+      200,
+      JSON.stringify({
+        id: 'chatcmpl-fake',
+        object: 'chat.completion',
+        created: 0,
+        model: 'fake-model',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'not valid json' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      }),
+    );
+    try {
+      const events: SdkApiReviewTelemetryEvent[] = [];
+      const generate = createSdkApiReviewGenerate(
+        reviewOptions(malformed.baseURL, {
+          onTelemetry: (event) => {
+            events.push(event);
+          },
+        }),
+      );
+
+      const result = await generate(CALL);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(result).toEqual({ object: undefined, noObject: true });
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'no-object' });
+      expect(typeof events[0]!.wallSeconds).toBe('number');
+      expect(events[0]).not.toHaveProperty('inputTokens');
+      expect(events[0]).not.toHaveProperty('outputTokens');
+      const allowed = ['model', 'outcome', 'wallSeconds', 'inputTokens', 'outputTokens'];
+      expect(Object.keys(events[0]!).every((key) => allowed.includes(key))).toBe(true);
+    } finally {
+      await malformed.close();
+    }
+  });
+
+  it('delivers the error outcome event and rethrows when the provider call fails', async () => {
+    const failing = await startFakeModelWithResponse(500, 'internal server error');
+    try {
+      const events: SdkApiReviewTelemetryEvent[] = [];
+      const generate = createSdkApiReviewGenerate(
+        reviewOptions(failing.baseURL, {
+          onTelemetry: (event) => {
+            events.push(event);
+          },
+        }),
+      );
+
+      await expect(generate(CALL)).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'error' });
+      expect(typeof events[0]!.wallSeconds).toBe('number');
+      expect(events[0]).not.toHaveProperty('inputTokens');
+      expect(events[0]).not.toHaveProperty('outputTokens');
+      const allowed = ['model', 'outcome', 'wallSeconds', 'inputTokens', 'outputTokens'];
+      expect(Object.keys(events[0]!).every((key) => allowed.includes(key))).toBe(true);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('calls unref on the 0 ms telemetry timer while still delivering the event', async () => {
+    const events: SdkApiReviewTelemetryEvent[] = [];
+    let zeroMsUnrefCalls = 0;
+    const realSetTimeout = globalThis.setTimeout;
+    const generate = createSdkApiReviewGenerate(
+      reviewOptions(model.baseURL, {
+        onTelemetry: (event) => {
+          events.push(event);
+        },
+      }),
+    );
+
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      const timer = realSetTimeout(callback, delay, ...args);
+      if (delay === 0) {
+        const realUnref = timer.unref.bind(timer);
+        timer.unref = () => {
+          zeroMsUnrefCalls += 1;
+          return realUnref();
+        };
+      }
+      return timer;
+    }) as typeof setTimeout);
+    try {
+      await generate(CALL);
+    } finally {
+      spy.mockRestore();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(zeroMsUnrefCalls).toBe(1);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'ok' });
   });
 });

@@ -18,8 +18,22 @@ interface ChunkReader {
 const HTTP_FAILED = 'http-failed';
 const TOO_LARGE = 'response-too-large';
 
+const nativeByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
+const nativeSet = Uint8Array.prototype.set;
+
 function httpFailed(): Error {
   return new Error(HTTP_FAILED);
+}
+
+function byteLengthOf(chunk: Uint8Array): number {
+  if (typeof nativeByteLength !== 'function') throw httpFailed();
+  try {
+    // a hostile public getter is refused; the native slot is what gets counted
+    void chunk.byteLength;
+    return nativeByteLength.call(chunk) as number;
+  } catch {
+    throw httpFailed();
+  }
 }
 
 function defaultFetch(): FetchLike {
@@ -40,7 +54,7 @@ function limitOf(request: HttpRequest): number {
 }
 
 function isStatus(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && (value === 0 || (value >= 100 && value <= 599));
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599;
 }
 
 function openReader(stream: unknown): ChunkReader {
@@ -76,13 +90,7 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
     for (;;) {
       const chunk = await nextChunk(reader);
       if (chunk === null) break;
-      let size: number;
-      try {
-        size = chunk.byteLength;
-      } catch {
-        // a hostile byteLength getter must not leak its message
-        throw httpFailed();
-      }
+      const size = byteLengthOf(chunk);
       total += size;
       if (total > limit) {
         try {
@@ -105,13 +113,17 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
       // a failed release does not change the outcome
     }
   }
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const { bytes, size } of chunks) {
-    body.set(bytes, offset);
-    offset += size;
+  try {
+    const body = new Uint8Array(total);
+    let offset = 0;
+    for (const { bytes, size } of chunks) {
+      nativeSet.call(body, bytes, offset);
+      offset += size;
+    }
+    return body;
+  } catch {
+    throw httpFailed();
   }
-  return body;
 }
 
 export function createFetchHttpClient(options: FetchHttpClientOptions = {}): HttpClient {
