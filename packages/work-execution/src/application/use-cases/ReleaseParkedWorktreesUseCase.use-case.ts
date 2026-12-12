@@ -1,0 +1,766 @@
+/**
+ * GCPARK1a: ReleaseParkedWorktreesUseCase. A lane run that stays `parked` past
+ * a grace period, with no live attempt, no longer needs its worktree on disk:
+ * everything it holds is put somewhere a later resume can rebuild it from
+ * (GCPARK1b), and only then is the worktree removed. Not wired into the
+ * conductor's gc: this unit is the use case alone.
+ *
+ * Per parked run, in order, and any failure keeps the worktree and reports a
+ * typed refusal (never a throw, never a guess):
+ *   1. the grace elapsed and no attempt or reservation of the run is live;
+ *   2. the worktree is on the run branch, unlocked, idle and has no tracked
+ *      conflicts; HEAD is archived locally (GCW5's `archiveWorktreeHead`);
+ *   3. HEAD is pushed to `refs/heads/<run branch>` (never forced) and the
+ *      remote head is read back and equals HEAD;
+ *   4. the run's parked state and attempts are re-read FIRST; then the CURRENT
+ *      tracked edits are saved to a fresh patch name (an existing patch, such
+ *      as the park-time one, is never relied on) and verified, and the
+ *      worktree is reset to HEAD; untracked files cannot be saved, so a
+ *      worktree that has any is kept;
+ *   5. the very last reads, adjacent: the remote branch head, then the worktree
+ *      (head, branch, clean); only then `removeWorktree` runs with the expected
+ *      head, branch and activity;
+ *   6. only after a successful removal is the versioned `worktree-released`
+ *      fact journalled as a `collect` entry (a fact before the removal would
+ *      repeat on every sweep when the removal failed).
+ *
+ * Every outbound call runs under a deadline and a `try/catch`; every list is
+ * read once through `snapshotPlainData`.
+ */
+
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
+import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { readAttemptRecord, readCapacityReservationRecord } from '../../domain/execution-record-readers.js';
+import { readLaneRunRecord } from '../../domain/entities/LaneRun.js';
+import { laneRunJournalState, readLaneRunJournalEntry } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
+import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import {
+  checkParkReleaseGrace,
+  formatWorktreeReleasedDetail,
+  parkReleaseBranchFor,
+  parseParkReleaseConfig,
+} from '../../domain/park-release.js';
+import type {
+  WorktreeReleaseRefusalReason,
+  WorktreeReleaseSkipReason,
+  WorktreeReleasedFact,
+} from '../../domain/park-release.js';
+import { parkedAtIsoOf } from '../../domain/stall-attention.js';
+import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import { PARK_PATCH_SUFFIX } from './advance-lane-run/park-preserve.js';
+
+/**
+ * The remote side of the release: push one commit to the run branch and read
+ * the remote branch back. Optional methods: an adapter without them makes
+ * every release refuse `not-configured`.
+ */
+export interface ParkedWorktreeRemotePort {
+  /** Push `headSha` to `refs/heads/<branchName>`; a fast-forward or no-op only, never a force. */
+  pushBranch?(request: {
+    readonly repositoryRoot: string;
+    readonly worktreePath: string;
+    readonly headSha: string;
+    readonly branchName: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<
+    | { readonly outcome: 'pushed' }
+    | { readonly outcome: 'refused'; readonly reason: string }
+    | { readonly outcome: 'unknown'; readonly reason: string }
+  >;
+  /** `git ls-remote origin refs/heads/<branchName>`: the remote head, or null when the branch is absent. */
+  readRemoteBranchHead?(request: {
+    readonly repositoryRoot: string;
+    readonly branchName: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<
+    | { readonly outcome: 'read'; readonly headSha: string | null }
+    | { readonly outcome: 'unknown'; readonly reason: string }
+  >;
+}
+
+export type ParkReleaseWorkspace = Required<Pick<WorkspacePort, 'inspectWorktreeForRemoval' | 'removeWorktree'>> &
+  Partial<
+    Pick<WorkspacePort, 'archiveWorktreeHead' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'resetWorktreeToHead'>
+  >;
+
+export interface ReleaseParkedWorktreesDependencies {
+  readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'get'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun'>;
+  readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
+  readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
+  readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations' | 'appendJournalEntry'>;
+  readonly profileRead?: ProjectProfileReadPort;
+  readonly workspace?: ParkReleaseWorkspace;
+  readonly remote?: ParkedWorktreeRemotePort;
+  /** The trusted Proxy detector (`util.types.isProxy`), passed in by infrastructure. */
+  readonly isProxy: IsProxy;
+  readonly now?: () => string;
+  /** The deadline of one outbound call. Default 15 s. */
+  readonly storeCallTimeoutMs?: number;
+}
+
+export interface ReleaseParkedWorktreesRequest {
+  readonly dryRun: boolean;
+  readonly graceMinutes?: number;
+  readonly nowIso?: string;
+  readonly maxReleases?: number;
+}
+
+export type ReleaseParkedWorktreesResult =
+  | {
+      readonly outcome: 'completed';
+      readonly dryRun: boolean;
+      readonly released: readonly WorktreeReleasedFact[];
+      readonly refused: readonly { readonly runId: string; readonly reason: WorktreeReleaseRefusalReason }[];
+      readonly skipped: readonly { readonly runId: string; readonly reason: WorktreeReleaseSkipReason }[];
+    }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-input' }
+  | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
+
+const DEFAULT_CALL_TIMEOUT_MS = 15_000;
+const MAX_RUNS = 4_096;
+const MAX_LIST = 4_096;
+const COMMIT_HEX = /^[0-9a-f]{40,64}$/;
+/** The highest sibling index tried after the park-time patch name is taken. */
+const MAX_PATCH_SIBLINGS = 8;
+const TIMED_OUT = Symbol('timed-out');
+const UNREADABLE_RUN = 'unreadable-run';
+/** A removal whose branch is archived locally and pushed: the same token GCW5's archive step uses. */
+const ARCHIVE_REF_APPROVAL = 'archive-ref';
+
+type Verdict =
+  | { readonly kind: 'released'; readonly fact: WorktreeReleasedFact }
+  | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason }
+  | { readonly kind: 'skipped'; readonly reason: WorktreeReleaseSkipReason };
+
+const refuse = (reason: WorktreeReleaseRefusalReason): Verdict => ({ kind: 'refused', reason });
+const skip = (reason: WorktreeReleaseSkipReason): Verdict => ({ kind: 'skipped', reason });
+
+type Called<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: 'timeout' | 'store-unreadable' };
+
+interface Inspected {
+  readonly head: string;
+  readonly branch: string | null;
+  readonly locked: boolean;
+  readonly busy: boolean;
+  readonly tracked: number;
+  readonly untracked: number;
+  readonly unmerged: number;
+  readonly lastActivityIso: string | null;
+}
+
+type Inspection = { readonly kind: 'inspected'; readonly facts: Inspected } | { readonly kind: 'gone' } | { readonly kind: 'unknown' };
+
+interface RunContext {
+  readonly run: LaneRunRecord;
+  readonly attempt: AttemptRecord;
+  readonly recordedHost: AttemptRunnerRecord;
+  readonly clonePath: string;
+  readonly worktreeRoot: string;
+  readonly branchName: string;
+  readonly parkedAtIso: string;
+  readonly nowIso: string;
+}
+
+export class ReleaseParkedWorktreesUseCase {
+  constructor(private readonly deps: ReleaseParkedWorktreesDependencies) {}
+
+  async releaseParkedWorktrees(request: unknown): Promise<ReleaseParkedWorktreesResult> {
+    try {
+      return await this.sweep(request);
+    } catch {
+      return { outcome: 'unknown', reason: 'store-unreadable' };
+    }
+  }
+
+  private async sweep(request: unknown): Promise<ReleaseParkedWorktreesResult> {
+    const config = parseParkReleaseConfig(request, this.deps.isProxy);
+    if (!config.ok) {
+      return { outcome: 'refused', reason: 'invalid-input' };
+    }
+    const nowIso = config.nowIso ?? this.deps.now?.() ?? new Date().toISOString();
+    const listed = await this.call(() => this.deps.runRepo.list());
+    const items = listed.ok ? this.list(listed.value, MAX_RUNS) : null;
+    if (items === null) {
+      return { outcome: 'unknown', reason: 'store-unreadable' };
+    }
+    const released: WorktreeReleasedFact[] = [];
+    const refused: { runId: string; reason: WorktreeReleaseRefusalReason }[] = [];
+    const skipped: { runId: string; reason: WorktreeReleaseSkipReason }[] = [];
+    let candidates = 0;
+    for (const item of items) {
+      if (candidates >= config.maxReleases) {
+        break;
+      }
+      const read = readLaneRunRecord(item);
+      if (!read.ok) {
+        refused.push({ runId: UNREADABLE_RUN, reason: 'record-malformed' });
+        continue;
+      }
+      const run = read.record;
+      if (run.parked === null) {
+        continue;
+      }
+      const verdict = await this.releaseOne(run, nowIso, config.graceMinutes, config.dryRun);
+      if (verdict.kind === 'released') {
+        released.push(verdict.fact);
+        candidates += 1;
+      } else if (verdict.kind === 'refused') {
+        refused.push({ runId: run.runId, reason: verdict.reason });
+      } else {
+        skipped.push({ runId: run.runId, reason: verdict.reason });
+        candidates += verdict.reason === 'dry-run' ? 1 : 0;
+      }
+    }
+    return { outcome: 'completed', dryRun: config.dryRun, released, refused, skipped };
+  }
+
+  /** One run, start to finish. Never throws. */
+  private async releaseOne(run: LaneRunRecord, nowIso: string, graceMinutes: number, dryRun: boolean): Promise<Verdict> {
+    try {
+      const parked = await this.readParkedAt(run);
+      if (parked.kind === 'verdict') {
+        return parked.verdict;
+      }
+      const grace = checkParkReleaseGrace(parked.parkedAtIso, nowIso, graceMinutes);
+      if (!grace.ok) {
+        return refuse('record-malformed');
+      }
+      if (!grace.elapsed) {
+        return skip('within-grace');
+      }
+      const prepared = await this.prepare(run, parked.parkedAtIso, nowIso);
+      if (prepared.kind === 'verdict') {
+        return prepared.verdict;
+      }
+      return await this.release(prepared.context, dryRun);
+    } catch {
+      return refuse('store-unreadable');
+    }
+  }
+
+  /** The run's journal state must be `parked`; returns when the current park began. */
+  private async readParkedAt(
+    run: LaneRunRecord,
+  ): Promise<{ readonly kind: 'ok'; readonly parkedAtIso: string } | { readonly kind: 'verdict'; readonly verdict: Verdict }> {
+    if (!LANE_RUN_ID_PATTERN.test(run.runId)) {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
+    const raw = await this.call(() => this.deps.runJournal.listForRun(run.runId));
+    if (!raw.ok) {
+      return { kind: 'verdict', verdict: refuse(raw.reason) };
+    }
+    const items = this.list(raw.value, MAX_LIST);
+    if (items === null) {
+      return { kind: 'verdict', verdict: refuse('store-unreadable') };
+    }
+    const entries: LaneRunJournalEntryRecord[] = [];
+    for (const item of items) {
+      const read = readLaneRunJournalEntry(item);
+      if (!read.ok) {
+        return { kind: 'verdict', verdict: refuse('record-malformed') };
+      }
+      entries.push(read.entry);
+    }
+    if (laneRunJournalState(entries, run.runId) !== 'parked') {
+      return { kind: 'verdict', verdict: skip('not-parked') };
+    }
+    const parkedAtIso = parkedAtIsoOf(entries, run.runId);
+    return parkedAtIso === null
+      ? { kind: 'verdict', verdict: refuse('record-malformed') }
+      : { kind: 'ok', parkedAtIso };
+  }
+
+  /** Attempts, reservations, clone and the run branch; a run with a live attempt is skipped. */
+  private async prepare(
+    run: LaneRunRecord,
+    parkedAtIso: string,
+    nowIso: string,
+  ): Promise<{ readonly kind: 'ready'; readonly context: RunContext } | { readonly kind: 'verdict'; readonly verdict: Verdict }> {
+    const branch = parkReleaseBranchFor(run.runId, run.branchName);
+    if (!branch.ok) {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
+    const attempts = await this.readAttempts(run);
+    if (attempts.kind === 'verdict') {
+      return attempts;
+    }
+    const attempt = attempts.latest;
+    const recordedHost = attempt === null ? null : conductedRunnerOf(attempt);
+    if (attempt === null || recordedHost === null || !attempt.worktreePath.startsWith('/')) {
+      return { kind: 'verdict', verdict: refuse('no-worktree') };
+    }
+    const deps = this.deps;
+    if (deps.profileRead === undefined) {
+      return { kind: 'verdict', verdict: refuse('not-configured') };
+    }
+    const profileRead = deps.profileRead;
+    const workOrder = await this.call(() => deps.workOrderRepo.findWorkOrderById(run.workOrderId));
+    if (!workOrder.ok) {
+      return { kind: 'verdict', verdict: refuse(workOrder.reason) };
+    }
+    const projectId = this.record(workOrder.value)?.['projectId'];
+    if (typeof projectId !== 'string' || this.record(workOrder.value)?.['id'] !== run.workOrderId) {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
+    const profile = await this.call(() => profileRead.readProjectProfile(projectId));
+    if (!profile.ok) {
+      return { kind: 'verdict', verdict: refuse(profile.reason) };
+    }
+    const clone = this.record(this.record(this.record(profile.value)?.['clones'])?.[recordedHost.hostName ?? '']);
+    const clonePath = clone?.['path'];
+    const worktreeRoot = clone?.['worktreeRoot'];
+    if (typeof clonePath !== 'string' || !clonePath.startsWith('/') || typeof worktreeRoot !== 'string' || !worktreeRoot.startsWith('/')) {
+      return { kind: 'verdict', verdict: refuse('record-malformed') };
+    }
+    return {
+      kind: 'ready',
+      context: { run, attempt, recordedHost, clonePath, worktreeRoot, branchName: branch.branchName, parkedAtIso, nowIso },
+    };
+  }
+
+  /**
+   * The run's newest attempt that exists; a verdict when any attempt of the
+   * work order is not settled or holds a reservation, or a read failed.
+   */
+  private async readAttempts(
+    run: LaneRunRecord,
+  ): Promise<{ readonly kind: 'ok'; readonly latest: AttemptRecord | null } | { readonly kind: 'verdict'; readonly verdict: Verdict }> {
+    const raw = await this.call(() => this.deps.attemptRepo.listAttemptsByWorkOrder(run.workOrderId));
+    if (!raw.ok) {
+      return { kind: 'verdict', verdict: refuse(raw.reason) };
+    }
+    const items = this.list(raw.value, MAX_LIST);
+    if (items === null) {
+      return { kind: 'verdict', verdict: refuse('store-unreadable') };
+    }
+    const byId = new Map<string, AttemptRecord>();
+    for (const item of items) {
+      const read = readAttemptRecord(item);
+      if (!read.ok || read.record.workOrderId !== run.workOrderId || byId.has(read.record.id)) {
+        return { kind: 'verdict', verdict: refuse('record-malformed') };
+      }
+      byId.set(read.record.id, read.record);
+    }
+    for (const attempt of byId.values()) {
+      if (attempt.state !== 'ended' && attempt.state !== 'cancelled' && attempt.state !== 'collected') {
+        return { kind: 'verdict', verdict: skip('live-attempt') };
+      }
+    }
+    const reservations = await this.call(() => this.deps.executionJournal.listActiveReservations());
+    if (!reservations.ok) {
+      return { kind: 'verdict', verdict: refuse(reservations.reason) };
+    }
+    const reserved = this.list(reservations.value, MAX_LIST);
+    if (reserved === null) {
+      return { kind: 'verdict', verdict: refuse('store-unreadable') };
+    }
+    for (const item of reserved) {
+      const read = readCapacityReservationRecord(item);
+      if (!read.ok) {
+        return { kind: 'verdict', verdict: refuse('record-malformed') };
+      }
+      if (byId.has(read.record.attemptId)) {
+        return { kind: 'verdict', verdict: skip('live-attempt') };
+      }
+    }
+    let latest: AttemptRecord | null = null;
+    for (const attemptId of run.attemptIds) {
+      latest = byId.get(attemptId) ?? latest;
+    }
+    return { kind: 'ok', latest };
+  }
+
+  private async release(context: RunContext, dryRun: boolean): Promise<Verdict> {
+    const { run, attempt, recordedHost, clonePath, branchName } = context;
+    const { workspace, remote } = this.deps;
+    if (
+      workspace === undefined ||
+      typeof workspace.inspectWorktreeForRemoval !== 'function' ||
+      typeof workspace.removeWorktree !== 'function' ||
+      remote?.pushBranch === undefined ||
+      remote.readRemoteBranchHead === undefined ||
+      workspace.archiveWorktreeHead === undefined
+    ) {
+      return refuse('not-configured');
+    }
+    const first = await this.inspect(context);
+    if (first.kind === 'gone') {
+      return skip('already-gone');
+    }
+    if (first.kind === 'unknown') {
+      return refuse('store-unreadable');
+    }
+    const before = this.refusalOf(first.facts, branchName);
+    if (before !== null) {
+      return refuse(before);
+    }
+    const head = first.facts.head;
+    const dirty = first.facts.tracked > 0;
+    if (first.facts.untracked > 0 || first.facts.unmerged > 0) {
+      // The preserve port saves tracked edits only: untracked files would be lost.
+      return refuse('patch-failed');
+    }
+    if (dirty && (workspace.preserveWorktreeEdits === undefined || workspace.verifySavedPatch === undefined || workspace.resetWorktreeToHead === undefined)) {
+      return refuse('not-configured');
+    }
+    if (dryRun) {
+      return skip('dry-run');
+    }
+    const archive = await this.archive(context, head);
+    if (archive !== null) {
+      return refuse(archive);
+    }
+    const pushed = await this.pushAndVerify(context, head);
+    if (pushed !== null) {
+      return refuse(pushed);
+    }
+    // Every read of the run and its journal comes before anything touches the worktree.
+    if (!(await this.stillParked(context))) {
+      return refuse('state-changed');
+    }
+    let patchPath: string | null = null;
+    if (dirty) {
+      const saved = await this.savePatch(context);
+      if (saved.kind === 'refused') {
+        return refuse(saved.reason);
+      }
+      patchPath = saved.patchPath;
+    }
+    // The last two reads, adjacent and immediately before the removal: the remote
+    // branch must still show the head, and the worktree must still be that head, clean.
+    const remoteNow = await this.remoteShows(context, head, 'remote-moved', 'remote-unverified');
+    if (remoteNow !== null) {
+      return refuse(remoteNow);
+    }
+    const second = await this.inspect(context);
+    if (second.kind !== 'inspected') {
+      return refuse('store-unreadable');
+    }
+    const after = this.refusalOf(second.facts, branchName);
+    if (after !== null) {
+      return refuse(after);
+    }
+    if (
+      second.facts.head !== head ||
+      second.facts.tracked + second.facts.untracked + second.facts.unmerged > 0 ||
+      second.facts.lastActivityIso === null
+    ) {
+      return refuse('state-changed');
+    }
+    const lastActivityIso = second.facts.lastActivityIso;
+    const removed = await this.call(() =>
+      workspace.removeWorktree({
+        repositoryRoot: clonePath,
+        worktreeRoot: context.worktreeRoot,
+        worktreePath: attempt.worktreePath,
+        expectedHead: head,
+        expectedBranch: branchName,
+        expectedLastActivityIso: lastActivityIso,
+        recordedHost,
+        manifest: { kind: 'force-unsealed', attemptId: attempt.id, approvalReference: ARCHIVE_REF_APPROVAL },
+      }),
+    );
+    if (!removed.ok) {
+      return refuse('remove-unknown');
+    }
+    const result = this.record(removed.value);
+    if (result?.['outcome'] === 'refused') {
+      return refuse('remove-refused');
+    }
+    if (result?.['outcome'] !== 'removed' || typeof result['branchTip'] !== 'string' || !COMMIT_HEX.test(result['branchTip'])) {
+      return refuse('remove-unknown');
+    }
+    const fact: WorktreeReleasedFact = {
+      runId: run.runId,
+      attemptId: attempt.id,
+      worktreePath: attempt.worktreePath,
+      branchName,
+      headSha: head,
+      patchPath,
+      releasedAtIso: context.nowIso,
+    };
+    return (await this.journalFact(context, fact)) ? { kind: 'released', fact } : refuse('journal-failed');
+  }
+
+  private refusalOf(facts: Inspected, branchName: string): WorktreeReleaseRefusalReason | null {
+    if (facts.branch === null) {
+      return 'detached';
+    }
+    if (facts.branch !== branchName) {
+      return 'branch-mismatch';
+    }
+    if (facts.locked) {
+      return 'locked';
+    }
+    return facts.busy ? 'busy' : null;
+  }
+
+  private async inspect(context: RunContext): Promise<Inspection> {
+    const { workspace } = this.deps;
+    if (workspace === undefined) {
+      return { kind: 'unknown' };
+    }
+    const raw = await this.call(() =>
+      workspace.inspectWorktreeForRemoval.call(workspace, {
+        repositoryRoot: context.clonePath,
+        worktreePath: context.attempt.worktreePath,
+        defaultRef: 'origin/main',
+        recordedHost: context.recordedHost,
+      }),
+    );
+    const result = raw.ok ? this.record(raw.value) : null;
+    if (result === null) {
+      return { kind: 'unknown' };
+    }
+    if (result['outcome'] === 'refused') {
+      return result['reason'] === 'not-a-linked-worktree' ? { kind: 'gone' } : { kind: 'unknown' };
+    }
+    const facts = result['outcome'] === 'inspected' ? this.record(result['facts']) : null;
+    const status = this.record(facts?.['status']);
+    const activity = this.record(facts?.['lastActivity']);
+    const operations = this.list(facts?.['inProgressOperations'], MAX_LIST);
+    if (facts === null || status === null || activity === null || operations === null) {
+      return { kind: 'unknown' };
+    }
+    const { head, branch, locked, processInside } = facts;
+    const { tracked, untracked, unmerged } = status;
+    if (
+      typeof head !== 'string' ||
+      !COMMIT_HEX.test(head) ||
+      (branch !== null && typeof branch !== 'string') ||
+      typeof locked !== 'boolean' ||
+      !isCount(tracked) ||
+      !isCount(untracked) ||
+      !isCount(unmerged) ||
+      typeof activity['unknown'] !== 'boolean' ||
+      (activity['iso'] !== null && typeof activity['iso'] !== 'string') ||
+      (processInside !== undefined && processInside !== null && typeof processInside !== 'boolean')
+    ) {
+      return { kind: 'unknown' };
+    }
+    return {
+      kind: 'inspected',
+      facts: {
+        head,
+        branch: branch as string | null,
+        locked,
+        busy:
+          operations.length > 0 ||
+          activity['unknown'] === true ||
+          activity['iso'] === null ||
+          (processInside !== undefined && processInside !== false),
+        tracked,
+        untracked,
+        unmerged,
+        lastActivityIso: activity['iso'],
+      },
+    };
+  }
+
+  /** GCW5's local archive: HEAD is published, patch-equivalent, or now under `refs/archive/`. */
+  private async archive(context: RunContext, head: string): Promise<WorktreeReleaseRefusalReason | null> {
+    const { workspace } = this.deps;
+    const archiveFn = workspace?.archiveWorktreeHead;
+    if (workspace === undefined || archiveFn === undefined) {
+      return 'not-configured';
+    }
+    const raw = await this.call(() =>
+      archiveFn.call(workspace, {
+        repositoryRoot: context.clonePath,
+        runId: context.run.runId,
+        head,
+        defaultRef: 'origin/main',
+        writeRef: true,
+        recordedHost: context.recordedHost,
+      }),
+    );
+    const result = raw.ok ? this.record(raw.value) : null;
+    const outcome = result?.['outcome'];
+    if (outcome === 'published' || outcome === 'patch-equivalent') {
+      return null;
+    }
+    if (outcome === 'archived' && typeof result?.['ref'] === 'string' && result['ref'].startsWith('refs/archive/')) {
+      return null;
+    }
+    return outcome === 'refused' || outcome === 'unpublished' ? 'archive-refused' : 'archive-unknown';
+  }
+
+  /** Push HEAD to the run branch (never forced), then read the remote back and require it to equal HEAD. */
+  private async pushAndVerify(context: RunContext, head: string): Promise<WorktreeReleaseRefusalReason | null> {
+    const { remote } = this.deps;
+    const push = remote?.pushBranch;
+    if (remote === undefined || push === undefined) {
+      return 'not-configured';
+    }
+    const pushed = await this.call(() =>
+      push.call(remote, {
+        repositoryRoot: context.clonePath,
+        worktreePath: context.attempt.worktreePath,
+        headSha: head,
+        branchName: context.branchName,
+        recordedHost: context.recordedHost,
+      }),
+    );
+    if (!pushed.ok || this.record(pushed.value)?.['outcome'] !== 'pushed') {
+      return 'push-failed';
+    }
+    return this.remoteShows(context, head, 'origin-unverified', 'origin-unverified');
+  }
+
+  /**
+   * Read the remote branch back: null only when it equals `head`. `moved` is
+   * the refusal for a readable answer that differs (or no branch), `unverified`
+   * for an answer that could not be read.
+   */
+  private async remoteShows(
+    context: RunContext,
+    head: string,
+    moved: WorktreeReleaseRefusalReason,
+    unverified: WorktreeReleaseRefusalReason,
+  ): Promise<WorktreeReleaseRefusalReason | null> {
+    const { remote } = this.deps;
+    const read = remote?.readRemoteBranchHead;
+    if (remote === undefined || read === undefined) {
+      return 'not-configured';
+    }
+    const remoteHead = await this.call(() =>
+      read.call(remote, { repositoryRoot: context.clonePath, branchName: context.branchName, recordedHost: context.recordedHost }),
+    );
+    const answer = remoteHead.ok ? this.record(remoteHead.value) : null;
+    if (answer?.['outcome'] !== 'read') {
+      return unverified;
+    }
+    return answer['headSha'] === head ? null : moved;
+  }
+
+  /**
+   * Save the worktree's CURRENT tracked edits as a verified patch, then reset
+   * it to HEAD. The adapter never overwrites a patch, so an existing one (the
+   * park-time patch) may be older than the worktree: it is never relied on and
+   * the current state goes to the next free sibling name (at most 8).
+   */
+  private async savePatch(
+    context: RunContext,
+  ): Promise<{ readonly kind: 'saved'; readonly patchPath: string } | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason }> {
+    const { workspace } = this.deps;
+    const preserve = workspace?.preserveWorktreeEdits;
+    const verify = workspace?.verifySavedPatch;
+    const reset = workspace?.resetWorktreeToHead;
+    if (workspace === undefined || preserve === undefined || verify === undefined || reset === undefined) {
+      return { kind: 'refused', reason: 'not-configured' };
+    }
+    const worktreePath = context.attempt.worktreePath;
+    const recordedHost = context.recordedHost;
+    const base = worktreePath + '.' + context.attempt.id;
+    let patchPath: string | null = null;
+    for (let n = 0; n <= MAX_PATCH_SIBLINGS && patchPath === null; n += 1) {
+      const candidate = n === 0 ? base + PARK_PATCH_SUFFIX : base + '.' + String(n) + PARK_PATCH_SUFFIX;
+      const preserved = await this.call(() => preserve.call(workspace, { worktreePath, patchPath: candidate, recordedHost }));
+      const result = preserved.ok ? this.record(preserved.value) : null;
+      if (result?.['outcome'] === 'preserved') {
+        const verified = await this.call(() => verify.call(workspace, { worktreePath, patchPath: candidate, recordedHost }));
+        if (!verified.ok || verified.value !== true) {
+          return { kind: 'refused', reason: 'patch-failed' };
+        }
+        patchPath = candidate;
+      } else if (!(result?.['outcome'] === 'refused' && result['reason'] === 'destination-exists')) {
+        return { kind: 'refused', reason: 'patch-failed' };
+      }
+    }
+    if (patchPath === null) {
+      // Every name is taken: keep the worktree rather than reset it unsaved.
+      return { kind: 'refused', reason: 'patch-failed' };
+    }
+    const resetResult = await this.call(() => reset.call(workspace, { worktreePath, recordedHost }));
+    return resetResult.ok && this.record(resetResult.value)?.['outcome'] === 'reset'
+      ? { kind: 'saved', patchPath }
+      : { kind: 'refused', reason: 'reset-failed' };
+  }
+
+  /** The run must still be parked, with the same park and no live attempt. */
+  private async stillParked(context: RunContext): Promise<boolean> {
+    const raw = await this.call(() => this.deps.runRepo.get(context.run.runId));
+    if (!raw.ok || raw.value === null) {
+      return false;
+    }
+    const read = readLaneRunRecord(raw.value);
+    if (!read.ok || read.record.parked === null) {
+      return false;
+    }
+    const parked = await this.readParkedAt(read.record);
+    if (parked.kind !== 'ok' || parked.parkedAtIso !== context.parkedAtIso) {
+      return false;
+    }
+    const attempts = await this.readAttempts(read.record);
+    return attempts.kind === 'ok' && attempts.latest?.id === context.attempt.id;
+  }
+
+  private async journalFact(context: RunContext, fact: WorktreeReleasedFact): Promise<boolean> {
+    const detail = formatWorktreeReleasedDetail(fact);
+    if (detail === null) {
+      return false;
+    }
+    const { attempt } = context;
+    const entry: ActionJournalEntryRecord = {
+      id: attempt.id + ':collect:worktree-released:' + String(Date.parse(context.nowIso)),
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'collect',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: context.nowIso,
+      status: 'completed',
+      sessionId: null,
+      detail,
+    };
+    const appended = await this.call(() => this.deps.executionJournal.appendJournalEntry(entry));
+    return appended.ok;
+  }
+
+  /** One outbound call under the deadline; a throw or a timeout is a typed failure. */
+  private async call<T>(fn: () => Promise<T>): Promise<Called<T>> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = this.deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+    const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), limit);
+    });
+    try {
+      const outcome = await Promise.race([fn(), deadline]);
+      return outcome === TIMED_OUT ? { ok: false, reason: 'timeout' } : { ok: true, value: outcome };
+    } catch {
+      return { ok: false, reason: 'store-unreadable' };
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /** A plain record read once; null for anything else (a Proxy, an accessor, an array, a primitive). */
+  private record(raw: unknown): Record<string, unknown> | null {
+    const snap = snapshotPlainData(raw, this.deps.isProxy);
+    return snap.ok && typeof snap.value === 'object' && snap.value !== null && !Array.isArray(snap.value)
+      ? (snap.value as Record<string, unknown>)
+      : null;
+  }
+
+  /** A dense array read once and bounded; null for a non-array, a hole, an accessor or a lying length. */
+  private list(raw: unknown, max: number): readonly unknown[] | null {
+    const snap = snapshotPlainData(raw, this.deps.isProxy, { maxArrayLength: max, maxNodes: 2_000_000 });
+    return snap.ok && Array.isArray(snap.value) ? (snap.value as readonly unknown[]) : null;
+  }
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}

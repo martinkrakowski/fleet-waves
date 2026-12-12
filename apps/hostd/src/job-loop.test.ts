@@ -837,4 +837,112 @@ describe('runJobLoop outcome artifact', () => {
     expect(aborted).toBe(true);
     expect(Date.now() - started).toBeLessThan(5_000);
   });
+
+  it('at maxJobs the outcome.json post reaches the client before runJobLoop returns', async () => {
+    const c = clock();
+    const encoded = (frames: readonly object[]): Uint8Array =>
+      new TextEncoder().encode(frames.map((frame) => `${JSON.stringify(frame)}\n`).join(''));
+    let pulls = 0;
+    const posted: Uint8Array[] = [];
+    const client = {
+      request: (request: HttpRequest): Promise<HttpResponse> => {
+        if (!request.url.endsWith('/v1/runner/pull')) {
+          return new Promise<HttpResponse>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              posted.push(request.body);
+              resolve({ status: 200, body: new Uint8Array() });
+            }, 30);
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+        }
+        pulls += 1;
+        if (pulls === 1) return Promise.resolve({ status: 200, body: encoded([grant(c.now()), job(c.now())]) });
+        return new Promise<HttpResponse>((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      },
+    };
+    const transport = createPullTransport({
+      client,
+      auth: { credentialHeaders: () => ({ authorization: 'Bearer x' }) },
+      baseUrl: 'https://runner.example.test',
+      verbs: ['host.probe'],
+      pollIntervalMs: 10,
+      requestTimeoutMs: 60_000,
+      sleep: async () => undefined,
+      maxQueued: 8,
+    });
+    const audit: AuditLog = { record: async () => ({ ok: true }) as AuditWriteResult };
+    const ends = await runJobLoop({
+      transport,
+      executor: handlerExecutor(probeMap([])),
+      registered: new Set(['host.probe']),
+      audit,
+      group: createProcessGroup(),
+      now: c.now,
+      setTimer: c.setTimer,
+      clearTimer: c.clearTimer,
+      maxJobs: 1,
+      killGraceMs: 200,
+    });
+    expect(ends.map((end) => end.end)).toEqual(['ok']);
+    const frames = posted.flatMap((body) =>
+      new TextDecoder()
+        .decode(body)
+        .split('\n')
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+    );
+    expect(frames.every((frame) => decodeJobProtocolFrame(frame).ok)).toBe(true);
+    expect(outcomesOf(frames)).toEqual([{ ok: true, result: PROBE_RESULT }]);
+  });
+
+  it('a cancel that arrives while the intent audit write is pending reports audit-failed', async () => {
+    let release: () => void = () => undefined;
+    let held = false;
+    const s = setup(handlerExecutor(probeMap([])), {
+      refuse: (entry) => entry.outcome === 'intent',
+      hold: (entry) => {
+        if (entry.id !== 'job-1/intent') return undefined;
+        held = true;
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+    });
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await waitUntil(() => held);
+    s.h.push(cancel('operator'));
+    await flush();
+    release();
+    await flush();
+    s.h.end();
+    const ends = await s.loop;
+    expect(ends).toEqual([{ jobId: 'job-1', epoch: 1, end: 'audit-failed' }]);
+    expect(outcomesOf(s.h.sent)).toEqual([{ ok: false, code: 'audit-failed' }]);
+  });
+
+  it('runJobLoop awaits an async transport close', async () => {
+    const s = setup(handlerExecutor(probeMap([])), { maxJobs: 1 });
+    const transport = s.h.transport as { close: () => Promise<void> };
+    transport.close = () => {
+      s.h.end();
+      return (async () => {
+        await settle();
+        s.h.state.closed = true;
+      })();
+    };
+    s.h.push(grant(s.c.now()));
+    s.h.push(job(s.c.now()));
+    await s.loop;
+    expect(s.h.state.closed).toBe(true);
+  });
 });

@@ -16,6 +16,7 @@ import type { LaneRunKeyStep } from './lane-run-records.js';
 import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import { snapshotPlainData } from '@fleet/shared';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { SeatFailureOutcome } from './seat-selection.js';
@@ -1214,4 +1215,110 @@ export function laneRunParkedConductCount(entries: readonly LaneRunJournalEntryR
     }
   }
   return count;
+}
+
+/** The operator-driven collect retry a resume of a run parked on a transient collect refusal may mint. */
+export type CollectManifestRetryPlan =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'mint'; readonly key: string; readonly retry: number };
+
+const COLLECT_RETRY_NONE: CollectManifestRetryPlan = { kind: 'none' };
+
+/** The detail token of a collect refusal whose frozen manifest could not be read. */
+const COLLECT_MANIFEST_UNREADABLE_DETAIL = 'manifest-unreadable';
+
+const COLLECT_RETRY_SNAPSHOT_LIMITS = {
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: 4096,
+  maxNodes: 65536,
+  maxStringLength: 4096,
+} as const;
+
+function snapshotField(entry: unknown, field: string): unknown {
+  if (typeof entry !== 'object' || entry === null) {
+    return undefined;
+  }
+  return (entry as Record<string, unknown>)[field];
+}
+
+/**
+ * Plan the retry a resume mints when the run's latest collect of `round`
+ * refused only because the frozen manifest could not be read (a throwing or
+ * null read, journaled with detail `manifest-unreadable`). It mints the same
+ * round, seat and attempt ordinal under the next `/retry<n>` so the next
+ * advance reconciles it and reads the manifest again. A digest mismatch, a
+ * null detail, a legacy key without an attempt ordinal, retry 9, an existing
+ * unread retry intent, another run's entries and any hostile input plan
+ * `none`. Never throws; `entries` is read once through `snapshotPlainData`
+ * (a journal over 4096 entries is refused and replays as today).
+ */
+export function planCollectManifestRetry(
+  entries: unknown, runId: unknown, round: unknown, isProxy: unknown,
+): CollectManifestRetryPlan {
+  try {
+    if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+      return COLLECT_RETRY_NONE;
+    }
+    if (typeof round !== 'number' || !Number.isInteger(round) || round < 0 || round > 2) {
+      return COLLECT_RETRY_NONE;
+    }
+    const snapshot = snapshotPlainData(entries, isProxy as Parameters<typeof snapshotPlainData>[1], COLLECT_RETRY_SNAPSHOT_LIMITS);
+    if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+      return COLLECT_RETRY_NONE;
+    }
+    const list = snapshot.value as readonly unknown[];
+    const intents: ParsedLaneRunKey[] = [];
+    for (const entry of list) {
+      if (snapshotField(entry, 'kind') !== 'intent' || snapshotField(entry, 'runId') !== runId) {
+        continue;
+      }
+      const key = snapshotField(entry, 'key');
+      const parsed = typeof key === 'string' ? parseLaneRunKey(key) : null;
+      if (parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.round === round && parsed.step === 'collect') {
+        intents.push(parsed);
+      }
+    }
+    const last = intents[intents.length - 1];
+    if (last === undefined || last.kind !== 'step' || last.attemptOrdinal === null) {
+      return COLLECT_RETRY_NONE;
+    }
+    const retry0 = last.retry ?? 0;
+    const lastKey = buildLaneRunStepKey({
+      runId, round, step: 'collect', seatIndex: last.seatIndex, attemptOrdinal: last.attemptOrdinal, head12: null, retry: last.retry,
+    });
+    if (!lastKey.ok) {
+      return COLLECT_RETRY_NONE;
+    }
+    let result: unknown = null;
+    for (const entry of list) {
+      if (
+        snapshotField(entry, 'kind') === 'result' && snapshotField(entry, 'runId') === runId &&
+        snapshotField(entry, 'key') === lastKey.key && !isNonFinalLaneRunOutcome(snapshotField(entry, 'outcome') as LaneRunJournalOutcome)
+      ) {
+        result = entry;
+      }
+    }
+    if (
+      result === null || snapshotField(result, 'outcome') !== 'refused' ||
+      snapshotField(result, 'reasonCode') !== 'collect-refused' ||
+      snapshotField(result, 'detail') !== COLLECT_MANIFEST_UNREADABLE_DETAIL
+    ) {
+      return COLLECT_RETRY_NONE;
+    }
+    const next = retry0 + 1;
+    if (next < 1 || next > LANE_RUN_MAX_RETRY) {
+      return COLLECT_RETRY_NONE;
+    }
+    if (intents.some((parsed) =>
+      parsed.kind === 'step' && parsed.seatIndex === last.seatIndex && parsed.attemptOrdinal === last.attemptOrdinal && (parsed.retry ?? 0) === next)) {
+      return COLLECT_RETRY_NONE;
+    }
+    const built = buildLaneRunStepKey({
+      runId, round, step: 'collect', seatIndex: last.seatIndex, attemptOrdinal: last.attemptOrdinal, head12: null, retry: next,
+    });
+    return built.ok ? { kind: 'mint', key: built.key, retry: next } : COLLECT_RETRY_NONE;
+  } catch {
+    return COLLECT_RETRY_NONE;
+  }
 }

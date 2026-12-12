@@ -1,7 +1,11 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
+  RECEIPT_CARRY_MAX_CHAIN_LINKS,
   premergeCarryMatches,
+  qualifyBaseMergeCarryChain,
   qualifyBaseMergeCarry,
   readPremergeCarry,
   receiptCarryRefusalIsTransient,
@@ -159,5 +163,147 @@ describe('premerge carry record', () => {
     expect(readPremergeCarry({ ...carry(), reason: 'whatever' })).toBeNull();
     expect(readPremergeCarry({ ...carry(), extra: 1 })).toBeNull();
     expect(readPremergeCarry(null)).toBeNull();
+  });
+});
+
+const isProxy = (value: unknown): boolean => types.isProxy(value);
+const SHA_C1 = '1'.repeat(40);
+const SHA_C2 = '2'.repeat(40);
+const SHA_C3 = '3'.repeat(40);
+
+/** A chain of `count` clean links; link i reviews head i and produces head i + 1. */
+function chainLinks(count: number): Record<string, unknown>[] {
+  const heads = [REVIEWED, SHA_C1, SHA_C2, SHA_C3, NEW_HEAD];
+  const links: Record<string, unknown>[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const reviewed = heads[index] as string;
+    const next = heads[index + 1] as string;
+    links.push(clean({ reviewedHeadSha: reviewed, newHeadSha: next, newHeadParents: [reviewed, MAIN_PARENT] }));
+  }
+  return links;
+}
+
+function chainOf(links: unknown): ReturnType<typeof qualifyBaseMergeCarryChain> {
+  return qualifyBaseMergeCarryChain({ links }, isProxy);
+}
+
+const INVALID_CHAIN = { carry: false, reason: 'invalid-input' };
+
+describe('qualifyBaseMergeCarryChain', () => {
+  it('carries a single clean merge and returns only carry and reason', () => {
+    const result = chainOf(chainLinks(1));
+    expect(result).toEqual({ carry: true, reason: 'base-merge-clean' });
+    expect(Object.keys(result)).toEqual(['carry', 'reason']);
+  });
+
+  it('carries a 3-link chain whose reviewed heads follow the previous new heads', () => {
+    expect(RECEIPT_CARRY_MAX_CHAIN_LINKS).toBe(3);
+    expect(chainOf(chainLinks(3))).toEqual({ carry: true, reason: 'base-merge-clean' });
+  });
+
+  it('refuses a 4-link chain with chain-too-long', () => {
+    expect(chainOf(chainLinks(4))).toEqual({ carry: false, reason: 'chain-too-long' });
+  });
+
+  it('refuses a chain link whose reviewed head does not match the previous new head', () => {
+    const links = chainLinks(3);
+    links[1] = { ...links[1], reviewedHeadSha: SHA_C3, newHeadParents: [SHA_C3, MAIN_PARENT] };
+    expect(chainOf(links)).toEqual({ carry: false, reason: 'first-parent-not-reviewed-head' });
+  });
+
+  it('refuses when a later link has its second parent off the base branch', () => {
+    const links = chainLinks(3);
+    links[2] = { ...links[2], secondParentOnBase: false };
+    expect(chainOf(links)).toEqual({ carry: false, reason: 'second-parent-not-on-base' });
+  });
+
+  it('refuses a non-merge link with not-a-merge-commit', () => {
+    const links = chainLinks(2);
+    links[1] = { ...links[1], newHeadParents: [SHA_C1] };
+    expect(chainOf(links)).toEqual({ carry: false, reason: 'not-a-merge-commit' });
+  });
+
+  it('refuses a hand-resolved merge link with conflict-resolved', () => {
+    const links = chainLinks(2);
+    links[0] = { ...links[0], newHeadTreeSha: 'f'.repeat(40) };
+    expect(chainOf(links)).toEqual({ carry: false, reason: 'conflict-resolved' });
+  });
+
+  it('refuses a link with unknown evidence with unknown-evidence', () => {
+    for (const field of ['secondParentOnBase', 'mainRangeBaseSha', 'automaticMergeTreeSha', 'prChangedPaths']) {
+      const links = chainLinks(2);
+      links[1] = { ...links[1], [field]: null };
+      expect(chainOf(links)).toEqual({ carry: false, reason: 'unknown-evidence' });
+    }
+  });
+
+  it('refuses a link whose PR paths differ from the reviewed paths and one with red or pending CI', () => {
+    const wide = chainLinks(1);
+    wide[0] = { ...wide[0], prChangedPaths: ['src/a.ts'] };
+    expect(chainOf(wide)).toEqual({ carry: false, reason: 'lane-authored-change' });
+    const red = chainLinks(1);
+    red[0] = { ...red[0], ci: 'failed' };
+    expect(chainOf(red)).toEqual({ carry: false, reason: 'ci-red' });
+    const pending = chainLinks(1);
+    pending[0] = { ...pending[0], ci: 'pending' };
+    expect(chainOf(pending)).toEqual({ carry: false, reason: 'ci-not-ready' });
+  });
+
+  it('accepts a path list over the default snapshot bound and refuses a list over the cap as too-many-paths', () => {
+    const many = Array.from({ length: 2000 }, (_, index) => `src/f${index}.ts`);
+    const wide = chainLinks(1);
+    wide[0] = { ...wide[0], prChangedPaths: many, laneChangedPaths: [...many].reverse() };
+    expect(chainOf(wide)).toEqual({ carry: true, reason: 'base-merge-clean' });
+    const huge = Array.from({ length: 5001 }, (_, index) => `src/f${index}.ts`);
+    const over = chainLinks(1);
+    over[0] = { ...over[0], prChangedPaths: huge, laneChangedPaths: huge };
+    expect(chainOf(over)).toEqual({ carry: false, reason: 'too-many-paths' });
+  });
+
+  it('refuses hostile input with invalid-input and never throws', () => {
+    let getterRan = false;
+    const throwing = { ...clean() };
+    Object.defineProperty(throwing, 'ci', {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        throw new Error('boom');
+      },
+    });
+    const sparse = chainLinks(2);
+    delete (sparse as unknown as Record<number, unknown>)[1];
+    const proxied = new Proxy({ links: chainLinks(1) }, {});
+    const proxiedLink = [new Proxy(chainLinks(1)[0] as object, {})];
+    const arrayLike = { length: 2 ** 31, 0: chainLinks(1)[0] };
+    const polluted = JSON.parse(`{"links":[],"__proto__":{"x":1}}`) as unknown;
+    const hostile: unknown[] = [
+      qualifyBaseMergeCarryChain(null, isProxy),
+      qualifyBaseMergeCarryChain(undefined, isProxy),
+      qualifyBaseMergeCarryChain('links', isProxy),
+      qualifyBaseMergeCarryChain({ links: { length: 1, 0: chainLinks(1)[0] } }, isProxy),
+      qualifyBaseMergeCarryChain({ links: arrayLike }, isProxy),
+      chainOf(sparse),
+      chainOf([]),
+      chainOf('x'),
+      chainOf([1]),
+      chainOf([null]),
+      chainOf([{ ...clean(), attemptId: 7 }]),
+      chainOf([{ ...clean(), newHeadSha: 7 }]),
+      chainOf([throwing]),
+      chainOf(proxiedLink),
+      qualifyBaseMergeCarryChain(proxied, isProxy),
+      qualifyBaseMergeCarryChain(polluted, isProxy),
+      qualifyBaseMergeCarryChain({ links: chainLinks(1), extra: true }, isProxy),
+      qualifyBaseMergeCarryChain({ links: chainLinks(1), constructor: 1 }, isProxy),
+      qualifyBaseMergeCarryChain({ links: chainLinks(1), prototype: 1 }, isProxy),
+      qualifyBaseMergeCarryChain({ links: [{ ...clean(), extra: 1 }] }, isProxy),
+      qualifyBaseMergeCarryChain({ links: chainLinks(1) }, () => {
+        throw new Error('detector');
+      }),
+    ];
+    expect(getterRan).toBe(false);
+    for (const result of hostile) {
+      expect(result).toEqual(INVALID_CHAIN);
+    }
   });
 });

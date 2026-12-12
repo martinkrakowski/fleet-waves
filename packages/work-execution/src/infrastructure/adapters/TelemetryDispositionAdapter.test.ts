@@ -367,5 +367,6 @@ describe('TelemetryDispositionAdapter two writers on one state directory', () =>
     for (const id of spansB) {
       expect(read.record.spans[TRACE_A]![id]).toBe('rejected:http-4xx');
     }
-  });
+    // The default 5 s vitest limit is the flake: 81 writes, each syncing a file and its directory, take about 3.5 s idle and over 7 s contended; the 30 s lock timeout already covers lock waits.
+  }, 30_000);
 });

@@ -3093,8 +3093,9 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     // 4b. Artifact-manifest gate (C2'): after every git and activity guard has
     //     succeeded, the manifest decides. An uncollected worktree is refused;
-    //     a force-unsealed request (owner approval already consumed by the use
-    //     case) proceeds; a sealed request is removed only when the manifest
+    //     a force-unsealed request (an owner approval already consumed by the use
+    //     case, or the `archive-ref` token of a conductor gc of a terminal
+    //     run whose branch was just archived) proceeds; a sealed request is removed only when the manifest
     //     on disk still verifies, and an unreadable check is unknown — never
     //     missing, never clean.
     if (!skipManifest) {

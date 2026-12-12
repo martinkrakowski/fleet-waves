@@ -43,6 +43,20 @@ export interface SdkApiReviewGenerateOptions {
    * unavailable; this only absorbs a transient blip, so it is deliberately low.
    */
   readonly maxRetries?: number;
+  /**
+   * Observes each review call. Fire-and-forget: it is never awaited, its throws
+   * and rejections are swallowed, and it is abandoned after a deadline, so it
+   * cannot delay or fail the review. It carries only the event below.
+   */
+  readonly onTelemetry?: (event: SdkApiReviewTelemetryEvent) => void | Promise<void>;
+}
+
+export interface SdkApiReviewTelemetryEvent {
+  readonly model: string;
+  readonly outcome: 'ok' | 'no-object' | 'error';
+  readonly wallSeconds: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
 }
 
 /**
@@ -50,6 +64,40 @@ export interface SdkApiReviewGenerateOptions {
  * any inbound Authorization header and sets the real one from its own key file.
  */
 const PROXY_INJECTS_THE_KEY = 'proxy-injects-the-real-key';
+
+const TELEMETRY_HOOK_DEADLINE_MS = 1000;
+
+function reportTelemetry(
+  hook: SdkApiReviewGenerateOptions['onTelemetry'],
+  event: SdkApiReviewTelemetryEvent,
+): void {
+  if (hook === undefined) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, TELEMETRY_HOOK_DEADLINE_MS);
+    timer.unref();
+  });
+  // Schedule the hook in a macrotask, not a microtask. A
+  // `Promise.resolve().then(...)` microtask is queued while the review call is
+  // still returning, so it runs BEFORE the caller's own `await` continuation
+  // and slow synchronous hook work there would delay the caller resuming —
+  // exactly what the fire-and-forget guarantee forbids. Microtasks always
+  // drain before timers, so with a timer-scheduled hook the caller always
+  // resumes first (fix-round finding, 2026-12).
+  const invocation = new Promise<void>((resolve, reject) => {
+    const scheduled = setTimeout(() => {
+      Promise.resolve()
+        .then(() => hook(event))
+        .then(resolve, reject);
+    }, 0);
+    scheduled.unref();
+  });
+  void Promise.race([invocation, deadline])
+    .catch(() => {})
+    .finally(() => clearTimeout(timer));
+}
 
 export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions): ApiReviewGenerate {
   // The provider library is imported lazily, on first call of the returned
@@ -86,9 +134,17 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       supportsStructuredOutputs: structured,
     });
 
+    const started = Date.now();
+    const wallSeconds = (): number => (Date.now() - started) / 1000;
+
     let generated;
     try {
       generated = await generateObject!({
+        // AI SDK telemetry turns on by default once an integration is
+        // registered globally. Disabling it here means no SDK span, prompt,
+        // completion, diff, brief or header can reach an external tracer; all
+        // review telemetry flows through fleet-v2's allow-listed run-telemetry path.
+        telemetry: { isEnabled: false },
         model: provider.chatModel(options.model),
         schema: jsonSchema!(API_REVIEW_VERDICT_SCHEMA),
         schemaName: 'review_verdict',
@@ -104,8 +160,10 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       // classified as a transport failure (pre-merge finding 5). Every other
       // error keeps propagating so the transport can classify it.
       if (NoObjectGeneratedError!.isInstance(error)) {
+        reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'no-object', wallSeconds: wallSeconds() });
         return { object: undefined, noObject: true };
       }
+      reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'error', wallSeconds: wallSeconds() });
       throw error;
     }
 
@@ -123,16 +181,19 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       return feature === '' ? type : `${type}:${feature}`;
     });
 
+    const usage = {
+      ...(typeof generated.usage?.inputTokens === 'number' ? { inputTokens: generated.usage.inputTokens } : {}),
+      ...(typeof generated.usage?.outputTokens === 'number' ? { outputTokens: generated.usage.outputTokens } : {}),
+    };
+    reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'ok', wallSeconds: wallSeconds(), ...usage });
+
     return {
       object: generated.object,
       // This call declares no tools and spawns no process, so nothing it did
       // could have written. The transport reports read-only only on this.
       readOnly: true,
       warnings,
-      usage: {
-        ...(typeof generated.usage?.inputTokens === 'number' ? { inputTokens: generated.usage.inputTokens } : {}),
-        ...(typeof generated.usage?.outputTokens === 'number' ? { outputTokens: generated.usage.outputTokens } : {}),
-      },
+      usage,
     };
   };
 }

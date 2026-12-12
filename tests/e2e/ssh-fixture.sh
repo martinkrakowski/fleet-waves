@@ -163,6 +163,32 @@ cat "$d/client_key.pub" > "$d/authorized_keys"
 
 chmod 600 "$d/authorized_keys"
 
+# The forced-command alias `fleet-e2e-hostd` binds the key to the built host
+# agent, so a plain remote command never runs. It is set up only when the
+# built agent and node exist and every path that goes into an authorized_keys
+# line is plain (no quote, space or newline); otherwise it is skipped silently.
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+hostd_bin="$repo/apps/hostd/dist/bin.js"
+node_bin=$(command -v node 2>/dev/null || true)
+plain() {
+  case "$1" in
+    '' | *[!A-Za-z0-9/._-]*) return 1 ;;
+  esac
+}
+hostd_ok=false
+if [ -f "$hostd_bin" ] && [ -n "$node_bin" ] && plain "$node_bin" && plain "$repo" && plain "$d"; then
+  hostd_ok=true
+fi
+if [ "$hostd_ok" = true ]; then
+  mkdir -p "$d/hostd/state" "$d/worktrees" "$d/xdg"
+  chmod 700 "$d/hostd" "$d/hostd/state" "$d/worktrees" "$d/xdg"
+  ssh-keygen -q -N '' -t ed25519 -f "$d/hostd_key" || die 'hostd client key generation failed'
+  printf '{"worktreeRoots":["%s"],"gateStateDir":"%s"}\n' "$d/worktrees" "$d/xdg/fleet-v2/gate-jobs" > "$d/hostd/config.json"
+  chmod 600 "$d/hostd/config.json"
+  printf 'restrict,command="%s %s --stdio --config %s --state-dir %s" %s\n' \
+    "$node_bin" "$hostd_bin" "$d/hostd/config.json" "$d/hostd/state" "$(cat "$d/hostd_key.pub")" >> "$d/authorized_keys"
+fi
+
 # Pick a free high port: try 5 random ports in 40000..60000 with sshd until
 # one of them stays up AND answers on TCP. The daemon's exit status is
 # checked, the pid file is awaited with a bounded loop, and a daemon that
@@ -188,6 +214,7 @@ while [ "$attempt" -lt 5 ]; do
     echo 'StrictModes no'
     echo "PidFile $d/sshd.pid"
     echo 'PermitUserEnvironment no'
+    echo 'AcceptEnv XDG_STATE_HOME'
     echo "AllowUsers $user"
   } > "$cfg"
   rm -f "$d/sshd.pid" "$d/sshd.log"
@@ -257,6 +284,32 @@ chmod 600 "$home/.ssh/known_hosts"
   echo "UserKnownHostsFile $home/.ssh/known_hosts"
   echo 'StrictHostKeyChecking yes'
   echo 'BatchMode yes'
+  # Multiplex the plain alias: the e2e suite carries many single commands
+  # through it (git reads, existence probes, job polls) and one key exchange
+  # per command dominates the suite's wall clock. Every later command rides
+  # the first connection; `ControlPersist 10` keeps the master only briefly,
+  # and `stop` reaps any master left over either way (its argv carries this
+  # config path, so the forwarder scan signals it).
+  echo 'ControlMaster auto'
+  echo "ControlPath $d/ctl-%r@%h:%p"
+  echo 'ControlPersist 10'
+  if [ "$hostd_ok" = true ]; then
+    echo "SetEnv XDG_STATE_HOME=$d/xdg"
+    echo ''
+    echo 'Host fleet-e2e-hostd'
+    echo 'HostName 127.0.0.1'
+    echo "Port $port"
+    echo "User $user"
+    echo "IdentityFile $d/hostd_key"
+    echo 'IdentitiesOnly yes'
+    echo "UserKnownHostsFile $home/.ssh/known_hosts"
+    echo 'StrictHostKeyChecking yes'
+    echo 'BatchMode yes'
+    # No multiplexing here on purpose: the agent session's ssh child must end
+    # the moment the forced-command agent ends, which is what turns a killed
+    # agent into the session's transport failure and the ssh fallback.
+    echo "SetEnv XDG_STATE_HOME=$d/xdg"
+  fi
 } > "$home/.ssh/config"
 chmod 600 "$home/.ssh/config"
 

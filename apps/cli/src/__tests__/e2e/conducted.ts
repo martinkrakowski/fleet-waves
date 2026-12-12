@@ -1024,6 +1024,7 @@ export async function startConductedFixture(
         },
         reviewSpawn: review.reviewSpawn,
         detachedGateJobOptions: { root: gateJobsRoot },
+        gateSettleMs: e2e.gateSettleMs,
       });
     };
     const runtime = buildRuntime(installation);

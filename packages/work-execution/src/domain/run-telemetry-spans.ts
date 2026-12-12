@@ -12,7 +12,7 @@
  * half-built.
  */
 
-import { billingOf } from '@fleet/shared';
+import { billingOf, snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { parseLaneRunKey, stopModeOfKey, type ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_TERMINAL_STATES } from './value-objects/LaneRunState.vo.js';
 import { CAPACITY_RELEASE_STATES } from './value-objects/AttemptState.vo.js';
@@ -45,7 +45,13 @@ import {
 } from './run-telemetry-ids.js';
 import { isTelemetryZonedInstant, TELEMETRY_MAX_EVENTS, TelemetrySpan } from './run-telemetry.js';
 import type { TelemetrySpanEvent, TelemetrySpanName, TelemetrySpanStatus } from './run-telemetry.js';
-import { TELEMETRY_PLAN_SEAT_TOOLS, TELEMETRY_SEAT_CALL_OUTCOMES } from './run-telemetry-attributes.js';
+import {
+  isTelemetryModelId,
+  TELEMETRY_PLAN_SEAT_TOOLS,
+  TELEMETRY_RESULTS,
+  TELEMETRY_REVIEW_KINDS,
+  TELEMETRY_SEAT_CALL_OUTCOMES,
+} from './run-telemetry-attributes.js';
 import type { TelemetrySpanKind } from './run-telemetry-attributes.js';
 
 /** The plain input facts of the run mapper (plan §3.3): no raw id leaves it. */
@@ -1135,6 +1141,147 @@ export function seatCallSpan(hmac: TelemetryHmac, facts: unknown): TelemetrySpan
         'fleet.usage.wall_seconds': wallSeconds,
         ...(labelDigest === null ? {} : { 'fleet.seat.label_digest': labelDigest }),
       },
+      events: [],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** The exact own keys of the facts `apiReviewSpan` maps; every other key of an event is dropped. */
+const API_REVIEW_FACT_KEYS = [
+  'callId', 'attemptId', 'runId', 'model', 'provider', 'outcome', 'kind', 'result', 'inputTokens', 'outputTokens',
+  'wallSeconds', 'nowIso',
+] as const;
+
+/** The bounds of one API review event: a flat record of scalars, so anything wider or deeper is refused. */
+const API_REVIEW_SNAPSHOT_LIMITS = { maxDepth: 2, maxKeys: 32, maxArrayLength: 0, maxNodes: 64, maxStringLength: 4096 };
+
+const API_REVIEW_PROTOTYPE_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+function isOneOfString(value: unknown, allowed: readonly string[]): boolean {
+  return typeof value === 'string' && allowed.includes(value);
+}
+
+function isSafeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Map one API review event to a closed `review` LLM span (seat tool `api`, billing
+ * `metered`), parented under the attempt identity in the run trace, or in the
+ * hand-run attempt trace when `runId` is null. The event is untrusted: it is
+ * snapshotted once through `snapshotPlainData` and only the fields of
+ * API_REVIEW_FACT_KEYS are mapped, so the diff, brief and finding text of a
+ * review never reach the span. Null on any refusal or invalid field; never throws.
+ */
+export function apiReviewSpan(hmac: TelemetryHmac, event: unknown, isProxy: IsProxy): TelemetrySpan | null {
+  try {
+    const snapshot = snapshotPlainData(event, isProxy, API_REVIEW_SNAPSHOT_LIMITS);
+    if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+      return null;
+    }
+    const value = snapshot.value as Record<string, unknown>;
+    if (Object.keys(value).some((key) => API_REVIEW_PROTOTYPE_KEYS.includes(key))) {
+      return null;
+    }
+    const mapped: Record<string, unknown> = {
+      callId: value.callId,
+      attemptId: value.attemptId,
+      runId: value.runId ?? null,
+      model: value.model,
+      provider: value.provider ?? null,
+      outcome: value.outcome,
+      kind: value.kind ?? null,
+      result: value.result ?? null,
+      inputTokens: value.inputTokens ?? null,
+      outputTokens: value.outputTokens ?? null,
+      wallSeconds: value.wallSeconds,
+      nowIso: value.nowIso,
+    };
+    if (!hasExactKeys(mapped, API_REVIEW_FACT_KEYS)) {
+      return null;
+    }
+    const { callId, attemptId, runId, model, provider, outcome, kind, result, inputTokens, outputTokens, wallSeconds, nowIso } = mapped;
+    const callInput = telemetryHashInput(callId);
+    const attemptInput = telemetryHashInput(attemptId);
+    if (callInput === null || attemptInput === null) {
+      return null;
+    }
+    if (!isTelemetryModelId(model) || (provider !== null && (provider === 'api' || !isTelemetryModelId(provider)))) {
+      return null;
+    }
+    if (!isOneOfString(outcome, TELEMETRY_SEAT_CALL_OUTCOMES)) {
+      return null;
+    }
+    if ((kind !== null && !isOneOfString(kind, TELEMETRY_REVIEW_KINDS)) || (result !== null && !isOneOfString(result, TELEMETRY_RESULTS))) {
+      return null;
+    }
+    if ((inputTokens !== null && !isSafeCount(inputTokens)) || (outputTokens !== null && !isSafeCount(outputTokens))) {
+      return null;
+    }
+    if (typeof wallSeconds !== 'number' || !Number.isFinite(wallSeconds) || wallSeconds < 0) {
+      return null;
+    }
+    if (!isTelemetryZonedInstant(nowIso)) {
+      return null;
+    }
+    const root = runId === null ? attemptTraceRoot(attemptInput) : runTraceRoot(runId);
+    if (root === null) {
+      return null;
+    }
+    const traceId = telemetryTraceId(hmac, root);
+    const callIdentity = reviewReceiptIdentity(callInput);
+    const parentIdentity = attemptIdentity(attemptInput);
+    if (callIdentity === null || parentIdentity === null) {
+      return null;
+    }
+    const spanId = telemetrySpanId(hmac, root, callIdentity);
+    const parentSpanId = telemetrySpanId(hmac, root, parentIdentity);
+    if (traceId === null || spanId === null || parentSpanId === null) {
+      return null;
+    }
+    const attributes: Record<string, unknown> = {
+      'fleet.seat.tool': 'api',
+      'fleet.seat.billing': 'metered',
+      'fleet.seat.model': model,
+      'llm.model_name': model,
+      'fleet.outcome': outcome,
+      'fleet.usage.wall_seconds': wallSeconds,
+    };
+    if (runId !== null) {
+      attributes['fleet.run.id'] = runId;
+    }
+    if (provider !== null) {
+      attributes['llm.provider'] = provider;
+    }
+    if (kind !== null) {
+      attributes['fleet.review.kind'] = kind;
+    }
+    if (result !== null) {
+      attributes['fleet.review.result'] = result;
+    }
+    if (typeof inputTokens === 'number') {
+      attributes['llm.token_count.prompt'] = inputTokens;
+    }
+    if (typeof outputTokens === 'number') {
+      attributes['llm.token_count.completion'] = outputTokens;
+    }
+    if (typeof inputTokens === 'number' && typeof outputTokens === 'number') {
+      attributes['llm.token_count.total'] = inputTokens + outputTokens;
+    }
+    const endMs = Date.parse(nowIso);
+    const startMs = Math.max(0, endMs - Math.round(wallSeconds * 1000));
+    return TelemetrySpan.build({
+      traceId,
+      spanId,
+      parentSpanId,
+      name: 'review',
+      kind: 'LLM',
+      startIso: new Date(startMs).toISOString(),
+      endIso: new Date(endMs).toISOString(),
+      status: { code: outcome === 'error' || outcome === 'timeout' ? 'error' : 'ok', reasonCode: null },
+      attributes,
       events: [],
     });
   } catch {

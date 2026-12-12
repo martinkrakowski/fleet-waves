@@ -78,6 +78,15 @@ export interface AttemptArtifactAdapterOptions {
   ) => ExecutorForRecordedHostResult;
 }
 
+/**
+ * The recorded host is not resolvable in the installation (unknown, renamed or
+ * unsupported): a permanent refusal, never a transient read failure. The
+ * conductor's dispatch retry recognises it by `name` and parks at once.
+ */
+class UnresolvableRecordedHostError extends Error {
+  override readonly name = 'UnresolvableRecordedHostError';
+}
+
 /** Wall-clock budget for one brief-placement command (`mkdir`). */
 const BRIEF_WRITE_TIMEOUT_MS = 60 * 1000;
 
@@ -144,7 +153,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     ) {
       const resolved = this.options.executorForRecordedHost(recordedHost);
       if (!resolved.ok) {
-        throw new Error(resolved.reason);
+        throw new UnresolvableRecordedHostError(resolved.reason);
       }
       return resolved.executor;
     }

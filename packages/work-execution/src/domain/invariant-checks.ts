@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV16). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV17). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -32,6 +32,7 @@ export const INVARIANT_IDS = [
   "INV14",
   "INV15",
   "INV16",
+  "INV17",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -204,6 +205,12 @@ export interface InvariantSnapshot {
   readonly premergePendingRuns: InvariantProbe<readonly { readonly sinceIso: string }[]>;
   /** INV16: the parked runs, oldest first, each with the ISO time it was parked. Timestamps only. */
   readonly parkedRuns: InvariantProbe<readonly { readonly parkedSinceIso: string }[]>;
+  /** INV17: the required-check state of the base branch's head commit, read from the forge. Names and codes only. */
+  readonly defaultBranchCi: InvariantProbe<{
+    readonly baseBranch: string;
+    readonly headSha: string;
+    readonly state: "green" | "red" | "pending";
+  }>;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -234,6 +241,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV14: "activeRunsBacklog",
   INV15: "premergePendingRuns",
   INV16: "parkedRuns",
+  INV17: "defaultBranchCi",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -773,6 +781,37 @@ function inv16(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
+const DEFAULT_BRANCH_CI_KEYS: readonly string[] = ["baseBranch", "headSha", "state"];
+const DEFAULT_BRANCH_CI_STATES: readonly string[] = ["green", "red", "pending"];
+const HEX_40 = /^[0-9a-f]{40}$/;
+
+/** INV17: the base branch's required checks. A record of exactly three fields; any other shape is malformed. */
+function inv17(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  if (Object.keys(p).some((key) => !DEFAULT_BRANCH_CI_KEYS.includes(key))) return MALFORMED;
+  const baseBranch = own(p, "baseBranch");
+  const headSha = own(p, "headSha");
+  const state = own(p, "state");
+  if (
+    typeof baseBranch !== "string" ||
+    baseBranch === "" ||
+    typeof headSha !== "string" ||
+    !HEX_40.test(headSha) ||
+    typeof state !== "string" ||
+    !DEFAULT_BRANCH_CI_STATES.includes(state)
+  ) {
+    return MALFORMED;
+  }
+  const head = `head=${headSha.slice(0, 12)}`;
+  if (state === "red") {
+    return {
+      verdict: "fail",
+      evidence: ["check=default-branch-required-ci", `branch=${baseBranch}`, head, "state=red"],
+    };
+  }
+  return { verdict: "ok", evidence: [`branch=${baseBranch}`, head, `state=${state}`] };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -906,6 +945,8 @@ export function evaluateInvariants(
     if (!isZonedIsoDateTime(nowIso)) return allUnknown("invalid-clock", "");
     const nowMs = Date.parse(nowIso);
 
+    // A null or undefined snapshot is an invalid snapshot, not hostile input: there is nothing to walk.
+    if (snapshot === undefined || snapshot === null) return allUnknown("invalid-snapshot", nowIso);
     const snap = snapshotPlainData(snapshot, isProxy, LIMITS);
     if (!snap.ok) return allUnknown("hostile-input", nowIso);
     const tsnap = snapshotPlainData(
@@ -923,10 +964,15 @@ export function evaluateInvariants(
     return INVARIANT_IDS.map((id): InvariantResult => {
       const probe = own(s, PROBE_KEYS[id]);
       let outcome: Outcome;
-      if (probe === undefined || probe === null) {
+      if (probe === undefined) {
         outcome = {
           verdict: "unknown",
           evidence: ["refusal:invalid-snapshot"],
+        };
+      } else if (probe === null) {
+        outcome = {
+          verdict: "unknown",
+          evidence: ["refusal:malformed-field"],
         };
       } else if (isRec(probe) && own(probe, "unavailable") === true) {
         outcome = UNAVAILABLE;
@@ -977,8 +1023,11 @@ export function evaluateInvariants(
           case "INV15":
             outcome = inv15(probe, t, nowMs);
             break;
-          default:
+          case "INV16":
             outcome = inv16(probe, t, nowMs);
+            break;
+          case "INV17":
+            outcome = inv17(probe);
             break;
         }
       }

@@ -280,6 +280,8 @@ export interface SeatSection {
   readonly roles: readonly SeatRole[];
   readonly costClass: CostClass;
   readonly health?: SeatHealth;
+  /** Optional bare provider wire model id used only by the `api` review transport. */
+  readonly reviewApiModel?: string;
 }
 
 /** One ordered step of a role's chain. */
@@ -1074,6 +1076,8 @@ export interface SeatModel {
   readonly roles: readonly SeatRole[];
   readonly costClass?: CostClass;
   readonly health?: SeatHealth;
+  /** Optional bare provider wire model id used only by the `api` review transport. */
+  readonly reviewApiModel?: string;
 }
 
 /**

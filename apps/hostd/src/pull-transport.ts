@@ -47,6 +47,8 @@ export interface PullTransportOptions {
   readonly maxResponseFrames?: number;
   /** Most bytes one pull response may carry; a larger response is refused whole. Default 4 MiB. */
   readonly maxResponseBytes?: number;
+  /** Longest `close()` waits for a queued frame post before aborting it. A positive safe integer; default 5000. */
+  readonly closeDrainMs?: number;
 }
 
 const NEWLINE = 0x0a;
@@ -103,6 +105,7 @@ async function readCredentialHeaders(auth: RunnerAuth, use: CredentialUse): Prom
 
 const DEFAULT_MAX_RESPONSE_FRAMES = 64;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_CLOSE_DRAIN_MS = 5_000;
 
 /** A limit is used only as a positive safe integer; anything else (Infinity, NaN, negative, fractional) is the default. */
 function limitOrDefault(value: number | undefined, fallback: number): number {
@@ -143,15 +146,20 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
   const pullBody = new TextEncoder().encode(JSON.stringify({ v: 1, verbs: [...options.verbs] }));
   const tokens = new Map<string, string>();
   const queue: QueuedFrame[] = [];
+  let closing = false;
   let closed = false;
   let failed = false;
   let pumping = false;
+  let pumpDone: Promise<void> | undefined;
+  let closeDrain: Promise<void> | undefined;
   const maxResponseFrames = limitOrDefault(options.maxResponseFrames, DEFAULT_MAX_RESPONSE_FRAMES);
   const maxResponseBytes = limitOrDefault(options.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES);
-  const inflight = new Set<() => void>();
+  const closeDrainMs = limitOrDefault(options.closeDrainMs, DEFAULT_CLOSE_DRAIN_MS);
+  const pullInflight = new Set<() => void>();
+  const postInflight = new Set<() => void>();
 
   const assertUsable = (): void => {
-    if (closed) throw new Error('transport-closed');
+    if (closing) throw new Error('transport-closed');
     if (failed) throw new Error('transport-failed');
   };
 
@@ -164,8 +172,9 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
     }
   };
 
-  const exchange = async (url: string, headers: Record<string, string>, body: Uint8Array): Promise<HttpResponse> => {
+  const exchange = async (kind: 'pull' | 'post', url: string, headers: Record<string, string>, body: Uint8Array): Promise<HttpResponse> => {
     const controller = new AbortController();
+    const inflight = kind === 'pull' ? pullInflight : postInflight;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let abort: () => void = () => undefined;
     const cutoff = new Promise<never>((_resolve, reject) => {
@@ -199,7 +208,8 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         const token = typeof item.jobId === 'string' ? tokens.get(item.jobId) : undefined;
         if (token === undefined) throw new Error('auth-failed');
         const headers = await readCredentialHeaders(options.auth, { kind: 'job', jobToken: token });
-        const response = await exchange(framesUrl, { ...headers, 'content-type': 'application/x-ndjson' }, item.body);
+        if (closed) throw new Error('transport-closed');
+        const response = await exchange('post', framesUrl, { ...headers, 'content-type': 'application/x-ndjson' }, item.body);
         if (response.status !== 200 && response.status !== 204) throw statusError(response.status);
         queue.shift();
       }
@@ -217,7 +227,8 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
         for (;;) {
           assertUsable();
           const headers = await readCredentialHeaders(options.auth, { kind: 'pull' });
-          const response = await exchange(pullUrl, { ...headers, 'content-type': 'application/json' }, pullBody);
+          assertUsable();
+          const response = await exchange('pull', pullUrl, { ...headers, 'content-type': 'application/json' }, pullBody);
           if (response.status === 204) {
             await options.sleep(options.pollIntervalMs);
             continue;
@@ -237,8 +248,10 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
           }
         }
       } catch (error) {
-        failed = true;
-        queue.length = 0;
+        if (!closing) {
+          failed = true;
+          queue.length = 0;
+        }
         throw error;
       }
     },
@@ -246,12 +259,31 @@ export function createPullTransport(options: PullTransportOptions): HostdTranspo
       assertUsable();
       if (queue.length >= options.maxQueued) throw new Error('queue-full');
       queue.push({ jobId: frame['jobId'], body: encodeFrame(frame) });
-      if (!pumping) void pump();
+      if (!pumping) pumpDone = pump();
     },
     close() {
-      closed = true;
-      queue.length = 0;
-      for (const abort of [...inflight]) abort();
+      if (closeDrain !== undefined) return closeDrain;
+      closing = true;
+      for (const abort of [...pullInflight]) abort();
+      const finalize = (): void => {
+        closed = true;
+        queue.length = 0;
+        for (const abort of [...pullInflight, ...postInflight]) abort();
+      };
+      if (queue.length === 0 || !pumping || pumpDone === undefined) {
+        finalize();
+        closeDrain = Promise.resolve();
+        return closeDrain;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, closeDrainMs);
+      });
+      closeDrain = Promise.race([pumpDone, deadline]).finally(() => {
+        clearTimeout(timer);
+        finalize();
+      });
+      return closeDrain;
     },
   };
 }

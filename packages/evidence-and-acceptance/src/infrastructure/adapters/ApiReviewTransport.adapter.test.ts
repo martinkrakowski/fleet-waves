@@ -1141,3 +1141,62 @@ describe('CO18a4: explicit review kinds, brief-verify refused', () => {
     }
   });
 });
+
+describe('api review usage: the token counts reach the usage callback', () => {
+  function withUsage(
+    generate: ApiReviewGenerate,
+    onUsage?: Parameters<typeof createApiReviewTransport>[0]['onUsage'],
+  ) {
+    return createApiReviewTransport({
+      baseURL: 'http://10.0.0.1:4176/inception/v1',
+      model: 'mercury-3',
+      schemaEnforcement: 'native-json-schema',
+      location: location(),
+      makeNonce: () => '0123456789abcdef',
+      generate,
+      ...(onUsage !== undefined ? { onUsage } : {}),
+    });
+  }
+
+  it('reports the input and output tokens the provider returned, with the nonce and the completion instant', async () => {
+    const events: unknown[] = [];
+    const run = withUsage(
+      async () => ({ object: { result: 'pass', findings: [] }, readOnly: true, usage: { inputTokens: 1200, outputTokens: 80 } }),
+      (event) => {
+        events.push(event);
+      },
+    );
+    const result = await run(request);
+    expect(events).toEqual([
+      { inputTokens: 1200, outputTokens: 80, recordedAtIso: result.completedAtIso, nonce: '0123456789abcdef' },
+    ]);
+  });
+
+  it('omits absent usage counts from the callback rather than reporting them as 0', async () => {
+    const seen: Array<{ inputTokens?: number; outputTokens?: number }> = [];
+    const onUsage = (event: { inputTokens?: number; outputTokens?: number }): void => {
+      seen.push(event);
+    };
+    await withUsage(answers({ result: 'pass', findings: [] }), onUsage)(request);
+    await withUsage(
+      async () => ({ object: { result: 'pass', findings: [] }, usage: { outputTokens: 7 } }),
+      onUsage,
+    )(request);
+    expect(seen).toHaveLength(2);
+    expect('inputTokens' in seen[0]!).toBe(false);
+    expect('outputTokens' in seen[0]!).toBe(false);
+    expect('inputTokens' in seen[1]!).toBe(false);
+    expect(seen[1]!.outputTokens).toBe(7);
+  });
+
+  it('returns the decoded verdict even when onUsage throws or rejects', async () => {
+    const thrower = withUsage(answers({ result: 'pass', findings: [] }), () => {
+      throw new Error('ledger unreadable');
+    });
+    await expect(thrower(request)).resolves.toMatchObject({ result: 'pass', findings: [] });
+    const rejecter = withUsage(answers({ result: 'pass', findings: [] }), async () => {
+      throw new Error('lock timeout');
+    });
+    await expect(rejecter(request)).resolves.toMatchObject({ result: 'pass', findings: [] });
+  });
+});

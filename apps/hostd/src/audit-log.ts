@@ -37,8 +37,13 @@ function canonicalJson(value: JsonValue, depth: number = 0): string {
   return `{${members.join(',')}}`;
 }
 
+/**
+ * The sha256 of the canonical arguments with the per-job `key` removed. The key
+ * is never digested or written: it is a secret that must not reach the log.
+ */
 export function argsDigest(args: JsonObject): string {
-  return createHash('sha256').update(canonicalJson(args), 'utf8').digest('hex');
+  const withoutKey = Object.fromEntries(Object.entries(args).filter(([name]) => name !== 'key'));
+  return createHash('sha256').update(canonicalJson(withoutKey), 'utf8').digest('hex');
 }
 
 export function createAuditLog(sink: AuditSink): AuditLog {

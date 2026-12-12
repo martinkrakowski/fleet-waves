@@ -40,6 +40,7 @@ import {
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
+import { premergeCarryCommand } from './conductor-premerge-carry.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import type { CliIo } from './index.js';
 
@@ -588,7 +589,7 @@ export async function premergeAttestCommand(
   return 0;
 }
 
-/** `fleet-v2 conductor premerge <subcommand>` dispatch; today only `attest`. */
+/** `fleet-v2 conductor premerge <subcommand>` dispatch: `attest` and `carry`. */
 export async function premergeCommand(
   argv: readonly string[],
   io: CliIo,
@@ -596,6 +597,9 @@ export async function premergeCommand(
   options: ConductorCliOptions,
 ): Promise<number> {
   const subcommand = argv[0] ?? '';
+  if (subcommand === 'carry') {
+    return await premergeCarryCommand(argv.slice(1), io, runtime, options);
+  }
   if (subcommand !== 'attest') {
     io.stderr(
       `Unknown conductor premerge subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${CONDUCTOR_HELP}\n`,

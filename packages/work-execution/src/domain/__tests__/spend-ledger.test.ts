@@ -212,6 +212,210 @@ describe('buildSpendLedgerRow', () => {
   });
 });
 
+const buildReviewRow = (input: unknown) => ledger.buildReviewSpendLedgerRow(input, isProxy);
+
+/** A valid review call's input: the api transport's usage, with the review-scoped attempt id. */
+function reviewInput(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    attemptId: 'att-1:review:0123456789abcdef',
+    workOrderId: 'wo-1',
+    runId: null,
+    seatId: 'reviewer-1',
+    model: 'openai/gpt-6-luna',
+    nowIso: NOW_ISO,
+    tool: 'api',
+    tokensInput: 1200,
+    tokensOutput: 80,
+    ...overrides,
+  };
+}
+
+describe('buildReviewSpendLedgerRow', () => {
+  it('buildReviewSpendLedgerRow records seatRole review, provider, model, month, token counts and null reasoning and cache counts', () => {
+    expect(buildReviewRow(reviewInput())).toEqual({
+      attemptId: 'att-1:review:0123456789abcdef',
+      workOrderId: 'wo-1',
+      runId: null,
+      seatId: 'reviewer-1',
+      seatRole: 'review',
+      provider: 'openai',
+      model: 'openai/gpt-6-luna',
+      month: '2026-11',
+      tokensInput: 1200,
+      tokensOutput: 80,
+      tokensReasoning: null,
+      tokensCacheRead: null,
+      tokensCacheWrite: null,
+      costUsd: null,
+      costBasis: 'unknown',
+      recordedAtIso: NOW_ISO,
+    });
+  });
+
+  it('buildReviewSpendLedgerRow returns a row that the spend ledger reader accepts unchanged', () => {
+    const built = buildReviewRow(reviewInput());
+    expect(built).not.toBeNull();
+    expect(readSpendLedgerRow(built)).toEqual({ ok: true, row: built });
+  });
+
+  it('returns null for absent token counts rather than 0', () => {
+    const explicit = buildReviewRow(reviewInput({ tokensInput: null, tokensOutput: null }));
+    expect(explicit).not.toBeNull();
+    expect(explicit?.tokensInput).toBeNull();
+    expect(explicit?.tokensOutput).toBeNull();
+    const omitted = reviewInput();
+    delete omitted.tokensInput;
+    delete omitted.tokensOutput;
+    const absent = buildReviewRow(omitted);
+    expect(absent?.tokensInput).toBeNull();
+    expect(absent?.tokensOutput).toBeNull();
+  });
+
+  it('records costUsd only for metered seats: opencode keeps its cost, api records costUsd null and costBasis unknown', () => {
+    const metered = buildReviewRow(reviewInput({ tool: 'opencode', costUsd: 0.25 }));
+    expect(metered?.costUsd).toBe(0.25);
+    expect(metered?.costBasis).toBe('metered');
+    const api = buildReviewRow(reviewInput({ tool: 'api', costUsd: 0.25 }));
+    expect(api?.costUsd).toBeNull();
+    expect(api?.costBasis).toBe('unknown');
+    const untooled = reviewInput({ costUsd: 0.25 });
+    delete untooled.tool;
+    const unlabelled = buildReviewRow(untooled);
+    expect(unlabelled?.costUsd).toBeNull();
+    expect(unlabelled?.costBasis).toBe('unknown');
+  });
+
+  it('returns null for a negative token count and records a wrong-type token count as null', () => {
+    expect(buildReviewRow(reviewInput({ tokensInput: -1 }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ tokensOutput: -5 }))).toBeNull();
+    const wrongType = buildReviewRow(reviewInput({ tokensInput: '1200', tokensOutput: { n: 1 } }));
+    expect(wrongType).not.toBeNull();
+    expect(wrongType?.tokensInput).toBeNull();
+    expect(wrongType?.tokensOutput).toBeNull();
+  });
+
+  it('refuses null, undefined, Proxy, and throwing-getter inputs with null', () => {
+    expect(buildReviewRow(null)).toBeNull();
+    expect(buildReviewRow(undefined)).toBeNull();
+    expect(buildReviewRow(new Proxy(reviewInput(), {}))).toBeNull();
+    const trapping = new Proxy({}, {
+      get(): never {
+        throw new Error('get trap');
+      },
+      ownKeys(): never {
+        throw new Error('ownKeys trap');
+      },
+    });
+    expect(() => buildReviewRow(trapping)).not.toThrow();
+    expect(buildReviewRow(trapping)).toBeNull();
+    let getterRuns = 0;
+    const hostile = reviewInput();
+    Object.defineProperty(hostile, 'model', {
+      enumerable: true,
+      get(): string {
+        getterRuns += 1;
+        throw new Error('model getter');
+      },
+    });
+    expect(buildReviewRow(hostile)).toBeNull();
+    expect(getterRuns).toBe(0);
+  });
+
+  it('refuses primitives, non-iterables and non-plain objects with null', () => {
+    for (const value of [42, 'row', true, Symbol('s'), () => 1, new Date(NOW_ISO), new Map()]) {
+      expect(buildReviewRow(value)).toBeNull();
+    }
+    expect(buildReviewRow(Object.create(null))).toBeNull();
+  });
+
+  it('refuses a sparse array anywhere inside the input with null, while a dense array is not refused', () => {
+    const sparse: unknown[] = [1, 2, 3];
+    delete sparse[1];
+    expect(buildReviewRow({ ...reviewInput(), extra: sparse })).toBeNull();
+    expect(buildReviewRow({ ...reviewInput(), extra: [1, 2, 3] })).not.toBeNull();
+  });
+
+  it('refuses an array-like value with an enormous length and a too-wide object with null', () => {
+    const enormous: unknown[] = new Array(5000).fill(0);
+    expect(buildReviewRow({ ...reviewInput(), extra: enormous })).toBeNull();
+    const wide = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`k${index}`, index]));
+    expect(buildReviewRow({ ...reviewInput(), ...wide })).toBeNull();
+    expect(buildReviewRow(reviewInput())).not.toBeNull();
+  });
+
+  it('refuses prototype-polluting identifiers with null and never writes the prototype', () => {
+    const polluted = reviewInput();
+    Object.defineProperty(polluted, '__proto__', { enumerable: true, value: { attemptId: 'x' } });
+    expect(buildReviewRow(polluted)?.attemptId).toBe('att-1:review:0123456789abcdef');
+    expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'attemptId')).toBe(false);
+    expect(buildReviewRow(reviewInput({ attemptId: '__proto__' }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ seatId: 'prototype/x' }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ model: 'constructor' }))?.provider).toBe('unknown');
+  });
+
+  it('returns null for a wrong-type or non-canonical required field', () => {
+    expect(buildReviewRow(reviewInput({ attemptId: 42 }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ workOrderId: 42 }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ model: 42 }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ nowIso: 42 }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ nowIso: '2026-11-25T09:00:00Z' }))).toBeNull();
+    expect(buildReviewRow(reviewInput({ attemptId: undefined }))).toBeNull();
+  });
+});
+
+describe('buildReviewSpendAttemptId', () => {
+  const LONG_ATTEMPT_ID = 'a'.repeat(128);
+  const NONCE = '0123456789abcdef0123456789abcdef';
+
+  it('truncates a full-length attempt id from the head and always keeps the review suffix, so the id never equals the implementer attempt id', () => {
+    const id = ledger.buildReviewSpendAttemptId(LONG_ATTEMPT_ID, NONCE, 'ca11b4d5');
+    expect(id).not.toBeNull();
+    expect(id!.length).toBeLessThanOrEqual(128);
+    expect(id).not.toBe(LONG_ATTEMPT_ID);
+    expect(id!.includes(':review:')).toBe(true);
+    expect(id!.endsWith(`:review:${NONCE}:ca11b4d5`)).toBe(true);
+    // What got cut is the head, never the review scope.
+    expect(id!.startsWith(LONG_ATTEMPT_ID.slice(0, 63))).toBe(true);
+  });
+
+  it('keeps a short attempt id whole and is deterministic for the same inputs', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n0nce', '7a11e57')).toBe(
+      'att-1:review:n0nce:7a11e57',
+    );
+  });
+
+  it('differs for repeated calls with the same attempt id and nonce, so the ledger records each call', () => {
+    const first = ledger.buildReviewSpendAttemptId('att-1', 'same-nonce', '7a11e57');
+    const second = ledger.buildReviewSpendAttemptId('att-1', 'same-nonce', '9b22f60');
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(first).not.toBe(second);
+  });
+
+  it('returns an id the row builder and the ledger reader accept as an attempt id', () => {
+    const id = ledger.buildReviewSpendAttemptId(LONG_ATTEMPT_ID, NONCE, 'ca11b4d5');
+    const row = buildReviewRow(reviewInput({ attemptId: id }));
+    expect(row).not.toBeNull();
+    expect(row?.attemptId).toBe(id);
+    expect(readSpendLedgerRow(row)).toEqual({ ok: true, row });
+  });
+
+  it('reduces a hostile nonce to the identifier character set and never throws', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'a b/c\nd', '7a11e57')).toBe(
+      'att-1:review:abcd:7a11e57',
+    );
+    expect(() => ledger.buildReviewSpendAttemptId(null, 'n', 't')).not.toThrow();
+    expect(ledger.buildReviewSpendAttemptId(null, 'n', 't')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId(42, 'n', 't')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId('att-1', 42, 't')).toBeNull();
+  });
+
+  it('returns null when no usable per-call token remains', () => {
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n', '')).toBeNull();
+    expect(ledger.buildReviewSpendAttemptId('att-1', 'n', '   ')).toBeNull();
+  });
+});
+
 describe('readSpendLedgerRow', () => {
   it('readSpendLedgerRow refuses null, primitives, arrays, Proxies, extra keys, and prototype-polluting keys', () => {
     expect(readSpendLedgerRow(null).ok).toBe(false);

@@ -16,6 +16,7 @@
  */
 
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
@@ -30,6 +31,7 @@ import {
   laneRunConductEntry,
   laneRunIntentEntry,
   laneRunResultEntry,
+  planCollectManifestRetry,
   planGateFailedRetry,
 } from '../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../domain/lane-run-step-facts.js';
@@ -69,6 +71,14 @@ export interface ResumeLaneRunDependencies {
    * parked (wiring it into the `apps/cli` composition is BASE1c).
    */
   readonly workspaceRefresh?: Pick<WorkspacePort, 'refreshFromMain'>;
+  /**
+   * The trusted Proxy detector the collect retry planner reads the journal
+   * through (production: `types.isProxy` from `node:util`, injected from the
+   * composition root; the domain and this use case import no node builtin).
+   * Absent → a resume of a transient collect refusal mints nothing and
+   * replays as before.
+   */
+  readonly isProxy?: IsProxy;
 }
 
 interface ResumeFacts {
@@ -979,6 +989,21 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       );
       if (minted.outcome !== 'appended' && minted.reason !== 'duplicate-key') {
         return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+      }
+    }
+
+    // A resume back to `collecting` after a transient collect refusal (an
+    // unreadable frozen manifest) mints the next collect retry intent so the
+    // next advance reads the manifest again; a permanent refusal mints nothing.
+    if (resumeTo === 'collecting') {
+      const collectRetry = planCollectManifestRetry(facts.entries, record.runId, record.round, this.deps.isProxy);
+      if (collectRetry.kind === 'mint') {
+        const minted = await this.deps.runJournal.append(
+          laneRunIntentEntry(this.deps.newUlid(), runId, collectRetry.key, null, nowIso),
+        );
+        if (minted.outcome !== 'appended' && minted.reason !== 'duplicate-key') {
+          return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
+        }
       }
     }
 

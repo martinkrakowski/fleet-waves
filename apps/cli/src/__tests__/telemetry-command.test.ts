@@ -866,6 +866,23 @@ describe('fleet-v2 telemetry (OT4b-2)', () => {
     expect(JSON.stringify([result.stdout, result.stderr])).not.toContain(planted);
   });
 
+  it('a --canary dry run with an empty selection prints an empty passing canary block and never calls canaryValues', async () => {
+    let canaryReads = 0;
+    const runtime = fakeRuntime({
+      exportTelemetry: {
+        execute: async () => ({ outcome: 'nothing-selected', counts: ZERO_COUNTS }) as ExportRunTelemetryResult,
+      },
+      canaryValues: async () => {
+        canaryReads += 1;
+        return [];
+      },
+    });
+    const result = await runTelemetry(runtime, ['export', '--dry-run', '--canary', '--since', SINCE]);
+    expect(result.code).toBe(0);
+    expect(parseDocument(result.stdout).canary).toEqual({ pass: true, checks: [], skippedCanaries: 0 });
+    expect(canaryReads).toBe(0);
+  });
+
   it('a rejecting canaryValues prints canary-unreadable and exits 1', async () => {
     const base: ExportRunTelemetryCounts = {
       ...ZERO_COUNTS,
@@ -893,7 +910,10 @@ describe('fleet-v2 telemetry (OT4b-2)', () => {
     try {
       await seedCanaryState(stateDir, true);
       const runtime = makeRuntime(stateDir);
-      const values = await runtime.telemetry.canaryValues();
+      const values = await runtime.telemetry.canaryValues(
+        { kind: 'window', sinceIso: SINCE, untilIso: null },
+        NOW.toISOString(),
+      );
       expect(values).toEqual([
         '/example/canary-brief',
         '/example/canary-worktree',

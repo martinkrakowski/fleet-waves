@@ -383,6 +383,21 @@ describe('GatePredicateAdapter settle (GATESETTLE)', () => {
     expect(h.host.reads).toHaveLength(0);
   });
 
+  it('a settle read that completes after the deadline is not accepted', async () => {
+    const h = harness({ gateSettleMs: 10000, gatePassBudgetMs: 20000 });
+    const run = h.host.run.bind(h.host);
+    h.host.run = async (argv, options) => {
+      if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll' && argv[6] === 'read') {
+        h.clock.now = BASE_TIME + 20001;
+      }
+      return run(argv, options);
+    };
+    const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
+    expect(h.host.starts).toEqual(['c0']);
+    expect(h.host.reads).toEqual(['c0']);
+  });
+
   it('the default sleep is a real timer: the read happens only after gateSettleMs elapses', async () => {
     vi.useFakeTimers();
     const h = harness({ gateSettleMs: 10000, defaultSleep: true });

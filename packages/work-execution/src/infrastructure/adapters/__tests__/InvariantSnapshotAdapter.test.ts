@@ -269,6 +269,28 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.parkedRuns).toEqual(parkedAnswer);
   });
 
+  it('forwards the defaultBranchCi reader answer under its own key', async () => {
+    const answer = { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'red' };
+    const snap = await read(build({ readers: { defaultBranchCi: async () => answer } }).adapter);
+    expect(snap.defaultBranchCi).toEqual(answer);
+  });
+
+  it('defaultBranchCi is { unavailable: true } when its reader is missing, hangs past the deadline, throws or rejects', async () => {
+    expect((await read(build().adapter)).defaultBranchCi).toEqual(UNAVAILABLE);
+    const hang = build({ readers: { defaultBranchCi: () => new Promise(() => undefined) } });
+    expect((await read(hang.adapter, 30)).defaultBranchCi).toEqual(UNAVAILABLE);
+    const throws = build({
+      readers: {
+        defaultBranchCi: () => {
+          throw new Error('boom');
+        },
+      },
+    });
+    expect((await read(throws.adapter)).defaultBranchCi).toEqual(UNAVAILABLE);
+    const rejects = build({ readers: { defaultBranchCi: () => Promise.reject(new Error('boom')) } });
+    expect((await read(rejects.adapter)).defaultBranchCi).toEqual(UNAVAILABLE);
+  });
+
   it('premergePendingRuns and parkedRuns are unavailable when their reader is absent', async () => {
     const snap = await read(build({ readers: { haltMarker: async () => ({ state: 'clear' }) } }).adapter);
     expect(snap.premergePendingRuns).toEqual(UNAVAILABLE);
@@ -410,7 +432,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(16);
+      expect(Object.keys(snap)).toHaveLength(17);
       expect(executor.calls).toHaveLength(0);
     }
   });

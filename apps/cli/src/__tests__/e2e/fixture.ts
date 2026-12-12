@@ -19,6 +19,9 @@ import type { FleetInstallationV2 } from '@fleet/installation';
 import type { RunnerForAttemptHostSpec } from '@fleet/work-execution';
 import { pickDialablePortPair } from './port-pair.js';
 
+/** Settle sleep the e2e fixture gives the conductor's gate after it starts a detached job. */
+export const E2E_GATE_SETTLE_MS = 500;
+
 export interface E2eFixture {
   /** The disposable fixture directory (contains home/, bin/, worktrees/ and state/). */
   readonly dir: string;
@@ -38,6 +41,8 @@ export interface E2eFixture {
   readonly fakeOpencodeBin: string;
   /** The RunnerForAttemptHostSpec map derived from the installation. */
   readonly hosts: Readonly<Record<string, RunnerForAttemptHostSpec>>;
+  /** The gate settle sleep, in milliseconds, for conducted-gate runtimes. */
+  readonly gateSettleMs: number;
   /** Kill the fake server and tear the sshd down. */
   readonly stop: () => Promise<void>;
 }
@@ -461,6 +466,7 @@ export async function startE2eFixture(): Promise<E2eFixture> {
       fakeOpencodeUrl: fake.url,
       fakeOpencodeBin: e2eDir,
       hosts,
+      gateSettleMs: E2E_GATE_SETTLE_MS,
       stop,
     };
   } catch (error) {

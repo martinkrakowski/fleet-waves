@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { JsonObject } from '@fleet/hostd-protocol';
@@ -258,13 +258,12 @@ describe('gate.poll handler', () => {
     expect(outcome.result).toEqual({ state: 'FINISHED', start: 1000, deadline: FUTURE, code: 3, ended: 1234, mac: 'cafecafe' });
   });
 
-  it('reads TIMEOUT past the deadline read-only, without writing timed-out', async () => {
+  it('reads TIMEOUT past the deadline and writes timed-out', async () => {
     mkdirSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
     writeFileSync(path.join(stateRoot, `${HEX}-c2`, 'meta'), '100 200\n');
     const outcome = await handler.handle(pollArgs(`${HEX}-c2`));
-    fail(outcome);
-    expect(outcome.result).toEqual({ state: 'TIMEOUT', start: 100, deadline: 200, code: null, ended: null, mac: null });
-    expect(() => rmSync(path.join(stateRoot, `${HEX}-c2`, 'timed-out'))).toThrow();
+    expect(outcome).toMatchObject({ ok: true, result: { state: 'TIMEOUT' } });
+    expect(existsSync(path.join(stateRoot, `${HEX}-c2`, 'timed-out'))).toBe(true);
     rmSync(path.join(stateRoot, `${HEX}-c2`), { recursive: true });
   });
 

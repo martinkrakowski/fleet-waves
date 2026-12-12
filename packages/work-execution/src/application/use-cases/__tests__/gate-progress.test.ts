@@ -151,6 +151,45 @@ describe('gate progress', () => {
   it('builds no entry for a name that cannot be encoded', () => {
     expect(gateProgressEntryFor({ prefix: P0, jobRefs: ['h-c0'], commandNames: ['bad\ud800'] })).toBeNull();
   });
+
+  it('maps a retry role c100 to command 1 with a four-field detail and a retry line', () => {
+    const e = progress(P0, ['h-c100']);
+    expect(e.id).toBe(`${P0}progress:0`);
+    expect(e.detail).toBe('0 5 one 1');
+    expect(readGateProgress([e], ATT, HEAD)).toMatchObject({
+      commandNumber: 1,
+      commandCount: 5,
+      name: 'one',
+      line: 'gating: command 1 of 5: one (retry 1)',
+    });
+    expect(readGateProgress([e], ATT, HEAD)?.line.endsWith('(retry 1)')).toBe(true);
+  });
+
+  it('maps retry roles c203 and c300 to their command index and attempt', () => {
+    expect(readGateProgress([progress(P0, ['h-c203'])], ATT, HEAD)?.line).toBe('gating: command 4 of 5: four (retry 2)');
+    expect(readGateProgress([progress(P0, ['h-c300'])], ATT, HEAD)?.line).toBe('gating: command 1 of 5: one (retry 3)');
+  });
+
+  it('picks the lowest command index across original and retry refs', () => {
+    const e = progress(P0, ['h-c2', 'h-c101']);
+    expect(readGateProgress([e], ATT, HEAD)).toMatchObject({ commandNumber: 2, line: 'gating: command 2 of 5: two (retry 1)' });
+  });
+
+  it('lets a retry progress entry supersede an earlier original entry for the same command', () => {
+    const entries = [progress(P0, ['h-c0']), progress(P0, ['h-c100'])];
+    expect(readGateProgress(entries, ATT, HEAD)?.line).toBe('gating: command 1 of 5: one (retry 1)');
+    expect(readGateProgress([...entries].reverse(), ATT, HEAD)?.line).toBe('gating: command 1 of 5: one (retry 1)');
+  });
+
+  it('drops a four-field progress record with an invalid attempt or a five-field record', () => {
+    for (const detail of ['0 5 two 0', '0 5 two -1', '0 5 two 1.5', '0 5 two x', '0 5 two 1 extra']) {
+      expect(readGateProgress([entry(`${P0}progress:0`, detail)], ATT, HEAD)).toBeNull();
+    }
+  });
+
+  it('builds no entry when a retry role decodes to an index beyond the command count', () => {
+    expect(gateProgressEntryFor({ prefix: P0, jobRefs: ['h-c105'], commandNames: NAMES })).toBeNull();
+  });
 });
 
 describe('gating view of a run', () => {

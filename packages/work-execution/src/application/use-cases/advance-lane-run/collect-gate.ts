@@ -22,7 +22,10 @@ import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-k
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
-import { manifestExpectedArtifacts, readFrozenManifestVerified, readVerifiedFrozenManifest } from './frozen-manifest.js';
+import {
+  classifyCollectManifestRead, FROZEN_MANIFEST_UNREADABLE_DETAIL, frozenManifestUnreadableRetryOf, manifestExpectedArtifacts,
+  readFrozenManifestVerified,
+} from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
@@ -55,6 +58,18 @@ export async function performCollect(ctx: AdvanceStepContext,
   // missing port is a wiring failure for every attempt.
   if (commitEditOnlyAttempt === undefined) {
     return { outcome: 'not-wired', step: decision.step };
+  }
+  // RSTPARK1b: an unreadable frozen manifest is transient. Wait (bounded, per
+  // collect key) BEFORE the intent, so an initial wait appends no run-journal
+  // intent; the same wait runs again in `runCollectBody` for a reconciled key.
+  if (latest.state === 'ended' && latest.completionReceipt !== null) {
+    const early = await classifyCollectManifestRead(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+    if (early.kind === 'manifest-unreadable' && early.unresolvableHost !== true) {
+      const waited = await waitOnUnreadableCollectManifest(ctx, record, latest, decision.key, request);
+      if (waited !== null) {
+        return waited;
+      }
+    }
   }
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
   if (intentRefusal !== null) {
@@ -102,10 +117,23 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   // manifest, a manifest that does not verify against the attempt's recorded
   // digest (SEC-5b), or an unreadable expectedArtifacts refuses the collect
   // before the edit-only commit touches git.
-  const manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
-  const expectedArtifacts = manifest === null ? null : manifestExpectedArtifacts(manifest);
+  const classified = await classifyCollectManifestRead(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  // RSTPARK1b: wait (bounded, per collect key) before the refusal below. An
+  // unresolvable recorded host is permanent and never waits.
+  if (classified.kind === 'manifest-unreadable' && classified.unresolvableHost !== true) {
+    const waited = await waitOnUnreadableCollectManifest(ctx, record, latest, key, request);
+    if (waited !== null) {
+      return waited;
+    }
+  }
+  // Only a throwing or null read (`manifest-unreadable`) is transient and
+  // resumable; a digest mismatch is permanent. The detail token tells the
+  // resume which, and the digest check is never weakened.
+  const expectedArtifacts = classified.kind === 'verified' ? manifestExpectedArtifacts(classified.manifest) : null;
   if (expectedArtifacts === null) {
-    const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused');
+    const refusalDetail =
+      classified.kind === 'manifest-unreadable' || classified.kind === 'digest-mismatch' ? classified.kind : null;
+    const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused', refusalDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }
@@ -171,6 +199,48 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/**
+ * Journals one counted wait for an unreadable frozen manifest at collect and
+ * returns the waiting result, or null when the collect must proceed to its
+ * refusal (budget spent for this collect key, journal unreadable or
+ * unwritable). The count is per collect key, so a resume's `/retry<n>` key
+ * restarts the bound. Never throws.
+ */
+async function waitOnUnreadableCollectManifest(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  key: string,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const journal = ctx.deps.executionJournal;
+  if (journal.appendJournalEntry === undefined) {
+    return null;
+  }
+  try {
+    const entries: unknown = await journal.listJournalEntriesForAttempt(latest.id);
+    const prefix = `${latest.id}:collect:${key}:${FROZEN_MANIFEST_UNREADABLE_DETAIL}:`;
+    const retry = frozenManifestUnreadableRetryOf(entries, 'collect', ctx.deps.isProxy ?? (() => false), prefix);
+    if (retry.kind !== 'wait') {
+      return null;
+    }
+    await journal.appendJournalEntry({
+      id: `${prefix}${retry.count + 1}`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'collect',
+      baseCommit: latest.baseCommit,
+      recordedAtIso: request.nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: FROZEN_MANIFEST_UNREADABLE_DETAIL,
+    });
+    return { outcome: 'waiting', reason: 'manifest-unreadable' };
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -1,4 +1,4 @@
-import { MAX_FRAME_BYTES, decodeJobProtocolFrame } from '@fleet/hostd-protocol';
+import { MAX_FRAME_BYTES, decodeJobProtocolFrame, encodeFrame } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertSafeBaseUrl,
@@ -285,5 +285,166 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     await settle();
     expect(() => transport.send(frameLine)).toThrow('transport-failed');
     expect(await nextError(transport.receive()[Symbol.asyncIterator]())).toBe('transport-failed');
+  });
+
+  it('close drains an in-flight frame post before it aborts, so the final frame reaches the client', async () => {
+    const bodies: Uint8Array[] = [];
+    const signals: AbortSignal[] = [];
+    const f = fixture((request) => {
+      if (request.url.endsWith('/v1/runner/pull')) return reply(200, text([grantLine]));
+      signals.push(request.signal);
+      return (async () => {
+        for (let tick = 0; tick < 3; tick += 1) await settle();
+        bodies.push(request.body);
+        return reply(200);
+      })();
+    });
+    const transport = f.make();
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    await transport.close();
+    expect(bodies).toEqual([encodeFrame(frameLine)]);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+  });
+
+  it('close with a pending receive still delivers every queued frame, in order', async () => {
+    const posted: Uint8Array[] = [];
+    let pulls = 0;
+    const f = fixture((request) => {
+      if (request.url.endsWith('/v1/runner/pull')) {
+        pulls += 1;
+        if (pulls === 1) return reply(200, text([grantLine]));
+        return new Promise<HttpResponse>((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      }
+      return (async () => {
+        for (let tick = 0; tick < 3; tick += 1) await settle();
+        posted.push(request.body);
+        return reply(200);
+      })();
+    });
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    const pending = nextError(iterator);
+    await settle();
+    transport.send({ ...frameLine, offset: 0 });
+    transport.send({ ...frameLine, offset: 1 });
+    await transport.close();
+    await expect(pending).resolves.toBe('http-failed');
+    expect(posted).toEqual([encodeFrame({ ...frameLine, offset: 0 }), encodeFrame({ ...frameLine, offset: 1 })]);
+  });
+
+  it('close aborts a frame post that outlives closeDrainMs', async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    const f = fixture((request) => {
+      if (request.url.endsWith('/v1/runner/pull')) return reply(200, text([grantLine]));
+      signals.push(request.signal);
+      return new Promise<HttpResponse>((_resolve, reject) => {
+        request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    const transport = f.make({ closeDrainMs: 50 });
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+    expect(signals).toHaveLength(1);
+    const drained = transport.close();
+    let settled = false;
+    void Promise.resolve(drained).then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(settled).toBe(true);
+    expect(() => transport.send(frameLine)).toThrow('transport-closed');
+  });
+
+  it('close called twice returns the same settled drain', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const transport = f.make();
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    const first = transport.close();
+    const second = transport.close();
+    expect(second).toBe(first);
+    await expect(second).resolves.toBeUndefined();
+    expect(transport.close()).toBe(first);
+  });
+
+  it('send after close started throws transport-closed', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const transport = f.make();
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    const drained = transport.close();
+    expect(() => transport.send(frameLine)).toThrow('transport-closed');
+    await drained;
+  });
+
+  it('a close during readCredentialHeaders is re-checked before the pull request', async () => {
+    let releaseHeaders: (headers: Record<string, string>) => void = () => undefined;
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const auth: RunnerAuth = {
+      credentialHeaders: vi.fn(
+        () =>
+          new Promise<Record<string, string>>((resolve) => {
+            releaseHeaders = resolve;
+          }),
+      ),
+    };
+    const transport = f.make({ auth });
+    const pending = nextError(transport.receive()[Symbol.asyncIterator]());
+    await settle();
+    void transport.close();
+    releaseHeaders({ authorization: `Bearer ${CANARY}` });
+    await expect(pending).resolves.toBe('transport-closed');
+    expect(f.client.request).not.toHaveBeenCalled();
+  });
+
+  it('a close during readCredentialHeaders is re-checked before the frame post', async () => {
+    vi.useFakeTimers();
+    let releaseJob: (headers: Record<string, string>) => void = () => undefined;
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const auth: RunnerAuth = {
+      credentialHeaders: vi.fn((use: { readonly kind: string }) =>
+        use.kind === 'job'
+          ? new Promise<Record<string, string>>((resolve) => {
+              releaseJob = resolve;
+            })
+          : { authorization: `Bearer ${CANARY}` },
+      ),
+    };
+    const transport = f.make({ auth, closeDrainMs: 20 });
+    await transport.receive()[Symbol.asyncIterator]().next();
+    transport.send(frameLine);
+    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+    const drained = transport.close();
+    await vi.advanceTimersByTimeAsync(20);
+    releaseJob({ authorization: `Bearer ${CANARY}` });
+    for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
+    await drained;
+    expect(f.requests.filter((request) => request.url.endsWith('/v1/runner/frames'))).toEqual([]);
+  });
+
+  it('a close during the poll sleep ends receive before another request', async () => {
+    let wake: () => void = () => undefined;
+    const f = fixture(route(() => reply(204)));
+    const transport = f.make({
+      sleep: () =>
+        new Promise<void>((resolve) => {
+          wake = resolve;
+        }),
+    });
+    const pending = nextError(transport.receive()[Symbol.asyncIterator]());
+    await settle();
+    void transport.close();
+    wake();
+    await expect(pending).resolves.toBe('transport-closed');
+    expect(f.requests).toHaveLength(1);
   });
 });

@@ -166,6 +166,16 @@ export interface ApiReviewTransportOptions {
   readonly makeNonce?: () => string;
   /** The provider call. `createSdkApiReviewGenerate` builds the real one. */
   readonly generate?: ApiReviewGenerate;
+  /**
+   * Receives the call's token usage once the provider has answered. A failure
+   * here never fails the review: the verdict is returned regardless.
+   */
+  readonly onUsage?: (event: {
+    readonly inputTokens?: number;
+    readonly outputTokens?: number;
+    readonly recordedAtIso: string;
+    readonly nonce: string;
+  }) => Promise<void> | void;
 }
 
 const SYSTEM_PROMPT = [
@@ -713,6 +723,20 @@ export function createApiReviewTransport(
       throw new ReviewTransportError(classified.reason, classified.code);
     }
 
+    const completedAtIso = new Date().toISOString();
+    if (typeof options.onUsage === 'function') {
+      try {
+        await options.onUsage({
+          ...(typeof answer.usage?.inputTokens === 'number' ? { inputTokens: answer.usage.inputTokens } : {}),
+          ...(typeof answer.usage?.outputTokens === 'number' ? { outputTokens: answer.usage.outputTokens } : {}),
+          recordedAtIso: completedAtIso,
+          nonce,
+        });
+      } catch {
+        // A usage callback failure never fails the review.
+      }
+    }
+
     // A TRIPWIRE, not the guarantee. The declaration is true by construction:
     // the provider module sets the library's structured-output flag from this
     // same value, so `native-json-schema` sends a schema and `json-object` does
@@ -761,7 +785,7 @@ export function createApiReviewTransport(
       readOnlyVerified: answer.readOnly === true,
       result: parsed.result,
       findings: parsed.findings,
-      completedAtIso: new Date().toISOString(),
+      completedAtIso,
       ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
     };
   };

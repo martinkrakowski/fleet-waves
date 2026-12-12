@@ -19,6 +19,16 @@ function progressRunPrefix(attemptId: string, head: string, run: number): string
   return run === 0 ? `${attemptId}:accept:${head}:` : `${attemptId}:accept:${head}/g${run}:`;
 }
 
+/** A job role `c<attempt * 100 + index>`: the command index and the retry attempt (0 for the original run). */
+function roleOf(ref: string): { index: number; attempt: number } | null {
+  const match = /-c(\d{1,6})$/.exec(typeof ref === 'string' ? ref : '');
+  if (match === null) {
+    return null;
+  }
+  const role = Number.parseInt(match[1]!, 10);
+  return { index: role % 100, attempt: Math.floor(role / 100) };
+}
+
 /** The progress entry for the lowest running command index, or null when none can be built. */
 export function gateProgressEntryFor(input: {
   prefix: string;
@@ -28,22 +38,28 @@ export function gateProgressEntryFor(input: {
   if (input.jobRefs.length === 0) {
     return null;
   }
-  let lowest = Number.POSITIVE_INFINITY;
+  let lowest: { index: number; attempt: number } | null = null;
   for (const ref of input.jobRefs) {
-    const match = /-c(\d{1,6})$/.exec(typeof ref === 'string' ? ref : '');
-    if (match === null) {
+    const role = roleOf(ref);
+    if (role === null) {
       return null;
     }
-    lowest = Math.min(lowest, Number.parseInt(match[1]!, 10));
+    if (lowest === null || role.index < lowest.index || (role.index === lowest.index && role.attempt > lowest.attempt)) {
+      lowest = role;
+    }
   }
-  if (lowest >= input.commandNames.length) {
+  if (lowest === null || lowest.index >= input.commandNames.length) {
     return null;
   }
   try {
-    const rawName = input.commandNames[lowest]!.slice(0, NAME_MAX_CHARS);
+    const rawName = input.commandNames[lowest.index]!.slice(0, NAME_MAX_CHARS);
     const name = containsSecretShape(rawName) ? WITHHELD_NAME : rawName;
-    const detail = [lowest, input.commandNames.length, name].map((field) => encodeURIComponent(String(field))).join(' ');
-    return { id: `${input.prefix}progress:${lowest}`, detail };
+    const fields: (number | string)[] = [lowest.index, input.commandNames.length, name];
+    if (lowest.attempt > 0) {
+      fields.push(lowest.attempt);
+    }
+    const detail = fields.map((field) => encodeURIComponent(String(field))).join(' ');
+    return { id: `${input.prefix}progress:${lowest.index}`, detail };
   } catch {
     return null;
   }
@@ -80,29 +96,36 @@ function safeEntryOf(raw: unknown, attemptId: string): SafeEntry | null {
   }
 }
 
-function parseProgress(entry: SafeEntry, idIndex: number): (LaneRunGatingView & { readonly index: number }) | null {
+type ParsedProgress = LaneRunGatingView & { readonly index: number; readonly attempt: number };
+
+function parseProgress(entry: SafeEntry, idIndex: number): ParsedProgress | null {
   if (entry.detail === null) {
     return null;
   }
   const fields = entry.detail.split(' ');
-  if (fields.length !== 3) {
+  if (fields.length !== 3 && fields.length !== 4) {
     return null;
   }
   try {
     const index = parseDigits(decodeURIComponent(fields[0]!));
     const total = parseDigits(decodeURIComponent(fields[1]!));
     const name = decodeURIComponent(fields[2]!);
-    if (index === null || total === null || total < 1 || index >= total || index !== idIndex) {
+    const attempt = fields.length === 4 ? parseDigits(decodeURIComponent(fields[3]!)) : 0;
+    if (
+      index === null || total === null || total < 1 || index >= total || index !== idIndex ||
+      attempt === null || (fields.length === 4 && attempt < 1)
+    ) {
       return null;
     }
     return {
       index,
+      attempt,
       commandNumber: index + 1,
       commandCount: total,
       name,
       startedAtIso: typeof entry.recordedAtIso === 'string' ? entry.recordedAtIso : '',
       state: 'pending',
-      line: `gating: command ${index + 1} of ${total}: ${name}`,
+      line: `gating: command ${index + 1} of ${total}: ${name}${attempt > 0 ? ` (retry ${attempt})` : ''}`,
     };
   } catch {
     return null;
@@ -123,8 +146,6 @@ function safeEntriesOf(entries: unknown, attemptId: string): SafeEntry[] {
   return safe;
 }
 
-type ParsedProgress = LaneRunGatingView & { readonly index: number };
-
 /** The best progress record of one run; 'ended' when a predicate result is stored. */
 function bestProgressOf(inRun: readonly SafeEntry[], prefix: string): ParsedProgress | null | 'ended' {
   let best: ParsedProgress | null = null;
@@ -141,7 +162,7 @@ function bestProgressOf(inRun: readonly SafeEntry[], prefix: string): ParsedProg
     }
     const idIndex = parseDigits(suffix.slice('progress:'.length));
     const parsed = idIndex === null ? null : parseProgress(entry, idIndex);
-    if (parsed !== null && (best === null || parsed.index > best.index)) {
+    if (parsed !== null && (best === null || parsed.index > best.index || (parsed.index === best.index && parsed.attempt >= best.attempt))) {
       best = parsed;
     }
   }

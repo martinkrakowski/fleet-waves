@@ -261,7 +261,9 @@ export interface RemoveWorktreeRequest {
    * `sealed` request carries the recorded manifest path and digest and is
    * removed only when the manifest on disk still verifies; `uncollected` is
    * always refused; `force-unsealed` carries a consumed owner approval
-   * reference and still runs every git and activity guard.
+   * reference (or, for conductor gc of a terminal run whose branch was just
+   * archived under `refs/archive/`, the token `archive-ref`) and still runs
+   * every git and activity guard.
    */
   readonly manifest: RemoveWorktreeManifestCheck;
 }

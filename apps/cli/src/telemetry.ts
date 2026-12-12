@@ -21,6 +21,7 @@ import {
   TELEMETRY_HASH_PREFIX,
   TELEMETRY_SCHEMA_VERSION,
   type ExportRunTelemetryResult,
+  type ExportRunTelemetrySelection,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
@@ -263,16 +264,15 @@ async function exportCommand(
     return 1;
   }
   const now = options.now !== undefined ? options.now() : new Date();
-  const result = await runtime.telemetry.exportTelemetry.execute(
-    buildExportRequest(flags, runtime.telemetry.policy, now),
-  );
+  const request = buildExportRequest(flags, runtime.telemetry.policy, now);
+  const result = await runtime.telemetry.exportTelemetry.execute(request);
 
   // Send mode: print the use-case result and map its outcome to the exit code.
   if (!flags.dryRun) {
     io.stdout(`${JSON.stringify(result)}\n`);
     return sendExitCode(result);
   }
-  return dryRunReport(result, flags.canary, io, runtime);
+  return dryRunReport(result, flags.canary, io, runtime, request.selection, request.nowIso);
 }
 
 /** The typed export request from the parsed flags, the policy view and the clock. */
@@ -309,13 +309,15 @@ function buildExportRequest(
 async function canaryBlock(
   payload: Uint8Array | null,
   runtime: FleetCliRuntime,
+  selection: ExportRunTelemetrySelection,
+  nowIso: string,
 ): Promise<{ readonly pass: boolean; readonly checks: readonly unknown[]; readonly skippedCanaries: number } | null> {
   if (payload === null) {
     return { pass: true, checks: [], skippedCanaries: 0 };
   }
   let canaryValues: readonly string[];
   try {
-    canaryValues = await runtime.telemetry.canaryValues();
+    canaryValues = await runtime.telemetry.canaryValues(selection, nowIso);
   } catch {
     return null;
   }
@@ -341,6 +343,8 @@ async function dryRunReport(
   canary: boolean,
   io: CliIo,
   runtime: FleetCliRuntime,
+  selection: ExportRunTelemetrySelection,
+  nowIso: string,
 ): Promise<number> {
 
   const dryRunSpans = result.outcome === 'dry-run' ? result.spans : null;
@@ -353,7 +357,7 @@ async function dryRunReport(
 
   let canaryPass = true;
   if (canary) {
-    const block = await canaryBlock(encoded?.payload ?? null, runtime);
+    const block = await canaryBlock(encoded?.payload ?? null, runtime, selection, nowIso);
     if (block === null) {
       io.stdout(`${JSON.stringify({ outcome: 'canary-unreadable' })}\n`);
       return 1;

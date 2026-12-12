@@ -3,6 +3,8 @@
  * stack from the shared root inputs; called by the CLI composition root.
  */
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { types } from 'node:util';
 
 import { GH_BINARY_CANDIDATES } from '../gh-binary.js';
 
@@ -36,8 +38,11 @@ import type {
   resolveRoleExecutors,
 } from '@fleet/work-execution';
 import {
+  buildReviewSpendAttemptId,
+  buildReviewSpendLedgerRow,
   defaultOcmRunPath,
   ForgeReadAdapter,
+  SpendLedgerFileAdapter,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
 
@@ -99,6 +104,11 @@ export function composeEvidence(input: ComposeEvidenceInput) {
   let independentReview: IndependentReviewAdapter;
   if (hasReviewerSeat(reviewSeats, reviewChains)) {
     const apiReview = resolveApiReviewSettings(options?.env ?? process.env);
+    // A review's token usage joins the same monthly ledger as the implementer's
+    // rows; its attempt ids are review-scoped so they never collide with them,
+    // and unique per call so each review call's usage is recorded. A failing
+    // record never changes the review verdict.
+    const reviewSpendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
     independentReview = new IndependentReviewAdapter({
       runReview: createReviewTransportRouter({
         seats: reviewSeats,
@@ -124,6 +134,47 @@ export function composeEvidence(input: ComposeEvidenceInput) {
           : {}),
         ...(apiReview.problemCode !== undefined ? { apiConfigProblemCode: apiReview.problemCode } : {}),
         ...(options?.reviewSpawn !== undefined ? { ocmSpawn: options.reviewSpawn } : {}),
+        onApiUsage: async (event) => {
+          try {
+            const inspection = attemptLookup.inspectAttempt
+              ? await attemptLookup.inspectAttempt.inspectAttempt({ attemptId: event.attemptId })
+              : undefined;
+            // A chain or brief pseudo attempt id is never found, so it falls back to the attempt id.
+            const workOrderId =
+              inspection?.outcome === 'found' ? inspection.attempt.workOrderId : event.attemptId;
+            // Review-scoped AND unique per call: the api transport's default
+            // nonce is derived from the candidate head, so repeated reviews of
+            // the same attempt and head repeat it, and the ledger — which
+            // deduplicates rows by attempt id — would drop every call after
+            // the first. A fresh random token per invocation distinguishes
+            // them; the shaper truncates the attempt id's head, never its
+            // review suffix, so a full-length attempt id cannot collide.
+            const reviewAttemptId = buildReviewSpendAttemptId(
+              event.attemptId,
+              event.nonce,
+              randomBytes(12).toString('hex'),
+            );
+            const row = buildReviewSpendLedgerRow(
+              {
+                attemptId: reviewAttemptId,
+                workOrderId,
+                runId: null,
+                seatId: event.seatId,
+                tool: 'api',
+                model: event.model,
+                nowIso: event.recordedAtIso,
+                tokensInput: event.inputTokens ?? null,
+                tokensOutput: event.outputTokens ?? null,
+              },
+              types.isProxy,
+            );
+            if (row !== null) {
+              await reviewSpendLedger.append(row);
+            }
+          } catch {
+            // A failing spend record never fails the review.
+          }
+        },
       }),
     });
   } else {

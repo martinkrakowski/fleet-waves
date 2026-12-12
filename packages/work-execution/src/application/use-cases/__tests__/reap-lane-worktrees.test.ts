@@ -583,6 +583,236 @@ describe('the archive rule', () => {
   });
 });
 
+describe('idle runs whose attempts ended uncollected or are missing', () => {
+  const ID = (n: number) => `01JB00000000000000000000${String(n).padStart(2, '0')}`;
+  const isoDaysAgo = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
+  const GC = { nowIso: NOW, archiveUncollected: true };
+  type Case = {
+    state?: 'stopped' | 'merged';
+    idleDays?: number;
+    attempts?: AttemptRecord[];
+    attemptIds?: string[];
+    journal?: { state: string; days: number }[];
+    reservations?: CapacityReservationRecord[];
+    inspect?: InspectFake;
+  };
+  const ended = (id = 'attempt-1', state: AttemptRecord['state'] = 'ended') =>
+    attemptFixture('wo-a', id, { state, artifacts: null });
+  const idleSeed = (c: Case = {}) => {
+    const state = c.state ?? 'stopped';
+    const idleDays = c.idleDays ?? 7;
+    const attemptIds = c.attemptIds ?? ['attempt-1'];
+    const iso = isoDaysAgo(idleDays);
+    const entries = c.journal ?? [{ state, days: idleDays }];
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a', { state })],
+      attempts: c.attempts ?? [ended()],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds })],
+      ...(c.reservations !== undefined ? { reservations: c.reservations } : {}),
+      listForRun: async () =>
+        entries.map((entry, index) =>
+          laneRunConductEntry(ID(index + 1), RUN_1, entry.state as LaneRunStateValue, isoDaysAgo(entry.days)),
+        ),
+      inspect: c.inspect ?? (() => ({ outcome: 'inspected', facts: cleanFacts({ lastActivity: { iso, unknown: false } }) })),
+    });
+    h.workspace!.archive = (writeRef) =>
+      writeRef ? { outcome: 'archived', ref: `refs/archive/${RUN_1}` } : { outcome: 'unpublished' };
+    return h;
+  };
+
+  it('removes a stopped run whose only attempt is ended and idle 7 days, archiving refs/archive/<runId> before the removal, without forceUnsealed and without an owner approval', async () => {
+    const h = idleSeed();
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
+    expect(h.workspace!.order).toEqual(['archive', 'remove']);
+    expect(h.workspace!.archiveCalls[0]!.writeRef).toBe(true);
+    const text = JSON.stringify(h.journal.entries);
+    expect(text).toContain(`archived refs/archive/${RUN_1}`);
+    expect(text).not.toContain('approvalRef=');
+    expect(h.authorization!.calls).toHaveLength(0);
+    expect(h.removeCalls()[0]!.manifest).toEqual({
+      kind: 'force-unsealed',
+      attemptId: 'attempt-1',
+      approvalReference: 'archive-ref',
+    });
+  });
+
+  it('refuses a stopped ended run idle 7 days as artifacts not collected when the archive answer is published, and the removal manifest is uncollected', async () => {
+    const h = idleSeed();
+    h.workspace!.archive = () => ({ outcome: 'published' });
+    (h.workspace as { removeWorktree: unknown }).removeWorktree = async (request: RemoveWorktreeRequest) => {
+      h.workspace!.removeCalls.push(request);
+      return { outcome: 'refused', reason: 'artifacts not collected' };
+    };
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'artifacts not collected' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
+    expect(h.authorization!.calls).toHaveLength(0);
+  });
+
+  it('refuses the same terminal uncollected run as artifacts not collected when the request does not carry the gc-only archiveUncollected field', async () => {
+    const h = idleSeed();
+    (h.workspace as { removeWorktree: unknown }).removeWorktree = async (request: RemoveWorktreeRequest) => {
+      h.workspace!.removeCalls.push(request);
+      return request.manifest.kind === 'uncollected'
+        ? { outcome: 'refused', reason: 'artifacts not collected' }
+        : { outcome: 'removed', branchTip: COMMIT };
+    };
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'artifacts not collected' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
+    expect(h.authorization!.calls).toHaveLength(0);
+    // The archive ref is still written before the refusal, under the run's own id.
+    expect(h.workspace!.archiveCalls).toEqual([{ writeRef: true, head: COMMIT, runId: RUN_1 }]);
+  });
+
+  it.each([
+    ['refused', () => ({ outcome: 'refused', reason: 'unknown-commit' }), 'archive-refused'],
+    ['unknown', () => ({ outcome: 'unknown', reason: 'x' }), 'archive-unknown'],
+    [
+      'throwing',
+      () => {
+        throw new Error('archive host unreachable');
+      },
+      'archive-unknown',
+    ],
+  ] as const)(
+    'with archiveUncollected, a terminal run with an uncollected attempt is not removed when the archive step is %s',
+    async (_label, answer, reason) => {
+      const h = idleSeed();
+      h.workspace!.archive = answer as never;
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.refused).toEqual([{ runId: RUN_1, reason }]);
+      expect(result.removed).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+      expect(h.authorization!.calls).toHaveLength(0);
+    },
+  );
+
+  it('skips a stopped run whose ended attempt is idle 6 days as attempt-uncollected and removes nothing', async () => {
+    const h = idleSeed({ idleDays: 6 });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.workspace!.archiveCalls).toHaveLength(0);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('removes a stopped run idle 7 days that lists an attempt id absent from the store next to an ended attempt, and the latest attempt is attempt-1', async () => {
+    const h = idleSeed({ attemptIds: ['attempt-1', 'attempt-gone'] });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
+    expect(h.removeCalls()[0]!.manifest).toMatchObject({ attemptId: 'attempt-1' });
+  });
+
+  it.each(['running', 'dispatching', 'reconciling', 'intent-recorded', 'blocked'] as const)(
+    'skips a run as attempt-live when an attempt is %s beside an ended one, even idle 30 days',
+    async (liveState) => {
+      const h = idleSeed({
+        idleDays: 30,
+        attemptIds: ['attempt-1', 'attempt-2'],
+        attempts: [ended('attempt-1'), ended('attempt-2', liveState)],
+      });
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-live' }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    },
+  );
+
+  it('skips a run as attempt-missing when an attempt id is absent and another attempt is running, even idle 30 days', async () => {
+    const h = idleSeed({
+      idleDays: 30,
+      attemptIds: ['attempt-1', 'attempt-gone'],
+      attempts: [ended('attempt-1', 'running')],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-missing' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it.each(['parked', 'running'] as const)(
+    'never selects a %s run even idle 30 days with an ended attempt, skipping it as run-not-terminal',
+    async (journalState) => {
+      const h = idleSeed({ idleDays: 30, journal: [{ state: journalState, days: 30 }] });
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'run-not-terminal' }]);
+      expect(h.workspace!.archiveCalls).toHaveLength(0);
+      expect(h.removeCalls()).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['dirty', { status: { tracked: 1, untracked: 0, unmerged: 0 } } as Partial<RemovalFacts>, 'dirty'],
+    ['branch-mismatch', { branch: 'fleet/other-run' } as Partial<RemovalFacts>, 'branch-mismatch'],
+  ])('refuses an idle ended run with a %s worktree, with no archive, no remove and no approval consumed', async (_label, facts, reason) => {
+    const iso = isoDaysAgo(7);
+    const h = idleSeed({
+      inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ lastActivity: { iso, unknown: false }, ...facts }) }),
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason }]);
+    expect(h.workspace!.archiveCalls).toHaveLength(0);
+    expect(h.removeCalls()).toHaveLength(0);
+    expect(h.authorization!.calls).toHaveLength(0);
+  });
+
+  it('a dry run of a 7-day ended run lists it removed with a null branchTip after inspect and an archive call with writeRef false, and calls neither remove nor the authorizer; a 6-day run is skipped as attempt-uncollected', async () => {
+    const h = idleSeed();
+    const result = await reap(h, { dryRun: true, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(h.inspectCalls()).toHaveLength(1);
+    expect(h.workspace!.archiveCalls.every((call) => call.writeRef === false)).toBe(true);
+    expect(h.removeCalls()).toHaveLength(0);
+    expect(h.authorization!.calls).toHaveLength(0);
+    const young = idleSeed({ idleDays: 6 });
+    const youngResult = await reap(young, { dryRun: true, ...GC });
+    expect(youngResult.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(young.inspectCalls()).toHaveLength(0);
+  });
+
+  it('skips a run whose attempt ids are all missing from the store as no-recorded-host even idle 7 days', async () => {
+    const h = idleSeed({ attempts: [], attemptIds: ['attempt-gone'] });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'no-recorded-host' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('skips a stopped run that mixes a collected attempt with an ended one, idle 7 days, as attempt-uncollected', async () => {
+    const h = idleSeed({
+      attemptIds: ['attempt-1', 'attempt-2'],
+      attempts: [ended('attempt-1', 'collected'), ended('attempt-2')],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('measures idle from the newest run journal entry, so an old first entry does not make a recently stopped run eligible', async () => {
+    const h = idleSeed({
+      journal: [
+        { state: 'running', days: 20 },
+        { state: 'stopped', days: 2 },
+      ],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('skips as slot-held when a held attempt id is absent from the store, even if an earlier ended attempt is idle 7 days', async () => {
+    const h = idleSeed({
+      attemptIds: ['attempt-1', 'attempt-held'],
+      reservations: [
+        { id: 'r1', attemptId: 'attempt-held', hostId: 'h', slotIndex: 0, held: true, seatTool: 'opencode' as const, reservedAtIso: NOW, releasedAtIso: null },
+      ],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'slot-held' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+});
+
 describe('ReapLaneWorktreesUseCase', () => {
   it('removes a terminal candidate through inspect + remove, journals its branchTip, and issues no branch command', async () => {
     const h = harness(eligibleSeed());
@@ -707,7 +937,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     ['missing profile', { profiles: [null] }, 'no-clone'],
   ] as [string, Partial<ReturnType<typeof eligibleSeed>> & Record<string, unknown>, string][]).map(([label, seed, reason]) => [label, reason, seed] as const))('skips a %s with %s', async (_label, reason, seed) => {
     const h = harness({ ...eligibleSeed(), ...seed });
-    const result = await reap(h, { dryRun: false });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
     expect(result).toEqual({
       outcome: 'reaped',
       dryRun: false,
@@ -1549,7 +1779,10 @@ describe('ReapLaneWorktreesUseCase', () => {
         }
         const referencesRemoveWorktree = text.includes('.removeWorktree');
         const allowedRemoveWorktreeCallers =
-          name.startsWith('ReapLaneWorktrees') || name.startsWith('ReapZombies');
+          name.startsWith('ReapLaneWorktrees') ||
+          name.startsWith('ReapZombies') ||
+          // parked-run release after a verified push and patch (owner decision 2026-12-11; third remover, reviewed)
+          name.startsWith('ReleaseParkedWorktrees');
         if (referencesRemoveWorktree && !allowedRemoveWorktreeCallers) {
           offenders.push(`${name} (removeWorktree)`);
         }

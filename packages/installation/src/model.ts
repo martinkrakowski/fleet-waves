@@ -228,6 +228,9 @@ function copySeat(seat: SeatSection): SeatModel {
     roles: seat.roles,
     costClass: seat.costClass,
     ...(seat.health !== undefined ? { health: seat.health } : {}),
+    ...(seat.reviewApiModel !== undefined
+      ? { reviewApiModel: seat.reviewApiModel }
+      : {}),
   };
 }
 

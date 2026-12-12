@@ -1,0 +1,148 @@
+import type { HttpClient, HttpRequest, HttpResponse } from './pull-transport.js';
+
+export type FetchLike = (
+  url: string,
+  init: { method: 'POST'; headers: Readonly<Record<string, string>>; body: Uint8Array; signal: AbortSignal; redirect: 'manual' },
+) => Promise<unknown>;
+
+export interface FetchHttpClientOptions {
+  readonly fetch?: FetchLike;
+}
+
+interface ChunkReader {
+  read(): Promise<{ readonly done?: unknown; readonly value?: unknown }>;
+  cancel(): Promise<unknown>;
+  releaseLock(): void;
+}
+
+const HTTP_FAILED = 'http-failed';
+const TOO_LARGE = 'response-too-large';
+
+function httpFailed(): Error {
+  return new Error(HTTP_FAILED);
+}
+
+function defaultFetch(): FetchLike {
+  const candidate = (globalThis as { fetch?: unknown }).fetch;
+  if (typeof candidate !== 'function') throw httpFailed();
+  return candidate as FetchLike;
+}
+
+function limitOf(request: HttpRequest): number {
+  let limit: unknown;
+  try {
+    limit = request.maxResponseBytes;
+  } catch {
+    throw httpFailed();
+  }
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit <= 0) throw httpFailed();
+  return limit;
+}
+
+function isStatus(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && (value === 0 || (value >= 100 && value <= 599));
+}
+
+function openReader(stream: unknown): ChunkReader {
+  try {
+    const getReader = (stream as { getReader?: unknown }).getReader;
+    if (typeof getReader !== 'function') throw httpFailed();
+    return (getReader as () => ChunkReader).call(stream);
+  } catch {
+    throw httpFailed();
+  }
+}
+
+async function nextChunk(reader: ChunkReader): Promise<Uint8Array | null> {
+  let done: unknown;
+  let value: unknown;
+  try {
+    const step = await reader.read();
+    done = step.done;
+    value = step.value;
+  } catch {
+    throw httpFailed();
+  }
+  if (done === true) return null;
+  if (!(value instanceof Uint8Array)) throw httpFailed();
+  return value;
+}
+
+async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> {
+  const reader = openReader(stream);
+  const chunks: { readonly bytes: Uint8Array; readonly size: number }[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await nextChunk(reader);
+      if (chunk === null) break;
+      let size: number;
+      try {
+        size = chunk.byteLength;
+      } catch {
+        // a hostile byteLength getter must not leak its message
+        throw httpFailed();
+      }
+      total += size;
+      if (total > limit) {
+        try {
+          // not awaited: a cancel that never settles must not hold the
+          // response-too-large rejection hostage
+          void reader.cancel().catch(() => {
+            // the refusal stands whether or not the cancel succeeds
+          });
+        } catch {
+          // the refusal stands whether or not the cancel fails synchronously
+        }
+        throw new Error(TOO_LARGE);
+      }
+      chunks.push({ bytes: chunk, size });
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // a failed release does not change the outcome
+    }
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const { bytes, size } of chunks) {
+    body.set(bytes, offset);
+    offset += size;
+  }
+  return body;
+}
+
+export function createFetchHttpClient(options: FetchHttpClientOptions = {}): HttpClient {
+  return {
+    async request(request: HttpRequest): Promise<HttpResponse> {
+      const limit = limitOf(request);
+      const send = options.fetch ?? defaultFetch();
+      let result: unknown;
+      try {
+        result = await send(request.url, {
+          method: 'POST',
+          headers: request.headers,
+          body: request.body,
+          signal: request.signal,
+          redirect: 'manual',
+        });
+      } catch {
+        throw httpFailed();
+      }
+      let status: unknown;
+      let body: unknown;
+      try {
+        if (result === null || result === undefined) throw httpFailed();
+        status = (result as { status?: unknown }).status;
+        body = (result as { body?: unknown }).body;
+      } catch {
+        throw httpFailed();
+      }
+      if (!isStatus(status)) throw httpFailed();
+      if (body === null) return { status, body: new Uint8Array() };
+      return { status, body: await readCounted(body, limit) };
+    },
+  };
+}

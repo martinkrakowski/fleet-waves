@@ -58,6 +58,7 @@ export * from "./HostAudibleAlertPort.out-port.js";
 export * from "./HostPressurePort.out-port.js";
 export * from "./InvariantJournalPort.out-port.js";
 export * from "./InvariantSnapshotPort.out-port.js";
+export * from "./JobLeaseStorePort.out-port.js";
 export * from "./KillallDrillRecordPort.out-port.js";
 export * from "./KillallHaltMarkerPort.out-port.js";
 export * from "./KillallStopAgentPort.out-port.js";
