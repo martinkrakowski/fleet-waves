@@ -1188,3 +1188,150 @@ describe('execution-record-readers: uncertain journal status (UN1)', () => {
     expect(forgeRead.ok).toBe(true);
   });
 });
+
+describe('execution-record-readers: job-lease journal entries', () => {
+  const lease = { ...clone(validJournal), action: 'job-lease', attemptId: 'lease:att_1' };
+  const refused = { ok: false, reason: 'malformed' };
+  const asRecord = (overrides: Record<string, unknown>): ActionJournalEntryRecord =>
+    ({ ...clone(lease), ...overrides }) as unknown as ActionJournalEntryRecord;
+  // Each refusal test starts here, so a refusal is never explained by the action alone.
+  const expectBaseAccepted = (): void => {
+    expect(readActionJournalEntryRecord(clone(lease)).ok).toBe(true);
+  };
+
+  it('a job-lease entry round-trips through the journal readers', () => {
+    const read = readActionJournalEntryRecord(clone(lease));
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.record.action).toBe('job-lease');
+      expect(read.record.attemptId).toBe('lease:att_1');
+      expect(ActionJournalEntry.fromRecord(read.record).toRecord().action).toBe('job-lease');
+    }
+    for (const status of ['intent-recorded', 'completed', 'ambiguous', 'refused']) {
+      const statusRead = readActionJournalEntryRecord({ ...clone(lease), status });
+      expect(statusRead.ok).toBe(true);
+      if (statusRead.ok) {
+        expect(statusRead.record.status).toBe(status);
+      }
+    }
+  });
+
+  it('an unknown action is still refused', () => {
+    expectBaseAccepted();
+    for (const action of ['lease', 'job-lease ', 'JOB-LEASE', 'job_lease', 7, null, undefined, {}]) {
+      expect(readActionJournalEntryRecord({ ...clone(lease), action })).toEqual(refused);
+      expect(() => ActionJournalEntry.fromRecord(asRecord({ action }))).toThrow('ActionJournalEntry has an invalid action');
+    }
+  });
+
+  it('every existing action reads exactly as before', () => {
+    const existingActions = ['dispatch', 'reconcile', 'stop', 'collect', 'forge', 'accept', 'release-held'];
+    expect(existingActions).toHaveLength(7);
+    for (const action of existingActions) {
+      const read = readActionJournalEntryRecord({ ...clone(validJournal), action });
+      expect(read.ok).toBe(true);
+      if (read.ok) {
+        expect(read.record.action).toBe(action);
+        expect(read.record).toMatchObject({ ...clone(validJournal), action });
+      }
+    }
+  });
+
+  it('a job-lease entry refuses uncertain status, a pullRequest and a blank attemptId', () => {
+    expectBaseAccepted();
+    expect(readActionJournalEntryRecord({ ...clone(lease), status: 'uncertain' })).toEqual(refused);
+    const pullRequest = { repository: 'acme/app', number: 42 };
+    expect(readActionJournalEntryRecord({ ...clone(lease), pullRequest })).toEqual(refused);
+    for (const attemptId of ['', '   ', 7, null]) {
+      expect(readActionJournalEntryRecord({ ...clone(lease), attemptId })).toEqual(refused);
+    }
+  });
+
+  it('a job-lease entry refuses null and undefined input', () => {
+    expectBaseAccepted();
+    expect(readActionJournalEntryRecord(null)).toEqual(refused);
+    expect(readActionJournalEntryRecord(undefined)).toEqual(refused);
+  });
+
+  it('a job-lease entry refuses a non-array observedSessionIds', () => {
+    expectBaseAccepted();
+    for (const observedSessionIds of ['ses_1', 7, {}, null]) {
+      expect(readActionJournalEntryRecord({ ...clone(lease), observedSessionIds })).toEqual(refused);
+    }
+  });
+
+  it('a job-lease entry refuses a sparse observedSessionIds', () => {
+    expectBaseAccepted();
+    const sparse = new Array<string>(2);
+    sparse[1] = 'ses_1';
+    expect(readActionJournalEntryRecord({ ...clone(lease), observedSessionIds: sparse })).toEqual(refused);
+  });
+
+  it('a job-lease entry refuses wrong primitive types', () => {
+    expectBaseAccepted();
+    expect(readActionJournalEntryRecord({ ...clone(lease), workOrderId: 7 })).toEqual(refused);
+    expect(readActionJournalEntryRecord({ ...clone(lease), baseCommit: 7 })).toEqual(refused);
+    expect(readActionJournalEntryRecord({ ...clone(lease), recordedAtIso: 7 })).toEqual(refused);
+    expect(readActionJournalEntryRecord({ ...clone(lease), schemaVersion: '1' })).toEqual({
+      ok: false,
+      reason: 'unknown-schema-version',
+    });
+    expect(() => ActionJournalEntry.fromRecord(asRecord({ attemptId: 7 }))).toThrow(
+      'ActionJournalEntry requires a non-empty attemptId',
+    );
+  });
+
+  it('a job-lease entry refuses throwing getters without invoking them', () => {
+    expectBaseAccepted();
+    let getterCalls = 0;
+    for (const key of ['schemaVersion', 'attemptId', 'action']) {
+      const input = Object.defineProperty(clone(lease) as Record<string, unknown>, key, {
+        enumerable: true,
+        get: () => {
+          getterCalls += 1;
+          throw new Error('getter ran');
+        },
+      });
+      expect(readActionJournalEntryRecord(input)).toEqual(refused);
+    }
+    expect(getterCalls).toBe(0);
+  });
+
+  it('a job-lease entry refuses a Proxy with throwing traps', () => {
+    expectBaseAccepted();
+    const trap = (): never => {
+      throw new Error('trap ran');
+    };
+    const input = new Proxy(clone(lease), {
+      get: trap,
+      getPrototypeOf: trap,
+      ownKeys: trap,
+      getOwnPropertyDescriptor: trap,
+    });
+    expect(readActionJournalEntryRecord(input)).toEqual(refused);
+  });
+
+  it('a job-lease entry refuses array-like observedSessionIds with enormous length', () => {
+    expectBaseAccepted();
+    const observedSessionIds = { 0: 'ses_1', length: Number.MAX_SAFE_INTEGER };
+    expect(readActionJournalEntryRecord({ ...clone(lease), observedSessionIds })).toEqual(refused);
+  });
+
+  it('a job-lease entry refuses an own __proto__ key and ignores constructor and prototype', () => {
+    expectBaseAccepted();
+    const ownProto = JSON.parse(`{"__proto__":{"polluted":true},${JSON.stringify(lease).slice(1)}`) as unknown;
+    expect(readActionJournalEntryRecord(ownProto)).toEqual(refused);
+    Object.defineProperty(Object.prototype, 'prototype', { configurable: true, value: { polluted: true } });
+    let read: ReturnType<typeof readActionJournalEntryRecord> | undefined;
+    try {
+      read = readActionJournalEntryRecord(clone(lease));
+    } finally {
+      delete (Object.prototype as { prototype?: unknown }).prototype;
+    }
+    expect(read?.ok).toBe(true);
+    if (read?.ok) {
+      expect(Object.hasOwn(read.record, 'constructor')).toBe(false);
+      expect(Object.hasOwn(read.record, 'prototype')).toBe(false);
+    }
+  });
+});

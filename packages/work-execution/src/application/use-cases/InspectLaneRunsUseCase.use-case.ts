@@ -26,6 +26,7 @@ import type { LaneRunLeaseRecord, LaneRunRecord } from '../../domain/lane-run-re
 import type { AttemptRecord, CapacityReservationRecord } from '../../domain/execution-records.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
+import { gatingViewOf } from './gate-progress.js';
 import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -80,7 +81,8 @@ export interface InspectLaneRunsDependencies {
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'findAttemptById'>;
   readonly reviewReceipts?: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'>;
   /** Read the held capacity reservations (AD-2); optional so unwired callers keep today's shape. */
-  readonly executionJournal?: Pick<ExecutionJournalPort, 'listActiveReservations'>;
+  readonly executionJournal?: Pick<ExecutionJournalPort, 'listActiveReservations'> &
+    Partial<Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>>;
 }
 
 /** A run lease record with its lapsed flag; null stays null. */
@@ -267,13 +269,16 @@ async function statusViewOf(
   const pendingIntent = laneRunJournalPendingIntent(entries, record.runId);
   const reviewFindings = await blockedReviewFindings(deps, record);
   const parkDetail = parkRefusalDetailOf(record, entries);
+  const state = laneRunJournalState(entries, record.runId);
+  const latestAttemptId = record.attemptIds.length === 0 ? null : record.attemptIds[record.attemptIds.length - 1]!;
+  const gating = await gatingViewOf(deps, state, latestAttemptId);
   return {
     runId: record.runId,
     workOrderId: record.workOrderId,
     /** The run's base branch, copied at start (lane CB1). */
     baseBranch: resolveLaneRunBaseBranch(record),
     tier: record.tier,
-    state: laneRunJournalState(entries, record.runId),
+    state,
     round: record.round,
     revision: record.revision,
     parked: record.parked,
@@ -283,11 +288,12 @@ async function statusViewOf(
     stopMode: stopFacts.stopMode,
     stopRequestedAtIso: stopFacts.stopRequestedAtIso,
     pendingIntent,
-    latestAttemptId: record.attemptIds.length === 0 ? null : record.attemptIds[record.attemptIds.length - 1],
+    latestAttemptId,
     attemptCount: record.attemptIds.length,
     prNumber: record.prNumber,
     lease: leaseView(record.lease, nowIso),
     escalation: seatEscalationViewOf(record, entries),
+    ...(gating !== null ? { gating } : {}),
   };
 }
 

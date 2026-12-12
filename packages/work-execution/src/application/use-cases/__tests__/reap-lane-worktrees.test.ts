@@ -8,7 +8,7 @@
  * keyed idempotence and crash recovery, the budget guard, and the redaction.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -167,7 +167,7 @@ function makeProfile(): ProjectProfileView {
 type JournalFake = Pick<
   ReturnType<typeof makeExecutionJournal>,
   'entries' | 'appendJournalEntry' | 'listJournalEntriesForAttempt' | 'listActiveReservations'
->;
+> & { listAllJournalEntries?: () => Promise<unknown> };
 
 function makeExecutionJournal() {
   const entries: ActionJournalEntryRecord[] = [];
@@ -332,6 +332,7 @@ function harness(options: {
   listForRun?: (runId: string) => Promise<unknown>;
   readProjectProfile?: (projectId: string) => Promise<unknown>;
   listActiveReservations?: () => Promise<unknown>;
+  listAll?: () => Promise<unknown>;
 } = {}): Harness {  const workOrders = new Map((options.workOrders ?? [makeWorkOrder('wo-a')]).map((r) => [r.id, r]));
   const attempts = options.attempts ?? [];
   const runs = options.runs ?? [];
@@ -371,13 +372,16 @@ function harness(options: {
         : [laneRunConductEntry('01JB0000000000000000000001', runId, state as LaneRunStateValue, NOW)];
     },
   };
-  const journal = makeExecutionJournal();
+  const journal: JournalFake & { setReservations(next: CapacityReservationRecord[]): void } = makeExecutionJournal();
   journal.setReservations(options.reservations ?? []);
   if (options.listActiveReservations !== undefined) {
     journal.listActiveReservations = options.listActiveReservations as JournalFake['listActiveReservations'];
   }
   if (options.appendJournalEntry !== undefined) {
     journal.appendJournalEntry = options.appendJournalEntry;
+  }
+  if (options.listAll !== undefined) {
+    journal.listAllJournalEntries = options.listAll;
   }
 
   const profileRead: ProjectProfileReadPort | undefined =
@@ -510,11 +514,12 @@ describe('the archive rule', () => {
     expect(h.removeCalls()).toHaveLength(0);
   });
 
-  it('a dry run never calls the archive step, so it writes no ref', async () => {
+  it('a dry run never asks the archive step to write a ref', async () => {
     const h = withState('merged', NOW);
     h.workspace!.archive = () => ({ outcome: 'archived', ref: 'x' });
     await reap(h, { dryRun: true, nowIso: NOW });
-    expect(h.workspace!.archiveCalls).toEqual([]);
+    expect(h.workspace!.archiveCalls.length).toBeGreaterThan(0);
+    expect(h.workspace!.archiveCalls.every((call) => call.writeRef === false)).toBe(true);
   });
 
   it('a merged run with unpublished work is archived before it is removed, and the journal says so', async () => {
@@ -575,6 +580,236 @@ describe('the archive rule', () => {
     (h.workspace as { archiveWorktreeHead?: unknown }).archiveWorktreeHead = undefined;
     const result = await reap(h, { dryRun: false, nowIso: NOW });
     expect(result.refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+  });
+});
+
+describe('idle runs whose attempts ended uncollected or are missing', () => {
+  const ID = (n: number) => `01JB00000000000000000000${String(n).padStart(2, '0')}`;
+  const isoDaysAgo = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
+  const GC = { nowIso: NOW, archiveUncollected: true };
+  type Case = {
+    state?: 'stopped' | 'merged';
+    idleDays?: number;
+    attempts?: AttemptRecord[];
+    attemptIds?: string[];
+    journal?: { state: string; days: number }[];
+    reservations?: CapacityReservationRecord[];
+    inspect?: InspectFake;
+  };
+  const ended = (id = 'attempt-1', state: AttemptRecord['state'] = 'ended') =>
+    attemptFixture('wo-a', id, { state, artifacts: null });
+  const idleSeed = (c: Case = {}) => {
+    const state = c.state ?? 'stopped';
+    const idleDays = c.idleDays ?? 7;
+    const attemptIds = c.attemptIds ?? ['attempt-1'];
+    const iso = isoDaysAgo(idleDays);
+    const entries = c.journal ?? [{ state, days: idleDays }];
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a', { state })],
+      attempts: c.attempts ?? [ended()],
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds })],
+      ...(c.reservations !== undefined ? { reservations: c.reservations } : {}),
+      listForRun: async () =>
+        entries.map((entry, index) =>
+          laneRunConductEntry(ID(index + 1), RUN_1, entry.state as LaneRunStateValue, isoDaysAgo(entry.days)),
+        ),
+      inspect: c.inspect ?? (() => ({ outcome: 'inspected', facts: cleanFacts({ lastActivity: { iso, unknown: false } }) })),
+    });
+    h.workspace!.archive = (writeRef) =>
+      writeRef ? { outcome: 'archived', ref: `refs/archive/${RUN_1}` } : { outcome: 'unpublished' };
+    return h;
+  };
+
+  it('removes a stopped run whose only attempt is ended and idle 7 days, archiving refs/archive/<runId> before the removal, without forceUnsealed and without an owner approval', async () => {
+    const h = idleSeed();
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
+    expect(h.workspace!.order).toEqual(['archive', 'remove']);
+    expect(h.workspace!.archiveCalls[0]!.writeRef).toBe(true);
+    const text = JSON.stringify(h.journal.entries);
+    expect(text).toContain(`archived refs/archive/${RUN_1}`);
+    expect(text).not.toContain('approvalRef=');
+    expect(h.authorization!.calls).toHaveLength(0);
+    expect(h.removeCalls()[0]!.manifest).toEqual({
+      kind: 'force-unsealed',
+      attemptId: 'attempt-1',
+      approvalReference: 'archive-ref',
+    });
+  });
+
+  it('refuses a stopped ended run idle 7 days as artifacts not collected when the archive answer is published, and the removal manifest is uncollected', async () => {
+    const h = idleSeed();
+    h.workspace!.archive = () => ({ outcome: 'published' });
+    (h.workspace as { removeWorktree: unknown }).removeWorktree = async (request: RemoveWorktreeRequest) => {
+      h.workspace!.removeCalls.push(request);
+      return { outcome: 'refused', reason: 'artifacts not collected' };
+    };
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'artifacts not collected' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
+    expect(h.authorization!.calls).toHaveLength(0);
+  });
+
+  it('refuses the same terminal uncollected run as artifacts not collected when the request does not carry the gc-only archiveUncollected field', async () => {
+    const h = idleSeed();
+    (h.workspace as { removeWorktree: unknown }).removeWorktree = async (request: RemoveWorktreeRequest) => {
+      h.workspace!.removeCalls.push(request);
+      return request.manifest.kind === 'uncollected'
+        ? { outcome: 'refused', reason: 'artifacts not collected' }
+        : { outcome: 'removed', branchTip: COMMIT };
+    };
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'artifacts not collected' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
+    expect(h.authorization!.calls).toHaveLength(0);
+    // The archive ref is still written before the refusal, under the run's own id.
+    expect(h.workspace!.archiveCalls).toEqual([{ writeRef: true, head: COMMIT, runId: RUN_1 }]);
+  });
+
+  it.each([
+    ['refused', () => ({ outcome: 'refused', reason: 'unknown-commit' }), 'archive-refused'],
+    ['unknown', () => ({ outcome: 'unknown', reason: 'x' }), 'archive-unknown'],
+    [
+      'throwing',
+      () => {
+        throw new Error('archive host unreachable');
+      },
+      'archive-unknown',
+    ],
+  ] as const)(
+    'with archiveUncollected, a terminal run with an uncollected attempt is not removed when the archive step is %s',
+    async (_label, answer, reason) => {
+      const h = idleSeed();
+      h.workspace!.archive = answer as never;
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.refused).toEqual([{ runId: RUN_1, reason }]);
+      expect(result.removed).toEqual([]);
+      expect(h.removeCalls()).toHaveLength(0);
+      expect(h.authorization!.calls).toHaveLength(0);
+    },
+  );
+
+  it('skips a stopped run whose ended attempt is idle 6 days as attempt-uncollected and removes nothing', async () => {
+    const h = idleSeed({ idleDays: 6 });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.workspace!.archiveCalls).toHaveLength(0);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('removes a stopped run idle 7 days that lists an attempt id absent from the store next to an ended attempt, and the latest attempt is attempt-1', async () => {
+    const h = idleSeed({ attemptIds: ['attempt-1', 'attempt-gone'] });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
+    expect(h.removeCalls()[0]!.manifest).toMatchObject({ attemptId: 'attempt-1' });
+  });
+
+  it.each(['running', 'dispatching', 'reconciling', 'intent-recorded', 'blocked'] as const)(
+    'skips a run as attempt-live when an attempt is %s beside an ended one, even idle 30 days',
+    async (liveState) => {
+      const h = idleSeed({
+        idleDays: 30,
+        attemptIds: ['attempt-1', 'attempt-2'],
+        attempts: [ended('attempt-1'), ended('attempt-2', liveState)],
+      });
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-live' }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    },
+  );
+
+  it('skips a run as attempt-missing when an attempt id is absent and another attempt is running, even idle 30 days', async () => {
+    const h = idleSeed({
+      idleDays: 30,
+      attemptIds: ['attempt-1', 'attempt-gone'],
+      attempts: [ended('attempt-1', 'running')],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-missing' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it.each(['parked', 'running'] as const)(
+    'never selects a %s run even idle 30 days with an ended attempt, skipping it as run-not-terminal',
+    async (journalState) => {
+      const h = idleSeed({ idleDays: 30, journal: [{ state: journalState, days: 30 }] });
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'run-not-terminal' }]);
+      expect(h.workspace!.archiveCalls).toHaveLength(0);
+      expect(h.removeCalls()).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['dirty', { status: { tracked: 1, untracked: 0, unmerged: 0 } } as Partial<RemovalFacts>, 'dirty'],
+    ['branch-mismatch', { branch: 'fleet/other-run' } as Partial<RemovalFacts>, 'branch-mismatch'],
+  ])('refuses an idle ended run with a %s worktree, with no archive, no remove and no approval consumed', async (_label, facts, reason) => {
+    const iso = isoDaysAgo(7);
+    const h = idleSeed({
+      inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ lastActivity: { iso, unknown: false }, ...facts }) }),
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason }]);
+    expect(h.workspace!.archiveCalls).toHaveLength(0);
+    expect(h.removeCalls()).toHaveLength(0);
+    expect(h.authorization!.calls).toHaveLength(0);
+  });
+
+  it('a dry run of a 7-day ended run lists it removed with a null branchTip after inspect and an archive call with writeRef false, and calls neither remove nor the authorizer; a 6-day run is skipped as attempt-uncollected', async () => {
+    const h = idleSeed();
+    const result = await reap(h, { dryRun: true, ...GC });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(h.inspectCalls()).toHaveLength(1);
+    expect(h.workspace!.archiveCalls.every((call) => call.writeRef === false)).toBe(true);
+    expect(h.removeCalls()).toHaveLength(0);
+    expect(h.authorization!.calls).toHaveLength(0);
+    const young = idleSeed({ idleDays: 6 });
+    const youngResult = await reap(young, { dryRun: true, ...GC });
+    expect(youngResult.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(young.inspectCalls()).toHaveLength(0);
+  });
+
+  it('skips a run whose attempt ids are all missing from the store as no-recorded-host even idle 7 days', async () => {
+    const h = idleSeed({ attempts: [], attemptIds: ['attempt-gone'] });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'no-recorded-host' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('skips a stopped run that mixes a collected attempt with an ended one, idle 7 days, as attempt-uncollected', async () => {
+    const h = idleSeed({
+      attemptIds: ['attempt-1', 'attempt-2'],
+      attempts: [ended('attempt-1', 'collected'), ended('attempt-2')],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('measures idle from the newest run journal entry, so an old first entry does not make a recently stopped run eligible', async () => {
+    const h = idleSeed({
+      journal: [
+        { state: 'running', days: 20 },
+        { state: 'stopped', days: 2 },
+      ],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('skips as slot-held when a held attempt id is absent from the store, even if an earlier ended attempt is idle 7 days', async () => {
+    const h = idleSeed({
+      attemptIds: ['attempt-1', 'attempt-held'],
+      reservations: [
+        { id: 'r1', attemptId: 'attempt-held', hostId: 'h', slotIndex: 0, held: true, seatTool: 'opencode' as const, reservedAtIso: NOW, releasedAtIso: null },
+      ],
+    });
+    const result = await reap(h, { dryRun: false, ...GC });
+    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'slot-held' }]);
+    expect(h.removeCalls()).toHaveLength(0);
   });
 });
 
@@ -653,7 +888,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     },
   );
 
-  it('a dry run never calls inspect or remove and lists the candidate with a null tip', async () => {
+  it('a dry run never calls remove and lists a removable candidate with a null tip', async () => {
     const h = harness(eligibleSeed());
     const result = await reap(h, { dryRun: true });
     expect(result).toEqual({
@@ -669,19 +904,40 @@ describe('ReapLaneWorktreesUseCase', () => {
     expect(h.journal.entries).toHaveLength(0);
   });
 
-  it.each([
+  it.each(([
     ['non-terminal run', { journalStates: new Map([[RUN_1, 'running']]) }, 'run-not-terminal'],
     ['active work order', { workOrders: [makeWorkOrder('wo-a', { state: 'approved' })] }, 'work-order-active'],
     ['missing work order', { workOrders: [] }, 'work-order-active'],
     ['live attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'running' })] }, 'attempt-live'],
-    ['missing attempt record', { attempts: [] }, 'attempt-live'],
+    ['missing attempt record', { attempts: [] }, 'attempt-missing'],
+    ['dispatching attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'dispatching' })] }, 'attempt-live'],
+    ['reconciling attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'reconciling' })] }, 'attempt-live'],
+    ['blocked attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'blocked' })] }, 'attempt-live'],
+    ['intent-recorded attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'intent-recorded' })] }, 'attempt-live'],
+    ['ended uncollected attempt', { attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'ended' })] }, 'attempt-uncollected'],
+    [
+      'ended attempt beside a collected attempt',
+      {
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2'] })],
+        attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'collected', artifacts: sealedArtifacts() }), attemptFixture('wo-a', 'attempt-2', { state: 'ended' })],
+      },
+      'attempt-uncollected',
+    ],
+    [
+      'running attempt beside an ended attempt',
+      {
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2'] })],
+        attempts: [attemptFixture('wo-a', 'attempt-1', { state: 'running' }), attemptFixture('wo-a', 'attempt-2', { state: 'ended' })],
+      },
+      'attempt-live',
+    ],
     ['held slot', { reservations: [{ id: 'r1', attemptId: 'attempt-1', hostId: 'h', slotIndex: 0, held: true, seatTool: 'opencode' as const, reservedAtIso: NOW, releasedAtIso: null }] }, 'slot-held'],
     ['no recorded host', { attempts: [attemptFixture('wo-a', 'attempt-1', { runner: { ...RECORDED_HOST, hostName: null } })] }, 'no-recorded-host'],
     ['no clone for host', { profiles: [{ ...makeProfile(), clones: {} }] }, 'no-clone'],
     ['missing profile', { profiles: [null] }, 'no-clone'],
-  ])('skips a %s with %s', async (_label, seed, reason) => {
+  ] as [string, Partial<ReturnType<typeof eligibleSeed>> & Record<string, unknown>, string][]).map(([label, seed, reason]) => [label, reason, seed] as const))('skips a %s with %s', async (_label, reason, seed) => {
     const h = harness({ ...eligibleSeed(), ...seed });
-    const result = await reap(h, { dryRun: false });
+    const result = await reap(h, { dryRun: false, nowIso: NOW });
     expect(result).toEqual({
       outcome: 'reaped',
       dryRun: false,
@@ -1648,7 +1904,8 @@ describe('ReapLaneWorktreesUseCase', () => {
       journalFailed: [],
     });
     expect(dry.removeCalls()).toHaveLength(0);
-    expect(dry.inspectCalls()).toHaveLength(0);
+    // A dry run inspects (read-only) exactly as a real run does.
+    expect(dry.inspectCalls().map((call) => call.worktreePath)).toEqual([WT_1]);
 
     // All five buckets are populated in one pass, each sorted by run id.
     const ids = ['A', 'B', 'C', 'D', 'E', 'F'].map((suffix) => `run-01JB${'0'.repeat(21)}${suffix}`);
@@ -2177,5 +2434,421 @@ describe('the clone listing shortcut namespace guard', () => {
       { runId: RUN_1, attemptId: 'attempt-1', branchTip: GONE_TIP, reason: 'journal write failed' },
     ]);
     expect(h.inspectCalls()).toEqual([]);
+  });
+});
+
+describe('whole-journal read once per sweep', () => {
+  interface Counted {
+    h: Harness;
+    listAllCalls: () => number;
+    perAttemptCalls: () => number;
+    appended: () => string[];
+  }
+
+  /** A harness whose journal reads are counted; `listAll` defaults to answering every entry. */
+  function counted(
+    options: Parameters<typeof harness>[0] = {},
+    listAll?: ((entries: ActionJournalEntryRecord[]) => Promise<unknown>) | null,
+  ): Counted {
+    let listAllCount = 0;
+    let perAttemptCount = 0;
+    const self: { h?: Harness } = {};
+    const answer =
+      listAll === null
+        ? undefined
+        : async (): Promise<unknown> => {
+            listAllCount += 1;
+            const entries = [...(self.h as Harness).journal.entries];
+            return listAll === undefined ? { outcome: 'listed', entries } : listAll(entries);
+          };
+    const h = harness({ ...options, ...(answer !== undefined ? { listAll: answer } : {}) });
+    self.h = h;
+    const original = h.journal.listJournalEntriesForAttempt.bind(h.journal);
+    h.journal.listJournalEntriesForAttempt = async (attemptId: string) => {
+      perAttemptCount += 1;
+      return original(attemptId);
+    };
+    return {
+      h,
+      listAllCalls: () => listAllCount,
+      perAttemptCalls: () => perAttemptCount,
+      appended: () => h.journal.entries.map((entry) => entry.id),
+    };
+  }
+
+  /** `count` merged, collected runs with one attempt each. */
+  function manyRuns(count: number) {
+    const ids = Array.from({ length: count }, (_, i) => `run-01JB00000000000000000000${String(i).padStart(2, '0')}`);
+    return {
+      workOrders: [makeWorkOrder('wo-a')],
+      attempts: ids.map((_, i) =>
+        attemptFixture('wo-a', `attempt-${i + 1}`, { worktreePath: `/tmp/wt-${i + 1}`, artifacts: sealedArtifacts() }),
+      ),
+      runs: ids.map((id, i) => runRecord(id, 'wo-a', { attemptIds: [`attempt-${i + 1}`] })),
+      journalStates: new Map(ids.map((id) => [id, 'merged'] as const)),
+      ids,
+    };
+  }
+
+  /** Two runs that share `attempt-1`; the inspect fake names each run's branch in turn. */
+  function sharedAttemptSeed() {
+    let inspected = 0;
+    return {
+      workOrders: [makeWorkOrder('wo-a')],
+      attempts: [attemptFixture('wo-a', 'attempt-1', { artifacts: sealedArtifacts() })],
+      runs: [
+        runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1'] }),
+        runRecord(RUN_2, 'wo-a', { attemptIds: ['attempt-1'] }),
+      ],
+      journalStates: new Map([[RUN_1, 'merged'], [RUN_2, 'merged']]),
+      inspect: (): InspectWorktreeForRemovalResult => {
+        inspected += 1;
+        return { outcome: 'inspected', facts: cleanFacts({ branch: `fleet/${inspected === 1 ? RUN_1 : RUN_2}` }) };
+      },
+    };
+  }
+
+  const refusedSweep = { outcome: 'unknown', reason: 'store-unreadable' };
+
+  it('reads the whole journal exactly once for a sweep of N candidates', async () => {
+    const seed = manyRuns(5);
+    const c = counted({
+      ...seed,
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({
+          path: request.worktreePath,
+          branch: `fleet/${seed.ids[Number(request.worktreePath.split('-')[1]) - 1]}`,
+        }),
+      }),
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.removed).toHaveLength(5);
+    expect(c.h.removeCalls()).toHaveLength(5);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.perAttemptCalls()).toBe(0);
+    expect(c.appended()).toHaveLength(5);
+  });
+
+  it('a removal journaled earlier in the same sweep numbers the next entry of the same attempt', async () => {
+    const c = counted(sharedAttemptSeed());
+    const result = await reap(c.h, { dryRun: false });
+    expect(c.h.removeCalls()).toHaveLength(2);
+    expect(c.appended()).toEqual(['attempt-1:collect:1', 'attempt-1:collect:2']);
+    expect(result.journalFailed).toEqual([]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('a sweep with no candidates reads the journal zero times', async () => {
+    const c = counted({ workOrders: [makeWorkOrder('wo-a')], runs: [], attempts: [] });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.removed).toEqual([]);
+    expect(c.listAllCalls()).toBe(0);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('an unreadable whole-journal read refuses the sweep with store-unreadable and removes nothing', async () => {
+    const c = counted(eligibleSeed(), async () => {
+      throw new Error('journal.json is corrupt');
+    });
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+    expect(c.appended()).toEqual([]);
+  });
+
+  it('a whole-journal read that times out refuses the sweep', async () => {
+    const c = counted({ ...eligibleSeed(), storeCallTimeoutMs: 20 }, () => new Promise<never>(() => {}));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a listed answer that is not an array refuses the sweep', async () => {
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: { length: 0 } }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('an array hole in the whole-journal answer refuses the sweep', async () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: [, ] }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('an entry with no string attemptId refuses the sweep', async () => {
+    const c = counted(eligibleSeed(), async () => ({ outcome: 'listed', entries: [{ id: 'x:1' }] }));
+    const result = await c.h.useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(result).toEqual(refusedSweep);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.h.removeCalls()).toHaveLength(0);
+  });
+
+  it('a dry run reads the whole journal once and never per attempt', async () => {
+    const c = counted(eligibleSeed());
+    const result = await reap(c.h, { dryRun: true });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.perAttemptCalls()).toBe(0);
+  });
+
+  it('an attempt whose append threw is read per attempt afterwards', async () => {
+    const c = counted({
+      ...sharedAttemptSeed(),
+      appendJournalEntry: async () => {
+        throw new Error('append failed');
+      },
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(c.listAllCalls()).toBe(1);
+    // The second candidate reads attempt-1 twice: the idempotence read and the numbering read.
+    expect(c.perAttemptCalls()).toBe(2);
+    expect(result.journalFailed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1, RUN_2]);
+  });
+
+  it('without listAllJournalEntries the sweep reads per attempt and matches the indexed result', async () => {
+    const perAttempt = counted(sharedAttemptSeed(), null);
+    const indexed = counted(sharedAttemptSeed());
+    const a = await reap(perAttempt.h, { dryRun: false, nowIso: NOW });
+    const b = await reap(indexed.h, { dryRun: false, nowIso: NOW });
+    expect(perAttempt.listAllCalls()).toBe(0);
+    expect(perAttempt.perAttemptCalls()).toBe(4);
+    expect(indexed.listAllCalls()).toBe(1);
+    expect(a).toStrictEqual(b);
+    expect(perAttempt.h.journal.entries).toStrictEqual(indexed.h.journal.entries);
+    expect(perAttempt.appended()).toEqual(['attempt-1:collect:1', 'attempt-1:collect:2']);
+  });
+
+  it('per-attempt-only answers fall back to per-attempt reads and match the indexed result', async () => {
+    const fallback = counted(sharedAttemptSeed(), async () => ({ outcome: 'per-attempt-only' }));
+    const indexed = counted(sharedAttemptSeed());
+    const a = await reap(fallback.h, { dryRun: false, nowIso: NOW });
+    const b = await reap(indexed.h, { dryRun: false, nowIso: NOW });
+    expect(fallback.listAllCalls()).toBe(1);
+    expect(fallback.perAttemptCalls()).toBeGreaterThan(0);
+    expect(a).toStrictEqual(b);
+    expect(fallback.appended()).toEqual(indexed.appended());
+  });
+
+  it('a completed removal marker in the indexed journal reports alreadyRemoved without calling removeWorktree', async () => {
+    const c = counted(eligibleSeed());
+    c.h.journal.entries.push({
+      id: 'attempt-1:collect:1',
+      attemptId: 'attempt-1',
+      workOrderId: 'wo-a',
+      action: 'collect',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: `Removed the lane worktree for attempt attempt-1; branch fleet/${RUN_1} kept at ${COMMIT}`,
+    });
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(c.h.removeCalls()).toHaveLength(0);
+    expect(c.listAllCalls()).toBe(1);
+    expect(c.appended()).toEqual(['attempt-1:collect:1']);
+  });
+
+  it("a malformed indexed entry for the candidate's attempt refuses record-malformed", async () => {
+    const seed = manyRuns(2);
+    const c = counted({
+      ...seed,
+      inspect: (request) => ({
+        outcome: 'inspected',
+        facts: cleanFacts({
+          path: request.worktreePath,
+          branch: `fleet/${seed.ids[Number(request.worktreePath.split('-')[1]) - 1]}`,
+        }),
+      }),
+    });
+    c.h.journal.entries.push({ id: 42, attemptId: 'attempt-1' } as unknown as ActionJournalEntryRecord);
+    const result = await reap(c.h, { dryRun: false });
+    expect(result.refused).toEqual([{ runId: seed.ids[0], reason: 'record-malformed' }]);
+    expect(result.removed.map((entry) => entry.runId)).toEqual([seed.ids[1]]);
+    expect(c.h.removeCalls()).toHaveLength(1);
+    expect(c.listAllCalls()).toBe(1);
+  });
+
+  it('a deadline that elapses while the first candidate is evaluated stops the sweep early without reading the journal', async () => {
+    const seed = eligibleSeed();
+    let elapsed = false;
+    const c = counted({
+      ...seed,
+      findWorkOrderById: async (id) => {
+        elapsed = true;
+        return seed.workOrders.find((w) => w.id === id) ?? null;
+      },
+    });
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => (elapsed ? 10_000 : 1_000));
+    try {
+      const result = await reap(c.h, { dryRun: false, deadlineAtMs: 5_000 });
+      expect(result.nextCursor).toBeUndefined();
+      expect(result.removed).toEqual([]);
+      expect(c.h.removeCalls()).toHaveLength(0);
+      expect(c.listAllCalls()).toBe(0);
+      expect(c.perAttemptCalls()).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('a dry run reports what a real run would remove', () => {
+  const ROOT = '/srv/fleet/worktrees';
+  const withSuffix = (suffix: string) => `${RUN_1.slice(0, -1)}${suffix}`;
+  const IDS = { A: withSuffix('A'), B: withSuffix('B'), C: withSuffix('C'), D: withSuffix('D') };
+  const pathOf = (key: keyof typeof IDS) => `${ROOT}/wt-${key}`;
+
+  function fixture(options: { attemptArtifacts?: 'sealed' | 'none'; listAll?: () => Promise<unknown> } = {}) {
+    const keys = Object.keys(IDS) as (keyof typeof IDS)[];
+    const artifacts = options.attemptArtifacts === 'none' ? null : sealedArtifacts();
+    const h = harness({
+      workOrders: keys.map((k) => makeWorkOrder(`wo-${k}`)),
+      attempts: keys.map((k) => attemptFixture(`wo-${k}`, `attempt-${k}`, { worktreePath: pathOf(k), artifacts })),
+      runs: keys.map((k) => runRecord(IDS[k], `wo-${k}`, { attemptIds: [`attempt-${k}`] })),
+      journalStates: new Map(keys.map((k) => [IDS[k], 'merged'] as const)),
+      inspect: (request) => {
+        const key = keys.find((k) => pathOf(k) === request.worktreePath) as keyof typeof IDS;
+        if (key === 'B') {
+          return { outcome: 'refused', reason: 'not-a-linked-worktree' };
+        }
+        return {
+          outcome: 'inspected',
+          facts: cleanFacts({
+            path: request.worktreePath,
+            branch: `fleet/${IDS[key]}`,
+            ...(key === 'C' ? { status: { tracked: 1, untracked: 0, unmerged: 0 } } : {}),
+          }),
+        };
+      },
+      ...(options.listAll !== undefined ? { listAll: options.listAll } : {}),
+    });
+    h.journal.entries.push({
+      id: 'attempt-A:collect:1',
+      attemptId: 'attempt-A',
+      workOrderId: 'wo-A',
+      action: 'collect',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: `Removed the lane worktree for attempt attempt-A; branch fleet/${IDS.A} kept at ${COMMIT}`,
+    });
+    return h;
+  }
+
+  it('a dry run over already-removed, missing, dirty and removable runs reports the same removed, alreadyRemoved and refused run ids as a real run', async () => {
+    const dry = await reap(fixture(), { dryRun: true, nowIso: NOW });
+    const real = await reap(fixture(), { dryRun: false, nowIso: NOW });
+    const ids = (r: typeof dry) => ({
+      removed: r.removed.map((e) => e.runId),
+      alreadyRemoved: r.alreadyRemoved.map((e) => e.runId),
+      refused: r.refused,
+    });
+    expect(ids(dry).removed).toEqual([IDS.D]);
+    expect(ids(dry).alreadyRemoved).toEqual([IDS.A, IDS.B]);
+    expect(ids(dry).refused).toEqual([{ runId: IDS.C, reason: 'dirty' }]);
+    expect(ids(dry)).toEqual(ids(real));
+  });
+
+  it('a dry run writes nothing: no journal entry, no removeWorktree call, no archive ref, no approval consumed', async () => {
+    const h = fixture();
+    const before = h.journal.entries.length;
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(h.journal.entries).toHaveLength(before);
+    expect(h.removeCalls()).toEqual([]);
+    expect(h.workspace!.archiveCalls.some((call) => call.writeRef)).toBe(false);
+    expect(h.authorization!.calls).toEqual([]);
+  });
+
+  it('a dry run over a worktree absent from the clone listing reports alreadyRemoved and appends no journal entry, where a real run appends the marker', async () => {
+    const build = () => {
+      const h = harness({
+        ...eligibleSeed(),
+        attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: `${ROOT}/wt-1`, artifacts: sealedArtifacts() })],
+      });
+      (h.workspace as { listWorktrees?: unknown }).listWorktrees = async () => ({
+        outcome: 'listed',
+        worktrees: ['/srv/fleet/clone', `${ROOT}/other`].map((path) => ({ path, head: COMMIT, branch: null, locked: false, prunable: false })),
+      });
+      return h;
+    };
+    const dryH = build();
+    const dry = await reap(dryH, { dryRun: true, nowIso: NOW });
+    const realH = build();
+    const real = await reap(realH, { dryRun: false, nowIso: NOW });
+    expect(dry.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(real.alreadyRemoved).toEqual([{ runId: RUN_1 }]);
+    expect(dry.journalFailed).toEqual([]);
+    expect(dryH.journal.entries).toHaveLength(0);
+    expect(realH.journal.entries).toHaveLength(1);
+  });
+
+  it('a dry run refuses a stopped, recently active run with unpublished work, as a real run does', async () => {
+    const build = () => {
+      const h = harness({
+        ...eligibleSeed(),
+        workOrders: [makeWorkOrder('wo-a', { state: 'stopped' })],
+        journalStates: new Map([[RUN_1, 'stopped']]),
+      });
+      h.workspace!.archive = (writeRef) =>
+        writeRef ? { outcome: 'archived', ref: `refs/archive/${RUN_1}` } : { outcome: 'unpublished' };
+      return h;
+    };
+    const dryH = build();
+    const dry = await reap(dryH, { dryRun: true, nowIso: NOW });
+    const real = await reap(build(), { dryRun: false, nowIso: NOW });
+    expect(dry.refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
+    expect(dry.refused).toEqual(real.refused);
+    expect(dry.removed).toEqual([]);
+    expect(dryH.workspace!.archiveCalls.some((call) => call.writeRef)).toBe(false);
+  });
+
+  it('a dry run with --force-unsealed and an unsealed manifest reports refused unknown and consumes no approval', async () => {
+    const h = harness({ ...eligibleSeed(), attempts: [attemptFixture('wo-a', 'attempt-1', { artifacts: null })] });
+    const result = await reap(h, { dryRun: true, forceUnsealed: true, nowIso: NOW });
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'unknown' }]);
+    expect(result.removed).toEqual([]);
+    expect(h.authorization!.calls).toEqual([]);
+    expect(h.removeCalls()).toEqual([]);
+  });
+
+  it('a dry run with --force-unsealed and a verified-sealed manifest reports removed', async () => {
+    const h = harness(eligibleSeed());
+    const result = await reap(h, { dryRun: true, forceUnsealed: true, nowIso: NOW });
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: null }]);
+    expect(h.authorization!.calls).toEqual([]);
+  });
+
+  it('a dry run whose whole-journal read fails returns unknown store-unreadable, as a real run does', async () => {
+    const failing = async (): Promise<unknown> => {
+      throw new Error('journal unreadable');
+    };
+    const dry = await fixture({ listAll: failing }).useCase.reapLaneWorktrees({ dryRun: true } as never);
+    const real = await fixture({ listAll: failing }).useCase.reapLaneWorktrees({ dryRun: false } as never);
+    expect(dry).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    expect(dry).toEqual(real);
+  });
+
+  it('a dry run reads the whole execution journal at most once', async () => {
+    let calls = 0;
+    const h = fixture({
+      listAll: async () => {
+        calls += 1;
+        return { outcome: 'listed', entries: [] };
+      },
+    });
+    await reap(h, { dryRun: true, nowIso: NOW });
+    expect(calls).toBe(1);
   });
 });

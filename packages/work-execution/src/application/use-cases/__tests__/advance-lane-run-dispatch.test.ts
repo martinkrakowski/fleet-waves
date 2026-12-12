@@ -840,6 +840,9 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     await harness.setManifest(null);
     await admit(harness, 'attempt-example-1');
     const key = dispatchKey(0, 0, 1);
+    // RSTPARK1a: an unreadable manifest waits two passes before it parks.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
     const first = await advance(harness);
     expect(first).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
     expect(harness.dispatchRequests).toEqual([]);
@@ -892,6 +895,9 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     await harness.setManifest(null);
     await admit(harness, 'attempt-example-1');
     const key = dispatchKey(0, 0, 1);
+    // RSTPARK1a: an unreadable manifest waits two passes before it parks.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'manifest-unreadable' });
     const first = await advance(harness);
     expect(first).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
     expect(harness.dispatchRequests).toEqual([]);

@@ -2,6 +2,7 @@
 // (clean, unlocked, branch kept, parked/active runs skipped) are the reap use
 // case's and are pinned in conductor-reap.test.ts; here the sweep's wiring,
 // bounds, dry run, idempotence and the gate are pinned over fake ports.
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -15,10 +16,12 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, maybeSweepWorktrees } from '../conductor.js';
 import { lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
+  WORKTREE_GC_ALERT_AGE_MS,
+  WORKTREE_GC_REFUSED_HISTORY_PRUNE_MS,
   WORKTREE_GC_INTERVAL_MS,
   WORKTREE_GC_REFUSED_MEMO_MS,
   WorktreeGcGate,
@@ -180,7 +183,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: false,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped', removed: 2, refused: 1, skipped: 1, capped: false });
     // A refused (dirty) worktree is kept and reported; it waits for the next hourly sweep.
     expect(summary.retrySoon).toBe(false);
@@ -195,7 +198,7 @@ describe('sweepWorktrees', () => {
       dryRun: false,
       maxRemovals: 2,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxRemovals: 2 });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, maxRemovals: 2 });
     expect(summary.runWorktrees).toMatchObject({ capped: true });
     expect(summary.retrySoon).toBe(true);
   });
@@ -216,7 +219,7 @@ describe('sweepWorktrees', () => {
       nowIso: NOW,
       dryRun: true,
     });
-    expect(reap).toHaveBeenCalledWith({ dryRun: true, nowIso: NOW });
+    expect(reap).toHaveBeenCalledWith({ dryRun: true, nowIso: NOW, archiveUncollected: true });
     for (const call of zombies.mock.calls as unknown as [{ policy: { repairs: object } }][]) {
       expect(call[0].policy.repairs).toEqual({});
     }
@@ -292,7 +295,7 @@ describe('global bound and terminal detection', () => {
   it('hands the deadline to the terminal-run reap too', async () => {
     const reap = vi.fn(async () => reaped([]));
     await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: NOW, dryRun: false, deadlineAtMs: 123 });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, deadlineAtMs: 123 });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, deadlineAtMs: 123 });
   });
 
   it('a sweep that ran into its deadline asks for an early retry', async () => {
@@ -441,7 +444,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
   it('forwards skipRunIds to the terminal-run reap and reports its refusals', async () => {
     const reap = vi.fn(async () => reaped([], ['run-dirty']));
     const s = await sweepWorktrees({ runtime: fakeRuntime({ reap }), reaper: { ...REAPER, enabled: false }, nowIso: NOW, dryRun: false, skipRunIds: ['run-old'] });
-    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, skipRunIds: ['run-old'] });
+    expect(reap).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, archiveUncollected: true, skipRunIds: ['run-old'] });
     expect(s.refusedRunIds).toEqual(['run-dirty']);
   });
 });
@@ -693,8 +696,25 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => reaped(['a', 'b'], ['c'])) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
     await settle();
     expect(out).toEqual([
-      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, skippedByReason: { 'run-not-terminal': 1 }, memoSkipped: 0, gateJobs: 'not-run' } }),
+      JSON.stringify({ worktreeGc: { decision: 'ran', removed: 2, alreadyRemoved: 0, skipped: 1, refused: 1, capped: false, idle: 'disabled', refusedByCode: { dirty: 1 }, skippedByReason: { 'run-not-terminal': 1 }, memoSkipped: 0, gateJobs: 'not-run' } }),
     ]);
+  });
+
+  it('the driver gc log line carries alreadyRemoved 670 when removed is 0, and still carries refusedByCode and skippedByReason', async () => {
+    const { io, out } = lines();
+    const result = {
+      ...reaped([]),
+      removed: [],
+      refused: [],
+      skipped: [{ runId: 'run-parked', reason: 'attempt-uncollected' }],
+      alreadyRemoved: Array.from({ length: 670 }, (_, i) => ({ runId: `run-${i}` })),
+    };
+    await maybeSweepWorktrees('live', io, fakeRuntime({ reap: vi.fn(async () => result) }), options('2026-12-02T00:00:00.000Z'), { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
+    await settle();
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0] as string)).toEqual({
+      worktreeGc: { decision: 'ran', removed: 0, alreadyRemoved: 670, skipped: 1, refused: 0, capped: false, idle: 'disabled', refusedByCode: {}, skippedByReason: { 'attempt-uncollected': 1 }, memoSkipped: 0, gateJobs: 'not-run' },
+    });
   });
 
   it('logs a dry-run skip, an in-flight skip and a deadline', async () => {
@@ -716,6 +736,15 @@ describe('GC1: schedule persistence and one log line per decision', () => {
     expect(
       decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] }),
     ).toMatchObject({ decision: 'ran', problem: 'store-unreadable' });
+  });
+
+  it('decisionOfSummary omits alreadyRemoved for a null summary and for a reap that did not run', () => {
+    const deadline = decisionOfSummary(null);
+    expect(deadline).toEqual({ decision: 'deadline' });
+    expect(Object.hasOwn(deadline, 'alreadyRemoved')).toBe(false);
+    const decision = decisionOfSummary({ dryRun: false, runWorktrees: { outcome: 'unknown', reason: 'store-unreadable' }, idleWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] });
+    expect(decision).toMatchObject({ decision: 'ran', problem: 'store-unreadable', removed: 0 });
+    expect(Object.hasOwn(decision, 'alreadyRemoved')).toBe(false);
   });
 
   it('a sweep that hit its deadline is retried at the retry spacing, saved for the next process', async () => {
@@ -1296,5 +1325,672 @@ describe('GCU4: the log keeps the orphan counts when the run pass failed', () =>
     const reap = vi.fn(async () => ({ outcome: 'refused' as const, reason: 'invalid-request' }));
     const summary = await sweepWorktrees({ runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), reap), reaper: REAPER, nowIso: NOW, dryRun: false });
     expect(decisionOfSummary(summary)).toMatchObject({ problem: 'invalid-request', orphans: { removed: 4, eligible: 4 } });
+  });
+});
+
+describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
+  const tmpDir = (): string => mkdtempSync(join(tmpdir(), 'gcw4-'));
+  const OTHER = { nextDueMs: 1, lastRunMs: 1, runningUntilMs: Date.parse(NOW) + 10 * 24 * 3600 * 1000, ownerToken: 'other-holder' };
+  const sink = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    return { out, err, io: { stdout: (t: string) => void out.push(t), stderr: (t: string) => void err.push(t) } };
+  };
+  function deferredReap() {
+    let resolve: (value: unknown) => void = () => undefined;
+    const pending = new Promise((r) => {
+      resolve = r;
+    });
+    const reap = vi.fn(() => pending);
+    return { reap, finish: () => resolve({ ...reaped([]), nextCursor: 'c1' }) };
+  }
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 500 && !check(); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(check()).toBe(true);
+  }
+  // Lets every continuation of an already-settled promise chain run (no wall-clock wait).
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 50; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  };
+  const run = (dir: string, emitter: EventEmitter, reap: ReturnType<typeof vi.fn>, args: string[] = ['worktrees', 'gc']) => {
+    const s = sink();
+    const result = conductorCommand(args, s.io as never, fakeRuntime({ reap }), {
+      stateDir: dir,
+      now: () => NOW,
+      signalSource: emitter as never,
+      signalGraceMs: 0,
+    });
+    return { ...s, result };
+  };
+
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) {
+    it(
+      signal === 'SIGTERM'
+        ? 'SIGTERM mid-sweep releases the lease exactly once, starts no further candidate, and exits 143'
+        : 'SIGINT exits 130 and releases the lease',
+      async () => {
+        const dir = tmpDir();
+        const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release');
+        try {
+          const store = fileWorktreeGcScheduleStore(dir);
+          const emitter = new EventEmitter();
+          const { reap, finish } = deferredReap();
+          const r = run(dir, emitter, reap);
+          await until(() => reap.mock.calls.length === 1);
+          const held = store.load();
+          expect(held?.runningUntilMs ?? 0).toBeGreaterThan(0);
+          expect(held?.ownerToken ?? '').not.toBe('');
+          emitter.emit(signal);
+          expect(await r.result).toBe(code);
+          const after = store.load();
+          expect(after?.runningUntilMs).toBe(0);
+          expect(after?.ownerToken).toBe('');
+          expect(r.out).toEqual([]);
+          expect(r.err.join('')).toContain(`interrupted by ${signal}; the lease was released`);
+          finish();
+          await flush();
+          expect(reap).toHaveBeenCalledTimes(1);
+          expect(releaseSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          releaseSpy.mockRestore();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+
+  it('a signalled sweep starts no second batch even while the lease is still held', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release').mockResolvedValue(undefined);
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(fileWorktreeGcScheduleStore(dir).load()?.runningUntilMs).toBeGreaterThan(0);
+      finish();
+      await flush();
+      expect(reap).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGTERM during an in-flight reap starts no idle, orphan, or gate-job candidates after it settles', async () => {
+    const dir = tmpDir();
+    try {
+      // The lease stays held (nothing releases it), so only the stop flag can prevent later work.
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const { reap, finish } = deferredReap();
+      const zombies = vi.fn(async () => ({ outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [] }));
+      const gateSweep = vi.fn(async () => swept());
+      const reapOrphans = vi.fn(async () => orphanResult());
+      const base = fakeRuntime({ reap, zombies, gateSweep });
+      const runtime = {
+        ...base,
+        conductor: { ...base.conductor, reapOrphanWorktrees: { reapOrphanWorktrees: reapOrphans } },
+      } as unknown as FleetCliRuntime;
+      let stop = false;
+      const sweep = sweepInBatches({ runtime, reaper: REAPER, nowIso: () => NOW, gate, shouldStop: () => stop });
+      await until(() => reap.mock.calls.length === 1);
+      stop = true; // the signal arrives while the reap is in flight
+      finish();
+      const summary = await sweep; // the sweep's own promise: nothing after the reap can still be pending
+      expect(zombies).not.toHaveBeenCalled();
+      expect(reapOrphans).not.toHaveBeenCalled();
+      expect(gateSweep).not.toHaveBeenCalled();
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a second signal after the first is a no-op: the release still ran once and the exit code is the first signal\'s', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release');
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      emitter.emit('SIGINT');
+      expect(await r.result).toBe(143);
+      finish();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(fileWorktreeGcScheduleStore(dir).load()?.runningUntilMs).toBe(0);
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a lease now held by another holder is never released or overwritten on a signal', async () => {
+    const dir = tmpDir();
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify(OTHER));
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(store.load()).toEqual(OTHER);
+      finish();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the signal listeners are removed when the sweep ends normally, and the lease is released', async () => {
+    const dir = tmpDir();
+    try {
+      const emitter = new EventEmitter();
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: null }));
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      expect(await r.result).toBe(0);
+      expect(emitter.listenerCount('SIGTERM')).toBe(0);
+      expect(emitter.listenerCount('SIGINT')).toBe(0);
+      const after = fileWorktreeGcScheduleStore(dir).load();
+      expect(after?.runningUntilMs).toBe(0);
+      expect(after?.ownerToken).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a dry run and a refused claim install no signal listener', async () => {
+    const dir = tmpDir();
+    try {
+      const emitter = new EventEmitter();
+      const seen: number[] = [];
+      const on = emitter.on.bind(emitter);
+      emitter.on = ((event: string, fn: (...a: unknown[]) => void) => {
+        seen.push(1);
+        return on(event, fn);
+      }) as never;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: null }));
+      const dry = run(dir, emitter, reap, ['worktrees', 'gc', '--dry-run']);
+      await dry.result;
+      expect(seen).toEqual([]);
+      expect(emitter.listenerCount('SIGTERM') + emitter.listenerCount('SIGINT')).toBe(0);
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), JSON.stringify(OTHER));
+      const refused = run(dir, emitter, reap);
+      expect(await refused.result).toBe(1);
+      expect(seen).toEqual([]);
+      expect(emitter.listenerCount('SIGTERM') + emitter.listenerCount('SIGINT')).toBe(0);
+      expect(fileWorktreeGcScheduleStore(dir).load()).toEqual(OTHER);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a signal before the first batch returns an interrupted unknown summary with retrySoon, never null', async () => {
+    const dir = tmpDir();
+    try {
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const reap = vi.fn(async () => reaped([]));
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap }), reaper: REAPER, nowIso: () => NOW, gate, shouldStop: () => true });
+      expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'interrupted' });
+      expect(summary.retrySoon).toBe(true);
+      expect(reap).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a release that rejects still returns the interrupted exit code', async () => {
+    const dir = tmpDir();
+    const releaseSpy = vi.spyOn(WorktreeGcGate.prototype, 'release').mockRejectedValue(new Error('x'));
+    try {
+      const emitter = new EventEmitter();
+      const { reap, finish } = deferredReap();
+      const r = run(dir, emitter, reap);
+      await until(() => reap.mock.calls.length === 1);
+      emitter.emit('SIGTERM');
+      expect(await r.result).toBe(143);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      finish();
+    } finally {
+      releaseSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
+  const NOW_G = '2026-12-11T00:00:00.000Z';
+  const NOW_MS = Date.parse(NOW_G);
+  const DAY = 24 * 60 * 60 * 1000;
+  const completedPass = { outcome: 'completed', halted: false, progressed: false, runs: [], attention: [] } as never;
+  const OFF = { ...REAPER, enabled: false };
+
+  type Refusal = { runId: string; reason: string };
+  type Hist = Record<string, { firstRefusedAtMs: number; lastRefusedAtMs: number; reason: string; alertedReason?: string | null }>;
+
+  function withDir<T>(body: (dir: string) => Promise<T>): Promise<T> {
+    const dir = mkdtempSync(join(tmpdir(), 'gcw6-'));
+    return body(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
+  }
+
+  function seed(dir: string, refusedHistory?: unknown): void {
+    writeFileSync(
+      join(dir, WORKTREE_GC_STATE_FILE),
+      JSON.stringify({ nextDueMs: 0, lastRunMs: 0, runningUntilMs: 0, ownerToken: '', ...(refusedHistory !== undefined ? { refusedHistory } : {}) }),
+    );
+  }
+
+  const old = (firstDays: number, reason = 'dirty', lastMsAgo = 60 * 60 * 1000): Hist[string] => ({
+    firstRefusedAtMs: NOW_MS - firstDays * DAY,
+    lastRefusedAtMs: NOW_MS - lastMsAgo,
+    reason,
+    alertedReason: null,
+  });
+
+  function reapOf(refused: Refusal[], extra: Record<string, unknown> = {}) {
+    return vi.fn(async () => ({
+      outcome: 'reaped' as const,
+      dryRun: false,
+      removed: [],
+      alreadyRemoved: [],
+      refused,
+      skipped: [],
+      journalFailed: [],
+      ...extra,
+    }));
+  }
+
+  function alertRuntime(opts: {
+    reap: ReturnType<typeof vi.fn>;
+    record?: ReturnType<typeof vi.fn> | null;
+    workOrder?: unknown;
+    get?: ReturnType<typeof vi.fn>;
+    attempt?: unknown;
+    noAttemptPort?: boolean;
+  }) {
+    const record = opts.record === undefined ? vi.fn(async () => ({ outcome: 'raised' })) : opts.record;
+    const runtime = fakeRuntime({ reap: opts.reap }) as unknown as {
+      conductor: Record<string, unknown>;
+      coordination: Record<string, unknown>;
+      execution?: unknown;
+    };
+    runtime.conductor.laneRunRepository = {
+      get: opts.get ?? vi.fn(async () => ({ workOrderId: 'wo-old', attemptIds: ['attempt-first', 'attempt-old'] })),
+    };
+    runtime.execution = {
+      workOrderRepository: {
+        findWorkOrderById: vi.fn(async () => ('workOrder' in opts ? opts.workOrder : { projectId: 'project-old' })),
+      },
+      ...(opts.noAttemptPort === true
+        ? {}
+        : {
+            attemptRepository: {
+              findAttemptById: vi.fn(async () => ('attempt' in opts ? opts.attempt : { worktreePath: '/wt/run-old' })),
+            },
+          }),
+    };
+    if (record !== null) {
+      runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
+    }
+    return runtime as unknown as FleetCliRuntime;
+  }
+
+  async function sweepOnce(
+    gate: WorktreeGcGate,
+    runtime: FleetCliRuntime,
+    over: { dryRun?: boolean; nowIso?: string } = {},
+  ) {
+    const nowIso = over.nowIso ?? NOW_G;
+    expect(await gate.claim(Date.parse(nowIso), false, 60_000, true)).toBeNull();
+    return await gate.run(Date.parse(nowIso), 60_000, (deadlineAtMs, hold) =>
+      sweepWorktrees({
+        runtime,
+        reaper: OFF,
+        nowIso,
+        dryRun: over.dryRun ?? false,
+        maxRemovals: 20,
+        deadlineAtMs,
+        hold,
+        refusedHistory: gate.currentRefusedHistory(),
+      }),
+    );
+  }
+
+  const gateFor = (dir: string) => new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+  const stored = (dir: string): Hist => (fileWorktreeGcScheduleStore(dir).load()?.refusedHistory ?? {}) as Hist;
+
+  it('a run refused dirty for 8 days raises one attention item naming the run id, dirty, the latest attempt worktree path, and owner review after cleaning', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }]);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap, record }));
+      expect(record).toHaveBeenCalledTimes(1);
+      const [body, actor] = record.mock.calls[0] as unknown as [Record<string, unknown>, string];
+      expect(actor).toBe('conductor');
+      expect(body).toMatchObject({
+        projectId: 'project-old',
+        kind: 'worktree-gc-refused',
+        subject: { kind: 'run', ref: 'run-old' },
+        workOrderId: 'wo-old',
+      });
+      const text = body.summary as string;
+      for (const part of ['run-old', 'dirty', '/wt/run-old', 'owner review; after cleaning:', 'conductor reap --worktrees --force-unsealed']) {
+        expect(text).toContain(part);
+      }
+      expect(text).not.toContain('will remove');
+      expect(text).not.toMatch(/[\n\r]/);
+      expect([...text].length).toBeLessThanOrEqual(1024);
+      expect(summary?.alertedRefusals).toEqual([{ runId: 'run-old', reason: 'dirty' }]);
+      expect(stored(dir)['run-old']?.alertedReason).toBe('dirty');
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect((reap.mock.calls[0] as unknown as [unknown])[0]).toMatchObject({ archiveUncollected: true });
+      expect((reap.mock.calls[0] as unknown as [unknown])[0]).not.toHaveProperty('forceUnsealed');
+    });
+  });
+
+  it('the next sweep for the same run and refusal code raises none', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }]);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const runtime = alertRuntime({ reap, record });
+      await sweepOnce(gateFor(dir), runtime);
+      await sweepOnce(gateFor(dir), runtime);
+      expect(record).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('a run refused dirty for 6 days raises none', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(6) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }));
+      expect(record).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a run refused dirty for exactly 7 days raises none', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': { ...old(0), firstRefusedAtMs: NOW_MS - WORKTREE_GC_ALERT_AGE_MS } });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }));
+      expect(record).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a changed refusal code re-raises with the new code', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn().mockResolvedValueOnce({ outcome: 'raised' }).mockResolvedValueOnce({ outcome: 'refreshed' });
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }));
+      const second = await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'branch-mismatch' }]), record }));
+      expect(record).toHaveBeenCalledTimes(2);
+      const [body] = record.mock.calls[1] as unknown as [Record<string, unknown>];
+      expect(body.summary).toContain('branch-mismatch');
+      expect(body).toMatchObject({ kind: 'worktree-gc-refused', subject: { kind: 'run', ref: 'run-old' } });
+      expect(second?.alertedRefusals).toEqual([{ runId: 'run-old', reason: 'branch-mismatch' }]);
+      expect(stored(dir)['run-old']?.alertedReason).toBe('branch-mismatch');
+    });
+  });
+
+  it('a run not re-refused for 48 hours is pruned and its next refusal does not raise', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(10, 'dirty', WORKTREE_GC_REFUSED_HISTORY_PRUNE_MS) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([]), record }));
+      expect(stored(dir)['run-old']).toBeUndefined();
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }));
+      expect(record).not.toHaveBeenCalled();
+      expect(stored(dir)['run-old']?.firstRefusedAtMs).toBe(NOW_MS);
+    });
+  });
+
+  it('a still-refused run is recorded before the prune, so downtime does not reset its clock', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8, 'dirty', 72 * 60 * 60 * 1000) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }));
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(stored(dir)['run-old']).toMatchObject({ firstRefusedAtMs: NOW_MS - 8 * DAY, lastRefusedAtMs: NOW_MS, alertedReason: 'dirty' });
+    });
+  });
+
+  it("a cursor-resumed scan ending with nextCursor null keeps a still-refused run's firstRefusedAtMs", async () => {
+    await withDir(async (dir) => {
+      seed(dir);
+      const runtime1 = alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }], { nextCursor: 'run-m' }) });
+      await sweepOnce(gateFor(dir), runtime1, { nowIso: new Date(NOW_MS - 3 * DAY).toISOString() });
+      const first = stored(dir)['run-old']?.firstRefusedAtMs;
+      expect(first).toBe(NOW_MS - 3 * DAY);
+      const runtime2 = alertRuntime({ reap: reapOf([], { nextCursor: null }) });
+      await sweepOnce(gateFor(dir), runtime2, { nowIso: new Date(NOW_MS - 2 * DAY).toISOString() });
+      expect(stored(dir)['run-old']?.firstRefusedAtMs).toBe(first);
+    });
+  });
+
+  it('the per-sweep bound of 20 holds when more than 20 qualifying runs exist', async () => {
+    await withDir(async (dir) => {
+      const ids = Array.from({ length: 21 }, (_, i) => `run-${String(i).padStart(2, '0')}`);
+      seed(dir, Object.fromEntries(ids.map((id) => [id, old(8)])));
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf(ids.map((runId) => ({ runId, reason: 'dirty' }))), record }));
+      expect(record).toHaveBeenCalledTimes(20);
+      const refs = record.mock.calls.map((c) => ((c as unknown as [{ subject: { ref: string } }])[0]).subject.ref);
+      expect(refs).not.toContain('run-20');
+      expect(stored(dir)['run-20']?.alertedReason ?? null).toBeNull();
+      expect(stored(dir)['run-19']?.alertedReason).toBe('dirty');
+    });
+  });
+
+  it('raising items calls reapLaneWorktrees once and raises nothing for a skipped run-not-terminal run', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8), 'run-parked': old(8) });
+      const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }], { skipped: [{ runId: 'run-parked', reason: 'run-not-terminal' }] });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap, record }));
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect((reap.mock.calls[0] as unknown as [unknown])[0]).toMatchObject({ archiveUncollected: true });
+      expect((reap.mock.calls[0] as unknown as [unknown])[0]).not.toHaveProperty('forceUnsealed');
+      expect(record).toHaveBeenCalledTimes(1);
+      expect((record.mock.calls[0] as unknown as [{ subject: { ref: string } }])[0].subject.ref).toBe('run-old');
+    });
+  });
+
+  it('a run refused locked for 8 days raises none', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8, 'locked') });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'locked' }]), record }));
+      expect(record).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a missing recordAttentionItem port raises nothing and records no alertedReason', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record: null }));
+      expect(summary?.runWorktrees.outcome).toBe('reaped');
+      expect(summary?.alertedRefusals).toEqual([]);
+      expect(stored(dir)['run-old']?.alertedReason ?? null).toBeNull();
+    });
+  });
+
+  it('a missing work order raises nothing and records no alertedReason', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, workOrder: null }));
+      expect(record).not.toHaveBeenCalled();
+      expect(summary?.alertedRefusals).toEqual([]);
+      expect(stored(dir)['run-old']?.alertedReason ?? null).toBeNull();
+    });
+  });
+
+  it('a missing attempt still raises and the summary says the path is unknown', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, attempt: null }));
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(((record.mock.calls[0] as unknown as [{ summary: string }])[0]).summary).toContain('path unknown');
+    });
+  });
+
+  it('a missing findAttemptById port raises nothing, leaves alertedRefusals empty and records no alertedReason', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record, noAttemptPort: true }));
+      expect(record).not.toHaveBeenCalled();
+      expect(summary?.alertedRefusals).toEqual([]);
+      expect(stored(dir)['run-old']?.alertedReason ?? null).toBeNull();
+    });
+  });
+
+  it('an invalid nowIso leaves both outcome arrays empty, raises nothing and writes nothing to refusedHistory', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const before = stored(dir);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }, { runId: 'run-new', reason: 'dirty' }]);
+      const runtime = alertRuntime({ reap, record });
+      const summary = await sweepWorktrees({ runtime, reaper: OFF, nowIso: 'not-a-date', dryRun: false, refusedHistory: before });
+      expect(summary.refusedOutcomes).toEqual([]);
+      expect(summary.alertedRefusals).toEqual([]);
+      expect(record).not.toHaveBeenCalled();
+      const gate = gateFor(dir);
+      expect(await gate.claim(NOW_MS, false, 60_000, true)).toBeNull();
+      await gate.run(NOW_MS, 60_000, async () => summary);
+      expect(stored(dir)).toEqual(before);
+    });
+  });
+
+  it('a throwing attention port does not mark alertedReason and a later qualifying run still raises', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-a': old(8), 'run-b': old(8) });
+      const record = vi.fn().mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce({ outcome: 'raised' });
+      const summary = await sweepOnce(
+        gateFor(dir),
+        alertRuntime({ reap: reapOf([{ runId: 'run-a', reason: 'dirty' }, { runId: 'run-b', reason: 'dirty' }]), record }),
+      );
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(summary?.runWorktrees.outcome).toBe('reaped');
+      expect(stored(dir)['run-a']?.alertedReason ?? null).toBeNull();
+      expect(stored(dir)['run-b']?.alertedReason).toBe('dirty');
+    });
+  });
+
+  it('outcome refused does not mark alertedReason', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-a': old(8), 'run-b': old(8) });
+      const record = vi.fn().mockResolvedValueOnce({ outcome: 'refused', code: 'request', reason: 'x' }).mockResolvedValueOnce(undefined);
+      const summary = await sweepOnce(
+        gateFor(dir),
+        alertRuntime({ reap: reapOf([{ runId: 'run-a', reason: 'dirty' }, { runId: 'run-b', reason: 'dirty' }]), record }),
+      );
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(summary?.alertedRefusals).toEqual([]);
+      expect(stored(dir)['run-a']?.alertedReason ?? null).toBeNull();
+      expect(stored(dir)['run-b']?.alertedReason ?? null).toBeNull();
+    });
+  });
+
+  it('an array refusedHistory makes claim return state-unreadable and runs no sweep', async () => {
+    await withDir(async (dir) => {
+      seed(dir, []);
+      const reap = reapOf([]);
+      const gate = gateFor(dir);
+      expect(await gate.claim(NOW_MS, false, 60_000, true)).toBe('state-unreadable');
+      expect(reap).not.toHaveBeenCalled();
+      expect(() => fileWorktreeGcScheduleStore(dir).load()).toThrow(WorktreeGcStateUnreadableError);
+    });
+  });
+
+  it('hostile refusedHistory keys and bad timestamps are dropped on load', async () => {
+    await withDir(async (dir) => {
+      const good = { firstRefusedAtMs: 1, lastRefusedAtMs: 2, reason: 'dirty', alertedReason: null };
+      const text = `{"nextDueMs":0,"lastRunMs":0,"runningUntilMs":0,"ownerToken":"","refusedHistory":{"__proto__":${JSON.stringify(good)},"constructor":${JSON.stringify(good)},"prototype":${JSON.stringify(good)},"bad-nan":{"firstRefusedAtMs":"x","lastRefusedAtMs":2,"reason":"dirty"},"bad-neg":{"firstRefusedAtMs":-1,"lastRefusedAtMs":2,"reason":"dirty"},"bad-order":{"firstRefusedAtMs":5,"lastRefusedAtMs":2,"reason":"dirty"},"bad-reason":{"firstRefusedAtMs":1,"lastRefusedAtMs":2,"reason":7},"bad-alert":{"firstRefusedAtMs":1,"lastRefusedAtMs":2,"reason":"dirty","alertedReason":5},"run-ok":${JSON.stringify(good)}}}`;
+      writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), text);
+      const history = fileWorktreeGcScheduleStore(dir).load()?.refusedHistory as Hist;
+      expect(Object.keys(history)).toEqual(['run-ok']);
+      expect(Object.getPrototypeOf(history)).toBe(Object.prototype);
+    });
+  });
+
+  it('a dry run raises zero attention items and mutates no refusedHistory', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const before = stored(dir);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const reap = vi.fn(async () => ({ ...(await reapOf([{ runId: 'run-old', reason: 'dirty' }])()), dryRun: true }));
+      const summary = await sweepOnce(gateFor(dir), alertRuntime({ reap, record }), { dryRun: true });
+      expect(record).not.toHaveBeenCalled();
+      expect(summary?.refusedOutcomes).toBeUndefined();
+      expect(stored(dir)).toEqual(before);
+    });
+  });
+
+  it('a sweep that returns unknown leaves refusedHistory unchanged', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8, 'dirty', 72 * 60 * 60 * 1000) });
+      const before = stored(dir);
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const reap = vi.fn(async () => ({ outcome: 'unknown' as const, reason: 'store-down' }));
+      await sweepOnce(gateFor(dir), alertRuntime({ reap, record }));
+      expect(record).not.toHaveBeenCalled();
+      expect(stored(dir)).toEqual(before);
+    });
+  });
+
+  it('a past deadline raises nothing further', async () => {
+    const reap = reapOf([{ runId: 'run-old', reason: 'dirty' }]);
+    const record = vi.fn(async () => ({ outcome: 'raised' }));
+    const summary = await sweepWorktrees({
+      runtime: alertRuntime({ reap, record }),
+      reaper: OFF,
+      nowIso: NOW_G,
+      dryRun: false,
+      deadlineAtMs: Date.now() - 1,
+      refusedHistory: { 'run-old': old(8) },
+    });
+    expect(summary.runWorktrees.outcome).toBe('reaped');
+    expect(record).not.toHaveBeenCalled();
+    expect(summary.alertedRefusals).toEqual([]);
+  });
+
+  it('the live driver raises one attention item for an 8-day dirty refusal', async () => {
+    await withDir(async (dir) => {
+      seed(dir, { 'run-old': old(8) });
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      const out: string[] = [];
+      await maybeSweepWorktrees(
+        'live',
+        { stdout: () => undefined, stderr: (t: string) => { out.push(t.trim()); } },
+        alertRuntime({ reap: reapOf([{ runId: 'run-old', reason: 'dirty' }]), record }),
+        { now: () => NOW_G } as never,
+        OFF,
+        gateFor(dir),
+        completedPass,
+      );
+      for (let i = 0; i < 200 && out.length === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(stored(dir)['run-old']?.alertedReason).toBe('dirty');
+      expect(out.join('\n')).not.toContain('/wt/run-old');
+    });
   });
 });

@@ -58,6 +58,16 @@ export interface LaneRunSeatEscalationView {
   readonly spent: boolean;
 }
 
+/** The command a gating run is waiting on, read from the gate's progress entry. */
+export interface LaneRunGatingView {
+  readonly commandNumber: number;
+  readonly commandCount: number;
+  readonly name: string;
+  readonly startedAtIso: string;
+  readonly state: 'pending';
+  readonly line: string;
+}
+
 export interface LaneRunStatusView {
   readonly runId: string;
   readonly workOrderId: string;
@@ -96,6 +106,8 @@ export interface LaneRunStatusView {
   } | null;
   /** The run's seat escalation; null when none is recorded or the recorded one is unreadable. */
   readonly escalation: LaneRunSeatEscalationView | null;
+  /** Absent unless the run is gating and the gate has recorded a running-command progress entry. */
+  readonly gating?: LaneRunGatingView;
 }
 
 export interface InspectLaneRunsRequest {

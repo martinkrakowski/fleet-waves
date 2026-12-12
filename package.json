@@ -19,7 +19,7 @@
     "sync": "hexagen sync",
     "sync:dry": "hexagen sync --dry-run",
     "sync:check": "hexagen sync --check --allow-dirty",
-    "lint:arch": "node scripts/lint-arch.mjs",
+    "lint:arch": "hexagen arch validate",
     "check:hostile-input": "node scripts/check-hostile-input-ratchet.mjs",
     "check:model-family-fixtures": "sh scripts/check-model-family-fixtures.sh",
     "check:turbo-env": "node scripts/check-turbo-env.mjs",
@@ -27,8 +27,8 @@
     "format": "prettier --write \"**/*.{ts,tsx,json,yaml,md}\""
   },
   "devDependencies": {
-    "@hexagen-monaco/arch-linter": "0.16.0",
-    "@hexagen-monaco/sync": "0.16.0",
+    "@hexagen-monaco/arch-linter": "0.17.4",
+    "@hexagen-monaco/sync": "0.17.4",
     "@vitest/coverage-v8": "^4.1.0",
     "eslint": "^9.0.0",
     "prettier": "^3.0.0",
