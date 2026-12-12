@@ -21,6 +21,7 @@ import {
   IndependentReviewAdapter,
   InspectAcceptanceEvidenceUseCase,
   InspectHeadCiStateUseCase,
+  readOwnDataProperty,
   OpenEvidenceAssessmentUseCase,
   OwnerDecisionAdapter,
   RecordFindingDispositionUseCase,
@@ -290,7 +291,7 @@ export function composeEvidence(input: ComposeEvidenceInput) {
     // Forge mode `github` only, as for assessHeadAcceptance; otherwise every
     // head answers unknown / not-configured.
     inspectHeadCiState: new InspectHeadCiStateUseCase(
-      forgeMode === 'github' ? { forgeEvidence } : {},
+      forgeMode === 'github' ? { forgeEvidence, readOwnData: readOwnDataProperty } : { readOwnData: readOwnDataProperty },
     ),
   };
 
