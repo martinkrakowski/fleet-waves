@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { CliReviewSpawn } from '../CliReviewTransport.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
-import type { OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
+import type { ApiReviewGenerate } from '../ApiReviewTransport.adapter.js';
+import { ReviewTransportError, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
   hasReviewerSeat,
@@ -1050,6 +1051,92 @@ describe('ReviewTransportRouter', () => {
         const error = new ApiReviewConfigProblemError('base-url-not-a-url', 'reviewer-api');
         expect(apiReviewConfigProblemCodeOf(error)).toBe('base-url-not-a-url');
       });
+    });
+  });
+
+  describe('transport tag (APIRV1a)', () => {
+    const API_SEAT: ReviewTransportSeat = {
+      id: 'reviewer-api',
+      tool: 'api',
+      model: 'example-vendor/review-api-1',
+      roles: ['reviewer'],
+    };
+    const API_CHAINS: ReviewTransportChains = { reviewer: [{ seatId: 'reviewer-api' }] };
+    const API_REQUEST: RunIndependentReviewRequest = {
+      ...BASE_REQUEST,
+      reviewerModel: API_SEAT.model,
+    };
+    const apiLocation = (): ReviewLocation => ({
+      ...fixtureLocation({ kind: 'none', reason: 'api seat' }, API_REQUEST.candidateHeadSha),
+      readDiff: async () => 'diff --git a/a.txt b/a.txt\n-old\n+new\n',
+    });
+    const apiGenerate: ApiReviewGenerate = async () => ({ object: { result: 'pass', findings: [] } });
+
+    it('an api seat result carries transport api', async () => {
+      const router = createReviewTransportRouter({
+        seats: [API_SEAT],
+        chains: API_CHAINS,
+        locate: async () => apiLocation(),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate,
+      });
+      const result = await router(API_REQUEST);
+      expect(result.result).toBe('pass');
+      expect(result.transport).toBe('api');
+      expect(result.fallbackFrom).toBeUndefined();
+    });
+
+    it('an opencode seat result carries transport opencode and no fallback fields', async () => {
+      const router = createReviewTransportRouter({
+        seats: SEATS,
+        chains: CHAINS,
+        locate: async () =>
+          fixtureLocation({ kind: 'installation', remotePort: 46000, remoteHost: '' }, BASE_REQUEST.candidateHeadSha),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        ocmSpawn: async () => ({ exitCode: 0, stdout: PASS_FIXTURE, stderr: '' }),
+      });
+      const result = await router({ ...BASE_REQUEST, reviewerModel: HIGH_RISK_SEAT.model });
+      expect(result.transport).toBe('opencode');
+      expect('fallbackFrom' in result).toBe(false);
+      expect('fallbackCode' in result).toBe(false);
+    });
+
+    it('a cli seat result carries no transport key', async () => {
+      const cliSeat: ReviewTransportSeat = { id: 'reviewer-cli', tool: 'grok', model: 'grok-4.7', roles: ['reviewer'] };
+      const cliRequest: RunIndependentReviewRequest = { ...BASE_REQUEST, reviewerModel: 'grok-4.7' };
+      const stdout =
+        '```json\n' + JSON.stringify({ verdict: 'PASS', findings: [] }) + '\n```';
+      const router = createReviewTransportRouter({
+        seats: [cliSeat],
+        chains: { reviewer: [{ seatId: 'reviewer-cli' }] },
+        locate: async () => apiLocation(),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        cliSpawn: async () => ({ exitCode: 0, signal: null, stdout: JSON.stringify({ text: stdout }), stderr: '' }),
+        makeNonce: () => 'a'.repeat(32),
+      });
+      const result = await router(cliRequest);
+      expect(result.result).toBe('pass');
+      expect('transport' in result).toBe(false);
+    });
+
+    it('a synchronous api refusal (a seat variant) still rejects with ReviewTransportError', async () => {
+      const router = createReviewTransportRouter({
+        seats: [{ ...API_SEAT, variant: 'fast' }],
+        chains: API_CHAINS,
+        locate: async () => apiLocation(),
+        ocmRunBin: '/bundled/bin/ocm-run',
+        apiBaseURL: 'http://127.0.0.1:9',
+        apiSchemaEnforcement: 'json-object',
+        apiGenerate,
+      });
+      const failure = await router(API_REQUEST).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(ReviewTransportError);
+      expect((failure as ReviewTransportError).code).toBe('seat-variant-unsupported');
     });
   });
 });

@@ -272,6 +272,7 @@ const fullV2File = {
           macosProcedure: 'macos-check',
           maxAttempts: 3,
           premergePosterLogin: 'premerge-bot',
+          landAdoption: 'shadow',
           checksGraceMinutes: 10,
           veto: { mode: 'shadow', holdConfidence: 0.8 },
           prepare: ['yarn', 'install', '--immutable'],
