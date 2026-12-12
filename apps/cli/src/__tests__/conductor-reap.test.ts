@@ -912,26 +912,107 @@ describe('conductor reap --worktrees against real git (C2\')', () => {
     expect(await fs.readFile(patchFileFor(s), 'utf8')).toContain('only untracked');
   });
 
-  it('GCMERGE1a: an existing patch that still matches the worktree is accepted (destination-exists, verified) and the run proceeds', async () => {
+  const siblingPatch = (s: Awaited<ReturnType<typeof setupReal>>, n: number): string =>
+    `${s.worktreePath}.attempt-example-1.${String(n)}.patch`;
+
+  /** A use case over the real adapter whose untracked-file clean can be made to fail. */
+  function reapWithFailingClean(s: Awaited<ReturnType<typeof setupReal>>, failClean: () => boolean): ReapLaneWorktreesUseCase {
+    const deps = (s.runtime.conductor.reapLaneWorktrees as unknown as { deps: NonNullable<ConstructorParameters<typeof ReapLaneWorktreesUseCase>[0]> }).deps;
+    const real = deps.workspace as unknown as Record<string, (...a: unknown[]) => unknown>;
+    const workspace = new Proxy(real, {
+      get(target, prop: string) {
+        if (prop === 'removeUntrackedFiles') {
+          return async (req: unknown) => (failClean() ? { outcome: 'error', reason: 'injected' } : target[prop]!.call(target, req));
+        }
+        const member = target[prop];
+        return typeof member === 'function' ? member.bind(target) : member;
+      },
+    });
+    return new ReapLaneWorktreesUseCase({ ...deps, workspace: workspace as never });
+  }
+
+  const reapRequest = { dryRun: false, archiveUncollected: true, nowIso: NOW } as never;
+
+  it('GCMERGE1a: an unchanged worktree whose earlier verified patch still matches is removed with that patch intact and only the patch basename journalled', async () => {
     const s = await setupReal();
     await markAttemptEnded(s);
     await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# edited twice\n', 'utf8');
     const adapter = new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) });
     const first = await adapter.preserveWorktreeEdits({ worktreePath: s.worktreePath, patchPath: patchFileFor(s), recordedHost: RECORDED_HOST });
     expect(first.outcome).toBe('preserved');
+    const before = await fs.readFile(patchFileFor(s), 'utf8');
     const result = await gcReap(s);
-    expect(result).toMatchObject({ outcome: 'reaped', removed: [{ runId: RUN_ID, patchPath: patchFileFor(s) }], refused: [] });
+    expect(result).toMatchObject({ outcome: 'reaped', removed: [{ runId: RUN_ID, patchPath: siblingPatch(s, 1) }], refused: [] });
     await expect(fs.stat(s.worktreePath)).rejects.toBeTruthy();
+    expect(await fs.readFile(patchFileFor(s), 'utf8')).toBe(before);
+    expect(await fs.readFile(siblingPatch(s, 1), 'utf8')).toContain('edited twice');
+    const detail = await removalDetail(s);
+    expect(detail).toContain('; patch=wt1.attempt-example-1.1.patch');
+    expect(detail).not.toContain(s.root);
   });
 
-  it('GCMERGE1a: an existing patch that does not match the worktree is patch-failed and nothing is cleaned or removed', async () => {
+  it('GCMERGE1c: an existing verified patch plus a new untracked file and a new tracked edit is not accepted; the re-saved patch holds both', async () => {
+    const s = await setupReal();
+    await markAttemptEnded(s);
+    await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# first edit\n', 'utf8');
+    const adapter = new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }) });
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: s.worktreePath, patchPath: patchFileFor(s), recordedHost: RECORDED_HOST })).outcome).toBe('preserved');
+    // A second tracked change the old patch does not hold: the old patch still reverses cleanly.
+    await fs.writeFile(path.join(s.worktreePath, 'second.txt'), 'second tracked edit\n', 'utf8');
+    await execGit(['add', 'second.txt'], s.worktreePath);
+    await fs.writeFile(path.join(s.worktreePath, 'late-file.txt'), 'late untracked content\n', 'utf8');
+    const result = await gcReap(s);
+    expect(result).toMatchObject({ outcome: 'reaped', removed: [{ runId: RUN_ID, patchPath: siblingPatch(s, 1) }], refused: [] });
+    await expect(fs.stat(s.worktreePath)).rejects.toBeTruthy();
+    const resaved = await fs.readFile(siblingPatch(s, 1), 'utf8');
+    expect(resaved).toContain('second tracked edit');
+    expect(resaved).toContain('late untracked content');
+    expect(await fs.readFile(patchFileFor(s), 'utf8')).not.toContain('late untracked content');
+  });
+
+  it('GCMERGE1c: an unreadable existing patch is skipped and the current state is saved to a sibling patch before the clean', async () => {
     const s = await setupReal();
     await markAttemptEnded(s);
     await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# unsaved work\n', 'utf8');
     await fs.writeFile(patchFileFor(s), 'not a patch of this worktree\n', 'utf8');
     const result = await gcReap(s);
+    expect(result).toMatchObject({ outcome: 'reaped', removed: [{ runId: RUN_ID, patchPath: siblingPatch(s, 1) }], refused: [] });
+    expect(await fs.readFile(siblingPatch(s, 1), 'utf8')).toContain('unsaved work');
+    expect(await fs.readFile(patchFileFor(s), 'utf8')).toBe('not a patch of this worktree\n');
+  });
+
+  it('GCMERGE1c: with the base patch and all eight sibling names taken the run is refused patch-failed and the worktree keeps its edits', async () => {
+    const s = await setupReal();
+    await markAttemptEnded(s);
+    await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# unsaved work\n', 'utf8');
+    await fs.writeFile(patchFileFor(s), 'taken\n', 'utf8');
+    for (let n = 1; n <= 8; n += 1) {
+      await fs.writeFile(siblingPatch(s, n), 'taken\n', 'utf8');
+    }
+    const result = await gcReap(s);
     expect(result).toMatchObject({ outcome: 'reaped', removed: [], refused: [{ runId: RUN_ID, reason: 'patch-failed' }] });
     expect(await fs.readFile(path.join(s.worktreePath, 'README.md'), 'utf8')).toBe('# unsaved work\n');
+    await expect(fs.stat(`${s.worktreePath}.attempt-example-1.9.patch`)).rejects.toBeTruthy();
+  });
+
+  it('GCMERGE1c: a clean that fails after the reset is refused patch-clean-failed on the first sweep; the second sweep re-saves the current state, cleans and removes', async () => {
+    const s = await setupReal();
+    await markAttemptEnded(s);
+    await fs.writeFile(path.join(s.worktreePath, 'README.md'), '# edited before the failure\n', 'utf8');
+    await fs.writeFile(path.join(s.worktreePath, 'stuck.txt'), 'untracked survivor\n', 'utf8');
+    let failing = true;
+    const useCase = reapWithFailingClean(s, () => failing);
+    const first = await useCase.reapLaneWorktrees(reapRequest);
+    expect(first).toMatchObject({ outcome: 'reaped', removed: [], refused: [{ runId: RUN_ID, reason: 'patch-clean-failed' }] });
+    // The reset already ran: the tracked edit is gone from the worktree, the untracked file stays.
+    expect(await fs.readFile(path.join(s.worktreePath, 'README.md'), 'utf8')).toBe('# fleet test\n');
+    expect(await fs.readFile(path.join(s.worktreePath, 'stuck.txt'), 'utf8')).toBe('untracked survivor\n');
+    failing = false;
+    const second = await useCase.reapLaneWorktrees(reapRequest);
+    expect(second).toMatchObject({ outcome: 'reaped', removed: [{ runId: RUN_ID, patchPath: siblingPatch(s, 1) }], refused: [] });
+    await expect(fs.stat(s.worktreePath)).rejects.toBeTruthy();
+    expect(await fs.readFile(patchFileFor(s), 'utf8')).toContain('edited before the failure');
+    expect(await fs.readFile(siblingPatch(s, 1), 'utf8')).toContain('untracked survivor');
   });
 
   it('GCMERGE1a: a merged worktree on another branch is still refused branch-mismatch', async () => {
@@ -2000,22 +2081,24 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
     expect(result).toMatchObject({ removed: [{ runId: RUN, patchPath: PATCH }] });
   });
 
-  it('destination-exists is accepted only when verifySavedPatch answers exactly true', async () => {
+  it('destination-exists moves to the next sibling patch name, and the fresh patch is accepted only when verifySavedPatch answers exactly true', async () => {
     const exists = { outcome: 'refused', reason: 'destination-exists' };
+    const SIBLING = `${WT}.attempt-fake-1.1.patch`;
+    const sibling = () => vi.fn(async (req: { patchPath: string }) => (req.patchPath === PATCH ? exists : { outcome: 'preserved', patchPath: req.patchPath, patchBytes: 10 }));
     const accepted = fakeWorkspace({
       inspectWorktreeForRemoval: vi.fn().mockResolvedValueOnce(inspected({ tracked: 1 })).mockResolvedValue(inspected()),
-      preserveWorktreeEdits: vi.fn(async () => exists),
-      verifySavedPatch: vi.fn(async () => true),
     });
+    accepted.preserveWorktreeEdits = sibling() as never;
     const ok = await useCaseWith(await mergedRuntime(), accepted).reapLaneWorktrees(gc);
-    expect(ok).toMatchObject({ removed: [{ runId: RUN, patchPath: PATCH }] });
-    expect(accepted.verifySavedPatch).toHaveBeenCalledWith(expect.objectContaining({ worktreePath: WT, patchPath: PATCH }));
+    expect(ok).toMatchObject({ removed: [{ runId: RUN, patchPath: SIBLING }] });
+    expect(accepted.verifySavedPatch).toHaveBeenCalledTimes(1);
+    expect(accepted.verifySavedPatch).toHaveBeenCalledWith(expect.objectContaining({ worktreePath: WT, patchPath: SIBLING }));
     for (const verdict of [false, null, 'true', 1, undefined]) {
       const ws = fakeWorkspace({
         inspectWorktreeForRemoval: vi.fn(async () => inspected({ tracked: 1 })),
-        preserveWorktreeEdits: vi.fn(async () => exists),
         verifySavedPatch: vi.fn(async () => verdict),
       });
+      ws.preserveWorktreeEdits = sibling() as never;
       const result = await useCaseWith(await mergedRuntime(), ws).reapLaneWorktrees(gc);
       expect(result).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
       expect(ws.resetWorktreeToHead).not.toHaveBeenCalled();
@@ -2023,10 +2106,24 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
     }
     const throwing = fakeWorkspace({
       inspectWorktreeForRemoval: vi.fn(async () => inspected({ tracked: 1 })),
-      preserveWorktreeEdits: vi.fn(async () => exists),
       verifySavedPatch: vi.fn(async () => { throw new Error('boom'); }),
     });
+    throwing.preserveWorktreeEdits = sibling() as never;
     expect(await useCaseWith(await mergedRuntime(), throwing).reapLaneWorktrees(gc)).toMatchObject({ refused: [{ reason: 'patch-failed' }] });
+  });
+
+  it('when every patch name is taken (the base and siblings 1 to 8) nothing is reset or removed and no ninth name is tried', async () => {
+    const ws = fakeWorkspace({
+      inspectWorktreeForRemoval: vi.fn(async () => inspected({ tracked: 1 })),
+      preserveWorktreeEdits: vi.fn(async () => ({ outcome: 'refused', reason: 'destination-exists' })),
+    });
+    const result = await useCaseWith(await mergedRuntime(), ws).reapLaneWorktrees(gc);
+    expect(result).toMatchObject({ removed: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
+    expect(ws.preserveWorktreeEdits).toHaveBeenCalledTimes(9);
+    expect(ws.preserveWorktreeEdits).not.toHaveBeenCalledWith(expect.objectContaining({ patchPath: `${WT}.attempt-fake-1.9.patch` }));
+    expect(ws.verifySavedPatch).not.toHaveBeenCalled();
+    expect(ws.resetWorktreeToHead).not.toHaveBeenCalled();
+    expect(ws.removeWorktree).not.toHaveBeenCalled();
   });
 
   it('every unusable preserve answer is patch-failed and nothing is reset, cleaned or removed', async () => {
@@ -2107,21 +2204,21 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
   });
 
   it('a failed archive keeps a dirty merged worktree: nothing is patched, reset or removed', async () => {
-    const answers: Record<string, () => Promise<unknown>> = {
-      refused: async () => ({ outcome: 'refused', reason: 'unknown-commit' }),
-      unknown: async () => ({ outcome: 'unknown', reason: 'x' }),
-      throws: async () => { throw new Error('boom'); },
-      null: async () => null,
-      'archived without a ref': async () => ({ outcome: 'archived' }),
-      'archived with a foreign ref': async () => ({ outcome: 'archived', ref: 'refs/heads/x' }),
+    const answers: Record<string, [string, () => Promise<unknown>]> = {
+      refused: ['archive-refused', async () => ({ outcome: 'refused', reason: 'unknown-commit' })],
+      unknown: ['archive-unknown', async () => ({ outcome: 'unknown', reason: 'x' })],
+      throws: ['archive-unknown', async () => { throw new Error('boom'); }],
+      null: ['archive-unknown', async () => null],
+      'archived without a ref': ['archive-unknown', async () => ({ outcome: 'archived' })],
+      'archived with a foreign ref': ['archive-unknown', async () => ({ outcome: 'archived', ref: 'refs/heads/x' })],
     };
-    for (const [name, answer] of Object.entries(answers)) {
+    for (const [name, [reason, answer]] of Object.entries(answers)) {
       const ws = fakeWorkspace({
         inspectWorktreeForRemoval: vi.fn(async () => inspected({ tracked: 1 })),
         archiveWorktreeHead: vi.fn(answer),
       });
       const result = await useCaseWith(await mergedRuntime(), ws).reapLaneWorktrees(gc);
-      expect(result, name).toMatchObject({ removed: [], refused: [{ runId: RUN }] });
+      expect(result, name).toMatchObject({ removed: [], refused: [{ runId: RUN, reason }] });
       expect(ws.preserveWorktreeEdits, name).not.toHaveBeenCalled();
       expect(ws.resetWorktreeToHead, name).not.toHaveBeenCalled();
       expect(ws.removeWorktree, name).not.toHaveBeenCalled();
