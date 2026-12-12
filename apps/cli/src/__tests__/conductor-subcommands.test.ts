@@ -181,6 +181,28 @@ describe('conductor subcommand table', () => {
     expect(noDir.code).toBe(2);
   });
 
+  it('routes drain-check to exit 0 over a drained state directory and leaves the directory untouched', async () => {
+    const { mkdtempSync, mkdirSync, readdirSync, statSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = mkdtempSync(join(tmpdir(), 'fleet-condreg2-drain-'));
+    const stateDir = join(root, 'state');
+    mkdirSync(stateDir);
+    writeFileSync(join(root, 'conductor.lock'), '');
+    for (const name of ['lane-runs.json', 'run-journal.json', 'work-orders.json']) {
+      writeFileSync(join(stateDir, name), '[]');
+    }
+    const snapshot = () =>
+      [root, stateDir].flatMap((dir) =>
+        readdirSync(dir).sort().map((name) => `${dir === root ? '' : 'state/'}${name}:${statSync(join(dir, name)).mtimeMs}:${statSync(join(dir, name)).size}`),
+      );
+    const before = snapshot();
+    const result = await route(['drain-check'], { stateDir } as ConductorCliOptions);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out.join('')).outcome).toBe('drained');
+    expect(snapshot()).toEqual(before);
+  });
+
   it('routes drain-check to exit 1 (never drained) when the state directory cannot be read', async () => {
     const result = await route(['drain-check'], { stateDir: '/nonexistent-fleet-state-dir/state' } as ConductorCliOptions);
     expect(result.code).toBe(1);

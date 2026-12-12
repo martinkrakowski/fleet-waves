@@ -1,5 +1,5 @@
 // `conductor close-work-order`: usage (2), refusal and unrecorded-stop (1) and closed (0) exits.
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
+import { recordGracefulStop } from '../conductor-close-work-order.js';
+import { runCli } from '../index.js';
 import type { CliIo } from '../index.js';
 
 const NOW = '2026-12-12T10:00:00.000Z';
@@ -62,6 +64,7 @@ describe('conductor close-work-order', () => {
     ['a repeated flag', [...GOOD, '--pr', '2']],
     ['a short sha', ['close-work-order', '--work-order-id', 'wo-1', '--pr', '1', '--merge-sha', 'abc', '--yes']],
     ['a non-numeric pr', ['close-work-order', '--work-order-id', 'wo-1', '--pr', 'x', '--merge-sha', SHA, '--yes']],
+    ['a pr beyond the safe integer range', ['close-work-order', '--work-order-id', 'wo-1', '--pr', '9007199254740993', '--merge-sha', SHA, '--yes']],
     ['the = form', ['close-work-order', '--work-order-id=wo-1', '--pr', '1', '--merge-sha', SHA, '--yes']],
   ])('is a usage error (exit 2) for %s', async (_name, argv) => {
     const { runtime, seen } = fakeRuntime({ outcome: 'closed' }, 'stop-recorded');
@@ -99,5 +102,108 @@ describe('conductor close-work-order', () => {
     const result = await run(GOOD, runtime, { stateDir, now: () => NOW } as ConductorCliOptions);
     expect(result.code).toBe(1);
     expect(JSON.parse(result.out).outcome).not.toBe('closed');
+  });
+
+  async function seeded(): Promise<{ stateDir: string; runtime: FleetCliRuntime }> {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-close-wo-'));
+    const runtime = createFleetCliRuntime({ stateDir });
+    const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
+    const cliRun = async (argv: string[]) => runCli(argv, io, runtime);
+    expect(
+      await cliRun([
+        'coordination', 'register-profile', '--json',
+        JSON.stringify({
+          projectId: 'example-project', displayName: 'Example Project', repository: 'https://example.com/example.git',
+          designatedDispatcherHost: 'host-example', policyRevision: 'pol-1', maxConcurrentLanes: 2,
+          runnerCapabilities: { 'scoped-worktree': true, networkEgressRestricted: true },
+        }),
+      ]),
+    ).toBe(0);
+    expect(
+      await cliRun([
+        'work-order', 'register', '--work-order-id', 'wo-1', '--project-id', 'example-project', '--task-id', 'task-1',
+        '--lane-id', 'lane-1', '--repository', 'https://example.com/example.git', '--base-commit', 'abc123',
+        '--owned-paths', 'packages/example', '--policy-revision', 'pol-1',
+      ]),
+    ).toBe(0);
+    return { stateDir, runtime };
+  }
+
+  it('refuses driver-lease-live under a live driver lease and leaves the work-order store byte-identical', async () => {
+    const { stateDir, runtime } = await seeded();
+    const file = join(stateDir, 'work-orders.json');
+    const before = readFileSync(file);
+    const acquired = await runtime.conductor.driverLease.acquire({
+      holderId: 'driver-other', observedFence: 0, leaseUntilIso: '2026-12-12T10:05:00.000Z', nowIso: NOW,
+    });
+    expect(acquired.outcome).toBe('ok');
+    const result = await run(GOOD, runtime, { stateDir, now: () => NOW } as ConductorCliOptions);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toEqual({ outcome: 'refused', workOrderId: 'wo-1', reason: 'driver-lease-live' });
+    expect(readFileSync(file).equals(before)).toBe(true);
+  });
+
+  it('reaches the use case once the lease has lapsed, and saves nothing when the forge cannot confirm', async () => {
+    const { stateDir, runtime } = await seeded();
+    const file = join(stateDir, 'work-orders.json');
+    const before = readFileSync(file);
+    await runtime.conductor.driverLease.acquire({
+      holderId: 'driver-other', observedFence: 0, leaseUntilIso: NOW, nowIso: '2026-12-12T09:55:00.000Z',
+    });
+    const result = await run(GOOD, runtime, { stateDir, now: () => NOW } as ConductorCliOptions);
+    expect(result.code).toBe(1);
+    const document = JSON.parse(result.out);
+    expect(document.outcome).toBe('refused');
+    expect(document.reason).not.toBe('driver-lease-live');
+    expect(document.reason).not.toBe('needs-lease-wiring');
+    expect(readFileSync(file).equals(before)).toBe(true);
+  });
+
+  it('reports close-failed, not a live lease, when the guarded work throws', async () => {
+    const { stateDir, runtime } = await seeded();
+    const failing = {
+      ...runtime,
+      execution: {
+        ...runtime.execution,
+        closeWorkOrder: {
+          withGuards: (guards: { leaseGuard: (w: () => Promise<unknown>) => Promise<unknown> }) => ({
+            closeWorkOrder: async () => {
+              await guards.leaseGuard(async () => {
+                throw new Error('boom');
+              });
+              return { outcome: 'refused', workOrderId: 'wo-1', reason: 'driver-lease-live' };
+            },
+          }),
+        },
+      },
+    } as unknown as FleetCliRuntime;
+    const result = await run(GOOD, failing, { stateDir, now: () => NOW } as ConductorCliOptions);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toEqual({ outcome: 'refused', workOrderId: 'wo-1', reason: 'close-failed' });
+  });
+});
+
+describe('recordGracefulStop', () => {
+  const conductorWith = (impl: () => Promise<unknown>) =>
+    ({ newUlid: () => 'ulid-1', requestLaneRunStop: { requestLaneRunStop: impl } }) as unknown as Parameters<typeof recordGracefulStop>[0];
+
+  it.each([
+    ['stop-recorded', true],
+    ['already-requested', true],
+    ['refused', false],
+    ['not-found', false],
+  ])('returns %s as %s', async (outcome, expected) => {
+    const record = recordGracefulStop(conductorWith(async () => ({ result: { outcome }, auditGap: false })), NOW);
+    expect(await record('run-1')).toBe(expected);
+  });
+
+  it('returns false when the stop port throws', async () => {
+    const record = recordGracefulStop(
+      conductorWith(async () => {
+        throw new Error('down');
+      }),
+      NOW,
+    );
+    expect(await record('run-1')).toBe(false);
   });
 });

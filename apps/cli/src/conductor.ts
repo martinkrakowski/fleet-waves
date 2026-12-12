@@ -3472,6 +3472,7 @@ async function conductorHaltExit(
           outcome: 'recorded',
           halted: result.record.halted,
           changed: result.outcome === 'changed',
+          changedAtIso: result.record.changedAtIso,
           // A lift reports the runs still parked `halted`; the driver's next pass moves them.
           ...(lift ? { haltedParkedRuns: await countHaltedParkedRuns(conductor, nowIso) } : {}),
         };

@@ -44,10 +44,31 @@ function parseArgs(argv: readonly string[]): Parsed {
   if (!yes || workOrderId === undefined || pr === undefined || sha === undefined) {
     return { ok: false };
   }
-  if (!/^[1-9][0-9]{0,15}$/.test(pr) || !/^[0-9a-fA-F]{40}$/.test(sha)) {
+  if (!/^[1-9][0-9]{0,15}$/.test(pr) || !Number.isSafeInteger(Number(pr)) || !/^[0-9a-fA-F]{40}$/.test(sha)) {
     return { ok: false };
   }
   return { ok: true, workOrderId, pullRequestNumber: Number(pr), mergeCommitSha: sha };
+}
+
+/** True only when the graceful stop is on record: `stop-recorded` or `already-requested`; a refusal or a throw is false. */
+export function recordGracefulStop(
+  conductor: Pick<FleetCliRuntime['conductor'], 'requestLaneRunStop' | 'newUlid'>,
+  nowIso: string,
+): (runId: string) => Promise<boolean> {
+  return async (runId) => {
+    try {
+      const audited = await conductor.requestLaneRunStop.requestLaneRunStop({
+        runId,
+        mode: 'graceful',
+        via: 'cli',
+        entryId: conductor.newUlid(),
+        nowIso,
+      });
+      return audited.result.outcome === 'stop-recorded' || audited.result.outcome === 'already-requested';
+    } catch {
+      return false;
+    }
+  };
 }
 
 export async function closeWorkOrderCommand(
@@ -69,23 +90,19 @@ export async function closeWorkOrderCommand(
     return 2;
   }
   const nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
-  const conductor = runtime.conductor;
+  const work = { failed: false };
   const closer = runtime.execution.closeWorkOrder.withGuards({
-    leaseGuard: (work) => recordUnderDriverLeaseGuard(runtime, stateDir, nowIso, work),
-    recordRunStop: async (runId) => {
-      try {
-        const audited = await conductor.requestLaneRunStop.requestLaneRunStop({
-          runId,
-          mode: 'graceful',
-          via: 'cli',
-          entryId: conductor.newUlid(),
-          nowIso,
-        });
-        return audited.result.outcome === 'stop-recorded' || audited.result.outcome === 'already-requested';
-      } catch {
-        return false;
-      }
-    },
+    // An error inside the guarded work is told apart from a live lease, which the guard also reports as refused.
+    leaseGuard: (guarded) =>
+      recordUnderDriverLeaseGuard(runtime, stateDir, nowIso, async () => {
+        try {
+          return await guarded();
+        } catch (error) {
+          work.failed = true;
+          throw error;
+        }
+      }),
+    recordRunStop: recordGracefulStop(runtime.conductor, nowIso),
   });
   const result = await closer.closeWorkOrder({
     workOrderId: parsed.workOrderId,
@@ -94,6 +111,10 @@ export async function closeWorkOrderCommand(
     pullRequestNumber: parsed.pullRequestNumber,
     mergeCommitSha: parsed.mergeCommitSha,
   });
+  if (work.failed) {
+    io.stdout(`${JSON.stringify({ outcome: 'refused', workOrderId: parsed.workOrderId, reason: 'close-failed' })}\n`);
+    return 1;
+  }
   io.stdout(`${JSON.stringify(result)}\n`);
   return result.outcome === 'closed' ? 0 : 1;
 }
