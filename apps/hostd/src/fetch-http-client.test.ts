@@ -1,3 +1,5 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { createFetchHttpClient, type FetchLike } from './fetch-http-client.js';
 import { createPullTransport, type HttpRequest } from './pull-transport.js';
@@ -8,6 +10,12 @@ const CANARY = 'CRED-CANARY-93b1';
 const BASE = 'https://runner.example.test';
 
 const bytes = (length: number, fill = 1): Uint8Array => new Uint8Array(length).fill(fill);
+
+class LyingBytes extends Uint8Array {
+  override get byteLength(): number {
+    return 0;
+  }
+}
 
 function httpRequest(overrides: Partial<HttpRequest> = {}): HttpRequest {
   return {
@@ -106,6 +114,53 @@ describe('createFetchHttpClient', () => {
     expect(message).toBe('response-too-large');
   });
 
+  it('a Uint8Array subclass reporting byteLength 0 still trips response-too-large', async () => {
+    const body = chunkedBody([new LyingBytes(60), new LyingBytes(60), new LyingBytes(60)]);
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: body.stream })) });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('response-too-large');
+    expect(body.onCancel).toHaveBeenCalledTimes(1);
+    expect(body.pulls()).toBeLessThanOrEqual(2);
+  });
+
+  it('a failure while assembling the response body is mapped to http-failed', async () => {
+    let first: Uint8Array | undefined;
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            first = bytes(10);
+            controller.enqueue(first);
+          } else {
+            if (first) {
+              const buffer = first.buffer as ArrayBuffer;
+              // the structured-transfer form is not in this package's lib
+              // target; the cast keeps the runtime behaviour without a
+              // compiler option change
+              const detach = structuredClone as unknown as (
+                value: ArrayBuffer,
+                options: { transfer: ArrayBuffer[] },
+              ) => ArrayBuffer;
+              detach(buffer, { transfer: [buffer] });
+            }
+            controller.close();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: stream })) });
+
+    const message = await messageOf(client.request(httpRequest()));
+    expect(message).toBe('http-failed');
+    expect(message).not.toContain('RangeError');
+    expect(message).not.toContain('TypeError');
+    expect(message).not.toContain(CANARY);
+  });
+
   it('a body of exactly maxResponseBytes is accepted and one byte more is refused', async () => {
     const exact = chunkedBody([bytes(50), bytes(50)]);
     const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: exact.stream })) });
@@ -167,6 +222,7 @@ describe('createFetchHttpClient', () => {
       ['a fetch that rejects', async () => {
         throw new Error(CANARY);
       }],
+      ['a zero status', () => ({ status: 0, body: null })],
       ['a non-integer status', () => ({ status: 200.5, body: null })],
       ['an out-of-range status', () => ({ status: 700, body: null })],
       ['a string status', () => ({ status: '200', body: null })],
@@ -273,5 +329,70 @@ describe('createFetchHttpClient', () => {
     expect(message).not.toContain(CANARY);
     expect(message).not.toContain('runner.example.test');
     expect(body.onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaultFetch handles 200, unfollowed 302, response-too-large, abort and refused on loopback', async () => {
+    let targetHits = 0;
+    let stalled: ServerResponse | undefined;
+    let onStalledRequest: () => void = () => undefined;
+    const stalledRequest = new Promise<void>((resolve) => {
+      onStalledRequest = resolve;
+    });
+    const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === '/ok') {
+        const probe = req.headers['x-probe'];
+        res.writeHead(200);
+        res.end(Buffer.from([probe === 'probe-value' && req.method === 'POST' ? 1 : 0, 2, 3]));
+      } else if (req.url === '/redirect') {
+        res.writeHead(302, { location: '/redirect-target' });
+        res.end();
+      } else if (req.url === '/redirect-target') {
+        targetHits += 1;
+        res.writeHead(200);
+        res.end();
+      } else if (req.url === '/big') {
+        res.writeHead(200);
+        res.end(Buffer.alloc(200, 5));
+      } else if (req.url === '/stall') {
+        stalled = res;
+        onStalledRequest();
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const root = `http://127.0.0.1:${port}`;
+    const closeServer = async (): Promise<void> => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+
+    try {
+      const client = createFetchHttpClient();
+
+      const ok = await client.request(httpRequest({ url: `${root}/ok`, headers: { 'x-probe': 'probe-value' }, maxResponseBytes: 100 }));
+      expect(ok.status).toBe(200);
+      expect(Array.from(ok.body)).toEqual([1, 2, 3]);
+
+      const redirect = await client.request(httpRequest({ url: `${root}/redirect`, maxResponseBytes: 100 }));
+      expect(redirect.status).toBe(302);
+      expect(targetHits).toBe(0);
+
+      expect(await messageOf(client.request(httpRequest({ url: `${root}/big`, maxResponseBytes: 100 })))).toBe('response-too-large');
+
+      const controller = new AbortController();
+      const aborted = messageOf(client.request(httpRequest({ url: `${root}/stall`, signal: controller.signal, maxResponseBytes: 100 })));
+      await stalledRequest;
+      controller.abort();
+      expect(await aborted).toBe('http-failed');
+      expect(stalled).toBeDefined();
+
+      await closeServer();
+      expect(await messageOf(client.request(httpRequest({ url: `${root}/ok`, maxResponseBytes: 100 })))).toBe('http-failed');
+    } finally {
+      await closeServer();
+    }
   });
 });
