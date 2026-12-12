@@ -131,6 +131,7 @@ interface Options {
   push?: () => unknown;
   readRemote?: () => unknown;
   preserve?: () => unknown;
+  preserveWith?: (request: { patchPath: string }) => unknown;
   verify?: () => unknown;
   reset?: () => unknown;
   remove?: () => unknown;
@@ -168,8 +169,11 @@ function setup(options: Options = {}) {
       calls.push('archive');
       return options.archive !== undefined ? options.archive() : { outcome: 'archived', ref: `refs/archive/${RUN}` };
     },
-    async preserveWorktreeEdits() {
+    async preserveWorktreeEdits(request: { patchPath: string }) {
       calls.push('preserve');
+      if (options.preserveWith !== undefined) {
+        return options.preserveWith(request);
+      }
       return options.preserve !== undefined ? options.preserve() : { outcome: 'preserved', patchPath: PATCH, patchBytes: 10 };
     },
     async verifySavedPatch() {
@@ -280,7 +284,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     const { useCase, calls, removeRequests, pushRequests, journal } = setup({ run: runRecord({ prNumber: 12 }) });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', dryRun: false, refused: [], skipped: [] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'inspect', 'ls-remote', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(pushRequests).toEqual([
       { repositoryRoot: '/srv/fleet/clone', worktreePath: WORKTREE, headSha: HEAD, branchName: BRANCH, recordedHost: HOST },
     ]);
@@ -327,7 +331,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'reset', 'inspect', 'ls-remote', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(parseWorktreeReleasedDetail(journal[0]?.detail)?.patchPath).toBe(PATCH);
   });
 
@@ -413,7 +417,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     }
     const ok = setup();
     await ok.useCase.releaseParkedWorktrees(REAL);
-    expect(ok.calls[ok.calls.indexOf('remove') - 1]).toBe('ls-remote');
+    expect(ok.calls.slice(ok.calls.indexOf('remove') - 2, ok.calls.indexOf('remove'))).toEqual(['ls-remote', 'inspect']);
   });
 
   it('keeps the worktree when the local head changed between the two checks, even though the remote still matches the old head', async () => {
@@ -443,23 +447,56 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     }
   });
 
-  it('counts an existing patch as saved only when verifySavedPatch confirms it matches the worktree', async () => {
+  it('never relies on an existing patch: it saves the current state to the next free sibling name and verifies that file', async () => {
     const dirty = () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
-    const exists = () => ({ outcome: 'refused', reason: 'destination-exists' });
-    const rejected = setup({ inspect: dirty, preserve: exists, verify: () => false });
-    expect(await rejected.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
-    expect(rejected.calls).toContain('verify');
-    expect(rejected.calls).not.toContain('reset');
-    expect(rejected.calls).not.toContain('remove');
-
-    const accepted = setup({
+    const seen: string[] = [];
+    let taken = 1;
+    const { useCase, calls } = setup({
       inspect: dirty,
       inspectSecond: () => ({ outcome: 'inspected', facts: facts() }),
-      preserve: exists,
-      verify: () => true,
+      preserveWith: (request) => {
+        seen.push(request.patchPath);
+        taken -= 1;
+        return taken >= 0
+          ? { outcome: 'refused', reason: 'destination-exists' }
+          : { outcome: 'preserved', patchPath: request.patchPath, patchBytes: 1 };
+      },
     });
-    expect(await accepted.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ patchPath: PATCH }], refused: [] });
-    expect(accepted.calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'reset', 'inspect', 'ls-remote', 'remove', 'journal']);
+    const result = await useCase.releaseParkedWorktrees(REAL);
+    expect(seen).toEqual([PATCH, `${WORKTREE}.${ATTEMPT}.1.park.patch`]);
+    expect(result).toMatchObject({ released: [{ patchPath: `${WORKTREE}.${ATTEMPT}.1.park.patch` }], refused: [] });
+    expect(calls.filter((call) => call === 'verify')).toHaveLength(1);
+  });
+
+  it('keeps the worktree when the new patch fails verification or every sibling name is taken, and resets nothing', async () => {
+    const dirty = () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
+    const failedVerify = setup({ inspect: dirty, verify: () => false });
+    expect(await failedVerify.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
+    expect(failedVerify.calls).not.toContain('reset');
+    expect(failedVerify.calls).not.toContain('remove');
+
+    const names: string[] = [];
+    const exhausted = setup({
+      inspect: dirty,
+      preserveWith: (request) => {
+        names.push(request.patchPath);
+        return { outcome: 'refused', reason: 'destination-exists' };
+      },
+    });
+    expect(await exhausted.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'patch-failed' }] });
+    expect(names).toHaveLength(9);
+    expect(exhausted.calls).not.toContain('verify');
+    expect(exhausted.calls).not.toContain('reset');
+    expect(exhausted.calls).not.toContain('remove');
+  });
+
+  it('re-reads the parked state before anything touches a dirty worktree: a resumed run is not patched, reset or removed', async () => {
+    const { useCase, calls } = setup({
+      inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
+      getRun: async () => runRecord({ parked: null }),
+    });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'state-changed' }] });
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote']);
   });
 
   it('keeps the worktree when the reset fails', async () => {
@@ -527,11 +564,11 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(unparked.calls).toEqual([]);
   });
 
-  it('refuses a run whose parked conduct entry is missing and keeps the worktree', async () => {
+  it('refuses a run whose parked conduct timestamp is malformed as record-malformed and keeps the worktree', async () => {
     const { useCase, calls } = setup({
       listForRun: async () => [laneRunConductEntry('01JB0000000000000000000001', RUN, 'parked', 'not a time')],
     });
-    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN }] });
+    expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'record-malformed' }] });
     expect(calls).toEqual([]);
   });
 
@@ -818,17 +855,21 @@ describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
   function useCaseFor(env: ReturnType<typeof realSetup>, onRemove: () => void, beforeRemoveCheck?: () => void) {
     const base = setup({ inspect: () => ({ outcome: 'inspected', facts: facts({ head: env.head }) }) });
     const deps = (base.useCase as unknown as { deps: ReleaseParkedWorktreesDependencies }).deps;
-    let inspections = 0;
     return new ReleaseParkedWorktreesUseCase({
       ...deps,
       remote: env.remote,
+      runRepo: {
+        ...deps.runRepo,
+        async get(runId) {
+          // The parked-state re-read is the last repository read: the remote moves right after it.
+          const run = await deps.runRepo.get(runId);
+          beforeRemoveCheck?.();
+          return run;
+        },
+      },
       workspace: {
         ...(deps.workspace as ParkReleaseWorkspace),
         async inspectWorktreeForRemoval() {
-          inspections += 1;
-          if (inspections === 2) {
-            beforeRemoveCheck?.();
-          }
           return { outcome: 'inspected', facts: facts({ head: env.head }) } as InspectWorktreeForRemovalResult;
         },
         async archiveWorktreeHead() {
@@ -868,6 +909,70 @@ describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
       expect(git(moved.bare, 'rev-parse', `refs/heads/${BRANCH}`)).not.toBe(moved.head);
     } finally {
       fs.rmSync(moved.root, { recursive: true, force: true });
+    }
+  });
+
+  it('saves the CURRENT edits to a fresh patch when a park-time patch already exists, so a later tracked edit is not lost', async () => {
+    const env = realSetup();
+    try {
+      fs.writeFileSync(path.join(env.clone, 'c.txt'), 'c1\n');
+      git(env.clone, 'add', 'c.txt');
+      git(env.clone, 'commit', '-q', '-m', 'two files');
+      const head = git(env.clone, 'rev-parse', 'HEAD');
+      // The park-time patch holds only the first edit.
+      fs.writeFileSync(path.join(env.clone, 'a.txt'), 'edited at park\n');
+      const parkPatch = `${env.clone}.${ATTEMPT}.park.patch`;
+      fs.writeFileSync(parkPatch, execFileSync('git', ['diff', '--binary', 'HEAD'], { cwd: env.clone }));
+      // A tracked edit made after the park.
+      fs.writeFileSync(path.join(env.clone, 'c.txt'), 'edited after park\n');
+      const tracked = (): number => git(env.clone, 'status', '--porcelain', '--untracked-files=no').split('\n').filter(Boolean).length;
+      const base = setup({ attempt: attemptRecord({ worktreePath: env.clone }) });
+      const deps = (base.useCase as unknown as { deps: ReleaseParkedWorktreesDependencies }).deps;
+      const useCase = new ReleaseParkedWorktreesUseCase({
+        ...deps,
+        remote: env.remote,
+        workspace: {
+          async inspectWorktreeForRemoval() {
+            return { outcome: 'inspected', facts: facts({ head, status: { tracked: tracked(), untracked: 0, unmerged: 0 } }) } as InspectWorktreeForRemovalResult;
+          },
+          async archiveWorktreeHead() {
+            return { outcome: 'published' } as const;
+          },
+          async preserveWorktreeEdits(request) {
+            if (fs.existsSync(request.patchPath)) {
+              return { outcome: 'refused', reason: 'destination-exists' } as const;
+            }
+            fs.writeFileSync(request.patchPath, execFileSync('git', ['diff', '--binary', 'HEAD'], { cwd: env.clone }));
+            return { outcome: 'preserved', patchPath: request.patchPath, patchBytes: 1 } as const;
+          },
+          async verifySavedPatch(request) {
+            try {
+              execFileSync('git', ['apply', '--check', '-R', request.patchPath], { cwd: env.clone, stdio: 'ignore' });
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          async resetWorktreeToHead() {
+            git(env.clone, 'reset', '-q', '--hard');
+            return { outcome: 'reset', headCommit: head } as const;
+          },
+          async removeWorktree() {
+            return { outcome: 'removed', branchTip: head } as RemoveWorktreeResult;
+          },
+        } as ParkReleaseWorkspace,
+      });
+      const result = await useCase.releaseParkedWorktrees(REAL);
+      const sibling = `${env.clone}.${ATTEMPT}.1.park.patch`;
+      expect(result).toMatchObject({ released: [{ patchPath: sibling }], refused: [] });
+      // Nothing is lost: the fresh patch carries both edits, and the old patch is the stale subset.
+      const saved = fs.readFileSync(sibling, 'utf8');
+      expect(saved).toContain('edited after park');
+      expect(saved).toContain('edited at park');
+      expect(fs.readFileSync(parkPatch, 'utf8')).not.toContain('edited after park');
+      expect(fs.readFileSync(path.join(env.clone, 'c.txt'), 'utf8')).toBe('c1\n');
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true });
     }
   });
 });

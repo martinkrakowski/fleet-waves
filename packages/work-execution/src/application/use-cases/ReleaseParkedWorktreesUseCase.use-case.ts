@@ -12,13 +12,14 @@
  *      conflicts; HEAD is archived locally (GCW5's `archiveWorktreeHead`);
  *   3. HEAD is pushed to `refs/heads/<run branch>` (never forced) and the
  *      remote head is read back and equals HEAD;
- *   4. uncommitted tracked edits are saved as a patch and verified (an existing
- *      patch counts only when `verifySavedPatch` confirms it matches), then the
+ *   4. the run's parked state and attempts are re-read FIRST; then the CURRENT
+ *      tracked edits are saved to a fresh patch name (an existing patch, such
+ *      as the park-time one, is never relied on) and verified, and the
  *      worktree is reset to HEAD; untracked files cannot be saved, so a
  *      worktree that has any is kept;
- *   5. the worktree is re-inspected, the run's parked state and attempts are
- *      re-read, and `removeWorktree` runs with the expected head, branch and
- *      activity;
+ *   5. the very last reads, adjacent: the remote branch head, then the worktree
+ *      (head, branch, clean); only then `removeWorktree` runs with the expected
+ *      head, branch and activity;
  *   6. only after a successful removal is the versioned `worktree-released`
  *      fact journalled as a `collect` entry (a fact before the removal would
  *      repeat on every sweep when the removal failed).
@@ -130,6 +131,8 @@ const DEFAULT_CALL_TIMEOUT_MS = 15_000;
 const MAX_RUNS = 4_096;
 const MAX_LIST = 4_096;
 const COMMIT_HEX = /^[0-9a-f]{40,64}$/;
+/** The highest sibling index tried after the park-time patch name is taken. */
+const MAX_PATCH_SIBLINGS = 8;
 const TIMED_OUT = Symbol('timed-out');
 const UNREADABLE_RUN = 'unreadable-run';
 /** A removal whose branch is archived locally and pushed: the same token GCW5's archive step uses. */
@@ -422,13 +425,23 @@ export class ReleaseParkedWorktreesUseCase {
     if (pushed !== null) {
       return refuse(pushed);
     }
+    // Every read of the run and its journal comes before anything touches the worktree.
+    if (!(await this.stillParked(context))) {
+      return refuse('state-changed');
+    }
     let patchPath: string | null = null;
     if (dirty) {
-      patchPath = attempt.worktreePath + '.' + attempt.id + PARK_PATCH_SUFFIX;
-      const saved = await this.savePatch(context, patchPath);
-      if (saved !== null) {
-        return refuse(saved);
+      const saved = await this.savePatch(context);
+      if (saved.kind === 'refused') {
+        return refuse(saved.reason);
       }
+      patchPath = saved.patchPath;
+    }
+    // The last two reads, adjacent and immediately before the removal: the remote
+    // branch must still show the head, and the worktree must still be that head, clean.
+    const remoteNow = await this.remoteShows(context, head, 'remote-moved', 'remote-unverified');
+    if (remoteNow !== null) {
+      return refuse(remoteNow);
     }
     const second = await this.inspect(context);
     if (second.kind !== 'inspected') {
@@ -445,15 +458,7 @@ export class ReleaseParkedWorktreesUseCase {
     ) {
       return refuse('state-changed');
     }
-    if (!(await this.stillParked(context))) {
-      return refuse('state-changed');
-    }
     const lastActivityIso = second.facts.lastActivityIso;
-    // The last step before the removal: the remote must still show the head just re-read.
-    const remoteNow = await this.remoteShows(context, second.facts.head, 'remote-moved', 'remote-unverified');
-    if (remoteNow !== null) {
-      return refuse(remoteNow);
-    }
     const removed = await this.call(() =>
       workspace.removeWorktree({
         repositoryRoot: clonePath,
@@ -639,30 +644,48 @@ export class ReleaseParkedWorktreesUseCase {
     return answer['headSha'] === head ? null : moved;
   }
 
-  /** Save the tracked edits as a verified patch, then reset the worktree to HEAD. */
-  private async savePatch(context: RunContext, patchPath: string): Promise<WorktreeReleaseRefusalReason | null> {
+  /**
+   * Save the worktree's CURRENT tracked edits as a verified patch, then reset
+   * it to HEAD. The adapter never overwrites a patch, so an existing one (the
+   * park-time patch) may be older than the worktree: it is never relied on and
+   * the current state goes to the next free sibling name (at most 8).
+   */
+  private async savePatch(
+    context: RunContext,
+  ): Promise<{ readonly kind: 'saved'; readonly patchPath: string } | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason }> {
     const { workspace } = this.deps;
     const preserve = workspace?.preserveWorktreeEdits;
     const verify = workspace?.verifySavedPatch;
     const reset = workspace?.resetWorktreeToHead;
     if (workspace === undefined || preserve === undefined || verify === undefined || reset === undefined) {
-      return 'not-configured';
+      return { kind: 'refused', reason: 'not-configured' };
     }
     const worktreePath = context.attempt.worktreePath;
     const recordedHost = context.recordedHost;
-    const preserved = await this.call(() => preserve.call(workspace, { worktreePath, patchPath, recordedHost }));
-    const result = preserved.ok ? this.record(preserved.value) : null;
-    let saved = result?.['outcome'] === 'preserved';
-    if (!saved && result?.['outcome'] === 'refused' && result['reason'] === 'destination-exists') {
-      // An existing patch counts only when it still matches the worktree.
-      const verified = await this.call(() => verify.call(workspace, { worktreePath, patchPath, recordedHost }));
-      saved = verified.ok && verified.value === true;
+    const base = worktreePath + '.' + context.attempt.id;
+    let patchPath: string | null = null;
+    for (let n = 0; n <= MAX_PATCH_SIBLINGS && patchPath === null; n += 1) {
+      const candidate = n === 0 ? base + PARK_PATCH_SUFFIX : base + '.' + String(n) + PARK_PATCH_SUFFIX;
+      const preserved = await this.call(() => preserve.call(workspace, { worktreePath, patchPath: candidate, recordedHost }));
+      const result = preserved.ok ? this.record(preserved.value) : null;
+      if (result?.['outcome'] === 'preserved') {
+        const verified = await this.call(() => verify.call(workspace, { worktreePath, patchPath: candidate, recordedHost }));
+        if (!verified.ok || verified.value !== true) {
+          return { kind: 'refused', reason: 'patch-failed' };
+        }
+        patchPath = candidate;
+      } else if (!(result?.['outcome'] === 'refused' && result['reason'] === 'destination-exists')) {
+        return { kind: 'refused', reason: 'patch-failed' };
+      }
     }
-    if (!saved) {
-      return 'patch-failed';
+    if (patchPath === null) {
+      // Every name is taken: keep the worktree rather than reset it unsaved.
+      return { kind: 'refused', reason: 'patch-failed' };
     }
     const resetResult = await this.call(() => reset.call(workspace, { worktreePath, recordedHost }));
-    return resetResult.ok && this.record(resetResult.value)?.['outcome'] === 'reset' ? null : 'reset-failed';
+    return resetResult.ok && this.record(resetResult.value)?.['outcome'] === 'reset'
+      ? { kind: 'saved', patchPath }
+      : { kind: 'refused', reason: 'reset-failed' };
   }
 
   /** The run must still be parked, with the same park and no live attempt. */
