@@ -28,12 +28,17 @@ import { laneRunAttemptCollectRefusalNormalized } from '../../domain/lane-run-st
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { recreateReleasedWorktree } from './resume-recreate-worktree.js';
+import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
 export interface PrepareFixAttemptDependencies {
   readonly attemptRepo: AttemptRepositoryPort;
   /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
+  /** GCPARK1b: recreates the run's released worktree before a fix attempt is saved. */
+  readonly worktreeRecreate?: ResumeRecreateDependencies;
 }
 
 export interface FixPriorLaneRunReads {
@@ -374,8 +379,50 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
+    const recreate = this.deps.worktreeRecreate;
+    if (recreate !== undefined) {
+      const holder = await this.runHolding(prior.id);
+      if (holder === 'unreadable') {
+        return { outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' };
+      }
+      if (holder !== null) {
+        const result = await recreateReleasedWorktree(
+          recreate,
+          { runId: holder.runId, workOrderId: holder.workOrderId, attemptIds: holder.attemptIds },
+          nowIso,
+        );
+        if (result.kind === 'refused') {
+          return { outcome: 'refused', reason: 'worktree-recreate-refused: ' + result.reason };
+        }
+      }
+    }
     await this.deps.attemptRepo.saveAttempt(record);
     return { outcome: 'prepared', attempt: record };
+  }
+
+  /**
+   * The lane run holding `attemptId`: null when no run store is wired or no run holds it (the
+   * recreate is then skipped and DispatchAttempt's worktree check remains), 'unreadable' when the
+   * run store fails or answers a non-array.
+   */
+  private async runHolding(attemptId: string): Promise<LaneRunRecord | null | 'unreadable'> {
+    const runRepo = this.deps?.runRepo;
+    if (runRepo === undefined) {
+      return null;
+    }
+    let runs: unknown;
+    try {
+      runs = await runRepo.list();
+    } catch {
+      return 'unreadable';
+    }
+    if (!Array.isArray(runs)) {
+      return 'unreadable';
+    }
+    const run = (runs as LaneRunRecord[]).find(
+      (candidate) => Array.isArray(candidate.attemptIds) && candidate.attemptIds.includes(attemptId),
+    );
+    return run ?? null;
   }
 
   async execute(input?: unknown): Promise<PrepareFixAttemptResult> {
