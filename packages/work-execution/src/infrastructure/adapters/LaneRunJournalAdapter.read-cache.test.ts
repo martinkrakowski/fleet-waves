@@ -1,0 +1,258 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { writeBytesAtomically, writeJsonAtomically } from './file-store.js';
+import { StateFileUnreadableError } from './file-store.js';
+import { LaneRunJournalAdapter, resetRunJournalReadCache } from './LaneRunJournalAdapter.adapter.js';
+import { PassPhaseRecorder } from './PassPhaseRecorder.adapter.js';
+
+let counter = 0;
+
+function entry(runId: string, overrides: Partial<LaneRunJournalEntryRecord> = {}): LaneRunJournalEntryRecord {
+  counter += 1;
+  return {
+    version: 1,
+    entryId: `0${String(counter).padStart(25, '0')}`,
+    kind: 'conduct',
+    key: null,
+    runId,
+    recordedAtIso: '2026-10-27T00:00:00.000Z',
+    mode: null,
+    expectedRevision: null,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state: 'running',
+    schemaVersion: 1,
+    ...overrides,
+  };
+}
+
+const RUN_A = 'run-01JB0000000000000000000001';
+const RUN_B = 'run-01JB0000000000000000000002';
+/** A clock far enough ahead that every file written by a test is outside the racy window. */
+const LATER = (): number => Date.now() + 60_000;
+
+describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
+  let dir: string;
+  let file: string;
+
+  beforeEach(async () => {
+    resetRunJournalReadCache();
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-run-journal-cache-'));
+    file = path.join(dir, 'run-journal.json');
+  });
+
+  afterEach(async () => {
+    resetRunJournalReadCache();
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  function cached(extra: { readOnly?: boolean; nowMs?: () => number } = {}): LaneRunJournalAdapter {
+    return new LaneRunJournalAdapter({ stateDir: dir, nowMs: LATER, ...extra });
+  }
+
+  async function diskReads(run: () => Promise<unknown>): Promise<number> {
+    const recorder = new PassPhaseRecorder();
+    const { timing } = await recorder.measure(run);
+    return timing?.stateReads?.find((read) => read.file === 'run-journal')?.count ?? 0;
+  }
+
+  async function seed(...entries: LaneRunJournalEntryRecord[]): Promise<void> {
+    await writeJsonAtomically(file, entries);
+  }
+
+  // RED against main: three reads there, one here.
+  it('serves repeated reads of an unchanged file from one disk read', async () => {
+    await seed(entry(RUN_A), entry(RUN_B));
+    const adapter = cached();
+    const reads = await diskReads(async () => {
+      await adapter.listForRun(RUN_A);
+      await adapter.listForRun(RUN_B);
+      await adapter.listAll();
+      await cached().listForKey('none');
+    });
+    expect(reads).toBe(1);
+  });
+
+  // RED against main: concurrent callers each read there.
+  it('shares one in-flight read between concurrent callers', async () => {
+    await seed(entry(RUN_A), entry(RUN_B));
+    const reads = await diskReads(() =>
+      Promise.all([cached().listForRun(RUN_A), cached().listForRun(RUN_B), cached().listAll()]),
+    );
+    expect(reads).toBe(1);
+  });
+
+  // Green-before guard: stale data is never served after another writer replaces the file.
+  it('sees a file replaced by another writer, including an equal-size replacement', async () => {
+    const first = entry(RUN_A, { recordedAtIso: '2026-10-27T00:00:01.000Z' });
+    await seed(first);
+    const adapter = cached();
+    expect((await adapter.listAll()).map((e) => e.entryId)).toEqual([first.entryId]);
+    const second = { ...first, entryId: `0${String(counter + 100).padStart(25, '0')}`, recordedAtIso: '2026-10-27T00:00:02.000Z' };
+    await seed(second);
+    expect((await adapter.listAll()).map((e) => e.entryId)).toEqual([second.entryId]);
+  });
+
+  // Green-before guard: same size, mtime forced back; only inode and ctime differ.
+  it('sees an equal-size replacement whose mtime is forced back', async () => {
+    const first = entry(RUN_A, { recordedAtIso: '2026-10-27T00:00:01.000Z' });
+    await seed(first);
+    const before = await fs.stat(file);
+    const adapter = cached();
+    await adapter.listAll();
+    const second = { ...first, recordedAtIso: '2026-10-27T00:00:02.000Z' };
+    await seed(second);
+    await fs.utimes(file, before.atime, before.mtime);
+    expect(((await fs.stat(file)).size)).toBe(before.size);
+    expect((await adapter.listAll())[0]?.recordedAtIso).toBe('2026-10-27T00:00:02.000Z');
+  });
+
+  // Green-before guard: an in-place overwrite (same inode, same size, mtime forced back) moves ctime.
+  it('sees an in-place same-size overwrite with mtime forced back', async () => {
+    const first = entry(RUN_A, { recordedAtIso: '2026-10-27T00:00:01.000Z' });
+    await seed(first);
+    const before = await fs.stat(file);
+    const adapter = cached();
+    await adapter.listAll();
+    const bytes = Buffer.from(`${JSON.stringify([{ ...first, recordedAtIso: '2026-10-27T00:00:02.000Z' }], null, 2)}\n`, 'utf8');
+    expect(bytes.length).toBe(before.size);
+    const handle = await fs.open(file, 'r+');
+    await handle.write(bytes, 0, bytes.length, 0);
+    await handle.close();
+    await fs.utimes(file, before.atime, before.mtime);
+    expect((await adapter.listAll())[0]?.recordedAtIso).toBe('2026-10-27T00:00:02.000Z');
+  });
+
+  // Green-before guard (amendment 6): a state restore replaces the file without the adapter.
+  it('sees a file replaced by a restore-style atomic byte write', async () => {
+    await seed(entry(RUN_A));
+    const adapter = cached();
+    await adapter.listAll();
+    const replacement = entry(RUN_B);
+    await writeBytesAtomically(file, Buffer.from(`${JSON.stringify([replacement], null, 2)}\n`, 'utf8'));
+    expect((await adapter.listAll()).map((e) => e.entryId)).toEqual([replacement.entryId]);
+  });
+
+  // Green-before guard: appends through either adapter are visible to every reader.
+  it('shows an append made by this or another adapter on the next read', async () => {
+    const a = cached();
+    const b = cached();
+    await a.append(entry(RUN_A));
+    expect(await a.listForRun(RUN_A)).toHaveLength(1);
+    await b.append(entry(RUN_A));
+    expect(await a.listForRun(RUN_A)).toHaveLength(2);
+    await a.append(entry(RUN_A));
+    expect(await b.listForRun(RUN_A)).toHaveLength(3);
+  });
+
+  it('serves the same results with the cache on and off', async () => {
+    const entries = Array.from({ length: 40 }, (_unused, index) => entry(index % 2 === 0 ? RUN_A : RUN_B));
+    await seed(...entries);
+    const on = cached();
+    const off = new LaneRunJournalAdapter({ stateDir: dir, readCache: false });
+    for (const run of [RUN_A, RUN_B]) {
+      expect(await on.listForRun(run)).toEqual(await off.listForRun(run));
+    }
+    expect(await on.listAll()).toEqual(await off.listAll());
+    expect(await on.listForRuns([RUN_A, RUN_B])).toEqual(await off.listForRuns([RUN_A, RUN_B]));
+    expect(await on.listForKeyPrefix('merge/')).toEqual(await off.listForKeyPrefix('merge/'));
+  });
+
+  it('hands out copies: mutating a result never reaches the cache, and the retained list is frozen', async () => {
+    await seed(entry(RUN_A, { recordedAtIso: '2026-10-27T00:00:03.000Z' }));
+    const adapter = cached();
+    const first = (await adapter.listAll()) as LaneRunJournalEntryRecord[];
+    (first[0] as { recordedAtIso: string }).recordedAtIso = 'changed';
+    first.push(entry(RUN_B));
+    const second = await adapter.listAll();
+    expect(second).toHaveLength(1);
+    expect(second[0]?.recordedAtIso).toBe('2026-10-27T00:00:03.000Z');
+    const forRun = await adapter.listForRun(RUN_A);
+    (forRun[0] as { recordedAtIso: string }).recordedAtIso = 'changed again';
+    expect((await adapter.listForRun(RUN_A))[0]?.recordedAtIso).toBe('2026-10-27T00:00:03.000Z');
+  });
+
+  it('never caches a failed read, and recovers once the file is repaired', async () => {
+    await fs.writeFile(file, 'not json', { mode: 0o600 });
+    const adapter = cached();
+    await expect(adapter.listAll()).rejects.toBeInstanceOf(StateFileUnreadableError);
+    await seed(entry(RUN_A));
+    expect(await adapter.listAll()).toHaveLength(1);
+    await fs.rm(file);
+    expect(await adapter.listAll()).toEqual([]);
+    await seed(entry(RUN_A), entry(RUN_B));
+    expect(await adapter.listAll()).toHaveLength(2);
+  });
+
+  it('does not retain a recently written file (racy window), or one ahead of the clock', async () => {
+    await seed(entry(RUN_A));
+    const written = Math.max((await fs.stat(file)).mtimeMs, (await fs.stat(file)).ctimeMs);
+    for (const nowMs of [() => written + 10, () => written - 3_600_000]) {
+      resetRunJournalReadCache();
+      const adapter = cached({ nowMs });
+      const reads = await diskReads(async () => {
+        await adapter.listAll();
+        await adapter.listAll();
+      });
+      expect(reads).toBe(2);
+    }
+  });
+
+  it('reads through a symlink uncached so a replaced target is always seen', async () => {
+    const real = path.join(dir, 'real.json');
+    await writeJsonAtomically(real, [entry(RUN_A)]);
+    await fs.symlink(real, file);
+    const adapter = cached();
+    expect(await adapter.listAll()).toHaveLength(1);
+    await writeJsonAtomically(real, [entry(RUN_A), entry(RUN_B)]);
+    expect(await adapter.listAll()).toHaveLength(2);
+    expect(await diskReads(async () => { await adapter.listAll(); await adapter.listAll(); })).toBe(2);
+  });
+
+  it('keeps at most four snapshots', async () => {
+    const dirs: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const d = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-run-journal-cache-n-'));
+      dirs.push(d);
+      await writeJsonAtomically(path.join(d, 'run-journal.json'), [entry(RUN_A)]);
+      await new LaneRunJournalAdapter({ stateDir: d, nowMs: LATER }).listAll();
+    }
+    // The first directory's snapshot was evicted: reading it again is a disk read.
+    const reads = await diskReads(async () => {
+      await new LaneRunJournalAdapter({ stateDir: dirs[0] as string, nowMs: LATER }).listAll();
+    });
+    const warm = await diskReads(async () => {
+      await new LaneRunJournalAdapter({ stateDir: dirs[4] as string, nowMs: LATER }).listAll();
+    });
+    expect([reads, warm]).toEqual([1, 0]);
+    await Promise.all(dirs.map((d) => fs.rm(d, { recursive: true, force: true })));
+  });
+
+  it('is switched off by the option and by the environment variable', async () => {
+    await seed(entry(RUN_A));
+    const off = new LaneRunJournalAdapter({ stateDir: dir, nowMs: LATER, readCache: false });
+    expect(await diskReads(async () => { await off.listAll(); await off.listAll(); })).toBe(2);
+    process.env['FLEET_RUN_JOURNAL_READ_CACHE'] = '0';
+    try {
+      const viaEnv = cached();
+      expect(await diskReads(async () => { await viaEnv.listAll(); await viaEnv.listAll(); })).toBe(2);
+    } finally {
+      delete process.env['FLEET_RUN_JOURNAL_READ_CACHE'];
+    }
+  });
+
+  it('a read-only adapter shares the snapshot and still refuses to write', async () => {
+    await seed(entry(RUN_A));
+    await cached().listAll();
+    const readOnly = cached({ readOnly: true });
+    expect(await diskReads(() => readOnly.listAll())).toBe(0);
+    await expect(readOnly.append(entry(RUN_A))).rejects.toThrow();
+  });
+});
