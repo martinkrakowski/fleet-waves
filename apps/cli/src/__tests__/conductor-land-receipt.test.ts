@@ -64,6 +64,12 @@ describe('receipt head port', () => {
     symlinkSync(real, link);
     writeFileSync(join(real, 'receipt-7'), `Head: ${HEAD}\n`);
     expect(await reasonOf(link)).toBe('receipt-dir-invalid');
+    expect(await reasonOf(`${link}/`)).toBe('receipt-dir-invalid');
+    expect(await reasonOf(`${real}/`)).toBe('receipt-dir-invalid');
+    // A real directory under a symlinked parent is refused too.
+    mkdirSync(join(real, 'child'));
+    writeFileSync(join(real, 'child', 'receipt-7'), `Head: ${HEAD}\n`);
+    expect(await reasonOf(join(link, 'child'))).toBe('receipt-dir-invalid');
   });
 
   it('refuses a symlinked, directory, oversize, empty, NUL, invalid-utf8 or many-Head receipt', async () => {
@@ -131,10 +137,13 @@ describe('receipt through the real use case', () => {
     nowIso: '2026-12-12T11:00:00.000Z', deadlineIso: '2026-12-12T11:01:00.000Z',
   });
 
-  it('accepts a 64-hex digest end to end at Tier 1 and always refuses a family-less receipt at Tier 2', async () => {
+  it('reads a 64-hex digest, passes Tier 1 and always refuses a family-less receipt at Tier 2', async () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'receipt-7'), `Head: ${HEAD}\n`);
     const { useCase } = build(dir);
+    const portAnswer = await createLandReceiptHeadPort({ dir, singleRepository: true }).read({ key: KEY, headOid: HEAD });
+    expect(portAnswer).toMatchObject({ outcome: 'found', headLinePresent: true });
+    expect((portAnswer as { receiptDigest: string }).receiptDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(await useCase.adopt(request(1))).toMatchObject({ outcome: 'verdict', verdict: { ok: true } });
     const tier2 = await useCase.adopt(request(2));
     expect(tier2).toMatchObject({ outcome: 'verdict', verdict: { ok: false } });

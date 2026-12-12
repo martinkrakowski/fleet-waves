@@ -66,7 +66,7 @@ describe('GhLandPullRequestMetaReadAdapter', () => {
   });
   it('maps gh failure, a missing pull request, a throw and a hang', async () => {
     expect(await reason('', 1)).toBe('meta-gh-failed');
-    expect((await make('', 1, 'GraphQL: Could not resolve to a pull request with the number of 12.').adapter.read(KEY)).outcome).toBe('not-found');
+    expect((await make('', 1, 'GraphQL: Could not resolve to a PullRequest with the number of 12. (repository.pullRequest)').adapter.read(KEY)).outcome).toBe('not-found');
     expect(await (await make(async () => { throw new Error('x'); }).adapter.read(KEY)).outcome).toBe('unavailable');
     const hang = await make(() => new Promise<never>(() => undefined), 0, '', 20).adapter.read(KEY);
     expect(hang).toEqual({ outcome: 'unavailable', reason: 'meta-timeout' });

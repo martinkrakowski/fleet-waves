@@ -10,9 +10,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { constants, lstatSync } from 'node:fs';
+import { constants, lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 
 import type { LandReceiptHeadPort } from '@fleet/work-execution';
 
@@ -29,10 +29,13 @@ export type ReceiptFileRead =
 /** Whether the configured directory is absolute and a real (non-link) directory. */
 function checkDirectory(dir: string | undefined): string | null {
   if (dir === undefined || dir === '') return 'receipt-dir-unset';
-  if (!isAbsolute(dir) || dir.includes('\0')) return 'receipt-dir-invalid';
+  if (!isAbsolute(dir) || dir.includes('\0') || (dir.length > 1 && (dir.endsWith('/') || dir.endsWith(sep)))) {
+    return 'receipt-dir-invalid';
+  }
   try {
     const stat = lstatSync(dir);
-    return stat.isDirectory() && !stat.isSymbolicLink() ? null : 'receipt-dir-invalid';
+    // No link anywhere on the path: the canonical path must equal the written one.
+    return stat.isDirectory() && !stat.isSymbolicLink() && realpathSync(dir) === resolve(dir) ? null : 'receipt-dir-invalid';
   } catch {
     return 'receipt-dir-invalid';
   }
