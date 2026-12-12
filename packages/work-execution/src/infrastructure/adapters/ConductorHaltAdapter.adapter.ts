@@ -24,6 +24,10 @@ import {
   type ConductorHaltState,
 } from '../../domain/conductor-halt.js';
 import type {
+  ConductorHaltCompareAndLiftPort,
+  ConductorHaltLiftIfResult,
+} from '../../application/ports/out/ConductorHaltCompareAndLiftPort.out-port.js';
+import type {
   ConductorHaltPort,
   ConductorHaltSetResult,
 } from '../../application/ports/out/ConductorHaltPort.out-port.js';
@@ -96,7 +100,7 @@ function stateOfRecord(record: ConductorHaltRecord | null): ConductorHaltState {
   return record.halted ? { state: 'halted', record } : { state: 'clear', record };
 }
 
-export class ConductorHaltAdapter implements ConductorHaltPort {
+export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCompareAndLiftPort {
   private inMemoryRecord: ConductorHaltRecord | null = null;
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
@@ -166,7 +170,7 @@ export class ConductorHaltAdapter implements ConductorHaltPort {
     if (current !== null && current.halted === request.halted) {
       return { outcome: 'unchanged', record: current };
     }
-    const record = recordFor(request);
+    const record = recordFor(request, current);
     this.inMemoryRecord = record;
     return { outcome: 'changed', record };
   }
@@ -195,10 +199,80 @@ export class ConductorHaltAdapter implements ConductorHaltPort {
       if (current !== null && current.halted === request.halted) {
         return { outcome: 'unchanged', record: current };
       }
-      const record = recordFor(request);
+      const record = recordFor(request, current);
       await writeJsonAtomically(target, [record]);
       return { outcome: 'changed', record };
     });
+  }
+
+  /** Compare-and-lift: lifts the halt only while its stamp is the caller's; one critical section with `set`. */
+  async liftIfChangedAt(request: {
+    readonly expectedChangedAtIso: string;
+    readonly nowIso: string;
+  }): Promise<ConductorHaltLiftIfResult> {
+    assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
+    let snapshot: Record<string, unknown> | null;
+    try {
+      snapshot = snapshotPlainDataRecord(request);
+    } catch {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (
+      snapshot === null ||
+      Object.keys(snapshot).length !== 2 ||
+      !Object.hasOwn(snapshot, 'expectedChangedAtIso') ||
+      !Object.hasOwn(snapshot, 'nowIso') ||
+      typeof snapshot.expectedChangedAtIso !== 'string' ||
+      typeof snapshot.nowIso !== 'string' ||
+      snapshot.expectedChangedAtIso.length > 64 ||
+      snapshot.nowIso.length > 64 ||
+      !isZonedIsoDateTime(snapshot.expectedChangedAtIso) ||
+      !isZonedIsoDateTime(snapshot.nowIso)
+    ) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const expectedMs = Date.parse(snapshot.expectedChangedAtIso);
+    const valid = { halted: false, nowIso: snapshot.nowIso };
+    const target = this.statePath;
+    if (target === null) {
+      return this.compareAndLift(this.inMemoryRecord, expectedMs, valid, (record) => {
+        this.inMemoryRecord = record;
+      });
+    }
+    return withFileLock(`${target}.lock`, async () => {
+      let current: ConductorHaltRecord | null;
+      try {
+        current = currentRecordOf(await this.readRecordsFromDisk(target));
+      } catch (error: unknown) {
+        if (error instanceof StateFileUnreadableError) {
+          return { outcome: 'refused', reason: 'marker-unreadable' } as const;
+        }
+        throw error;
+      }
+      const decided = this.compareAndLift(current, expectedMs, valid, () => {});
+      if (decided.outcome === 'lifted') {
+        await writeJsonAtomically(target, [decided.record]);
+      }
+      return decided;
+    });
+  }
+
+  /** Pure decision shared by both modes; `store` runs only for a lift (memory mode). */
+  private compareAndLift(
+    current: ConductorHaltRecord | null,
+    expectedMs: number,
+    request: { readonly halted: boolean; readonly nowIso: string },
+    store: (record: ConductorHaltRecord) => void,
+  ): ConductorHaltLiftIfResult {
+    if (current === null || !current.halted) {
+      return { outcome: 'already-clear' };
+    }
+    if (Date.parse(current.changedAtIso) !== expectedMs) {
+      return { outcome: 'halt-not-ours', record: current };
+    }
+    const record = recordFor(request, current);
+    store(record);
+    return { outcome: 'lifted', record };
   }
 
   private get statePath(): string | null {
@@ -243,11 +317,20 @@ export class ConductorHaltAdapter implements ConductorHaltPort {
   }
 }
 
-/** The stored record normalises the request's zoned time with `toISOString`. */
-function recordFor(request: { readonly halted: boolean; readonly nowIso: string }): ConductorHaltRecord {
+/**
+ * The stored record normalises the request's zoned time with `toISOString`, and its stamp is strictly later
+ * than the record it replaces (max of now and the previous stamp + 1 ms), so two writes never share a stamp
+ * and a stamp identifies one change.
+ */
+function recordFor(
+  request: { readonly halted: boolean; readonly nowIso: string },
+  previous: ConductorHaltRecord | null,
+): ConductorHaltRecord {
+  const requested = Date.parse(request.nowIso);
+  const floor = previous === null ? Number.NEGATIVE_INFINITY : Date.parse(previous.changedAtIso) + 1;
   return {
     version: CONDUCTOR_HALT_RECORD_VERSION,
     halted: request.halted,
-    changedAtIso: new Date(Date.parse(request.nowIso)).toISOString(),
+    changedAtIso: new Date(Math.max(requested, floor)).toISOString(),
   };
 }
