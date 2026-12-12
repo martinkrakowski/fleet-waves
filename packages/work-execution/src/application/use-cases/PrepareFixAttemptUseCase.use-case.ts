@@ -28,12 +28,19 @@ import { laneRunAttemptCollectRefusalNormalized } from '../../domain/lane-run-st
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
+import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { snapshotPlainData } from '@fleet/shared';
+import { call as callWithDeadline, recreateReleasedWorktree } from './resume-recreate-worktree.js';
+import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
 export interface PrepareFixAttemptDependencies {
   readonly attemptRepo: AttemptRepositoryPort;
   /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
+  /** GCPARK1b: recreates the run's released worktree before a fix attempt is saved. */
+  readonly worktreeRecreate?: ResumeRecreateDependencies;
 }
 
 export interface FixPriorLaneRunReads {
@@ -374,8 +381,84 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
+    const recreate = this.deps.worktreeRecreate;
+    if (recreate !== undefined) {
+      const holder = await this.runHolding(prior.id);
+      if (holder === 'unreadable') {
+        return { outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' };
+      }
+      const stop = holder === null ? 'running' : await this.runStopState(holder.runId);
+      if (stop === 'unreadable') {
+        return { outcome: 'refused', reason: 'worktree-recreate-refused: store-unreadable' };
+      }
+      if (holder !== null && stop === 'running') {
+        const result = await recreateReleasedWorktree(
+          recreate,
+          { runId: holder.runId, workOrderId: holder.workOrderId, attemptIds: holder.attemptIds },
+          nowIso,
+        );
+        if (result.kind === 'refused') {
+          return { outcome: 'refused', reason: 'worktree-recreate-refused: ' + result.reason };
+        }
+      }
+    }
     await this.deps.attemptRepo.saveAttempt(record);
     return { outcome: 'prepared', attempt: record };
+  }
+
+  /**
+   * Whether the run's journal says it is stopped: 'stopped', 'running', or 'unreadable' when the
+   * journal read fails, times out or answers something that is not a plain array (fail closed).
+   * No journal wired reads as 'running'.
+   */
+  private async runStopState(runId: string): Promise<'stopped' | 'running' | 'unreadable'> {
+    const runJournal = this.deps?.runJournal;
+    const recreate = this.deps?.worktreeRecreate;
+    if (runJournal === undefined || recreate === undefined) {
+      return 'running';
+    }
+    const listed = await callWithDeadline(recreate.storeCallTimeoutMs ?? 15_000, () => runJournal.listForRun(runId));
+    if (!listed.ok) {
+      return 'unreadable';
+    }
+    const snap = snapshotPlainData(listed.value, recreate.isProxy, { maxArrayLength: 100_000, maxNodes: 5_000_000 });
+    if (!snap.ok || !Array.isArray(snap.value)) {
+      return 'unreadable';
+    }
+    return laneRunJournalState(snap.value as never, runId) === 'stopped' ? 'stopped' : 'running';
+  }
+
+  /**
+   * The lane run holding `attemptId`: null when no run store is wired or no run holds it (the
+   * recreate is then skipped and DispatchAttempt's worktree check remains), 'unreadable' when the
+   * run store fails or answers a non-array.
+   */
+  private async runHolding(attemptId: string): Promise<LaneRunRecord | null | 'unreadable'> {
+    const runRepo = this.deps?.runRepo;
+    if (runRepo === undefined) {
+      return null;
+    }
+    let listed: unknown;
+    try {
+      listed = await runRepo.list();
+    } catch {
+      return 'unreadable';
+    }
+    const snap = snapshotPlainData(listed, this.deps?.worktreeRecreate?.isProxy ?? (() => false), {
+      maxArrayLength: 100_000,
+      maxNodes: 5_000_000,
+    });
+    if (!snap.ok || !Array.isArray(snap.value)) {
+      return 'unreadable';
+    }
+    const list = snap.value as unknown[];
+    if (list.some((candidate) => typeof candidate !== 'object' || candidate === null)) {
+      return 'unreadable';
+    }
+    const run = (list as LaneRunRecord[]).find(
+      (candidate) => Array.isArray(candidate.attemptIds) && candidate.attemptIds.includes(attemptId),
+    );
+    return run ?? null;
   }
 
   async execute(input?: unknown): Promise<PrepareFixAttemptResult> {

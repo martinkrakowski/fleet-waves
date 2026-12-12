@@ -39,6 +39,9 @@ import { canEnterLaneRunState, checkLaneRunResume, checkParkEscalation } from '.
 import type { ParkEscalationTransitionRefusal, RunStopMode } from '../../domain/lane-run-transitions.js';
 import type { DirtyWorktreeFact, ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import type { WorktreeRecreateRefusalReason } from '../../domain/park-release.js';
+import { recreateReleasedWorktree } from './resume-recreate-worktree.js';
+import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -79,6 +82,11 @@ export interface ResumeLaneRunDependencies {
    * replays as before.
    */
   readonly isProxy?: IsProxy;
+  /**
+   * GCPARK1b: recreates a released worktree before a parked resume conducts on it. Absent →
+   * a resume of a released run proceeds unchanged, as before.
+   */
+  readonly worktreeRecreate?: ResumeRecreateDependencies;
 }
 
 interface ResumeFacts {
@@ -374,6 +382,23 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       history: facts.entries,
       dirtyWorktree,
     });
+  }
+
+  /**
+   * GCPARK1b: recreate the run's released worktree before a resume is conducted. The refusal reason
+   * when the recreate refuses, else null. A refusal journals nothing: the intent stays pending.
+   */
+  private async recreateForResume(record: LaneRunRecord, nowIso: string): Promise<WorktreeRecreateRefusalReason | null> {
+    const deps = this.deps.worktreeRecreate;
+    if (deps === undefined) {
+      return null;
+    }
+    const result = await recreateReleasedWorktree(
+      deps,
+      { runId: record.runId, workOrderId: record.workOrderId, attemptIds: record.attemptIds },
+      nowIso,
+    );
+    return result.kind === 'refused' ? result.reason : null;
   }
 
   /** The resume intent entry: every field null except the resume's own. */
@@ -727,6 +752,10 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       await this.appendResult(runId, firstKey, 'refused', check.reason, nowIso);
       return { outcome: 'refused', key: firstKey, reason: check.reason };
     }
+    const recreateRefusal = await this.recreateForResume(record, nowIso);
+    if (recreateRefusal !== null) {
+      return { outcome: 'refused', key: firstKey, reason: recreateRefusal };
+    }
     const inputs = await this.refreshInputsOf(record);
     const refresh = this.deps.workspaceRefresh;
     if (inputs === null || refresh === undefined || typeof refresh.refreshFromMain !== 'function') {
@@ -947,6 +976,22 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     // stale revision, a not-parked run or a one-way door is never bypassed;
     // the worktree fact is read fresh here.
     if (record.parked !== null && record.parked.reason === 'fix-no-progress') {
+      // GCPARK1b: the side-effect-free resume-order refusals run before any workspace call; the
+      // recreate follows, and only then the escalation reads the worktree.
+      const preflight = checkLaneRunResume({
+        record,
+        state: facts.state,
+        stopMode: facts.stopMode,
+        expectedRevision: first.expectedRevision ?? record.revision,
+      });
+      if (!preflight.ok && preflight.reason !== 'fix-no-progress') {
+        await this.appendResult(runId, first.key as string, 'refused', preflight.reason, nowIso);
+        return { outcome: 'refused', key: first.key, reason: preflight.reason };
+      }
+      const recreateRefusal = await this.recreateForResume(record, nowIso);
+      if (recreateRefusal !== null) {
+        return { outcome: 'refused', key: first.key, reason: recreateRefusal };
+      }
       const esc = await this.escalationCheck(record, facts, first.expectedRevision ?? record.revision);
       if (esc === null) {
         await this.appendResult(runId, first.key as string, 'refused', 'fix-no-progress', nowIso);
@@ -973,6 +1018,10 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       if (!check.ok) {
         await this.appendResult(runId, first.key as string, 'refused', check.reason, nowIso);
         return { outcome: 'refused', key: first.key, reason: check.reason };
+      }
+      const recreateRefusal = await this.recreateForResume(record, nowIso);
+      if (recreateRefusal !== null) {
+        return { outcome: 'refused', key: first.key, reason: recreateRefusal };
       }
       resumeTo = check.to;
     }

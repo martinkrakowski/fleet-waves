@@ -86,6 +86,7 @@ export * from "./ReportSpendUseCase.use-case.js";
 export * from "./RequestAttemptAcceptanceUseCase.use-case.js";
 export * from "./RequestLaneRunStopUseCase.use-case.js";
 export * from "./ReserveExecutionCapacityUseCase.use-case.js";
+export * from "./resume-recreate-worktree.js";
 export * from "./ResumeLaneRunUseCase.use-case.js";
 export * from "./ReviewChainUseCase.use-case.js";
 export * from "./run-journal-reads.js";
