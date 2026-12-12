@@ -563,6 +563,7 @@ describe('work-execution state file descriptors match the store readers', () => 
       'cutover.json',
       'cutover-shadow.json',
       'cutover-shadow-attestations.json',
+      'land-adoptions',
     ]);
   });
 });

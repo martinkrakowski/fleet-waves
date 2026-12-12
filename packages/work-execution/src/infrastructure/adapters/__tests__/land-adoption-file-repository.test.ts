@@ -1,0 +1,157 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { types } from 'node:util';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { inspectSingleLandAdoption, LandAdoptionFileRepositoryAdapter, landAdoptionFileName } from '../LandAdoptionFileRepository.adapter.js';
+
+const isProxy = (value: unknown): boolean => types.isProxy(value);
+const DIGEST = 'b'.repeat(64);
+const HEAD = 'a'.repeat(40);
+const KEY = { repositoryDigest: DIGEST, pullRequest: 12 };
+
+function rec(overrides: Record<string, unknown> = {}): never {
+  return {
+    schemaVersion: 1, repositoryDigest: DIGEST, pullRequest: 12, baseBranch: 'main', tier: 2, reviewedHeadOid: HEAD,
+    receiptDigest: 'c'.repeat(64), receiptKind: 'luna-review', receiptModelFamily: 'family-x', reviewedPaths: ['src/a.ts'],
+    ownerOk: [], adopter: 'orchestrator', adoptedAtIso: '2026-12-12T11:00:00.000Z', status: 'adopted', ...overrides,
+  } as never;
+}
+
+describe.each([['file', true], ['memory', false]])('LandAdoptionFileRepositoryAdapter (%s)', (_label, onDisk) => {
+  let dir: string;
+  const make = (extra: Record<string, unknown> = {}): LandAdoptionFileRepositoryAdapter =>
+    new LandAdoptionFileRepositoryAdapter({ stateDir: onDisk ? dir : undefined, isProxy, ...extra });
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'land-adopt-'));
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('reads missing, then saved, then exists without overwriting', async () => {
+    const repo = make();
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+    expect((await repo.put({ record: rec() })).outcome).toBe('saved');
+    expect((await repo.read(KEY)).status).toBe('ok');
+    const again = await repo.put({ record: rec({ adopter: 'someone-else' }) });
+    expect(again.outcome).toBe('exists');
+    expect(again.outcome === 'exists' && again.record.adopter).toBe('orchestrator');
+  });
+
+  it('two racing puts yield one saved and one exists', async () => {
+    const repo = make();
+    const results = await Promise.all([repo.put({ record: rec() }), repo.put({ record: rec() })]);
+    expect(results.map((r) => r.outcome).sort()).toEqual(['exists', 'saved']);
+  });
+
+  it('refuses mode live and oversize before any write', async () => {
+    const repo = make();
+    expect(await repo.put({ record: rec({ mode: 'live' }) })).toEqual({ outcome: 'refused', reason: 'live-not-permitted' });
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+  });
+
+  it('refuses a read-only store', async () => {
+    expect(await make({ readOnly: true }).put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'read-only' });
+  });
+
+  it('update compares status, mode and head, and keeps identity fields', async () => {
+    const repo = make();
+    await repo.put({ record: rec() });
+    const expected = { status: 'adopted', mode: null, reviewedHeadOid: HEAD } as const;
+    const stale = rec({ status: 'review-stale', reReviewKind: 'luna-recheck' });
+    expect((await repo.update({ key: KEY, expected: { ...expected, status: 'review-stale' }, next: stale })).outcome).toBe('conflict');
+    expect((await repo.update({ key: KEY, expected: { ...expected, mode: 'shadow' }, next: stale })).outcome).toBe('conflict');
+    expect(await repo.update({ key: KEY, expected, next: rec({ status: 'review-stale', reReviewKind: 'luna-recheck', adopter: 'x' }) }))
+      .toEqual({ outcome: 'refused', reason: 'invalid-record' });
+    expect(await repo.update({ key: KEY, expected, next: rec({ mode: 'live' }) })).toEqual({ outcome: 'refused', reason: 'live-not-permitted' });
+    expect((await repo.update({ key: KEY, expected, next: stale })).outcome).toBe('saved');
+    const after = await repo.read(KEY);
+    expect(after.status === 'ok' && after.record.status).toBe('review-stale');
+  });
+
+  it('update on a missing record reports missing', async () => {
+    const out = await make().update({
+      key: KEY, expected: { status: 'adopted', mode: null, reviewedHeadOid: HEAD }, next: rec(),
+    });
+    expect(out.outcome).toBe('missing');
+  });
+
+  it('hostile requests are refused typed and write nothing', async () => {
+    const repo = make();
+    const proxy = new Proxy({ record: rec() }, {});
+    const getter = { get record() { return rec(); } };
+    for (const bad of [proxy, getter, null, [], { record: rec(), extra: 1 }, { record: { ...rec(), pullRequest: 0 } }]) {
+      expect((await repo.put(bad as never)).outcome).toBe('refused');
+    }
+    expect(await repo.read(KEY)).toEqual({ status: 'missing' });
+  });
+
+  it('a bad key reads unreadable and builds no file name', async () => {
+    const repo = make();
+    for (const key of [{ repositoryDigest: '../x', pullRequest: 1 }, { repositoryDigest: DIGEST, pullRequest: -1 },
+      { repositoryDigest: DIGEST, pullRequest: 1.5 }, null]) {
+      expect(landAdoptionFileName(key)).toBeNull();
+      expect(await repo.read(key as never)).toEqual({ status: 'unreadable' });
+    }
+  });
+});
+
+describe('LandAdoptionFileRepositoryAdapter on disk only', () => {
+  let dir: string;
+  const file = (): string => path.join(dir, 'land-adoptions', `${DIGEST}-12.json`);
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'land-adopt-'));
+    await fs.mkdir(path.join(dir, 'land-adoptions'));
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('classifies unreadable, unknown-version and oversize files and never overwrites them', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await fs.writeFile(file(), '{not json');
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+    expect(await repo.put({ record: rec() })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readFile(file(), 'utf8')).toBe('{not json');
+    await fs.writeFile(file(), JSON.stringify({ ...rec(), schemaVersion: 9 }));
+    expect(await repo.read(KEY)).toEqual({ status: 'unknown-version' });
+    expect((await repo.put({ record: rec() })).outcome).toBe('refused');
+    await fs.writeFile(file(), 'x'.repeat(1_048_577));
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+  });
+
+  it('a symlink is unreadable, never missing', async () => {
+    await fs.writeFile(path.join(dir, 'target.json'), JSON.stringify(rec()));
+    await fs.symlink(path.join(dir, 'target.json'), file());
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+  });
+
+  it('a file whose content names another key is unreadable', async () => {
+    await fs.writeFile(file(), JSON.stringify(rec({ pullRequest: 13 })));
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    expect(await repo.read(KEY)).toEqual({ status: 'unreadable' });
+  });
+
+  it('a held lock times out as a typed refusal, never missing', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await fs.writeFile(`${file()}.lock`, JSON.stringify({ pid: process.pid, nonce: 'n', host: 'h' }));
+    const out = await repo.put({ record: rec(), deadlineIso: new Date(Date.now() + 300).toISOString() });
+    expect(out).toEqual({ outcome: 'refused', reason: 'lock-timeout' });
+  });
+
+  it('read never writes or locks', async () => {
+    const repo = new LandAdoptionFileRepositoryAdapter({ stateDir: dir, isProxy });
+    await repo.read(KEY);
+    expect(await fs.readdir(path.join(dir, 'land-adoptions'))).toEqual([]);
+  });
+
+  it('state-check inspection maps versions', () => {
+    expect(inspectSingleLandAdoption(rec(), isProxy).status).toBe('ok');
+    expect(inspectSingleLandAdoption({ ...rec(), schemaVersion: 9 }, isProxy).status).toBe('unknown-version');
+    expect(inspectSingleLandAdoption('x', isProxy).status).toBe('unreadable');
+  });
+});

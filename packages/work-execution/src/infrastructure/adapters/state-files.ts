@@ -43,6 +43,8 @@ import { parseConductorDriverLeaseStateRecord } from './ConductorDriverLeaseAdap
 import { parseConductorHaltStateRecord } from './ConductorHaltAdapter.adapter.js';
 import { parseKillallHaltMarkerStateRecord } from './KillallHaltMarkerAdapter.adapter.js';
 import { parseKillallTrainPauseStateRecord } from './KillallTrainPauseAdapter.adapter.js';
+import { types } from 'node:util';
+import { inspectSingleLandAdoption } from './LandAdoptionFileRepository.adapter.js';
 import { inspectSingleCutoverRecord } from './CutoverRecordRepositoryAdapter.adapter.js';
 import { inspectSingleShadowLedger } from './ShadowEvidenceAdapter.adapter.js';
 import { inspectSingleShadowAttestations } from './ShadowAttestationAdapter.adapter.js';
@@ -324,4 +326,5 @@ export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeSingleRecordStore('cutover.json', inspectSingleCutoverRecord),
   describeSingleRecordStore('cutover-shadow.json', inspectSingleShadowLedger),
   describeSingleRecordStore('cutover-shadow-attestations.json', inspectSingleShadowAttestations),
+  describeRecordGlob('land-adoptions', (raw) => inspectSingleLandAdoption(raw, (value) => types.isProxy(value))),
 ];
