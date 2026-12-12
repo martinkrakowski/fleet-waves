@@ -100,6 +100,14 @@ describe('duplicates', () => {
     expect(r.counts['ambiguous-key']).toBe(1);
     expect(r.barEvidence.meetsBar).toBe(false);
   });
+  it('conflicting shell duplicates with no landing row are ambiguous and block the bar', () => {
+    const { l, s } = agreeing(20);
+    s.push(shell(700, 1, 2, true), shell(700, 1, 2, false));
+    const r = run(l, s);
+    expect(r.counts['ambiguous-key']).toBe(1);
+    expect(r.counts['unpaired-shell']).toBe(0);
+    expect(r.barEvidence.meetsBar).toBe(false);
+  });
   it('a conflict holding a landing carry against a shell not-carried is unsafe', () => {
     const r = run([landing(1, 1, 2, 'carry'), landing(1, 1, 2, 'park')], [shell(1, 1, 2, false)]);
     expect(r.counts['unsafe-disagree']).toBe(1);

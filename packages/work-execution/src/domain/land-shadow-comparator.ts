@@ -305,6 +305,20 @@ function isClean(t: Tally, health: { unknownLines: number; secretShapedLines: nu
   );
 }
 
+/** Shell keys with no landing row: conflicting duplicates are ambiguous (bar-blocking), the rest unpaired. */
+function countShellOnly(t: Tally, shell: Map<string, Shell[]>, landing: Map<string, Landing[]>): void {
+  for (const [key, rows] of shell) {
+    if (landing.has(key)) {
+      continue;
+    }
+    if (rows.length > 1) {
+      t.counts['ambiguous-key'] += 1;
+    } else if (!t.consumedShell.has(key)) {
+      t.counts['unpaired-shell'] += 1;
+    }
+  }
+}
+
 function classify(
   landingList: readonly unknown[],
   shellList: readonly unknown[],
@@ -333,11 +347,7 @@ function classify(
       classifyPaired(t, key, rows, shellRows);
     }
   }
-  for (const key of shell.groups.keys()) {
-    if (!t.consumedShell.has(key)) {
-      t.counts['unpaired-shell'] += 1;
-    }
-  }
+  countShellOnly(t, shell.groups, landing.groups);
   const spanDays = t.barPairs === 0 ? null : (t.maxAt - t.minAt) / DAY_MS;
   const enough = t.barPrs.size >= LAND_SHADOW_BAR_PULL_REQUESTS || (spanDays !== null && spanDays >= LAND_SHADOW_BAR_DAYS);
   t.unsafeKeys.sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
