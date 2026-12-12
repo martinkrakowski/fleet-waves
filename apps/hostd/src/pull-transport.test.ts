@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertSafeBaseUrl,
   createPullTransport,
+  type CredentialUse,
   type HttpClient,
   type HttpRequest,
   type HttpResponse,
@@ -10,9 +11,10 @@ import {
   type RunnerAuth,
 } from './pull-transport.js';
 
-const CANARY = 'CRED-CANARY-93b1';
+const CANARY = 'CRED-CANARY-93b1-aaaaaaaaaaaaaaaaaaaaaaaa';
+const TOKEN_1 = 'tok-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const BASE = 'https://runner.example.test';
-const grantLine = { v: 1, type: 'lease.grant', jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: 2_000, jobToken: 'tok-1' };
+const grantLine = { v: 1, type: 'lease.grant', jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: 2_000, jobToken: TOKEN_1 };
 const jobLine = { v: 1, type: 'job', jobId: 'job-1', leaseId: 'lease-1', epoch: 1, verb: 'host.probe', args: {}, expiresAt: 2_000 };
 const frameLine = { type: 'log.chunk', jobId: 'job-1', leaseId: 'lease-1', epoch: 1, stream: 'stdout', offset: 0, data: { bytes: 0, b64: '' } };
 
@@ -33,7 +35,9 @@ function fixture(handler: (request: HttpRequest) => HttpResponse | Promise<HttpR
       return handler(request);
     }),
   };
-  const auth: RunnerAuth = { credentialHeaders: vi.fn(() => ({ authorization: `Bearer ${CANARY}` })) };
+  const auth: RunnerAuth = {
+    credentialHeaders: vi.fn((use: CredentialUse) => ({ authorization: use.kind === 'job' ? `Bearer ${use.jobToken}` : `Bearer ${CANARY}` })),
+  };
   const sleep = vi.fn(async (_ms: number) => undefined);
   const make = (overrides: Partial<PullTransportOptions> = {}) =>
     createPullTransport({
@@ -51,7 +55,7 @@ function fixture(handler: (request: HttpRequest) => HttpResponse | Promise<HttpR
 }
 
 const route = (pull: (request: HttpRequest) => HttpResponse, frames: (request: HttpRequest) => HttpResponse = () => reply(200)) =>
-  (request: HttpRequest) => (request.url.endsWith('/v1/runner/pull') ? pull(request) : frames(request));
+  (request: HttpRequest) => (request.url.endsWith('/runner/v1/leases') ? pull(request) : frames(request));
 
 async function nextError(iterator: AsyncIterator<Record<string, unknown>>): Promise<string> {
   try {
@@ -79,6 +83,108 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect(() => assertSafeBaseUrl('https://host/#fragment')).toThrow(new TypeError('unsafe runner url'));
   });
 
+  it('pulls from /runner/v1/leases and posts each job frame to its own /runner/v1/jobs/<jobId>/frames with only that job token', async () => {
+    const tokenTwo = 'tok-2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const grants = [grantLine, { ...grantLine, jobId: 'job:2.b', leaseId: 'lease-2', jobToken: tokenTwo }];
+    const f = fixture(route(() => reply(200, text(grants)), () => reply(200)));
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    await iterator.next();
+    transport.send(frameLine);
+    transport.send({ ...frameLine, jobId: 'job:2.b' });
+    await settle();
+    await settle();
+    expect(f.requests.map((request) => request.url)).toEqual([
+      `${BASE}/runner/v1/leases`,
+      `${BASE}/runner/v1/jobs/job-1/frames`,
+      `${BASE}/runner/v1/jobs/job:2.b/frames`,
+    ]);
+    expect(f.requests.map((request) => request.headers['authorization'])).toEqual([
+      `Bearer ${CANARY}`,
+      `Bearer ${TOKEN_1}`,
+      `Bearer ${tokenTwo}`,
+    ]);
+    expect(f.requests.some((request) => request.url.includes('%'))).toBe(false);
+  });
+
+  it('refuses a job id the guard would refuse at send, queuing nothing and sending no request', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    for (const jobId of ['a/b', '..', '.', 'a%2Fb', 'a\\b', 'a\nb', 'x'.repeat(129), '', 5, undefined, '-a']) {
+      expect(() => transport.send({ ...frameLine, jobId })).toThrow('bad-frame');
+    }
+    await settle();
+    expect(f.requests.filter((request) => request.url.includes('/jobs/'))).toEqual([]);
+  });
+
+  it('a grant token outside the guard pattern fails before the port is asked and before any post', async () => {
+    const f = fixture(route(() => reply(200, text([{ ...grantLine, jobToken: 'tok-1' }])), () => reply(200)));
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    await settle();
+    expect(f.requests.filter((request) => request.url.includes('/jobs/'))).toEqual([]);
+    const jobCalls = (f.auth.credentialHeaders as ReturnType<typeof vi.fn>).mock.calls.filter(([use]) => use.kind === 'job');
+    expect(jobCalls).toEqual([]);
+    expect(() => transport.send(frameLine)).toThrow('transport-failed');
+  });
+
+  it('emits one lowercase authorization header and refuses any other shape as auth-failed without echoing it', async () => {
+    const good = `Bearer ${CANARY}`;
+    const bad: unknown[] = [
+      { authorization: good, origin: 'https://evil.example' },
+      { authorization: good, Authorization: good },
+      { authorization: good, 'x-extra': '1' },
+      { authorization: `bearer ${CANARY}` },
+      { authorization: `Bearer  ${CANARY}` },
+      { authorization: `Bearer ${CANARY} ` },
+      { authorization: 'Bearer short' },
+      { authorization: `Bearer ${CANARY}!` },
+      { authorization: `Basic ${CANARY}` },
+      { 'x-token': good },
+      {},
+    ];
+    for (const headers of bad) {
+      const f = fixture(() => reply(401));
+      const transport = f.make({ auth: { credentialHeaders: () => headers } as unknown as RunnerAuth });
+      await expect(nextError(transport.receive()[Symbol.asyncIterator]())).resolves.toBe('auth-failed');
+      expect(f.requests).toEqual([]);
+    }
+    const f = fixture(() => reply(204));
+    const transport = f.make({
+      auth: { credentialHeaders: () => ({ Authorization: good }) } as unknown as RunnerAuth,
+      sleep: () => new Promise<void>(() => undefined),
+    });
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    void iterator.next();
+    await settle();
+    expect(Object.keys(f.requests[0]?.headers ?? {}).sort()).toEqual(['authorization', 'content-type']);
+    await transport.close();
+  });
+
+  it('refuses a job credential that is not exactly that job token, so the pull credential is never sent on a job path', async () => {
+    const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
+    const transport = f.make({ auth: { credentialHeaders: () => ({ authorization: `Bearer ${CANARY}` }) } as unknown as RunnerAuth });
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    await settle();
+    expect(f.requests.filter((request) => request.url.includes('/jobs/'))).toEqual([]);
+    expect(() => transport.send(frameLine)).toThrow('transport-failed');
+  });
+
+  it('refuses a base URL with a path or a query, since the guard matches only from /runner', () => {
+    for (const url of ['https://host/api', 'https://host/runner', 'https://host/?x=1', 'https://host/api/']) {
+      expect(() => assertSafeBaseUrl(url)).toThrow(new TypeError('unsafe runner url'));
+    }
+    expect(() => assertSafeBaseUrl('https://host')).not.toThrow();
+    expect(() => assertSafeBaseUrl('https://host/')).not.toThrow();
+  });
+
   it('credential headers come only from the auth port and never appear in the body or the URL', async () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => reply(200)));
     const transport = f.make();
@@ -88,7 +194,8 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     await settle();
     const [pull, frames] = f.requests;
     expect(pull?.headers['authorization']).toBe(`Bearer ${CANARY}`);
-    expect(frames?.headers['authorization']).toBe(`Bearer ${CANARY}`);
+    expect(frames?.headers['authorization']).toBe(`Bearer ${TOKEN_1}`);
+    expect(Object.keys(frames?.headers ?? {}).sort()).toEqual(['authorization', 'content-type']);
     for (const request of f.requests) {
       expect(request.url).not.toContain(CANARY);
       expect(new TextDecoder().decode(request.body)).not.toContain(CANARY);
@@ -291,7 +398,7 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     const bodies: Uint8Array[] = [];
     const signals: AbortSignal[] = [];
     const f = fixture((request) => {
-      if (request.url.endsWith('/v1/runner/pull')) return reply(200, text([grantLine]));
+      if (request.url.endsWith('/runner/v1/leases')) return reply(200, text([grantLine]));
       signals.push(request.signal);
       return (async () => {
         for (let tick = 0; tick < 3; tick += 1) await settle();
@@ -312,7 +419,7 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     const posted: Uint8Array[] = [];
     let pulls = 0;
     const f = fixture((request) => {
-      if (request.url.endsWith('/v1/runner/pull')) {
+      if (request.url.endsWith('/runner/v1/leases')) {
         pulls += 1;
         if (pulls === 1) return reply(200, text([grantLine]));
         return new Promise<HttpResponse>((_resolve, reject) => {
@@ -341,7 +448,7 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];
     const f = fixture((request) => {
-      if (request.url.endsWith('/v1/runner/pull')) return reply(200, text([grantLine]));
+      if (request.url.endsWith('/runner/v1/leases')) return reply(200, text([grantLine]));
       signals.push(request.signal);
       return new Promise<HttpResponse>((_resolve, reject) => {
         request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
@@ -428,7 +535,7 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     releaseJob({ authorization: `Bearer ${CANARY}` });
     for (let tick = 0; tick < 20; tick += 1) await Promise.resolve();
     await drained;
-    expect(f.requests.filter((request) => request.url.endsWith('/v1/runner/frames'))).toEqual([]);
+    expect(f.requests.filter((request) => request.url.endsWith('/runner/v1/jobs/job-1/frames'))).toEqual([]);
   });
 
   it('a close during the poll sleep ends receive before another request', async () => {
