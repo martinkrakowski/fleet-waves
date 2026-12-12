@@ -167,6 +167,8 @@ interface WorkspaceOptions {
   readonly patch?: Answer;
   readonly install?: Answer;
   readonly contained?: Answer;
+  /** Paths whose canonical location escapes the root (answered `escaped`). */
+  readonly escapedPaths?: readonly string[];
   readonly omit?: readonly string[];
 }
 
@@ -197,8 +199,11 @@ function workspaceFake(options: WorkspaceOptions = {}): { readonly ws: ResumeRec
       calls.push('installWorktreeDependencies');
       return options.install ?? { outcome: 'installed' };
     },
-    resolveContainedPath: async () => {
+    resolveContainedPath: async (request: { readonly path: string }) => {
       calls.push('resolveContainedPath');
+      if (options.escapedPaths?.includes(request.path) === true) {
+        return { outcome: 'escaped' };
+      }
       return options.contained ?? { outcome: 'contained' };
     },
   };
@@ -245,7 +250,7 @@ describe('recreateReleasedWorktree', () => {
     const result = await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, LATER);
 
     expect(result).toEqual({ kind: 'recreated', fact: FACT });
-    expect(calls).toEqual(['resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
     expect(journal.recreateDetails()).toHaveLength(2);
     expect(journal.recreateDetails()[0]).toContain('phase=intent');
     expect(journal.recreateDetails()[1]).toContain('phase=completed');
@@ -357,6 +362,12 @@ describe('recreateReleasedWorktree', () => {
     const { ws, calls } = workspaceFake({ contained: { outcome: 'escaped' } });
     expect(await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'record-malformed' });
     expect(calls).toEqual(['resolveContainedPath']);
+  });
+
+  it('refuses a saved patch whose canonical location escapes the root through a symlink, before any mutation', async () => {
+    const { ws, calls } = workspaceFake({ escapedPaths: [PATCH] });
+    expect(await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'record-malformed' });
+    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath']);
   });
 
   it('refuses malformed and hostile journal inputs with record-malformed', async () => {
@@ -609,6 +620,15 @@ async function seedResume(fx: ResumeFixture, expectedRevision = 2): Promise<void
   expect(appended.outcome).toBe('appended');
 }
 
+async function seedStop(fx: ResumeFixture): Promise<void> {
+  const appended = await fx.journal.append({
+    ...laneRunIntentEntry(newUlid(), RUN_ID, RUN_ID + '/stop@cli', null, NOW),
+    mode: 'graceful',
+    expectedRevision: 2,
+  } as LaneRunJournalEntryRecord);
+  expect(appended.outcome).toBe('appended');
+}
+
 function applyResume(fx: ResumeFixture) {
   return fx.resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER } as never);
 }
@@ -624,7 +644,7 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
     await seedResume(fx);
 
     expect(await applyResume(fx)).toEqual({ outcome: 'resumed', to: 'ready', key: RESUME_KEY });
-    expect(calls).toEqual(['resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
     expect(fx.refreshes).toHaveLength(1);
   });
 
@@ -721,6 +741,26 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
     expect(calls).toEqual([]);
   });
 
+  it('a resume with a stop pending calls no workspace method', async () => {
+    const { ws, calls } = workspaceFake();
+    const fx = await resumeFixture({ workspace: ws });
+    await seedStop(fx);
+    await seedResume(fx);
+
+    expect(await applyResume(fx)).toEqual({ outcome: 'refused', key: RESUME_KEY, reason: 'stop-pending' });
+    expect(calls).toEqual([]);
+  });
+
+  it('a fix-no-progress resume with a stop pending calls no workspace method', async () => {
+    const { ws, calls } = workspaceFake();
+    const fx = await resumeFixture({ workspace: ws, park: FIX_NO_PROGRESS_PARK });
+    await seedStop(fx);
+    await seedResume(fx);
+
+    expect(await applyResume(fx)).toEqual({ outcome: 'refused', key: RESUME_KEY, reason: 'stop-pending' });
+    expect(calls).toEqual([]);
+  });
+
   it('a refused recreate journals no result, so the resume intent stays pending', async () => {
     const { ws } = workspaceFake({ readRef: { outcome: 'read', headSha: null } });
     const fx = await resumeFixture({ workspace: ws });
@@ -770,7 +810,7 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
     const result = await fx.useCase.prepareFixAttempt(FIX_REQUEST as never);
 
     expect(result.outcome).toBe('prepared');
-    expect(fx.calls).toEqual(['resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(fx.calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
     expect(await fx.attempts.findAttemptById('attempt-example-2')).not.toBeNull();
   });
 

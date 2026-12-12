@@ -183,17 +183,19 @@ async function recreate(
   if (fact.patchPath !== null && !isPermittedPatchPath(fact.worktreePath, fact.attemptId, fact.patchPath)) {
     return refuse('record-malformed');
   }
-  const contained = await answerOf(limit, deps.isProxy, () =>
-    ws.resolveContainedPath!({ root: worktreeRoot, path: fact.worktreePath, recordedHost }),
-  );
-  if (!contained.ok) {
-    return refuse(contained.reason);
-  }
-  if (contained.answer['outcome'] === 'escaped') {
-    return refuse('record-malformed');
-  }
-  if (contained.answer['outcome'] !== 'contained') {
-    return refuse('store-unreadable');
+  for (const path of fact.patchPath === null ? [fact.worktreePath] : [fact.worktreePath, fact.patchPath]) {
+    const contained = await answerOf(limit, deps.isProxy, () =>
+      ws.resolveContainedPath!({ root: worktreeRoot, path, recordedHost }),
+    );
+    if (!contained.ok) {
+      return refuse(contained.reason);
+    }
+    if (contained.answer['outcome'] === 'escaped') {
+      return refuse('record-malformed');
+    }
+    if (contained.answer['outcome'] !== 'contained') {
+      return refuse('store-unreadable');
+    }
   }
 
   const head = await answerOf(limit, deps.isProxy, () => ws.readRefHead!({ clonePath, branchName, recordedHost }));
