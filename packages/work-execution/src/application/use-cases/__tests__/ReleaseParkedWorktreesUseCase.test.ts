@@ -490,7 +490,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     expect(exhausted.calls).not.toContain('remove');
   });
 
-  it('re-reads the parked state before anything touches a dirty worktree: a resumed run is not patched, reset or removed', async () => {
+  it('runs archive, push and ls-remote before re-reading the parked state: a resumed run is refused as state-changed and is not patched, reset or removed', async () => {
     const { useCase, calls } = setup({
       inspect: () => ({ outcome: 'inspected', facts: facts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) }),
       getRun: async () => runRecord({ parked: null }),
