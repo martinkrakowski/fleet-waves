@@ -1,9 +1,11 @@
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { encodeFrame, type JsonObject } from '@fleet/hostd-protocol';
+import { fileURLToPath } from 'node:url';
+import { decodeGateListArgs, decodeGateStartArgs, encodeFrame, type JsonObject } from '@fleet/hostd-protocol';
 import { describe, expect, it } from 'vitest';
 import { createAuditLog } from '../audit-log.js';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
@@ -89,6 +91,40 @@ function sourceOf(name: string): string {
   return existsSync(`/usr/bin/${name}`) ? `/usr/bin/${name}` : `/bin/${name}`;
 }
 
+const HOSTD_BIN = fileURLToPath(new URL('../../dist/bin.js', import.meta.url));
+const SUPERVISOR_BIN = fileURLToPath(new URL('../../dist/job-supervisor.js', import.meta.url));
+
+function statFields(pid: number): string[] | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  } catch {
+    return undefined;
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return statFields(pid)?.[0] !== 'Z';
+}
+
+function groupOf(pid: number): number | undefined {
+  const pgrp = statFields(pid)?.[2];
+  return pgrp === undefined ? undefined : Number(pgrp);
+}
+
+function pidFrom(file: string): number {
+  return Number(readFileSync(file, 'utf8').trim());
+}
+
+function exitTokens(jobDir: string): string[] {
+  return readFileSync(path.join(jobDir, 'exit'), 'utf8').trim().split(/\s+/);
+}
+
 describe('gate.start handler', () => {
   it('a command name that is not in the host set for that repository is refused not-registered', async () => {
     const fx = await fixture();
@@ -169,7 +205,7 @@ describe('gate.start handler', () => {
 
     const toolDir = path.join(bare.dir, 'tools');
     await mkdir(toolDir);
-    for (const name of ['sh', 'timeout', 'python3', 'date', 'mv']) {
+    for (const name of ['timeout']) {
       await copyFile(sourceOf(name), path.join(toolDir, name));
       await chmod(path.join(toolDir, name), 0o755);
     }
@@ -194,35 +230,43 @@ describe('gate.start handler', () => {
 
   it('the gate child receives an allow-listed environment without hostd secret-looking variables', async () => {
     const fx = await fixture();
-    const outFile = path.join(fx.dir, 'child-env.txt');
+    const allowed = ['PATH', 'HOME', 'TMPDIR', 'LANG'];
     const extras = { FLEET_TEST_SECRET_TOKEN: 'canary-value-not-for-children', FLEET_TEST_PLAIN_ONE: 'x1', FLEET_TEST_PLAIN_TWO: 'x2' };
-    Object.assign(process.env, extras);
+    const saved = Object.fromEntries(allowed.map((name) => [name, process.env[name]]));
+    Object.assign(process.env, extras, { TMPDIR: '/tmp/opencode', LANG: 'C', PATH: '/usr/bin:/bin', HOME: fx.dir });
     try {
-      const argv = ['/bin/sh', '-c', `exec env > ${outFile}`];
-      const handler = handlerFor(fx, argv);
-      expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+      const handler = handlerFor(fx, ['/usr/bin/env']);
+      expect(resultOf(await handler.handle(startArgs(fx, { key: FLEET_TEST_CANARY_A })))).toMatchObject({ state: 'RUNNING' });
       await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
     } finally {
       for (const name of Object.keys(extras)) delete process.env[name];
+      for (const name of allowed) {
+        const value = saved[name];
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
-    const lines = readFileSync(outFile, 'utf8').split('\n');
-    expect(lines.some((line) => line.startsWith('FLEET_TEST_SECRET_TOKEN='))).toBe(false);
-    expect(readFileSync(outFile, 'utf8')).not.toContain('canary-value-not-for-children');
-    expect(lines.some((line) => line.startsWith('PATH='))).toBe(true);
-    const keys = lines.filter((line) => line.includes('=')).map((line) => line.slice(0, line.indexOf('=')));
-    // PWD is set by the wrapper shell itself, not copied from hostd.
-    expect(keys.filter((key) => !['PATH', 'HOME', 'TMPDIR', 'LANG', 'PWD'].includes(key))).toEqual([]);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    const output = readFileSync(path.join(jobDir, 'stdout'), 'utf8');
+    const keys = output
+      .split('\n')
+      .filter((line) => line.includes('='))
+      .map((line) => line.slice(0, line.indexOf('=')))
+      .sort();
+    expect(keys).toEqual([...allowed].sort());
+    expect(output).not.toContain('canary-value-not-for-children');
+    expect(output).not.toContain(FLEET_TEST_CANARY_A);
   });
 
-  it('the wrapper pid recorded for the job is the leader of its own process group and session', async () => {
+  it('the pid recorded for the job is the leader of its own process group and session', async () => {
     const fx = await fixture();
     const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 3']);
     const jobDir = path.join(fx.stateDir, JOB_REF);
     expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
     await until(() => existsSync(path.join(jobDir, 'pid')));
     const pid = Number(readFileSync(path.join(jobDir, 'pid'), 'utf8').trim());
-    // The spawn-wait timeout signals -child.pid, which is only the wrapper's group when
-    // the spawned process is the wrapper itself (setsid did not fork): pgrp and session equal the pid.
+    // The spawn-wait timeout signals -child.pid, which is only the supervisor's group when
+    // the spawned process is the supervisor itself (setsid did not fork): pgrp and session equal the pid.
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     expect(Number(fields[2])).toBe(pid);
@@ -385,5 +429,202 @@ describe('gate.start handler', () => {
       .filter((line) => line.length > 0)
       .map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(frames.find((frame) => frame['id'] === 'start-1')).toMatchObject({ ok: true, result: { state: 'RUNNING' } });
+  });
+
+  it('the job supervisor outlives the hostd session that started it and the job finishes with a verifiable MAC', async () => {
+    const fx = await fixture();
+    const argv = ['/bin/sleep', '0.3'];
+    const configPath = path.join(fx.dir, 'hostd.json');
+    await writeFile(configPath, JSON.stringify({ worktreeRoots: [fx.worktreeRoot], gateCommands: { 'org/repo': { 'yarn-test': argv } } }));
+    const hostd = spawn(process.execPath, [HOSTD_BIN, '--stdio', '--config', configPath, '--state-dir', path.join(fx.dir, 'state')], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let output = '';
+    hostd.stdout.setEncoding('utf8');
+    hostd.stdout.on('data', (chunk: string) => {
+      output += chunk;
+    });
+    const exited = new Promise<number | null>((resolve) => hostd.once('exit', (code) => resolve(code)));
+    hostd.stdin.write(encodeFrame({ v: 1, id: 'start-1', epoch: 0, verb: 'gate.start', args: startArgs(fx, { key: FLEET_TEST_CANARY_A }) }));
+    await until(() => output.includes('"RUNNING"'));
+    expect(output).toContain('"RUNNING"');
+    hostd.stdin.end();
+    expect(await exited).toBe(0);
+
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    await until(() => existsSync(path.join(jobDir, 'exit')), 4000);
+    const polled = resultOf(await createGatePollHandler({ config: loaded(fx, argv) }).handle({ jobRef: JOB_REF }));
+    expect(polled).toMatchObject({ state: 'FINISHED', code: 0 });
+    expect(polled['mac']).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifies(FLEET_TEST_CANARY_A, JOB_REF, 0, String(polled['ended']), String(polled['mac']))).toBe(true);
+  });
+
+  it('the job supervisor refuses a malformed command line without spawning or writing any file', async () => {
+    const fx = await fixture();
+    const jobDir = path.join(fx.dir, 'job');
+    await mkdir(jobDir);
+    const timeout = sourceOf('timeout');
+    const malformed: string[][] = [
+      [jobDir, '600', '1', JOB_REF, fx.ptrace, timeout, '--'],
+      [jobDir, '0', '1', JOB_REF, fx.ptrace, timeout, '--', '/bin/true'],
+      [jobDir, '600', '-1', JOB_REF, fx.ptrace, timeout, '--', '/bin/true'],
+      [jobDir, 'soon', '1', JOB_REF, fx.ptrace, timeout, '--', '/bin/true'],
+      [jobDir, '600', '1', JOB_REF, fx.ptrace, timeout, '/bin/true'],
+      ['relative', '600', '1', JOB_REF, fx.ptrace, timeout, '--', '/bin/true'],
+    ];
+    for (const args of malformed) {
+      const result = spawnSync(process.execPath, [SUPERVISOR_BIN, ...args], { input: `${FLEET_TEST_CANARY_A}\n` });
+      expect(result.status).toBe(2);
+    }
+    expect(readdirSync(jobDir)).toEqual([]);
+  });
+
+  it('a registered argument carrying shell metacharacters is passed literally and nothing expands', async () => {
+    const fx = await fixture();
+    const marker = path.join(fx.dir, 'marker');
+    const items = [`$(touch ${marker})`, `\`touch ${marker}\``, `; touch ${marker}`, '$HOME'];
+    const handler = handlerFor(fx, ['/bin/echo', ...items]);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(jobDir, 'exit')));
+    expect(readFileSync(path.join(jobDir, 'stdout'), 'utf8')).toBe(`${items.join(' ')}\n`);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('timeout -s KILL ends a grandchild that traps TERM before the backup timer fires', async () => {
+    const fx = await fixture();
+    const grandchildFile = path.join(fx.dir, 'grandchild.pid');
+    const argv = ['/bin/sh', '-c', `trap '' TERM; sleep 30 & echo $! > ${grandchildFile}; wait`];
+    const handler = handlerFor(fx, argv);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    let grandchild: number | undefined;
+    try {
+      expect(resultOf(await handler.handle(startArgs(fx, { timeoutSeconds: 1 })))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(grandchildFile));
+      grandchild = pidFrom(grandchildFile);
+      expect(alive(grandchild)).toBe(true);
+      // timeoutSeconds + 3: the backup kill at timeoutSeconds + 5 must not be what ends the job.
+      await until(() => existsSync(path.join(jobDir, 'exit')), 4000);
+      expect(existsSync(path.join(jobDir, 'exit'))).toBe(true);
+      expect(alive(grandchild)).toBe(false);
+    } finally {
+      if (grandchild !== undefined && alive(grandchild)) process.kill(grandchild, 'SIGKILL');
+    }
+  });
+
+  it('the supervisor never receives the MAC key in its command line, its environment, the job files or the logs', async () => {
+    const fx = await fixture();
+    const handler = handlerFor(fx, ['/bin/sleep', '2']);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(jobDir, 'pid')));
+    const supervisor = pidFrom(path.join(jobDir, 'pid'));
+    expect(readFileSync(`/proc/${supervisor}/cmdline`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
+    expect(readFileSync(`/proc/${supervisor}/environ`, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
+    await until(() => existsSync(path.join(jobDir, 'exit')));
+    for (const name of readdirSync(jobDir)) {
+      expect(readFileSync(path.join(jobDir, name), 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
+    }
+    const audit = path.join(fx.dir, 'audit.jsonl');
+    if (existsSync(audit)) expect(readFileSync(audit, 'utf8')).not.toContain(FLEET_TEST_CANARY_A);
+  });
+
+  it('a registered target that is missing exits 127 with a valid three-token MAC record', async () => {
+    const fx = await fixture();
+    const argv = ['/nonexistent/fleet-missing-target'];
+    const handler = handlerFor(fx, argv);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    expect(resultOf(await handler.handle(startArgs(fx, { key: FLEET_TEST_CANARY_A })))).toMatchObject({ state: 'RUNNING' });
+    await until(() => existsSync(path.join(jobDir, 'exit')));
+    const tokens = exitTokens(jobDir);
+    expect(tokens).toHaveLength(3);
+    const [code, ended = '', mac = ''] = tokens;
+    expect(code).toBe('127');
+    expect(mac).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifies(FLEET_TEST_CANARY_A, JOB_REF, 127, ended, mac)).toBe(true);
+    const polled = resultOf(await createGatePollHandler({ config: loaded(fx, argv) }).handle({ jobRef: JOB_REF }));
+    expect(polled).toMatchObject({ state: 'FINISHED', code: 127, mac });
+  });
+
+  it('a job whose supervisor is killed before it writes the exit record polls as DIED', async () => {
+    const fx = await fixture();
+    const jobPidFile = path.join(fx.dir, 'job.pid');
+    const argv = ['/bin/sh', '-c', `echo $$ > ${jobPidFile}; exec sleep 30`];
+    const handler = handlerFor(fx, argv);
+    const jobDir = path.join(fx.stateDir, JOB_REF);
+    let job: number | undefined;
+    try {
+      expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(jobPidFile));
+      job = pidFrom(jobPidFile);
+      const supervisor = pidFrom(path.join(jobDir, 'pid'));
+      process.kill(supervisor, 'SIGKILL');
+      await until(() => !alive(supervisor));
+      expect(existsSync(path.join(jobDir, 'exit'))).toBe(false);
+      const polled = resultOf(await createGatePollHandler({ config: loaded(fx, argv) }).handle({ jobRef: JOB_REF }));
+      expect(polled).toMatchObject({ state: 'DIED', start: expect.any(Number), deadline: expect.any(Number), code: null, ended: null, mac: null });
+    } finally {
+      const group = job === undefined ? undefined : groupOf(job);
+      if (group !== undefined) process.kill(-group, 'SIGKILL');
+    }
+  });
+
+  it('hostile and malformed gate.start arguments are refused the same way by the decoder and by the handler', async () => {
+    const fx = await fixture();
+    const handler = handlerFor(fx, ['/bin/sh', '-c', 'exit 0']);
+    const valid = startArgs(fx);
+    let getterCalls = 0;
+    const hostileGetter = { ...valid };
+    Object.defineProperty(hostileGetter, 'key', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        throw new Error('getter must not run');
+      },
+    });
+    let trapCalls = 0;
+    const proxied = new Proxy(valid, {
+      get: (target, property) => {
+        trapCalls += 1;
+        return Reflect.get(target, property);
+      },
+      ownKeys: (target) => {
+        trapCalls += 1;
+        return Reflect.ownKeys(target);
+      },
+    });
+    const cases: Array<[unknown, string]> = [
+      [null, 'not-an-object'],
+      [undefined, 'not-an-object'],
+      [proxied, 'not-an-object'],
+      [{ ...valid, timeoutSeconds: '600' }, 'invalid-field'],
+      [{ ...valid, command: 7 }, 'invalid-field'],
+      [hostileGetter, 'invalid-field'],
+      [JSON.parse('{"__proto__": {"polluted": true}, "repository": "org/repo"}'), 'unknown-key'],
+      [{ ...valid, constructor: 'x' }, 'unknown-key'],
+      [{ ...valid, prototype: 'x' }, 'unknown-key'],
+    ];
+    for (const [args, code] of cases) {
+      expect(decodeGateStartArgs(args)).toEqual({ ok: false, code });
+      expect(await handler.handle(args)).toEqual({ ok: false, code: 'invalid-args' });
+    }
+    expect(getterCalls).toBe(0);
+    expect(trapCalls).toBe(0);
+    expect(existsSync(fx.stateDir)).toBe(false);
+  });
+
+  it('a non-iterable, sparse or array-like value is refused by the list decoder with the pinned code', () => {
+    const sparse: string[] = [];
+    sparse[1] = 'org/';
+    expect(decodeGateListArgs({ prefixes: 'org/' })).toEqual({ ok: false, code: 'invalid-field' });
+    expect(decodeGateListArgs({ prefixes: sparse })).toEqual({ ok: false, code: 'invalid-field' });
+    expect(decodeGateListArgs({ length: 3, 0: 'org/' })).toEqual({ ok: false, code: 'not-an-object' });
+  });
+
+  it('a toolDirs value that is not an array of strings throws a TypeError when the handler is built', async () => {
+    const fx = await fixture();
+    expect(() => handlerFor(fx, ['/bin/true'], { toolDirs: 'x' as unknown as string[] })).toThrow(
+      new TypeError('toolDirs must be an array of strings'),
+    );
   });
 });
