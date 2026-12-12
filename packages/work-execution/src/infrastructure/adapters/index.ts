@@ -165,5 +165,5 @@ export * from "./WorkspaceAdapter.adapter.js";
 export * from "./WorktreeExistenceAdapter.adapter.js";
 export * from "./WorktreeInspectVerb.helper.js";
 export * from "./WorktreePoolAdapter.adapter.js";
-export * from "./WorktreeRecreate.helper.js";
 export * from "./WorktreeProbeBatch.helper.js";
+export * from "./WorktreeRecreate.helper.js";
